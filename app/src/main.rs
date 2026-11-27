@@ -1323,7 +1323,17 @@ impl State {
             .collect();
         let keys = self.host.album_identities(&reps);
         for (album, key) in albums.iter_mut().zip(keys) {
-            album.identity = covers::AlbumIdentity::new(key);
+            // A real album keys its cover on its durable (source_uid, album_uid) so
+            // the cover follows a retag / renumber / move; an ephemeral source
+            // (source_uid == 0) mints no uids, so it falls back to the path identity.
+            album.identity = match album.album_ref {
+                Some(r) if r.source_uid != 0 => covers::AlbumIdentity::Uid {
+                    source_uid: r.source_uid,
+                    album_uid: r.album_uid,
+                },
+                _ => covers::AlbumIdentity::new(key.clone()),
+            };
+            album.identity_key = key;
         }
     }
 
@@ -1988,24 +1998,35 @@ fn deferral_changed(last: &mut Vec<String>, now: &[String]) -> bool {
     true
 }
 
-/// Adopt any legacy title-keyed album covers for the albums now in the library
-/// (see `CoverStore::adopt_legacy_album_covers`). A cheap no-op once none remain
-/// or while the library is empty, so every library replacement calls it.
+/// Reconcile the custom album covers against the albums now in the library: note
+/// each album's stable path identity (so a freshly-set uid cover is recorded in
+/// `covers/index.tsv` for a post-reset re-attach), then adopt any pre-v9
+/// (`albumid-`/`album-`) covers to their album uid (see
+/// `CoverStore::adopt_identity_covers`). A cheap no-op while the library is empty
+/// and once no legacy covers remain, so every library replacement calls it.
 pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
-    if s.library.is_empty() || !s.covers.has_legacy_album_covers() {
+    if s.library.is_empty() {
+        return;
+    }
+    let albums = s.grouped_albums();
+    for a in albums.iter() {
+        s.covers.note_album_identity(&a.identity, &a.identity_key);
+    }
+    if !s.covers.has_legacy_album_covers() {
         return;
     }
     let incomplete = incomplete_sources(s);
-    let albums = s.grouped_albums();
-    let out = s.covers.adopt_legacy_album_covers(
-        albums.iter().map(|a| (a.name.as_str(), &a.identity)),
+    let out = s.covers.adopt_identity_covers(
+        albums
+            .iter()
+            .map(|a| (&a.identity, a.identity_key.as_str(), a.name.as_str())),
         incomplete.is_empty(),
     );
     let waiting: &[String] = if out.kept > 0 { &incomplete } else { &[] };
     if deferral_changed(&mut s.cover_retirement_waiting, waiting) {
         tracing::info!(
             incomplete = %incomplete.join(", "),
-            "deferring retirement of title-keyed album covers until every source has landed"
+            "deferring retirement of pre-v9 album covers until every source has landed"
         );
     }
     if out.adopted > 0 || out.retired > 0 {
@@ -2013,7 +2034,7 @@ pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
             adopted = out.adopted,
             retired = out.retired,
             kept = out.kept,
-            "migrated title-keyed album covers to album identities"
+            "migrated pre-v9 album covers to album uids"
         );
     }
 }

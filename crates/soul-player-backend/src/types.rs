@@ -161,6 +161,17 @@ pub enum Command {
     /// dropout guard); Full runs it flat-out. The playing track's lazy on-demand analysis is
     /// unaffected.
     SetLoudnessAnalysisMode(LoudnessAnalysisMode),
+    /// Rewrite every live id (play queue, now-playing, the two preload slots)
+    /// through a library swap's [`IdRemap`](crate::library::IdRemap), so a rebake
+    /// that renumbered ids (v9 sorts them by artist/album, so one inserted album
+    /// shifts every later id) keeps playing the SAME songs rather than whatever now
+    /// sits at the stale ids. Sent by the host right after it swaps the actor's
+    /// library. Ghosts (a track whose file is gone) drop out of the upcoming queue;
+    /// the current track keeps playing. In-process only (the `IdRemap` holds `Arc`s
+    /// to two baked libraries), so this variant is `#[serde(skip)]`: it never
+    /// crosses the serialized wire the other commands share.
+    #[serde(skip)]
+    RemapIds(crate::library::IdRemap),
 }
 
 /// How aggressively the background loudness sweep (the scan-time Tier-2 analysis that fills
@@ -310,16 +321,40 @@ pub enum Event {
         /// The full measured metric set for that file.
         loudness: TrackLoudness,
     },
-    /// A library rescan found tracks that disappeared from an **available** source
-    /// since the last scan: `root` is the source they were under and `count` is how
-    /// many vanished. Emitted once per affected root so a UI can warn ("N tracks
-    /// removed from <folder>"). Only genuine per-file deletions from a reachable
-    /// root are reported, an offline / unmounted root is skipped wholesale (never
-    /// scanned), so unplugging a drive never mass-reports its tracks as removed.
-    TracksRemoved {
-        /// The source root the vanished tracks were under.
+    /// A library rescan found tracks whose files **vanished** from an available
+    /// source since the last scan and could not be matched to a new path: `root`
+    /// is the source they were under, `count` how many newly became ghosts (their
+    /// uids are kept so playlists/covers survive, but they can't be played until
+    /// the files return). Emitted once per affected root so a UI can offer a
+    /// "Review missing files" notice. Only genuine deletions from a *reachable*
+    /// root are reported; an offline / unmounted root is skipped wholesale (never
+    /// scanned), so unplugging a drive never mass-reports its tracks as missing.
+    /// A *renamed/moved* file is NOT missing (see [`TracksMoved`](Self::TracksMoved)).
+    TracksMissing {
+        /// The source root the now-missing tracks were under.
         root: PathBuf,
-        /// How many tracks disappeared from that root since the last scan.
+        /// How many tracks newly became ghosts under that root this scan.
+        count: usize,
+    },
+    /// A rescan matched files that had gone missing back to a path again (a drive
+    /// returned, a file was restored, or a rename was recognised late): `root` is
+    /// the source, `count` how many ghosts were relinked to live tracks this scan,
+    /// keeping their uids (so playlists/covers re-attach). Emitted once per root.
+    TracksRelinked {
+        /// The source root whose ghosts were matched to a path again.
+        root: PathBuf,
+        /// How many ghosts this scan relinked to live files under that root.
+        count: usize,
+    },
+    /// A rescan recognised tracks that **moved** to a new path within a source (a
+    /// rename, or an organiser shuffle) and carried their uids across, so no user
+    /// data was lost: `root` is the source, `count` how many files moved this scan.
+    /// Informational (nothing is missing), emitted at info level once per root so a
+    /// UI can show a transient "N tracks reorganised" style note if it wishes.
+    TracksMoved {
+        /// The source root the moved tracks live under.
+        root: PathBuf,
+        /// How many files moved within that root this scan.
         count: usize,
     },
     /// A library rescan walked past audio files it could not import: `root` is the

@@ -941,13 +941,34 @@ settings.noSources:
   zh: '暂无来源，添加文件夹以建立音乐库。'
   cs: 'Zatím žádné zdroje, přidejte složku pro vytvoření knihovny.'
   ja: 'ソースがまだありません、フォルダを追加してライブラリを作成します。'
-settings.tracksRemoved:
-  en: '%{count} tracks removed from %{folder}'
-  de: '%{count} Titel aus %{folder} entfernt'
-  es: '%{count} pistas eliminadas de %{folder}'
-  zh: '已从 %{folder} 移除 %{count} 首曲目'
-  cs: 'Z %{folder} odebráno %{count} skladeb'
-  ja: '%{folder} から %{count} 曲を削除しました'
+settings.missingFilesNotice.one:
+  en: '%{n} file missing · Review'
+  de: '%{n} Datei fehlt · Überprüfen'
+  es: 'Falta %{n} archivo · Revisar'
+  cs: 'Chybí %{n} soubor · Zkontrolovat'
+settings.missingFilesNotice.few:
+  cs: 'Chybí %{n} soubory · Zkontrolovat'
+settings.missingFilesNotice.other:
+  en: '%{n} files missing · Review'
+  de: '%{n} Dateien fehlen · Überprüfen'
+  es: 'Faltan %{n} archivos · Revisar'
+  zh: '缺少 %{n} 个文件 · 查看'
+  cs: 'Chybí %{n} souborů · Zkontrolovat'
+  ja: '%{n} 個のファイルが見つかりません · 確認'
+settings.missingFilesFoundAgain.one:
+  en: '%{n} missing file found again'
+  de: '%{n} fehlende Datei wiedergefunden'
+  es: 'Se recuperó %{n} archivo que faltaba'
+  cs: 'Nalezen %{n} chybějící soubor'
+settings.missingFilesFoundAgain.few:
+  cs: 'Nalezeny %{n} chybějící soubory'
+settings.missingFilesFoundAgain.other:
+  en: '%{n} missing files found again'
+  de: '%{n} fehlende Dateien wiedergefunden'
+  es: 'Se recuperaron %{n} archivos que faltaban'
+  zh: '找回 %{n} 个丢失的文件'
+  cs: 'Nalezeno %{n} chybějících souborů'
+  ja: '%{n} 個の見つからないファイルを再検出しました'
 settings.indexing:
   en: 'Indexing speed'
   de: 'Indexierungsgeschwindigkeit'

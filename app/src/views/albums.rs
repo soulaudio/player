@@ -13,7 +13,7 @@ use rune::{
     Align, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row,
     text,
 };
-use soul_player_host::{Command, TrackView};
+use soul_player_host::{AlbumUidRef, Command, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
@@ -37,6 +37,11 @@ use crate::views::player::{group_remote_source, remote_badge};
 pub(crate) struct Album {
     /// The album's identity (`TrackView::album_key`).
     pub(crate) key: u32,
+    /// The album's durable [`AlbumUidRef`] (from its tracks' `album_ref`), stable
+    /// across a rescan's id renumbering. Carried into [`crate::AlbumRef::album`] by
+    /// [`Album::open_ref`] so an open album page re-resolves by uid first. `None`
+    /// on an ephemeral source (`source_uid == 0`) that mints no uids.
+    pub(crate) album_ref: Option<AlbumUidRef>,
     /// The album's durable identity, the custom-cover key (see
     /// [`crate::covers::AlbumIdentity`]). `group_albums` sets the title-only
     /// fallback; `State::grouped_albums` stamps the real one from the host.
@@ -66,6 +71,7 @@ impl Album {
         crate::AlbumRef {
             key: self.key,
             name: self.name.clone(),
+            album: self.album_ref,
         }
     }
 }
@@ -85,6 +91,14 @@ pub(crate) struct AlbumPage {
 /// The open album: same key AND title, else (after a rescan re-numbered ids) the
 /// first album with that title, else `None`.
 pub(crate) fn resolve_album<'a>(albums: &'a [Album], r: &crate::AlbumRef) -> Option<&'a Album> {
+    // Prefer the durable album uid: it survives a rescan that renumbered the
+    // volatile `key` (and even an album retitle). Fall back to key+title, then the
+    // title alone, for a route with no uid (ephemeral source / pre-v9).
+    if let Some(aref) = r.album
+        && let Some(a) = albums.iter().find(|a| a.album_ref == Some(aref))
+    {
+        return Some(a);
+    }
     albums
         .iter()
         .find(|a| a.key == r.key && a.name == r.name)
@@ -124,6 +138,9 @@ pub(crate) fn group_albums(library: &[TrackView]) -> Vec<Album> {
                 .to_string();
             albums.push(Album {
                 key: t.album_key,
+                // Every member of one album shares the same (source_uid, album_uid),
+                // so the first track's ref identifies the album durably.
+                album_ref: t.album_ref,
                 identity: crate::covers::AlbumIdentity::new(
                     soul_player_host::unlocated_album_identity_key(
                         t.album.as_deref().unwrap_or(""),
@@ -1004,6 +1021,15 @@ mod tests {
         }
     }
 
+    /// Like [`ktv`] but also stamps the track's durable [`AlbumUidRef`], so
+    /// `group_albums` can carry it onto the [`Album`].
+    fn uktv(id: u32, album: &str, key: u32, aref: AlbumUidRef) -> TrackView {
+        TrackView {
+            album_ref: Some(aref),
+            ..ktv(id, album, key, 1, 1)
+        }
+    }
+
     #[test]
     fn same_title_in_two_folders_stays_two_albums() {
         let lib = vec![
@@ -1052,19 +1078,58 @@ mod tests {
         let r = crate::AlbumRef {
             key: 20,
             name: "Hits".into(),
+            album: None,
         };
         assert_eq!(resolve_album(&albums, &r).map(|a| a.key), Some(20));
         // A rescan renumbered the album ids: the title still finds an album.
         let stale = crate::AlbumRef {
             key: 99,
             name: "Hits".into(),
+            album: None,
         };
         assert_eq!(resolve_album(&albums, &stale).map(|a| a.key), Some(10));
         let gone = crate::AlbumRef {
             key: 10,
             name: "Nope".into(),
+            album: None,
         };
         assert!(resolve_album(&albums, &gone).is_none());
+    }
+
+    #[test]
+    fn album_ref_resolves_by_uid_after_an_insert() {
+        // An album carrying a durable uid. A rescan renumbered its key AND it was
+        // retitled, but the uid still finds it (the whole point of carrying it).
+        let aref = AlbumUidRef {
+            source_uid: 0xdead_beef_0000_0001,
+            album_uid: 3,
+        };
+        let albums = group_albums(&[uktv(1, "Hits", 10, aref)]);
+        assert_eq!(
+            albums[0].album_ref,
+            Some(aref),
+            "group_albums carries the uid"
+        );
+        let by_uid = crate::AlbumRef {
+            key: 999,                                 // stale key
+            name: "A Totally Different Title".into(), // stale title
+            album: Some(aref),
+        };
+        assert_eq!(
+            resolve_album(&albums, &by_uid).map(|a| a.key),
+            Some(10),
+            "resolves by the durable uid despite a stale key and title"
+        );
+        // A ref whose uid matches nothing falls through to key/title (here: none).
+        let other = crate::AlbumRef {
+            key: 999,
+            name: "Nope".into(),
+            album: Some(AlbumUidRef {
+                source_uid: 1,
+                album_uid: 1,
+            }),
+        };
+        assert!(resolve_album(&albums, &other).is_none());
     }
 
     /// Click the element with `key`: find its position, drive a full
@@ -1283,6 +1348,7 @@ mod tests {
         use crate::config::AlbumYearSource::*;
         let a = Album {
             key: 1,
+            album_ref: None,
             identity: crate::covers::AlbumIdentity::new(String::new()),
             name: "x".into(),
             artist: "y".into(),
@@ -2163,6 +2229,7 @@ mod tests {
         s.open_album = Some(crate::AlbumRef {
             key: 7,
             name: "Box".into(),
+            album: None,
         });
         s
     }
@@ -2264,10 +2331,12 @@ mod tests {
         let boxed = crate::AlbumRef {
             key: 7,
             name: "Box".into(),
+            album: None,
         };
         let other = crate::AlbumRef {
             key: 8,
             name: "Other".into(),
+            album: None,
         };
         assert_eq!(&*s.album_page(&boxed).unwrap().play_ids, &[1, 2, 3]);
         assert_eq!(&*s.album_page(&other).unwrap().play_ids, &[9]);

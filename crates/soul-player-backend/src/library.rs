@@ -171,6 +171,91 @@ pub fn empty_index_blob() -> IndexBlob {
     }
 }
 
+/// A translation of volatile `TrackId`s from one baked [`Library`] generation to
+/// the next, resolved through the stable [`TrackRef`] (`source_uid` + per-source
+/// `uid`) each id carries. v9 sorts track ids by artist/album, so inserting one
+/// album renumbers every later id; a queue / now-playing / selection built on the
+/// old ids must be rewritten through this before the old ids resolve to a
+/// different song.
+///
+/// `get(old)` is `old.persistent_ref(old_id) -> new.resolve_persistent(ref)`: the
+/// new id for the same track, or `None` when that track is gone from the new
+/// library (its file became a ghost, or the whole source dropped out). Lookups are
+/// memoized, so translating the same id across many held places costs one catalog
+/// round-trip. Holds an `Arc` to each generation (a refcount bump, no catalog
+/// copy), so it is cheap to carry on a [`Command`](crate::types::Command) to the
+/// actor and on a `WatchUpdate` to the UI.
+pub struct IdRemap {
+    /// The library the held ids were resolved against (the pre-swap generation).
+    old: Arc<Library>,
+    /// The library the ids are being translated INTO (the freshly baked generation).
+    new: Arc<Library>,
+    /// Per-id memo: an id maps to `Some(new_id)` or `None` (gone), computed lazily.
+    memo: Mutex<HashMap<u32, Option<u32>>>,
+}
+
+impl IdRemap {
+    /// A remap from the `old` generation's ids to the `new` generation's, through
+    /// each id's stable [`TrackRef`].
+    #[must_use]
+    pub fn new(old: Arc<Library>, new: Arc<Library>) -> Self {
+        Self {
+            old,
+            new,
+            memo: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The new id for the track that was `old_id` in the old generation, or `None`
+    /// when that track no longer resolves (a ghost, or its source is gone).
+    /// Memoized.
+    #[must_use]
+    pub fn get(&self, old_id: u32) -> Option<u32> {
+        if let Some(&cached) = self.memo.lock().expect("id remap memo mutex").get(&old_id) {
+            return cached;
+        }
+        let mapped = self
+            .old
+            .persistent_ref(old_id)
+            .and_then(|r| self.new.resolve_persistent(r));
+        self.memo
+            .lock()
+            .expect("id remap memo mutex")
+            .insert(old_id, mapped);
+        mapped
+    }
+}
+
+impl std::fmt::Debug for IdRemap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The catalogs behind `old`/`new` are large and not `Debug`; identify the
+        // remap by its generations' pointers instead of dumping them.
+        f.debug_struct("IdRemap")
+            .field("old", &Arc::as_ptr(&self.old))
+            .field("new", &Arc::as_ptr(&self.new))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for IdRemap {
+    fn clone(&self) -> Self {
+        Self {
+            old: Arc::clone(&self.old),
+            new: Arc::clone(&self.new),
+            memo: Mutex::new(self.memo.lock().expect("id remap memo mutex").clone()),
+        }
+    }
+}
+
+impl PartialEq for IdRemap {
+    /// Two remaps are equal when they translate between the same two library
+    /// generations (identity by `Arc`), the only equality a
+    /// [`Command`](crate::types::Command) `PartialEq` needs.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.old, &other.old) && Arc::ptr_eq(&self.new, &other.new)
+    }
+}
+
 /// The result of [`Library::locate`]: which source a track belongs to and its
 /// path relative to that source's root, e.g. for a remote source, whose
 /// "root" isn't a real local directory, the relative path (not an absolute
@@ -2540,5 +2625,70 @@ mod tests {
         assert_eq!(lib.resolve_persistent(r), Some(v.id));
         let a = v.album_ref.expect("album_ref");
         assert_eq!(a.source_uid, r.source_uid);
+    }
+
+    /// Scan `root` cold, then warm-rescan it after `mutate` changed it on disk,
+    /// returning `(old library, new library)` built over the SAME per-root identity
+    /// (the first scan's cache seeds the second), so a track's [`TrackRef`] is
+    /// stable across the two bakes even though its volatile id may shift.
+    fn remap_fixture(label: &str, mutate: impl FnOnce(&Path)) -> (Library, Library) {
+        let root = tmpdir(label);
+        std::fs::write(root.join("m_track.wav"), wav(48_000, 48_000)).unwrap();
+        let target = AtomicUsize::new(1);
+        let b1 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .expect("cold scan");
+        let cache1 = b1.roots[0].cache.clone();
+        let old = b1.library;
+        mutate(&root);
+        let b2 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&cache1),
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .expect("warm rescan");
+        (old, b2.library)
+    }
+
+    #[test]
+    fn id_remap_follows_a_track_whose_id_shifted_after_an_insert() {
+        // Add a file that sorts BEFORE "m_track", renumbering m_track's id (v9 sorts
+        // ids by artist/album/title/file).
+        let (old, new) = remap_fixture("remap_shift", |root| {
+            std::fs::write(root.join("a_track.wav"), wav(48_000, 24_000)).unwrap();
+        });
+        // m_track was the only track, so id 0, in the old generation.
+        let old_id = 0u32;
+        let r = old.persistent_ref(old_id).expect("old ref");
+        let new_id = new.resolve_persistent(r).expect("m_track still present");
+        assert_ne!(new_id, old_id, "the insert must have shifted the id");
+        let remap = IdRemap::new(Arc::new(old), Arc::new(new));
+        assert_eq!(
+            remap.get(old_id),
+            Some(new_id),
+            "the remap follows the song"
+        );
+        // Memoized: a second lookup is identical.
+        assert_eq!(remap.get(old_id), Some(new_id));
+    }
+
+    #[test]
+    fn id_remap_returns_none_for_a_track_that_became_a_ghost() {
+        // Delete m_track (it ghosts) but keep the root non-empty so it still bakes.
+        let (old, new) = remap_fixture("remap_ghost", |root| {
+            std::fs::remove_file(root.join("m_track.wav")).unwrap();
+            std::fs::write(root.join("a_track.wav"), wav(48_000, 24_000)).unwrap();
+        });
+        let remap = IdRemap::new(Arc::new(old), Arc::new(new));
+        assert_eq!(remap.get(0), None, "a ghosted track does not remap");
     }
 }

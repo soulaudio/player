@@ -1853,19 +1853,25 @@ fn music_data_card(s: &State, p: &Palette) -> El {
                     .child(add_source_trigger(p)),
             ),
     );
-    // A deletion warning from the most recent scan (host `Event::TracksRemoved`),
-    // cleared on the next Sources refresh. `wrap` so a long folder name or locale
-    // can't push it off the card.
-    if let Some((root, count)) = &s.removal_notice {
-        let folder = root
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or_default()
-            .to_string();
+    // A missing-files notice from the most recent scan (host `Event::TracksMissing`),
+    // cleared on the next Sources refresh. Accent colour so it reads as "action
+    // needed" (the Task 9 "Review" affordance opens the per-file list). `wrap` so a
+    // long locale string can't push it off the card.
+    if let Some((_root, count)) = &s.missing_notice {
         c = c.child(
-            text(t!("settings.tracksRemoved", count => count, folder => folder).to_string())
-                .key("removal-notice")
+            text(tn("settings.missingFilesNotice", *count))
+                .key("missing-notice")
                 .color(p.accent)
+                .wrap(),
+        );
+    }
+    // A reassuring "found again" notice (host `Event::TracksRelinked`), secondary
+    // colour: nothing is broken, files that had gone missing are back.
+    if let Some((_root, count)) = &s.found_again_notice {
+        c = c.child(
+            text(tn("settings.missingFilesFoundAgain", *count))
+                .key("found-again-notice")
+                .color(p.text_secondary)
                 .wrap(),
         );
     }

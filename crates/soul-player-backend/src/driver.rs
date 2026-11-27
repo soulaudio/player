@@ -121,7 +121,93 @@ pub fn apply_command<K: Sink, D: SeekableDecoder>(
         // The analysis mode is pump state (gates the sweep + the worker pause); the pump
         // records it before this call. No transport action.
         Command::SetLoudnessAnalysisMode(_) => Ok(()),
+        // Rewrite every live id through the library swap's remap (see [`remap_queue`]).
+        Command::RemapIds(remap) => {
+            remap_queue(player, |id| remap.get(id));
+            Ok(())
+        }
     }
+}
+
+/// Rewrite the player's live queue, source context + manual Up-Next + current, from
+/// one baked library generation to the next, so a swap that renumbered ids keeps
+/// playing the SAME songs rather than whatever now sits at the stale ids. `map`
+/// translates an old id to its new one (`None` = that track is gone: a ghost, or
+/// its source dropped out), the actor feeds it [`IdRemap::get`](crate::library::IdRemap::get).
+///
+/// Ghosts are dropped from the upcoming context and the manual queue. Returns
+/// `true` if anything changed; the common watcher rescan that did **not** shift
+/// ids maps every live id to itself, so this is a no-op (returns `false`) and the
+/// current track keeps playing from its open decoder untouched.
+///
+/// When ids *did* shift, the queue is reinstalled through
+/// [`set_source`](ServicePlayer::set_source), which rearms the deck: the current
+/// track re-opens (a brief gap) at its context position. Core's read-only `Player`
+/// exposes no in-place queue/engine remap, so a fully gapless swap is not possible
+/// from here; the no-op fast path keeps every unchanged rescan free of any
+/// disruption, which is the overwhelmingly common case.
+pub fn remap_queue<K: Sink, D: SeekableDecoder>(
+    player: &mut ServicePlayer<K, D>,
+    map: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    // Snapshot the live queue, then drop the borrow before mutating.
+    let (old_ctx, old_cur, old_upnext, seed): (Vec<u32>, Option<u32>, Vec<u32>, Option<u64>) = {
+        let seq = player.sequencer();
+        let snap = seq.snapshot(0);
+        (
+            seq.context().backing().clone(),
+            snap.cur,
+            snap.upnext,
+            snap.seed,
+        )
+    };
+
+    // Translate through the remap, dropping any id that no longer resolves.
+    let new_ctx: Vec<u32> = old_ctx.iter().filter_map(|&id| map(id)).collect();
+    let new_upnext: Vec<u32> = old_upnext.iter().filter_map(|&id| map(id)).collect();
+    let new_cur = old_cur.and_then(&map);
+
+    // Fast path: nothing moved (the common watcher rescan). Leave the deck and its
+    // open decoder entirely untouched so playback is never disrupted.
+    if new_ctx == old_ctx && new_upnext == old_upnext {
+        return false;
+    }
+
+    // The natural index the current track should sit at in the new context, so it
+    // stays current after the reinstall. If the current track itself became a ghost,
+    // resume at the first surviving track at or after where it was.
+    let start = match new_cur.and_then(|c| new_ctx.iter().position(|&x| x == c)) {
+        Some(i) => i,
+        None => {
+            let from = old_cur
+                .and_then(|c| old_ctx.iter().position(|&x| x == c))
+                .unwrap_or(0);
+            old_ctx[from..]
+                .iter()
+                .find_map(|&id| map(id))
+                .and_then(|c| new_ctx.iter().position(|&x| x == c))
+                .unwrap_or(0)
+        }
+    };
+
+    // Reinstall. `set_source` interprets `start` as a PLAY-ORDER position and keeps
+    // the shuffle seed, so when shuffled we first linearise (keeping the current
+    // track), install at the natural index, then re-shuffle anchored on it, that
+    // permutation would change with the context length regardless.
+    let was_shuffled = seed.is_some();
+    if was_shuffled {
+        player.set_shuffle(false, 0);
+    }
+    player.set_source(SliceContext::new(new_ctx), start);
+    if let Some(seed) = seed {
+        player.set_shuffle(true, seed);
+    }
+    // `set_source` keeps the OLD (now stale) Up-Next ids; rewrite them remapped.
+    player.clear_queue();
+    for id in new_upnext {
+        let _ = player.enqueue(id);
+    }
+    true
 }
 
 /// Per-track ReplayGain tag data, read by the loader off the pump thread and
@@ -768,6 +854,98 @@ mod tests {
         apply_command(&mut p, Command::PlayUpcoming(1), 0).unwrap();
         drive(&mut p, 3);
         assert_eq!(project_tick(&p, 1.0, false).now_playing_id, Some(11));
+    }
+
+    #[test]
+    fn remap_queue_rewrites_the_context_and_upnext_keeping_the_current_song() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 5);
+        apply_command(&mut p, Command::Enqueue(5), 0).unwrap(); // upnext [5]
+        assert_eq!(project_tick(&p, 1.0, false).now_playing_id, Some(0));
+        assert_eq!(project_queue(&p).context_ids, vec![1, 2]);
+        // A rebake shifted every id by +10 (v9 re-sort after an album insert).
+        let changed = remap_queue(&mut p, |id| Some(id + 10));
+        assert!(changed, "a shift must report a change");
+        drive(&mut p, 5);
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(10),
+            "the current track follows the song, not the stale id"
+        );
+        assert_eq!(
+            project_queue(&p).up_next_ids,
+            vec![15],
+            "the manual queue follows the song"
+        );
+        assert_eq!(
+            project_queue(&p).context_ids,
+            vec![11, 12],
+            "the upcoming context follows the song"
+        );
+    }
+
+    #[test]
+    fn remap_queue_is_a_noop_when_no_live_id_changes() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 4);
+        let pos = p.position_frames();
+        assert!(pos > 0, "the current track has progressed");
+        // The common watcher rescan: ids are unchanged, so the remap is identity.
+        let changed = remap_queue(&mut p, Some);
+        assert!(!changed, "an identity remap changes nothing");
+        assert_eq!(
+            p.position_frames(),
+            pos,
+            "the current decoder keeps playing (no rearm)"
+        );
+        assert_eq!(project_queue(&p).context_ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn remap_queue_drops_a_ghost_from_the_upcoming() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 5);
+        // Track 1's file vanished (it is now a ghost); 0 and 2 shift by +10.
+        let changed = remap_queue(&mut p, |id| (id != 1).then_some(id + 10));
+        assert!(changed);
+        drive(&mut p, 5);
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(10),
+            "the current track survives"
+        );
+        assert_eq!(
+            project_queue(&p).context_ids,
+            vec![12],
+            "the ghost is dropped from the upcoming context"
+        );
     }
 
     /// A 5-track context playing track 10 at source position 0 (cur = 10).

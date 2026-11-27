@@ -75,10 +75,10 @@ pub use soul_audio_playlist::{
     select_cover, slugify,
 };
 pub use soul_player_backend::{
-    BrowseAxis, Command, Cover, DiscSection, Event, IDENTITY_VERSION, Identity,
-    LoudnessAnalysisMode, Metadata, NoopPersister, PlayState, QueueState, RepeatMode,
+    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, IDENTITY_VERSION, IdRemap,
+    Identity, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState, QueueState, RepeatMode,
     ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, ScanStatePersister,
-    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness,
+    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef,
     TrackView, album_identity_key, album_tracklist, disc_track_key,
     is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
 };
@@ -166,9 +166,6 @@ fn merge_scoped_bytes(
     (roots, merged, store)
 }
 
-/// Deletions from one rescan: `(root, removed file paths)` for each root that lost
-/// files since its prior cache.
-type Deletions = Vec<(PathBuf, Vec<PathBuf>)>;
 /// Files one rescan walked past without importing: `(root, groups)` for each root
 /// that skipped any, counted per extension with the reason.
 type Skips = Vec<(PathBuf, Vec<SkippedGroup>)>;
@@ -182,8 +179,25 @@ type Skips = Vec<(PathBuf, Vec<SkippedGroup>)>;
 /// `(_, _, _)` at four call sites makes that ordering contract easy to get wrong.
 struct ScanReport {
     update: WatchUpdate,
-    removed: Deletions,
+    scan_events: Vec<RootScanEvents>,
     skipped: Skips,
+}
+
+/// The per-root reconciliation deltas a committed scan found against its prior
+/// cache, for the missing / moved / relinked notices. Built only for roots whose
+/// scan **committed** (its identity persisted), so a held-back root never reports
+/// a change its published library doesn't reflect.
+struct RootScanEvents {
+    /// The source root these deltas are for.
+    root: PathBuf,
+    /// Tracks whose files vanished and could not be matched to a new path (newly
+    /// ghosted) this scan; drives [`Event::TracksMissing`].
+    missing: usize,
+    /// Files that moved to a new path within the root (uid carried); drives
+    /// [`Event::TracksMoved`].
+    moved: usize,
+    /// Ghosts matched to a path again this scan; drives [`Event::TracksRelinked`].
+    relinked: usize,
 }
 /// Remote sources added so far: each authenticated server alongside its
 /// last-fetched per-root index blobs (see [`Inner::remotes`]).
@@ -458,6 +472,11 @@ pub struct WatchUpdate {
     pub views: Vec<TrackView>,
     /// Per-source status for the full configured set, in configured order.
     pub sources: Vec<SourceStatus>,
+    /// The [`IdRemap`] for this swap (old generation → new), `Some` when a rescan
+    /// renumbered ids. A UI folds it into any `TrackId`s it still holds (now-playing,
+    /// selection, routes) so they keep pointing at the same songs after the swap;
+    /// `None` for the first scan or when nothing was renumbered.
+    pub remap: Option<IdRemap>,
 }
 
 /// How hard the library scanner may work, the user-facing "indexing speed"
@@ -623,6 +642,12 @@ struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
     library: Mutex<Option<Arc<Library>>>,
+    /// The [`IdRemap`] from the most recent library swap (old generation → new),
+    /// or `None` when no swap has renumbered ids yet. Built in
+    /// [`set_library`](PlayerHandle::set_library) and read by
+    /// [`remap_ids`](PlayerHandle::remap_ids) so a UI can translate the ids it holds
+    /// across the swap; also carried on the swap's [`WatchUpdate`].
+    last_remap: Mutex<Option<IdRemap>>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// The configured sources (deduped, in order) with their enabled flags,
     /// including any that are currently disabled or unavailable, so a source is
@@ -845,6 +870,7 @@ impl PlayerHandle {
                 mode,
                 player: Mutex::new(None),
                 library: Mutex::new(None),
+                last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
                 last_sources: Mutex::new(Vec::new()),
@@ -916,18 +942,13 @@ impl PlayerHandle {
     fn rescan(&self) -> anyhow::Result<WatchUpdate> {
         let report = self.rescan_compute()?;
         let up = report.update;
-        // Warn about genuine deletions after the scan: each scanned (hence
-        // available) root reports files gone since its prior cache. An offline root
-        // was never scanned, so it contributes nothing (no mass-removal when a drive
-        // is unplugged). The live watcher emits these AFTER broadcasting the library
-        // refresh (see [`start_watching`]), so the deletion warning always lands
-        // once the list already reflects the removal.
-        for (root, gone) in &report.removed {
-            self.emit(Event::TracksRemoved {
-                root: root.clone(),
-                count: gone.len(),
-            });
-        }
+        // Surface this scan's reconciliation deltas (missing / moved / relinked),
+        // once per affected root. Each scanned (hence available) root reports against
+        // its prior cache; an offline root was never scanned, so a drive unplugged
+        // never mass-reports its tracks. The live watcher emits these AFTER
+        // broadcasting the library refresh (see [`start_watching`]), so a notice
+        // always lands once the list already reflects the change.
+        self.emit_scan_events(report.scan_events);
         self.emit_skips(report.skipped);
         // A user source change (set_sources / set_folders / toggle) funnels through
         // here; re-arm the live watcher over the new root set if it is running. The
@@ -959,6 +980,34 @@ impl PlayerHandle {
     fn emit_skips(&self, skipped: Skips) {
         for (root, groups) in skipped {
             self.emit(Event::TracksSkipped { root, groups });
+        }
+    }
+
+    /// Fan out one scan's reconciliation deltas as events, one per affected root:
+    /// moves first (informational: nothing is lost), then newly-missing files, then
+    /// relinks. Never emits a zero count. Shared by the synchronous rescan path and
+    /// the live watcher so both order the same way (after the library refresh).
+    fn emit_scan_events(&self, events: Vec<RootScanEvents>) {
+        for ev in events {
+            if ev.moved > 0 {
+                tracing::info!(root = ?ev.root, count = ev.moved, "tracks moved within a source");
+                self.emit(Event::TracksMoved {
+                    root: ev.root.clone(),
+                    count: ev.moved,
+                });
+            }
+            if ev.missing > 0 {
+                self.emit(Event::TracksMissing {
+                    root: ev.root.clone(),
+                    count: ev.missing,
+                });
+            }
+            if ev.relinked > 0 {
+                self.emit(Event::TracksRelinked {
+                    root: ev.root,
+                    count: ev.relinked,
+                });
+            }
         }
     }
 
@@ -1091,7 +1140,7 @@ impl PlayerHandle {
             // durably persisted (persist before publish) reach the published library.
             library: _,
             caches: _,
-            removed,
+            removed: _,
             skipped,
             bytes: _,
             roots: root_scans,
@@ -1111,8 +1160,12 @@ impl PlayerHandle {
                 update: WatchUpdate {
                     views: self.views(),
                     sources: self.sources(),
+                    // This stale scan is discarded (the authoritative rescan owns the
+                    // commit), so it neither renumbered the published library nor has
+                    // committed deltas to report.
+                    remap: None,
                 },
-                removed,
+                scan_events: Vec::new(),
                 skipped,
             });
         }
@@ -1137,11 +1190,23 @@ impl PlayerHandle {
         let mut committed_caches: Vec<ScanCache> = Vec::with_capacity(root_scans.len());
         let mut truncate_marks: Vec<(PathBuf, journal::Mark)> = Vec::new();
         let mut metadata_to_persist: Vec<(PathBuf, Metadata)> = Vec::new();
+        // The missing / moved / relinked deltas to surface, per committed root only:
+        // a held-back (persist-failed) root publishes its prior bytes, so reporting its
+        // scan's deltas would describe a change the live library doesn't carry.
+        let mut scan_events: Vec<RootScanEvents> = Vec::new();
         for rs in root_scans {
             match persister.persist_identity(&rs.root, rs.cache.identity()) {
                 Ok(()) => {
                     if !rs.journal_mark.is_empty() {
                         truncate_marks.push((rs.root.clone(), rs.journal_mark));
+                    }
+                    if !rs.ghosts.is_empty() || !rs.moves.is_empty() || !rs.relinked.is_empty() {
+                        scan_events.push(RootScanEvents {
+                            root: rs.root.clone(),
+                            missing: rs.ghosts.len(),
+                            moved: rs.moves.len(),
+                            relinked: rs.relinked.len(),
+                        });
                     }
                     metadata_to_persist.push((rs.root.clone(), rs.cache.metadata().clone()));
                     committed_caches.push(rs.cache);
@@ -1290,9 +1355,21 @@ impl PlayerHandle {
         // The library changed; (re)enqueue it for background loudness analysis so new tracks
         // get a loudness/DR value. No-op if no actor is running yet (single-flight when it is).
         self.start_library_analysis();
+        // The swap's id remap (built + stored by `set_library` above): carry it on the
+        // update so the UI can translate any `TrackId`s it still holds.
+        let remap = self
+            .inner
+            .last_remap
+            .lock()
+            .expect("last_remap mutex")
+            .clone();
         Ok(ScanReport {
-            update: WatchUpdate { views, sources },
-            removed,
+            update: WatchUpdate {
+                views,
+                sources,
+                remap,
+            },
+            scan_events,
             skipped,
         })
     }
@@ -1438,8 +1515,9 @@ impl PlayerHandle {
     /// Rescan the already-configured source set and return the refreshed
     /// [`WatchUpdate`], the public entry the app's deferred startup scan (and a
     /// manual Rescan) runs off the main thread. Same as the internal post-mutation
-    /// rescan but without changing the configured set. Emits `TracksRemoved` for any
-    /// deletions and re-arms the watcher if it is running.
+    /// rescan but without changing the configured set. Emits the missing / moved /
+    /// relinked notices for any reconciled changes and re-arms the watcher if it is
+    /// running.
     pub fn rescan_sources(&self) -> anyhow::Result<WatchUpdate> {
         self.rescan()
     }
@@ -1998,7 +2076,7 @@ impl PlayerHandle {
 
     /// Fan one event out to every current subscriber, the host's own path to the
     /// same fan-out the actor's forwarder uses, for events the host originates
-    /// (e.g. a rescan's [`Event::TracksRemoved`] deletion warning) rather than the
+    /// (e.g. a rescan's [`Event::TracksMissing`] notice) rather than the
     /// playing actor. Holds only the subscribers lock, briefly.
     fn emit(&self, ev: Event) {
         fan_out(&self.inner.subscribers, ev);
@@ -2086,12 +2164,7 @@ impl PlayerHandle {
             // already reflects the removal when the "N removed" notice arrives.
             if let Ok(report) = result {
                 handle.broadcast_watch(report.update);
-                for (root, gone) in report.removed {
-                    handle.emit(Event::TracksRemoved {
-                        root,
-                        count: gone.len(),
-                    });
-                }
+                handle.emit_scan_events(report.scan_events);
                 handle.emit_skips(report.skipped);
             }
         }) {
@@ -2309,6 +2382,25 @@ impl PlayerHandle {
         }
     }
 
+    /// Translate a set of `TrackId`s the UI still holds (now-playing, selection,
+    /// routes) across the most recent library swap, through its [`IdRemap`]. Returns
+    /// the `old -> new` id for each input that still resolves to a live track;
+    /// inputs that are unchanged, that mapped to a ghost, or that predate any swap
+    /// are omitted (the caller keeps whatever it had). Taken under a single lock, so
+    /// translating a whole held set is one critical section. The same remap rides on
+    /// the swap's [`WatchUpdate::remap`] for a caller that needs ghost-vs-unchanged
+    /// precision (a `None` there means the track is gone).
+    #[must_use]
+    pub fn remap_ids(&self, ids: &[u32]) -> HashMap<u32, u32> {
+        let guard = self.inner.last_remap.lock().expect("last_remap mutex");
+        let Some(remap) = guard.as_ref() else {
+            return HashMap::new();
+        };
+        ids.iter()
+            .filter_map(|&id| remap.get(id).filter(|&new| new != id).map(|new| (id, new)))
+            .collect()
+    }
+
     /// If `SOUL_PLAYER_FOLDER` is set, load it as the watched source set, the
     /// shared launch harness for both heads. Uses `set_folders`, not
     /// `open_folder`, so the library populates WITHOUT autoplaying (an app
@@ -2337,17 +2429,42 @@ impl PlayerHandle {
     /// [`add_remote_source_with_tokens`](Self::add_remote_source_with_tokens)'s
     /// doc comment).
     fn set_library(&self, lib: Arc<Library>) {
-        {
-            *self.inner.library.lock().expect("library mutex") = Some(Arc::clone(&lib));
-        }
+        // Capture the generation being replaced so a swap can be remapped: every
+        // volatile `TrackId` the old library minted maps, through its stable
+        // `TrackRef`, to the new library's id for the same song (see [`IdRemap`]).
+        let prev = {
+            let mut guard = self.inner.library.lock().expect("library mutex");
+            guard.replace(Arc::clone(&lib))
+        };
         *self
             .inner
             .remote_library
             .lock()
             .expect("remote_library mutex") = None;
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
-            actor.set_library(lib);
+            let ts: Arc<dyn TrackSource> = lib.clone();
+            actor.set_library(ts);
         }
+        // Build the remap for this swap and store it for `remap_ids` / the WatchUpdate.
+        // There is nothing to remap on the very first load (no `prev`).
+        let remap = prev.map(|prev| IdRemap::new(prev, Arc::clone(&lib)));
+        // Rewrite the live play queue / now-playing / preloads through it, but only
+        // when there is actually a queue to fix: a running actor (real playback) or a
+        // recording test handle. Sending it otherwise would spin up the actor just to
+        // remap an empty queue.
+        if let Some(remap) = remap.clone() {
+            let has_queue = self.inner.player.lock().expect("player mutex").is_some()
+                || self
+                    .inner
+                    .recorder
+                    .lock()
+                    .expect("recorder mutex")
+                    .is_some();
+            if has_queue {
+                self.send(Command::RemapIds(remap));
+            }
+        }
+        *self.inner.last_remap.lock().expect("last_remap mutex") = remap;
     }
 
     /// Swap in a remote-aware aggregate: like [`set_library`](Self::set_library)
@@ -3940,13 +4057,16 @@ mod tests {
         std::fs::write(aroot.join("a2.wav"), wav(48_000, 96_000)).unwrap();
         let affected: std::collections::HashSet<PathBuf> = std::iter::once(aroot.clone()).collect();
         let report = h.rescan_scoped(&affected).expect("scoped rescan");
-        let (scoped, removed) = (report.update, report.removed);
+        let (scoped, scan_events) = (report.update, report.scan_events);
         assert_eq!(
             scoped.views.len(),
             4,
             "A's new a2 folds in AND B's two tracks are kept (reused, not dropped)"
         );
-        assert!(removed.is_empty(), "nothing deleted");
+        assert!(
+            scan_events.is_empty(),
+            "nothing deleted, moved, or relinked"
+        );
         // Per-source counts match a full rescan of the same trees.
         let full = PlayerHandle::offline();
         let up_full = full.set_folders(&[aroot.clone(), broot.clone()]).unwrap();
@@ -4074,8 +4194,22 @@ mod tests {
         );
     }
 
+    /// Collect every `(root, count)` for one `Event` variant from the capture.
+    fn events_of(
+        events: &Arc<Mutex<Vec<Event>>>,
+        pick: impl Fn(&Event) -> Option<(PathBuf, usize)>,
+    ) -> Vec<(PathBuf, usize)> {
+        events
+            .lock()
+            .expect("ev mutex")
+            .iter()
+            .filter_map(pick)
+            .collect()
+    }
+
     #[test]
-    fn rescan_warns_about_deleted_tracks_on_an_available_root() {
+    #[allow(non_snake_case, reason = "the test name mirrors the Event variant")]
+    fn a_delete_emits_TracksMissing() {
         let a = folder_with("warn_del", &["a.wav", "b.wav"]);
         let aroot = a.path().to_path_buf();
         let h = PlayerHandle::offline();
@@ -4085,33 +4219,158 @@ mod tests {
             h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
         }
 
-        // A cold first scan caches both files and warns about nothing.
+        // A cold first scan caches both files and reports nothing missing.
         h.set_sources(&[(aroot.clone(), true)]).unwrap();
         assert!(
             events
                 .lock()
                 .expect("ev mutex")
                 .iter()
-                .all(|e| !matches!(e, Event::TracksRemoved { .. })),
-            "a cold first scan (no prior cache) warns about no deletions"
+                .all(|e| !matches!(e, Event::TracksMissing { .. })),
+            "a cold first scan (no prior cache) reports nothing missing"
         );
 
-        // Delete one file, rescan warm → exactly one TracksRemoved for the root.
+        // Delete one file, rescan warm → exactly one TracksMissing for the root.
         std::fs::remove_file(a.path().join("a.wav")).unwrap();
         h.set_sources(&[(aroot.clone(), true)]).unwrap();
-        let removals: Vec<(PathBuf, usize)> = events
-            .lock()
-            .expect("ev mutex")
+        let missing = events_of(&events, |e| match e {
+            Event::TracksMissing { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            missing,
+            vec![(aroot, 1)],
+            "exactly one missing-files notice, carrying the right root and count"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case, reason = "the test name mirrors the Event variant")]
+    fn a_rename_emits_TracksMoved_not_TracksMissing() {
+        let a = folder_with("warn_move", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        // Rename a file in place: same content, new path → a MOVE (uid carried), not
+        // a deletion. The scan matches it by content and keeps its uid.
+        std::fs::rename(a.path().join("a.wav"), a.path().join("renamed.wav")).unwrap();
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        let moved = events_of(&events, |e| match e {
+            Event::TracksMoved { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            moved,
+            vec![(aroot, 1)],
+            "the rename is reported as one move"
+        );
+        assert!(
+            events
+                .lock()
+                .expect("ev mutex")
+                .iter()
+                .all(|e| !matches!(e, Event::TracksMissing { .. })),
+            "a rename must NOT report the file as missing"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case, reason = "the test name mirrors the Event variant")]
+    fn a_restore_emits_TracksRelinked() {
+        let a = folder_with("warn_relink", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let bytes = std::fs::read(a.path().join("a.wav")).unwrap();
+        let h = PlayerHandle::offline();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        // Scan, delete a.wav (it ghosts), scan again.
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        std::fs::remove_file(a.path().join("a.wav")).unwrap();
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        // Restore the SAME file (same content) and rescan → the ghost is relinked.
+        std::fs::write(a.path().join("a.wav"), &bytes).unwrap();
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        let relinked = events_of(&events, |e| match e {
+            Event::TracksRelinked { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            relinked,
+            vec![(aroot, 1)],
+            "the restored file relinks its ghost"
+        );
+    }
+
+    /// Scan `root`, note the single track, then add a file that sorts before it so
+    /// the next scan renumbers its id; returns `(handle, old_id, new_id)` for the
+    /// SAME track (matched by its stable uid across the two bakes).
+    fn renumbered_single_track(h: &PlayerHandle, root: &Path) -> (u32, u32) {
+        std::fs::write(root.join("m.wav"), wav(48_000, 48_000)).unwrap();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap();
+        let before = h.views();
+        assert_eq!(before.len(), 1, "one track to start");
+        let (old_id, old_uid) = (before[0].id, before[0].uid.expect("a stable uid"));
+        // A file that sorts before "m.wav" renumbers m's volatile id.
+        std::fs::write(root.join("a.wav"), wav(48_000, 24_000)).unwrap();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap();
+        let new_id = h
+            .views()
             .iter()
-            .filter_map(|e| match e {
-                Event::TracksRemoved { root, count } => Some((root.clone(), *count)),
+            .find(|v| v.uid == Some(old_uid))
+            .expect("m is still present")
+            .id;
+        assert_ne!(new_id, old_id, "the insert must renumber m");
+        (old_id, new_id)
+    }
+
+    #[test]
+    fn a_library_swap_sends_a_remap_that_follows_the_song() {
+        let dir = tempfile::Builder::new()
+            .prefix("remap_wire")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        // A recording handle captures the commands the swap sends (no live actor).
+        let h = PlayerHandle::recording();
+        let (old_id, new_id) = renumbered_single_track(&h, &root);
+        let remap = h
+            .recorded_commands()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::RemapIds(r) => Some(r),
                 _ => None,
             })
-            .collect();
+            .expect("the swap sent a RemapIds command");
         assert_eq!(
-            removals,
-            vec![(aroot, 1)],
-            "exactly one deletion warning, carrying the right root and count"
+            remap.get(old_id),
+            Some(new_id),
+            "the remap follows the song, not the stale id"
+        );
+    }
+
+    #[test]
+    fn remap_ids_translates_held_ids_across_a_swap() {
+        let dir = tempfile::Builder::new()
+            .prefix("remap_ids")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let (old_id, new_id) = renumbered_single_track(&h, &root);
+        let map = h.remap_ids(&[old_id]);
+        assert_eq!(
+            map.get(&old_id),
+            Some(&new_id),
+            "remap_ids translates a held id to the new one for the same song"
         );
     }
 

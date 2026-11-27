@@ -30,10 +30,11 @@ use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, el, ro
 // Cargo.toml), enables CJK text segmentation. Not called directly.
 use parley_engine as _;
 use soul_player_host::{
-    Band, BandKind, BrowseAxis, Command, DspUnit, EqUnit, Event, FREQ_MAX, FREQ_MIN, GAIN_LIMIT_DB,
-    IndexingMode, LoudnessAnalysisMode, MAX_BANDS, PlayState, PlayerHandle, Q_MAX, Q_MIN,
-    RepeatMode, ReplayGainMode, SPECTRUM_COLS, ScanProgress, SignalPath, SkippedGroup, SourceCodec,
-    SourceFormat, SourceKind, SourceStatus, TrackLoudness, TrackView, WatchUpdate, default_bands,
+    AlbumUidRef, Band, BandKind, BrowseAxis, Command, DspUnit, EqUnit, Event, FREQ_MAX, FREQ_MIN,
+    GAIN_LIMIT_DB, IndexingMode, LoudnessAnalysisMode, MAX_BANDS, PlayState, PlayerHandle, Q_MAX,
+    Q_MIN, RepeatMode, ReplayGainMode, SPECTRUM_COLS, ScanProgress, SignalPath, SkippedGroup,
+    SourceCodec, SourceFormat, SourceKind, SourceStatus, TrackLoudness, TrackView, WatchUpdate,
+    default_bands,
     organize::{self, Strategy},
     remote::{KeyringStore, TokenStore},
 };
@@ -155,6 +156,11 @@ pub(crate) enum Route {
 pub(crate) struct AlbumRef {
     pub key: u32,
     pub name: String,
+    /// The album's durable [`AlbumUidRef`] (`source_uid` + stable `album_uid`), when
+    /// known. [`views::albums::resolve_album`] resolves by this FIRST, so an open
+    /// album page survives a rescan that renumbered the volatile `key`; it falls
+    /// back to `key`/`name` when absent (an ephemeral source, or a pre-v9 route).
+    pub album: Option<AlbumUidRef>,
 }
 
 #[cfg(test)]
@@ -165,6 +171,7 @@ impl AlbumRef {
         Self {
             key: 0,
             name: name.to_string(),
+            album: None,
         }
     }
 }
@@ -693,11 +700,16 @@ struct State {
     /// closed by an outside press/Escape (`El::modal`) or the popover's own
     /// "Open sources settings" action. Ephemeral; mirrors `signal_path_open`.
     remote_health_open: bool,
-    /// A transient "N tracks removed from <folder>" warning for the Sources page,
-    /// set from the host's [`Event::TracksRemoved`] when a rescan finds deletions
-    /// (`(root, count)`). Cleared on the next Sources refresh ([`apply_watch`]) so
-    /// it reads as a notice about the *last* scan, not a permanent banner.
-    removal_notice: Option<(PathBuf, usize)>,
+    /// A transient "N files missing" notice for the Sources page, set from the
+    /// host's [`Event::TracksMissing`] when a rescan finds files that vanished
+    /// (`(root, count)`; `root` is kept for the Task 9 "Review" action). Cleared on
+    /// the next Sources refresh ([`apply_watch`]) so it reads as a notice about the
+    /// *last* scan, not a permanent banner.
+    missing_notice: Option<(PathBuf, usize)>,
+    /// A transient "N missing files found again" notice, set from the host's
+    /// [`Event::TracksRelinked`] when a rescan matched ghosts back to a path.
+    /// Same last-scan lifecycle as [`missing_notice`](Self::missing_notice).
+    found_again_notice: Option<(PathBuf, usize)>,
     /// What the most recent scan passed over, for the Sources page: the source
     /// root and the per-extension groups with their reason, from the host's
     /// [`Event::TracksSkipped`]. `None` when the last scan imported everything it
@@ -1126,7 +1138,8 @@ impl State {
             sources,
             remote_health_refreshing: false,
             remote_health_open: false,
-            removal_notice: None,
+            missing_notice: None,
+            found_again_notice: None,
             skip_notice: None,
             source_limit_notice: false,
             playback_notice: None,
@@ -1778,10 +1791,21 @@ impl State {
             Event::TrackLoudnessAnalyzed { .. } => {
                 self.loudness_dirty = true;
             }
-            // A rescan found deletions under an available source, stash the warning
-            // for the Sources page (cleared on the next refresh by `apply_watch`).
-            Event::TracksRemoved { root, count } => {
-                self.removal_notice = Some((root.clone(), *count));
+            // A rescan found files that vanished under an available source: stash the
+            // missing-files notice for the Sources page (cleared on the next refresh
+            // by `apply_watch`). The uids are kept as ghosts, so no user data is lost.
+            Event::TracksMissing { root, count } => {
+                self.missing_notice = Some((root.clone(), *count));
+            }
+            // A rescan matched files that had gone missing back to a path: a
+            // reassuring "found again" notice, same last-scan lifecycle.
+            Event::TracksRelinked { root, count } => {
+                self.found_again_notice = Some((root.clone(), *count));
+            }
+            // Files moved within a source (a rename / reorganise), uids carried, so
+            // nothing is lost. Informational only: logged, no user-facing notice.
+            Event::TracksMoved { root, count } => {
+                tracing::info!(?root, count, "tracks moved within a source");
             }
             // A rescan walked past files it could not import. Same lifecycle as the
             // deletion warning: a notice about THIS scan, cleared by the next one.
@@ -1811,6 +1835,21 @@ impl State {
     }
 }
 
+/// Fold a library swap's id remap into every `TrackId` the UI still holds, so they
+/// keep pointing at the SAME songs after a rescan renumbered ids (v9 sorts ids by
+/// artist/album, so inserting one album shifts every later id). `map` is the swap's
+/// [`soul_player_host::IdRemap`] lookup (`old -> Some(new)`, or `None` when the
+/// track is gone). The now-playing panel reads `now_playing_id` to render the
+/// current track between the swap and the next `Tick`; without this it would show
+/// whatever now sits at the stale id. The OS-media trackers follow so no stale
+/// "now playing" toast fires. A ghost (gone) clears to `None`; the next `Tick`
+/// confirms whatever the actor is actually playing.
+pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
+    s.now_playing_id = s.now_playing_id.and_then(&map);
+    s.media_last_id = s.media_last_id.and_then(&map);
+    s.notify_last_id = s.notify_last_id.and_then(&map);
+}
+
 /// Fold a `WatchUpdate` (from add/remove/set-folders) into UI state: refresh the
 /// library + Sources list. Playback is deliberately left untouched, managing
 /// what's watched is separate from what's playing (the host's own contract).
@@ -1821,10 +1860,17 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     // Tracks list while the sort pill stays highlighted.
     reapply_sort(s);
     s.sources = up.sources;
-    // Clear any stale deletion warning; this scan's own `TracksRemoved` event (if
-    // any) is applied right after and re-sets it, so the notice always reflects the
-    // most recent scan rather than lingering.
-    s.removal_notice = None;
+    // A rescan that renumbered ids (an inserted album shifts every later id):
+    // translate the TrackIds the UI still holds (now-playing, OS-media trackers) so
+    // they keep pointing at the same songs against the fresh library.
+    if let Some(remap) = up.remap.as_ref() {
+        remap_held_ids(s, |id| remap.get(id));
+    }
+    // Clear any stale missing / found-again notices; this scan's own
+    // `TracksMissing` / `TracksRelinked` events (if any) are applied right after and
+    // re-set them, so a notice always reflects the most recent scan.
+    s.missing_notice = None;
+    s.found_again_notice = None;
     // Same for the skip notice: this scan's own `TracksSkipped` (if any) lands
     // right after and re-sets it, so a format fixed since the last scan stops
     // being reported rather than lingering forever.
@@ -5296,6 +5342,7 @@ fn scene_album_detail(s: &mut State) {
         t.album.as_deref().map(|n| AlbumRef {
             key: t.album_key,
             name: n.to_string(),
+            album: t.album_ref,
         })
     });
     s.now_playing_id = s.library.first().map(|t| t.id);
@@ -5493,11 +5540,13 @@ fn scene_artwork_crop(s: &mut State) {
                 .map(|n| AlbumRef {
                     key: t.album_key,
                     name: n.to_string(),
+                    album: t.album_ref,
                 })
         })
         .unwrap_or_else(|| AlbumRef {
             key: 0,
             name: "Album".to_string(),
+            album: None,
         });
     let album = views::albums::resolve_album(&s.grouped_albums(), &open)
         .map(|a| a.identity.clone())
@@ -5541,11 +5590,13 @@ fn scene_artwork_edit(s: &mut State) {
                 .map(|n| AlbumRef {
                     key: t.album_key,
                     name: n.to_string(),
+                    album: t.album_ref,
                 })
         })
         .unwrap_or_else(|| AlbumRef {
             key: 0,
             name: "Album".to_string(),
+            album: None,
         });
     let album = views::albums::resolve_album(&s.grouped_albums(), &open)
         .map(|a| a.identity.clone())
@@ -9100,8 +9151,8 @@ mod tests {
         );
     }
 
-    /// A Sources refresh clears any stale deletion warning (the next scan's own
-    /// `TracksRemoved`, applied right after, re-sets it if there were deletions).
+    /// A Sources refresh clears any stale missing-files notice (the next scan's own
+    /// `TracksMissing`, applied right after, re-sets it if files vanished).
     /// e2e: a playlist track GREYS OUT ("unavailable", not playable) when its
     /// source is disabled mid-session, stays in the playlist, and becomes
     /// playable again when the source is re-enabled, the universal
@@ -9239,14 +9290,43 @@ mod tests {
     }
 
     #[test]
-    fn apply_watch_clears_the_removal_notice() {
+    fn apply_watch_clears_the_missing_notices() {
         let mut s = populated_state();
-        s.removal_notice = Some((PathBuf::from("/music/live"), 3));
+        s.missing_notice = Some((PathBuf::from("/music/live"), 3));
+        s.found_again_notice = Some((PathBuf::from("/music/live"), 1));
         apply_watch(&mut s, WatchUpdate::default());
         assert_eq!(
-            s.removal_notice, None,
-            "a Sources refresh clears the stale deletion warning"
+            s.missing_notice, None,
+            "a Sources refresh clears the stale missing-files notice"
         );
+        assert_eq!(s.found_again_notice, None, "and the found-again notice");
+    }
+
+    #[test]
+    fn a_watch_update_remaps_the_now_playing_id() {
+        // The app has no persistent track *selection*; the held TrackIds that must
+        // survive a swap are the now-playing id and the OS-media trackers.
+        let mut s = populated_state();
+        s.now_playing_id = Some(5);
+        s.media_last_id = Some(5);
+        s.notify_last_id = Some(5);
+        // A rebake shifted id 5 -> 42 (and would drop 7 as a ghost).
+        remap_held_ids(&mut s, |id| match id {
+            5 => Some(42),
+            7 => None,
+            other => Some(other),
+        });
+        assert_eq!(
+            s.now_playing_id,
+            Some(42),
+            "now-playing follows the song across the swap, not the stale id"
+        );
+        assert_eq!(
+            s.media_last_id,
+            Some(42),
+            "the media-session tracker follows too"
+        );
+        assert_eq!(s.notify_last_id, Some(42), "and the toast tracker");
     }
 
     #[test]
@@ -9261,12 +9341,10 @@ mod tests {
         );
     }
 
-    /// The deletion warning renders in Settings → Music Data when set (with the
-    /// count + folder name), and is absent when there were no deletions.
+    /// The missing-files notice renders in Settings → Music Data when set (with the
+    /// count), and is absent when nothing is missing.
     #[test]
-    fn removal_notice_renders_in_the_sources_page() {
-        // This asserts English UI text, so it holds the locale lock.
-        let _locale = config::use_test_locale("en");
+    fn missing_notice_renders_in_the_sources_page() {
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -9274,7 +9352,7 @@ mod tests {
         let mut s = populated_state();
         s.route = Route::Settings;
         s.settings_tab = SettingsTab::MusicData;
-        s.removal_notice = Some((PathBuf::from("/music/Concerts"), 2));
+        s.missing_notice = Some((PathBuf::from("/music/Concerts"), 2));
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         // The settings page carries a scrollbar whose live-bound layout needs a waker
         // to settle before the scrolled content is laid out for `find`.
@@ -9282,34 +9360,33 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
-        // Assert on the folder name + count, NOT the full phrase: other tests mutate
-        // the process-global i18n locale in parallel, so the notice may render in any
-        // language, but "Concerts" and "2" appear in every translation. (Also proves
-        // it renders: `find` returns the notice element's own text.)
+        // Assert on the COUNT only: other tests mutate the process-global i18n locale
+        // in parallel, so the notice may render in any language, but "2" is in every
+        // translation. (Also proves it renders: `find` returns the element's text.)
         let notice = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("removal-notice"))
+            .find(|e| e.key.as_deref() == Some("missing-notice"))
             .and_then(|e| e.text)
-            .expect("the deletion warning renders when set");
+            .expect("the missing-files notice renders when set");
         assert!(
-            notice.contains("Concerts") && notice.contains('2'),
-            "the notice names the folder and the count (any locale): {notice:?}"
+            notice.contains('2'),
+            "the notice carries the count (any locale): {notice:?}"
         );
 
-        // Absent when there were no deletions.
+        // Absent when nothing is missing.
         let mut s2 = populated_state();
         s2.route = Route::Settings;
         s2.settings_tab = SettingsTab::MusicData;
-        s2.removal_notice = None;
+        s2.missing_notice = None;
         let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
         rt2.set_live_waker(std::sync::Arc::new(|| {}));
         rt2.frame(0.0);
         rt2.settle_all();
         rt2.frame(0.0);
         assert!(
-            rt2.find("removal-notice").is_none(),
-            "no warning when there were no deletions"
+            rt2.find("missing-notice").is_none(),
+            "no notice when nothing is missing"
         );
     }
 
@@ -9393,7 +9470,7 @@ mod tests {
     /// into the view, which the formatter's own unit test cannot show.
     #[test]
     fn skip_notice_renders_in_the_sources_page() {
-        // Same locale discipline as `removal_notice_renders_in_the_sources_page`.
+        // Same locale discipline as `missing_notice_renders_in_the_sources_page`.
         let _guard = config::use_test_config_dir();
         let env = Env {
             system_dark: true,
@@ -14082,6 +14159,7 @@ mod tests {
                 },
                 online_remote_status("http://127.0.0.1:8080"),
             ],
+            remap: None,
         };
         apply_watch(&mut s, up);
 
@@ -15174,6 +15252,7 @@ mod tests {
             Some(AlbumRef {
                 key: crate::views::albums::test_album_key(Some("Cello Suites")),
                 name: "Cello Suites".into(),
+                album: None,
             }),
             "the card opens the album by identity, with its title as the fallback"
         );
@@ -17019,6 +17098,7 @@ mod tests {
                     tv_loud(4, Some((9.0, -14.0))),
                 ],
                 sources: Vec::new(),
+                remap: None,
             },
         );
 
@@ -17052,6 +17132,7 @@ mod tests {
             WatchUpdate {
                 views: vec![tv_loud(1, None), tv_loud(2, None)],
                 sources: Vec::new(),
+                remap: None,
             },
         );
 
@@ -17669,6 +17750,7 @@ mod tests {
         s.open_album = Some(AlbumRef {
             key: 7,
             name: "Box".into(),
+            album: None,
         });
         let env = Env {
             system_dark: true,
@@ -17731,6 +17813,7 @@ mod tests {
         s.open_album = Some(AlbumRef {
             key: 3,
             name: "One".into(),
+            album: None,
         });
         let env = Env {
             system_dark: true,

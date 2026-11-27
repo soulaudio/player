@@ -541,6 +541,7 @@ fn now_playing_row(s: &State, now: Option<&TrackView>, p: &Palette, scale: f32) 
     let album = track.album.as_deref().map(|n| crate::AlbumRef {
         key: track.album_key,
         name: n.to_string(),
+        album: track.album_ref,
     });
     let title_el = text(title).font(type_::TITLE).color(p.fg).truncate();
     // A local track (the overwhelming default) keeps the plain title text

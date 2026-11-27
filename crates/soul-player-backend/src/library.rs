@@ -156,12 +156,19 @@ impl ScanStatePersister for NoopPersister {
 /// An empty baked `.soulidx` blob (a source with no tracks). The host publishes a
 /// root empty when its scan cannot be durably persisted and it has no previously
 /// published bytes to fall back on, rather than publishing uids that were never
-/// written to disk.
+/// written to disk. This runs in that recovery path, so it must not add a second
+/// fault: an (effectively impossible) empty-bake failure logs and falls back to an
+/// empty byte blob, which the lenient [`IndexReader`] reads as a zero-track catalog
+/// just the same.
 #[must_use]
 pub fn empty_index_blob() -> IndexBlob {
-    soul_audio_index::build::write_index(&soul_audio_index::build::CatalogInput::default())
-        .expect("empty bake")
-        .into()
+    match soul_audio_index::build::write_index(&soul_audio_index::build::CatalogInput::default()) {
+        Ok(bytes) => bytes.into(),
+        Err(e) => {
+            tracing::error!("empty bake failed ({e:?}); falling back to an empty index blob");
+            IndexBlob::from(Vec::new())
+        }
+    }
 }
 
 /// The result of [`Library::locate`]: which source a track belongs to and its

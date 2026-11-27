@@ -451,18 +451,35 @@ fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
     }
 }
 
-/// Write `bytes` to `path` **durably**: write a sibling temp file, `fsync` it,
-/// atomically rename it over the target, then reopen the target and `fsync` it (on
-/// unix also `fsync` the parent directory so the rename's directory entry survives
-/// a crash). Stronger than [`atomic_write`], which only guarantees a reader never
-/// sees a torn file: a crash right after a rename can still drop the new contents
-/// that are still in the OS write-back cache. The durable variant is for the one
-/// piece of state that must never be lost once something that depends on it has
-/// happened, the per-root library [`Identity`]: a bake carrying freshly minted uids
-/// is published only after its identity is durably here, so a lost write would let
-/// the next scan re-mint and reuse those uids. The temp is removed on any failure.
-/// The caller ensures the parent dir exists.
+/// Write `bytes` to `path` **durably**: write a sibling temp file, `fsync` it, then
+/// atomically rename it over the target and run the post-rename durability barrier
+/// ([`fsync_target_and_parent`]). Stronger than [`atomic_write`], which only
+/// guarantees a reader never sees a torn file: a crash right after the rename can
+/// still drop the new contents, or the rename's directory entry, from the OS
+/// write-back cache. This is for the one piece of state that must never be lost
+/// once something depending on it has happened, the per-root library [`Identity`]:
+/// a bake carrying freshly minted uids is published only after
+/// [`persist_identity`](FileScanState::persist_identity) returns `Ok`. So **every**
+/// durability step's error is propagated, including the barrier's: a failed barrier
+/// fails the write, and the host then holds the bake rather than hand out uids whose
+/// identity may not survive a crash (which would let the next scan re-mint and
+/// reuse them in the SAME namespace, a true uid reuse, not the safe fresh-namespace
+/// reset). On unix the barrier fsyncs the parent directory so the rename's directory
+/// entry is durable; on Windows there is no portable directory fsync, so the
+/// rename's durability rests on NTFS write ordering and the barrier re-fsyncs the
+/// file. The temp is removed on any failure. The caller ensures the parent dir
+/// exists.
 pub fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    durable_write_barriered(path, bytes, fsync_target_and_parent)
+}
+
+/// [`durable_write`] with the post-rename durability barrier injected, so a test can
+/// make the barrier fail and assert its error is propagated (never swallowed).
+fn durable_write_barriered(
+    path: &Path,
+    bytes: &[u8],
+    barrier: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -481,17 +498,26 @@ pub fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // Reopen the renamed target and fsync it (some platforms want the file synced
-    // after the rename, not only before), then fsync the parent dir on unix so the
-    // rename itself is durable.
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.sync_all();
-    }
+    // The rename's directory entry (and, belt-and-braces, the file) is not durable
+    // until the barrier returns. Its error is PROPAGATED, not swallowed: a failed
+    // barrier means the write may not survive a crash, so the caller must treat the
+    // identity as unpersisted and hold the bake.
+    barrier(path)
+}
+
+/// The post-rename durability barrier: re-fsync the renamed target, and on unix
+/// fsync the parent directory so the rename's directory entry is durable. The file
+/// is reopened with write access so `FlushFileBuffers` is permitted on Windows (a
+/// read-only handle refuses it). Windows has no portable directory fsync, so the
+/// rename's durability there rests on NTFS write ordering.
+fn fsync_target_and_parent(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
     #[cfg(unix)]
-    if let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -1457,6 +1483,11 @@ pub struct FileScanState {
     /// identity is not rewritten on every scan (kept in memory; a fresh process
     /// re-persists once).
     persisted: std::sync::Mutex<HashMap<PathBuf, u64>>,
+    /// Serializes the `roots.toml` read-modify-write so two concurrent rescans
+    /// (which the host already allows) can never lost-update, clobbering a healthy
+    /// root's entry and losing its warm state + `(source_uid, uid)` refs to a pure
+    /// race.
+    roots_lock: std::sync::Mutex<()>,
 }
 
 impl FileScanState {
@@ -1479,6 +1510,7 @@ impl FileScanState {
         Self {
             base,
             persisted: std::sync::Mutex::new(HashMap::new()),
+            roots_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -1498,8 +1530,11 @@ impl FileScanState {
         self.scan_dir().join(format!("{key}.metadata"))
     }
 
-    /// Record (or refresh) `root`'s `roots.toml` entry, best-effort.
+    /// Record (or refresh) `root`'s `roots.toml` entry, best-effort. The whole
+    /// read-modify-write is serialized by [`roots_lock`](Self::roots_lock) so a
+    /// concurrent rescan's update is never lost.
     fn upsert_root(&self, root: &Path, key: &str, source_uid: u64) {
+        let _guard = self.roots_lock.lock().expect("roots lock");
         let mut map = read_roots(&self.roots_toml());
         map.insert(
             root.to_string_lossy().into_owned(),
@@ -1511,8 +1546,11 @@ impl FileScanState {
         write_roots(&self.roots_toml(), &map);
     }
 
-    /// Drop `root`'s `roots.toml` entry (de-configured / retired), best-effort.
+    /// Drop `root`'s `roots.toml` entry (de-configured / retired), best-effort. The
+    /// read-modify-write is serialized by [`roots_lock`](Self::roots_lock) (same
+    /// reason as [`upsert_root`](Self::upsert_root)).
     fn remove_root(&self, root: &Path) {
+        let _guard = self.roots_lock.lock().expect("roots lock");
         let path = self.roots_toml();
         let mut map = read_roots(&path);
         if map.remove(&root.to_string_lossy().into_owned()).is_some() {
@@ -2749,6 +2787,47 @@ mod tests {
     }
 
     #[test]
+    fn durable_write_propagates_a_barrier_failure() {
+        // The post-rename durability barrier's error must FAIL the write (never be
+        // swallowed): that is what makes persist_identity fail so the host holds the
+        // bake rather than publish uids whose identity may not survive a crash.
+        let dir = TmpDir::new();
+        let f = dir.path().join("x.identity");
+        let err =
+            durable_write_barriered(&f, b"v1", |_| Err(std::io::Error::other("barrier failed")))
+                .unwrap_err();
+        assert_eq!(err.to_string(), "barrier failed");
+    }
+
+    #[test]
+    fn concurrent_upserts_of_different_roots_do_not_lose_updates() {
+        // Two rescans updating roots.toml at once must not lost-update: without a
+        // lock across the read-modify-write, one thread's entries are clobbered.
+        let cfg = TmpDir::new();
+        let st = std::sync::Arc::new(FileScanState::at(cfg.path()));
+        let spawn = |st: std::sync::Arc<FileScanState>, tag: char| {
+            std::thread::spawn(move || {
+                for i in 0..100u64 {
+                    st.upsert_root(
+                        &PathBuf::from(format!("E:/{tag}/{i}")),
+                        &format!("{tag}{i:04x}"),
+                        i,
+                    );
+                }
+            })
+        };
+        let a = spawn(std::sync::Arc::clone(&st), 'a');
+        let b = spawn(std::sync::Arc::clone(&st), 'b');
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(
+            read_roots(&st.roots_toml()).len(),
+            200,
+            "no roots.toml entry lost to a concurrent read-modify-write"
+        );
+    }
+
+    #[test]
     fn identity_and_metadata_persist_and_reload_per_root() {
         let cfg = TmpDir::new();
         let root = Path::new("E:/lib/a");
@@ -2871,6 +2950,8 @@ mod tests {
 
     #[test]
     fn second_launch_with_no_changes_writes_no_identity_bytes() {
+        // This exercises the IN-PROCESS skip only (the same `FileScanState`): the
+        // skip hash is kept in memory, so a genuinely new process re-persists once.
         let cfg = TmpDir::new();
         let root = Path::new("E:/lib/a");
         let (identity, _) = fixture_scan_cache_with_uids().into_parts();

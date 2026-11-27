@@ -1040,6 +1040,9 @@ impl PlayerHandle {
             removed,
             skipped,
             bytes: fresh_bytes,
+            // The per-root `RootScan`s (v9); a later task reworks this method to
+            // persist identity and publish from them. Not consumed yet.
+            roots: _,
         } = build?;
         drop(sampler); // stop the sampler as soon as the scan is done
 

@@ -411,6 +411,8 @@ mod tests {
                 disc_no: None,
             },
             mbid: None,
+            track_ref: None,
+            audio_key: None,
         }
     }
 

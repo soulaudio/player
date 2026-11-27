@@ -5427,6 +5427,8 @@ fn a11y_seed_playlists(s: &mut State) -> playlists::PlaylistId {
             disc_no: None,
         },
         mbid: None,
+        track_ref: None,
+        audio_key: None,
     };
     s.playlists = playlists::PlaylistStore::in_memory(vec![
         (
@@ -7494,6 +7496,8 @@ mod tests {
                                     disc_no: None,
                                 },
                                 mbid: None,
+                                track_ref: None,
+                                audio_key: None,
                             },
                         );
                     }
@@ -7710,6 +7714,8 @@ mod tests {
                         disc_no: None,
                     },
                     mbid: None,
+                    track_ref: None,
+                    audio_key: None,
                 },
             );
         }

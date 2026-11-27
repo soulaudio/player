@@ -732,6 +732,8 @@ mod tests {
                 disc_no: None,
             },
             mbid: None,
+            track_ref: None,
+            audio_key: None,
         }
     }
 
@@ -783,6 +785,8 @@ mod tests {
                     disc_no: None,
                 },
                 mbid: None,
+                track_ref: None,
+                audio_key: None,
             },
         );
 
@@ -888,6 +892,8 @@ mod tests {
                     disc_no: None,
                 },
                 mbid: None,
+                track_ref: None,
+                audio_key: None,
             },
         );
         store.add_entry(id, entry_from(&views[1], loc_c));
@@ -1320,6 +1326,8 @@ mod tests {
                     disc_no: None,
                 },
                 mbid: None,
+                track_ref: None,
+                audio_key: None,
             }
         }
         // 999 entries scattered through the catalog plus one ABSENT, so the pass

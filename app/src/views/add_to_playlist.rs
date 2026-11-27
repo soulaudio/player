@@ -54,6 +54,10 @@ pub(crate) fn add_track_to_playlist(s: &mut State, track_id: u32, playlist_id: P
             locator,
             snapshot,
             mbid: None,
+            // Populated with the real `(source_uid, uid)` / audio key when playlists
+            // adopt TrackRef (plan Task 5); `None` keeps the entry resolving by locator.
+            track_ref: None,
+            audio_key: None,
         },
     );
 }

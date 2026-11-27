@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use soul_audio_catalog::TrackRef;
 use soul_audio_core::DeckState;
 use soul_audio_import::SkippedGroup;
 use soul_audio_loudness::LoudnessMetrics;
@@ -393,6 +394,20 @@ pub struct QueueState {
     pub context_len: u32,
 }
 
+/// A durable reference to an album: the owning source's random `source_uid`
+/// paired with the album's stable `album_uid` within it (.soulidx v9). Unlike
+/// [`TrackView::album_key`] (a volatile compound id renumbered on every rescan),
+/// this survives rescans, moves and re-aggregation, so a head can re-attach a
+/// custom album cover to the same album across a library swap. `None` on an
+/// ephemeral source (`source_uid == 0`, e.g. `Library::scan`), which mints no uids.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumUidRef {
+    /// The owning library root's random id (`soul_audio_catalog::Catalog::source_uid`).
+    pub source_uid: u64,
+    /// The album's stable uid within that source (`soul_audio_catalog::Catalog::album_uid`).
+    pub album_uid: u32,
+}
+
 /// A library track as sent to the UI (no path, no cover bytes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
@@ -462,6 +477,17 @@ pub struct TrackView {
     /// The disc's subtitle (`DISCSUBTITLE`/`TSST`, else the disc folder's text,
     /// e.g. `Disc 1 - Mondstadt`), `None` when absent. Interned.
     pub disc_subtitle: Option<Arc<str>>,
+    /// The track's stable `(source_uid, uid)` identity (.soulidx v9), surviving
+    /// rescans and moves unlike the volatile [`id`](Self::id). `None` on an
+    /// ephemeral source (`source_uid == 0`) that mints no uids. Filled by
+    /// `Library::views_by` from the catalog's `persistent_ref`.
+    #[serde(default)]
+    pub uid: Option<TrackRef>,
+    /// The track's album as a durable [`AlbumUidRef`], for re-attaching a custom
+    /// album cover across a library swap. `None` on an ephemeral source. Filled by
+    /// `Library::views_by`.
+    #[serde(default)]
+    pub album_ref: Option<AlbumUidRef>,
 }
 
 impl TrackView {

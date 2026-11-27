@@ -310,16 +310,20 @@ pub enum Event {
     /// ReplayGain / device changes.
     SignalPath(Option<SignalPath>),
     /// A previously-unmeasured track finished background loudness analysis: `path`
-    /// identifies the file and `loudness` is its full metric set (integrated LUFS,
-    /// LRA, true-peak, PLR, DR), emitted once when the analysis completes. The app
-    /// renders the readouts, derives the ReplayGain gain from the integrated
-    /// loudness, and persists the set (keyed by path + mtime/size) to seed back next
-    /// launch via [`Command::SeedLoudness`].
+    /// identifies the file, `loudness` is its full metric set (integrated LUFS, LRA,
+    /// true-peak, PLR, DR), and `audio_key` is the track's retag-stable audio content
+    /// key (`Catalog::audio_key`, `0` when the source has none). Emitted once when the
+    /// analysis completes. The app renders the readouts, derives the ReplayGain gain
+    /// from the integrated loudness, and persists the set keyed by `audio_key` (so it
+    /// survives a move/retag) to seed back next launch; a `0` key falls back to the
+    /// path-keyed side cache.
     TrackLoudnessAnalyzed {
-        /// The analyzed file's path (the key the app persists the metrics under).
+        /// The analyzed file's path.
         path: PathBuf,
         /// The full measured metric set for that file.
         loudness: TrackLoudness,
+        /// The track's retag-stable audio content key (`0` = none).
+        audio_key: u64,
     },
     /// A library rescan found tracks whose files **vanished** from an available
     /// source since the last scan and could not be matched to a new path: `root`
@@ -766,6 +770,7 @@ mod tests {
         let ev = Event::TrackLoudnessAnalyzed {
             path: PathBuf::from("/music/untagged.flac"),
             loudness: loudness(-14.0),
+            audio_key: 0x8000_0000_0000_0007,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), ev);

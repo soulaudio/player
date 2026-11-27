@@ -769,16 +769,20 @@ struct Inner {
     /// hybrid-ReplayGain cache for previously-untagged tracks survives the actor's
     /// lazy start just like the ReplayGain choice does.
     loudness_seed: Mutex<Vec<(PathBuf, TrackLoudness)>>,
-    /// The live per-track loudness map, keyed by absolute path: seeded at startup and
-    /// accumulated from every `Event::TrackLoudnessAnalyzed` the actor emits (snooped in
-    /// the event forwarder). Joined onto the `TrackView` list (`mark_loudness`) for the
-    /// library loudness/DR column, and stamped into the baked `.soulidx` on a scan.
+    /// The live per-track loudness map, keyed by the retag-stable AUDIO KEY
+    /// (`Catalog::audio_key`): seeded at startup from `loudness.v2.tsv`
+    /// ([`seed_loudness_v2`](PlayerHandle::seed_loudness_v2)) and accumulated from every
+    /// `Event::TrackLoudnessAnalyzed` the actor emits (snooped in the event forwarder).
+    /// Joined onto the `TrackView` list (`mark_loudness`) for the library loudness/DR
+    /// column, and stamped into the baked `.soulidx` on a scan. Keying on the content
+    /// key (not the path) means a measured loudness survives a file move/rename and a
+    /// metadata-only retag.
     ///
     /// Held behind an `Arc` so a rescan can snapshot it for the bake with an O(1)
-    /// refcount bump (`.lock().clone()`) instead of an O(n) deep copy of every
-    /// `(PathBuf, TrackLoudness)` on every rescan; inserts copy-on-write via
-    /// `Arc::make_mut` (at most one real copy per snapshot generation).
-    loudness_map: Mutex<Arc<HashMap<PathBuf, TrackLoudness>>>,
+    /// refcount bump (`.lock().clone()`) instead of an O(n) deep copy of every entry on
+    /// every rescan; inserts copy-on-write via `Arc::make_mut` (at most one real copy
+    /// per snapshot generation).
+    loudness_map: Mutex<Arc<HashMap<u64, TrackLoudness>>>,
     /// Test-support: when `Some`, [`send`](PlayerHandle::send) records commands
     /// here instead of driving the actor, so a head's command wiring can be
     /// asserted headlessly. `None` (the default) in every real handle.
@@ -2048,15 +2052,6 @@ impl PlayerHandle {
     /// away if one is already running. Like [`set_replay_gain`](Self::set_replay_gain),
     /// it never spawns an actor just to seed.
     pub fn seed_loudness(&self, entries: Vec<(PathBuf, TrackLoudness)>) {
-        // Mirror the seed into the live map so the column + bake have prior-session loudness
-        // immediately, before any fresh analysis.
-        {
-            let mut guard = self.inner.loudness_map.lock().expect("loudness map mutex");
-            let map = Arc::make_mut(&mut guard);
-            for (path, m) in &entries {
-                map.insert(path.clone(), *m);
-            }
-        }
         *self
             .inner
             .loudness_seed
@@ -2065,6 +2060,43 @@ impl PlayerHandle {
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
             actor.send(Command::SeedLoudness(entries));
         }
+    }
+
+    /// Seed the host's live loudness map from the app's persisted `loudness.v2.tsv`
+    /// `(audio_key, metrics)` pairs, so the library loudness/DR column and the next
+    /// scan's bake carry prior-session loudness immediately (keyed by the retag-stable
+    /// audio key, so they land on the right track even after a move/retag). Does not
+    /// spawn an actor (it is a plain map seed, not a transport call). Existing live
+    /// entries (a result that already arrived this session) win over a seed.
+    pub fn seed_loudness_v2(&self, entries: Vec<(u64, TrackLoudness)>) {
+        let mut guard = self.inner.loudness_map.lock().expect("loudness map mutex");
+        let map = Arc::make_mut(&mut guard);
+        for (audio_key, m) in entries {
+            if audio_key != 0 {
+                map.entry(audio_key).or_insert(m);
+            }
+        }
+    }
+
+    /// `(absolute path, audio key)` for every live local track in the current library
+    /// that carries a content key, the input the app's one-time
+    /// `loudness_cache.txt` → `loudness.v2.tsv` migration joins path-keyed legacy
+    /// entries against. Empty when no library is open. One library lock for the batch.
+    pub fn library_audio_keys(&self) -> Vec<(PathBuf, u64)> {
+        let guard = self.inner.library.lock().expect("library mutex");
+        let Some(lib) = guard.as_ref() else {
+            return Vec::new();
+        };
+        lib.views()
+            .iter()
+            .filter_map(|v| {
+                let key = lib.audio_key(v.id)?;
+                if key == 0 {
+                    return None;
+                }
+                Some((lib.path_of(v.id)?, key))
+            })
+            .collect()
     }
 
     /// Register an event handler. Called on every backend event (Tick ~8 Hz +
@@ -2282,10 +2314,10 @@ impl PlayerHandle {
     }
 
     /// Overrides [`TrackView::loudness`] from the host's live analysis map (seeded +
-    /// accumulated from `Event::TrackLoudnessAnalyzed`), keyed by the track's path. This is
-    /// fresher than the baked value `Library::views_by` emits, so a track analyzed this
-    /// session lights up its column cell without waiting for a rebake. One library lock for
-    /// the whole batch (like [`resolve_locators`](Self::resolve_locators)).
+    /// accumulated from `Event::TrackLoudnessAnalyzed`), keyed by the track's retag-stable
+    /// audio key. This is fresher than the baked value `Library::views_by` emits, so a
+    /// track analyzed this session lights up its column cell without waiting for a rebake.
+    /// One library lock for the whole batch (like [`resolve_locators`](Self::resolve_locators)).
     fn mark_loudness(&self, views: &mut [TrackView]) {
         let map = self.inner.loudness_map.lock().expect("loudness map mutex");
         if map.is_empty() {
@@ -2294,10 +2326,10 @@ impl PlayerHandle {
         let guard = self.inner.library.lock().expect("library mutex");
         let Some(lib) = guard.as_ref() else { return };
         for view in views {
-            if let Some(path) = lib.path_of(view.id) {
-                if let Some(m) = map.get(&path) {
-                    view.loudness = Some(*m);
-                }
+            if let Some(key) = lib.audio_key(view.id)
+                && let Some(m) = map.get(&key)
+            {
+                view.loudness = Some(*m);
             }
         }
     }
@@ -2748,10 +2780,18 @@ impl PlayerHandle {
         let forward = move |ev: Event| {
             let Some(inner) = weak.upgrade() else { return };
             // Snoop analysis results into the live loudness map (for the library column +
-            // the next scan's bake) before fanning the event out to the app's subscribers.
-            if let Event::TrackLoudnessAnalyzed { path, loudness } = &ev {
+            // the next scan's bake), keyed by the retag-stable audio key, before fanning the
+            // event out to the app's subscribers. A keyless track (`audio_key == 0`, an
+            // ephemeral build) is not mapped (the app persists it path-keyed instead).
+            if let Event::TrackLoudnessAnalyzed {
+                loudness,
+                audio_key,
+                ..
+            } = &ev
+                && *audio_key != 0
+            {
                 let mut guard = inner.loudness_map.lock().expect("loudness map mutex");
-                Arc::make_mut(&mut guard).insert(path.clone(), *loudness);
+                Arc::make_mut(&mut guard).insert(*audio_key, *loudness);
             }
             fan_out(&inner.subscribers, ev);
         };
@@ -3091,17 +3131,17 @@ mod tests {
     /// Memory constraint (via the alloc-probe counting allocator): a rescan snapshots
     /// the live loudness map for the bake with `loudness_map.lock().clone()`. With the
     /// map held behind an `Arc` that is an O(1) refcount bump, NOT an O(n) deep copy of
-    /// every `(PathBuf, TrackLoudness)` on EVERY rescan. At a million analyzed tracks the
-    /// old deep clone was ~1M `PathBuf` allocations per rescan.
+    /// every entry on EVERY rescan. At a million analyzed tracks the old deep clone was
+    /// ~1M allocations per rescan.
     #[test]
     fn snapshotting_the_loudness_map_does_not_deep_clone_it() {
         let h = PlayerHandle::offline();
         {
             let mut guard = h.inner.loudness_map.lock().expect("loudness map mutex");
             let map = Arc::make_mut(&mut guard);
-            for i in 0..5000 {
+            for i in 0..5000u64 {
                 map.insert(
-                    std::path::PathBuf::from(format!("/music/track{i}.flac")),
+                    i,
                     TrackLoudness {
                         integrated_lufs: -14.0,
                         lra: 6.0,
@@ -3368,18 +3408,25 @@ mod tests {
     }
 
     #[test]
-    fn seed_loudness_populates_the_live_map() {
-        // The seed mirrors into the live loudness map (not only the seed buffer), so the
-        // library loudness/DR column + the next scan's bake see prior-session loudness
-        // immediately, without spawning an actor (no device stream before playback).
+    fn seed_loudness_v2_populates_the_live_map_by_audio_key() {
+        // The v2 seed lands in the live loudness map keyed by the audio key, so the library
+        // loudness/DR column + the next scan's bake see prior-session loudness immediately,
+        // without spawning an actor (no device stream before playback). A `0` key (no
+        // content key) is ignored.
         let h = PlayerHandle::offline();
-        let p = PathBuf::from("/music/a.flac");
-        h.seed_loudness(vec![(p.clone(), test_loudness(-14.0))]);
-        assert_eq!(
-            h.inner.loudness_map.lock().unwrap().get(&p),
-            Some(&test_loudness(-14.0)),
-            "seed landed in the live map"
-        );
+        h.seed_loudness_v2(vec![
+            (0xA1, test_loudness(-14.0)),
+            (0, test_loudness(-3.0)), // keyless → not mapped
+        ]);
+        {
+            let map = h.inner.loudness_map.lock().unwrap();
+            assert_eq!(
+                map.get(&0xA1),
+                Some(&test_loudness(-14.0)),
+                "seed landed by key"
+            );
+            assert!(!map.contains_key(&0), "a keyless seed is ignored");
+        }
         assert!(
             h.inner.player.lock().unwrap().is_none(),
             "seeding does not spawn an actor"
@@ -4941,27 +4988,28 @@ mod tests {
     #[test]
     fn views_overlay_live_seeded_loudness_onto_the_track_rows() {
         // mark_loudness: a loudness value seeded/analyzed THIS session (keyed by the
-        // track's path) must surface on views()/views_by() without waiting for a rebake,
-        // the library DR/LUFS column lighting up for a just-analyzed track.
-        // `seed_loudness_populates_the_live_map` proves the seed lands in the map; this
-        // proves views() actually overlays it onto the row (the path_of join).
+        // track's retag-stable AUDIO KEY) must surface on views()/views_by() without
+        // waiting for a rebake, the library DR/LUFS column lighting up for a
+        // just-analyzed track. `seed_loudness_v2_populates_the_live_map_by_audio_key`
+        // proves the seed lands in the map; this proves views() actually overlays it
+        // onto the row (the audio_key join).
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.wav"), wav(48_000, 96_000)).unwrap();
 
         let h = PlayerHandle::offline();
         h.open_folder(dir.path()).expect("open_folder");
-        let id = h.views()[0].id;
         assert!(
             h.views()[0].loudness.is_none(),
             "an untagged WAV has no loudness before any analysis"
         );
 
-        // Seed loudness for this exact track's path (derived from its durable locator, so
-        // it matches `path_of` on every platform, the locator is built from path_of).
-        let TrackLocator::Local { path } = h.locator_of(id).expect("local locator") else {
-            panic!("a local scan yields a Local locator");
-        };
-        h.seed_loudness(vec![(PathBuf::from(path), test_loudness(-9.5))]);
+        // Seed loudness for this track's AUDIO KEY (content-derived, so it overlays the
+        // right row even if the file were later moved/renamed).
+        let keys = h.library_audio_keys();
+        assert_eq!(keys.len(), 1, "one live, keyed track");
+        let key = keys[0].1;
+        assert_ne!(key, 0, "a full scan gives the track a content key");
+        h.seed_loudness_v2(vec![(key, test_loudness(-9.5))]);
 
         // views() overlays the live-seeded loudness onto the row, fresher than the bake.
         assert_eq!(

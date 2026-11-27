@@ -41,8 +41,11 @@ fn gain_from(m: &TrackLoudness) -> f32 {
 }
 
 /// One analysis job: the track id that triggered it (informational, the cache is
-/// keyed by path) and the path to decode.
-type Job = (u32, PathBuf);
+/// keyed by path), the path to decode, and the track's retag-stable audio content
+/// key (`Catalog::audio_key`, `0` when none). The audio key rides with the job so
+/// the completed result carries it into [`Event::TrackLoudnessAnalyzed`], which the
+/// app persists under it (surviving a move/retag).
+type Job = (u32, PathBuf, u64);
 
 /// The shared cache state, behind one mutex so the worker (writer) and the pump
 /// (reader + enqueuer) agree on what is analyzed / in-flight.
@@ -81,12 +84,14 @@ impl Drop for LoudnessCache {
 
 impl LoudnessCache {
     /// Build the cache and spawn the 64 MiB analysis worker. Every successfully
-    /// analyzed `(path, gain_db)` is posted on `results` for the pump to turn into
-    /// a [`TrackLoudnessAnalyzed`](crate::types::Event::TrackLoudnessAnalyzed)
+    /// analyzed `(path, metrics, audio_key)` is posted on `results` for the pump to
+    /// turn into a [`TrackLoudnessAnalyzed`](crate::types::Event::TrackLoudnessAnalyzed)
     /// event; failures are recorded as the `None` sentinel and post nothing.
     /// Returns the worker's [`JoinHandle`], drop the `LoudnessCache` (closing the
     /// job channel) then join it to shut the worker down cleanly.
-    pub fn spawn(results: Sender<(PathBuf, TrackLoudness)>) -> (LoudnessCache, JoinHandle<()>) {
+    pub fn spawn(
+        results: Sender<(PathBuf, TrackLoudness, u64)>,
+    ) -> (LoudnessCache, JoinHandle<()>) {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let inner = Arc::new(Mutex::new(CacheInner::default()));
         let worker_inner = Arc::clone(&inner);
@@ -182,8 +187,10 @@ impl LoudnessCache {
     /// Single-flight enqueue: schedule a background analysis of `path` iff it is
     /// neither already analyzed (in `done`) nor already queued/analyzing (in
     /// `inflight`). Returns whether a job was actually enqueued. Marks the path
-    /// in-flight under the same lock so two quick calls can't double-enqueue.
-    pub fn enqueue(&self, id: u32, path: PathBuf) -> bool {
+    /// in-flight under the same lock so two quick calls can't double-enqueue. The
+    /// `audio_key` rides with the job into the completed result (the cache itself
+    /// stays path-keyed, the analyzer decodes paths).
+    pub fn enqueue(&self, id: u32, path: PathBuf, audio_key: u64) -> bool {
         {
             let mut g = self.inner.lock().expect("loudness cache mutex");
             if g.done.contains_key(&path) || g.inflight.contains(&path) {
@@ -193,7 +200,7 @@ impl LoudnessCache {
         }
         // If the worker is gone the send fails; roll back the in-flight mark so a
         // later attempt (after a respawn) can retry rather than wedge forever.
-        if self.jobs.send((id, path.clone())).is_err() {
+        if self.jobs.send((id, path.clone(), audio_key)).is_err() {
             self.inner
                 .lock()
                 .expect("loudness cache mutex")
@@ -222,11 +229,11 @@ impl LoudnessCache {
 fn analysis_worker(
     jobs: &Receiver<Job>,
     inner: &Arc<Mutex<CacheInner>>,
-    results: &Sender<(PathBuf, TrackLoudness)>,
+    results: &Sender<(PathBuf, TrackLoudness, u64)>,
     paused: &Arc<AtomicBool>,
     shutdown: &Arc<AtomicBool>,
 ) {
-    for (_id, path) in jobs {
+    for (_id, path, audio_key) in jobs {
         // Superseded by a later scan (`clear_pending` emptied the in-flight set): this job is
         // no longer wanted, so skip the decode rather than spend it on a possibly-removed
         // track. A fresh enqueue of the current library re-marks the tracks that remain.
@@ -247,7 +254,7 @@ fn analysis_worker(
         if let Some(metrics) = outcome {
             // A closed results channel means the pump is gone; the loop will end
             // when the job channel closes too, so just stop posting.
-            if results.send((path, metrics)).is_err() {
+            if results.send((path, metrics, audio_key)).is_err() {
                 break;
             }
         }
@@ -364,12 +371,20 @@ mod tests {
         let (cache, rx) = headless();
         let p = PathBuf::from("/music/untagged.flac");
 
-        // First enqueue schedules exactly one job and marks the path in-flight.
-        assert!(cache.enqueue(7, p.clone()), "first enqueue schedules a job");
-        assert_eq!(rx.try_recv().ok(), Some((7, p.clone())), "one job queued");
+        // First enqueue schedules exactly one job (carrying the audio key) and marks the
+        // path in-flight.
+        assert!(
+            cache.enqueue(7, p.clone(), 0x2a),
+            "first enqueue schedules a job"
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some((7, p.clone(), 0x2a)),
+            "one job queued, carrying its audio key"
+        );
         // A second enqueue while in-flight is suppressed (no duplicate job).
         assert!(
-            !cache.enqueue(7, p.clone()),
+            !cache.enqueue(7, p.clone(), 0x2a),
             "in-flight path is not re-enqueued"
         );
         assert!(rx.try_recv().is_err(), "no second job");
@@ -386,7 +401,7 @@ mod tests {
             "the full metrics are available for the readouts"
         );
         assert!(
-            !cache.enqueue(7, p.clone()),
+            !cache.enqueue(7, p.clone(), 0x2a),
             "an analyzed path is not re-enqueued"
         );
         assert!(
@@ -399,13 +414,13 @@ mod tests {
     fn failed_analysis_is_remembered_and_not_retried() {
         let (cache, rx) = headless();
         let p = PathBuf::from("/music/surround.wav");
-        assert!(cache.enqueue(1, p.clone()));
+        assert!(cache.enqueue(1, p.clone(), 0));
         let _ = rx.try_recv();
         // Worker records the None sentinel (e.g. >2 channels / below gate).
         complete(&cache, &p, None);
         assert_eq!(cache.lookup(&p), None, "no usable gain");
         assert!(
-            !cache.enqueue(1, p.clone()),
+            !cache.enqueue(1, p.clone(), 0),
             "the None sentinel stops a forever-retry"
         );
         assert!(rx.try_recv().is_err());
@@ -425,7 +440,7 @@ mod tests {
         assert_eq!(cache.lookup(&b), Some(2.5));
         // Seeded = analyzed → never scheduled; nothing was sent to the worker.
         assert!(
-            !cache.enqueue(0, a.clone()),
+            !cache.enqueue(0, a.clone(), 0),
             "a seeded path is not enqueued"
         );
         assert!(rx.try_recv().is_err(), "seeding queues no jobs");
@@ -459,8 +474,8 @@ mod tests {
         let (cache, rx) = headless();
         let a = PathBuf::from("/music/a.flac");
         let b = PathBuf::from("/music/b.flac");
-        assert!(cache.enqueue(1, a.clone()));
-        assert!(cache.enqueue(2, b.clone()));
+        assert!(cache.enqueue(1, a.clone(), 0));
+        assert!(cache.enqueue(2, b.clone(), 0));
         let _ = (rx.try_recv(), rx.try_recv());
         assert_eq!(cache.pending(), 2, "two tracks queued");
 
@@ -471,7 +486,7 @@ mod tests {
 
         // A track that still exists re-enqueues cleanly (the stale mark no longer blocks it).
         assert!(
-            cache.enqueue(1, a.clone()),
+            cache.enqueue(1, a.clone(), 0),
             "a surviving track re-enqueues after supersede"
         );
         assert_eq!(cache.pending(), 1);

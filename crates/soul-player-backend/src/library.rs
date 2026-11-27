@@ -381,7 +381,7 @@ impl Library {
         max_threads: usize,
         target: &AtomicUsize,
         progress: &mut dyn FnMut(ScanProgress),
-        loudness: &HashMap<PathBuf, TrackLoudness>,
+        loudness: &HashMap<u64, TrackLoudness>,
     ) -> anyhow::Result<IncrementalBuild> {
         let max_threads = max_threads.max(1);
         let mut members: Vec<Box<dyn Catalog + Send>> = Vec::with_capacity(roots.len());
@@ -399,13 +399,15 @@ impl Library {
             )?;
             // Stamp any known per-track loudness into the record so the baked `.soulidx`
             // carries it (for the DAP and a rebake-persistent column); the metadata scan
-            // itself never computes loudness (the deferred Tier-2 sweep does).
+            // itself never computes loudness (the deferred Tier-2 sweep does). Keyed by the
+            // retag-stable AUDIO KEY (content-derived), so a measured loudness still lands on
+            // a track whose file was moved/renamed or whose tags changed since. A track with
+            // no content key (`audio_key == 0`, an ephemeral build) is never stamped.
             if !loudness.is_empty() {
                 for t in &mut outcome.input.tracks {
-                    let path = root
-                        .join(&outcome.input.folders[t.folder as usize].path)
-                        .join(&t.file_name);
-                    if let Some(m) = loudness.get(&path) {
+                    if t.audio_key != 0
+                        && let Some(m) = loudness.get(&t.audio_key)
+                    {
                         t.loudness = Some((*m).into());
                     }
                 }
@@ -863,6 +865,14 @@ pub trait TrackSource: Send + Sync {
         None
     }
 
+    /// The retag-stable audio content key for track `id` (`Catalog::audio_key`), the
+    /// key the hybrid-ReplayGain loudness cache is stamped under so a measurement
+    /// survives a move/rename and a metadata-only retag. Defaults to `None` for a
+    /// source that has no content key (a headless test stub).
+    fn audio_key(&self, _id: u32) -> Option<u64> {
+        None
+    }
+
     /// Open the decoder for track `id`, what the loader thread calls to build
     /// the `OwnedDecoder` it hands to the pump. The default resolves
     /// [`path_of`](Self::path_of) and opens the local file with
@@ -885,6 +895,10 @@ impl TrackSource for Library {
 
     fn duration_of(&self, id: u32) -> Option<f64> {
         Library::duration_of(self, id)
+    }
+
+    fn audio_key(&self, id: u32) -> Option<u64> {
+        Library::audio_key(self, id)
     }
 }
 
@@ -2287,12 +2301,41 @@ mod tests {
 
     #[test]
     fn scan_bakes_loudness_from_the_provided_map() {
-        // The Tier-2 injection: a scan stamps per-track loudness (from the host's live map)
-        // into the baked `.soulidx`, and `views()` reads it back on `TrackView.loudness`.
+        // The Tier-2 injection, now keyed by the retag-stable AUDIO KEY (not the path): a
+        // scan stamps per-track loudness (from the host's live map) into the baked
+        // `.soulidx`, and `views()` reads it back on `TrackView.loudness`.
         let root = tmpdir("loud_bake");
         std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
         std::fs::write(root.join("b.wav"), wav(48_000, 24_000)).unwrap();
         let roots = vec![root.clone()];
+
+        // A first scan (no loudness) to learn a.wav's content key.
+        let probe = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let a_id = probe
+            .library
+            .views()
+            .iter()
+            .find(|v| {
+                probe
+                    .library
+                    .path_of(v.id)
+                    .is_some_and(|p| p.ends_with("a.wav"))
+            })
+            .expect("a.wav view")
+            .id;
+        let a_key = probe
+            .library
+            .audio_key(a_id)
+            .expect("a.wav has a content key");
+        assert_ne!(a_key, 0);
 
         let la = TrackLoudness {
             integrated_lufs: -14.0,
@@ -2301,9 +2344,9 @@ mod tests {
             plr: 13.0,
             dr: 11.0,
         };
-        // Provide loudness for a.wav only; b.wav stays unanalyzed.
+        // Provide loudness for a.wav only (keyed by its AUDIO KEY); b.wav stays unanalyzed.
         let mut map = HashMap::new();
-        map.insert(root.join("a.wav"), la);
+        map.insert(a_key, la);
 
         let build = Library::scan_many_incremental(
             &roots,
@@ -2330,13 +2373,130 @@ mod tests {
         assert_eq!(
             view_for("a.wav").loudness,
             Some(la),
-            "a.wav's loudness baked + read back"
+            "a.wav's loudness baked + read back by audio key"
         );
         assert_eq!(
             view_for("b.wav").loudness,
             None,
             "b.wav unanalyzed reads None"
         );
+    }
+
+    #[test]
+    fn baked_loudness_follows_the_audio_key_across_a_rename() {
+        // Loudness is keyed on the audio content key, so a renamed file (new path, same
+        // bytes → same key) still gets its measured loudness stamped into the bake.
+        let root = tmpdir("loud_rename");
+        std::fs::write(root.join("orig.wav"), wav(48_000, 48_000)).unwrap();
+        let roots = vec![root.clone()];
+
+        let probe = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let id = probe.library.views()[0].id;
+        let key = probe.library.audio_key(id).expect("content key");
+        let la = TrackLoudness {
+            integrated_lufs: -8.0,
+            lra: 5.0,
+            true_peak_dbtp: -0.5,
+            plr: 9.0,
+            dr: 8.0,
+        };
+        let mut map = HashMap::new();
+        map.insert(key, la);
+
+        // Rename on disk, then a fresh (cold) scan: the new path has the same content key.
+        std::fs::rename(root.join("orig.wav"), root.join("moved.wav")).unwrap();
+        let build = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &map,
+        )
+        .unwrap();
+        let v = &build.library.views()[0];
+        assert!(
+            build.library.path_of(v.id).unwrap().ends_with("moved.wav"),
+            "the file is now at the new path"
+        );
+        assert_eq!(
+            build.library.audio_key(v.id),
+            Some(key),
+            "the audio key is unchanged by the rename"
+        );
+        assert_eq!(
+            v.loudness,
+            Some(la),
+            "the renamed file keeps its loudness via the audio key"
+        );
+    }
+
+    #[test]
+    fn identical_audio_in_two_files_shares_one_loudness_entry() {
+        // Two files with identical audio get the same content key, so a single loudness
+        // entry (keyed by that key) lands on BOTH tracks. Accepted behaviour: duplicate
+        // copies share their measured loudness.
+        let root = tmpdir("loud_dup");
+        let bytes = wav(48_000, 48_000);
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("y")).unwrap();
+        std::fs::write(root.join("x/a.wav"), &bytes).unwrap();
+        std::fs::write(root.join("y/a.wav"), &bytes).unwrap();
+        let roots = vec![root.clone()];
+
+        let probe = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let views = probe.library.views();
+        assert_eq!(views.len(), 2, "both copies are distinct tracks");
+        let keys: Vec<u64> = views
+            .iter()
+            .map(|v| probe.library.audio_key(v.id).expect("content key"))
+            .collect();
+        assert_eq!(
+            keys[0], keys[1],
+            "identical audio yields one shared content key"
+        );
+
+        let la = TrackLoudness {
+            integrated_lufs: -11.0,
+            lra: 4.0,
+            true_peak_dbtp: -0.2,
+            plr: 7.0,
+            dr: 6.0,
+        };
+        let mut map = HashMap::new();
+        map.insert(keys[0], la);
+        let build = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &map,
+        )
+        .unwrap();
+        for v in build.library.views() {
+            assert_eq!(
+                v.loudness,
+                Some(la),
+                "both identical-audio tracks share the one loudness entry"
+            );
+        }
     }
 
     #[test]

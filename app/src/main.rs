@@ -1881,6 +1881,37 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     // A WatchUpdate marks a scan complete, retire the title-bar activity widget.
     s.scan_progress = None;
     adopt_legacy_album_covers(s);
+    reconcile_loudness(s);
+}
+
+/// After a scan lands, reconcile the loudness caches against the live library:
+/// migrate any legacy path-keyed `loudness_cache.txt` entries into the audio-key
+/// `loudness.v2.tsv` (one-time, lossless, idempotent), then re-seed the host's live
+/// loudness map from v2 so a moved / retagged track keeps its measured loudness in the
+/// column + the next bake, and warm the backend's path-keyed ReplayGain cache for the
+/// untagged tracks now on disk (so a moved track's gain survives without a
+/// re-analysis). A no-op on an empty library (headless unit tests).
+fn reconcile_loudness(s: &State) {
+    let live = s.host.library_audio_keys(); // (absolute path, audio key)
+    if live.is_empty() {
+        return;
+    }
+    config::migrate_legacy_loudness(&live);
+    let v2 = config::load_loudness_v2();
+    if v2.is_empty() {
+        return;
+    }
+    // Overlay by audio key (display + the next bake).
+    s.host.seed_loudness_v2(v2.clone());
+    // Warm the backend's path-keyed RG cache for the tracks on disk now.
+    let by_key: std::collections::HashMap<u64, TrackLoudness> = v2.into_iter().collect();
+    let by_path: Vec<(PathBuf, TrackLoudness)> = live
+        .iter()
+        .filter_map(|(p, k)| by_key.get(k).map(|m| (p.clone(), *m)))
+        .collect();
+    if !by_path.is_empty() {
+        s.host.seed_loudness(by_path);
+    }
 }
 
 /// Whether every configured source has landed: the startup scan landed, no
@@ -5736,9 +5767,14 @@ fn main() -> anyhow::Result<()> {
     // Restore the persisted DSP chain before any spawn too, so the first stream
     // opens with the user's units already applied.
     host.set_dsp_chain(config::load_dsp_chain());
-    // Seed the hybrid-ReplayGain loudness cache from the persisted file (stale
-    // entries already dropped on load) BEFORE any spawn, so a previously-analyzed
-    // untagged track is normalized this session with no re-scan.
+    // Seed the host's live loudness map from the audio-key cache (`loudness.v2.tsv`)
+    // BEFORE the startup scan, so the first bake + the library DR/LUFS column carry
+    // prior-session loudness keyed by content (surviving a move/retag).
+    host.seed_loudness_v2(config::load_loudness_v2());
+    // Seed the backend's path-keyed hybrid-ReplayGain cache from the legacy file (stale
+    // entries already dropped on load) BEFORE any spawn, so a not-yet-migrated untagged
+    // track is normalized this session with no re-scan. (The legacy file is migrated into
+    // the v2 cache after the first scan; see `reconcile_loudness`.)
     host.seed_loudness(config::load_loudness_cache());
     // Seed the per-root scan state (durable identity + disposable metadata) from the
     // persisted `scan/` layout BEFORE restoring the sources, so the startup scan is a
@@ -6117,9 +6153,20 @@ fn main() -> anyhow::Result<()> {
     host.subscribe(move |ev: Event| {
         // Persist a completed background analysis to the on-disk cache (best-effort,
         // off the UI thread) so it seeds the NEXT launch; the fold into playback is
-        // the backend's, already in its in-memory cache.
-        if let Event::TrackLoudnessAnalyzed { path, loudness } = &ev {
-            config::record_loudness(path, loudness);
+        // the backend's, already in its in-memory cache. Keyed by the retag-stable
+        // audio key (`loudness.v2.tsv`) so it survives a move/retag; a keyless track
+        // (`audio_key == 0`, an ephemeral build) falls back to the path-keyed cache.
+        if let Event::TrackLoudnessAnalyzed {
+            path,
+            loudness,
+            audio_key,
+        } = &ev
+        {
+            if *audio_key != 0 {
+                config::record_loudness_v2(*audio_key, loudness);
+            } else {
+                config::record_loudness(path, loudness);
+            }
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
             s.apply(&ev);
@@ -16921,6 +16968,7 @@ mod tests {
                 plr: 9.0,
                 dr: 12.0,
             },
+            audio_key: 0x8000_0000_0000_0001,
         });
         assert!(
             s.loudness_dirty,

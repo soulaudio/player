@@ -1290,54 +1290,48 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((mtime, m.len()))
 }
 
+/// Parse one 8-field legacy `loudness_cache.txt` line into `(metrics, mtime, size,
+/// path)`, or `None` if it is malformed (an older 4-field gain-only line parses as
+/// `None`). The path (the last field) may itself contain tabs.
+fn parse_legacy_loudness_line(line: &str) -> Option<(TrackLoudness, u64, u64, String)> {
+    let mut it = line.splitn(8, '\t');
+    let integrated_lufs = it.next()?.parse::<f32>().ok()?;
+    let lra = it.next()?.parse::<f32>().ok()?;
+    let true_peak_dbtp = it.next()?.parse::<f32>().ok()?;
+    let plr = it.next()?.parse::<f32>().ok()?;
+    let dr = it.next()?.parse::<f32>().ok()?;
+    let mtime = it.next()?.parse::<u64>().ok()?;
+    let size = it.next()?.parse::<u64>().ok()?;
+    let path = it.next()?.to_string();
+    Some((
+        TrackLoudness {
+            integrated_lufs,
+            lra,
+            true_peak_dbtp,
+            plr,
+            dr,
+        },
+        mtime,
+        size,
+        path,
+    ))
+}
+
 /// Read + validate the cache from `path` (the testable core). A line parses as the
-/// 8 tab-separated fields above (the path, the last field, may itself contain
-/// tabs), and is kept only when the file still matches the recorded mtime+size.
+/// 8 tab-separated fields above, and is kept only when the file still matches the
+/// recorded mtime+size.
 fn load_loudness_from(path: &Path) -> Vec<(PathBuf, TrackLoudness)> {
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for line in body.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut it = line.splitn(8, '\t');
-        let (Some(int), Some(lra), Some(tp), Some(plr), Some(dr), Some(mtime), Some(size), Some(p)) = (
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-        ) else {
-            continue;
-        };
-        let (Ok(int), Ok(lra), Ok(tp), Ok(plr), Ok(dr), Ok(mtime), Ok(size)) = (
-            int.parse::<f32>(),
-            lra.parse::<f32>(),
-            tp.parse::<f32>(),
-            plr.parse::<f32>(),
-            dr.parse::<f32>(),
-            mtime.parse::<u64>(),
-            size.parse::<u64>(),
-        ) else {
+        let Some((metrics, mtime, size, p)) = parse_legacy_loudness_line(line) else {
             continue;
         };
         let audio = PathBuf::from(p);
         if file_stamp(&audio) == Some((mtime, size)) {
-            out.push((
-                audio,
-                TrackLoudness {
-                    integrated_lufs: int,
-                    lra,
-                    true_peak_dbtp: tp,
-                    plr,
-                    dr,
-                },
-            ));
+            out.push((audio, metrics));
         }
     }
     out
@@ -1401,6 +1395,203 @@ fn record_loudness_to(
         .collect::<Vec<_>>()
         .join("\n");
     atomic_write(cache_path, body)
+}
+
+// --- v2 loudness cache, keyed by the retag-stable audio content key ---
+//
+// `loudness.v2.tsv` keys metrics on `Catalog::audio_key` (the content-derived u64),
+// so a measured loudness survives a file move/rename and a metadata-only retag: the
+// key is the same as long as the audio payload is. The key itself is the freshness
+// stamp (a changed payload has a different key), so unlike the path-keyed
+// `loudness_cache.txt` above there is no mtime/size to validate. A track with no
+// content key (`audio_key == 0`, e.g. an ephemeral library) keeps using the
+// path-keyed side cache. The legacy cache is migrated in losslessly after a scan
+// (see [`migrate_legacy_loudness`]).
+
+/// `<config>/soul-player/loudness.v2.tsv`. One line per entry:
+/// `"<audio key:016x>\t<integrated>\t<lra>\t<true_peak>\t<plr>\t<dr>"`.
+pub fn loudness_v2_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("loudness.v2.tsv"))
+}
+
+/// The saved `(audio_key, metrics)` entries (empty if the file is missing /
+/// unreadable). No per-file validation: the key is content-derived, so an entry
+/// stays valid as long as some track still carries that audio key.
+pub fn load_loudness_v2() -> Vec<(u64, TrackLoudness)> {
+    loudness_v2_path()
+        .map(|p| load_loudness_v2_from(&p))
+        .unwrap_or_default()
+}
+
+/// Record a freshly-computed metric set under its `audio_key` (best-effort; a failed
+/// write never breaks the UI). Upserts by key and rewrites the file, so the cache
+/// dedups rather than growing without bound.
+pub fn record_loudness_v2(audio_key: u64, loudness: &TrackLoudness) {
+    if let Some(p) = loudness_v2_path() {
+        let _ = record_loudness_v2_to(&p, audio_key, loudness);
+    }
+}
+
+/// Format one v2 line (no trailing newline).
+fn loudness_v2_line(audio_key: u64, loudness: &TrackLoudness) -> String {
+    let TrackLoudness {
+        integrated_lufs,
+        lra,
+        true_peak_dbtp,
+        plr,
+        dr,
+    } = *loudness;
+    format!("{audio_key:016x}\t{integrated_lufs}\t{lra}\t{true_peak_dbtp}\t{plr}\t{dr}")
+}
+
+/// Parse one `"<hex>\t<int>\t<lra>\t<tp>\t<plr>\t<dr>"` line, or `None` if malformed.
+fn parse_loudness_v2_line(line: &str) -> Option<(u64, TrackLoudness)> {
+    let mut it = line.split('\t');
+    let audio_key = u64::from_str_radix(it.next()?.trim(), 16).ok()?;
+    let integrated_lufs = it.next()?.parse::<f32>().ok()?;
+    let lra = it.next()?.parse::<f32>().ok()?;
+    let true_peak_dbtp = it.next()?.parse::<f32>().ok()?;
+    let plr = it.next()?.parse::<f32>().ok()?;
+    let dr = it.next()?.parse::<f32>().ok()?;
+    Some((
+        audio_key,
+        TrackLoudness {
+            integrated_lufs,
+            lra,
+            true_peak_dbtp,
+            plr,
+            dr,
+        },
+    ))
+}
+
+/// Read the v2 cache from `path` (the testable core).
+fn load_loudness_v2_from(path: &Path) -> Vec<(u64, TrackLoudness)> {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    body.lines().filter_map(parse_loudness_v2_line).collect()
+}
+
+/// Upsert `(audio_key, metrics)` into the v2 cache at `path` and rewrite it (the
+/// testable core of [`record_loudness_v2`]). Existing lines reload verbatim (keyed
+/// by the audio key) so the upsert dedups.
+fn record_loudness_v2_to(
+    path: &Path,
+    audio_key: u64,
+    loudness: &TrackLoudness,
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut lines: Vec<(u64, String)> = Vec::new();
+    if let Ok(body) = std::fs::read_to_string(path) {
+        for line in body.lines() {
+            if let Some((k, _)) = parse_loudness_v2_line(line) {
+                lines.push((k, line.to_string()));
+            }
+        }
+    }
+    let fresh = loudness_v2_line(audio_key, loudness);
+    let mut replaced = false;
+    for entry in &mut lines {
+        if entry.0 == audio_key {
+            entry.1 = fresh.clone();
+            replaced = true;
+        }
+    }
+    if !replaced {
+        lines.push((audio_key, fresh));
+    }
+    let body = lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    atomic_write(path, body)
+}
+
+/// Migrate the legacy path-keyed `loudness_cache.txt` into the audio-key
+/// `loudness.v2.tsv`, losslessly. Call after each successful scan with the current
+/// library's live `(path, audio_key)` pairs. See
+/// [`migrate_legacy_loudness_between`] for the rules.
+pub fn migrate_legacy_loudness(live: &[(PathBuf, u64)]) {
+    let (Some(legacy), Some(v2)) = (loudness_cache_path(), loudness_v2_path()) else {
+        return;
+    };
+    let _ = migrate_legacy_loudness_between(&legacy, &v2, live);
+}
+
+/// The testable core of [`migrate_legacy_loudness`] over explicit paths. A legacy
+/// line whose path is a **live** track (in `live`) AND whose recorded mtime+size
+/// still match the file on disk is converted to that track's audio key and written
+/// to v2 (unless v2 already holds that key: the existing v2 entry wins, keeping a
+/// repeat run a no-op); a converted line and a **provably-stale** one (the file is
+/// present but its stamp differs) are dropped; every other line (an absent/offline
+/// file, or a present file that is not a live track) is kept. The legacy file is
+/// rewritten with the kept lines only when something changed, and deleted once
+/// empty.
+fn migrate_legacy_loudness_between(
+    legacy: &Path,
+    v2: &Path,
+    live: &[(PathBuf, u64)],
+) -> std::io::Result<()> {
+    let Ok(body) = std::fs::read_to_string(legacy) else {
+        return Ok(()); // no legacy file → nothing to migrate
+    };
+    let live_keys: HashMap<&Path, u64> = live.iter().map(|(p, k)| (p.as_path(), *k)).collect();
+    let mut v2_entries = load_loudness_v2_from(v2);
+    let mut v2_keys: std::collections::HashSet<u64> = v2_entries.iter().map(|(k, _)| *k).collect();
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut new_v2: Vec<(u64, TrackLoudness)> = Vec::new();
+    let mut legacy_changed = false;
+    for line in body.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((metrics, mtime, size, path)) = parse_legacy_loudness_line(line) else {
+            continue; // an unparseable/old line carries no usable data
+        };
+        let path = PathBuf::from(path);
+        let live_key = live_keys.get(path.as_path()).copied();
+        let stamp = file_stamp(&path);
+        match (live_key, stamp) {
+            (Some(key), Some(st)) if st == (mtime, size) => {
+                // Live + fresh: convert (existing v2 key wins) and drop the legacy line.
+                if v2_keys.insert(key) {
+                    new_v2.push((key, metrics));
+                }
+                legacy_changed = true;
+            }
+            (_, Some(st)) if st != (mtime, size) => {
+                // Present but the audio payload changed since → provably stale → drop.
+                legacy_changed = true;
+            }
+            _ => kept.push(line), // absent/offline, or present-but-not-a-live-track → keep
+        }
+    }
+    if !new_v2.is_empty() {
+        v2_entries.extend(new_v2);
+        let out = v2_entries
+            .iter()
+            .map(|(k, m)| loudness_v2_line(*k, m))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(dir) = v2.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        atomic_write(v2, out)?;
+    }
+    if !legacy_changed {
+        return Ok(()); // leave the legacy file byte-identical (idempotent)
+    }
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(legacy);
+    } else {
+        atomic_write(legacy, kept.join("\n"))?;
+    }
+    Ok(())
 }
 
 // --- per-root durable scan state (v9: identity + metadata side files) ---
@@ -2725,6 +2916,122 @@ mod tests {
         assert!(
             load_loudness_from(Path::new("/no/such/soul-player/loudness_cache.txt")).is_empty()
         );
+    }
+
+    #[test]
+    fn loudness_v2_roundtrips_by_audio_key() {
+        // The v2 cache is keyed by the retag-stable audio content key (u64, hex), not the
+        // path, so a line is "<16 hex>\t<integrated>\t<lra>\t<true_peak>\t<plr>\t<dr>".
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+
+        let key: u64 = 0x8000_0000_dead_beef; // bit63 set, FLAC-MD5-style key
+        record_loudness_v2_to(&v2, key, &tl(-9.0)).unwrap();
+        let body = std::fs::read_to_string(&v2).unwrap();
+        assert_eq!(body.lines().filter(|l| !l.is_empty()).count(), 1);
+        assert!(
+            body.starts_with("80000000deadbeef\t"),
+            "the key is zero-padded lowercase hex: {body:?}"
+        );
+
+        let loaded = load_loudness_v2_from(&v2);
+        assert_eq!(
+            loaded,
+            vec![(key, tl(-9.0))],
+            "the entry reloads by audio key"
+        );
+
+        // Upsert the same key → one entry, the newer metrics win (dedup).
+        record_loudness_v2_to(&v2, key, &tl(2.0)).unwrap();
+        let loaded = load_loudness_v2_from(&v2);
+        assert_eq!(loaded.len(), 1, "an upsert dedups by audio key");
+        assert_eq!(loaded[0].1, tl(2.0), "the newer metrics win");
+
+        // A different key coexists.
+        record_loudness_v2_to(&v2, 0x1234, &tl(-3.0)).unwrap();
+        let mut loaded = load_loudness_v2_from(&v2);
+        loaded.sort_by_key(|(k, _)| *k);
+        assert_eq!(loaded, vec![(0x1234, tl(-3.0)), (key, tl(2.0))]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_loudness_migrates_live_fresh_drops_stale_keeps_unseen_and_is_a_noop_second_run() {
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("loudness_cache.txt");
+        let v2 = dir.join("loudness.v2.tsv");
+
+        // Live + fresh: on disk, its recorded stamp still matches, and it is a live track.
+        let fresh = dir.join("fresh.flac");
+        std::fs::write(&fresh, b"fresh audio bytes").unwrap();
+        record_loudness_to(&legacy, &fresh, &tl(-7.0)).unwrap();
+
+        // Stale: present on disk, but edited after the loudness was recorded (stamp differs).
+        let stale = dir.join("stale.flac");
+        std::fs::write(&stale, b"stale audio bytes v1").unwrap();
+        record_loudness_to(&legacy, &stale, &tl(-5.0)).unwrap();
+        std::fs::write(&stale, b"stale audio bytes v2 (edited, now longer)").unwrap();
+
+        // Unseen/offline: a recorded line whose file is now absent (an unplugged source).
+        let unseen = dir.join("unseen.flac");
+        std::fs::write(&unseen, b"will go offline").unwrap();
+        record_loudness_to(&legacy, &unseen, &tl(-3.0)).unwrap();
+        std::fs::remove_file(&unseen).unwrap();
+
+        // Only `fresh` is a live track (audio key 0xA1); `stale`/`unseen` are not offered.
+        let live = vec![(fresh.clone(), 0xA1u64)];
+        migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
+
+        // v2 carries ONLY the live, fresh entry (keyed by its audio key).
+        assert_eq!(
+            load_loudness_v2_from(&v2),
+            vec![(0xA1u64, tl(-7.0))],
+            "only the live, fresh line migrated"
+        );
+
+        // Legacy keeps only the offline line; fresh (converted) and stale (dropped) are gone.
+        let body = std::fs::read_to_string(&legacy).unwrap_or_default();
+        let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 1, "only the offline line survives: {lines:?}");
+        assert!(
+            lines[0].contains("unseen.flac"),
+            "the kept line is the offline one"
+        );
+        assert!(!body.contains("fresh.flac"), "a converted line is dropped");
+        assert!(
+            !body.contains("stale.flac"),
+            "a provably-stale line is dropped"
+        );
+
+        // Second run is a no-op: neither file changes.
+        let v2_before = std::fs::read_to_string(&v2).unwrap();
+        let legacy_before = std::fs::read_to_string(&legacy).unwrap_or_default();
+        migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&v2).unwrap(),
+            v2_before,
+            "v2 unchanged on a second run (existing key wins)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap_or_default(),
+            legacy_before,
+            "legacy unchanged on a second run"
+        );
+
+        // Delete-when-empty: a legacy file with only convertible lines is removed entirely.
+        let legacy2 = dir.join("loudness_cache2.txt");
+        let v2b = dir.join("loudness2.v2.tsv");
+        record_loudness_to(&legacy2, &fresh, &tl(-7.0)).unwrap();
+        migrate_legacy_loudness_between(&legacy2, &v2b, &live).unwrap();
+        assert!(!legacy2.exists(), "a fully-migrated legacy file is deleted");
+        assert_eq!(load_loudness_v2_from(&v2b), vec![(0xA1u64, tl(-7.0))]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- per-root durable scan state (warm startup) ---

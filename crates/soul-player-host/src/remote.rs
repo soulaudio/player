@@ -481,6 +481,13 @@ impl TrackSource for RemoteLibrary {
         self.lib.duration_of(id)
     }
 
+    /// The audio content key comes from the aggregate catalog, which carries baked
+    /// `audio_key`s for both local and remote members, so a remote track's loudness is
+    /// keyed the same retag-stable way a local one is.
+    fn audio_key(&self, id: u32) -> Option<u64> {
+        self.lib.audio_key(id)
+    }
+
     /// A **local** id delegates straight to the local `Library`'s own
     /// `open_decoder` (the trait default, `path_of` then `open_track`,
     /// unchanged). A **remote** one STREAMS the track over HTTP Range

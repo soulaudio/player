@@ -260,12 +260,27 @@ fn read_ledger(dir: &Path, backup_dir: &str) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// Whether appending to `f` must start with a newline: the file is non-empty and
+/// its last byte is not `\n` (a crash mid-write left a torn line), so a fresh
+/// append would otherwise glue onto that fragment. Shared by the ledger and the
+/// index appends.
+fn needs_leading_newline(f: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8];
+    f.seek(std::io::SeekFrom::End(-1))?;
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
 /// Append adopted `(legacy stem, uid stem)` pairs to `backup_dir`'s ledger as one
 /// write of complete lines. If the file's last line was torn (a crash mid-write
 /// left no trailing newline), the batch starts on a fresh line so the torn
 /// fragment can't swallow its first entry.
 fn append_ledger(dir: &Path, backup_dir: &str, pairs: &[(String, String)]) -> std::io::Result<()> {
-    use std::io::{Read as _, Seek as _, Write as _};
+    use std::io::Write as _;
     let backup = dir.join(backup_dir);
     fs::create_dir_all(&backup)?;
     let mut f = fs::OpenOptions::new()
@@ -274,13 +289,8 @@ fn append_ledger(dir: &Path, backup_dir: &str, pairs: &[(String, String)]) -> st
         .append(true)
         .open(backup.join(ADOPTION_LEDGER))?;
     let mut batch = String::new();
-    if f.metadata()?.len() > 0 {
-        let mut last = [0u8];
-        f.seek(std::io::SeekFrom::End(-1))?;
-        f.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            batch.push('\n');
-        }
+    if needs_leading_newline(&mut f)? {
+        batch.push('\n');
     }
     for (legacy, adopted) in pairs {
         batch.push_str(legacy);
@@ -305,7 +315,7 @@ fn load_index(dir: &Path) -> HashSet<(String, String)> {
 /// Append one `albumuid-stem<TAB>path key` line to [`INDEX_FILE`], starting on a
 /// fresh line if the last one was torn (as [`append_ledger`]).
 fn append_index_line(dir: &Path, stem: &str, path_key: &str) -> std::io::Result<()> {
-    use std::io::{Read as _, Seek as _, Write as _};
+    use std::io::Write as _;
     fs::create_dir_all(dir)?;
     let mut f = fs::OpenOptions::new()
         .create(true)
@@ -313,13 +323,8 @@ fn append_index_line(dir: &Path, stem: &str, path_key: &str) -> std::io::Result<
         .append(true)
         .open(dir.join(INDEX_FILE))?;
     let mut line = String::new();
-    if f.metadata()?.len() > 0 {
-        let mut last = [0u8];
-        f.seek(std::io::SeekFrom::End(-1))?;
-        f.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            line.push('\n');
-        }
+    if needs_leading_newline(&mut f)? {
+        line.push('\n');
     }
     line.push_str(stem);
     line.push('\t');
@@ -1337,6 +1342,72 @@ mod tests {
         assert!(s2.album_cover_path(&new).is_some());
         // Idempotent: a second re-attach is a no-op.
         assert_eq!(s2.reattach_by_path([(&new, path_key)]), 0);
+    }
+
+    /// An ephemeral (path-identity) album's own `albumid-` cover must never be
+    /// "adopted" to itself and retired by a pass that also carries a real uid
+    /// album's legacy cover: only uid identities adopt a path-identity file.
+    #[test]
+    fn an_ephemeral_albums_own_cover_survives_a_mixed_adoption_pass() {
+        let eph_key = "\u{1f}d:/music/eph\u{1f}Eph";
+        let ephemeral = id(eph_key);
+        let mut s = CoverStore::load();
+        assert!(s.set_album_cover(&ephemeral, &write_temp_png()));
+        let eph_path = s.album_cover_path(&ephemeral).expect("ephemeral cover set");
+        // A real uid album with a title-keyed legacy cover to adopt in the same pass.
+        let uid_a = uid(1);
+        let legacy = legacy_cover("Other");
+        let mut s = CoverStore::load(); // reload so `known` sees the legacy file
+        let out = s.adopt_identity_covers(
+            [(&ephemeral, eph_key, "Eph"), (&uid_a, "otherkey", "Other")],
+            true,
+        );
+        // The uid album adopts the title cover; the ephemeral's own file is kept.
+        assert_eq!((out.adopted, out.retired), (1, 1));
+        assert!(
+            s.album_cover_path(&ephemeral).is_some(),
+            "the ephemeral album's own cover is not retired away"
+        );
+        assert!(eph_path.exists(), "its file stays on disk");
+        assert!(
+            s.album_cover_path(&uid_a).is_some(),
+            "the uid album adopted"
+        );
+        assert!(!legacy.exists(), "the uid album's title cover retired");
+    }
+
+    /// A malformed `index.tsv` line (no tab) is tolerated: `load_index` drops it and
+    /// the valid lines still drive a re-attach.
+    #[test]
+    fn index_tsv_tolerates_a_malformed_line() {
+        use std::io::Write as _;
+        let path_key = "\u{1f}d:/music/y\u{1f}Y";
+        let old = AlbumIdentity::Uid {
+            source_uid: 0x2222_3333_4444_5555,
+            album_uid: 9,
+        };
+        let mut s = CoverStore::load();
+        s.note_album_identity(&old, path_key);
+        assert!(s.set_album_cover(&old, &write_temp_png()));
+        // Corrupt the index with a tab-less fragment (a torn write), keeping the
+        // valid line.
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(covers_dir().join(INDEX_FILE))
+            .unwrap();
+        f.write_all(b"garbage-no-tab\n").unwrap();
+        drop(f);
+
+        let mut s2 = CoverStore::load();
+        let new = AlbumIdentity::Uid {
+            source_uid: 0x6666_7777_8888_9999,
+            album_uid: 4,
+        };
+        assert_eq!(
+            s2.reattach_by_path([(&new, path_key)]),
+            1,
+            "the malformed line is skipped, the valid one still re-attaches"
+        );
     }
 
     #[test]

@@ -1245,6 +1245,31 @@ mod tests {
         );
     }
 
+    // A `rekey` whose from == to changes nothing, so it must not rewrite any
+    // playlist (the guard folded in from the Task 5 review). Observed by deleting
+    // the on-disk file: a real rewrite would recreate it, a no-op leaves it gone.
+    #[test]
+    fn rekey_to_the_same_ref_writes_nothing() {
+        let _g = config::use_test_config_dir();
+        reset();
+        let mut s = PlaylistStore::load();
+        let r = TrackRef {
+            source_uid: 0xaaaa_0000_0000_0001,
+            uid: 3,
+        };
+        let id = s.create("A");
+        let mut e = entry("x");
+        e.track_ref = Some(r);
+        s.add_entry(id, e);
+        let file = playlist_file_of(id);
+        fs::remove_file(&file).unwrap();
+        s.rekey(r, r);
+        assert!(
+            !file.exists(),
+            "a from == to rekey must not rewrite the playlist"
+        );
+    }
+
     // The manifest's `cover_refs` column is parallel to `cover` (same length and
     // order), a ref-less cover serializes as the empty-string `None` sentinel, and
     // the whole manifest round-trips through TOML.
@@ -1288,6 +1313,42 @@ mod tests {
             bme.cover_refs[1],
             CoverRef(None),
             "the empty-string sentinel parses back to None"
+        );
+    }
+
+    // `cover_refs` is skipped when empty (skip_serializing_if, folded in from the
+    // Task 5 review), so a pre-v9 manifest (populated `cover`, absent `cover_refs`)
+    // re-serializes without inventing the key, and round-trips byte-identical.
+    #[test]
+    fn an_empty_cover_refs_is_not_serialized_and_round_trips() {
+        let me = ManifestEntry {
+            id: 7,
+            slug: "mix".into(),
+            order: 0,
+            name: "Mix".into(),
+            count: 1,
+            cover: vec![TrackLocator::Local {
+                path: "D:/m/a.flac".into(),
+            }],
+            cover_refs: Vec::new(),
+        };
+        let body = toml::to_string(&me).unwrap();
+        assert!(body.contains("D:/m/a.flac"), "the cover column is written");
+        assert!(
+            !body.contains("cover_refs"),
+            "an empty cover_refs is skipped: {body}"
+        );
+        // A pre-v9 entry (cover present, no cover_refs) parses with an empty
+        // cover_refs and re-serializes identically.
+        let back: ManifestEntry = toml::from_str(&body).unwrap();
+        assert!(
+            back.cover_refs.is_empty(),
+            "an absent cover_refs defaults to empty"
+        );
+        assert_eq!(
+            toml::to_string(&back).unwrap(),
+            body,
+            "the pre-v9 manifest entry round-trips byte-identical"
         );
     }
 }

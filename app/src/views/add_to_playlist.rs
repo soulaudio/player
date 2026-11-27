@@ -30,6 +30,14 @@ const MEMBER_BOX_PX: f32 = 18.0;
 /// The check glyph's size inside [`MEMBER_BOX_PX`].
 const MEMBER_CHECK_PX: f32 = 12.0;
 
+/// The audio key to store for a playlist entry: the track's content key, or
+/// `None` for the `0` sentinel (an unkeyable / untagged file). Drops the sentinel
+/// the same way the backend's `catalog_track` does, so the entry falls back to its
+/// locator rather than matching every other keyless track by key `0`.
+fn entry_audio_key(key: Option<u64>) -> Option<HexU64> {
+    key.filter(|&k| k != 0).map(HexU64)
+}
+
 /// Build the `PlaylistEntry` for `track_id` from its durable locator (via
 /// `host.locator_of`) and the on-screen `TrackView` for that id in
 /// `s.library` (title/artist/album/duration plus track and disc number via
@@ -61,10 +69,7 @@ pub(crate) fn add_track_to_playlist(s: &mut State, track_id: u32, playlist_id: P
             // untagged file, which simply keeps the entry resolving by its locator.
             mbid: s.host.mbid(track_id),
             track_ref: s.host.persistent_ref(track_id),
-            // Drop the `0` audio-key sentinel (an unkeyable / untagged file) the same
-            // way the backend's `catalog_track` does, so the entry falls back to its
-            // locator rather than matching every other keyless track by key `0`.
-            audio_key: s.host.audio_key(track_id).filter(|&k| k != 0).map(HexU64),
+            audio_key: entry_audio_key(s.host.audio_key(track_id)),
         },
     );
 }
@@ -596,6 +601,17 @@ mod tests {
 
         remove_track_from_playlist(&mut rt.state, tid, pid); // never added
         assert_eq!(PlaylistStore::load().get(pid).unwrap().entries.len(), 0);
+    }
+
+    // A stored entry drops the `0` audio-key sentinel (an unkeyable / untagged
+    // file) rather than persisting it as a 16-zero hex key, so it later resolves by
+    // locator instead of matching every other keyless track by key `0`. (Guards the
+    // Task 5 review minor; a real key is kept, `None` stays `None`.)
+    #[test]
+    fn entry_audio_key_drops_the_zero_sentinel() {
+        assert_eq!(entry_audio_key(Some(0)), None, "the 0 sentinel is dropped");
+        assert_eq!(entry_audio_key(Some(0x1234)), Some(HexU64(0x1234)));
+        assert_eq!(entry_audio_key(None), None);
     }
 
     #[test]

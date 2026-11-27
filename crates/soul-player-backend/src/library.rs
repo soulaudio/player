@@ -27,7 +27,9 @@ use soul_audio_import::{
 };
 use soul_audio_index::IndexReader;
 use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
-use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist, resolve_locator_ids};
+use soul_audio_playlist::{
+    CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, resolve_locator_ids,
+};
 
 use crate::types::{AlbumUidRef, TrackLocator, TrackLoudness, TrackView};
 
@@ -579,6 +581,18 @@ impl Library {
         self.cat().audio_key(id).map(|k| k.0)
     }
 
+    /// Track `id`'s MusicBrainz recording id as lower-case hyphenated text, or
+    /// `None` when the file carries none. A playlist entry stores this as a
+    /// last-resort content match after the ref, locator and audio key.
+    #[must_use]
+    pub fn mbid(&self, id: u32) -> Option<String> {
+        let m = self.cat().mbid(id)?;
+        let mut buf = [0u8; 36];
+        m.write_text(&mut buf);
+        // `write_text` writes exactly 36 ASCII bytes (hex + hyphens): valid UTF-8.
+        core::str::from_utf8(&buf).ok().map(str::to_owned)
+    }
+
     /// The absolute file path for track `id`: `roots[source] / folder.path /
     /// file_name`. The compound id's source selects the physical root; the
     /// `/`-separated, root-relative `folder.path` is re-split into native
@@ -697,22 +711,82 @@ impl Library {
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
     /// (per-entry availability, the available play context + its index map, total
-    /// duration) by STREAMING this library's catalog through the no_std resolver.
-    /// Memory is O(playlist), not O(catalog): only the playlist's own locator keys
-    /// are held, and the per-track `(key, id, duration)` tuples flow straight through
+    /// duration) by resolving each entry's stable [`TrackRef`] first and only then
+    /// STREAMING this library's catalog for the locator / audio-key / MBID fallbacks
+    /// (.soulidx v9 order). Memory is O(playlist), not O(catalog): only the playlist's
+    /// own keys are held, and the per-track [`CatalogTrack`]s flow straight through
     /// without being collected, exactly as the DAP streams its SD-card `.soulidx`.
+    ///
+    /// The `by_ref` closure routes a ref through [`MultiCatalog::resolve_persistent`]:
+    /// a live track is [`RefHit::Live`]; a uid that a **loaded** source knows only as
+    /// a ghost (the file is missing) is [`RefHit::Missing`] (rendered distinctly, with
+    /// NO fallback, so a deleted track never silently heals onto a same-audio copy);
+    /// anything else (source not loaded, stale `source_uid`, unknown uid) is
+    /// [`RefHit::Unknown`] and falls through to the fallbacks.
     #[must_use]
     pub fn resolve_playlist(&self, entries: &[PlaylistEntry]) -> ResolvedPlaylist {
-        ResolvedPlaylist::resolve(
-            entries,
-            (0..self.counts.len()).flat_map(move |source| {
-                (0..self.counts[source] as u32).filter_map(move |local| {
-                    let id = pack(source as u32, local);
-                    let loc = self.locator_of(id)?;
-                    Some((loc.key(), id, self.duration_of(id)))
-                })
-            }),
-        )
+        let cat = self.cat();
+        let cat: &MultiCatalog = &cat;
+        // The `source_uid`s this library has loaded: a ref to any other source is
+        // Unknown (offline), never Missing.
+        let loaded: std::collections::HashSet<u64> = self
+            .source_uids
+            .iter()
+            .copied()
+            .filter(|&u| u != 0)
+            .collect();
+        // Built once, and only when a leftover ref actually needs the distinction
+        // (a fully-live or fully-offline playlist never reads the ghost table).
+        let mut ghosts: Option<std::collections::HashSet<TrackRef>> = None;
+        let by_ref = |r: TrackRef| -> RefHit {
+            if let Some(id) = cat.resolve_persistent(r) {
+                return RefHit::Live(id, duration_in(cat, id));
+            }
+            if !loaded.contains(&r.source_uid) {
+                return RefHit::Unknown;
+            }
+            let table = ghosts.get_or_insert_with(|| {
+                (0..cat.ghost_count())
+                    .filter_map(|i| cat.ghost_ref(i))
+                    .collect()
+            });
+            if table.contains(&r) {
+                RefHit::Missing
+            } else {
+                RefHit::Unknown
+            }
+        };
+        let tracks = (0..self.counts.len()).flat_map(move |source| {
+            (0..self.counts[source] as u32)
+                .filter_map(move |local| self.catalog_track(cat, pack(source as u32, local)))
+        });
+        ResolvedPlaylist::resolve_with(entries, by_ref, tracks)
+    }
+
+    /// One live track as the [`resolve_playlist`](Self::resolve_playlist) fallback
+    /// stream sees it: its locator key, current id, tag duration, audio key and MBID.
+    /// Built under the caller's catalog lock (takes `&cat`, never re-locks).
+    fn catalog_track(&self, cat: &MultiCatalog, id: u32) -> Option<CatalogTrack<String>> {
+        let located = self.locate_in(cat, id)?;
+        let root = self.roots.get(located.source)?;
+        let path = root.join(located.rel);
+        let locator_key = TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        }
+        .key();
+        let audio_key = cat.audio_key(id).map(|k| k.0).filter(|&k| k != 0);
+        let mbid = cat.mbid(id).map(|m| {
+            let mut buf = [0u8; 36];
+            m.write_text(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        Some(CatalogTrack {
+            locator_key,
+            id,
+            duration_secs: duration_in(cat, id),
+            audio_key,
+            mbid,
+        })
     }
 
     /// The tag-derived duration (seconds) for `id`, if known (> 0). Used to fill
@@ -720,8 +794,7 @@ impl Library {
     /// consistent with the track list.
     #[must_use]
     pub fn duration_of(&self, id: u32) -> Option<f64> {
-        let t = self.cat().track(id).ok()?;
-        (t.duration_ms > 0).then(|| f64::from(t.duration_ms) / 1000.0)
+        duration_in(&self.cat(), id)
     }
 
     /// The UI-facing view of every track, in **Album-Artist → Album → disc/track**
@@ -909,6 +982,14 @@ fn resolve(cat: &MultiCatalog, s: StrRef) -> Option<String> {
     let n = cat.resolve_str(s, &mut buf).ok()?;
     buf.truncate(n);
     String::from_utf8(buf).ok()
+}
+
+/// Track `id`'s tag-derived duration (seconds) when known (`> 0`), reading `cat`
+/// directly so a caller already holding the catalog lock does not re-lock. The
+/// shared body of [`Library::duration_of`] and the playlist resolver.
+fn duration_in(cat: &MultiCatalog, id: u32) -> Option<f64> {
+    let t = cat.track(id).ok()?;
+    (t.duration_ms > 0).then(|| f64::from(t.duration_ms) / 1000.0)
 }
 
 /// Like [`resolve`], but decodes into a caller-owned REUSED buffer and hands back a
@@ -1602,6 +1683,178 @@ mod tests {
         // Live duration for the resolved track (NOT its stale snapshot 7), snapshot
         // for the missing one: a_dur + 5.
         assert!((r.total_secs - (a_dur + 5.0)).abs() < 1e-6);
+    }
+
+    fn play_snap(secs: u32) -> crate::types::TrackSnapshot {
+        crate::types::TrackSnapshot {
+            title: "t".into(),
+            artist: "a".into(),
+            album: "al".into(),
+            duration_secs: secs,
+            track_no: None,
+            disc_no: None,
+        }
+    }
+
+    /// The current id of the track whose path ends with `name`.
+    fn id_ending_with(lib: &Library, name: &str) -> u32 {
+        lib.views()
+            .iter()
+            .find(|v| lib.path_of(v.id).unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("no track {name}"))
+            .id
+    }
+
+    // A v9 playlist resolves each entry by the stable ref FIRST, then by the
+    // locator, then the content audio key: the same song is found after a move.
+    #[test]
+    fn resolve_by_ref_then_path_then_audio_key() {
+        use soul_audio_playlist::{HexU64, ResolvedBy};
+        let root = tmpdir("resolve_rules");
+        std::fs::write(root.join("by_ref.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("by_path.wav"), wav(48_000, 36_000)).unwrap();
+        std::fs::write(root.join("by_key.wav"), wav(48_000, 24_000)).unwrap();
+        let target = AtomicUsize::new(1);
+        // The identity-minting incremental scan (not ephemeral `scan`) so refs resolve.
+        let lib = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap()
+        .library;
+
+        let ref_id = id_ending_with(&lib, "by_ref.wav");
+        let path_id = id_ending_with(&lib, "by_path.wav");
+        let key_id = id_ending_with(&lib, "by_key.wav");
+        let ref_ref = lib.persistent_ref(ref_id).expect("ref");
+        let path_loc = lib.locator_of(path_id).unwrap();
+        let key_key = lib.audio_key(key_id).expect("audio key");
+
+        let entries = vec![
+            // 1. The ref wins even though its locator points nowhere.
+            PlaylistEntry {
+                locator: TrackLocator::Local {
+                    path: "D:/gone/x.flac".into(),
+                },
+                snapshot: play_snap(1),
+                mbid: None,
+                track_ref: Some(ref_ref),
+                audio_key: None,
+            },
+            // 2. No ref; the path is still present -> locator.
+            PlaylistEntry {
+                locator: path_loc,
+                snapshot: play_snap(1),
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+            // 3. No ref; the path moved but the audio key is still present -> audio key
+            // (snapshot duration 0 = unknown, which never blocks the key match).
+            PlaylistEntry {
+                locator: TrackLocator::Local {
+                    path: "D:/moved/y.flac".into(),
+                },
+                snapshot: play_snap(0),
+                mbid: None,
+                track_ref: None,
+                audio_key: Some(HexU64(key_key)),
+            },
+        ];
+        let r = lib.resolve_playlist(&entries);
+        assert_eq!(
+            r.matched_by,
+            vec![ResolvedBy::Ref, ResolvedBy::Locator, ResolvedBy::AudioKey]
+        );
+        assert_eq!(r.resolved, vec![Some(ref_id), Some(path_id), Some(key_id)]);
+        // The two fallback matches are what a head heals up to a ref; the ref is not.
+        assert!(!r.healable(0));
+        assert!(r.healable(1) && r.healable(2));
+    }
+
+    // A ref whose uid a LOADED source knows only as a ghost (the file is gone)
+    // resolves to MISSING, distinct from an offline source, and never heals onto
+    // another copy that happens to share its audio key. An unknown (offline)
+    // source instead falls back to the locator.
+    #[test]
+    fn a_ghost_of_a_live_source_resolves_to_missing() {
+        use soul_audio_playlist::{HexU64, ResolvedBy};
+        let root = tmpdir("ghost_missing");
+        // `gone` and `twin` share identical audio -> the same audio key, so a naive
+        // fallback could silently re-point `gone` onto `twin`.
+        std::fs::write(root.join("gone.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("twin.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("other.wav"), wav(48_000, 24_000)).unwrap();
+        let target = AtomicUsize::new(1);
+        let b1 = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let cache1 = b1.roots[0].cache.clone();
+        let old = b1.library;
+        let gone_id = id_ending_with(&old, "gone.wav");
+        let gone_ref = old.persistent_ref(gone_id).expect("ref for gone");
+        let gone_key = old.audio_key(gone_id).expect("audio key for gone");
+        let gone_loc = old.locator_of(gone_id).unwrap();
+
+        // Delete `gone.wav`: it becomes a ghost of the still-live source.
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        let new = Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&cache1),
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap()
+        .library;
+        let twin_loc = new.locator_of(id_ending_with(&new, "twin.wav")).unwrap();
+        // A source_uid this library never loaded (offline), not a ghost.
+        let offline = TrackRef {
+            source_uid: 0x0123_4567_89ab_cdef,
+            uid: 1,
+        };
+
+        let entries = vec![
+            PlaylistEntry {
+                locator: gone_loc,
+                snapshot: play_snap(1),
+                mbid: None,
+                track_ref: Some(gone_ref),
+                audio_key: Some(HexU64(gone_key)),
+            },
+            PlaylistEntry {
+                locator: twin_loc,
+                snapshot: play_snap(1),
+                mbid: None,
+                track_ref: Some(offline),
+                audio_key: None,
+            },
+        ];
+        let r = new.resolve_playlist(&entries);
+        assert_eq!(
+            r.matched_by[0],
+            ResolvedBy::Missing,
+            "a ghost of a live source is missing, not healed onto the twin"
+        );
+        assert_eq!(r.resolved[0], None);
+        assert!(!r.healable(0));
+        assert_eq!(
+            r.matched_by[1],
+            ResolvedBy::Locator,
+            "an offline source falls back to the locator, it is not marked missing"
+        );
+        assert!(r.resolved[1].is_some());
     }
 
     #[test]

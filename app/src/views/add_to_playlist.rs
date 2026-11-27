@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use rune::{Color, Cursor, El, col, el, icon, row, text, text_input};
+use soul_player_host::HexU64;
 
 use crate::State;
 use crate::playlists::{PlaylistEntry, PlaylistId, PlaylistSummary};
@@ -53,11 +54,14 @@ pub(crate) fn add_track_to_playlist(s: &mut State, track_id: u32, playlist_id: P
         PlaylistEntry {
             locator,
             snapshot,
-            mbid: None,
-            // Populated with the real `(source_uid, uid)` / audio key when playlists
-            // adopt TrackRef (plan Task 5); `None` keeps the entry resolving by locator.
-            track_ref: None,
-            audio_key: None,
+            // The v9 stable identity, captured AT ADD TIME so the entry survives a
+            // rescan or a move: the `(source_uid, uid)` ref resolves first, the audio
+            // key is the content fallback after the locator, and the MBID the last
+            // resort. All `None` on an ephemeral source (no stable identity) or an
+            // untagged file, which simply keeps the entry resolving by its locator.
+            mbid: s.host.mbid(track_id),
+            track_ref: s.host.persistent_ref(track_id),
+            audio_key: s.host.audio_key(track_id).map(HexU64),
         },
     );
 }
@@ -502,6 +506,60 @@ mod tests {
         let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
         rt.frame(0.0);
         rt
+    }
+
+    /// Like [`runtime_over_library`] but builds the library through `set_folders`
+    /// (the uid-minting incremental scan the real app uses), so each track has a
+    /// stable `(source_uid, uid)` and `host.persistent_ref` resolves. The
+    /// single-folder `open_folder` is ephemeral (`source_uid == 0`) and mints no
+    /// uids, so it can't exercise the add-entry ref capture.
+    fn runtime_over_minted_library(names: &[&str]) -> Runtime<State> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "soul_rune_add_minted_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), tiny_wav()).unwrap();
+        }
+        let host = PlayerHandle::recording();
+        host.set_folders(&[dir]).expect("scan the temp library");
+        let s = State::new(host);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Add-entry captures the track's stable `(source_uid, uid)` ref and content
+    /// audio key AT ADD TIME (plan Task 5), so the entry later resolves by identity
+    /// after a rescan or move, not only by its locator.
+    #[test]
+    fn add_entry_captures_the_track_ref_and_audio_key() {
+        let _g = config::use_test_config_dir();
+        let mut rt = runtime_over_minted_library(&["a.wav"]);
+        let pid = rt.state.playlists.create("Target");
+        let tid = rt.state.library[0].id;
+        // The minted library must actually give this track a ref (else the test is vacuous).
+        assert!(
+            rt.state.host.persistent_ref(tid).is_some(),
+            "the uid-minting scan must give the track a stable ref"
+        );
+
+        add_track_to_playlist(&mut rt.state, tid, pid);
+
+        let loaded = PlaylistStore::load();
+        let entry = &loaded.get(pid).unwrap().entries[0];
+        assert!(
+            entry.track_ref.is_some(),
+            "the new entry captured the stable TrackRef at add time"
+        );
+        assert!(
+            entry.audio_key.is_some(),
+            "the new entry captured the content audio key at add time"
+        );
     }
 
     #[test]

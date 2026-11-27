@@ -1,0 +1,30 @@
+id = 7
+name = "Road Trip"
+
+[[entries]]
+mbid = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
+
+[entries.locator]
+kind = "local"
+path = "D:/music/Album One/01 - First.flac"
+
+[entries.snapshot]
+title = "First"
+artist = "The Artist"
+album = "Album One"
+duration_secs = 212
+track_no = 1
+
+[[entries]]
+
+[entries.locator]
+kind = "local"
+path = "D:/music/Album Two/03 - Third.flac"
+
+[entries.snapshot]
+title = "Third"
+artist = "Another"
+album = "Album Two"
+duration_secs = 194
+track_no = 3
+disc_no = 1

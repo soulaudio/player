@@ -70,7 +70,7 @@ pub use soul_audio_organize as organize;
 /// (see `types.rs`), so this is the one `TrackLocator`/`Playlist` identity
 /// shared by backend, host and app.
 pub use soul_audio_playlist::{
-    Playlist, PlaylistCover, PlaylistEntry, PlaylistId, ResolvedPlaylist, TrackLocator,
+    HexU64, Playlist, PlaylistCover, PlaylistEntry, PlaylistId, ResolvedPlaylist, TrackLocator,
     TrackSnapshot, choose_playlist_cover, entries_fingerprint, first_distinct_album_indices,
     select_cover, slugify,
 };
@@ -2360,6 +2360,31 @@ impl PlayerHandle {
     pub fn locator_of(&self, id: u32) -> Option<TrackLocator> {
         let lib = self.inner.library.lock().expect("library mutex").clone()?;
         lib.locator_of(id)
+    }
+
+    /// The stable `(source_uid, uid)` [`TrackRef`] for track `id`, or `None` (no
+    /// library open, an id that doesn't resolve, or an ephemeral source that mints
+    /// no uids). A playlist entry captures this at add time so it survives rescans
+    /// and moves; [`resolve_playlist`](Self::resolve_playlist) resolves by it first.
+    pub fn persistent_ref(&self, id: u32) -> Option<TrackRef> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.persistent_ref(id)
+    }
+
+    /// The retag-stable audio content key for track `id`, or `None` (no library
+    /// open, or unknown). A playlist entry stores this (as [`HexU64`]) so a moved
+    /// or re-rooted file still matches by content after its locator goes stale.
+    pub fn audio_key(&self, id: u32) -> Option<u64> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.audio_key(id)
+    }
+
+    /// Track `id`'s MusicBrainz recording id (lower-case hyphenated text), or
+    /// `None` (no library open, or the file carries none). A playlist entry stores
+    /// it as the last-resort content match after the ref, locator and audio key.
+    pub fn mbid(&self, id: u32) -> Option<String> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.mbid(id)
     }
 
     /// Durable album identities ([`album_identity_key`]) for `(representative

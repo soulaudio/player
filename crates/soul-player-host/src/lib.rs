@@ -642,11 +642,15 @@ struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
     library: Mutex<Option<Arc<Library>>>,
-    /// The [`IdRemap`] from the most recent library swap (old generation → new),
+    /// The [`IdRemap`] from the most recent library swap (old generation -> new),
     /// or `None` when no swap has renumbered ids yet. Built in
     /// [`set_library`](PlayerHandle::set_library) and read by
     /// [`remap_ids`](PlayerHandle::remap_ids) so a UI can translate the ids it holds
-    /// across the swap; also carried on the swap's [`WatchUpdate`].
+    /// across the swap; also carried on the swap's [`WatchUpdate`]. Holds ONLY the
+    /// newest generation's remap (a later swap overwrites it), so `remap_ids` relies
+    /// on the UI applying each `WatchUpdate` in order before the next swap lands; a
+    /// consumer that must survive coalescing uses the remap carried on its own
+    /// `WatchUpdate` instead.
     last_remap: Mutex<Option<IdRemap>>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// The configured sources (deduped, in order) with their enabled flags,

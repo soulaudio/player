@@ -140,24 +140,36 @@ pub fn apply_command<K: Sink, D: SeekableDecoder>(
 /// ids maps every live id to itself, so this is a no-op (returns `false`) and the
 /// current track keeps playing from its open decoder untouched.
 ///
-/// When ids *did* shift, the queue is reinstalled through
+/// When only the manual queue changed (the context and the current song are the
+/// same, e.g. a queued track ghosted) the deck is left alone and just the Up-Next
+/// is rewritten. When the context itself shifted, the queue is reinstalled through
 /// [`set_source`](ServicePlayer::set_source), which rearms the deck: the current
-/// track re-opens (a brief gap) at its context position. Core's read-only `Player`
-/// exposes no in-place queue/engine remap, so a fully gapless swap is not possible
-/// from here; the no-op fast path keeps every unchanged rescan free of any
-/// disruption, which is the overwhelmingly common case.
+/// track re-opens (a brief gap) at its context position. The current song is
+/// **always preserved**, including a *manual-queue current* (a track promoted from
+/// Up-Next, so it is NOT a context track): `set_source` would seat a context track
+/// as current and silently replace the playing song, so it is re-established as the
+/// manual current afterwards. Core's read-only `Player` exposes no in-place
+/// queue/engine remap, so a fully gapless swap is not possible from here; the
+/// fast paths keep every unchanged rescan free of any disruption.
 pub fn remap_queue<K: Sink, D: SeekableDecoder>(
     player: &mut ServicePlayer<K, D>,
     map: impl Fn(u32) -> Option<u32>,
 ) -> bool {
     // Snapshot the live queue, then drop the borrow before mutating.
-    let (old_ctx, old_cur, old_upnext, seed): (Vec<u32>, Option<u32>, Vec<u32>, Option<u64>) = {
+    let (old_ctx, old_cur, old_upnext, old_pos, seed): (
+        Vec<u32>,
+        Option<u32>,
+        Vec<u32>,
+        usize,
+        Option<u64>,
+    ) = {
         let seq = player.sequencer();
         let snap = seq.snapshot(0);
         (
             seq.context().backing().clone(),
             snap.cur,
             snap.upnext,
+            snap.pos,
             snap.seed,
         )
     };
@@ -167,27 +179,52 @@ pub fn remap_queue<K: Sink, D: SeekableDecoder>(
     let new_upnext: Vec<u32> = old_upnext.iter().filter_map(|&id| map(id)).collect();
     let new_cur = old_cur.and_then(&map);
 
-    // Fast path: nothing moved (the common watcher rescan). Leave the deck and its
-    // open decoder entirely untouched so playback is never disrupted.
-    if new_ctx == old_ctx && new_upnext == old_upnext {
+    // Fast path: nothing observable moved (the common watcher rescan). Leave the deck
+    // and its open decoder entirely untouched so playback is never disrupted.
+    if new_ctx == old_ctx && new_upnext == old_upnext && new_cur == old_cur {
         return false;
     }
 
-    // The natural index the current track should sit at in the new context, so it
-    // stays current after the reinstall. If the current track itself became a ghost,
-    // resume at the first surviving track at or after where it was.
-    let start = match new_cur.and_then(|c| new_ctx.iter().position(|&x| x == c)) {
-        Some(i) => i,
-        None => {
-            let from = old_cur
-                .and_then(|c| old_ctx.iter().position(|&x| x == c))
-                .unwrap_or(0);
-            old_ctx[from..]
-                .iter()
-                .find_map(|&id| map(id))
-                .and_then(|c| new_ctx.iter().position(|&x| x == c))
-                .unwrap_or(0)
+    // Manual-queue-only change: the context and the current song are unchanged, so
+    // the deck's current + preloads are still valid; only the Up-Next moved (a queued
+    // track ghosted, or an id shifted within it). Rewrite just the manual queue, no
+    // rearm, so the current track keeps playing from its open decoder.
+    if new_ctx == old_ctx && new_cur == old_cur {
+        player.clear_queue();
+        for id in new_upnext {
+            let _ = player.enqueue(id);
         }
+        return true;
+    }
+
+    // The context shifted. The current song is a MANUAL-queue current (promoted from
+    // Up-Next) when it is Some but not a context track: `set_source` seats a context
+    // track as current, so we re-establish the real current below.
+    let manual_current = new_cur.is_some_and(|c| !new_ctx.contains(&c));
+
+    // Where the SOURCE context resumes. A context current sits at its own index; a
+    // manual current (re-established below) or a ghost current resumes the context at
+    // the remapped source anchor (the track that was at the old play-order pos), else
+    // the first surviving context track at/after it, else the front.
+    let start = match new_cur.filter(|c| new_ctx.contains(c)) {
+        Some(c) => new_ctx.iter().position(|&x| x == c).unwrap(),
+        None => old_ctx
+            .get(old_pos)
+            .copied()
+            .and_then(&map)
+            .and_then(|t| new_ctx.iter().position(|&x| x == t))
+            .or_else(|| {
+                let from = old_cur
+                    .and_then(|c| old_ctx.iter().position(|&x| x == c))
+                    .unwrap_or_else(|| old_pos.min(old_ctx.len().saturating_sub(1)));
+                old_ctx
+                    .get(from..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .find_map(|&id| map(id))
+                    .and_then(|t| new_ctx.iter().position(|&x| x == t))
+            })
+            .unwrap_or(0),
     };
 
     // Reinstall. `set_source` interprets `start` as a PLAY-ORDER position and keeps
@@ -201,6 +238,15 @@ pub fn remap_queue<K: Sink, D: SeekableDecoder>(
     player.set_source(SliceContext::new(new_ctx), start);
     if let Some(seed) = seed {
         player.set_shuffle(true, seed);
+    }
+    // Re-establish a manual-queue current: `set_source` just seated a context track,
+    // so promote the real current from the manual queue so the SAME song keeps
+    // playing (the displaced context track falls to history).
+    if manual_current {
+        if let Some(c) = new_cur {
+            let _ = player.play_next(c);
+            let _ = player.play_upcoming(1);
+        }
     }
     // `set_source` keeps the OLD (now stale) Up-Next ids; rewrite them remapped.
     player.clear_queue();
@@ -946,6 +992,104 @@ mod tests {
             vec![12],
             "the ghost is dropped from the upcoming context"
         );
+    }
+
+    #[test]
+    fn remap_queue_keeps_a_queued_currently_playing_song_across_a_shift() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 5);
+        // Queue track 7 and jump to it: it becomes the CURRENT track but is NOT a
+        // context track (a manual-queue current, old_cur not in old_ctx).
+        apply_command(&mut p, Command::Enqueue(7), 0).unwrap();
+        apply_command(&mut p, Command::PlayUpcoming(1), 0).unwrap();
+        drive(&mut p, 5);
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(7),
+            "the queued track is current (not a context track)"
+        );
+        // An id-renumbering rebake (+10) lands during playback.
+        assert!(remap_queue(&mut p, |id| Some(id + 10)));
+        drive(&mut p, 5);
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(17),
+            "the SAME queued song stays current (remapped), not a context track"
+        );
+    }
+
+    #[test]
+    fn remap_queue_rewrites_only_the_manual_queue_when_a_queued_track_ghosts() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 4);
+        apply_command(&mut p, Command::Enqueue(5), 0).unwrap();
+        apply_command(&mut p, Command::Enqueue(6), 0).unwrap();
+        let pos = p.position_frames();
+        assert!(pos > 0, "the current track has progressed");
+        // The context and the current song are unchanged (identity), but a queued
+        // track ghosted: rewrite only the manual queue, never touch the deck.
+        assert!(remap_queue(&mut p, |id| (id != 5).then_some(id)));
+        assert_eq!(
+            p.position_frames(),
+            pos,
+            "the current decoder was NOT re-opened (no rearm)"
+        );
+        assert_eq!(
+            project_queue(&p).up_next_ids,
+            vec![6],
+            "the ghosted queued track is dropped from the manual queue"
+        );
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(0),
+            "the current track is unchanged"
+        );
+    }
+
+    #[test]
+    fn remap_queue_preserves_the_shuffled_current_across_a_shift() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2, 3, 4],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        apply_command(&mut p, Command::SetShuffle(true), 7).unwrap();
+        drive(&mut p, 5);
+        let cur = project_tick(&p, 1.0, false)
+            .now_playing_id
+            .expect("a current track");
+        // A +10 rebake: linearise, set_source at the natural index, re-shuffle.
+        assert!(remap_queue(&mut p, |id| Some(id + 10)));
+        drive(&mut p, 5);
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(cur + 10),
+            "the shuffled current stays the same song, remapped"
+        );
+        assert!(p.is_shuffled(), "shuffle is preserved across the remap");
     }
 
     /// A 5-track context playing track 10 at source position 0 (cur = 10).

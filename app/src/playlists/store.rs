@@ -112,8 +112,11 @@ struct ManifestEntry {
     /// the manifest's cover preview can re-resolve by identity after a rescan or
     /// move the same way the detail page does, not only by locator. An element is
     /// absent (`None`) for a cover whose entry predates v9 or sits on an ephemeral
-    /// source; it is then healed once the entry gains a ref.
-    #[serde(default)]
+    /// source; it is then healed once the entry gains a ref. Skipped when empty so a
+    /// pre-v9 manifest (populated `cover`, no `cover_refs`) stays byte-identical on
+    /// re-save; any consumer pairing it with `cover` must index it with `.get(j)`,
+    /// never `cover_refs[j]`, since an older manifest can carry fewer (zero) refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cover_refs: Vec<CoverRef>,
 }
 
@@ -519,6 +522,11 @@ impl PlaylistStore {
     /// destination root: the playlists keep pointing at the same song. A no-op
     /// (no write) for any playlist no entry of which referenced `from`.
     pub fn rekey(&mut self, from: TrackRef, to: TrackRef) {
+        // An unchanged ref (a Move that kept the same identity) touches nothing, so
+        // it must not force every referencing playlist to be rewritten.
+        if from == to {
+            return;
+        }
         let dir = playlist_store_path();
         let (from, to) = (Some(from), Some(to));
         let mut any = false;

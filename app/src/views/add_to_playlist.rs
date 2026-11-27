@@ -61,7 +61,10 @@ pub(crate) fn add_track_to_playlist(s: &mut State, track_id: u32, playlist_id: P
             // untagged file, which simply keeps the entry resolving by its locator.
             mbid: s.host.mbid(track_id),
             track_ref: s.host.persistent_ref(track_id),
-            audio_key: s.host.audio_key(track_id).map(HexU64),
+            // Drop the `0` audio-key sentinel (an unkeyable / untagged file) the same
+            // way the backend's `catalog_track` does, so the entry falls back to its
+            // locator rather than matching every other keyless track by key `0`.
+            audio_key: s.host.audio_key(track_id).filter(|&k| k != 0).map(HexU64),
         },
     );
 }

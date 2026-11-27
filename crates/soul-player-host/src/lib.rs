@@ -763,12 +763,15 @@ struct Inner {
     /// moment it starts, and a change applies to the live actor immediately. See
     /// [`set_loudness_analysis_mode`](PlayerHandle::set_loudness_analysis_mode).
     loudness_mode: Mutex<LoudnessAnalysisMode>,
-    /// The app's persisted loudness cache (`(path, computed track_gain_db)`),
-    /// supplied once at startup by [`seed_loudness`](PlayerHandle::seed_loudness).
-    /// Banked so a lazily- (or re-) spawned actor is re-seeded on spawn, the
-    /// hybrid-ReplayGain cache for previously-untagged tracks survives the actor's
-    /// lazy start just like the ReplayGain choice does.
-    loudness_seed: Mutex<Vec<(PathBuf, TrackLoudness)>>,
+    /// The app's persisted loudness cache (`path -> metrics`), supplied by
+    /// [`seed_loudness`](PlayerHandle::seed_loudness) at startup and refreshed by the
+    /// app's after-scan reconcile. Banked so a lazily- (or re-) spawned actor is
+    /// re-seeded on spawn, the hybrid-ReplayGain cache for previously-untagged tracks
+    /// survives the actor's lazy start just like the ReplayGain choice does. Keyed by
+    /// path (a `HashMap`) so a reconcile MERGES (upserts) into it rather than replacing
+    /// it, an entry for an offline / not-yet-scanned track is never dropped by a later
+    /// reseed, so a mid-session respawn still re-seeds the whole known set.
+    loudness_seed: Mutex<HashMap<PathBuf, TrackLoudness>>,
     /// The live per-track loudness map, keyed by the retag-stable AUDIO KEY
     /// (`Catalog::audio_key`): seeded at startup from `loudness.v2.tsv`
     /// ([`seed_loudness_v2`](PlayerHandle::seed_loudness_v2)) and accumulated from every
@@ -896,7 +899,7 @@ impl PlayerHandle {
                 exclusive_status: Arc::new(Mutex::new(ExclusiveStatus::Shared)),
                 replay_gain: Mutex::new((ReplayGainMode::Off, 0.0)),
                 loudness_mode: Mutex::new(LoudnessAnalysisMode::default()),
-                loudness_seed: Mutex::new(Vec::new()),
+                loudness_seed: Mutex::new(HashMap::new()),
                 loudness_map: Mutex::new(Arc::new(HashMap::new())),
                 recorder: Mutex::new(None),
                 dsp: Arc::new(Mutex::new(DspChain::default())),
@@ -2052,11 +2055,20 @@ impl PlayerHandle {
     /// away if one is already running. Like [`set_replay_gain`](Self::set_replay_gain),
     /// it never spawns an actor just to seed.
     pub fn seed_loudness(&self, entries: Vec<(PathBuf, TrackLoudness)>) {
-        *self
-            .inner
-            .loudness_seed
-            .lock()
-            .expect("loudness seed mutex") = entries.clone();
+        {
+            // Merge (upsert by path): the after-scan reconcile reseeds the current library
+            // each time, and merging keeps entries for offline / not-yet-scanned tracks
+            // banked instead of dropping them, so a mid-session respawn still re-seeds the
+            // whole known set.
+            let mut bank = self
+                .inner
+                .loudness_seed
+                .lock()
+                .expect("loudness seed mutex");
+            for (path, m) in &entries {
+                bank.insert(path.clone(), *m);
+            }
+        }
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
             actor.send(Command::SeedLoudness(entries));
         }
@@ -2810,12 +2822,14 @@ impl PlayerHandle {
         let (rg_mode, rg_preamp) = *self.inner.replay_gain.lock().expect("replay_gain mutex");
         // Snapshot the persisted loudness cache the same way, to re-seed the fresh
         // actor so previously-analyzed untagged tracks are normalized immediately.
-        let loudness_seed = self
+        let loudness_seed: Vec<(PathBuf, TrackLoudness)> = self
             .inner
             .loudness_seed
             .lock()
             .expect("loudness seed mutex")
-            .clone();
+            .iter()
+            .map(|(p, m)| (p.clone(), *m))
+            .collect();
         let loudness_mode = *self
             .inner
             .loudness_mode
@@ -3461,6 +3475,32 @@ mod tests {
             h.inner.player.lock().unwrap().is_none(),
             "no actor is spawned just to seed the cache"
         );
+    }
+
+    #[test]
+    fn seed_loudness_merges_so_an_offline_entry_survives_a_reseed() {
+        // reconcile_loudness re-seeds the bank after every scan; it MERGES (not replaces), so
+        // a banked entry for an offline / not-yet-scanned track is not lost. Warm start: a
+        // mid-session actor respawn then still re-seeds the whole known set, as before this task.
+        let h = PlayerHandle::offline();
+        let offline = PathBuf::from("/music/offline.flac");
+        h.seed_loudness(vec![(offline.clone(), test_loudness(-5.0))]);
+        // Two later reconcile-style reseeds of a different (live) set.
+        h.seed_loudness(vec![(
+            PathBuf::from("/music/live1.flac"),
+            test_loudness(-9.0),
+        )]);
+        h.seed_loudness(vec![(
+            PathBuf::from("/music/live2.flac"),
+            test_loudness(-8.0),
+        )]);
+        let bank = h.inner.loudness_seed.lock().unwrap();
+        assert_eq!(
+            bank.get(&offline),
+            Some(&test_loudness(-5.0)),
+            "an offline entry stays banked across reseeds (merge, not replace)"
+        );
+        assert_eq!(bank.len(), 3, "all three distinct entries are banked");
     }
 
     /// Minimal stereo-16-bit WAV (mirrors the backend actor tests' writer).

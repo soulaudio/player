@@ -1484,24 +1484,28 @@ fn record_loudness_v2_to(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut lines: Vec<(u64, String)> = Vec::new();
+    // (optional key, raw line): an unrecognized existing line is kept verbatim (keyless) so
+    // the upsert rewrite never silently drops it.
+    let mut lines: Vec<(Option<u64>, String)> = Vec::new();
     if let Ok(body) = std::fs::read_to_string(path) {
         for line in body.lines() {
-            if let Some((k, _)) = parse_loudness_v2_line(line) {
-                lines.push((k, line.to_string()));
+            if line.is_empty() {
+                continue;
             }
+            let key = parse_loudness_v2_line(line).map(|(k, _)| k);
+            lines.push((key, line.to_string()));
         }
     }
     let fresh = loudness_v2_line(audio_key, loudness);
     let mut replaced = false;
     for entry in &mut lines {
-        if entry.0 == audio_key {
+        if entry.0 == Some(audio_key) {
             entry.1 = fresh.clone();
             replaced = true;
         }
     }
     if !replaced {
-        lines.push((audio_key, fresh));
+        lines.push((Some(audio_key), fresh));
     }
     let body = lines
         .iter()
@@ -1551,7 +1555,10 @@ fn migrate_legacy_loudness_between(
             continue;
         }
         let Some((metrics, mtime, size, path)) = parse_legacy_loudness_line(line) else {
-            continue; // an unparseable/old line carries no usable data
+            // An unrecognized line carries no convertible data, but it is never silently
+            // dropped: keep it verbatim in the backup (lossless migration).
+            kept.push(line);
+            continue;
         };
         let path = PathBuf::from(path);
         let live_key = live_keys.get(path.as_path()).copied();
@@ -3031,6 +3038,102 @@ mod tests {
         assert!(!legacy2.exists(), "a fully-migrated legacy file is deleted");
         assert_eq!(load_loudness_v2_from(&v2b), vec![(0xA1u64, tl(-7.0))]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_keeps_an_unparseable_legacy_line_when_a_sibling_converts() {
+        // Losslessness: a corrupt/unrecognized legacy line must never be silently dropped,
+        // even when a SIBLING line converts (which triggers the rewrite). It is kept in the
+        // backup for inspection.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_keep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("loudness_cache.txt");
+        let v2 = dir.join("loudness.v2.tsv");
+
+        let fresh = dir.join("fresh.flac");
+        std::fs::write(&fresh, b"fresh audio bytes").unwrap();
+        record_loudness_to(&legacy, &fresh, &tl(-7.0)).unwrap();
+        // Append a corrupt, unparseable line.
+        let mut body = std::fs::read_to_string(&legacy).unwrap();
+        body.push_str("\nthis-is-not-a-valid-loudness-line");
+        std::fs::write(&legacy, &body).unwrap();
+
+        let live = vec![(fresh.clone(), 0xB2u64)];
+        migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
+
+        // The fresh line converted; the corrupt line survives in the backup.
+        assert_eq!(load_loudness_v2_from(&v2), vec![(0xB2u64, tl(-7.0))]);
+        let remaining = std::fs::read_to_string(&legacy).unwrap();
+        assert!(
+            remaining.contains("this-is-not-a-valid-loudness-line"),
+            "an unparseable line is never silently dropped: {remaining:?}"
+        );
+        assert!(
+            !remaining.contains("fresh.flac"),
+            "the converted line is dropped"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_loudness_v2_preserves_an_unparseable_existing_line() {
+        // An upsert rewrites the whole file; a corrupt existing line must be kept verbatim,
+        // not silently dropped.
+        let dir =
+            std::env::temp_dir().join(format!("soul_rune_loud_v2keep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        std::fs::write(
+            &v2,
+            "garbage-not-a-v2-line\n0000000000000005\t-5\t1\t-1\t2\t3",
+        )
+        .unwrap();
+
+        record_loudness_v2_to(&v2, 0xC3, &tl(-2.0)).unwrap();
+        let body = std::fs::read_to_string(&v2).unwrap();
+        assert!(
+            body.contains("garbage-not-a-v2-line"),
+            "a corrupt existing line is preserved on upsert: {body:?}"
+        );
+        assert_eq!(
+            load_loudness_v2_from(&v2).len(),
+            2,
+            "both the pre-existing key and the new one load"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_loudness_v2_skips_a_malformed_line() {
+        // A malformed v2 line is tolerated on load (skipped), and the rest load.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2mal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        std::fs::write(
+            &v2,
+            "not-hex\t-1\t2\t3\t4\t5\n000000000000000a\t-6\t2\t-1\t3\t4\nshort\tline",
+        )
+        .unwrap();
+        assert_eq!(
+            load_loudness_v2_from(&v2),
+            vec![(
+                0xA,
+                TrackLoudness {
+                    integrated_lufs: -6.0,
+                    lra: 2.0,
+                    true_peak_dbtp: -1.0,
+                    plr: 3.0,
+                    dr: 4.0,
+                }
+            )],
+            "only the well-formed line loads; malformed lines are skipped"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1381,6 +1381,29 @@ mod tests {
         v
     }
 
+    /// Simulate a metadata-only RETAG of a WAV: append a RIFF `LIST`/`INFO` (`IART`
+    /// artist) chunk and bump the RIFF size, leaving the audio `data` chunk byte-identical.
+    /// Since the audio key is XXH3 over the audio payload only, the key is unchanged.
+    fn retagged(mut wav_bytes: Vec<u8>, artist: &[u8]) -> Vec<u8> {
+        let mut val = artist.to_vec();
+        if val.len() % 2 == 1 {
+            val.push(0); // RIFF chunks are word-aligned
+        }
+        let mut info = Vec::new();
+        info.extend_from_slice(b"INFO");
+        info.extend_from_slice(b"IART");
+        info.extend_from_slice(&(artist.len() as u32).to_le_bytes());
+        info.extend_from_slice(&val);
+        let mut list = Vec::new();
+        list.extend_from_slice(b"LIST");
+        list.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        list.extend_from_slice(&info);
+        let old = u32::from_le_bytes(wav_bytes[4..8].try_into().unwrap());
+        wav_bytes[4..8].copy_from_slice(&(old + list.len() as u32).to_le_bytes());
+        wav_bytes.extend_from_slice(&list);
+        wav_bytes
+    }
+
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sas_lib_{}_{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -2436,6 +2459,64 @@ mod tests {
             v.loudness,
             Some(la),
             "the renamed file keeps its loudness via the audio key"
+        );
+    }
+
+    #[test]
+    fn baked_loudness_survives_a_retag_that_keeps_the_audio() {
+        // A metadata-only retag (tags change, audio bytes unchanged) keeps the audio key, so
+        // the measured loudness keyed on it is retained across the rescan. This exercises
+        // this task's own consuming code (the bake stamp by `audio_key`).
+        let root = tmpdir("loud_retag");
+        std::fs::write(root.join("song.wav"), wav(48_000, 48_000)).unwrap();
+        let roots = vec![root.clone()];
+
+        let probe = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .unwrap();
+        let id = probe.library.views()[0].id;
+        let key = probe.library.audio_key(id).expect("content key");
+        let la = TrackLoudness {
+            integrated_lufs: -13.0,
+            lra: 6.0,
+            true_peak_dbtp: -1.0,
+            plr: 10.0,
+            dr: 9.0,
+        };
+        let mut map = HashMap::new();
+        map.insert(key, la);
+
+        // Retag the SAME file (new IART tag, identical audio payload), then rescan.
+        std::fs::write(
+            root.join("song.wav"),
+            retagged(wav(48_000, 48_000), b"A New Artist"),
+        )
+        .unwrap();
+        let build = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &AtomicUsize::new(4),
+            &mut |_| {},
+            &map,
+        )
+        .unwrap();
+        let v = &build.library.views()[0];
+        assert_eq!(
+            build.library.audio_key(v.id),
+            Some(key),
+            "a retag that keeps the audio keeps the audio key"
+        );
+        assert_eq!(
+            v.loudness,
+            Some(la),
+            "the measured loudness is retained across a retag"
         );
     }
 

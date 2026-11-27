@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use soul_player_host::{
-    Band, BandKind, DspChain, DspUnit, EqUnit, MAX_BANDS, Profile, ProfileSet, ReplayGainMode,
-    SCAN_CACHE_VERSION, ScanCache, TrackLoudness, default_bands,
+    Band, BandKind, DspChain, DspUnit, EqUnit, Identity, MAX_BANDS, Metadata, Profile, ProfileSet,
+    ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, TrackLoudness,
+    default_bands,
 };
 // The persisted profile/chain exchange format now lives in the shared `soul-audio-dsp`
 // crate (re-exported through the host), so the DAP reads the identical shapes. This
@@ -448,6 +449,51 @@ fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Write `bytes` to `path` **durably**: write a sibling temp file, `fsync` it,
+/// atomically rename it over the target, then reopen the target and `fsync` it (on
+/// unix also `fsync` the parent directory so the rename's directory entry survives
+/// a crash). Stronger than [`atomic_write`], which only guarantees a reader never
+/// sees a torn file: a crash right after a rename can still drop the new contents
+/// that are still in the OS write-back cache. The durable variant is for the one
+/// piece of state that must never be lost once something that depends on it has
+/// happened, the per-root library [`Identity`]: a bake carrying freshly minted uids
+/// is published only after its identity is durably here, so a lost write would let
+/// the next scan re-mint and reuse those uids. The temp is removed on any failure.
+/// The caller ensures the parent dir exists.
+pub fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // Write + fsync the whole contents to the temp file before renaming it into
+    // place, so the rename can only ever expose complete, on-disk bytes.
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Reopen the renamed target and fsync it (some platforms want the file synced
+    // after the rename, not only before), then fsync the parent dir on unix so the
+    // rename itself is durable.
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.sync_all();
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Write the config as pretty TOML (best-effort).
@@ -1331,72 +1377,340 @@ fn record_loudness_to(
     atomic_write(cache_path, body)
 }
 
-// --- per-source scan cache (warm startup) ---
+// --- per-root durable scan state (v9: identity + metadata side files) ---
+//
+// Layout under `<config>/soul-player/scan/`:
+//   roots.toml                      { "<root path>" = { key, source_uid } }
+//   <key>.identity                  `Identity::encode()` bytes (durable: fsync'd)
+//   <key>.metadata                  postcard `{ version, Metadata }` (best-effort)
+//   retired/<key>.identity          a de-configured root's identity, kept for re-add
+//   <key>.identity.corrupt-<ts>     a quarantined, undecodable identity
+//
+// The two halves are persisted and versioned separately (`IDENTITY_VERSION` vs
+// `SCAN_CACHE_VERSION`): the identity is the one piece of state that must never be
+// lost or misread (user data hangs off its uids), so it is written durably and
+// *before* the bake that mints its uids is published; the metadata is
+// re-extractable, so a version mismatch or a lost write just costs a re-read.
 
-/// The on-disk scan cache: the host's per-source [`ScanCache`] map plus the
-/// importer's [`SCAN_CACHE_VERSION`] it was written with. A load whose stored
-/// version doesn't match the running importer discards the whole cache (a cold
-/// re-scan) so no stale, differently-extracted field is ever reused.
+/// FNV-1a over bytes (the 64-bit variant), the stable hash behind a per-root file
+/// `key` and the skip-if-unchanged identity check. Matches the reference vectors.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A root's canonical string form for hashing: components joined with `/`, ASCII
+/// case-folded on Windows (whose filesystem is case-insensitive, matching the
+/// host's `same_root`), so `E:/Lib` and `e:/lib` resolve to the same `key`.
+fn normalized_root(root: &Path) -> String {
+    let mut s = String::new();
+    for (i, c) in root.components().enumerate() {
+        if i > 0 {
+            s.push('/');
+        }
+        let part = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            s.push_str(&part.to_ascii_lowercase());
+        } else {
+            s.push_str(&part);
+        }
+    }
+    s
+}
+
+/// The per-root file stem: a 16-hex FNV-1a of the [`normalized_root`], short and
+/// filesystem-safe (a raw path is not a legal file name). Deterministic across
+/// launches, so re-persisting a root overwrites its own side files.
+fn root_key(root: &Path) -> String {
+    format!("{:016x}", fnv1a64(normalized_root(root).as_bytes()))
+}
+
+/// One `roots.toml` entry: the per-root file `key` plus the library `source_uid`
+/// (stored as 16-hex because a random `u64` exceeds TOML's i64 integer range).
+#[derive(Serialize, Deserialize, Clone)]
+struct RootEntry {
+    key: String,
+    source_uid: String,
+}
+
+/// The on-disk metadata side file: the re-extractable [`Metadata`] half plus the
+/// [`SCAN_CACHE_VERSION`] it was written with. A load whose stored version differs
+/// discards just the metadata (a re-read), never the identity.
 #[derive(Serialize, Deserialize)]
-struct PersistedCaches {
+struct PersistedMetadata {
     version: u32,
-    caches: HashMap<PathBuf, ScanCache>,
+    metadata: Metadata,
 }
 
-/// `<config>/soul-player/scan_caches.bin`: the per-source scan caches, stored in
-/// postcard (binary): the map is path-keyed and the stamps are `u128`, neither of
-/// which TOML carries cleanly, and the cache is large enough that a compact format
-/// matters.
-pub fn scan_caches_path() -> Option<PathBuf> {
-    Some(soul_player_dir()?.join("scan_caches.bin"))
+/// The app's filesystem-backed [`ScanStatePersister`]: writes each library root's
+/// durable [`Identity`] and disposable [`Metadata`] under `<config>/soul-player/scan/`.
+/// Injected into the host so the host itself stays free of config-path knowledge.
+pub struct FileScanState {
+    /// The `<config>/soul-player` dir (contains `scan/`). In production this is
+    /// [`soul_player_dir`]; [`at`](Self::at) roots it under a test config dir.
+    base: PathBuf,
+    /// The FNV-1a of the last identity bytes persisted per root, so an unchanged
+    /// identity is not rewritten on every scan (kept in memory; a fresh process
+    /// re-persists once).
+    persisted: std::sync::Mutex<HashMap<PathBuf, u64>>,
 }
 
-/// The persisted per-source scan caches (empty if the file is missing / unreadable
-/// / corrupt / written by an incompatible importer version). Seed the host with
-/// this at startup, **before** `set_sources`, so the first scan is a warm diff.
-pub fn load_scan_caches() -> HashMap<PathBuf, ScanCache> {
-    scan_caches_path()
-        .map(|p| load_scan_caches_from(&p))
+impl FileScanState {
+    /// Production: rooted at the real `<config>/soul-player` dir (`None` if the OS
+    /// config dir cannot be resolved).
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Some(Self::in_dir(soul_player_dir()?))
+    }
+
+    /// Test / explicit root: `config_root` is the parent of `soul-player/` (the OS
+    /// config dir), mirroring [`load_scan_state_at`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn at(config_root: &Path) -> Self {
+        Self::in_dir(config_root.join("soul-player"))
+    }
+
+    fn in_dir(base: PathBuf) -> Self {
+        Self {
+            base,
+            persisted: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn scan_dir(&self) -> PathBuf {
+        self.base.join("scan")
+    }
+    fn retired_dir(&self) -> PathBuf {
+        self.scan_dir().join("retired")
+    }
+    fn roots_toml(&self) -> PathBuf {
+        self.scan_dir().join("roots.toml")
+    }
+    fn identity_path(&self, key: &str) -> PathBuf {
+        self.scan_dir().join(format!("{key}.identity"))
+    }
+    fn metadata_path(&self, key: &str) -> PathBuf {
+        self.scan_dir().join(format!("{key}.metadata"))
+    }
+
+    /// Record (or refresh) `root`'s `roots.toml` entry, best-effort.
+    fn upsert_root(&self, root: &Path, key: &str, source_uid: u64) {
+        let mut map = read_roots(&self.roots_toml());
+        map.insert(
+            root.to_string_lossy().into_owned(),
+            RootEntry {
+                key: key.to_owned(),
+                source_uid: format!("{source_uid:016x}"),
+            },
+        );
+        write_roots(&self.roots_toml(), &map);
+    }
+
+    /// Drop `root`'s `roots.toml` entry (de-configured / retired), best-effort.
+    fn remove_root(&self, root: &Path) {
+        let path = self.roots_toml();
+        let mut map = read_roots(&path);
+        if map.remove(&root.to_string_lossy().into_owned()).is_some() {
+            write_roots(&path, &map);
+        }
+    }
+}
+
+/// Read `roots.toml` into its root-path -> entry map (empty if missing / malformed).
+fn read_roots(path: &Path) -> std::collections::BTreeMap<String, RootEntry> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-/// Persist the host's current per-source scan caches (best-effort, a failed write
-/// never breaks the UI). Call after a scan so the next launch is warm.
-pub fn save_scan_caches(caches: &HashMap<PathBuf, ScanCache>) {
-    if let Some(p) = scan_caches_path() {
-        let _ = save_scan_caches_to(&p, caches);
-    }
-}
-
-/// Read + version-check the cache from `path` (the testable core). A missing /
-/// unreadable / malformed file, or one whose stored version != the running
-/// [`SCAN_CACHE_VERSION`], yields an empty map (a cold start).
-fn load_scan_caches_from(path: &Path) -> HashMap<PathBuf, ScanCache> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return HashMap::new();
-    };
-    match postcard::from_bytes::<PersistedCaches>(&bytes) {
-        Ok(p) if p.version == SCAN_CACHE_VERSION => p.caches,
-        _ => HashMap::new(),
-    }
-}
-
-/// Serialize `caches` (stamped with the current [`SCAN_CACHE_VERSION`]) to `path`
-/// in postcard (the testable core of [`save_scan_caches`]), creating the parent
-/// dir as needed.
-fn save_scan_caches_to(path: &Path, caches: &HashMap<PathBuf, ScanCache>) -> std::io::Result<()> {
+/// Write the `roots.toml` map (best-effort, atomic), creating `scan/` as needed.
+fn write_roots(path: &Path, map: &std::collections::BTreeMap<String, RootEntry>) {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        let _ = std::fs::create_dir_all(dir);
     }
-    let payload = PersistedCaches {
-        version: SCAN_CACHE_VERSION,
-        // Clone is unavoidable here (we borrow the host's live map); the cache is
-        // written once per scan, so the cost is immaterial.
-        caches: caches.clone(),
+    if let Ok(body) = toml::to_string(map) {
+        let _ = atomic_write(path, body);
+    }
+}
+
+/// Decode an identity file, or quarantine it and return `None`. A file that does
+/// not decode (corrupt, or written by a newer build) is **never** patched from
+/// other state: it is renamed aside (`<name>.corrupt-<unix-seconds>`, kept for
+/// diagnosis / a future build) and the root is treated as gone (a cold scan that
+/// mints a fresh namespace), so stale bytes can never be read as live uids.
+fn decode_identity_or_quarantine(path: &Path) -> Option<Identity> {
+    let bytes = std::fs::read(path).ok()?;
+    match Identity::decode(&bytes) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut dest = path.as_os_str().to_owned();
+            dest.push(format!(".corrupt-{ts}"));
+            let _ = std::fs::rename(path, PathBuf::from(dest));
+            tracing::warn!(
+                ?path,
+                "library identity could not be decoded ({e}); quarantined"
+            );
+            None
+        }
+    }
+}
+
+/// Load a root's metadata side file, version-checked. A missing / unreadable /
+/// malformed file, or one written with a different [`SCAN_CACHE_VERSION`], yields
+/// [`Metadata::default`] (a re-read), never an error: the metadata is disposable.
+fn load_metadata(path: &Path) -> Metadata {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Metadata::default();
     };
-    let bytes = postcard::to_allocvec(&payload)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    atomic_write(path, bytes)
+    match postcard::from_bytes::<PersistedMetadata>(&bytes) {
+        Ok(p) if p.version == SCAN_CACHE_VERSION => p.metadata,
+        _ => Metadata::default(),
+    }
+}
+
+/// The persisted per-root scan state (production): one [`ScanCache`] per root with
+/// a durable identity. Seed the host with this at startup, **before** restoring the
+/// sources, so the first scan is a warm diff. A root whose identity is missing /
+/// corrupt is absent (a cold scan that mints a fresh namespace).
+#[must_use]
+pub fn load_scan_state() -> HashMap<PathBuf, ScanCache> {
+    soul_player_dir()
+        .map(|sp| load_scan_state_in(&sp))
+        .unwrap_or_default()
+}
+
+/// [`load_scan_state`] rooted under an explicit `config_root` (the parent of
+/// `soul-player/`), for tests.
+#[cfg(test)]
+#[must_use]
+pub fn load_scan_state_at(config_root: &Path) -> HashMap<PathBuf, ScanCache> {
+    load_scan_state_in(&config_root.join("soul-player"))
+}
+
+/// The scan-state loader over the `<config>/soul-player` dir `sp`.
+fn load_scan_state_in(sp: &Path) -> HashMap<PathBuf, ScanCache> {
+    // First v9 launch: a pre-v9 single-blob `scan_caches.bin` (any version) carried
+    // no durable identity, so it cannot be migrated, read it as a cold start. Rename
+    // it aside (never delete, never decode) so nothing is silently lost, then clean
+    // the backup up once every recorded root has a persisted identity (below).
+    let blob = sp.join("scan_caches.bin");
+    let backup = sp.join("scan_caches.v4.bak");
+    if blob.exists() {
+        let _ = std::fs::rename(&blob, &backup);
+    }
+
+    let scan = sp.join("scan");
+    let roots = read_roots(&scan.join("roots.toml"));
+    let mut out = HashMap::new();
+    let mut all_present = !roots.is_empty();
+    for (root, entry) in &roots {
+        match decode_identity_or_quarantine(&scan.join(format!("{}.identity", entry.key))) {
+            Some(identity) => {
+                let metadata = load_metadata(&scan.join(format!("{}.metadata", entry.key)));
+                out.insert(
+                    PathBuf::from(root),
+                    ScanCache::from_parts(identity, metadata),
+                );
+            }
+            None => all_present = false,
+        }
+    }
+    // The v4 backup is kept until every recorded root has a durable identity; once
+    // they all do, the pre-v9 cache is provably redundant, so drop it.
+    if backup.exists() && all_present {
+        let _ = std::fs::remove_file(&backup);
+    }
+    out
+}
+
+impl ScanStatePersister for FileScanState {
+    fn persist_identity(&self, root: &Path, identity: &Identity) -> std::io::Result<()> {
+        let encoded = identity.encode();
+        let hash = fnv1a64(&encoded);
+        // Skip the write when this identity is byte-for-byte what we last persisted
+        // for this root (the encoding is deterministic): an unchanged library must
+        // not rewrite (and re-fsync) its identity on every rescan.
+        if self
+            .persisted
+            .lock()
+            .expect("persisted mutex")
+            .get(root)
+            .copied()
+            == Some(hash)
+        {
+            return Ok(());
+        }
+        let key = root_key(root);
+        let path = self.identity_path(&key);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        durable_write(&path, &encoded)?;
+        self.upsert_root(root, &key, identity.source_uid());
+        self.persisted
+            .lock()
+            .expect("persisted mutex")
+            .insert(root.to_path_buf(), hash);
+        Ok(())
+    }
+
+    fn persist_metadata(&self, root: &Path, metadata: &Metadata) {
+        let key = root_key(root);
+        let path = self.metadata_path(&key);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let payload = PersistedMetadata {
+            version: SCAN_CACHE_VERSION,
+            metadata: metadata.clone(),
+        };
+        if let Ok(bytes) = postcard::to_allocvec(&payload) {
+            let _ = atomic_write(&path, bytes);
+        }
+    }
+
+    fn retire(&self, root: &Path) {
+        let key = root_key(root);
+        let retired = self.retired_dir();
+        let _ = std::fs::create_dir_all(&retired);
+        // Keep the identity (so a re-add resumes the same uids), drop the disposable
+        // metadata, and forget the root so a re-persist after a restore writes.
+        let _ = std::fs::rename(
+            self.identity_path(&key),
+            retired.join(format!("{key}.identity")),
+        );
+        let _ = std::fs::remove_file(self.metadata_path(&key));
+        self.remove_root(root);
+        self.persisted.lock().expect("persisted mutex").remove(root);
+    }
+
+    fn load_prior(&self, root: &Path) -> Option<ScanCache> {
+        let key = root_key(root);
+        let live = self.identity_path(&key);
+        let retired = self.retired_dir().join(format!("{key}.identity"));
+        // Restore a retired identity on re-add: move it back into `scan/`.
+        if !live.exists() && retired.exists() {
+            if let Some(dir) = live.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::rename(&retired, &live);
+        }
+        let identity = decode_identity_or_quarantine(&live)?;
+        // A restored root re-appears in `roots.toml` so a plain load finds it too.
+        self.upsert_root(root, &key, identity.source_uid());
+        let metadata = load_metadata(&self.metadata_path(&key));
+        Some(ScanCache::from_parts(identity, metadata))
+    }
 }
 
 #[cfg(test)]
@@ -2375,114 +2689,210 @@ mod tests {
         );
     }
 
-    // --- scan cache (warm startup) ---
+    // --- per-root durable scan state (warm startup) ---
 
-    /// A minimal valid stereo PCM WAV (silence), enough for the importer to scan
-    /// it into one cached track.
-    fn tiny_wav() -> Vec<u8> {
-        let (rate, frames, channels, bits): (u32, u32, u16, u16) = (48_000, 4_800, 2, 16);
-        let block_align = channels * bits / 8;
-        let data_len = frames * u32::from(block_align);
-        let mut v = Vec::new();
-        v.extend_from_slice(b"RIFF");
-        v.extend_from_slice(&(36 + data_len).to_le_bytes());
-        v.extend_from_slice(b"WAVE");
-        v.extend_from_slice(b"fmt ");
-        v.extend_from_slice(&16u32.to_le_bytes());
-        v.extend_from_slice(&1u16.to_le_bytes());
-        v.extend_from_slice(&channels.to_le_bytes());
-        v.extend_from_slice(&rate.to_le_bytes());
-        v.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
-        v.extend_from_slice(&block_align.to_le_bytes());
-        v.extend_from_slice(&bits.to_le_bytes());
-        v.extend_from_slice(b"data");
-        v.extend_from_slice(&data_len.to_le_bytes());
-        v.resize(v.len() + data_len as usize, 0);
-        v
+    /// A unique throwaway dir for a test, removed when the guard drops. This repo
+    /// avoids the `tempfile` crate off Linux (see `organize_job.rs`), so the scan
+    /// tests roll their own: `.path()` mirrors `tempfile::TempDir` so the test
+    /// bodies read the same.
+    struct TmpDir(PathBuf);
+    impl TmpDir {
+        fn new() -> Self {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "soul-scan-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A non-ephemeral [`ScanCache`] with a real `source_uid`, so it carries an
+    /// identity that round-trips through `Identity::encode`/`decode`.
+    fn fixture_scan_cache_with_uids() -> ScanCache {
+        ScanCache::with_source_uid(0xdead_beef_0000_0001)
+    }
+
+    /// The single `*.identity` file under a test config root's `scan/` dir.
+    fn only_identity_file(config_root: &Path) -> PathBuf {
+        let scan = config_root.join("soul-player/scan");
+        std::fs::read_dir(&scan)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("identity"))
+            .expect("an .identity file was written")
     }
 
     #[test]
-    fn scan_caches_roundtrip_a_populated_cache() {
-        use soul_player_host::PlayerHandle;
-        let dir = std::env::temp_dir().join(format!("soul_rune_scancache_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.wav"), tiny_wav()).unwrap();
-
-        // Produce a *populated* cache via a real host scan, then persist + reload it,
-        // proving a non-empty ScanCache survives the on-disk binary format
-        // (entry fidelity, not just the map shell).
-        let h = PlayerHandle::offline();
-        h.set_sources(&[(dir.clone(), true)]).unwrap();
-        let snap = h.caches_snapshot();
-        assert_eq!(
-            snap.get(&dir).map(ScanCache::len),
-            Some(1),
-            "the host cached the scanned file"
+    fn durable_write_replaces_atomically_and_round_trips() {
+        let dir = TmpDir::new();
+        let f = dir.path().join("x.identity");
+        durable_write(&f, b"v1").unwrap();
+        durable_write(&f, b"v2").unwrap(); // overwrite
+        assert_eq!(std::fs::read(&f).unwrap(), b"v2");
+        assert!(
+            !dir.path().join("x.identity.tmp").exists(),
+            "temp cleaned up"
         );
-
-        let file = dir.join("scan_caches.bin");
-        save_scan_caches_to(&file, &snap).unwrap();
-        let loaded = load_scan_caches_from(&file);
-        assert_eq!(
-            loaded.get(&dir).map(ScanCache::len),
-            Some(1),
-            "a populated cache round-trips through the on-disk binary format"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn load_scan_caches_discards_a_stale_version() {
-        let dir =
-            std::env::temp_dir().join(format!("soul_rune_scancache_stale_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("scan_caches.bin");
+    fn identity_and_metadata_persist_and_reload_per_root() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let cache = fixture_scan_cache_with_uids();
+        let st = FileScanState::at(cfg.path());
+        let (identity, metadata) = cache.clone().into_parts();
+        st.persist_identity(root, &identity).unwrap();
+        st.persist_metadata(root, &metadata);
+        let loaded = load_scan_state_at(cfg.path());
+        assert_eq!(loaded[root].identity(), &identity);
+    }
 
-        // A file stamped with an incompatible importer version must be discarded
-        // (treated as a cold start) rather than reused with stale fields.
-        let stale = PersistedCaches {
+    #[test]
+    fn metadata_version_mismatch_keeps_the_identity() {
+        // The two independent version checks: `IDENTITY_VERSION` (owned by
+        // `Identity::decode`) and `SCAN_CACHE_VERSION` (the metadata side file). A
+        // metadata written with a different `SCAN_CACHE_VERSION` is discarded (a
+        // re-read) WITHOUT disturbing the identity half.
+        assert_eq!(
+            soul_player_host::IDENTITY_VERSION,
+            1,
+            "core v9 identity version"
+        );
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        // Overwrite the metadata side file with a mismatched version.
+        let key = root_key(root);
+        let meta_file = cfg.path().join(format!("soul-player/scan/{key}.metadata"));
+        let stale = PersistedMetadata {
             version: SCAN_CACHE_VERSION.wrapping_add(1),
-            caches: HashMap::new(),
+            metadata: Metadata::default(),
         };
-        std::fs::write(&file, postcard::to_allocvec(&stale).unwrap()).unwrap();
+        std::fs::write(&meta_file, postcard::to_allocvec(&stale).unwrap()).unwrap();
+        let loaded = load_scan_state_at(cfg.path());
+        assert_eq!(loaded[root].identity(), &identity, "identity intact");
         assert!(
-            load_scan_caches_from(&file).is_empty(),
-            "a mismatched-version cache is discarded"
+            loaded[root].metadata().is_empty(),
+            "mismatched metadata is discarded (default), not reused"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_pre_multi_disc_v3_scan_cache_is_discarded() {
-        // The multi-disc importer bumped the cache to v4 (RawTrack gained disc
-        // total/subtitle/MB release id); a v3 file must cold-start, not decode stale.
-        assert_eq!(SCAN_CACHE_VERSION, 4, "core multi-disc importer is v4");
-        let dir =
-            std::env::temp_dir().join(format!("soul_rune_scancache_v3_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("scan_caches.bin");
-        let v3 = PersistedCaches {
-            version: 3,
-            caches: HashMap::new(),
-        };
-        std::fs::write(&file, postcard::to_allocvec(&v3).unwrap()).unwrap();
+    fn a_corrupt_identity_is_renamed_and_treated_as_gone() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        // Garbage the identity bytes on disk.
+        let id_file = only_identity_file(cfg.path());
+        std::fs::write(&id_file, b"not an identity").unwrap();
+        let loaded = load_scan_state_at(cfg.path());
         assert!(
-            load_scan_caches_from(&file).is_empty(),
-            "a v3 cache is discarded"
+            !loaded.contains_key(root),
+            "a corrupt identity is treated as gone, never patched from other state"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!id_file.exists(), "the corrupt file was renamed aside");
+        let scan = cfg.path().join("soul-player/scan");
+        let has_quarantine = std::fs::read_dir(&scan)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(has_quarantine, "a .corrupt-<ts> quarantine file exists");
     }
 
     #[test]
-    fn load_missing_scan_caches_is_empty() {
+    fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
+        assert_eq!(SCAN_CACHE_VERSION, 6, "core v9 metadata version");
+        let cfg = TmpDir::new();
+        std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
+        std::fs::write(
+            cfg.path().join("soul-player/scan_caches.bin"),
+            b"any-old-blob",
+        )
+        .unwrap();
+        let loaded = load_scan_state_at(cfg.path());
         assert!(
-            load_scan_caches_from(Path::new("/no/such/soul-player/scan_caches.bin")).is_empty(),
-            "a missing cache file loads as an empty (cold) cache"
+            loaded.is_empty(),
+            "no identity-bearing data pre-v9, so cold scan"
+        );
+        assert!(
+            cfg.path().join("soul-player/scan_caches.v4.bak").exists(),
+            "blob renamed, not decoded"
+        );
+        assert!(
+            !cfg.path().join("soul-player/scan_caches.bin").exists(),
+            "the original blob is gone (renamed aside)"
+        );
+    }
+
+    #[test]
+    fn retired_identity_is_restored_when_the_same_root_is_re_added() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        st.retire(root);
+        assert!(
+            !load_scan_state_at(cfg.path()).contains_key(root),
+            "a retired root is not loaded"
+        );
+        let restored = st
+            .load_prior(root)
+            .expect("re-adding the root restores its retired identity");
+        assert_eq!(
+            restored.identity(),
+            &identity,
+            "the same uids after restore"
+        );
+        assert_eq!(
+            load_scan_state_at(cfg.path())[root].identity(),
+            &identity,
+            "and a plain load finds it again"
+        );
+    }
+
+    #[test]
+    fn second_launch_with_no_changes_writes_no_identity_bytes() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        // Tamper the identity file: a skip-if-unchanged persist must NOT rewrite it.
+        let id_file = only_identity_file(cfg.path());
+        std::fs::write(&id_file, b"TAMPER").unwrap();
+        st.persist_identity(root, &identity).unwrap();
+        assert_eq!(
+            std::fs::read(&id_file).unwrap(),
+            b"TAMPER",
+            "an unchanged identity is not rewritten"
+        );
+    }
+
+    #[test]
+    fn missing_scan_state_is_empty() {
+        let cfg = TmpDir::new();
+        assert!(
+            load_scan_state_at(cfg.path()).is_empty(),
+            "no scan dir loads as an empty (cold) state"
         );
     }
 

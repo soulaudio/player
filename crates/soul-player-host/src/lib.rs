@@ -40,7 +40,7 @@ use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 use soul_player_backend::library::TrackSource;
 use soul_player_backend::{
-    AudioPlayer, IncrementalBuild, IndexBlob, Library, OutputConfig, cover_bytes,
+    AudioPlayer, IncrementalBuild, IndexBlob, Library, OutputConfig, cover_bytes, empty_index_blob,
 };
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
 
@@ -75,11 +75,12 @@ pub use soul_audio_playlist::{
     select_cover, slugify,
 };
 pub use soul_player_backend::{
-    BrowseAxis, Command, Cover, DiscSection, Event, LoudnessAnalysisMode, PlayState, QueueState,
-    RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, SignalPath,
-    SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackView,
-    album_identity_key, album_tracklist, disc_track_key, is_unlocated_album_identity_key,
-    unlocated_album_identity_key,
+    BrowseAxis, Command, Cover, DiscSection, Event, IDENTITY_VERSION, Identity,
+    LoudnessAnalysisMode, Metadata, NoopPersister, PlayState, QueueState, RepeatMode,
+    ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, ScanStatePersister,
+    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness,
+    TrackView, album_identity_key, album_tracklist, disc_track_key,
+    is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
 };
 
 type Subscriber = Box<dyn Fn(Event) + Send>;
@@ -764,7 +765,27 @@ struct Inner {
     /// The latest live-loudness snapshot (momentary/short-term LUFS + peak), written by the
     /// sink's meter (pump thread) and polled by the UI. Same `Arc` across respawns.
     live_loudness: LiveLoudnessShared,
+    /// Durable scan-state persistence (v9). A rescan writes each root's
+    /// [`Identity`] through this seam **before** publishing its bake (persist
+    /// before publish), so no uid is ever handed out without a durable record.
+    /// The app injects a filesystem-backed `config::FileScanState`, the server its
+    /// own, tests an in-memory or failing one; the default
+    /// [`NoopPersister`] persists nothing (offline / headless), publishing bakes as
+    /// before. Replaceable once, at construction, via
+    /// [`with_persister`](PlayerHandle::with_persister).
+    persister: Mutex<Arc<dyn ScanStatePersister>>,
+    /// When the disposable metadata half was last flushed to the persister. The
+    /// metadata persist after a publish is coalesced to at most once per
+    /// [`METADATA_COALESCE`] while scans keep coming (a lost metadata write only
+    /// costs a re-read); [`flush_scan_state`](PlayerHandle::flush_scan_state)
+    /// forces a final write on exit.
+    last_metadata_flush: Mutex<Option<std::time::Instant>>,
 }
+
+/// How often the disposable metadata half is flushed to the persister while scans
+/// keep coming (identity is always written synchronously before a publish; this
+/// only throttles the re-extractable metadata).
+const METADATA_COALESCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The one UI contract both heads bind to. Owns the backend actor (spawned lazily
 /// on first playback), the current library, and an event fan-out.
@@ -847,8 +868,19 @@ impl PlayerHandle {
                 dsp: Arc::new(Mutex::new(DspChain::default())),
                 spectrum: Arc::new(Mutex::new(SpectrumFrame::default())),
                 live_loudness: Arc::new(Mutex::new(LiveLoudnessFrame::default())),
+                persister: Mutex::new(Arc::new(NoopPersister)),
+                last_metadata_flush: Mutex::new(None),
             }),
         }
+    }
+
+    /// Inject the durable scan-state [`persister`](Inner::persister) (the app's
+    /// `config::FileScanState`, the server's own, or a test double) in place of the
+    /// default no-op. Set it once, at startup, before the first scan, so every
+    /// rescan persists identity before publishing its bake.
+    pub fn with_persister(self, persister: Arc<dyn ScanStatePersister>) -> Self {
+        *self.inner.persister.lock().expect("persister mutex") = persister;
+        self
     }
 
     /// Scan `dir` into a `Library`, swap it in, and start playing from track 0.
@@ -988,15 +1020,34 @@ impl PlayerHandle {
             .filter(|(_, m)| **m)
             .map(|(r, _)| r.clone())
             .collect();
-        // Warm priors for the roots we scan: each root's cached scan state (empty =
-        // a cold scan), so only new/changed files are re-read.
-        let priors: Vec<ScanCache> = {
+        // Warm priors for the roots we scan: each root's cached scan state, so only
+        // new/changed files are re-read. A root with no in-memory cache (a re-added
+        // source whose cache was pruned) falls back to its durable prior through the
+        // persister, which restores a retired identity, so it resumes with the same
+        // uids instead of cold-scanning into a fresh namespace. An empty cache is a
+        // genuine cold scan.
+        let in_memory: Vec<Option<ScanCache>> = {
             let caches = self.inner.caches.lock().expect("caches mutex");
             rescan_roots
                 .iter()
-                .map(|r| caches.get(r).cloned().unwrap_or_default())
+                .map(|r| caches.get(r).cloned())
                 .collect()
         };
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        let priors: Vec<ScanCache> = rescan_roots
+            .iter()
+            .zip(in_memory)
+            .map(|(r, cached)| {
+                cached
+                    .or_else(|| persister.load_prior(r))
+                    .unwrap_or_default()
+            })
+            .collect();
         // Resolve the extraction parallelism for the current indexing mode. Copy the
         // mode out of the lock first: the initial sample can sleep ~200 ms and we
         // don't want to block a concurrent mode change.
@@ -1035,45 +1086,26 @@ impl PlayerHandle {
         // `Some` tick, so the UI's show→hide can't be left stuck.
         self.broadcast_scan_progress(None);
         let IncrementalBuild {
-            library: scanned,
-            caches: fresh,
+            // The scan's aggregate library and its flat `caches`/`bytes` are rederived
+            // below from the per-root `RootScan`s, so only roots whose identity was
+            // durably persisted (persist before publish) reach the published library.
+            library: _,
+            caches: _,
             removed,
             skipped,
-            bytes: fresh_bytes,
-            // The per-root `RootScan`s (v9); a later task reworks this method to
-            // persist identity and publish from them. Not consumed yet.
-            roots: _,
+            bytes: _,
+            roots: root_scans,
         } = build?;
         drop(sampler); // stop the sampler as soon as the scan is done
-
-        // Assemble the final library + the per-root bytes to cache. A full rescan IS
-        // the scanned library; a scoped one interleaves the freshly-baked bytes of the
-        // re-scanned roots with the cached bytes of the reused ones, in `to_scan`
-        // order, and rebuilds the aggregate from them.
-        let (library, store_bytes): (Library, Vec<(PathBuf, IndexBlob)>) = if affected.is_none() {
-            let store = to_scan
-                .iter()
-                .cloned()
-                .zip(fresh_bytes.iter().cloned())
-                .collect();
-            (scanned, store)
-        } else {
-            let cached = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            let (roots, merged, store) =
-                merge_scoped_bytes(&to_scan, &rescan_mask, fresh_bytes, &cached);
-            drop(cached);
-            (Library::from_source_bytes(&roots, merged), store)
-        };
 
         // If the configured folder set changed WHILE this scan ran, this result is
         // stale: a source was added / removed / toggled since `cfg` was snapshotted,
         // and that change triggered its OWN fresh rescan which owns the authoritative
-        // commit. Committing this stale scan would clobber that and could resurrect a
-        // just-removed source (library / source_bytes / last_sources would show it
-        // while `folders` already says it is gone). Bail without touching any shared
-        // state and report the current committed view; the config-change rescan has
-        // it right. (The common case, no concurrent config change, compares equal and
-        // falls straight through.)
+        // commit. Bail before persisting or publishing anything, committing this stale
+        // scan would clobber that and could resurrect a just-removed source, and
+        // persisting its identity here would be wasted work the authoritative rescan
+        // redoes. (The common case, no concurrent config change, falls straight
+        // through.)
         if *self.inner.folders.lock().expect("folders mutex") != cfg {
             return Ok(ScanReport {
                 update: WatchUpdate {
@@ -1085,16 +1117,99 @@ impl PlayerHandle {
             });
         }
 
+        // Persist each rescanned root's identity DURABLY before its bake is published
+        // (persist before publish): a bake carries freshly minted uids, so publishing
+        // them before the identity that owns them is on disk would let a crash reuse
+        // them on the next scan. On `Ok`, the root publishes its fresh bytes + cache
+        // and its move journal is truncated (below, once the library is live). On
+        // `Err`, the root keeps its previously published bytes + cache (or publishes
+        // empty if it had none), its journal is left intact for the next scan, and a
+        // [`Event::LibraryStateNotSaved`] warns the UI. `committed_*` are parallel to
+        // `rescan_roots`, exactly what the assembly below expects per re-scanned root.
+        let prior_bytes = self
+            .inner
+            .source_bytes
+            .lock()
+            .expect("source_bytes mutex")
+            .clone();
+        let prior_caches = self.inner.caches.lock().expect("caches mutex").clone();
+        let mut committed_bytes: Vec<IndexBlob> = Vec::with_capacity(root_scans.len());
+        let mut committed_caches: Vec<ScanCache> = Vec::with_capacity(root_scans.len());
+        let mut truncate_marks: Vec<(PathBuf, journal::Mark)> = Vec::new();
+        let mut metadata_to_persist: Vec<(PathBuf, Metadata)> = Vec::new();
+        for rs in root_scans {
+            match persister.persist_identity(&rs.root, rs.cache.identity()) {
+                Ok(()) => {
+                    if !rs.journal_mark.is_empty() {
+                        truncate_marks.push((rs.root.clone(), rs.journal_mark));
+                    }
+                    metadata_to_persist.push((rs.root.clone(), rs.cache.metadata().clone()));
+                    committed_caches.push(rs.cache);
+                    committed_bytes.push(rs.bytes);
+                }
+                Err(e) => {
+                    tracing::error!(
+                        root = ?rs.root,
+                        error = %e,
+                        "scan state not persisted; holding the last saved state for this root"
+                    );
+                    self.emit(Event::LibraryStateNotSaved {
+                        root: rs.root.clone(),
+                        error: e.to_string(),
+                    });
+                    committed_bytes.push(
+                        prior_bytes
+                            .get(&rs.root)
+                            .cloned()
+                            .unwrap_or_else(empty_index_blob),
+                    );
+                    committed_caches.push(prior_caches.get(&rs.root).cloned().unwrap_or_default());
+                }
+            }
+        }
+
+        // Assemble the final library + the per-root bytes to cache from the committed
+        // bytes. A full rescan uses them directly (parallel to `to_scan`); a scoped one
+        // interleaves them with the cached bytes of the roots it reused, in `to_scan`
+        // order, and rebuilds the aggregate from them.
+        let (library, store_bytes): (Library, Vec<(PathBuf, IndexBlob)>) = if affected.is_none() {
+            let store = to_scan
+                .iter()
+                .cloned()
+                .zip(committed_bytes.iter().cloned())
+                .collect();
+            (Library::from_source_bytes(&to_scan, committed_bytes), store)
+        } else {
+            let cached = self.inner.source_bytes.lock().expect("source_bytes mutex");
+            let (roots, merged, store) =
+                merge_scoped_bytes(&to_scan, &rescan_mask, committed_bytes, &cached);
+            drop(cached);
+            (Library::from_source_bytes(&roots, merged), store)
+        };
+
         let configured: HashSet<&PathBuf> = cfg.iter().map(|f| &f.path).collect();
         // Refresh the re-scanned roots' caches; keep configured-but-unscanned roots
-        // warm (a disabled / offline source re-aggregates when it returns); prune
-        // caches for roots no longer configured.
-        {
+        // warm (a disabled / offline source re-aggregates when it returns); retire the
+        // durable identity of roots no longer configured (moved aside, never deleted,
+        // so a re-add keeps its uids) and prune their in-memory cache.
+        let retired: Vec<PathBuf> = {
             let mut caches = self.inner.caches.lock().expect("caches mutex");
-            for (root, cache) in rescan_roots.iter().zip(fresh) {
+            for (root, cache) in rescan_roots.iter().zip(committed_caches) {
                 caches.insert(root.clone(), cache);
             }
+            let gone: Vec<PathBuf> = caches
+                .keys()
+                .filter(|p| !configured.contains(*p))
+                .cloned()
+                .collect();
             caches.retain(|p, _| configured.contains(p));
+            gone
+        };
+        // Retire each de-configured root's durable identity (moved aside, never
+        // deleted, so a re-add keeps its uids) and drop its disposable metadata,
+        // outside the caches lock (it is file I/O).
+        for root in &retired {
+            persister.retire(root);
         }
         // Same bookkeeping for the baked-bytes cache (refresh re-scanned, prune gone).
         {
@@ -1107,6 +1222,11 @@ impl PlayerHandle {
         let lib = Arc::new(library);
         let counts = lib.source_counts(); // (root, n) for the scanned roots only
         self.set_library(lib);
+        // The identity of every committed root is now durable, so it is safe to drop
+        // the move-journal lines this scan consumed (off the UI thread, with a short
+        // retry) and to flush the disposable metadata half (coalesced).
+        Self::truncate_journals(truncate_marks);
+        self.persist_metadata_coalesced(metadata_to_persist);
         // Status for the FULL configured set, disabled / unavailable sources are
         // listed too, with 0 tracks, so the caller can render and re-enable them.
         let local_sources: Vec<SourceStatus> = cfg
@@ -1175,6 +1295,102 @@ impl PlayerHandle {
             removed,
             skipped,
         })
+    }
+
+    /// Drop the move-journal lines each committed scan consumed, now the identity
+    /// that recorded them is durable (the journal-truncation contract: persist,
+    /// then truncate). Runs on a detached worker so a locked / slow journal never
+    /// stalls the scan, with a short backoff (50 ms / 200 ms / 1 s) because the
+    /// journal lock may be briefly held by a concurrent recorder; a final failure
+    /// is only logged, the next scan re-reads and re-truncates the same lines
+    /// harmlessly (already-applied moves report as ignored).
+    fn truncate_journals(marks: Vec<(PathBuf, journal::Mark)>) {
+        if marks.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for (root, mark) in marks {
+                let mut last_err = match journal::truncate(&root, &mark) {
+                    Ok(_) => continue,
+                    Err(e) => e,
+                };
+                let mut done = false;
+                for backoff_ms in [50u64, 200, 1000] {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    match journal::truncate(&root, &mark) {
+                        Ok(_) => {
+                            done = true;
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                if !done {
+                    tracing::warn!(
+                        ?root,
+                        error = %last_err,
+                        "move journal truncate failed after retries; next scan re-reads it"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Flush the disposable metadata half of each committed root after a publish,
+    /// coalesced to at most once per [`METADATA_COALESCE`] while scans keep coming:
+    /// metadata is re-extractable, so a skipped write only costs a later re-read,
+    /// and a tight burst of watcher rescans must not thrash the disk. Runs on a
+    /// detached worker (the write can be large). A final write on exit is forced by
+    /// [`flush_scan_state`](Self::flush_scan_state).
+    fn persist_metadata_coalesced(&self, roots_meta: Vec<(PathBuf, Metadata)>) {
+        if roots_meta.is_empty() {
+            return;
+        }
+        {
+            let mut last = self
+                .inner
+                .last_metadata_flush
+                .lock()
+                .expect("metadata flush mutex");
+            let now = std::time::Instant::now();
+            match *last {
+                Some(t) if now.duration_since(t) < METADATA_COALESCE => return,
+                _ => *last = Some(now),
+            }
+        }
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        std::thread::spawn(move || {
+            for (root, meta) in roots_meta {
+                persister.persist_metadata(&root, &meta);
+            }
+        });
+    }
+
+    /// Force a final flush of every warm root's disposable metadata half to the
+    /// persister, bypassing the coalesce window. The identity half is already
+    /// durable (written before every publish); this only saves a re-read next
+    /// launch, so the app calls it once on exit.
+    pub fn flush_scan_state(&self) {
+        let caches = self.inner.caches.lock().expect("caches mutex").clone();
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        *self
+            .inner
+            .last_metadata_flush
+            .lock()
+            .expect("metadata flush mutex") = Some(std::time::Instant::now());
+        for (root, cache) in &caches {
+            persister.persist_metadata(root, cache.metadata());
+        }
     }
 
     /// Seed the configured-source set from `(path, enabled)` pairs, replacing any
@@ -3896,6 +4112,77 @@ mod tests {
             removals,
             vec![(aroot, 1)],
             "exactly one deletion warning, carrying the right root and count"
+        );
+    }
+
+    /// A [`ScanStatePersister`] whose identity write ALWAYS fails, to exercise
+    /// persist-before-publish: a bake that could not have its identity durably
+    /// saved must not be published.
+    struct FailingPersister;
+    impl ScanStatePersister for FailingPersister {
+        fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full (test)"))
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+    }
+
+    /// The number of tracks the published library exposes: a published bake carries
+    /// its tracks, a suppressed one shows empty.
+    fn library_track_count(h: &PlayerHandle) -> usize {
+        h.views().len()
+    }
+
+    /// Whether `root`'s move journal still holds lines (not truncated).
+    fn journal_has_pending_lines(root: &Path) -> bool {
+        std::fs::read(journal::path(root))
+            .map(|b| !b.is_empty())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_failing_persister_keeps_old_bytes_and_leaves_the_journal() {
+        let a = folder_with("persist_fail", &["a.wav"]);
+        let root = a.path().to_path_buf();
+        let h = PlayerHandle::offline().with_persister(Arc::new(FailingPersister));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+
+        // A move was recorded in the journal (as the organizer would), so the scan
+        // reads it and produces a non-empty mark to (conditionally) truncate.
+        journal::record(&root, &[("old/01.wav", "new/01.wav")]).unwrap();
+
+        // First scan: the bake carries a's track + freshly minted uids, but the
+        // identity write fails, so it is NOT published, the root shows empty.
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let before = library_track_count(&h);
+        assert_eq!(
+            before, 0,
+            "a failed-persist first scan publishes empty, not the unpersisted bake"
+        );
+
+        // Add another file and rescan: the identity write fails again.
+        std::fs::write(root.join("b.wav"), wav(48_000, 96_000)).unwrap();
+        h.rescan_sources().unwrap();
+
+        assert_eq!(
+            library_track_count(&h),
+            before,
+            "a bake carrying unpersisted uids is NOT published"
+        );
+        assert!(
+            events
+                .lock()
+                .expect("ev mutex")
+                .iter()
+                .any(|e| matches!(e, Event::LibraryStateNotSaved { .. })),
+            "the UI is warned that the library state was not saved"
+        );
+        assert!(
+            journal_has_pending_lines(&root),
+            "the move journal is not truncated while the identity is unsaved"
         );
     }
 

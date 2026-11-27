@@ -1799,6 +1799,14 @@ impl State {
                     PlaybackNotice::Failed
                 });
             }
+            // A rescan baked a root but could not durably persist its scan state, so
+            // that bake was NOT published (publishing unpersisted uids risks reuse):
+            // the root kept its last saved state. Logged for now; a user-facing
+            // "library could not be saved" notice (with its own localized strings) is
+            // a later task.
+            Event::LibraryStateNotSaved { root, error } => {
+                tracing::error!(?root, %error, "library scan state was not saved");
+            }
         }
     }
 }
@@ -1944,10 +1952,9 @@ pub(crate) fn apply_and_save(s: &mut State, up: WatchUpdate) {
         .map(|x| (x.path.clone(), x.enabled))
         .collect();
     config::save_sources_enabled(&entries);
-    // A Sources mutation just re-scanned (the host refreshed its per-source
-    // caches); persist them so the next launch stays warm, with this add/remove/
-    // toggle already folded in.
-    config::save_scan_caches(&s.host.caches_snapshot());
+    // The rescan this mutation triggered already persisted each root's identity
+    // durably (persist before publish) and scheduled its metadata flush through the
+    // host's `ScanStatePersister`, so there is nothing to save here any more.
 }
 
 /// Whether to pre-warm the output device at startup (see [`apply_startup_scan`]). Pre-warm
@@ -4573,16 +4580,20 @@ fn autoplay_from_env(s: &mut State) {
 }
 
 /// Final best-effort flush on app exit, window close, Quit, or OS logout, run
-/// once even if both `on_close` and `on_quit` fire. Config is already persisted
-/// on change; this captures the warm-startup scan caches updated this session and
-/// marks a clean exit (so the next launch doesn't show the crash prompt).
+/// once even if both `on_close` and `on_quit` fire. Config is already persisted on
+/// change and each root's identity is durable (written before every publish); this
+/// forces a final flush of the warm-startup metadata half and marks a clean exit
+/// (so the next launch doesn't show the crash prompt).
 fn flush_on_exit(s: &mut State) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::SeqCst) {
         return;
     }
-    config::save_scan_caches(&s.host.caches_snapshot());
+    // Force a final flush of each warm root's disposable metadata half (the identity
+    // half is already durable, written before every publish), so the next launch is
+    // warm with no re-read. The coalesce window is bypassed on exit.
+    s.host.flush_scan_state();
     // Persist the window geometry so the next launch reopens where we left off.
     // `placement()` reads the live window, so it must happen before teardown.
     if let Some(p) = WINDOW
@@ -5649,6 +5660,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     let host = PlayerHandle::new();
+    // Inject the durable scan-state persister (v9): every rescan now writes each
+    // root's identity through this seam BEFORE publishing its bake, and the app's
+    // startup load / exit flush go through the same per-root `scan/` layout. Falls
+    // back to the host's no-op persister if the OS config dir cannot be resolved.
+    let host = match config::FileScanState::new() {
+        Some(fss) => host.with_persister(std::sync::Arc::new(fss)),
+        None => host,
+    };
     // Restore the persisted output-device choice BEFORE any autoload/open spawns
     // the actor, so the first playback session already targets the chosen device
     // (empty / absent config = system default).
@@ -5670,11 +5689,12 @@ fn main() -> anyhow::Result<()> {
     // entries already dropped on load) BEFORE any spawn, so a previously-analyzed
     // untagged track is normalized this session with no re-scan.
     host.seed_loudness(config::load_loudness_cache());
-    // Seed the per-source scan caches from the persisted file BEFORE restoring the
-    // sources, so the startup scan is a warm diff (only new/changed files re-read)
-    // instead of a cold full read of the whole library. A stale-version cache was
-    // already discarded on load.
-    host.seed_caches(config::load_scan_caches());
+    // Seed the per-root scan state (durable identity + disposable metadata) from the
+    // persisted `scan/` layout BEFORE restoring the sources, so the startup scan is a
+    // warm diff (only new/changed files re-read) instead of a cold full read. A
+    // missing / corrupt identity is absent (that root cold-scans); a mismatched
+    // metadata version loads as empty (a re-read), never taking the identity with it.
+    host.seed_caches(config::load_scan_state());
     // Restore the indexing-speed choice BEFORE the startup scan so it uses the
     // user's mode (default Automatic → adapts to CPU load).
     host.set_indexing_mode(IndexingMode::from_config(&config::load_indexing_mode()));

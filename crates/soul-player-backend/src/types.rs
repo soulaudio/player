@@ -349,6 +349,18 @@ pub enum Event {
         /// The format can't be decoded in this build (vs. a different failure).
         unsupported: bool,
     },
+    /// A rescan baked `root` but its new scan state could not be durably persisted
+    /// (the identity write failed), so that bake was **not** published: publishing
+    /// uids whose identity never reached disk would risk reuse on the next scan.
+    /// The root keeps its previously published state (or shows empty if it had
+    /// none). Emitted once per affected root so a UI can warn that the library
+    /// could not be saved and offer a retry. `error` is the human-readable cause.
+    LibraryStateNotSaved {
+        /// The source root whose scan state failed to persist.
+        root: PathBuf,
+        /// The underlying I/O error, for the notice and the log.
+        error: String,
+    },
 }
 
 /// Now-playing + transport snapshot, emitted ~8×/s and on any change.

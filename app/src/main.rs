@@ -181,16 +181,23 @@ impl AlbumRef {
 
 /// The open fullscreen scans viewer: which album's gallery, and the index (into the
 /// role-ordered `ScanModel::items`) of the page being shown. Opened by a grid cell
-/// (`open_scans_viewer`); the overlay + keyboard navigation are Task 5.
+/// (`open_scans_viewer`); the overlay renders it and the keyboard (`handle_key`) drives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScansViewer {
     pub album: AlbumUidRef,
     pub cur: usize,
+    /// Whether the arrow keys wrap past the ends (D3: default `false`, so the ends clamp and
+    /// Home/End are the way to jump to the first/last scan). Left reachable for a future toggle.
+    pub wrap: bool,
 }
 
 /// Open the fullscreen scans viewer at page `cur` of `album`'s gallery.
 pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
-    s.scans_viewer = Some(ScansViewer { album, cur });
+    s.scans_viewer = Some(ScansViewer {
+        album,
+        cur,
+        wrap: false,
+    });
 }
 
 /// Close the fullscreen scans viewer (back to the album page).
@@ -224,6 +231,59 @@ pub(crate) fn prefetch_viewer(s: &State) {
                 2048.0,
             );
         }
+    }
+}
+
+/// Drive the fullscreen scans viewer from the keyboard WHILE IT IS OPEN: the arrows page
+/// Previous/Next (clamping at the ends unless `ScansViewer::wrap`), Home/End jump to the first
+/// and last scan, and Escape closes the viewer. Each page move warms the new neighbours through
+/// [`prefetch_viewer`] so the next step lands on a decoded image. Returns `true` when it consumed
+/// the key. A no-op returning `false` when the viewer is closed (so the caller's transport/other
+/// handlers still see the key) and for Ctrl-chorded Left/Right (left to the transport's prev/next
+/// track). Shared by [`handle_key`] (the app shortcut path) and the overlay's own `El::on_key`,
+/// which runs ahead of the modal's focus traversal when one of the viewer controls holds focus,
+/// so it is a free function rather than a closure.
+pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
+    let Some(v) = s.scans_viewer else {
+        return false;
+    };
+    let len = s.scan_model(&v.album).map_or(0, |m| m.items.len());
+    match key {
+        Key::Escape => {
+            close_scans_viewer(s);
+            true
+        }
+        Key::Left if !ctrl => {
+            if let Some(vv) = s.scans_viewer.as_mut() {
+                vv.cur = scans::prev_index(vv.cur, len, v.wrap);
+            }
+            prefetch_viewer(s);
+            true
+        }
+        Key::Right if !ctrl => {
+            if let Some(vv) = s.scans_viewer.as_mut() {
+                vv.cur = scans::next_index(vv.cur, len, v.wrap);
+            }
+            prefetch_viewer(s);
+            true
+        }
+        Key::Home => {
+            if let Some(vv) = s.scans_viewer.as_mut() {
+                vv.cur = 0;
+            }
+            prefetch_viewer(s);
+            true
+        }
+        Key::End => {
+            if len > 0
+                && let Some(vv) = s.scans_viewer.as_mut()
+            {
+                vv.cur = len - 1;
+            }
+            prefetch_viewer(s);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -5578,6 +5638,17 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_dropdown(s);
         return true;
     }
+    // The fullscreen scans viewer owns the arrows, Home/End and Escape WHILE IT IS OPEN, ahead
+    // of the transport Left/Right (seek) arms below, so Previous/Next page the gallery and Esc
+    // closes it; closed, `viewer_key` is a no-op and those keys reach the transport as usual.
+    // The overlay carries the SAME `viewer_key` on its own `El::on_key`, which wins over the
+    // modal's focus traversal when one of its controls holds focus; this app-level arm covers
+    // the case where nothing inside the viewer is focused. Ctrl-chorded Left/Right stay the
+    // transport's (prev/next track), so `viewer_key` leaves them to fall through. Held-key
+    // auto-repeat already returned above, so a held arrow never races the pages ahead.
+    if viewer_key(s, &ev.key, ev.mods.ctrl) {
+        return true;
+    }
     // The Tracks filter is a focused text input now (`library_search`), which
     // handles its own typing/Backspace/Escape when focused; a focused field
     // consumes keys before this handler, so no search-mode branch is needed here.
@@ -6201,6 +6272,28 @@ fn scene_album_scans_viewer(s: &mut State) {
         }
     }
 }
+/// The fullscreen viewer stepped one page on (the keyboard's Right / the Next button): the same
+/// viewer as [`scene_album_scans_viewer`] but on the SECOND scan, its full-size texture decoded
+/// headless so `--snap` shows the stepped page (caption `2 / N`, Previous now enabled).
+fn scene_album_scans_viewer_next(s: &mut State) {
+    scene_album_scans_viewer(s); // open the viewer on the first scan, cache wired + warmed
+    if let Some(a) = s.scans_viewer.map(|v| v.album) {
+        if let Some(vv) = s.scans_viewer.as_mut() {
+            vv.cur = 1; // the step a Right key / Next press lands on
+        }
+        if let Some(model) = s.scan_model(&a)
+            && let Some(item) = model.items.get(1)
+        {
+            let host = s.host.clone();
+            if let Some(img) =
+                s.scan_art
+                    .request(scan_art::Tier::Full, a, item, &host, None, 2.0, 2048.0)
+            {
+                let _ = img.wait(); // headless: block until decoded so --snap sees pixels
+            }
+        }
+    }
+}
 fn scene_search(s: &mut State) {
     s.library_search = rune::TextEdit::new("aria");
 }
@@ -6702,6 +6795,7 @@ fn main() -> anyhow::Result<()> {
             ("album-detail", scene_album_detail),
             ("album-scans", scene_album_scans),
             ("album-scans-viewer", scene_album_scans_viewer),
+            ("album-scans-viewer-next", scene_album_scans_viewer_next),
             ("artists", scene_artists),
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
@@ -19557,6 +19651,13 @@ mod tests {
             rt.find("scans-viewer").is_some(),
             "the viewer overlay renders over the shell when open"
         );
+        // The grid is HIDDEN while the viewer is open (albums.rs renders the section only when
+        // `scans_viewer.is_none()`), so no live grid cell sits behind the scrim stealing hits.
+        // Guards the grid-hide-behind-scrim fix from a silent regression.
+        assert!(
+            rt.find("scan-0").is_none(),
+            "the thumbnail grid is absent behind the open viewer"
+        );
         let caption = rt
             .elements()
             .iter()
@@ -19628,6 +19729,290 @@ mod tests {
         assert!(
             rt.state.scans_viewer.is_none(),
             "a backdrop press closes the viewer"
+        );
+    }
+
+    /// A `State` whose single album is a staged three-scan gallery (Front, Booklet, Back, in
+    /// that role order), with the scan-art cache wired so a headless request decodes inline and
+    /// caches (letting the prefetch and key tests assert on `cur` and cached neighbours). Returns
+    /// the state and the album's durable ref.
+    fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir(tag);
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/front.jpg",
+            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/booklet.png",
+            &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/back.jpg",
+            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+        );
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        // Wire the cache so a headless (no `app_handle`) request decodes inline and caches;
+        // without this `finish` drops every decode and nothing warms.
+        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        (s, album)
+    }
+
+    /// With the viewer OPEN, the arrows page Previous/Next (clamping at the ends), Home/End jump
+    /// to the first/last scan, and Escape closes it, each consumed by `handle_key` BEFORE the
+    /// transport Left/Right (seek) arms. The direct `handle_key` call isolates the handler logic
+    /// from focus traversal (the live-runtime path is covered separately).
+    #[test]
+    fn viewer_arrows_step_clamp_home_end_and_esc_before_the_transport_arms() {
+        let (mut s, album) = scan_album_state("viewer_keys");
+        let len = s.scan_model(&album).expect("image scans").items.len();
+        assert!(len >= 3, "the fixture has at least three scans, got {len}");
+        open_scans_viewer(&mut s, album, 0);
+        let mut tx = Tx::default();
+        let kev = |k: Key| KeyEvent {
+            key: k,
+            mods: Mods::default(),
+        };
+
+        // Right steps forward and is consumed by the open viewer (not the transport).
+        assert!(
+            handle_key(&mut s, &kev(Key::Right), &mut tx),
+            "Right is consumed by the open viewer"
+        );
+        assert_eq!(s.scans_viewer.unwrap().cur, 1);
+        assert!(handle_key(&mut s, &kev(Key::Left), &mut tx));
+        assert_eq!(s.scans_viewer.unwrap().cur, 0);
+        // Left clamps at the first page (no wrap).
+        assert!(handle_key(&mut s, &kev(Key::Left), &mut tx));
+        assert_eq!(
+            s.scans_viewer.unwrap().cur,
+            0,
+            "Left clamps at the first scan"
+        );
+        // End jumps to the last, a further Right clamps there, Home returns to the first.
+        assert!(handle_key(&mut s, &kev(Key::End), &mut tx));
+        assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
+        assert!(handle_key(&mut s, &kev(Key::Right), &mut tx));
+        assert_eq!(
+            s.scans_viewer.unwrap().cur,
+            len - 1,
+            "Right clamps at the last scan"
+        );
+        assert!(handle_key(&mut s, &kev(Key::Home), &mut tx));
+        assert_eq!(s.scans_viewer.unwrap().cur, 0);
+        // Escape closes the viewer.
+        assert!(handle_key(&mut s, &kev(Key::Escape), &mut tx));
+        assert!(s.scans_viewer.is_none(), "Escape closes the viewer");
+    }
+
+    /// `viewer_key` is inert when the viewer is CLOSED, so Left/Right/Esc are not stolen and reach
+    /// the transport/other handlers; and a Ctrl-chorded arrow stays the transport's even with the
+    /// viewer open (prev/next track, not a page move).
+    #[test]
+    fn viewer_keys_are_not_stolen_when_closed_or_ctrl_chorded() {
+        let (mut s, album) = scan_album_state("viewer_closed");
+        assert!(s.scans_viewer.is_none());
+        // Closed: the viewer consumes nothing.
+        for key in [Key::Left, Key::Right, Key::Escape, Key::Home, Key::End] {
+            assert!(
+                !viewer_key(&mut s, &key, false),
+                "{key:?} is not the closed viewer's"
+            );
+        }
+        assert!(s.scans_viewer.is_none());
+        // Through `handle_key`, Escape with nothing open falls through (returns false) to reach
+        // its normal handler rather than being swallowed here.
+        let mut tx = Tx::default();
+        assert!(
+            !handle_key(
+                &mut s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default()
+                },
+                &mut tx
+            ),
+            "Escape is not consumed when the viewer is closed"
+        );
+
+        // Open on the middle scan: a Ctrl-chorded Left is left to the transport, not a page move.
+        open_scans_viewer(&mut s, album, 1);
+        assert!(
+            !viewer_key(&mut s, &Key::Left, true),
+            "Ctrl+Left is the transport's, not the viewer's"
+        );
+        assert_eq!(
+            s.scans_viewer.unwrap().cur,
+            1,
+            "a Ctrl-chorded arrow does not page the viewer"
+        );
+    }
+
+    /// With `wrap` set, the arrows wrap past the ends instead of clamping (the reachable future
+    /// toggle; `wrap` defaults `false`).
+    #[test]
+    fn viewer_arrows_wrap_when_wrap_is_set() {
+        let (mut s, album) = scan_album_state("viewer_wrap");
+        let len = s.scan_model(&album).expect("image scans").items.len();
+        open_scans_viewer(&mut s, album, 0);
+        s.scans_viewer.as_mut().unwrap().wrap = true;
+        // Left from the first wraps to the last.
+        assert!(viewer_key(&mut s, &Key::Left, false));
+        assert_eq!(
+            s.scans_viewer.unwrap().cur,
+            len - 1,
+            "wrap: Left from the first scan goes to the last"
+        );
+        // Right from the last wraps back to the first.
+        assert!(viewer_key(&mut s, &Key::Right, false));
+        assert_eq!(
+            s.scans_viewer.unwrap().cur,
+            0,
+            "wrap: Right from the last scan goes to the first"
+        );
+    }
+
+    /// A page move warms the new page and both its in-range neighbours (`prefetch_viewer`), and at
+    /// the ends it clamps rather than requesting an out-of-range index.
+    #[test]
+    fn a_viewer_move_prefetches_in_range_neighbours() {
+        let (mut s, album) = scan_album_state("viewer_prefetch");
+        let model = s.scan_model(&album).expect("image scans");
+        let len = model.items.len();
+        assert!(len >= 3, "need at least three scans to have two neighbours");
+        // The full-size cache key for item `i` (the same stamp scheme the cache keys on).
+        let full_key = |i: usize| {
+            let it = &model.items[i];
+            scan_art::ScanKey {
+                source_uid: album.source_uid,
+                album_uid: album.album_uid,
+                index: it.index,
+                tier: scan_art::Tier::Full,
+                stamp: scan_art::scan_stamp(it.content_key, it.size, it.mtime_s),
+            }
+        };
+        let keys: Vec<scan_art::ScanKey> = (0..len).map(full_key).collect();
+
+        open_scans_viewer(&mut s, album, 0);
+        // Step to the middle: the current page and both neighbours (0, 1, 2) warm.
+        assert!(viewer_key(&mut s, &Key::Right, false));
+        assert_eq!(s.scans_viewer.unwrap().cur, 1);
+        for (i, key) in keys.iter().take(3).enumerate() {
+            assert!(
+                s.scan_art.cached(scan_art::Tier::Full, *key).is_some(),
+                "a step warms neighbour {i}"
+            );
+        }
+
+        // Jump to the last page: it clamps (never requests index `len`) and still warms the last
+        // page and its left neighbour.
+        assert!(viewer_key(&mut s, &Key::End, false));
+        assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
+        assert!(
+            s.scan_art
+                .cached(scan_art::Tier::Full, keys[len - 1])
+                .is_some(),
+            "the last page is warm"
+        );
+        assert!(
+            s.scan_art
+                .cached(scan_art::Tier::Full, keys[len - 2])
+                .is_some(),
+            "the last page's left neighbour is warm"
+        );
+    }
+
+    /// End-to-end through the real `Runtime::key` dispatch: the OPEN viewer (whose modal
+    /// auto-focuses a control) still pages from the arrows and Home/End and closes on Escape,
+    /// because the overlay owns those keys on its own `on_key` ahead of the focus group's
+    /// button-to-button traversal. Once closed, the keys are no longer the viewer's.
+    #[test]
+    fn the_open_viewer_navigates_and_closes_from_the_keyboard_via_the_runtime() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+        let (mut s, album) = scan_album_state("viewer_rt_keys");
+        let len = s.scan_model(&album).expect("image scans").items.len();
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        open_scans_viewer(&mut s, album, 0);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        // Wire `AppSpec::on_key` so keys route exactly as the live app (Runtime::new does not).
+        rt.on_key = Some(handle_key);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.find("scans-viewer").is_some(), "the viewer is open");
+
+        let press = |rt: &mut Runtime<State>, k: Key| {
+            rt.key(KeyEvent {
+                key: k,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        // Right pages forward even though a control is focused (overlay `on_key` wins over the
+        // focus group's own arrow traversal between the Prev/Next/Close buttons).
+        press(&mut rt, Key::Right);
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(1),
+            "Right pages the gallery, not the focus ring"
+        );
+        press(&mut rt, Key::End);
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(len - 1),
+            "End jumps to the last scan"
+        );
+        press(&mut rt, Key::Home);
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(0),
+            "Home jumps to the first scan"
+        );
+        press(&mut rt, Key::Left);
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(0),
+            "Left clamps at the first scan"
+        );
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.scans_viewer.is_none(), "Escape closes the viewer");
+
+        // Closed, the viewer no longer owns Left/Right: a press falls through to the transport
+        // (a no-op offline) and does not reopen the viewer.
+        press(&mut rt, Key::Right);
+        assert!(
+            rt.state.scans_viewer.is_none(),
+            "a closed viewer does not swallow or reopen on Right"
         );
     }
 

@@ -1,9 +1,12 @@
-//! Renders the album "Scans" gallery (a role-ordered, reflowing thumbnail grid) from the
-//! pure `scans::ScanModel`. Visualization only: ordering/counts live in `app/src/scans.rs`,
-//! decode/caching in `app/src/scan_art.rs`. Each cell asks `State.scan_art` for its thumb;
-//! while that decodes the cell is a muted placeholder box, and an undecodable scan (an
-//! unsupported format or a decode failure) draws the broken-image icon. Clicking a cell
-//! opens the fullscreen viewer (Task 5); this task stubs that to `open_scans_viewer`.
+//! Renders the album "Scans" gallery (a role-ordered, reflowing thumbnail grid) and its
+//! fullscreen [`overlay`] viewer from the pure `scans::ScanModel`. Visualization only:
+//! ordering/counts live in `app/src/scans.rs`, decode/caching in `app/src/scan_art.rs`, and
+//! the open/close, prefetch and keyboard driving (`viewer_key`) in `app/src/main.rs`. Each
+//! grid cell asks `State.scan_art` for its thumb; while that decodes the cell is a muted
+//! placeholder box, and an undecodable scan (an unsupported format or a decode failure) draws
+//! the broken-image icon. Clicking a cell calls `open_scans_viewer`; [`overlay`] then draws
+//! the chosen scan fit to the viewport over a dimmed modal backdrop, with Close / Previous /
+//! Next controls, a caption, a focus trap and keyboard navigation.
 #![forbid(unsafe_code)]
 
 use rune::{Color, Cursor, El, SurfaceFit, col, el, icon, row, text};
@@ -353,6 +356,12 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
             .fill(Color::BLACK.alpha(0.85))
             .modal(true, crate::close_scans_viewer)
             .focus_group()
+            // The viewer owns the arrows, Home/End and Escape on its own `on_key` (an ancestor
+            // of its focused control), so they page the gallery and close the viewer AHEAD of
+            // the focus group's own arrow traversal between the Prev/Next/Close buttons. The
+            // shared `viewer_key` is the same logic `handle_key` runs when nothing here is
+            // focused. Space/Enter (button activation) and every other key fall through.
+            .on_key(|st: &mut State, ev, _tx| crate::viewer_key(st, &ev.key, ev.mods.ctrl))
             // A press on the dimmed backdrop (anything but a control) closes the viewer; the
             // controls are allowed modal members, so their own `on_press` fires instead. The
             // fullscreen backdrop has nothing truly "outside" it, so `.modal`'s click-outside

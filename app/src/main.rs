@@ -10423,6 +10423,53 @@ mod tests {
         );
     }
 
+    /// A RAW filesystem move across source roots (NOT the organizer, so no journal
+    /// hint) is reconciled as missing-in-A + added-in-B: the file surfaces as a ghost
+    /// in root A (for the Missing-files flow, manual relink/forget) and a brand-new
+    /// track under root B's own `source_uid`. There is no hint-driven cross-root
+    /// re-key (Task 10 interface (c) is deferred): the destination is a new identity,
+    /// and A's ghost is never auto-purged.
+    #[test]
+    fn e2e_a_raw_cross_root_move_is_missing_in_a_and_added_in_b_no_auto_rekey() {
+        let a = e2e_lib_dir("xroot_a");
+        let b = e2e_lib_dir("xroot_b");
+        let f = test_fixtures::put(&a, "01.wav", &e2e_wav(48_000, 96_000));
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s
+            .host
+            .set_sources(&[(a.clone(), true), (b.clone(), true)])
+            .expect("scan both roots");
+        apply_watch(&mut s, up);
+        assert_eq!(s.library.len(), 1, "one track, in root A");
+        let a_ref = s.host.persistent_ref(s.library[0].id).expect("a ref in A");
+
+        // A raw cross-root move on disk (no organizer, no journal).
+        std::fs::rename(&f, b.join("01.wav")).unwrap();
+        let up = s.host.rescan_sources().expect("rescan both roots");
+        apply_watch(&mut s, up);
+
+        // The track now lives in B under B's own source_uid: a new identity, not a re-key.
+        assert_eq!(s.library.len(), 1, "the track now lives in root B");
+        let b_ref = s.host.persistent_ref(s.library[0].id).expect("a ref in B");
+        assert_ne!(
+            b_ref.source_uid, a_ref.source_uid,
+            "root B is a separate source: the destination is a new identity, not re-keyed from A"
+        );
+        // Root A is left with a ghost the user relinks or forgets (never auto-purged).
+        let ghosts = s.host.ghosts();
+        assert!(
+            ghosts
+                .iter()
+                .any(|g| g.root == a && g.source_uid == a_ref.source_uid && g.uid == a_ref.uid),
+            "the moved-away file is a ghost in root A (surfaced via the Missing-files flow)"
+        );
+        assert_eq!(
+            s.missing.total(),
+            1,
+            "exactly the one cross-root-moved file is listed as missing"
+        );
+    }
+
     /// A deferred legacy-cover retirement is logged once per distinct set of
     /// incomplete sources, not on every library change while it waits.
     #[test]

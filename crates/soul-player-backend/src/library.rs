@@ -402,6 +402,40 @@ fn image_mime_from_ext(name: &str) -> &'static str {
     }
 }
 
+/// Why resolving a side-file path failed its under-root guard.
+enum PathGuard {
+    /// The file does not exist (vanished since the scan, or a name that does not
+    /// resolve): a `404`.
+    Gone,
+    /// The resolved path escapes the source root (a hostile/corrupt index name):
+    /// a `404`, warn-logged.
+    Escape,
+}
+
+/// Resolve `root / folder_rel / name` (both `/`-separated, re-split into native
+/// components) to a canonical absolute path and confirm it stays under `root`.
+/// Canonicalization resolves `..` and symlinks, so a crafted `name` such as
+/// `../../secret` is caught by the `starts_with(root)` check rather than
+/// escaping. A non-existent path canonicalizes to `Err` → [`PathGuard::Gone`].
+/// This is the one traversal guard the side-file endpoint relies on, factored
+/// out so it is unit-testable directly with a crafted name.
+fn resolve_under_root(root: &Path, folder_rel: &str, name: &str) -> Result<PathBuf, PathGuard> {
+    let mut path = root.to_path_buf();
+    for seg in folder_rel.split('/').filter(|s| !s.is_empty()) {
+        path.push(seg);
+    }
+    for seg in name.split('/').filter(|s| !s.is_empty()) {
+        path.push(seg);
+    }
+    let (Ok(canon), Ok(root_canon)) = (path.canonicalize(), root.canonicalize()) else {
+        return Err(PathGuard::Gone);
+    };
+    if !canon.starts_with(&root_canon) {
+        return Err(PathGuard::Escape);
+    }
+    Ok(canon)
+}
+
 /// Whether a side file can be thumbnailed, from its kind + detail.
 fn side_image(kind: SideKind, detail: &SideDetail) -> SideImage {
     match kind {
@@ -815,24 +849,13 @@ impl Library {
         let Some(root) = self.roots.get(source as usize) else {
             return SideLookup::Unknown;
         };
-        // Build `root / folder_rel / name`, both `/`-separated, re-split into
-        // native components.
-        let mut path = root.clone();
-        for seg in folder_rel.split('/').filter(|s| !s.is_empty()) {
-            path.push(seg);
-        }
-        for seg in name.split('/').filter(|s| !s.is_empty()) {
-            path.push(seg);
-        }
-        // Canonicalize both and confirm the file stays under the root: this
-        // resolves `..`/symlinks, so a crafted `name` cannot escape. A file that
-        // vanished since the scan fails to canonicalize → `Unknown` (a 404).
-        let (Ok(canon), Ok(root_canon)) = (path.canonicalize(), root.canonicalize()) else {
-            return SideLookup::Unknown;
+        let canon = match resolve_under_root(root, &folder_rel, &name) {
+            Ok(path) => path,
+            // A file that vanished since the scan (or an unresolvable name) → 404.
+            Err(PathGuard::Gone) => return SideLookup::Unknown,
+            // A path that escapes the source root (hostile/corrupt index) → 404 + warn.
+            Err(PathGuard::Escape) => return SideLookup::Escape,
         };
-        if !canon.starts_with(&root_canon) {
-            return SideLookup::Escape;
-        }
         SideLookup::Found(SideFileLocation {
             path: canon,
             content_type: side_content_type(rec.kind, &rec.detail, &name),
@@ -1450,6 +1473,41 @@ mod tests {
         stale[4..6].copy_from_slice(&(soul_audio_index::FORMAT_VERSION - 1).to_le_bytes());
         assert!(!index_is_current(&stale.into()), "another format version");
         assert!(!index_is_current(&Arc::from(&b"junk"[..])), "no header");
+    }
+
+    /// The traversal guard `side_file_at` relies on: a side-file `name` that
+    /// climbs out of the root with `../` (a real scan never produces one, but a
+    /// hostile/corrupt index could) resolves OUTSIDE the root and is reported as
+    /// an escape, never served; an in-root name resolves fine; a missing file is
+    /// `Gone` (a 404), not an escape.
+    #[test]
+    fn side_file_with_dotdot_name_is_escape() {
+        let base = tmpdir("sidefile_escape");
+        let root = base.join("lib");
+        std::fs::create_dir_all(root.join("album")).unwrap();
+        // A real file OUTSIDE the root for a `../` name to escape to.
+        std::fs::write(base.join("secret.txt"), b"secret").unwrap();
+
+        assert!(
+            matches!(
+                resolve_under_root(&root, "album", "../../secret.txt"),
+                Err(PathGuard::Escape)
+            ),
+            "a ../ name resolving outside the root must be an escape"
+        );
+
+        std::fs::write(root.join("album/cover.png"), b"x").unwrap();
+        assert!(
+            resolve_under_root(&root, "album", "cover.png").is_ok(),
+            "an in-root name resolves"
+        );
+        assert!(
+            matches!(
+                resolve_under_root(&root, "album", "missing.png"),
+                Err(PathGuard::Gone)
+            ),
+            "a missing file is Gone, not an escape"
+        );
     }
 
     #[test]

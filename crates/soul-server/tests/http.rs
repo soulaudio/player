@@ -1198,6 +1198,72 @@ async fn thumb_size_snapping_and_cache_hit() {
     assert_eq!(first, second, "the cache hit serves the same JPEG");
 }
 
+/// An over-size side-file image is rejected with `415` by the stat-before-read
+/// guard, WITHOUT the whole file ever being read into memory (the guard fires on
+/// `media.len()` before any bulk read or decode permit). Uses a sparse 64 MiB+1
+/// `.png` (set_len, no bulk write) so the test stays cheap.
+#[tokio::test]
+async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
+    const THUMB_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+    let root = tempfile::tempdir().unwrap();
+    let aux = tempfile::tempdir().unwrap();
+    let album = root.path().join("Album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::copy(testdata_dir().join("tone.flac"), album.join("01.flac")).unwrap();
+    // A sparse "image" one byte over the input cap: its header reads as zeros
+    // (not a valid image), but the size guard rejects it before that matters.
+    let big = std::fs::File::create(album.join("big.png")).unwrap();
+    big.set_len(THUMB_MAX_INPUT_BYTES + 1).unwrap();
+    drop(big);
+
+    let index = CoreIndex::scan(vec![root.path().to_path_buf()]).expect("scan");
+    let source_uid = index.source_uid_of(root.path()).unwrap();
+    let album_uid = index
+        .album_refs()
+        .into_iter()
+        .find(|&(s, _)| s == source_uid)
+        .unwrap()
+        .1;
+    let users = FileUsers::open(&aux.path().join("users.json")).unwrap();
+    users.add_user("u", "p").unwrap();
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &aux.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .unwrap(),
+    );
+    let router = native::router(AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+    ));
+    let token = login(&router).await;
+
+    // big.png is the album's only side file (n = 0).
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v0/thumb/{source_uid:016x}/{album_uid}/0"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "an over-size image is rejected with 415 before being read"
+    );
+}
+
 #[tokio::test]
 async fn thumb_415_for_jxl() {
     let fx = album_fixture(false);

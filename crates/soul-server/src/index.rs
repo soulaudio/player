@@ -193,25 +193,22 @@ impl CoreIndex {
                 _ => ThumbSource::NotFound,
             },
             ThumbSlot::Cover => {
-                let candidates = self
+                // Hand back the cover CANDIDATES without reading any bytes: the
+                // bytes are loaded (bounded, off the async worker, under the decode
+                // semaphore) only on a cache miss, so a cover file is never read
+                // into memory on the request path unless it is actually decoded.
+                // The cover changes only when the index is rebuilt, so the index
+                // version keys its (disk-cached) thumbnail.
+                match self
                     .covers
                     .get(entry.source)
-                    .and_then(|per_album| per_album.get(entry.local_album));
-                match candidates {
-                    Some(cands) => match load_covers(std::slice::from_ref(cands))
-                        .into_iter()
-                        .next()
-                        .flatten()
-                    {
-                        // The cover changes only when the index is rebuilt, so the
-                        // index version keys its (disk-cached) thumbnail.
-                        Some(bytes) => ThumbSource::Cover {
-                            etag: format!("\"cover-v{}\"", self.version.load(Ordering::SeqCst)),
-                            bytes,
-                        },
-                        None => ThumbSource::NotFound,
+                    .and_then(|per_album| per_album.get(entry.local_album))
+                {
+                    Some(cands) if !cands.is_empty() => ThumbSource::Cover {
+                        etag: format!("\"cover-v{}\"", self.version.load(Ordering::SeqCst)),
+                        candidates: cands.clone(),
                     },
-                    None => ThumbSource::NotFound,
+                    _ => ThumbSource::NotFound,
                 }
             }
         }
@@ -261,10 +258,12 @@ pub enum ThumbSource {
         /// The `ETag` value (quoted), from the side file's content key / stamp.
         etag: String,
     },
-    /// The album's chosen cover, already read into memory.
+    /// The album's chosen cover, as its (unread) candidate list; the first
+    /// readable candidate within the size bound is loaded + decoded on demand
+    /// (see [`load_cover_bounded`]).
     Cover {
-        /// The cover's bytes (an image file, or an embedded picture).
-        bytes: Vec<u8>,
+        /// The cover candidates, best first (image files and/or an embedded picture).
+        candidates: Vec<CoverChoice>,
         /// The `ETag` value (quoted), keyed on the index version.
         etag: String,
     },
@@ -272,6 +271,61 @@ pub enum ThumbSource {
     Unsupported,
     /// Unknown source/album/slot, a non-image side file, or no cover → `404`.
     NotFound,
+}
+
+/// Load the first readable cover candidate whose bytes fit within `max_bytes`,
+/// or `None`. A file candidate is `stat`-ed before it is read (an over-size file
+/// is skipped, never read into memory); an embedded-picture candidate is
+/// extracted by the importer (which reads only the tag's picture block) and then
+/// length-checked. Runs on the blocking pool (it does file I/O), bounded by the
+/// decode semaphore at the call site.
+#[must_use]
+pub fn load_cover_bounded(candidates: &[CoverChoice], max_bytes: u64) -> Option<Vec<u8>> {
+    for choice in candidates {
+        match choice {
+            CoverChoice::File(path) => {
+                // stat-before-read: skip an over-size cover without reading it.
+                if std::fs::metadata(path).is_ok_and(|m| m.len() <= max_bytes)
+                    && let Ok(bytes) = read_bounded(path, max_bytes)
+                {
+                    return Some(bytes);
+                }
+            }
+            // The importer extracts only the embedded PICTURE block, not the whole
+            // audio file; cap the result defensively all the same.
+            CoverChoice::Embedded(_) => {
+                let one = vec![choice.clone()];
+                if let Some(bytes) = load_covers(std::slice::from_ref(&one))
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    && bytes.len() as u64 <= max_bytes
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read at most `max_bytes` of `path` into memory; an `Err` if the file cannot
+/// be opened or exceeds the cap (a TOCTOU grow after the `stat`). Never buffers
+/// more than the cap.
+fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    // `take(max + 1)`: if the reader yields more than `max`, the file grew past
+    // the cap since the `stat`, so reject it rather than buffer it.
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds the thumbnail input size limit",
+        ));
+    }
+    Ok(buf)
 }
 
 /// The `ETag` value (quoted) for a side file: its content key when computed,
@@ -661,6 +715,25 @@ mod tests {
             Some(uid1),
             "no new library per restart"
         );
+    }
+
+    /// `load_cover_bounded` stat-skips an over-size file cover (never reading it
+    /// into memory) and returns the first candidate within the byte cap.
+    #[test]
+    fn load_cover_bounded_stat_skips_an_oversize_file_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.png");
+        std::fs::write(&big, vec![0u8; 500]).unwrap();
+        let small = dir.path().join("small.png");
+        std::fs::write(&small, vec![7u8; 10]).unwrap();
+        let cands = vec![CoverChoice::File(big), CoverChoice::File(small)];
+
+        // A 100-byte cap: the 500-byte cover is skipped, the 10-byte one loads.
+        assert_eq!(load_cover_bounded(&cands, 100), Some(vec![7u8; 10]));
+        // A cap below both: nothing loads.
+        assert_eq!(load_cover_bounded(&cands, 5), None);
+        // A generous cap loads the first candidate.
+        assert_eq!(load_cover_bounded(&cands, 10_000), Some(vec![0u8; 500]));
     }
 
     #[test]

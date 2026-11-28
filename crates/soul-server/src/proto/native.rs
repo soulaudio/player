@@ -577,17 +577,15 @@ async fn thumb(
     };
     let size = snap_thumb_size(params.size);
 
-    let (source_bytes, etag) = match state.services.index.thumb(source_uid, album_uid, slot_enum) {
+    // Resolve WHAT to thumbnail without reading any image bytes on this async
+    // worker: a side-file path, or the cover's (unread) candidate list.
+    let (input, etag) = match state.services.index.thumb(source_uid, album_uid, slot_enum) {
         ThumbSource::NotFound => return status_with_version(StatusCode::NOT_FOUND, version),
         ThumbSource::Unsupported => {
             return status_with_version(StatusCode::UNSUPPORTED_MEDIA_TYPE, version);
         }
-        ThumbSource::Cover { bytes, etag } => (bytes, etag),
-        ThumbSource::Image { path, etag } => match std::fs::read(&path) {
-            Ok(bytes) => (bytes, etag),
-            // The indexed image is gone since the scan → 404.
-            Err(_) => return status_with_version(StatusCode::NOT_FOUND, version),
-        },
+        ThumbSource::Image { path, etag } => (ThumbInput::Side(path), etag),
+        ThumbSource::Cover { candidates, etag } => (ThumbInput::Cover(candidates), etag),
     };
 
     // If-None-Match: the client already holds this exact (slot, size, etag) thumb.
@@ -605,24 +603,62 @@ async fn thumb(
         .thumb_cache_dir()
         .map(|dir| thumb_cache_path(&dir, source_uid, album_uid, &slot, size, &etag));
 
-    // Disk-cache hit: serve the cached JPEG without decoding.
+    // Disk-cache hit: serve the cached JPEG (read off the async worker) without decoding.
     if let Some(file) = &cache_file
-        && let Ok(bytes) = std::fs::read(file)
+        && let Some(bytes) = read_file_off_thread(file.clone()).await
     {
         return with_index_version(jpeg_response(bytes, &etag, &headers).await, version);
     }
 
-    // Decode + resize + encode on the blocking pool, gated to at most 2 at once.
-    let jpeg = match render_thumbnail(source_bytes, size).await {
+    // For a side-file image, stat-before-read: reject an over-size image with 415
+    // (a gone one with 404) BEFORE spending a decode permit or reading a byte, so
+    // a hi-res booklet image cannot be amplified into N×filesize resident RAM.
+    if let ThumbInput::Side(path) = &input {
+        match state.services.media.len(path) {
+            Err(_) => return status_with_version(StatusCode::NOT_FOUND, version),
+            Ok(len) if len > THUMB_MAX_INPUT_BYTES => {
+                return status_with_version(StatusCode::UNSUPPORTED_MEDIA_TYPE, version);
+            }
+            Ok(_) => {}
+        }
+    }
+
+    // Bounded read + decode + resize + encode on the blocking pool, gated to at
+    // most 2 at once. The read is routed through the MediaStore port.
+    let jpeg = match render_thumbnail(state.services.clone(), input, size).await {
         Ok(jpeg) => jpeg,
-        // Undecodable / over-limit image: nothing to thumbnail.
-        Err(_) => return status_with_version(StatusCode::UNSUPPORTED_MEDIA_TYPE, version),
+        // The source vanished since the stat → 404.
+        Err(ThumbError::Gone) => return status_with_version(StatusCode::NOT_FOUND, version),
+        // Undecodable / over-limit / unencodable image → 415.
+        Err(ThumbError::Unprocessable) => {
+            return status_with_version(StatusCode::UNSUPPORTED_MEDIA_TYPE, version);
+        }
     };
 
     if let Some(file) = cache_file {
         write_thumb_cache(&file, &jpeg);
     }
     with_index_version(jpeg_response(jpeg, &etag, &headers).await, version)
+}
+
+/// What a thumbnail is rendered from, resolved WITHOUT reading image bytes on the
+/// async worker: a side-file image path, or the cover's candidate list (loaded
+/// bounded, on the blocking pool).
+enum ThumbInput {
+    /// A side-file image at this absolute path.
+    Side(std::path::PathBuf),
+    /// The album's cover candidates (best first).
+    Cover(Vec<soul_player_backend::CoverChoice>),
+}
+
+/// Read `path` into memory on the blocking pool (never on an async worker),
+/// `None` on any error. For the disk thumbnail cache, whose entries are our own
+/// bounded JPEG output.
+async fn read_file_off_thread(path: std::path::PathBuf) -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(move || std::fs::read(&path).ok())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Build a JPEG thumbnail response (`image/jpeg`, `ETag`, `Range`-capable) from
@@ -650,40 +686,95 @@ const THUMB_MAX_PIXELS: u64 = 100_000_000;
 static THUMB_DECODE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
-/// A failure to turn source image bytes into a JPEG thumbnail.
-#[derive(Debug)]
-struct ThumbError;
+/// A failure to turn a thumbnail source into a JPEG.
+#[derive(Debug, PartialEq, Eq)]
+enum ThumbError {
+    /// The source could not be read (vanished / unreadable) → `404`.
+    Gone,
+    /// The source read but could not be decoded/encoded, or exceeds the limits → `415`.
+    Unprocessable,
+}
 
-/// Decode `bytes`, resize to fit `size`×`size`, and re-encode as JPEG, bounded
-/// by [`THUMB_MAX_INPUT_BYTES`] / [`THUMB_MAX_PIXELS`] and run on the blocking
-/// pool under the [`THUMB_DECODE`] semaphore (max 2 concurrent).
-async fn render_thumbnail(bytes: Vec<u8>, size: u32) -> Result<Vec<u8>, ThumbError> {
+/// Load the source bytes (BOUNDED, routed through the storage port / importer),
+/// then decode, resize to fit `size`×`size`, and re-encode as JPEG. The whole
+/// chain runs on the blocking pool under the [`THUMB_DECODE`] semaphore (max 2
+/// concurrent), so N simultaneous requests can never hold more than
+/// `2 × THUMB_MAX_INPUT_BYTES` of image data resident.
+async fn render_thumbnail(
+    services: Arc<AppServices>,
+    input: ThumbInput,
+    size: u32,
+) -> Result<Vec<u8>, ThumbError> {
     let _permit = THUMB_DECODE
         .acquire()
         .await
         .expect("the thumbnail semaphore is never closed");
-    tokio::task::spawn_blocking(move || encode_thumbnail(&bytes, size))
-        .await
-        .map_err(|_| ThumbError)?
+    let joined = tokio::task::spawn_blocking(move || {
+        let bytes = match input {
+            // Route the side-file read through the MediaStore port, bounded to
+            // THUMB_MAX_INPUT_BYTES (guards a TOCTOU grow after the handler's stat).
+            ThumbInput::Side(path) => {
+                read_bounded_via_port(&services.media, &path, THUMB_MAX_INPUT_BYTES)?
+            }
+            // The cover's first readable candidate within the size bound.
+            ThumbInput::Cover(candidates) => {
+                crate::index::load_cover_bounded(&candidates, THUMB_MAX_INPUT_BYTES)
+                    .ok_or(ThumbError::Gone)?
+            }
+        };
+        encode_thumbnail(&bytes, size).map_err(|_| ThumbError::Unprocessable)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(ThumbError::Unprocessable),
+    }
 }
 
-/// The blocking half of [`render_thumbnail`]: decode under `image` limits,
-/// resize preserving aspect, and JPEG-encode (dropping any alpha).
-fn encode_thumbnail(bytes: &[u8], size: u32) -> Result<Vec<u8>, ThumbError> {
+/// Read at most `max_bytes` of `path` through the [`MediaStore`] port. A reader
+/// that yields more than the cap (the file grew past it since the handler's
+/// `stat`) is [`ThumbError::Unprocessable`]; an open/read failure is
+/// [`ThumbError::Gone`]. Never buffers more than the cap.
+fn read_bounded_via_port(
+    media: &FsMedia,
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ThumbError> {
+    let mut reader = media.open(path).map_err(|_| ThumbError::Gone)?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|_| ThumbError::Gone)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() as u64 + n as u64 > max_bytes {
+            return Err(ThumbError::Unprocessable);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// Decode `bytes` under `image` limits, resize preserving aspect to fit
+/// `size`×`size`, and JPEG-encode (dropping any alpha). Rejects an over-size
+/// input, an over-pixel decode (a decompression bomb), and any decode/encode
+/// error. The blocking core of [`render_thumbnail`]; exposed for unit tests.
+fn encode_thumbnail(bytes: &[u8], size: u32) -> Result<Vec<u8>, ()> {
     if bytes.len() as u64 > THUMB_MAX_INPUT_BYTES {
-        return Err(ThumbError);
+        return Err(());
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|_| ThumbError)?;
+        .map_err(|_| ())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(30_000);
     limits.max_image_height = Some(30_000);
     limits.max_alloc = Some(THUMB_MAX_PIXELS * 4);
     reader.limits(limits);
-    let img = reader.decode().map_err(|_| ThumbError)?;
+    let img = reader.decode().map_err(|_| ())?;
     if u64::from(img.width()) * u64::from(img.height()) > THUMB_MAX_PIXELS {
-        return Err(ThumbError);
+        return Err(());
     }
     // `thumbnail` preserves aspect and fits within size×size; JPEG has no alpha,
     // so flatten to RGB before encoding.
@@ -694,7 +785,7 @@ fn encode_thumbnail(bytes: &[u8], size: u32) -> Result<Vec<u8>, ThumbError> {
             &mut std::io::Cursor::new(&mut out),
             image::ImageFormat::Jpeg,
         )
-        .map_err(|_| ThumbError)?;
+        .map_err(|_| ())?;
     Ok(out)
 }
 
@@ -749,9 +840,11 @@ fn write_thumb_cache(file: &std::path::Path, jpeg: &[u8]) {
     }
 }
 
-/// LRU-prune the thumbnail cache rooted at `dir`: if the total size of its
-/// `.jpg` files exceeds `max_bytes`, delete the oldest (by modification time)
-/// until it is back under. Best-effort (a prune failure is never fatal).
+/// LRU-prune the thumbnail cache rooted at `dir`: if the total size of the files
+/// in its per-source subdirectories exceeds `max_bytes`, delete the oldest (by
+/// modification time) until it is back under. The cache holds only our own
+/// `.jpg` output (and transient `.tmp` writes), so every file is a prunable
+/// cache entry. Best-effort (a prune failure is never fatal).
 fn prune_thumb_cache(dir: &std::path::Path, max_bytes: u64) {
     let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
     let mut total = 0u64;
@@ -1253,4 +1346,133 @@ async fn revoke(State(state): State<AppState>, Form(params): Form<RevokeParams>)
         let _ = state.revoke_refresh(token);
     }
     StatusCode::OK
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    /// A valid 1×1 PNG (decodes; thumbnails to a tiny JPEG).
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Standard IEEE CRC-32 (PNG chunk CRC).
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// A structurally valid PNG header declaring 40000×40000 (1.6 Gpx): a
+    /// decompression bomb a few dozen bytes on the wire that would allocate
+    /// gigabytes if decoded. The decoder must reject it under `image::Limits`.
+    fn bomb_png() -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&40_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&40_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        let mut p = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        p.extend_from_slice(&13u32.to_be_bytes());
+        p.extend_from_slice(&ihdr);
+        p.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(b"IEND");
+        p.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn encode_thumbnail_turns_a_valid_image_into_a_jpeg() {
+        let jpeg = encode_thumbnail(PNG_1X1, 256).expect("a valid PNG thumbnails");
+        assert_eq!(
+            &jpeg[..2],
+            &[0xFF, 0xD8],
+            "a JPEG starts with the SOI marker"
+        );
+    }
+
+    #[test]
+    fn encode_thumbnail_rejects_oversize_input() {
+        // One byte over the input cap: rejected before any decode.
+        let oversize = vec![0u8; (THUMB_MAX_INPUT_BYTES + 1) as usize];
+        assert!(encode_thumbnail(&oversize, 256).is_err());
+    }
+
+    #[test]
+    fn encode_thumbnail_rejects_a_decompression_bomb() {
+        // A tiny input declaring a 1.6 Gpx image is rejected by the decode limits,
+        // never allocated.
+        assert!(encode_thumbnail(&bomb_png(), 256).is_err());
+    }
+
+    #[test]
+    fn read_bounded_via_port_caps_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        std::fs::write(&path, vec![0u8; 1000]).unwrap();
+
+        // A limit below the file size: rejected as Unprocessable, never buffered whole.
+        assert_eq!(
+            read_bounded_via_port(&FsMedia, &path, 100),
+            Err(ThumbError::Unprocessable),
+        );
+        // A limit at/above the file size: the whole file comes back.
+        assert_eq!(
+            read_bounded_via_port(&FsMedia, &path, 2000).map(|b| b.len()),
+            Ok(1000),
+        );
+        // A missing file is Gone (a 404), not Unprocessable.
+        assert_eq!(
+            read_bounded_via_port(&FsMedia, &dir.path().join("nope.bin"), 2000),
+            Err(ThumbError::Gone),
+        );
+    }
+
+    #[test]
+    fn snap_thumb_size_snaps_to_the_ladder() {
+        assert_eq!(snap_thumb_size(None), 256);
+        assert_eq!(snap_thumb_size(Some(200)), 256);
+        assert_eq!(snap_thumb_size(Some(100)), 128);
+        assert_eq!(snap_thumb_size(Some(5000)), 1024);
+        assert_eq!(snap_thumb_size(Some(512)), 512);
+    }
+
+    #[test]
+    fn parse_range_handles_open_and_suffix_forms() {
+        assert!(matches!(
+            parse_range("bytes=10-99"),
+            Some(RangeSpec::FromStart {
+                start: 10,
+                end: Some(99)
+            })
+        ));
+        assert!(matches!(
+            parse_range("bytes=10-"),
+            Some(RangeSpec::FromStart {
+                start: 10,
+                end: None
+            })
+        ));
+        assert!(matches!(
+            parse_range("bytes=-128"),
+            Some(RangeSpec::Suffix(128))
+        ));
+        assert!(parse_range("bytes=-").is_none());
+        assert!(parse_range("garbage").is_none());
+    }
 }

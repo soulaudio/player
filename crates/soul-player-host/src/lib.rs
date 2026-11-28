@@ -2753,6 +2753,23 @@ impl PlayerHandle {
         lib.album_side_views(album_id)
     }
 
+    /// The side-file index that is this album's DISPLAYED cover, when that cover is an
+    /// external side-file image (not an embedded picture) also listed in the album's
+    /// side files. `None` when the cover is embedded, absent, not a listed side file, or
+    /// the album is REMOTE (its cover + side files come from the server, nothing on disk
+    /// to match). Lets the Scans gallery drop the one image the album header already
+    /// shows, so a side-file cover is not seen twice.
+    pub fn album_cover_side_index(&self, album: AlbumUidRef) -> Option<u32> {
+        // A remote album serves both its header cover and its side files from the
+        // server; there is no local on-disk file to match, so nothing is dropped.
+        if self.remote_server_for(album).ok().flatten().is_some() {
+            return None;
+        }
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        let album_id = self.resolve_album_id(&lib, album)?;
+        lib.album_cover_side_index(album_id)
+    }
+
     /// The volatile catalog album id (`AlbumId`, a `u32` alias) for `album`'s stable
     /// `(source_uid, album_uid)` in `lib`'s current bake, or `None` if no album
     /// matches (an unknown ref, or a ref into a source that has since dropped out).

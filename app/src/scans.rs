@@ -90,10 +90,21 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-pub(crate) fn build_scan_model(views: &[SideView], album: AlbumUidRef) -> ScanModel {
+/// Build the role-ordered scan model from an album's side-file listing. `cover_side`
+/// is the side-file index the album HEADER already shows as the cover (from
+/// `soul_player_host::album_cover_side_index`): when it names a listed image side, that
+/// side is dropped so the same picture is not shown twice (header + grid). `None` (an
+/// embedded or absent cover) drops nothing. A non-image `cover_side` never matches, as
+/// only `SideKind::Image` rows are kept.
+pub(crate) fn build_scan_model(
+    views: &[SideView],
+    album: AlbumUidRef,
+    cover_side: Option<u32>,
+) -> ScanModel {
     let mut items: Vec<ScanItem> = views
         .iter()
         .filter(|v| v.kind == SideKind::Image)
+        .filter(|v| Some(v.index) != cover_side)
         .map(|v| ScanItem {
             index: v.index,
             role: v.role,
@@ -229,7 +240,7 @@ mod tests {
                 ..img(4, SideRole::Other, 0, "notes.txt", 0, 0)
             },
         ];
-        let m = build_scan_model(&views, album());
+        let m = build_scan_model(&views, album(), None);
         // Info dropped; Front first, Booklet natural-sorted (2 < 10), Back last.
         assert_eq!(
             m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
@@ -242,12 +253,41 @@ mod tests {
     }
 
     #[test]
+    fn the_cover_side_file_is_dropped_but_an_embedded_or_absent_cover_drops_nothing() {
+        let views = vec![
+            img(3, SideRole::Front, 0, "front.jpg", 1500, 1500),
+            img(0, SideRole::Back, 0, "back.jpg", 1000, 1000),
+            img(1, SideRole::Booklet, 0, "booklet.jpg", 1200, 1200),
+        ];
+        // The header shows side 3 (the Front) as the album cover: it is dropped from the
+        // grid, so the same picture is not shown twice. The rest survive, still ordered.
+        let dropped = build_scan_model(&views, album(), Some(3));
+        assert_eq!(
+            dropped.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![1, 0],
+            "the cover side is absent; Booklet then Back remain"
+        );
+        assert!(
+            dropped.items.iter().all(|i| i.role != SideRole::Front),
+            "the Front cover is gone from the grid"
+        );
+        // An embedded (or absent) cover names no side file: every image side stays.
+        let kept = build_scan_model(&views, album(), None);
+        assert_eq!(
+            kept.items.len(),
+            3,
+            "no side is dropped for an embedded cover"
+        );
+        assert_eq!(kept.items[0].role, SideRole::Front, "the Front still leads");
+    }
+
+    #[test]
     fn avif_zero_dims_become_none_and_index_is_preserved_through_filtering() {
         let views = vec![SideView {
             format: Some(ImageFormat::Avif),
             ..img(5, SideRole::Front, 0, "f.avif", 0, 0)
         }];
-        let m = build_scan_model(&views, album());
+        let m = build_scan_model(&views, album(), None);
         assert_eq!(m.items.len(), 1);
         assert_eq!(m.items[0].index, 5, "original side index is not renumbered");
         assert_eq!(m.items[0].dims, None);
@@ -260,7 +300,7 @@ mod tests {
             img(1, SideRole::Booklet, 2, "d2/b.jpg", 10, 10),
             img(2, SideRole::Front, 0, "front.jpg", 10, 10),
         ];
-        let m = build_scan_model(&views, album());
+        let m = build_scan_model(&views, album(), None);
         assert!(m.multi_disc);
         let groups = group_by_disc(&m);
         assert_eq!(

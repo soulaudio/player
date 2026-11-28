@@ -935,6 +935,40 @@ impl Library {
             .collect()
     }
 
+    /// The side-file INDEX whose on-disk file is this album's DISPLAYED cover, when
+    /// that cover is an external side-file image rather than an embedded picture.
+    /// `None` when the cover is embedded (so no side file is the cover), there is no
+    /// external cover, or it matches no listed side file. Lets the Scans gallery drop
+    /// the one side image the album header already shows, so it is not seen twice.
+    ///
+    /// The album's first track drives the displayed cover (the app's `cover_id` is the
+    /// album's first track); its [`crate::art::displayed_external_cover`] is matched to
+    /// a side file by canonical path. Local on-disk resolution only (a remote album's
+    /// cover and side files come from its server, never this path).
+    #[must_use]
+    pub fn album_cover_side_index(&self, album_id: AlbumId) -> Option<u32> {
+        // The representative track + the side-file count, under one lock; release it
+        // before `path_of` / `side_file_at` below re-lock the catalog.
+        let (track_id, n) = {
+            let cat = self.cat();
+            (
+                cat.album_track(album_id, 0).ok()?,
+                cat.side_file_count(album_id),
+            )
+        };
+        let track_path = self.path_of(track_id)?;
+        let cover = crate::art::displayed_external_cover(&track_path)?;
+        let cover_canon = std::fs::canonicalize(&cover).ok()?;
+        (0..n).find(|&i| {
+            matches!(
+                self.side_file_at(album_id, i),
+                SideLookup::Found(loc)
+                    if std::fs::canonicalize(&loc.path).ok().as_deref()
+                        == Some(cover_canon.as_path())
+            )
+        })
+    }
+
     /// The absolute file path for track `id`: `roots[source] / folder.path /
     /// file_name`. The compound id's source selects the physical root; the
     /// `/`-separated, root-relative `folder.path` is re-split into native

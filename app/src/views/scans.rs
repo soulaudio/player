@@ -96,6 +96,18 @@ fn cell(
         .map_or(1.0, |(w, h)| h as f32 / w as f32)
         .clamp(0.3, 3.0);
     let cell_h = cell_w * aspect;
+    // While the fullscreen viewer is open it occludes the whole album page. Keep the
+    // cell's BOX mounted (so the grid's height, and the album scroll offset, stay put and
+    // the page never jumps to the top when the viewer opens) but draw NO image surface and
+    // carry no hit target: Rune paints `pixels_fit` GPU surfaces in a later pass that would
+    // otherwise bleed through the viewer's dimmed scrim at full brightness.
+    if s.scans_viewer.is_some() {
+        return el()
+            .key(format!("scan-{}", item.index))
+            .size(cell_w, cell_h)
+            .radius(radius::SM)
+            .fill(p.muted);
+    }
     let host = s.host.clone();
     let app = s.app_handle.clone();
     let image = s
@@ -164,6 +176,9 @@ pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &ScanModel) -> 
         .w_full()
         .gap(space::GUTTER)
         .pt(space::SECTION)
+        // Breathing room below the last grid row so it never butts against the window
+        // bottom (the scroll viewport's own padding does not extend past the last child).
+        .pb(space::SECTION)
         .child(
             text(crate::plural::tn("album.scans", model.items.len()))
                 .font(type_::SECTION)

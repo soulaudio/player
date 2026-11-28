@@ -1008,14 +1008,13 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
                     .and_then(|a| a.album)
                     .and_then(|a| s.scan_model(&a))
                 {
-                    // Drop the grid while the fullscreen viewer is open: it covers the page
-                    // completely, and the grid's thumbnails are GPU image surfaces that draw
-                    // over the viewer's scrim fill, so leaving them mounted bleeds them through
-                    // its dimmed backdrop.
-                    Some(model) if s.scans_viewer.is_none() => {
-                        crate::views::scans::section(s, p, scale, &model)
-                    }
-                    _ => el().key("scans-none"),
+                    // Keep the grid mounted whether or not the viewer is open, so the album
+                    // page's content height (and thus its scroll offset) never collapses when
+                    // the viewer opens and then jumps to the top. The cells self-suppress their
+                    // GPU image surfaces while the viewer is open (see `scans::cell`), so nothing
+                    // bleeds through the viewer's dimmed scrim.
+                    Some(model) => crate::views::scans::section(s, p, scale, &model),
+                    None => el().key("scans-none"),
                 },
             )
             .scroll(ScrollSpec {

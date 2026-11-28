@@ -1568,10 +1568,21 @@ impl State {
         {
             return result.clone();
         }
-        let result = views
+        // Drop the one side image the album HEADER already shows as its cover (when that
+        // cover is a side file, not embedded), so it is not seen twice. Resolved only on a
+        // memo MISS (one host lock + a path canonicalize per side), never on a cache hit.
+        let result = if views
             .iter()
             .any(|v| v.kind == soul_player_host::SideKind::Image)
-            .then(|| std::rc::Rc::new(scans::build_scan_model(&views, *album)));
+        {
+            let cover_side = self.host.album_cover_side_index(*album);
+            let model = scans::build_scan_model(&views, *album, cover_side);
+            // When the album's ONLY image side is its cover, the grid has nothing left to
+            // show: report no model so the caller hides the Scans section entirely.
+            (!model.items.is_empty()).then(|| std::rc::Rc::new(model))
+        } else {
+            None
+        };
         *self.scan_model_cache.borrow_mut() = Some((digest, *album, result.clone()));
         result
     }
@@ -19367,10 +19378,11 @@ mod tests {
     fn scan_model_is_memoized_while_stable_but_refreshes_when_the_side_file_set_changes() {
         let host = PlayerHandle::offline();
         let root = e2e_lib_dir("scans_staleness");
+        // Embedded cover art, so `front.jpg` is a genuine scan, not the dropped cover.
         test_fixtures::put(
             &root,
             "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
+            &test_fixtures::flac_with_comments_and_art(&[
                 "ALBUM=A",
                 "ARTIST=B",
                 "TITLE=T",
@@ -19445,10 +19457,11 @@ mod tests {
 
         let host = PlayerHandle::offline();
         let root = e2e_lib_dir("scans_grid");
+        // Embedded cover art, so every external side image below is a genuine scan.
         test_fixtures::put(
             &root,
             "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
+            &test_fixtures::flac_with_comments_and_art(&[
                 "ALBUM=A",
                 "ARTIST=B",
                 "TITLE=T",
@@ -19590,10 +19603,11 @@ mod tests {
 
         let host = PlayerHandle::offline();
         let root = e2e_lib_dir("scans_viewer");
+        // Embedded cover art, so both side images are genuine scans (nothing dropped).
         test_fixtures::put(
             &root,
             "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
+            &test_fixtures::flac_with_comments_and_art(&[
                 "ALBUM=A",
                 "ARTIST=B",
                 "TITLE=T",
@@ -19663,12 +19677,18 @@ mod tests {
             rt.find("scans-viewer").is_some(),
             "the viewer overlay renders over the shell when open"
         );
-        // The grid is HIDDEN while the viewer is open (albums.rs renders the section only when
-        // `scans_viewer.is_none()`), so no live grid cell sits behind the scrim stealing hits.
-        // Guards the grid-hide-behind-scrim fix from a silent regression.
+        // The grid stays MOUNTED while the viewer is open (so the album page's height, and its
+        // scroll offset, never collapse), but each cell is an inert box: no image surface to
+        // bleed through the scrim, not focusable, no press to steal hits. Guards both the
+        // no-bleed-through and the no-scroll-jump fixes from a silent regression.
+        let grid_cell = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("scan-0"))
+            .expect("the grid cell stays mounted behind the open viewer");
         assert!(
-            rt.find("scan-0").is_none(),
-            "the thumbnail grid is absent behind the open viewer"
+            !grid_cell.focusable,
+            "the mounted grid cell is inert while the viewer is open (no hit target)"
         );
         let caption = rt
             .elements()
@@ -19744,6 +19764,124 @@ mod tests {
         );
     }
 
+    /// With NO embedded cover art, the album header shows an external cover FILE (`front.jpg`),
+    /// which is also one of the album's side-file images. The Scans grid drops that one side so
+    /// the same picture is not shown twice (header + grid): the host resolves it as the cover
+    /// side, the model excludes it, and the remaining scans stay. (The embedded-cover case,
+    /// where every side survives, is exercised by every other scans fixture here.)
+    #[test]
+    fn the_album_cover_side_file_is_excluded_from_the_scans_model() {
+        use soul_player_host::SideRole;
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_cover_excluded");
+        // No embedded art: the displayed cover resolves to the external `front.jpg`.
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/front.jpg",
+            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/booklet.png",
+            &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/back.jpg",
+            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+        );
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        // The host resolves `front.jpg` as the album's displayed cover side file.
+        assert!(
+            s.host.album_cover_side_index(album).is_some(),
+            "the external front.jpg is the album's cover side file"
+        );
+        let model = s
+            .scan_model(&album)
+            .expect("the album still has non-cover scans");
+        assert!(
+            model.items.iter().all(|i| i.role != SideRole::Front),
+            "the Front cover side is dropped from the grid (shown only in the header)"
+        );
+        assert_eq!(
+            model.items.len(),
+            2,
+            "the two non-cover scans (Booklet, Back) remain in the grid"
+        );
+    }
+
+    /// Opening (then closing) the fullscreen viewer must NOT jump the album page back to the
+    /// top: the grid stays mounted, so the content height, and the scroll offset, hold. Scroll
+    /// the album down, open a scan, close it, and assert a top anchor sits at the SAME scrolled
+    /// position it did before (the Task-5 grid-drop collapsed the height and reset the scroll).
+    #[test]
+    fn opening_the_viewer_preserves_the_album_scroll_offset() {
+        use rune::{Env, Runtime};
+        let (mut s, album) = scan_album_state("scroll_preserve");
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        // A short window, so the hero + tracklist + Scans grid overflow it and can scroll.
+        let mut rt = Runtime::new(s, view, (640.0, 240.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let anchor = |rt: &rune::Runtime<State>| {
+            rt.find("album-play-all")
+                .expect("the Play-All anchor is mounted")
+                .1
+        };
+        let y0 = anchor(&rt);
+        // Scroll the album content down to its lower rows (deterministic, no wheel direction).
+        rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 160.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        let y1 = anchor(&rt);
+        assert!(
+            (y1 - y0).abs() > 20.0,
+            "the album page actually scrolled (y0={y0}, y1={y1})"
+        );
+        // Open the viewer on the first scan, then close it; the grid stays mounted throughout.
+        rt.update(|s, _| open_scans_viewer(s, album, 0));
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.update(|s, _| close_scans_viewer(s));
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let y2 = anchor(&rt);
+        assert!(
+            (y2 - y1).abs() < 1.0,
+            "the album scroll is preserved across open->close, not reset to the top \
+             (y1={y1}, y2={y2})"
+        );
+    }
+
     /// A `State` whose single album is a staged three-scan gallery (Front, Booklet, Back, in
     /// that role order), with the scan-art cache wired so a headless request decodes inline and
     /// caches (letting the prefetch and key tests assert on `cur` and cached neighbours). Returns
@@ -19751,10 +19889,12 @@ mod tests {
     fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
         let host = PlayerHandle::offline();
         let root = e2e_lib_dir(tag);
+        // Embedded cover art, so `front.jpg` is a genuine scan (the gallery drops the
+        // cover only when it is a SIDE-FILE image; an embedded cover drops nothing).
         test_fixtures::put(
             &root,
             "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
+            &test_fixtures::flac_with_comments_and_art(&[
                 "ALBUM=A",
                 "ARTIST=B",
                 "TITLE=T",
@@ -20279,11 +20419,12 @@ mod tests {
         // One album folder. A root-level `front.jpg` is a WHOLE-ALBUM scan (disc 0); the rest
         // carry a `Disc N - ` filename prefix, so the indexer reads disc 1 / disc 2 from the
         // name (and the role from the rest). Keeping the tracks single-disc avoids the
-        // tracklist's own disc headers muddying the assertion.
+        // tracklist's own disc headers muddying the assertion. Embedded cover art keeps the
+        // disc-0 `front.jpg` a genuine scan (the gallery drops only a side-file cover).
         test_fixtures::put(
             &root,
             "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
+            &test_fixtures::flac_with_comments_and_art(&[
                 "ALBUM=GI",
                 "ARTIST=HOYO",
                 "TITLE=T1",
@@ -20455,7 +20596,8 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
+            // Embedded cover art, so `front.jpg` is a genuine scan (nothing dropped).
+            &test_fixtures::flac_with_comments_and_art(&[
                 "ALBUM=A",
                 "ARTIST=B",
                 "TITLE=T",

@@ -48,10 +48,15 @@ anyhow = "1"
 # never sees it). Wraps rustfft with an r2c API and reused buffers.
 realfft = "3"
 # Live filesystem watcher (A6): debounced change events over the watched roots →
-# a background incremental rescan while the app is open. `-mini` coalesces event
+# a background incremental rescan while the app is open. `-full` coalesces event
 # bursts (an album copy = hundreds of events) into one callback after a quiet
-# window. Cross-platform (inotify / FSEvents / ReadDirectoryChangesW).
-notify-debouncer-mini = "0.4"
+# window AND pairs rename halves into a single `Modify(Name(Both))` event (Windows
+# `RENAMED_OLD/NEW_NAME`, Linux inotify cookies, macOS file-id cache: best-effort),
+# the rename HINT that scopes a cross-root move and calms the move/missing toast
+# when the rescan reconciles it fully. Same `notify` backend as `-mini`
+# (inotify / FSEvents / ReadDirectoryChangesW); hints never drive identity, the
+# rescan's matching stays the source of truth.
+notify-debouncer-full = "0.4"
 # Read current CPU load so the "Automatic" indexing mode can scale scan
 # parallelism to how busy the machine is. Minimal features (system/CPU only).
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }

@@ -36,8 +36,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify_debouncer_full::notify::event::{EventKind, ModifyKind, RenameMode};
+use notify_debouncer_full::notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::{
+    DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache, new_debouncer,
+};
 use soul_player_backend::library::TrackSource;
 use soul_player_backend::{
     AudioPlayer, IncrementalBuild, IndexBlob, Library, OutputConfig, cover_bytes, empty_index_blob,
@@ -450,6 +453,76 @@ fn affected_roots(paths: &[PathBuf], roots: &[PathBuf]) -> std::collections::Has
         }
     }
     set
+}
+
+/// A hint distilled from ONE debounced watcher burst (see [`distill_burst`]), used
+/// only to scope and calm the reconciling rescan, NEVER to mutate the library
+/// itself (decision D6). The rescan's identity reconciliation stays the single
+/// source of truth: a hint never writes the move journal nor re-keys user data on
+/// its own. It only (a) widens the rescan scope across roots (both ends of a rename
+/// are folded into the burst's changed paths), (b) lets a rename-only burst the
+/// rescan then matched fully (no ghost) suppress its move/missing notice, and (c)
+/// carries the paired `(old, new)` candidates the rescan may use when it agrees.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct RenameHint {
+    /// The `(old, new)` path pairs the debouncer stitched within this burst
+    /// (Windows `RENAMED_OLD/NEW_NAME`, Linux inotify cookies, macOS file-id). Both
+    /// ends also appear in the burst's changed paths, so a cross-root rename scopes
+    /// both roots. Pre-selected cross-root re-key candidates for the rescan; the
+    /// rescan applies a re-key only when its own identity match agrees.
+    pairs: Vec<(PathBuf, PathBuf)>,
+    /// Whether every substantive (non-noise) event in the burst was a paired
+    /// rename: no creates, removes, or content edits. A rename-only burst the
+    /// rescan then matches fully is a non-event for the user, so its move/missing
+    /// notice is suppressed. A burst with no rename pair is never rename-only.
+    rename_only: bool,
+}
+
+/// Distill one debounced watcher burst into (the non-noise paths that changed, a
+/// [`RenameHint`]). A paired rename (`Modify(Name(Both))` carrying `[from, to]`)
+/// contributes BOTH ends to the changed set, so a cross-root rename scopes both
+/// roots, plus one `(from, to)` pair to the hint. The burst is `rename_only` when
+/// it carried at least one such pair and every other non-noise event was one too.
+/// [`is_noise`] paths are dropped from the changed set (they can't change the
+/// library) but a noise-only event never, on its own, makes a burst not
+/// rename-only.
+fn distill_burst(events: &[DebouncedEvent]) -> (Vec<PathBuf>, RenameHint) {
+    let mut changed: Vec<PathBuf> = Vec::new();
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut saw_rename = false;
+    let mut only_renames = true;
+    for ev in events {
+        let paired_rename = matches!(
+            ev.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+        ) && ev.paths.len() == 2;
+        if paired_rename {
+            saw_rename = true;
+            let (from, to) = (ev.paths[0].clone(), ev.paths[1].clone());
+            if !is_noise(&from) {
+                changed.push(from.clone());
+            }
+            if !is_noise(&to) {
+                changed.push(to.clone());
+            }
+            pairs.push((from, to));
+        } else {
+            for p in &ev.paths {
+                if is_noise(p) {
+                    continue; // noise alone never disqualifies a rename-only burst
+                }
+                only_renames = false; // a create / remove / edit is not a rename
+                changed.push(p.clone());
+            }
+        }
+    }
+    (
+        changed,
+        RenameHint {
+            pairs,
+            rename_only: saw_rename && only_renames,
+        },
+    )
 }
 
 /// What kind of source a [`SourceStatus`] describes, a local folder root, or
@@ -899,7 +972,7 @@ struct Inner {
     /// The live filesystem watcher ([`start_watching`](PlayerHandle::start_watching)),
     /// kept alive here so its debounce thread runs; `None` until started. Replaced
     /// (re-armed over the new root set) whenever the configured sources change.
-    watcher: Mutex<Option<Debouncer<RecommendedWatcher>>>,
+    watcher: Mutex<Option<Debouncer<RecommendedWatcher, RecommendedCache>>>,
     /// An active [`hold_rescans`](PlayerHandle::hold_rescans) guard, if any. While
     /// `Some`, a watcher-triggered rescan is deferred (its affected roots recorded
     /// in [`RescanHoldState::dirty`]) instead of running mid-operation, so no scan
@@ -2384,6 +2457,56 @@ impl PlayerHandle {
         fan_out(&self.inner.scan_progress_subscribers, p);
     }
 
+    /// React to one debounced watcher burst, already distilled into its changed
+    /// `paths` and a [`RenameHint`] (see [`distill_burst`]): scope the rescan to the
+    /// roots those paths touch (a cross-root rename scopes both), defer if an
+    /// organizer [`hold_rescans`](Self::hold_rescans) is up, run it, broadcast the
+    /// library refresh, then emit the reconciliation notices.
+    ///
+    /// Split out of [`start_watching`](Self::start_watching)'s callback so the burst
+    /// reaction is unit-testable without the OS watcher: a test hands it the same
+    /// `(paths, hint)` the debouncer would.
+    fn on_watch_burst(&self, paths: &[PathBuf], hint: &RenameHint) {
+        // Re-read only the roots the burst actually touched; reuse the rest from
+        // their cached bytes. If nothing maps to a root (shouldn't happen under a
+        // recursive watch), fall back to a full rescan: correctness over cleverness.
+        let affected = affected_roots(paths, &self.enabled_reachable_roots());
+        // A `hold_rescans` guard is up (the organizer is applying a plan): do NOT
+        // rescan into a half-applied move. Record the touched roots so the guard's
+        // drop reconciles them in one scoped rescan (unless the organizer's own
+        // reconciling rescan clears them first).
+        if self.defer_watch_if_held(&affected) {
+            return;
+        }
+        let result = if affected.is_empty() {
+            self.rescan_compute()
+        } else {
+            self.rescan_scoped(&affected)
+        };
+        // Broadcast the library refresh BEFORE any notice, so the list already
+        // reflects the change when a notice lands.
+        if let Ok(report) = result {
+            self.broadcast_watch(report.update);
+            // A rename-only burst the rescan reconciled FULLY (every scanned root
+            // came back with no new ghost) needs no missing/moved/found notice: the
+            // files were not lost, only renamed, and the library already followed
+            // them, so spamming a notice would be noise. A genuine delete (a ghost
+            // remains) or any burst that was not purely renames still reports
+            // normally. This is a TOAST-only calm (D6): the rescan did the real
+            // identity reconciliation either way; the hint never re-keys or journals.
+            let fully_matched = report.scan_events.iter().all(|e| e.missing == 0);
+            if hint.rename_only && fully_matched {
+                tracing::debug!(
+                    pairs = ?hint.pairs,
+                    "rename-only burst reconciled with no ghost; suppressing the move/missing notice"
+                );
+            } else {
+                self.emit_scan_events(report.scan_events);
+            }
+            self.emit_skips(report.skipped);
+        }
+    }
+
     /// Start, or re-arm, the live filesystem watcher over the currently enabled
     /// and reachable roots. A debounced change (an album copy coalesces to one
     /// callback) triggers a background rescan; its [`WatchUpdate`] is broadcast to
@@ -2400,59 +2523,40 @@ impl PlayerHandle {
     pub fn start_watching(&self) {
         let roots: Vec<PathBuf> = self.enabled_reachable_roots();
         let weak = Arc::downgrade(&self.inner);
-        let mut debouncer = match new_debouncer(WATCH_DEBOUNCE, move |res: DebounceEventResult| {
-            let Ok(events) = res else {
-                return; // watch-backend hiccup, ignore; the next event re-triggers
-            };
-            let Some(inner) = weak.upgrade() else {
-                return; // the handle (and app) is gone
-            };
-            let handle = PlayerHandle { inner };
-            // Drop a pure-noise burst, it can't change the library, so don't pay for
-            // a rescan (nor make the activity widget flicker) on editor/OS churn.
-            let changed: Vec<PathBuf> = events
-                .into_iter()
-                .map(|e| e.path)
-                .filter(|p| !is_noise(p))
-                .collect();
-            if changed.is_empty() {
-                return;
-            }
-            // Re-read only the roots a change actually touched; reuse the rest from
-            // their cached bytes. If nothing maps to a root (shouldn't happen under a
-            // recursive watch), fall back to a full rescan, correctness over cleverness.
-            let affected = affected_roots(&changed, &handle.enabled_reachable_roots());
-            // A `hold_rescans` guard is up (the organizer is applying a plan): do NOT
-            // rescan into a half-applied move. Record the touched roots so the guard's
-            // drop reconciles them in one scoped rescan (unless the organizer's own
-            // reconciling rescan clears them first).
-            if handle.defer_watch_if_held(&affected) {
-                return;
-            }
-            let result = if affected.is_empty() {
-                handle.rescan_compute()
-            } else {
-                handle.rescan_scoped(&affected)
-            };
-            // Broadcast the library refresh BEFORE the deletion warning, so the list
-            // already reflects the removal when the "N removed" notice arrives.
-            if let Ok(report) = result {
-                handle.broadcast_watch(report.update);
-                handle.emit_scan_events(report.scan_events);
-                handle.emit_skips(report.skipped);
-            }
-        }) {
+        let mut debouncer = match new_debouncer(
+            WATCH_DEBOUNCE,
+            None, // tick_rate: let the debouncer pick one (1/4 of the timeout)
+            move |res: DebounceEventResult| {
+                let Ok(events) = res else {
+                    return; // watch-backend hiccup, ignore; the next event re-triggers
+                };
+                let Some(inner) = weak.upgrade() else {
+                    return; // the handle (and app) is gone
+                };
+                let handle = PlayerHandle { inner };
+                // Distill the burst into its non-noise changed paths + a rename hint.
+                // Both ends of a paired rename fold into `changed`, so a cross-root
+                // rename scopes both roots. A pure-noise burst changes nothing, so skip
+                // the rescan (and the activity-widget flicker) on editor/OS churn.
+                let (changed, hint) = distill_burst(&events);
+                if changed.is_empty() {
+                    return;
+                }
+                handle.on_watch_burst(&changed, &hint);
+            },
+        ) {
             Ok(d) => d,
             Err(_) => return, // no watcher backend available → no live reindex
         };
         for root in &roots {
-            let _ = debouncer.watcher().watch(root, RecursiveMode::Recursive);
+            let _ = debouncer.watch(root, RecursiveMode::Recursive);
         }
         // Install the new debouncer and take the old one OUT of the mutex, then drop it
-        // AFTER the guard is released. `Debouncer`'s `Drop` joins its debounce thread,
-        // and a scoped rescan may be in flight on that thread, so dropping the old one
-        // while still holding the `watcher` lock would stall any concurrent
-        // `rearm_watcher`/`start_watching` for the length of that scan.
+        // AFTER the guard is released. notify-debouncer-full's `Drop` only signals its
+        // debounce thread to stop (non-blocking), but a scoped rescan it kicked off may
+        // still be finishing on that thread, so dropping the old one outside the
+        // `watcher` lock keeps a concurrent `rearm_watcher`/`start_watching` from
+        // contending with the teardown.
         let previous = self
             .inner
             .watcher
@@ -4894,6 +4998,200 @@ mod tests {
             vec![(aroot, 1)],
             "the restored file relinks its ghost"
         );
+    }
+
+    /// Build the paired-rename debounced event a `notify-debouncer-full` backend
+    /// emits for a move it could stitch (Windows `RENAMED_OLD/NEW_NAME`, inotify
+    /// cookie, macOS file-id): one `Modify(Name(Both))` carrying `[from, to]`.
+    fn rename_both(from: &Path, to: &Path) -> DebouncedEvent {
+        let ev = notify_debouncer_full::notify::Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both,
+        )))
+        .add_path(from.to_path_buf())
+        .add_path(to.to_path_buf());
+        DebouncedEvent::new(ev, std::time::Instant::now())
+    }
+
+    /// Build the bare remove / create a watcher backend WITHOUT rename stitching
+    /// reports for the two halves of a move (no `Both` event to pair them).
+    fn fs_remove(path: &Path) -> DebouncedEvent {
+        let ev = notify_debouncer_full::notify::Event::new(EventKind::Remove(
+            notify_debouncer_full::notify::event::RemoveKind::File,
+        ))
+        .add_path(path.to_path_buf());
+        DebouncedEvent::new(ev, std::time::Instant::now())
+    }
+    fn fs_create(path: &Path) -> DebouncedEvent {
+        let ev = notify_debouncer_full::notify::Event::new(EventKind::Create(
+            notify_debouncer_full::notify::event::CreateKind::File,
+        ))
+        .add_path(path.to_path_buf());
+        DebouncedEvent::new(ev, std::time::Instant::now())
+    }
+
+    /// Live track count a `sources()` snapshot reports for one configured root.
+    fn count_in(sources: &[SourceStatus], root: &Path) -> usize {
+        sources
+            .iter()
+            .find(|s| s.path == *root)
+            .map(|s| s.track_count)
+            .unwrap_or(0)
+    }
+
+    /// A cross-root rename (a file dragged from root A into root B) reaches the
+    /// debouncer as ONE `Modify(Name(Both))` carrying both paths. Distilling it must
+    /// fold EACH end into the changed set so the scoped rescan re-reads A (which
+    /// loses the file) AND B (which gains it); a hint that kept only one end would
+    /// leave the other root stale.
+    #[test]
+    fn a_cross_root_rename_burst_scopes_both_roots() {
+        let a = folder_with("xroot_a", &["a1.wav"]);
+        let b = folder_with("xroot_b", &["b1.wav"]);
+        let (aroot, broot) = (a.path().to_path_buf(), b.path().to_path_buf());
+        let h = PlayerHandle::offline();
+        h.set_folders(&[aroot.clone(), broot.clone()]).unwrap();
+        let before = h.sources();
+        assert_eq!(count_in(&before, &aroot), 1, "A starts with a1");
+        assert_eq!(count_in(&before, &broot), 1, "B starts with b1");
+
+        // Move a1 from A into B on disk, then hand the watcher the paired rename.
+        let to = broot.join("a1.wav");
+        std::fs::rename(aroot.join("a1.wav"), &to).unwrap();
+        let events = [rename_both(&aroot.join("a1.wav"), &to)];
+        let (changed, hint) = distill_burst(&events);
+
+        // Distilling keeps BOTH ends and records the pair, so the scope spans A + B.
+        assert!(
+            changed.iter().any(|p| path_under(p, &aroot)),
+            "the A end of the rename is in the changed set"
+        );
+        assert!(
+            changed.iter().any(|p| path_under(p, &broot)),
+            "the B end of the rename is in the changed set"
+        );
+        assert_eq!(hint.pairs.len(), 1, "one rename pair recorded");
+        let want: std::collections::HashSet<PathBuf> =
+            [aroot.clone(), broot.clone()].into_iter().collect();
+        assert_eq!(
+            affected_roots(&changed, &[aroot.clone(), broot.clone()]),
+            want,
+            "a cross-root rename scopes BOTH roots"
+        );
+
+        // Reacting to the burst rescans both: A drops the file, B picks it up.
+        h.on_watch_burst(&changed, &hint);
+        let after = h.sources();
+        assert_eq!(count_in(&after, &aroot), 0, "A was rescanned: a1 left it");
+        assert_eq!(count_in(&after, &broot), 2, "B was rescanned: it gained a1");
+    }
+
+    /// A rename WITHIN a root the rescan reconciles as a move (its ghost set comes
+    /// back empty) is a non-event for the user: the library quietly follows the
+    /// file, so the move/missing notice is suppressed. The suppression is a
+    /// hint-driven calm on the TOAST only; the rescan still ran its full identity
+    /// reconciliation (no file is lost, no ghost left behind).
+    #[test]
+    fn a_rename_only_burst_fully_matched_suppresses_the_missing_toast() {
+        let a = folder_with("rename_calm", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&log);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+
+        // Rename a.wav -> renamed.wav in place; hand the watcher the paired rename.
+        let from = aroot.join("a.wav");
+        let to = aroot.join("renamed.wav");
+        std::fs::rename(&from, &to).unwrap();
+        let burst = [rename_both(&from, &to)];
+        let (changed, hint) = distill_burst(&burst);
+        assert!(hint.rename_only, "a pure rename burst is rename-only");
+        h.on_watch_burst(&changed, &hint);
+
+        // The rescan matched the rename fully: no ghost, library still two tracks.
+        assert!(h.ghosts().is_empty(), "the rename left no ghost");
+        assert_eq!(
+            h.views().len(),
+            2,
+            "the track followed its rename, none lost"
+        );
+        // ...and because it matched fully, neither a moved nor a missing notice fired.
+        let moved = events_of(&log, |e| match e {
+            Event::TracksMoved { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        let missing = events_of(&log, |e| match e {
+            Event::TracksMissing { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert!(
+            moved.is_empty(),
+            "a fully-matched rename raises no moved notice: {moved:?}"
+        );
+        assert!(
+            missing.is_empty(),
+            "a rename is not a loss, so no missing notice: {missing:?}"
+        );
+    }
+
+    /// Without rename pairing from the watcher backend (the two halves of a move
+    /// arrive as a bare remove + create, no `Both` event), the burst is not
+    /// rename-only, so nothing is suppressed and correctness falls to the rescan's
+    /// identity matching: it still recognizes the move (uid carried, reported once,
+    /// nothing missing). The hint is an optimization, never the source of truth.
+    #[test]
+    fn without_rename_support_everything_still_works_via_matching() {
+        let a = folder_with("no_rename_support", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&log);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+
+        let from = aroot.join("a.wav");
+        let to = aroot.join("renamed.wav");
+        std::fs::rename(&from, &to).unwrap();
+        // No `Both` event: a backend without rename stitching reports a bare remove
+        // + create, which carries no rename hint.
+        let burst = [fs_remove(&from), fs_create(&to)];
+        let (changed, hint) = distill_burst(&burst);
+        assert!(
+            !hint.rename_only,
+            "an unpaired remove + create is not a rename hint"
+        );
+        assert!(
+            hint.pairs.is_empty(),
+            "no pair to record without a Both event"
+        );
+        h.on_watch_burst(&changed, &hint);
+
+        // The rescan still matched the move by content: one moved notice, nothing
+        // missing, no ghost, both tracks still present.
+        assert!(
+            h.ghosts().is_empty(),
+            "matching recovered the move, no ghost"
+        );
+        assert_eq!(h.views().len(), 2, "no track lost");
+        let moved = events_of(&log, |e| match e {
+            Event::TracksMoved { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        let missing = events_of(&log, |e| match e {
+            Event::TracksMissing { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            moved,
+            vec![(aroot.clone(), 1)],
+            "the move is reported via matching, not via the (absent) hint"
+        );
+        assert!(missing.is_empty(), "no file was lost: {missing:?}");
     }
 
     /// Scan `root`, note the single track, then add a file that sorts before it so

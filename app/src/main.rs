@@ -3808,10 +3808,13 @@ pub(crate) fn organize_dismiss(s: &mut State) {
 /// the modal state, enter the `Applying { 0, total, "" }` phase, then, when an
 /// `app_handle` is present (a real run), spawn a worker that applies the plan,
 /// streaming progress back per entry and finishing with the summary. The worker
-/// also registers the destination as a watched source so the organized files
-/// appear in the library, and the albums' custom covers follow them to their
-/// new identities ([`organize_cover_carry`], [`carry_album_covers`]). With no handle (headless tests) it stays the pure
-/// Confirm → Applying transition, writing nothing to disk.
+/// [holds the watcher's rescans](soul_player_host::PlayerHandle::hold_rescans) so
+/// no scan sees a half-applied move, [records the move journal](record_move_journals)
+/// for in-root moves so the next scan keeps each track's uid, registers the
+/// destination as a watched source, then (post-rescan) re-keys user data for
+/// cross-root moves ([`organize_cross_root_rekey`]) and carries the albums' custom
+/// covers to their new identities ([`carry_album_covers`]). With no handle (headless
+/// tests) it stays the pure Confirm → Applying transition, writing nothing to disk.
 pub(crate) fn organize_confirm(s: &mut State) {
     // Only act from Confirm; take the plan so the worker owns it. Anything else is
     // restored untouched.
@@ -3829,9 +3832,17 @@ pub(crate) fn organize_confirm(s: &mut State) {
     };
     let host = s.host.clone();
     let dest = plan.dest_root.clone();
-    // Read while the source files are still in the library (they move next).
-    let carry = organize_cover_carry(s, &plan);
+    // Snapshots taken while the source files are still in the library (they move
+    // next): the albums with custom covers, and each moved track's stable source
+    // identity (so a cross-root move can re-point playlists/covers at where it
+    // landed). The configured roots are captured for the move journal.
+    let cover_carry = organize_cover_carry(s, &plan);
+    let move_refs = organize_move_refs(s, &plan);
+    let roots = s.host.watched_folders();
     std::thread::spawn(move || {
+        // No background rescan may observe the move half-done (a file gone from its
+        // old path, not yet at the new one), which would churn uids into ghosts.
+        let hold = host.hold_rescans(&roots);
         // The progress callback clones the handle per entry and posts an update,
         // that stream drives the Applying modal's `done / total` + current line.
         let summary = organize_job::run_apply(&plan, |pr| {
@@ -3840,29 +3851,40 @@ pub(crate) fn organize_confirm(s: &mut State) {
                 organize_progress(s, pr.done, pr.total, pr.current.display().to_string());
             });
         });
-        // Watch the destination so the just-copied files show up in the library,
-        // then post the final summary (both on the main thread, in one update).
+        // Record the in-root moves in the journal BEFORE the reconciling rescan, so
+        // the next scan keeps each moved track's uid instead of ghosting it (only the
+        // files that actually moved, per `summary.moved_files`).
+        record_move_journals(&roots, &summary);
+        // Watch the destination so the just-moved files show up in the library; a
+        // direct rescan, so the hold does not suppress it and it clears the hold's
+        // dirty set (making the drop a no-op rather than a redundant second scan).
         let watch = host.add_folder(&dest).ok();
+        drop(hold);
         handle.update(move |s: &mut State, _tx: &mut Tx| {
-            // Before the library refresh, so the moved albums show their covers
-            // (and legacy adoption sees them) on the first frame.
-            carry_album_covers(s, &carry);
             if let Some(up) = watch {
                 apply_and_save(s, up);
             }
+            // Post-rescan, against the live library: a cross-root move re-points
+            // playlists at where it landed and auto-purges the source ghost it left;
+            // every move/copy carries its album's custom cover to its new identity.
+            organize_cross_root_rekey(s, &move_refs, &summary);
+            carry_album_covers(s, &cover_carry, &plan);
             organize_finish(s, summary);
         });
     });
 }
 
-/// One custom album cover an organize run carries to the album's new identity
-/// (its files land in a new album root, so its identity key changes).
+/// One custom album cover an organize run carries to the album's new identity.
+/// Snapshotted before the plan runs (while the album is still in the library);
+/// its destination identity is resolved AFTER the rescan from where its
+/// representative track landed (an in-root move keeps the album uid, so the carry
+/// is a no-op; a cross-root move or a copy makes a new album uid to carry onto).
 pub(crate) struct CoverCarry {
+    /// The album's identity before the move (it has a custom cover).
     old: covers::AlbumIdentity,
-    new: covers::AlbumIdentity,
-    /// Where the album's identity track lands; the cover is carried only once
-    /// it is there.
-    landed: PathBuf,
+    /// The source path of the album's representative track, used after the rescan
+    /// to find the album's new identity at the destination.
+    rep_src: PathBuf,
     /// Move re-keys the cover; Copy copies it (the source album stays).
     moved: bool,
 }
@@ -3874,12 +3896,164 @@ fn local_locator(path: &std::path::Path) -> soul_player_host::TrackLocator {
     }
 }
 
-/// The custom album covers `plan` must carry: for each library album with a
-/// cover whose identity track ([`identity_rep`]) the plan copies or moves, its
-/// identity now and the identity it will have at the destination (the same
-/// album-root rule, [`soul_player_host::album_identity_key`], over the planned
-/// destination path). Computed before the plan runs, while the source files are
-/// still in the library.
+/// A move-pair key for matching `summary.moved_files` entries against the plan
+/// snapshot: the path separator-normalized, as [`local_locator`] builds it.
+fn move_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// `p` relative to `root` (only when `p` is under `root`), `/`-separated and in the
+/// on-disk case, the form the move journal records. `None` when `p` is not under
+/// `root` (so a cross-root pair is never journaled).
+fn rel_under(root: &std::path::Path, p: &std::path::Path) -> Option<String> {
+    let rel = p.strip_prefix(root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The configured root that contains `p` (the longest matching one, so a nested
+/// root wins), or `None` if `p` is under none.
+fn containing_root<'a>(roots: &'a [PathBuf], p: &std::path::Path) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .filter(|r| p.starts_with(r))
+        .max_by_key(|r| r.components().count())
+}
+
+/// Each moved audio track's stable source identity (`TrackRef` + `AlbumUidRef`),
+/// keyed by its source path, captured while the source files are still in the
+/// library. Only MOVE entries that resolve to a live library track (i.e. under a
+/// configured local root) are captured; a fresh import from an unconfigured folder
+/// has no prior identity to carry, so it is simply absent.
+fn organize_move_refs(
+    s: &State,
+    plan: &organize::OrganizePlan,
+) -> std::collections::HashMap<String, (soul_player_host::TrackRef, AlbumUidRef)> {
+    let moving: Vec<&organize::PlanEntry> = plan
+        .entries
+        .iter()
+        .filter(|e| e.kind == organize::EntryKind::Audio && e.action == organize::Action::Move)
+        .collect();
+    if moving.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let locs: Vec<soul_player_host::TrackLocator> =
+        moving.iter().map(|e| local_locator(&e.src)).collect();
+    let ids = s.host.resolve_locators(&locs);
+    let album_ref_of: std::collections::HashMap<u32, AlbumUidRef> = s
+        .library
+        .iter()
+        .filter_map(|v| Some((v.id, v.album_ref?)))
+        .collect();
+    moving
+        .iter()
+        .zip(ids)
+        .filter_map(|(e, id)| {
+            let id = id?;
+            let tref = s.host.persistent_ref(id)?;
+            let aref = album_ref_of.get(&id).copied()?;
+            Some((move_key(&e.src), (tref, aref)))
+        })
+        .collect()
+}
+
+/// Record the organizer's in-root moves in each configured root's move journal,
+/// BEFORE the reconciling rescan consumes it, so the next scan keeps each moved
+/// track's uid exactly instead of ghosting the old path and minting a new uid.
+/// Only pairs with BOTH ends under the same root `R` are recorded for `R` (a
+/// cross-root move is reconciled by re-key instead), and only files that ACTUALLY
+/// moved (`summary.moved_files`) are recorded, never one a failed/partial apply
+/// left in place. A record failure is logged; the scan then falls back to its
+/// audio-key matching.
+fn record_move_journals(roots: &[PathBuf], summary: &organize::Summary) {
+    for root in roots {
+        let pairs: Vec<(String, String)> = summary
+            .moved_files
+            .iter()
+            .filter_map(|(src, dst)| Some((rel_under(root, src)?, rel_under(root, dst)?)))
+            .collect();
+        if pairs.is_empty() {
+            continue;
+        }
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(o, n)| (o.as_str(), n.as_str()))
+            .collect();
+        if let Err(e) = soul_player_host::journal::record(root, &refs) {
+            tracing::warn!(
+                ?root,
+                error = %e,
+                "could not record organizer moves in the journal; the rescan falls back to audio-key matching"
+            );
+        }
+    }
+}
+
+/// Re-key user data for every CROSS-ROOT move after the rescan (D4): a file that
+/// left source `A` for destination `B` gained a fresh identity under `B`, so
+/// re-point its playlist entries at the new `TrackRef` ([`PlaylistStore::rekey`])
+/// and AUTO-PURGE exactly the ghost it left in `A` (and no other ghost). An
+/// in-root move (both ends under one root) kept its uid via the journal, so it is
+/// skipped; loudness needs nothing (audio key); covers are carried by
+/// [`carry_album_covers`]. Runs against the live post-rescan library.
+fn organize_cross_root_rekey(
+    s: &mut State,
+    move_refs: &std::collections::HashMap<String, (soul_player_host::TrackRef, AlbumUidRef)>,
+    summary: &organize::Summary,
+) {
+    if move_refs.is_empty() {
+        return;
+    }
+    // The configured set now includes the destination root (add_folder ran).
+    let roots = s.host.watched_folders();
+    // Collect the actions first (immutable host borrows), then apply them (mutable
+    // playlist + cover-store borrows), so the two never overlap.
+    let mut rekeys: Vec<(
+        soul_player_host::TrackRef,
+        soul_player_host::TrackRef,
+        PathBuf,
+    )> = Vec::new();
+    for (src, dst) in &summary.moved_files {
+        let Some(&(from, _aref)) = move_refs.get(&move_key(src)) else {
+            continue; // not a tracked library move (a fresh import)
+        };
+        let src_root = containing_root(&roots, src).cloned();
+        let dst_root = containing_root(&roots, dst);
+        // In-root: the journal preserved the uid, nothing to re-key or purge.
+        if let (Some(a), Some(b)) = (src_root.as_ref(), dst_root)
+            && a == b
+        {
+            continue;
+        }
+        // The source must be a configured root for its ghost to live there.
+        let Some(src_root) = src_root else { continue };
+        let Some(to) = s.host.persistent_ref_of_path(dst) else {
+            continue; // the move did not land (failed/partial): leave the ref as-is
+        };
+        rekeys.push((from, to, src_root));
+    }
+    for (from, to, src_root) in rekeys {
+        s.playlists.rekey(from, to);
+        // Auto-purge EXACTLY the ghost this move left in A (its uid now lives under
+        // B). Nothing else in A is ever auto-purged.
+        let purged = s.host.purge_ghosts(&src_root, &[from.uid]);
+        tracing::info!(
+            ?src_root,
+            ghost_uid = from.uid,
+            purged,
+            "cross-root organize move: re-keyed playlists and auto-purged the source ghost"
+        );
+    }
+}
+
+/// The custom album covers `plan` must carry: for each library album with a cover
+/// whose representative track ([`identity_rep`]) the plan copies or moves, its
+/// current identity and the source path of that track (to find where it lands).
+/// Computed before the plan runs, while the source files are still in the library;
+/// the destination identity is resolved after the rescan by [`carry_album_covers`].
 pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> Vec<CoverCarry> {
     let placing: Vec<&organize::PlanEntry> = plan
         .entries
@@ -3908,33 +4082,65 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
         .filter_map(|a| {
             let rep = identity_rep(a);
             let entry = by_id.get(&rep)?;
-            let key = soul_player_host::album_identity_key(
-                &local_locator(&entry.dst),
-                s.identity_title(rep),
-            );
             Some(CoverCarry {
                 old: a.identity.clone(),
-                new: covers::AlbumIdentity::new(key),
-                landed: entry.dst.clone(),
+                rep_src: entry.src.clone(),
                 moved: entry.action == organize::Action::Move,
             })
         })
         .collect()
 }
 
-/// Carry each cover in `carry` whose album's identity track landed: a Move
-/// re-keys the cover (`CoverStore::rekey_album_cover`), a Copy copies it, and
-/// neither ever overwrites a cover the new identity already has.
-pub(crate) fn carry_album_covers(s: &mut State, carry: &[CoverCarry]) {
-    for c in carry.iter().filter(|c| c.landed.is_file()) {
-        let carried = if c.moved {
-            s.covers.rekey_album_cover(&c.old, &c.new)
+/// Carry each snapshotted custom album cover to the album's identity AFTER the
+/// rescan: resolve where its representative track landed to the album's new
+/// identity in the live library, then a Move re-keys the cover
+/// ([`CoverStore::rekey_album_cover`], a no-op when an in-root move kept the same
+/// uid), a Copy copies it, and neither ever overwrites a cover the new identity
+/// already has. A move that did not land (failed/partial) resolves to nothing and
+/// is skipped.
+pub(crate) fn carry_album_covers(
+    s: &mut State,
+    carry: &[CoverCarry],
+    plan: &organize::OrganizePlan,
+) {
+    if carry.is_empty() {
+        return;
+    }
+    // Resolve each carry's destination identity first (immutable host + grouping
+    // borrows), then mutate the cover store, so the two borrows never overlap.
+    let resolved: Vec<(covers::AlbumIdentity, covers::AlbumIdentity, bool)> = {
+        let albums = s.grouped_albums();
+        carry
+            .iter()
+            .filter_map(|c| {
+                let dst = plan
+                    .entries
+                    .iter()
+                    .find(|e| e.src == c.rep_src)
+                    .map(|e| e.dst.clone())?;
+                let new_id = s
+                    .host
+                    .resolve_locators(&[local_locator(&dst)])
+                    .into_iter()
+                    .next()
+                    .flatten()?;
+                let new = albums
+                    .iter()
+                    .find(|a| a.ids.contains(&new_id))
+                    .map(|a| a.identity.clone())?;
+                Some((c.old.clone(), new, c.moved))
+            })
+            .collect()
+    };
+    for (old, new, moved) in resolved {
+        let carried = if moved {
+            s.covers.rekey_album_cover(&old, &new)
         } else {
-            s.covers.copy_album_cover(&c.old, &c.new)
+            s.covers.copy_album_cover(&old, &new)
         };
         tracing::debug!(
             carried,
-            moved = c.moved,
+            moved,
             "carried a custom album cover after organizing"
         );
     }
@@ -8596,6 +8802,29 @@ mod tests {
         assert!(before.is_located());
     }
 
+    /// Drive the organizer's worker sequence over an already-scanned library in
+    /// `s`, exactly as [`organize_confirm`] does: snapshot the covers + move refs
+    /// while the source is live, apply the plan, journal the in-root moves, rescan
+    /// (adding `dest`), then re-key cross-root user data and carry the covers.
+    fn run_organize(
+        s: &mut State,
+        src: &std::path::Path,
+        dest: &std::path::Path,
+        template: &str,
+        strategy: organize::Strategy,
+    ) {
+        let plan = organize_job::plan_import(src, dest, template, strategy);
+        let carry = organize_cover_carry(s, &plan);
+        let move_refs = organize_move_refs(s, &plan);
+        let summary = organize_job::run_apply(&plan, |_| {});
+        assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+        record_move_journals(&s.host.watched_folders(), &summary);
+        let up = s.host.add_folder(dest).expect("rescan after organize");
+        apply_watch(s, up);
+        organize_cross_root_rekey(s, &move_refs, &summary);
+        carry_album_covers(s, &carry, &plan);
+    }
+
     /// Organize `src` (one album, "Carried", with a custom cover) into a fresh
     /// destination with `strategy`, carrying the covers as the Apply worker
     /// does, then rescan. Returns the state and the album's old identity.
@@ -8633,13 +8862,7 @@ mod tests {
         let old = album_identity_named(&s, "Carried");
         assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
 
-        let plan = organize_job::plan_import(&src, &dest, template, strategy);
-        let carry = organize_cover_carry(&s, &plan);
-        let summary = organize_job::run_apply(&plan, |_| {});
-        assert!(summary.failed.is_empty(), "{:?}", summary.failed);
-        carry_album_covers(&mut s, &carry);
-        let up = s.host.add_folder(&dest).expect("scan the destination");
-        apply_watch(&mut s, up);
+        run_organize(&mut s, &src, &dest, template, strategy);
         (s, old)
     }
 
@@ -8688,6 +8911,287 @@ mod tests {
                 .all(|a| s.covers.album_cover_path(&a.identity).is_some()),
             "both show the cover"
         );
+    }
+
+    /// A FLAC track tagged `ALBUM`/`TRACKNUMBER`/`TITLE` for the organize re-key
+    /// tests (artist fixed, so the organizer's `{AlbumArtist}` layout is stable).
+    fn flac_track(album: &str, n: &str) -> Vec<u8> {
+        let album = format!("ALBUM={album}");
+        let num = format!("TRACKNUMBER={n}");
+        let title = format!("TITLE=Track {n}");
+        test_fixtures::flac_with_comments(&[
+            album.as_str(),
+            "ARTIST=Mover",
+            num.as_str(),
+            title.as_str(),
+        ])
+    }
+
+    /// The uids of the ghosts (vanished tracks) in `root`'s warm scan cache.
+    fn ghost_uids(s: &State, root: &std::path::Path) -> Vec<u32> {
+        s.host
+            .caches_snapshot()
+            .iter()
+            .find(|(k, _)| k.as_path() == root)
+            .map(|(_, c)| c.ghosts().iter().map(|g| g.uid).collect())
+            .unwrap_or_default()
+    }
+
+    /// Step 4: a custom album cover follows its album across an organize move. An
+    /// IN-ROOT move keeps the album uid (core's majority rule, via the move
+    /// journal), so the identity is unchanged and the carry is a no-op that keeps
+    /// the cover under the same key; a CROSS-ROOT move gives the album a fresh uid
+    /// under the destination, so the cover is RE-KEYED to it (the source loses it).
+    #[test]
+    fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey() {
+        let base = std::env::temp_dir().join(format!(
+            "soul_rune_cover_carry_rework_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // In-root: one managed root; re-organize a sub-folder back into it.
+        let root = base.join("inroot");
+        for n in ["1", "2"] {
+            test_fixtures::put(
+                &root,
+                &format!("Incoming/0{n}.flac"),
+                &flac_track("InRoot", n),
+            );
+        }
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.add_folder(&root).expect("scan the managed root");
+        apply_watch(&mut s, up);
+        let before = album_identity_named(&s, "InRoot");
+        assert!(
+            matches!(before, covers::AlbumIdentity::Uid { .. }),
+            "the album is keyed by its uid"
+        );
+        assert!(s.covers.set_album_cover(&before, &write_temp_real_png()));
+        run_organize(
+            &mut s,
+            &root.join("Incoming"),
+            &root,
+            "artist-album",
+            organize::Strategy::Move,
+        );
+        let after = album_identity_named(&s, "InRoot");
+        assert_eq!(
+            after, before,
+            "an in-root move keeps the album uid (so the cover carry is a no-op)"
+        );
+        assert!(
+            s.covers.album_cover_path(&after).is_some(),
+            "the cover follows the in-root move, under the same identity"
+        );
+
+        // Cross-root: two roots; move the album A -> B.
+        let (a, b) = (base.join("A"), base.join("B"));
+        for n in ["1", "2"] {
+            test_fixtures::put(
+                &a,
+                &format!("MoverFolder/0{n}.flac"),
+                &flac_track("Xover", n),
+            );
+        }
+        std::fs::create_dir_all(&b).unwrap();
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s
+            .host
+            .set_folders(&[a.clone(), b.clone()])
+            .expect("scan A and B");
+        apply_watch(&mut s, up);
+        let old = album_identity_named(&s, "Xover");
+        assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+        run_organize(
+            &mut s,
+            &a.join("MoverFolder"),
+            &b,
+            "artist-album",
+            organize::Strategy::Move,
+        );
+        let new = album_identity_named(&s, "Xover");
+        assert_ne!(new, old, "a cross-root move gives the album a new uid");
+        assert!(
+            s.covers.album_cover_path(&new).is_some(),
+            "the cover is re-keyed to the destination identity"
+        );
+        assert!(
+            s.covers.album_cover_path(&old).is_none(),
+            "re-keyed off the source identity, not duplicated"
+        );
+    }
+
+    /// Step 3 (D4): a cross-root move re-keys the moved track's playlist entry to
+    /// its new destination identity and auto-purges EXACTLY the ghost it left in
+    /// the source, while an unrelated ghost in the source (a separately deleted
+    /// file) is left untouched and its playlist entry stays missing.
+    #[test]
+    fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
+        let base =
+            std::env::temp_dir().join(format!("soul_rune_crossroot_rekey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b) = (base.join("A"), base.join("B"));
+        test_fixtures::put(&a, "MoverFolder/01.flac", &flac_track("Mover", "1"));
+        test_fixtures::put(&a, "StayerFolder/01.flac", &flac_track("Stayer", "1"));
+        std::fs::create_dir_all(&b).unwrap();
+
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s
+            .host
+            .set_folders(&[a.clone(), b.clone()])
+            .expect("scan A and B");
+        apply_watch(&mut s, up);
+
+        let mover_id = s
+            .library
+            .iter()
+            .find(|t| t.album.as_deref() == Some("Mover"))
+            .expect("mover track")
+            .id;
+        let stayer_id = s
+            .library
+            .iter()
+            .find(|t| t.album.as_deref() == Some("Stayer"))
+            .expect("stayer track")
+            .id;
+        let mover_ref = s.host.persistent_ref(mover_id).expect("mover ref");
+        let stayer_ref = s.host.persistent_ref(stayer_id).expect("stayer ref");
+        assert_eq!(
+            mover_ref.source_uid, stayer_ref.source_uid,
+            "both tracks live under root A"
+        );
+
+        // A playlist referencing both tracks, and a custom cover on the Mover album.
+        let pl = s.playlists.create("Mix");
+        views::add_to_playlist::add_track_to_playlist(&mut s, mover_id, pl);
+        views::add_to_playlist::add_track_to_playlist(&mut s, stayer_id, pl);
+        let mover_album = album_identity_named(&s, "Mover");
+        assert!(
+            s.covers
+                .set_album_cover(&mover_album, &write_temp_real_png())
+        );
+
+        // Delete Stayer's file and rescan A: it becomes an UNRELATED ghost in A.
+        std::fs::remove_file(a.join("StayerFolder/01.flac")).unwrap();
+        let up = s.host.rescan_sources().expect("rescan after delete");
+        apply_watch(&mut s, up);
+        assert!(
+            ghost_uids(&s, &a).contains(&stayer_ref.uid),
+            "the deleted Stayer track is a ghost in A"
+        );
+
+        // Organize-move the Mover album A -> B.
+        run_organize(
+            &mut s,
+            &a.join("MoverFolder"),
+            &b,
+            "artist-album",
+            organize::Strategy::Move,
+        );
+
+        // The Mover album is now under B with a fresh uid; its cover followed.
+        let new_album = album_identity_named(&s, "Mover");
+        let b_source_uid = match new_album {
+            covers::AlbumIdentity::Uid { source_uid, .. } => source_uid,
+            covers::AlbumIdentity::Path(_) => panic!("the moved album should have a uid"),
+        };
+        assert_ne!(b_source_uid, mover_ref.source_uid, "it moved to root B");
+        assert!(
+            s.covers.album_cover_path(&new_album).is_some(),
+            "the cover re-keyed to the destination album"
+        );
+        assert!(
+            s.covers.album_cover_path(&mover_album).is_none(),
+            "the source album identity no longer holds the cover"
+        );
+
+        // Playlists: the Mover entry re-keyed to B (resolves live); the Stayer entry
+        // is untouched (still A) and resolves missing.
+        let entries = s
+            .playlists
+            .get(pl)
+            .expect("playlist loaded")
+            .entries
+            .clone();
+        assert_eq!(
+            entries[0].track_ref.expect("mover entry ref").source_uid,
+            b_source_uid,
+            "the moved track's entry re-keyed to its destination source"
+        );
+        assert_eq!(
+            entries[1].track_ref.expect("stayer entry ref").source_uid,
+            stayer_ref.source_uid,
+            "the unrelated deleted track's entry keeps its source"
+        );
+        let resolved = s.host.resolve_playlist(&entries);
+        assert!(
+            resolved.resolved[0].is_some(),
+            "the moved track re-resolves live under its new identity"
+        );
+        assert!(
+            resolved.resolved[1].is_none(),
+            "the deleted track stays missing (its ghost was not purged)"
+        );
+
+        // Purge: EXACTLY the moved track's source ghost is gone; the unrelated one
+        // (and no other) survives.
+        let remaining = ghost_uids(&s, &a);
+        assert!(
+            !remaining.contains(&mover_ref.uid),
+            "the moved track's source ghost was auto-purged"
+        );
+        assert!(
+            remaining.contains(&stayer_ref.uid),
+            "the unrelated ghost was NOT purged"
+        );
+    }
+
+    /// Step 2: the move journal records only pairs with BOTH ends under one root
+    /// (an in-root move), root-relative and `/`-separated, taken from
+    /// `summary.moved_files` (so a failed/partial move that left a file in place,
+    /// absent from `moved_files`, is never recorded); a cross-root pair is not
+    /// journaled in either root.
+    #[test]
+    fn record_move_journals_records_only_in_root_moves_from_moved_files() {
+        let base =
+            std::env::temp_dir().join(format!("soul_rune_journal_record_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b) = (base.join("A"), base.join("B"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        let summary = organize::Summary {
+            moved_files: vec![
+                // In-root (both ends under A): recorded for A.
+                (a.join("old/01.flac"), a.join("new/01.flac")),
+                // Cross-root (A -> B): journaled in NEITHER root.
+                (a.join("gone/02.flac"), b.join("here/02.flac")),
+            ],
+            // A failed file stays in `failed`, never in `moved_files`, so it is
+            // never journaled.
+            failed: vec![(a.join("stuck/03.flac"), "denied".into())],
+            ..Default::default()
+        };
+        record_move_journals(&[a.clone(), b.clone()], &summary);
+
+        let a_journal =
+            std::fs::read_to_string(soul_player_host::journal::path(&a)).unwrap_or_default();
+        assert!(
+            a_journal.contains("old/01.flac\tnew/01.flac"),
+            "the in-root move is recorded for A: {a_journal:?}"
+        );
+        assert!(
+            !a_journal.contains("02.flac") && !a_journal.contains("03.flac"),
+            "neither the cross-root pair nor a non-moved file is recorded: {a_journal:?}"
+        );
+        let b_journal =
+            std::fs::read_to_string(soul_player_host::journal::path(&b)).unwrap_or_default();
+        assert!(
+            b_journal.is_empty(),
+            "the cross-root pair is not journaled in B either: {b_journal:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

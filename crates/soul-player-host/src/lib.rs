@@ -479,6 +479,60 @@ pub struct WatchUpdate {
     pub remap: Option<IdRemap>,
 }
 
+/// The state behind an active [`hold_rescans`](PlayerHandle::hold_rescans): the
+/// roots the operation touches and the set the live watcher reported as changed
+/// while the hold was up (deferred instead of rescanned).
+#[derive(Default)]
+struct RescanHoldState {
+    /// The roots the held operation declared it will touch (the suppression scope,
+    /// kept for diagnostics / a future scoped drop).
+    roots: Vec<PathBuf>,
+    /// Roots the watcher saw change while held and could not rescan; the guard's
+    /// drop reconciles them in one scoped rescan. Cleared by any committed rescan
+    /// that already covered them (so a direct rescan the operation runs itself is
+    /// not duplicated on drop).
+    dirty: std::collections::HashSet<PathBuf>,
+}
+
+/// An RAII guard from [`hold_rescans`](PlayerHandle::hold_rescans): while it is
+/// alive, watcher-triggered library rescans are **deferred** (their changed roots
+/// are collected, not scanned), so no scan ever observes a half-applied move the
+/// organizer is in the middle of. On drop it runs **one** scoped rescan over any
+/// roots the watcher reported meanwhile, unless a committed rescan already covered
+/// them (the common case: the organizer runs its own `add_folder` reconcile before
+/// the guard drops). Dropping it also lets the watcher resume.
+#[must_use = "dropping the guard immediately resumes rescans; bind it for the operation's duration"]
+pub struct RescanHold {
+    handle: PlayerHandle,
+}
+
+impl Drop for RescanHold {
+    fn drop(&mut self) {
+        // Take the hold out so the watcher resumes, and recover the roots it saw
+        // change while we held it. Nothing collected -> nothing to reconcile.
+        let dirty = {
+            let mut guard = self
+                .handle
+                .inner
+                .rescan_hold
+                .lock()
+                .expect("rescan_hold mutex");
+            guard.take().map(|s| s.dirty).unwrap_or_default()
+        };
+        if dirty.is_empty() {
+            return;
+        }
+        // One scoped rescan reconciles everything the watcher saw while suppressed,
+        // then fan it out exactly as the live watcher would (library refresh first,
+        // then the reconciliation notices).
+        if let Ok(report) = self.handle.rescan_scoped(&dirty) {
+            self.handle.broadcast_watch(report.update);
+            self.handle.emit_scan_events(report.scan_events);
+            self.handle.emit_skips(report.skipped);
+        }
+    }
+}
+
 /// How hard the library scanner may work, the user-facing "indexing speed"
 /// knob. Resolves to an extraction thread count ([`resolve_threads`](IndexingMode::resolve_threads))
 /// each scan, so [`Automatic`](IndexingMode::Automatic) can follow the machine's
@@ -731,6 +785,15 @@ struct Inner {
     /// kept alive here so its debounce thread runs; `None` until started. Replaced
     /// (re-armed over the new root set) whenever the configured sources change.
     watcher: Mutex<Option<Debouncer<RecommendedWatcher>>>,
+    /// An active [`hold_rescans`](PlayerHandle::hold_rescans) guard, if any. While
+    /// `Some`, a watcher-triggered rescan is deferred (its affected roots recorded
+    /// in [`RescanHoldState::dirty`]) instead of running mid-operation, so no scan
+    /// ever sees a half-applied organizer move; the guard's drop reconciles them in
+    /// one scoped rescan. A committed [`rescan_build`](PlayerHandle::rescan_build)
+    /// clears `dirty` (it already covered those roots), so a direct rescan the
+    /// held operation runs itself (e.g. the organizer's `add_folder`) makes the
+    /// drop a no-op rather than a redundant second scan.
+    rescan_hold: Mutex<Option<RescanHoldState>>,
     /// The library-scan "indexing speed" mode, resolved to a thread count each scan
     /// (so [`IndexingMode::Automatic`] follows live CPU load). Defaults to
     /// [`Maximum`](IndexingMode::Maximum) here, no CPU sampling until the app sets
@@ -894,6 +957,7 @@ impl PlayerHandle {
                 watch_subscribers: Mutex::new(Vec::new()),
                 scan_progress_subscribers: Mutex::new(Vec::new()),
                 watcher: Mutex::new(None),
+                rescan_hold: Mutex::new(None),
                 indexing_mode: Mutex::new(IndexingMode::Maximum),
                 output_config: Arc::new(Mutex::new(OutputConfig::default())),
                 exclusive_status: Arc::new(Mutex::new(ExclusiveStatus::Shared)),
@@ -1325,6 +1389,19 @@ impl PlayerHandle {
         let lib = Arc::new(library);
         let counts = lib.source_counts(); // (root, n) for the scanned roots only
         self.set_library(lib);
+        // This committed rescan already reconciled every root it covered, so a
+        // `hold_rescans` guard need not re-scan them on drop: clear its dirty set
+        // (the organizer's own `add_folder` reconcile runs through here, making the
+        // guard drop a no-op instead of a redundant second scan).
+        if let Some(state) = self
+            .inner
+            .rescan_hold
+            .lock()
+            .expect("rescan_hold mutex")
+            .as_mut()
+        {
+            state.dirty.clear();
+        }
         // The identity of every committed root is now durable, so it is safe to drop
         // the move-journal lines this scan consumed (off the UI thread, with a short
         // retry) and to flush the disposable metadata half (coalesced).
@@ -2230,6 +2307,13 @@ impl PlayerHandle {
             // their cached bytes. If nothing maps to a root (shouldn't happen under a
             // recursive watch), fall back to a full rescan, correctness over cleverness.
             let affected = affected_roots(&changed, &handle.enabled_reachable_roots());
+            // A `hold_rescans` guard is up (the organizer is applying a plan): do NOT
+            // rescan into a half-applied move. Record the touched roots so the guard's
+            // drop reconciles them in one scoped rescan (unless the organizer's own
+            // reconciling rescan clears them first).
+            if handle.defer_watch_if_held(&affected) {
+                return;
+            }
             let result = if affected.is_empty() {
                 handle.rescan_compute()
             } else {
@@ -2398,6 +2482,24 @@ impl PlayerHandle {
         lib.persistent_ref(id)
     }
 
+    /// The stable [`TrackRef`] for the local file at `path`, or `None` (no library
+    /// open, the path isn't a live track, or an ephemeral source that mints no
+    /// uids). Resolves the path through the same locator key the catalog bakes
+    /// (separator- and case-insensitive), then reads its persistent ref. The
+    /// organizer uses it to capture a moved file's source identity before the move
+    /// and to look up its destination identity after the rescan.
+    pub fn persistent_ref_of_path(&self, path: &Path) -> Option<TrackRef> {
+        let loc = TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        };
+        let id = self
+            .resolve_locators(std::slice::from_ref(&loc))
+            .into_iter()
+            .next()
+            .flatten()?;
+        self.persistent_ref(id)
+    }
+
     /// The retag-stable audio content key for track `id`, or `None` (no library
     /// open, or unknown). A playlist entry stores this (as [`HexU64`]) so a moved
     /// or re-rooted file still matches by content after its locator goes stale.
@@ -2446,6 +2548,83 @@ impl PlayerHandle {
             Some(lib) => lib.resolve_locators(locs),
             None => vec![None; locs.len()],
         }
+    }
+
+    /// Hold off every **watcher-triggered** library rescan for the lifetime of the
+    /// returned [`RescanHold`] guard, so a bulk filesystem operation (the organizer
+    /// applying a plan) is never observed half-done: a scan racing the moves would
+    /// see files gone from their old path but not yet at the new one and churn uids
+    /// into ghosts. Changes the live watcher sees meanwhile are collected and
+    /// reconciled in one scoped rescan when the guard drops (unless the caller ran
+    /// its own reconciling rescan first, which clears them). Direct rescans the
+    /// caller makes (`rescan_sources`, `add_folder`) are **not** held, only the
+    /// watcher's background ones. `roots` is the set the operation will touch.
+    pub fn hold_rescans(&self, roots: &[PathBuf]) -> RescanHold {
+        *self.inner.rescan_hold.lock().expect("rescan_hold mutex") = Some(RescanHoldState {
+            roots: roots.to_vec(),
+            dirty: std::collections::HashSet::new(),
+        });
+        RescanHold {
+            handle: self.clone(),
+        }
+    }
+
+    /// If a [`hold_rescans`](Self::hold_rescans) guard is active, record that
+    /// `affected` changed (so the guard's drop reconciles them) and return `true`
+    /// to tell the watcher to skip its rescan; `false` (not held) lets the watcher
+    /// proceed. An empty `affected` (a full-rescan fallback the watcher could not
+    /// attribute to a root) marks every held root dirty.
+    fn defer_watch_if_held(&self, affected: &std::collections::HashSet<PathBuf>) -> bool {
+        let mut guard = self.inner.rescan_hold.lock().expect("rescan_hold mutex");
+        match guard.as_mut() {
+            Some(state) => {
+                if affected.is_empty() {
+                    state.dirty.extend(state.roots.iter().cloned());
+                } else {
+                    state.dirty.extend(affected.iter().cloned());
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forget specific ghosts (vanished tracks) in `root`'s scan cache for good,
+    /// returning how many were dropped. The organizer calls this after a
+    /// cross-root move to auto-purge **exactly** the source-root ghosts left by the
+    /// files it moved away (their uid now lives under the destination); no other
+    /// ghost is ever touched. Purges the warm in-memory cache and persists the
+    /// shrunken identity durably so the purge survives a restart (the published
+    /// bake still carries the ghost until the next rescan re-bakes `root` from the
+    /// purged prior, which no view ever shows). A `root` with no cache, or no
+    /// matching ghost, is a no-op returning 0.
+    pub fn purge_ghosts(&self, root: &Path, uids: &[u32]) -> usize {
+        if uids.is_empty() {
+            return 0;
+        }
+        let (purged, identity) = {
+            let mut caches = self.inner.caches.lock().expect("caches mutex");
+            let Some(cache) = caches.get_mut(root) else {
+                return 0;
+            };
+            let purged = soul_player_backend::purge_ghosts(cache, uids);
+            if purged == 0 {
+                return 0;
+            }
+            (purged, cache.identity().clone())
+        };
+        // Make the purge durable: the ghosts live in the Identity, so persist the
+        // shrunken one (best-effort; a failed write just re-purges next launch).
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        if let Err(e) = persister.persist_identity(root, &identity) {
+            tracing::warn!(?root, error = %e, "could not persist a ghost purge; it re-applies next scan");
+        }
+        purged
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
@@ -4539,6 +4718,88 @@ mod tests {
         std::fs::read(journal::path(root))
             .map(|b| !b.is_empty())
             .unwrap_or(false)
+    }
+
+    /// Whether `root`'s move journal records the `old/01.wav -> new/01.wav` pair.
+    fn journal_records_the_move(root: &Path) -> bool {
+        std::fs::read_to_string(journal::path(root))
+            .map(|s| s.contains("old/01.wav\tnew/01.wav"))
+            .unwrap_or(false)
+    }
+
+    /// A one-track library staged for an organizer in-root move: `old/01.wav`
+    /// scanned into its own warm cache (so a uid is minted and preserved across the
+    /// move). Returns the handle and the live tempdir (kept for the test's life).
+    fn staged_library() -> (PlayerHandle, tempfile::TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix("staged_lib")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        std::fs::write(root.join("old/01.wav"), wav(48_000, 96_000)).unwrap();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+        (h, dir)
+    }
+
+    /// Simulate the app's organizer applying an in-root move of `old/01.wav` to
+    /// `new/01.wav`: hold the watcher's rescans for the duration, rename on disk,
+    /// and record the move in the journal BEFORE the next scan reconciles it.
+    fn organize_move_within_root(host: &PlayerHandle, root: &Path) {
+        let roots = host.watched_folders();
+        let _hold = host.hold_rescans(&roots);
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        std::fs::rename(root.join("old/01.wav"), root.join("new/01.wav")).unwrap();
+        journal::record(root, &[("old/01.wav", "new/01.wav")]).unwrap();
+        // `_hold` drops here: no watcher is armed in this test, so it collected
+        // nothing and the drop is a no-op (the explicit rescan below reconciles).
+    }
+
+    /// Poll `cond` for up to ~2 s (the journal truncate runs on a detached worker).
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    /// An in-root organizer move records the journal, and the next scan reconciles
+    /// it so the track keeps its uid (no ghost + new uid churn), then truncates the
+    /// journal once the identity is durable.
+    #[test]
+    fn an_in_root_move_records_the_journal_then_truncates_and_keeps_the_uid() {
+        let (host, dir) = staged_library();
+        let root = dir.path().to_path_buf();
+        let uid = host
+            .persistent_ref_of_path(&root.join("old/01.wav"))
+            .expect("the staged track has a uid");
+
+        organize_move_within_root(&host, &root);
+        assert!(
+            journal_records_the_move(&root),
+            "the journal records (old, new) before the rescan"
+        );
+
+        host.rescan_sources().unwrap(); // consumes the journal + truncates it
+
+        assert_eq!(
+            host.persistent_ref_of_path(&root.join("new/01.wav")),
+            Some(uid),
+            "the moved track keeps its uid (journal reconciliation, not a fresh ghost+uid)"
+        );
+        assert!(
+            host.persistent_ref_of_path(&root.join("old/01.wav"))
+                .is_none(),
+            "the old path no longer resolves"
+        );
+        assert!(
+            wait_until(|| !journal_has_pending_lines(&root)),
+            "the journal is truncated once the identity is persisted"
+        );
     }
 
     #[test]

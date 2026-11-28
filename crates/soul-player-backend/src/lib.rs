@@ -66,7 +66,7 @@ pub use soul_audio_catalog::{BrowseAxis, TrackRef};
 /// version), and `journal` the move-journal the host truncates after persisting.
 pub use soul_audio_import::{
     IDENTITY_VERSION, Identity, Metadata, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
-    SkipReason, SkippedGroup, journal,
+    SkipReason, SkippedGroup, journal, purge_ghosts,
 };
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{

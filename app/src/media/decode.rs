@@ -25,6 +25,8 @@ pub(crate) enum Decode {
     Broken,
 }
 
+/// Which decoder a known catalog format routes to. Dead until Task 5 repoints `scan_art`'s
+/// callers here and deletes `scan_art`; kept now so that migration is a lift, not a rewrite.
 pub(crate) fn decode_kind(format: Option<ImageFormat>) -> Decode {
     match format {
         Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Webp)
@@ -57,6 +59,16 @@ pub(crate) fn decode_any_rgba(bytes: &[u8], mime: &str, max_px: u32) -> Produced
             }
             Err(_) => Produced::Failed,
         };
+    }
+    // Peek the DECLARED dimensions and reject a decompression bomb BEFORE the full decode
+    // allocates `w*h*4` bytes (an allocation abort is uncatchable), mirroring the jxl path's
+    // pre-render gate. An unreadable header falls through to `load_from_memory`, which returns
+    // `Failed` for it.
+    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        && let Ok((w, h)) = reader.into_dimensions()
+        && exceeds_pixel_budget(u64::from(w), u64::from(h))
+    {
+        return Produced::Failed;
     }
     match image::load_from_memory(bytes) {
         Ok(img) => {
@@ -170,5 +182,111 @@ mod tests {
         let (w, h, rgba) = decode_jxl_rgba(include_bytes!("../testdata/tiny.jxl")).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(rgba.len(), 16);
+    }
+
+    #[test]
+    fn exceeds_pixel_budget_flags_a_bomb_and_never_overflows() {
+        assert!(exceeds_pixel_budget(30_000, 30_000));
+        assert!(!exceeds_pixel_budget(4_000, 4_000));
+        assert!(!exceeds_pixel_budget(0, 0));
+        // Saturating product: even the largest dimensions cannot overflow into a false negative.
+        assert!(exceeds_pixel_budget(
+            u64::from(u32::MAX),
+            u64::from(u32::MAX)
+        ));
+    }
+
+    #[test]
+    fn decode_jxl_rgba_rejects_a_header_declaring_a_decompression_bomb() {
+        // The header parses (declared 30000x30000 = 9e8 px), but the pixel-budget gate rejects it
+        // BEFORE render_frame allocates any buffer: an Err, never an OOM abort.
+        let bomb = crafted_jxl_header(30_000, 30_000);
+        let err = decode_jxl_rgba(&bomb).expect_err("a 9e8-pixel header is refused");
+        assert!(
+            err.to_string().contains("exceed"),
+            "the dimension gate fired before decode: {err}"
+        );
+    }
+
+    #[test]
+    fn decode_any_rejects_an_image_crate_bomb_before_decoding() {
+        // A PNG declaring 30000x30000 must be refused by the dimension peek, before
+        // load_from_memory allocates ~3.6 GB (an allocation abort is uncatchable).
+        let bomb = crafted_png_header(30_000, 30_000);
+        // Sanity: the crafted header really declares the bomb dimensions.
+        let dims = image::ImageReader::new(std::io::Cursor::new(&bomb))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (30_000, 30_000));
+        assert!(matches!(
+            decode_any_rgba(&bomb, "image/png", 256),
+            Produced::Failed
+        ));
+    }
+
+    /// `FF 0A` + a `SizeHeader` declaring `w x h` + an `all_default` metadata bit + padding so
+    /// `jxl-oxide` parses the header. Lets a test hand `decode_jxl_rgba` a decompression bomb
+    /// without owning gigabytes of pixels (carried from `scan_art`).
+    fn crafted_jxl_header(w: u32, h: u32) -> Vec<u8> {
+        let mut bits: Vec<u8> = Vec::new();
+        let mut put = |value: u32, n: u32| {
+            for i in 0..n {
+                bits.push(((value >> i) & 1) as u8);
+            }
+        };
+        put(0, 1); // small = false
+        put(2, 2); // height selector -> 1 + u(18)
+        put(h - 1, 18);
+        put(0, 3); // ratio = 0 (explicit width)
+        put(2, 2); // width selector -> 1 + u(18)
+        put(w - 1, 18);
+        put(1, 1); // ImageMetadata all_default = true
+        let mut out = vec![0xFF, 0x0A];
+        let mut packed = vec![0u8; bits.len().div_ceil(8)];
+        for (i, b) in bits.iter().enumerate() {
+            if *b == 1 {
+                packed[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&packed);
+        out.extend(std::iter::repeat_n(0u8, 128)); // enough for the header-bundle read
+        out
+    }
+
+    /// CRC-32 (IEEE) for a hand-built PNG chunk.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// A real (tiny) PNG whose IHDR width/height are patched to `w`x`h` with a corrected CRC, so
+    /// the header parses to the declared bomb dimensions while the file stays a few bytes and the
+    /// IDAT/IEND the reader expects remain intact. The pixel data is never decoded (the dimension
+    /// peek rejects it first), so no bomb is ever allocated.
+    fn crafted_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(1, 1))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // PNG layout: 8-byte signature, then the IHDR chunk: length(4) + "IHDR"(4) +
+        // width(4) + height(4) + 5 more bytes + CRC(4). Patch width, height, and the IHDR CRC
+        // (computed over the chunk type + data, bytes 12..29).
+        png[16..20].copy_from_slice(&w.to_be_bytes());
+        png[20..24].copy_from_slice(&h.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
     }
 }

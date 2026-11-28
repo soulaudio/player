@@ -77,7 +77,11 @@ impl PoolHandle {
                                 q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        job.1();
+                        // A panicking decode must not unwind (and so terminate) this worker:
+                        // that would permanently shrink the pool with no respawn, and a job's
+                        // own `catch_unwind` could still miss a panic outside the decode. Swallow
+                        // the unwind here and take the next job.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.1()));
                     }
                 })
                 .expect("media decode worker");
@@ -100,7 +104,28 @@ impl PoolHandle {
     pub(crate) fn cancel(&self, token: u64) {
         let (lock, _cv) = &*self.shared;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.cancelled.insert(token);
+        // Only remember a cancellation for a token that is actually still queued. A `cancelled`
+        // entry is cleared only when its exact token is later dequeued (`Queue::pop`), so
+        // recording a token that already ran, finished, or was never queued would leak forever,
+        // and scroll-cancellation (Task 4) would grow the set without bound.
+        let still_queued = q
+            .visible
+            .iter()
+            .chain(q.prefetch.iter())
+            .chain(q.idle.iter())
+            .any(|(t, _)| *t == token);
+        if still_queued {
+            q.cancelled.insert(token);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancelled_len(&self) -> usize {
+        let (lock, _cv) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+            .len()
     }
 }
 
@@ -174,6 +199,45 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_millis(200))
                 .is_err(),
             "cancelled never ran"
+        );
+    }
+
+    #[test]
+    fn a_panicking_job_does_not_kill_the_worker() {
+        // A decode job that panics must not unwind (and so terminate) its worker thread, which
+        // would permanently shrink the pool with no respawn. The worker swallows the unwind and
+        // takes the next job.
+        let pool = PoolHandle::new(1); // a single worker: if it dies, nothing else runs
+        let (tx, rx) = mpsc::channel::<&'static str>();
+        pool.submit(1, Priority::Visible, Box::new(|| panic!("decode boom")));
+        let t = tx.clone();
+        pool.submit(
+            2,
+            Priority::Visible,
+            Box::new(move || {
+                t.send("alive").ok();
+            }),
+        );
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            "alive",
+            "the worker survived the panic and ran the next job"
+        );
+    }
+
+    #[test]
+    fn cancel_of_unqueued_tokens_does_not_grow_the_cancelled_set() {
+        // Cancelling a token that already ran, finished, or was never queued must not leak into
+        // the `cancelled` set (it is otherwise only cleared when its exact token is dequeued), or
+        // scroll-cancellation (Task 4) would grow it without bound.
+        let pool = PoolHandle::new(2);
+        for t in 0..10_000u64 {
+            pool.cancel(t); // none of these tokens are queued
+        }
+        assert_eq!(
+            pool.cancelled_len(),
+            0,
+            "cancelling never-queued tokens must not accumulate"
         );
     }
 }

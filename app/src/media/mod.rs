@@ -13,9 +13,10 @@ pub(crate) mod pool;
 pub(crate) use key::{DisplaySize, MediaKey, Tier};
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use rune::{AppHandle, Image, ImageCache, Waker};
 use soul_player_host::{PlayerHandle, generated_cover};
@@ -31,6 +32,9 @@ use pool::{PoolHandle, Priority, pool_size};
 const MEM_BUDGET: usize = 160 * 1024 * 1024;
 const FAILED_CAP: usize = 2048;
 
+/// A decode finished on the pool, waiting to be pumped into the cache on the UI thread.
+type Completion = (MediaKey, Tier, Produced);
+
 pub(crate) struct MediaFrame {
     pub placeholder: Option<Image>,
     pub full: Option<Image>,
@@ -45,6 +49,14 @@ pub(crate) struct MediaCache {
     failed: RefCell<BoundedCache<(MediaKey, Tier), ()>>,
     has_art: RefCell<BoundedCache<u32, bool>>,
     pool: Option<PoolHandle>,
+    /// Decodes finished on the pool land here (thread-safe), then `pump` moves them into
+    /// `mem`/`failed` on the UI thread. A panicking decode is recovered to `Produced::Failed`
+    /// before it reaches the mailbox, so `finish` always runs and a key is never left zombied.
+    done: Arc<Mutex<VecDeque<Completion>>>,
+    /// Test-only decode override: when set the pool runs this instead of `produce`, so a test can
+    /// count decodes (dedup) or force a panic (recovery) against the real pool.
+    #[cfg(test)]
+    decode_hook: Option<Arc<dyn Fn() -> Produced + Send + Sync>>,
 }
 
 impl Default for MediaCache {
@@ -59,6 +71,12 @@ fn token(key: &(MediaKey, Tier)) -> u64 {
     h.finish()
 }
 
+fn lock_mailbox(
+    done: &Mutex<VecDeque<Completion>>,
+) -> std::sync::MutexGuard<'_, VecDeque<Completion>> {
+    done.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl MediaCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -68,6 +86,9 @@ impl MediaCache {
             failed: RefCell::new(BoundedCache::new(FAILED_CAP)),
             has_art: RefCell::new(BoundedCache::new(16_384)),
             pool: None,
+            done: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(test)]
+            decode_hook: None,
         }
     }
 
@@ -82,6 +103,7 @@ impl MediaCache {
         self.mem.borrow_mut().clear();
         self.inflight.borrow_mut().clear();
         *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
+        lock_mailbox(&self.done).clear();
     }
 
     /// Whether a track has real art (memoized; `host.art` re-reads tags).
@@ -132,30 +154,56 @@ impl MediaCache {
         want: DisplaySize,
     ) {
         let max_px = target_px(tier, want);
-        let produce = {
+        let produce_fn = {
             let key = key.clone();
             let host = host.clone();
             move || produce(&host, &key, max_px, want)
         };
-        match (app_handle, self.pool.as_ref()) {
-            (Some(h), Some(pool)) => {
-                let ck = (key, tier);
-                let tok = token(&ck);
-                pool.submit(
-                    tok,
-                    Priority::Visible,
-                    Box::new(move || {
-                        let p = produce();
-                        h.update(move |s: &mut crate::State, _tx: &mut rune::Tx| {
-                            s.media.finish(ck.0, ck.1, p)
-                        });
-                    }),
-                );
-            }
-            _ => {
-                // Headless (scenes/tests): decode inline so `Image::wait()` sees pixels.
-                let p = produce();
-                self.finish(key, tier, p);
+        let Some(pool) = self.pool.as_ref() else {
+            // No pool wired (an unwired cache): decode inline, recovering a panic to `Failed`.
+            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(produce_fn))
+                .unwrap_or(Produced::Failed);
+            self.finish(key, tier, p);
+            return;
+        };
+        let ck = (key, tier);
+        let tok = token(&ck);
+        let done = self.done.clone();
+        #[cfg(test)]
+        let hook = self.decode_hook.clone();
+        pool.submit(
+            tok,
+            Priority::Visible,
+            Box::new(move || {
+                // Recover a panicking decode to `Failed` so the key is negatively cached
+                // (recoverable), never left in-flight (zombied). The worker also catch_unwinds,
+                // as a backstop for a panic outside the decode itself.
+                let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = &hook {
+                        return (**hook)();
+                    }
+                    produce_fn()
+                }))
+                .unwrap_or(Produced::Failed);
+                lock_mailbox(&done).push_back((ck.0, ck.1, p));
+                // Pump on the UI thread (which also redraws). A headless caller (tests/scenes)
+                // has no handle and drives `pump`/`settle` itself; the result just waits.
+                if let Some(h) = app_handle {
+                    h.update(|s: &mut crate::State, _tx: &mut rune::Tx| s.media.pump());
+                }
+            }),
+        );
+    }
+
+    /// Move decodes finished on the pool into `mem`/`failed`. Runs on the UI thread, scheduled by
+    /// the decode job via `AppHandle::update` (or called directly by a headless driver).
+    pub(crate) fn pump(&self) {
+        loop {
+            let next = lock_mailbox(&self.done).pop_front();
+            match next {
+                Some((key, tier, produced)) => self.finish(key, tier, produced),
+                None => break,
             }
         }
     }
@@ -195,6 +243,30 @@ impl MediaCache {
     pub(crate) fn cached(&self, key: MediaKey, tier: Tier) -> Option<Image> {
         self.mem.borrow_mut().get(&(key, tier))
     }
+
+    /// Test-only: block until every scheduled decode has landed on the pool and been pumped into
+    /// the cache, so a headless test can observe the result deterministically.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        loop {
+            self.pump();
+            let idle = self.inflight.borrow().is_empty() && lock_mailbox(&self.done).is_empty();
+            if idle {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_decode_hook(&mut self, hook: Arc<dyn Fn() -> Produced + Send + Sync>) {
+        self.decode_hook = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_decode_hook(&mut self) {
+        self.decode_hook = None;
+    }
 }
 
 /// Off-UI-thread byte fetch + decode per key variant.
@@ -208,9 +280,8 @@ fn produce(host: &PlayerHandle, key: &MediaKey, max_px: u32, want: DisplaySize) 
             if let Some(cover) = host.art(*cover_id) {
                 decode_any_rgba(&cover.bytes, &cover.mime, max_px)
             } else if let Some(seed) = seed {
-                let px = (want.px * want.scale).clamp(64.0, 320.0) as u32;
                 Produced::Encoded {
-                    bytes: generated_cover::render_png(*seed, px),
+                    bytes: generated_cover::render_png(*seed, max_px),
                     mime: "image/png".into(),
                     px: want.px,
                     scale: want.scale,
@@ -226,15 +297,12 @@ fn produce(host: &PlayerHandle, key: &MediaKey, max_px: u32, want: DisplaySize) 
             }
             Err(_) => Produced::Failed,
         },
-        MediaKey::Generated(seed) => {
-            let px = (want.px * want.scale).clamp(64.0, 320.0) as u32;
-            Produced::Encoded {
-                bytes: generated_cover::render_png(*seed, px),
-                mime: "image/png".into(),
-                px: want.px,
-                scale: want.scale,
-            }
-        }
+        MediaKey::Generated(seed) => Produced::Encoded {
+            bytes: generated_cover::render_png(*seed, max_px),
+            mime: "image/png".into(),
+            px: want.px,
+            scale: want.scale,
+        },
         MediaKey::Scan { .. } | MediaKey::AlbumCover { .. } => {
             produce_remote(host, key, max_px, want)
         }
@@ -268,33 +336,29 @@ fn mime_from_ext(path: &std::path::Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn generated_key_decodes_inline_headless_and_memoizes() {
-        let mut media = MediaCache::new();
-        media.wire(std::sync::Arc::new(|| {}));
-        let want = DisplaySize {
+    fn want() -> DisplaySize {
+        DisplaySize {
             px: 160.0,
             scale: 2.0,
-        };
-        // First call schedules + (headless) decodes inline, so the texture is cached now.
-        let _ = media.image(
-            MediaKey::Generated(42),
-            &PlayerHandle::offline(),
-            None,
-            want,
-        );
+        }
+    }
+
+    #[test]
+    fn generated_key_decodes_on_the_pool_and_memoizes() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let host = PlayerHandle::offline();
+        // First call schedules the decode on the pool; `settle` lands it in the cache.
+        let _ = media.image(MediaKey::Generated(42), &host, None, want());
+        media.settle();
         let hit = media
             .cached(MediaKey::Generated(42), Tier::Thumb)
-            .expect("decoded inline");
+            .expect("decoded on the pool");
         assert!(hit.wait().is_ok(), "generated cover produces real pixels");
         // Second call is a pure memory hit (same handle id).
-        let frame = media.image(
-            MediaKey::Generated(42),
-            &PlayerHandle::offline(),
-            None,
-            want,
-        );
+        let frame = media.image(MediaKey::Generated(42), &host, None, want());
         assert_eq!(
             frame.full.unwrap().id(),
             hit.id(),
@@ -306,35 +370,99 @@ mod tests {
     fn a_failed_source_is_remembered_not_retried() {
         let mut media = MediaCache::new();
         media.wire(std::sync::Arc::new(|| {}));
-        let want = DisplaySize {
-            px: 160.0,
-            scale: 2.0,
-        };
+        let host = PlayerHandle::offline();
         // An art-less track id on an offline host -> host.art is None -> Failed.
-        let _ = media.image(
-            MediaKey::TrackEmbedded(999),
-            &PlayerHandle::offline(),
-            None,
-            want,
-        );
+        let _ = media.image(MediaKey::TrackEmbedded(999), &host, None, want());
+        media.settle();
         assert!(
             media
                 .cached(MediaKey::TrackEmbedded(999), Tier::Thumb)
                 .is_none()
         );
-        // Negative-cached: a second call does not re-insert inflight.
-        let _ = media.image(
-            MediaKey::TrackEmbedded(999),
-            &PlayerHandle::offline(),
-            None,
-            want,
+        assert!(
+            media.inflight.borrow().is_empty(),
+            "a resolved decode leaves nothing in-flight"
         );
         assert!(
             media
                 .failed
                 .borrow()
                 .get(&(MediaKey::TrackEmbedded(999), Tier::Thumb))
-                .is_some()
+                .is_some(),
+            "the failure is negatively cached"
+        );
+        // A second call neither reschedules nor re-marks the key in-flight.
+        let _ = media.image(MediaKey::TrackEmbedded(999), &host, None, want());
+        assert!(
+            media.inflight.borrow().is_empty(),
+            "the negative cache prevents a retry"
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_dedup_to_one_decode_on_the_pool() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        media.set_decode_hook(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            Produced::Rgba {
+                w: 2,
+                h: 2,
+                rgba: vec![9u8; 16],
+            }
+        }));
+        let host = PlayerHandle::offline();
+        let key = MediaKey::Generated(7);
+        // Two requests for the same (key,tier) before the first lands: exactly ONE decode.
+        let f1 = media.image(key.clone(), &host, None, want());
+        let f2 = media.image(key.clone(), &host, None, want());
+        assert!(
+            f1.full.is_none() && f2.full.is_none(),
+            "neither tier is ready synchronously"
+        );
+        media.settle();
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "one decode served two concurrent requests"
+        );
+        assert!(
+            media.cached(key, Tier::Thumb).is_some(),
+            "both requests observe the decoded texture"
+        );
+    }
+
+    #[test]
+    fn a_panicking_decode_recovers_without_zombying_the_key_or_killing_the_pool() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let host = PlayerHandle::offline();
+        let key = MediaKey::Generated(1);
+        media.set_decode_hook(Arc::new(|| panic!("decode boom")));
+        let _ = media.image(key.clone(), &host, None, want());
+        media.settle();
+        assert!(
+            media.inflight.borrow().is_empty(),
+            "a panicking decode is not left in-flight (zombied)"
+        );
+        assert!(
+            media
+                .failed
+                .borrow()
+                .get(&(key.clone(), Tier::Thumb))
+                .is_some(),
+            "a panicking decode is negatively cached, so it is recoverable not wedged"
+        );
+        // The worker survived the panic: a later real decode still lands.
+        media.clear_decode_hook();
+        let key2 = MediaKey::Generated(2);
+        let _ = media.image(key2.clone(), &host, None, want());
+        media.settle();
+        assert!(
+            media.cached(key2, Tier::Thumb).is_some(),
+            "the pool still decodes after a panic"
         );
     }
 }

@@ -165,7 +165,7 @@ const first = PLATFORMS[0];
       }
       h1 {
         font-family: "Fraunces", Georgia, serif;
-        font-size: clamp(2.5rem, 8vw, 4rem); font-weight: 600;
+        font-size: clamp(2.25rem, 7.5vw, 4rem); font-weight: 600;
         line-height: 1.05; margin: 0; letter-spacing: -.02em;
         max-width: 100%; text-align: center;
       }
@@ -176,7 +176,7 @@ const first = PLATFORMS[0];
 
       /* The button is the whole call to action now, so the section centres
          under the screenshot instead of sitting in a labelled block. */
-      .install { margin-top: 3rem; text-align: center; }
+      .install { margin-top: clamp(2rem, 6vw, 3rem); text-align: center; }
 
       a { color: inherit; text-underline-offset: 3px; }
       :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -261,7 +261,17 @@ const first = PLATFORMS[0];
          Copy button floating over it ends up on top of the text. Below this
          width it sits under the box instead, and the box drops the right
          padding that was reserving room for it. */
+      /* On a phone the mark sits above the wordmark, centred, so the name gets
+         the full width and wraps cleanly instead of being squeezed beside the
+         mark. Explicit rather than leaning on flex-wrap, which shrank the h1 and
+         clipped it instead of dropping it to its own line. */
+      @media (max-width: 30rem) {
+        .brand { flex-direction: column; gap: .5rem; }
+      }
+
       @media (max-width: 34rem) {
+        /* A little more width for the hero and the controls on a phone. */
+        main { padding-left: 1rem; padding-right: 1rem; }
         pre { padding-right: 1.125rem; }
         .copy {
           position: static; display: block; margin: .5rem 0 0 auto;

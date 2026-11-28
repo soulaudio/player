@@ -56,6 +56,96 @@ untouched file bytes. See [SERVER.md](SERVER.md).
 Keep the `FORBIDDEN` list in the architecture test in sync with `deny.toml`'s
 `[bans].deny`.
 
+## Identity and persistence invariants (`.soulidx` v9)
+
+Every piece of user data (a playlist entry, a custom cover, a measured loudness)
+has to survive a file being renamed, moved, retagged, or a whole library being
+re-scanned, without ever attaching itself to the wrong song. The `.soulidx` v9
+format makes that possible by splitting a track's identity into two layers, and
+the host upholds a strict ordering around them. These are invariants: a change
+that breaks one re-introduces the uid-reuse / lost-data bugs this format exists
+to prevent.
+
+- **Two id layers: stable `uid`s, volatile `TrackId`s.** Each watched root is a
+  *source* with its own random `source_uid` and a space of per-track `uid`s. A
+  `TrackRef { source_uid, uid }` is the **durable** key: minted once, never
+  reused within a source (purging a ghost does not free its uid; the counter
+  only climbs), and what all user data keys on. A `TrackId` (the plain `u32` the
+  UI and the player actor hold) is **per-bake and volatile**: inserting one album
+  renumbers every later `TrackId`. So a `TrackId` is never persisted and never
+  compared across a swap; it is resolved to/from a `TrackRef` through the live
+  catalog.
+
+- **Persist identity *before* publishing the bake.** A rescan bakes a new
+  `.soulidx` carrying freshly minted uids. The host writes each rescanned root's
+  `Identity` **durably** (atomic temp-file write + fsync + rename, through the
+  injected `ScanStatePersister`) and only once that returns `Ok` does it publish
+  that root's bake. If the identity write fails, the root is **not** published
+  with unpersisted uids: the previously published bytes are held (a root with no
+  prior published bytes shows empty) and a `LibraryStateNotSaved` event is
+  emitted. The reason is crash-safety: a bake made visible with uids that were
+  never on disk would, after a crash, let the next scan hand those same uids to
+  *different* files.
+
+- **Truncate the move journal only after the identity is on disk.** The
+  organizer records `(old, new)` path pairs in a per-root move journal so the
+  next scan keeps a moved file's uid instead of ghosting it and minting a new
+  one. The journal is consumed by the scan and then truncated **only after**
+  `persist_identity` succeeded for that root. A crash between persist and
+  truncate leaves stale journal lines; the next scan reports them as
+  `journal_ignored` and moves on, uids unchanged, so the window is safe in both
+  directions.
+
+- **`TrackId`s are remapped through uids on every swap.** When a rescan swaps in
+  a renumbered library, the host builds an `IdRemap` (old `TrackId` → old
+  `TrackRef` → new `TrackId`) and rewrites every id the system still holds: the
+  player's queue / current / preload slots (via `Command::RemapIds`), and the
+  UI's selection, now-playing and history routes (via `WatchUpdate::remap`). An
+  id that no longer resolves is dropped from the upcoming queue rather than
+  silently pointing at a different song. This is why the queue "follows the
+  song, not the id" across a library change.
+
+- **All user data keys on the stable id, and re-attaches by content on a reset.**
+  Playlist entries carry a `TrackRef` (plus a locator / audio key / MBID for
+  fallback healing); custom album covers key on `(source_uid, album_uid)`;
+  loudness keys on the retag-stable content `audio_key`. If a root's durable
+  identity is lost and core mints a *new* `source_uid` (an identity reset), the
+  host detects the changed uid against its `roots.toml` record, emits
+  `LibraryIdentityRebuilt`, and re-attaches playlists/covers by path / audio key
+  / MBID. Old uids are never read as new ones.
+
+- **Ghosts are purged only on explicit user action, with one exception.** A file
+  that vanishes becomes a *ghost* (a tombstone keyed by its uid, with its last
+  known path) rather than being deleted from the index. Ghosts are listed in the
+  Missing-files card and are removed **only** when the user relinks (uid kept) or
+  forgets them. The **sole** automatic purge is the organizer's own cross-root
+  move: when the organizer moves a file from root A to root B it knows the exact
+  `(src, dst)` pair, so after the rescan it re-keys that file's user data to the
+  new `TrackRef` and purges *exactly* that one known-move ghost in A (nothing
+  else). A **raw-filesystem** cross-root move (one the organizer did not perform)
+  carries no such hint: the rescan simply sees the file missing in A and added in
+  B, so it surfaces as a ghost in A for the user to relink or forget, and a new
+  track in B. There is no hint-driven cross-root re-key for raw moves; watcher
+  rename hints only scope a rescan and suppress a redundant missing/moved toast,
+  they never re-key.
+
+- **The server keeps its own durable identity.** `soul-server` does not use the
+  host (it has no audio sink). It runs the same backend scan/bake over its own
+  `ScanStatePersister` rooted at its `state_dir`, so a restart keeps each root's
+  `source_uid` and uid space (no "new library per restart"), truncates its
+  journals after persisting, and bumps the served index `version` on each
+  rescan. Side files are addressed by `(source_uid, album_uid, n)` and served
+  with an `X-Soul-Index-Version` header; a client that baked against a different
+  index version gets `409 Conflict` (with the current version) and refetches
+  `/v0/index` before retrying, so a shifted side-file index never serves the
+  wrong bytes. See [SERVER.md](SERVER.md).
+
+Where this lives on disk: the identity and the disposable scan metadata live in
+the **app's config dir** (`<config>/soul-player/scan/`), never inside the music
+library. A scan of a read-only library creates and modifies nothing under the
+library root (no `.soulidx/` lock or journal appears there): scan state is the
+app's, the user's files are the user's.
+
 ## Migration roadmap (logic → core)
 
 The goal is for all **reusable** logic to live in `soul-audio-core` (where it can

@@ -1096,7 +1096,12 @@ pub struct SideBytes {
     pub bytes: Vec<u8>,
     /// XXH3-64 of the bytes from the index, `0` when not computed.
     pub content_key: u64,
-    /// Reserved for the remote 409 contract (Task 7); `0` for local reads.
+    /// Unused by design: always `0`. It was meant to stamp the server's index version
+    /// for the remote 409 contract, but Task 7 landed an error-driven skew retry instead
+    /// (the side/thumb fetchers carry no `X-Soul-Index-Version` header and nothing reads
+    /// this field; the decode cache keys on `content_key`/size/mtime). Revisit together
+    /// with [`with_index_skew_retry`](PlayerHandle::with_index_skew_retry) if a future
+    /// server-rescan feature makes the index version meaningful.
     pub index_version: u64,
 }
 
@@ -2803,6 +2808,22 @@ impl PlayerHandle {
     /// still-`Err` second attempt surfaces to the caller, which draws the
     /// broken-image placeholder, never an infinite loop, never a wrong image (an
     /// `Err` yields no bytes).
+    ///
+    /// What this recovers, precisely: the retry re-invokes the SAME captured `f` with
+    /// the SAME side index `n` (it does NOT re-resolve `n` from the just-refreshed
+    /// model), so it recovers a TRANSIENT error or a still-missing side (both `Err` ->
+    /// placeholder), NOT a content-shifted index where the server now serves a different
+    /// image at the same `n`.
+    ///
+    /// KNOWN GAP, revisit when a server-rescan feature lands: this is ERROR-DRIVEN only.
+    /// The client's `fetch_side`/`fetch_thumb` send NO `X-Soul-Index-Version` header, and
+    /// today the server's index version is dormant at `1` (nothing triggers a server
+    /// rescan yet), so no skew ever occurs in practice. Once a rescan CAN bump the server
+    /// index, a silent rebake would return `200` with DIFFERENT bytes at the same `n`
+    /// (not a `409`), which this retry cannot detect, since an `Ok` never triggers a refetch.
+    /// Closing it then means: (1) send the client's baked version on both fetchers so the
+    /// server answers `409` on skew, and (2) on that `409`, re-resolve `n` from the
+    /// refreshed model before retrying, not just re-run the captured `f`.
     fn with_index_skew_retry<T>(
         &self,
         server: &Arc<RemoteServer>,

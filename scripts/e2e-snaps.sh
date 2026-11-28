@@ -53,6 +53,9 @@ snap no-match      no-match    dark
 # grid's own flex-wrap reflow to fewer columns is visible -- not the mobile nav menu.
 snap album-scans        album-scans dark "$scans_data_native" 1100x720 --frames 2
 snap album-scans-narrow album-scans dark "$scans_data_native" 800x720  --frames 2
+# A WIDE window: the grid's flex-wrap reflows to more columns than the 1100 default.
+# Pair with `album-scans-narrow` to see responsiveness at both ends on the demo album.
+snap album-scans-wide   album-scans dark "$scans_data_native" 1600x1000 --frames 2
 # The fullscreen viewer open on the first scan, fit to the viewport over the dimmed backdrop.
 snap album-scans-viewer album-scans-viewer dark "$scans_data_native" 1100x720 --frames 2
 # The same viewer stepped one page on (Right / Next): the second scan, caption "2 / N", Prev lit.

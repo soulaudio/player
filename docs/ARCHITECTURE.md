@@ -161,3 +161,67 @@ adapter and `app` as pure visualization.
 - **Inherently platform (stays in the service/host):** recursive filesystem
   folder scanning and external-cover sidecar lookup (both are `std::fs`), and the
   `cpal`/actor sink lifecycle + event fan-out (in `soul-player-host`).
+
+## Scans gallery
+
+Every album's side images (cover, front, back, obi, and the booklet pages) are
+browsable as a role-ordered thumbnail grid below the tracklist, with a
+fullscreen keyboard-driven viewer. The feature keeps the UI as pure
+visualization: enumeration, ordering and the viewer index math are a pure module
+(`app/src/scans.rs`), the byte reads are the host's, and decode-to-texture is a
+dedicated cache (`app/src/scan_art.rs`). The view (`app/src/views/scans.rs`) only
+renders a prepared model.
+
+- **Data path (side row → bytes → decode → texture → grid / viewer).** The side
+  *table* (roles, dimensions, names, counts) is read from the already-fetched,
+  baked index via `Catalog::side_file*`, resolved under the library lock into a
+  `Vec<SideView>` by `PlayerHandle::album_side_views` (the app never holds a
+  catalog or its lock). `scans::build_scan_model` filters to `SideKind::Image`,
+  ranks by role (Front first, then medium/tray/obi/spine, booklets, back/box,
+  the rest), then disc, then natural filename (`booklet (2)` before
+  `booklet (10)`), and flags `multi_disc`. `State::scan_model` memoises the model
+  on `(library_fingerprint, album)`. The *bytes* differ only by source: a local
+  source reads the guarded path off the UI thread via
+  `PlayerHandle::side_bytes` (a 64 MiB cap); a remote source fetches `/v0/side`
+  for the full image and `/v0/thumb` for grid thumbnails. `ScanArtCache::request`
+  turns those bytes into a Rune GPU texture and the grid / viewer draw it; a side
+  that is still decoding, or whose format has no decoder, draws a placeholder.
+
+- **Decoders.** Built-in formats (JPEG, PNG, WebP, GIF, BMP, TIFF) go through the
+  `image` 0.25 crate on Rune's own worker pool via `ImageCache::load_mime`. JPEG
+  XL is decoded by the pure-Rust `jxl-oxide` crate (MIT OR Apache-2.0, pinned
+  `0.11`) on a serialized app worker to straight-alpha sRGB RGBA8 and handed over
+  as `ImageCache::rgba`; the decoder gates on the header's declared dimensions
+  first, so a decompression-bomb is an `Err`, never an OOM. AVIF and HEIC (and any
+  unknown format) are classified `Decode::Broken` and never fetched, the grid
+  draws the `IMAGE_OFF` placeholder for them.
+
+- **Cache.** `ScanArtCache` is in-memory, two-tier (a large bound of small grid
+  *thumbs* and a few full-size *viewer* pages) and bounded (a FIFO
+  `BoundedCache`). Each texture is keyed by `ScanKey { source, album, index,
+  tier, stamp }`, where `stamp` is the index's `content_key` when the core
+  computed one (xxh3-64) and otherwise a cheap mix of `(size, mtime)`, so a file
+  edited in place invalidates its texture. An in-flight set de-duplicates
+  concurrent requests. The cache holds no bytes, only decoded `Image` handles.
+
+- **Local vs remote.** The *structure* is identical (the same baked
+  `side_file*` surface for both). Only the byte fetch differs: local reads the
+  file and `ScanArtCache` downscales JXL in-process (there is no local
+  thumbnailer); remote uses the server's `/v0/thumb` to bound bandwidth and
+  `/v0/side` for the full page, with a one-shot index-refetch-and-retry on a
+  409/404 (an index skew between the listing and the fetch).
+
+- **Viewer keys.** Left / Right page to the previous / next scan, Home / End jump
+  to the first / last, and Escape closes. Paging clamps at the ends (a `wrap`
+  toggle is reserved, defaulted off); a move prefetches the new page's in-range
+  neighbours. The viewer fits the image to the viewport (letterboxing any aspect)
+  and captions it `N / total`.
+
+- **Verification.** The headless `--scene album-scans{,-viewer,-viewer-next}`
+  snapshots (`scripts/e2e-snaps.sh`) each wire the cache and block on
+  `rune::Image::wait()` so `--snap` captures real decoded textures, not
+  placeholders. The `#[ignore]` `real_library_scans_v1` app test scans a real
+  multi-disc album (Genshin Symphony (Live): 72 scans, 68 JXL + 4 JPEG) into a
+  throwaway config dir and asserts the grid count, Front-first order, that every
+  scan decodes or placeholders without panicking, and that the read-only library
+  is byte-for-byte unchanged (no `.soulidx` / lock / cache appears under it).

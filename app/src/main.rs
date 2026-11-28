@@ -6211,12 +6211,24 @@ fn scene_album_detail(s: &mut State) {
 /// §Gaps note). Pair with `SOUL_PLAYER_FOLDER=<an album dir with side images>`.
 fn scene_album_scans(s: &mut State) {
     s.route = Route::Album;
-    // The first album whose side-file listing has at least one image scan.
-    let album = s
-        .library
-        .iter()
-        .filter_map(|t| t.album_ref)
-        .find(|a| s.scan_model(a).is_some());
+    // The RICHEST album by scan count (the one whose side-file listing has the most image
+    // scans): the fullest gallery best showcases the grid. With the demo library's single
+    // scans-bearing album this is that album; against a real multi-album library it picks the
+    // album with the biggest booklet (e.g. a multi-disc OST), not merely the first one found.
+    let mut best: Option<(AlbumUidRef, usize)> = None;
+    let mut seen = std::collections::HashSet::new();
+    for a in s.library.iter().filter_map(|t| t.album_ref) {
+        if !seen.insert((a.source_uid, a.album_uid)) {
+            continue;
+        }
+        if let Some(m) = s.scan_model(&a) {
+            let n = m.items.len();
+            if best.is_none_or(|(_, bn)| n > bn) {
+                best = Some((a, n));
+            }
+        }
+    }
+    let album = best.map(|(a, _)| a);
     if let Some(a) = album {
         let name = s
             .library
@@ -20013,6 +20025,189 @@ mod tests {
         assert!(
             rt.state.scans_viewer.is_none(),
             "a closed viewer does not swallow or reopen on Right"
+        );
+    }
+
+    /// Read-only verification against the real on-disk library (Phase 1 Task 8). Scans the
+    /// real `E:\audio-library` (HOYO-MiX: 52 albums / 2047 tracks) through the real host plus
+    /// the app's `scan_model` and `ScanArtCache` into THIS thread's throwaway config dir, picks
+    /// the richest album by scan count (Genshin Symphony (Live): 72 side images, 68 JPEG XL +
+    /// 4 JPEG), and asserts: the grid model enumerates exactly 72 image scans (`SideKind::Image`
+    /// only; any Info/Lyrics/Pdf side is excluded), role-ordered (Front first), multi-disc; every
+    /// scan decodes to a real texture or resolves to a placeholder without panicking; and the
+    /// read-only library is BYTE-FOR-BYTE unchanged, with no `.soulidx` / lock / cache artifact
+    /// created under it (the scan state lives in the config dir). The cold thumbnail decode wall
+    /// time is printed, not gated. Mirrors the host crate's `real_library_v9_cold_then_warm`
+    /// snapshot discipline, one layer up (through `scan_model` + `ScanArtCache`, the gallery's
+    /// own path).
+    ///
+    /// Note: side files are attributed to an album only when the album is a SUBFOLDER of the
+    /// scanned root (not when the album folder itself is the root), so this points at the
+    /// library root and selects the album, rather than scanning the bare album folder.
+    ///
+    /// `#[ignore]` (needs `E:\audio-library`); point it elsewhere with `SOUL_PLAYER_FOLDER` (a
+    /// library root whose richest album carries the 72-scan Genshin Symphony layout):
+    ///   cargo test --manifest-path app/Cargo.toml real_library_scans_v1 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_library_scans_v1() {
+        use std::collections::BTreeMap;
+        use std::time::{Instant, SystemTime};
+        let _g = config::use_test_config_dir();
+
+        let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+        if !src.is_dir() {
+            eprintln!(
+                "SKIP real_library_scans_v1: {} is absent \
+                 (set SOUL_PLAYER_FOLDER to a library root to run it)",
+                src.display()
+            );
+            return;
+        }
+
+        // A recursive path -> (len, mtime) snapshot of the library tree. Deterministic
+        // (`BTreeMap`), so `before == after` is a byte-for-byte unchanged assertion and a
+        // created / removed path shows up as a key difference.
+        fn snapshot(root: &std::path::Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
+            let mut out = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(md) = e.metadata() else { continue };
+                    if md.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.insert(p, (md.len(), md.modified().ok()));
+                    }
+                }
+            }
+            out
+        }
+
+        let before = snapshot(&src);
+        assert!(!before.is_empty(), "the library snapshot is non-empty");
+        // The scan state / identity / thumb cache must go to the config dir, never under the
+        // read-only library: a `.soulidx` sidecar must never appear beside the music.
+        let soulidx = src.join(".soulidx");
+        let soulidx_before = soulidx.exists();
+
+        // Scan the library through the real host into this thread's temp config dir (no persister
+        // wired, so no scan state is written even there).
+        let host = PlayerHandle::offline();
+        host.set_sources(&[(src.clone(), true)])
+            .expect("scan the library");
+        let mut s = State::new(host);
+
+        // The richest album: the one whose image-scan model has the most items (the Genshin
+        // Symphony (Live) gallery). Collect the distinct album refs first so each is scanned once.
+        let mut refs: Vec<soul_player_host::AlbumUidRef> =
+            s.library.iter().filter_map(|t| t.album_ref).collect();
+        refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+        refs.dedup();
+        let album = refs
+            .iter()
+            .copied()
+            .filter(|a| s.scan_model(a).is_some())
+            .max_by_key(|a| s.scan_model(a).map_or(0, |m| m.items.len()))
+            .expect("at least one album resolves an image-bearing scan model");
+        let model = s.scan_model(&album).expect("the album has image scans");
+
+        // (1) Exactly 72 image scans, role-ordered (Front is the de-facto cover, first),
+        // multi-disc (album-level disc 0 scans plus `Disc 1 - ...` prefixed disc 1 scans).
+        assert_eq!(
+            model.items.len(),
+            72,
+            "the richest album has 72 side images (68 JPEG XL + 4 JPEG); got {}",
+            model.items.len()
+        );
+        assert_eq!(
+            model.items[0].role,
+            soul_player_host::SideRole::Front,
+            "the grid leads with the Front cover"
+        );
+        assert!(
+            model.multi_disc,
+            "the album is multi-disc (disc-0 album scans + disc-1 `Disc 1 - ...` scans)"
+        );
+        let jxl = model
+            .items
+            .iter()
+            .filter(|i| i.format == Some(soul_player_host::ImageFormat::Jxl))
+            .count();
+        assert_eq!(jxl, 68, "68 of the scans are JPEG XL; got {jxl}");
+
+        // (2) Every scan decodes to a real texture or resolves to a placeholder, no panic.
+        // Headless decode is inline (`app_handle = None`), so `Image::wait()` blocks until each
+        // thumb is decoded; a `Decode::Broken` side (none here) would yield `None` (placeholder).
+        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        let host = s.host.clone();
+        let t = Instant::now();
+        let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
+        for it in &model.items {
+            match s
+                .scan_art
+                .request(scan_art::Tier::Thumb, album, it, &host, None, 2.0, 176.0)
+            {
+                Some(img) => {
+                    let _ = img.wait();
+                    if img.error().is_some() {
+                        errored += 1;
+                    } else {
+                        decoded += 1;
+                    }
+                }
+                None => placeholder += 1,
+            }
+        }
+        let elapsed = t.elapsed();
+        assert_eq!(
+            decoded + placeholder + errored,
+            72,
+            "every scan resolves to a texture or a placeholder, none panics"
+        );
+        assert_eq!(errored, 0, "no scan decodes to a texture error");
+
+        // (3) The read-only library is byte-for-byte unchanged; no scan state leaked into it.
+        let after = snapshot(&src);
+        let changed: Vec<&PathBuf> = after
+            .iter()
+            .filter(|(p, m)| before.get(*p) != Some(*m))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "paths were created or modified under the read-only library: {changed:?}"
+        );
+        let removed: Vec<&PathBuf> = before.keys().filter(|p| !after.contains_key(*p)).collect();
+        assert!(
+            removed.is_empty(),
+            "paths disappeared from the read-only library: {removed:?}"
+        );
+        assert_eq!(before, after, "the library is byte-for-byte unchanged");
+        assert_eq!(
+            soulidx_before,
+            soulidx.exists(),
+            "a .soulidx scan-state artifact must not appear under the read-only library"
+        );
+        assert!(
+            !soulidx.exists(),
+            "scan state lives in the config dir, not under the library"
+        );
+
+        eprintln!(
+            "PASS real_library_scans_v1: richest album has {} scans ({jxl} JXL + {} other), \
+             decoded {decoded} / {placeholder} placeholder, multi_disc={}; library byte-for-byte \
+             unchanged ({} files scanned); thumb decode wall {elapsed:?}",
+            model.items.len(),
+            model.items.len() - jxl,
+            model.multi_disc,
+            before.len(),
         );
     }
 

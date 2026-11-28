@@ -1008,8 +1008,14 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
                     .and_then(|a| a.album)
                     .and_then(|a| s.scan_model(&a))
                 {
-                    Some(model) => crate::views::scans::section(s, p, scale, &model),
-                    None => el().key("scans-none"),
+                    // Drop the grid while the fullscreen viewer is open: it covers the page
+                    // completely, and the grid's thumbnails are GPU image surfaces that draw
+                    // over the viewer's scrim fill, so leaving them mounted bleeds them through
+                    // its dimmed backdrop.
+                    Some(model) if s.scans_viewer.is_none() => {
+                        crate::views::scans::section(s, p, scale, &model)
+                    }
+                    _ => el().key("scans-none"),
                 },
             )
             .scroll(ScrollSpec {

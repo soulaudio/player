@@ -204,6 +204,12 @@ pub static STAR: Icon = stroke_icon!(
 /// lucide `chevron-down`: the disclosure caret on the language dropdown.
 pub static CHEVRON_DOWN: Icon = stroke_icon!("chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);
 
+/// lucide `chevron-left`: the scans viewer's "previous scan" control.
+pub static CHEVRON_LEFT: Icon = stroke_icon!("chevron-left", r#"<path d="m15 18-6-6 6-6"/>"#);
+
+/// lucide `chevron-right`: the scans viewer's "next scan" control.
+pub static CHEVRON_RIGHT: Icon = stroke_icon!("chevron-right", r#"<path d="m9 18 6-6-6-6"/>"#);
+
 /// lucide `check`: marks the selected row in the dropdown panel.
 pub static CHECK: Icon = stroke_icon!("check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 pub static REFRESH: Icon = stroke_icon!(

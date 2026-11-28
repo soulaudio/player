@@ -194,9 +194,37 @@ pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
 }
 
 /// Close the fullscreen scans viewer (back to the album page).
-#[allow(dead_code)] // consumed by the viewer's close button + Escape arm (Task 5)
 pub(crate) fn close_scans_viewer(s: &mut State) {
     s.scans_viewer = None;
+}
+
+/// Warm the full-size textures around the viewer's current page: the shown scan and its two
+/// immediate neighbours, so Previous/Next (and the keyboard, Task 6) land on a decoded image
+/// without a wait. A no-op when the viewer is closed or the album has no scan model. The
+/// request keys are shared with the viewer's own `request`, so a warmed neighbour is reused,
+/// not re-decoded.
+pub(crate) fn prefetch_viewer(s: &State) {
+    let Some(v) = s.scans_viewer else {
+        return;
+    };
+    let Some(model) = s.scan_model(&v.album) else {
+        return;
+    };
+    let host = s.host.clone();
+    let last = model.items.len().saturating_sub(1);
+    for i in [v.cur.saturating_sub(1), v.cur, (v.cur + 1).min(last)] {
+        if let Some(item) = model.items.get(i) {
+            let _ = s.scan_art.request(
+                scan_art::Tier::Full,
+                v.album,
+                item,
+                &host,
+                s.app_handle.clone(),
+                2.0,
+                2048.0,
+            );
+        }
+    }
 }
 
 /// One entry in the navigation back-stack: a full location (route + which
@@ -4629,6 +4657,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
+    overlays.extend(views::scans::overlay(s, &p, scale));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
     overlays.extend(views::playlists::new_playlist_overlay(s, &p));
     // The crash-report modal draws over everything, on any route, last, so it
@@ -6152,6 +6181,26 @@ fn scene_album_scans(s: &mut State) {
         }
     }
 }
+/// The album Scans gallery with the fullscreen viewer open on the first scan, its full-size
+/// texture decoded headless (via `Image::wait`) so `--snap` captures the real image and not a
+/// placeholder.
+fn scene_album_scans_viewer(s: &mut State) {
+    scene_album_scans(s); // open the album, wire the cache, warm the thumbs
+    if let Some(a) = s.open_album.as_ref().and_then(|x| x.album) {
+        open_scans_viewer(s, a, 0);
+        if let Some(model) = s.scan_model(&a)
+            && let Some(item) = model.items.first()
+        {
+            let host = s.host.clone();
+            if let Some(img) =
+                s.scan_art
+                    .request(scan_art::Tier::Full, a, item, &host, None, 2.0, 2048.0)
+            {
+                let _ = img.wait(); // headless: block until decoded so --snap sees pixels
+            }
+        }
+    }
+}
 fn scene_search(s: &mut State) {
     s.library_search = rune::TextEdit::new("aria");
 }
@@ -6652,6 +6701,7 @@ fn main() -> anyhow::Result<()> {
             ("albums", scene_albums),
             ("album-detail", scene_album_detail),
             ("album-scans", scene_album_scans),
+            ("album-scans-viewer", scene_album_scans_viewer),
             ("artists", scene_artists),
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
@@ -19418,6 +19468,166 @@ mod tests {
                 .collect::<Vec<_>>(),
             model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
             "the grid draws cells in the model's role order"
+        );
+    }
+
+    /// The fullscreen scans viewer opens over the shell on the first scan, captions it with
+    /// role + dimensions + position, fits a wide scan to the viewport without upscaling it past
+    /// native, disables Previous at the first page (its click is absorbed, not a backdrop
+    /// close), advances and clamps with Next, and closes on both the Close button and a
+    /// backdrop press.
+    #[test]
+    fn scans_viewer_opens_fits_captions_navigates_and_closes() {
+        use rune::{Env, Runtime};
+        use soul_player_host::SideRole;
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_viewer");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        // A very wide front and a very tall back: both must fit the viewport, and the small
+        // wide one must not upscale past its 120x40 native pixels.
+        test_fixtures::put(
+            &root,
+            "Album/front.jpg",
+            &scan_fixture_raster(120, 40, [200, 60, 60], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/back.jpg",
+            &scan_fixture_raster(40, 120, [60, 60, 200], image::ImageFormat::Jpeg),
+        );
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("a durable album ref");
+        let model = s.scan_model(&album).expect("the album has image scans");
+        assert_eq!(
+            model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
+            vec![SideRole::Front, SideRole::Back],
+            "front sorts before back"
+        );
+
+        // Pre-warm the full-size textures headless (inline decode; block on `wait`), so the
+        // viewer renders a real image, not the decoding placeholder (plan §Gaps).
+        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        let host = s.host.clone();
+        for it in &model.items {
+            if let Some(img) =
+                s.scan_art
+                    .request(scan_art::Tier::Full, album, it, &host, None, 2.0, 2048.0)
+            {
+                let _ = img.wait();
+                assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
+            }
+        }
+
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        open_scans_viewer(&mut s, album, 0);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let win = (1100.0f32, 720.0f32);
+        let mut rt = Runtime::new(s, view, win, env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        assert!(
+            rt.find("scans-viewer").is_some(),
+            "the viewer overlay renders over the shell when open"
+        );
+        let caption = rt
+            .elements()
+            .iter()
+            .find_map(|e| e.text.as_deref().filter(|t| t.starts_with("Front")))
+            .map(str::to_string);
+        assert_eq!(
+            caption.as_deref(),
+            Some("Front \u{00b7} 120\u{00d7}40 \u{00b7} 1 / 2"),
+            "the caption is role, dimensions, then 'i / n'"
+        );
+
+        // The fitted image stays inside the window and is not upscaled past its 120x40 native
+        // pixels (cap 60x20 points at scale 2).
+        let img = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("scan-image"))
+            .expect("the fitted image renders")
+            .rect;
+        assert!(
+            img[0] >= -1.0
+                && img[1] >= -1.0
+                && img[0] + img[2] <= win.0 + 1.0
+                && img[1] + img[3] <= win.1 + 1.0,
+            "the fitted image does not overflow the window: {img:?}"
+        );
+        assert!(
+            img[2] <= 60.0 + 1.0 && img[3] <= 20.0 + 1.0,
+            "a small wide scan shows at native size, never upscaled: {img:?}"
+        );
+
+        // Previous is disabled at the first page: clicking it is absorbed (no action), and
+        // crucially does NOT fall through to the backdrop and close the viewer.
+        click_key(&mut rt, "scans.prev");
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(0),
+            "a disabled Previous is inert and never closes the viewer"
+        );
+        // Next advances the page, then clamps at the last one.
+        click_key(&mut rt, "scans.next");
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(1),
+            "Next advances to the second scan"
+        );
+        click_key(&mut rt, "scans.next");
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(1),
+            "Next clamps at the last scan"
+        );
+
+        // The Close button closes the viewer.
+        click_key(&mut rt, "scan-close");
+        assert!(
+            rt.state.scans_viewer.is_none(),
+            "the Close button closes the viewer"
+        );
+
+        // A press on the dimmed backdrop (top-left, away from every control) closes it too.
+        rt.update(|s, _| open_scans_viewer(s, album, 0));
+        rt.frame(0.0);
+        assert!(rt.find("scans-viewer").is_some(), "the viewer re-opened");
+        rt.pointer_move(8.0, 8.0);
+        rt.pointer_down(8.0, 8.0);
+        rt.pointer_up(8.0, 8.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.scans_viewer.is_none(),
+            "a backdrop press closes the viewer"
         );
     }
 

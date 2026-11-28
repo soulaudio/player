@@ -1880,10 +1880,7 @@ fn music_data_card(s: &State, p: &Palette) -> El {
     // and the app re-attached playlists + custom covers by file path. Secondary
     // colour: nothing was lost, it is reassurance (the re-attach already ran).
     if let Some(root) = &s.identity_rebuilt_notice {
-        let name = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+        let name = basename(root);
         c = c.child(
             text(t!("settings.identityRebuiltNotice", name => name).to_string())
                 .key("identity-rebuilt-notice")

@@ -718,12 +718,18 @@ struct State {
     /// reset. Distinct from the transient missing notices: this one survives the
     /// [`apply_watch`] of the scan that set it (the event lands *before* that
     /// apply), the re-attach having already run.
+    ///
+    /// Global, not per-root: two concurrent resets of DIFFERENT roots in one scan
+    /// would show only the last one's name in the notice. Harmless for the data,
+    /// the re-attach (below) runs over the WHOLE live library, so every reset root
+    /// is re-attached regardless of which name the notice shows.
     identity_rebuilt_notice: Option<PathBuf>,
     /// Set by the same [`Event::LibraryIdentityRebuilt`] and consumed by the next
     /// [`apply_watch`]: the trigger to re-attach user data (playlists + covers) to
     /// the fresh identity by file path, against the freshly published library. A
     /// one-shot so a normal rescan never re-attaches (which would, e.g., resurrect
-    /// a cleared cover from the `covers/index.tsv` hint).
+    /// a cleared cover from the `covers/index.tsv` hint). Global, not per-root: one
+    /// flag re-attaches the whole library, so concurrent multi-root resets coalesce.
     identity_reset_pending: bool,
     /// What the most recent scan passed over, for the Sources page: the source
     /// root and the per-extension groups with their reason, from the host's
@@ -8844,27 +8850,37 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("soul_rune_identity_reset_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        test_fixtures::put(
-            &root,
-            "Album/01.flac",
-            &test_fixtures::flac_with_comments(&[
-                "ALBUM=Resettable",
-                "ARTIST=The Phoenix",
-                "TRACKNUMBER=1",
-                "TITLE=Rise",
-            ]),
-        );
+        for (file, n, title) in [
+            ("Album/01.flac", "1", "Rise"),
+            ("Album/02.flac", "2", "Fall"),
+        ] {
+            let track_tag = format!("TRACKNUMBER={n}");
+            let title_tag = format!("TITLE={title}");
+            test_fixtures::put(
+                &root,
+                file,
+                &test_fixtures::flac_with_comments(&[
+                    "ALBUM=Resettable",
+                    "ARTIST=The Phoenix",
+                    track_tag.as_str(),
+                    title_tag.as_str(),
+                ]),
+            );
+        }
 
-        // First launch: scan, store a playlist entry + a custom album cover, both
+        // First launch: scan, store two playlist entries + a custom album cover, all
         // keyed to the ORIGINAL source_uid. (Config is this test thread's own temp
         // dir, so the second launch below shares the playlists + covers on disk.)
+        // v9 sorts by disc/track within an album, so library[0] is 01.flac (kept)
+        // and library[1] is 02.flac (deleted before the reset below).
         let mut s1 = State::new(PlayerHandle::offline());
         let up = s1.host.add_folder(&root).expect("first scan");
         apply_watch(&mut s1, up);
-        let track = s1.library[0].id;
-        let old_source_uid = s1.host.persistent_ref(track).expect("a ref").source_uid;
+        let (kept, deleted) = (s1.library[0].id, s1.library[1].id);
+        let old_source_uid = s1.host.persistent_ref(kept).expect("a ref").source_uid;
         let pl = s1.playlists.create("My Mix");
-        views::add_to_playlist::add_track_to_playlist(&mut s1, track, pl);
+        views::add_to_playlist::add_track_to_playlist(&mut s1, kept, pl);
+        views::add_to_playlist::add_track_to_playlist(&mut s1, deleted, pl);
         let old_album = album_identity_named(&s1, "Resettable");
         assert!(
             matches!(old_album, covers::AlbumIdentity::Uid { source_uid, .. } if source_uid == old_source_uid),
@@ -8875,6 +8891,12 @@ mod tests {
                 .set_album_cover(&old_album, &write_temp_real_png())
         );
         drop(s1);
+
+        // Delete the second track's file BEFORE the reset: after the cold rescan it
+        // is simply absent (a cold scan has no prior, so it is no source's ghost), so
+        // its entry must stay unavailable, never be falsely re-attached onto another
+        // track.
+        std::fs::remove_file(root.join("Album/02.flac")).unwrap();
 
         // Second launch (a fresh host over the same config): the durable identity is
         // gone, so a cold scan mints a NEW source_uid. The host's reset detection
@@ -8909,10 +8931,25 @@ mod tests {
             new_source_uid,
             "the stale entry healed to the re-minted identity by path"
         );
+        // The deleted track's entry is NOT falsely re-attached: its ref is untouched
+        // (still the old identity, since nothing on disk matched it) and it resolves
+        // unavailable, not healed onto the surviving track.
+        assert_eq!(
+            healed.entries[1]
+                .track_ref
+                .expect("the deleted entry keeps its ref")
+                .source_uid,
+            old_source_uid,
+            "a deleted file's entry is not re-pointed at another track"
+        );
         let resolved = s2.host.resolve_playlist(&healed.entries);
         assert!(
             resolved.resolved[0].is_some(),
-            "the entry re-resolves to a live track, not missing"
+            "the kept track re-resolves to a live track, not missing"
+        );
+        assert!(
+            resolved.resolved[1].is_none(),
+            "the deleted track stays unavailable, not falsely re-attached"
         );
 
         // The custom cover re-attached by path to the new album uid.

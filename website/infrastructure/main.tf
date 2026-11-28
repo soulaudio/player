@@ -25,6 +25,15 @@ resource "bunnynet_pullzone" "player" {
   origin {
     type        = "StorageZone"
     storagezone = bunnynet_storage_zone.player.id
+
+    # The /releases/download/* edge rule repoints those requests at the GitHub
+    # release, which answers with a 302 to its asset CDN. Following that redirect
+    # server-side is the point: the browser only ever talks to
+    # player.soulaudio.co, so a GitHub CDN redirect that a network or extension
+    # blocks can no longer leave an empty, GUID-named file in someone's
+    # downloads. The storage origin itself never redirects, so this is inert for
+    # every other request.
+    follow_redirects = true
   }
 
   routing {

@@ -40,6 +40,48 @@ resource "bunnynet_pullzone_edgerule" "immutable_assets" {
   }]
 }
 
+# Installers are served from this domain, not linked straight to GitHub. The
+# page points its download buttons at /releases/download/<tag>/<file>; this rule
+# fetches that path from the matching GitHub release instead of the storage
+# zone. Because the request the browser makes is same-origin and already ends in
+# the real filename, the download cannot collapse into the opaque GUID GitHub's
+# asset CDN returns when a browser or network mishandles its redirect (the bug
+# this fixes). The origin's follow_redirects (see main.tf) does the actual
+# redirect-following server-side. Filenames carry the version, so the bytes at a
+# URL never change: cache them like the other immutable assets.
+resource "bunnynet_pullzone_edgerule" "release_downloads" {
+  pullzone    = bunnynet_pullzone.player.id
+  description = "Proxy /releases/download/* from the GitHub release"
+  enabled     = true
+  match_type  = "MatchAny"
+
+  actions = [
+    {
+      # %{Path.0-} is the whole request path (releases/download/<tag>/<file>),
+      # appended under the repo so the origin URL is the real release asset. The
+      # %% is HCL escaping for a literal %{ so Bunny, not Terraform, expands it.
+      type       = "OriginUrl"
+      parameter1 = "https://github.com/soulaudio/soul-player-ng/%%{Path.0-}"
+      parameter2 = null
+      parameter3 = null
+    },
+    {
+      type       = "OverrideCacheTime"
+      parameter1 = "31536000"
+      parameter2 = null
+      parameter3 = null
+    },
+  ]
+
+  triggers = [{
+    type       = "Url"
+    match_type = "MatchAny"
+    patterns   = ["*/releases/download/*"]
+    parameter1 = null
+    parameter2 = null
+  }]
+}
+
 # The HTML names a version, so it revalidates. Without this it inherits the
 # storage origin's ~296-day max-age and a visitor's own browser cache keeps
 # showing an old release that no purge can reach.

@@ -1,36 +1,54 @@
 ---
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import release from '../data/release.json';
 import { apple, github, linux, windows } from '../icons';
 
-const { version, downloads, releaseUrl, checksums } = release;
-
+const { downloads } = release;
 const find = (id: string) => downloads.find((d) => d.id === id);
-const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 const INSTALL = 'curl -fsSL https://player.soulaudio.co/install.sh | sh';
 const REPO = 'https://github.com/soulaudio/soul-player-ng';
 
+// Serve installers from our own domain. An edge rule points /releases/download/*
+// back at GitHub and Bunny follows the redirect to the asset (see
+// infrastructure/edge-rules.tf). A same-origin URL whose path already ends in
+// the real filename cannot degrade into the opaque GUID that GitHub's asset CDN
+// hands back when a browser or network mishandles its redirect, which is what
+// was landing in people's downloads folder with no actual file.
+const proxied = (url: string) =>
+  url.startsWith(`${REPO}/releases/download/`) ? url.slice(REPO.length) : url;
+
 const exe = find('windows-x86_64');
 const dmg = find('macos-universal');
+// Linux has no single installer, so the button offers the one file that runs on
+// any distribution without a package manager; the terminal line below covers
+// deb / rpm / Flatpak for people who want them.
+const appimage = find('linux-appimage-x86_64');
 
-// Joined into one string rather than mapped into elements: multi-line JSX puts
-// a newline between each link, which the browser renders as " , " before the
-// comma and the full stop.
-const linuxLinks = [
-  find('linux-deb-x86_64'),
-  find('linux-rpm-x86_64'),
-  find('linux-appimage-x86_64'),
-  find('linux-flatpak-x86_64'),
-]
-  .filter(Boolean)
-  .map((d) => `<a href="${d.url}">${d.label}</a>`)
-  .join(', ');
+// Cache-bust the hero on its own bytes. The image keeps a stable name and
+// inherits the storage origin's ~296-day max-age, so without this a returning
+// visitor's browser keeps the old screenshot for months after a redeploy: a
+// purge clears the edge but never their cache. The content hash changes the URL
+// whenever the image does (including a docs-only reshoot), which is the one
+// thing the browser always honours.
+const shotPath = fileURLToPath(new URL('../../public/screenshot.png', import.meta.url));
+const shotHash = createHash('sha256').update(readFileSync(shotPath)).digest('hex').slice(0, 8);
 
-const TABS = [
-  { os: 'linux', name: 'Linux', icon: linux },
-  { os: 'macos', name: 'macOS', icon: apple },
-  { os: 'windows', name: 'Windows', icon: windows },
-];
+// One entry per platform the switcher offers: the file its Download button
+// points at, and whether install.sh applies. Rendered into the menu; switch.js
+// reads it straight back off the DOM, so there is one source of truth and no
+// data duplicated into the script.
+const PLATFORMS = [
+  { os: 'linux', name: 'Linux', icon: linux, download: appimage, terminal: true },
+  { os: 'macos', name: 'macOS', icon: apple, download: dmg, terminal: true },
+  { os: 'windows', name: 'Windows', icon: windows, download: exe, terminal: false },
+].filter((p) => p.download);
+
+// The server renders the first platform; switch.js re-picks from the visitor's
+// own OS as soon as it runs.
+const first = PLATFORMS[0];
 ---
 
 <!doctype html>
@@ -38,7 +56,7 @@ const TABS = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Soul Player</title>
+    <title>Soul Audio Player</title>
     <meta
       name="description"
       content="A desktop music player for people who still keep their own files. Gapless, bit-perfect, no account, no cloud."
@@ -48,7 +66,7 @@ const TABS = [
     <link rel="icon" type="image/png" media="(prefers-color-scheme: dark)" href="/favicon-dark.png" />
     <script src="/switch.js" defer is:inline></script>
     <link rel="canonical" href="https://player.soulaudio.co/" />
-    <meta property="og:title" content="Soul Player" />
+    <meta property="og:title" content="Soul Audio Player" />
     <meta
       property="og:description"
       content="A desktop music player for people who still keep their own files."
@@ -123,12 +141,13 @@ const TABS = [
         font: 400 16px/1.65 "Work Sans", ui-sans-serif, system-ui, sans-serif;
         -webkit-font-smoothing: antialiased;
       }
-      main { max-width: 54rem; margin: 0 auto; padding: 5rem 1.25rem 3rem; }
+      main { max-width: 54rem; margin: 0 auto; padding: 5rem 1.25rem 5rem; }
+
       /* Wordmark lockup: the emblem sits to the left of the Soul Player
          wordmark and shares its baseline. The mark is painted with a CSS mask
          over `--fg`, so it follows the text colour into dark mode for free. */
       .brand {
-        display: flex; align-items: center; gap: .85rem;
+        display: flex; align-items: center; justify-content: center; gap: .85rem;
         margin: 0 0 2.75rem;
       }
       .mark {
@@ -149,35 +168,59 @@ const TABS = [
         border-radius: 14px; border: 1px solid var(--line); box-shadow: var(--shadow);
       }
 
-      .install { margin-top: 4rem; }
-      .install-head {
-        display: flex; flex-wrap: wrap; align-items: center;
-        justify-content: space-between; gap: 1rem; margin-bottom: 1rem;
-      }
-      h2 { font-size: 1.1875rem; margin: 0; letter-spacing: -.01em; }
+      /* The button is the whole call to action now, so the section centres
+         under the screenshot instead of sitting in a labelled block. */
+      .install { margin-top: 3rem; text-align: center; }
 
-      /* Segmented control rather than a <select>: three options, all worth
-         showing at once, each with its platform mark. */
-      .tabs { display: flex; gap: .25rem; padding: .25rem; background: var(--raised);
-              border: 1px solid var(--line); border-radius: 10px; }
-      .tabs button {
-        display: inline-flex; align-items: center; gap: .45rem;
-        font: inherit; font-size: .9375rem; font-weight: 500;
-        color: var(--muted); background: none; border: 0; cursor: pointer;
-        border-radius: 7px; padding: .4rem .75rem; line-height: 1;
-      }
-      .tabs button:hover { color: var(--fg); }
-      .tabs button[aria-selected="true"] {
-        background: var(--lifted); color: var(--fg);
-        box-shadow: 0 1px 2px rgb(16 16 29 / 12%);
-      }
-      .tabs svg { opacity: .85; }
+      a { color: inherit; text-underline-offset: 3px; }
       :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-      .cmd { position: relative; }
+      /* The Download button and the platform chooser read as one pill: the left
+         half downloads for the current platform, the chevron opens the rest. */
+      .split { position: relative; display: inline-flex; vertical-align: top; }
+      .btn {
+        display: inline-flex; align-items: center; gap: .55rem;
+        font: inherit; font-weight: 600; text-decoration: none;
+        background: var(--accent); color: var(--accent-fg);
+        border: 0; border-radius: 10px; padding: .7rem 1.2rem; cursor: pointer;
+      }
+      .split .btn { border-radius: 10px 0 0 10px; }
+      .split-toggle {
+        display: inline-flex; align-items: center; justify-content: center;
+        background: var(--accent); color: var(--accent-fg); cursor: pointer;
+        border: 0; border-left: 1px solid rgb(255 255 255 / 22%);
+        border-radius: 0 10px 10px 0; padding: 0 .7rem;
+      }
+      .btn:hover, .split-toggle:hover { filter: brightness(1.07); }
+      .split-toggle svg { transition: transform .15s ease; }
+      .split-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+      .dl-icon { display: inline-flex; }
+
+      .menu {
+        position: absolute; top: calc(100% + .4rem); left: 0; z-index: 10;
+        margin: 0; padding: .3rem; list-style: none; min-width: 100%;
+        background: var(--lifted); border: 1px solid var(--line);
+        border-radius: 10px; box-shadow: var(--shadow);
+      }
+      .menu[hidden] { display: none; }
+      .menu li { margin: 0; }
+      .menu button {
+        display: flex; align-items: center; gap: .55rem; width: 100%;
+        font: inherit; font-size: .9375rem; white-space: nowrap; text-align: left;
+        color: var(--fg); background: none; border: 0; cursor: pointer;
+        border-radius: 7px; padding: .5rem .7rem;
+      }
+      .menu button:hover, .menu button:focus-visible { background: var(--raised); }
+      .menu button[aria-checked="true"] { font-weight: 600; }
+      .menu .check { margin-left: 1.5rem; opacity: 0; }
+      .menu button[aria-checked="true"] .check { opacity: 1; }
+      .menu svg { opacity: .85; }
+
+      .cmd { position: relative; max-width: 35rem; margin: 1.5rem auto 0; }
+      .cmd .note { margin: 0 0 .5rem; }
       pre {
         background: var(--raised); border: 1px solid var(--line); border-radius: 10px;
-        padding: 1rem 5rem 1rem 1.125rem; overflow-x: auto; margin: 0;
+        padding: 1rem 4rem 1rem 1.125rem; overflow-x: auto; margin: 0; text-align: left;
         font: 400 13.5px/1.55 "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
       }
       /* The UA gives <code> its own monospace default, so without this the
@@ -185,44 +228,28 @@ const TABS = [
          Inheriting only the font keeps the box on the <pre>. */
       pre code { font: inherit; }
       .copy {
-        position: absolute; top: .5rem; right: .5rem;
+        position: absolute; top: 2.3rem; right: .5rem;
         font: inherit; font-size: .8125rem; font-weight: 500;
         color: var(--muted); background: var(--lifted);
         border: 1px solid var(--line); border-radius: 7px;
         padding: .3rem .6rem; cursor: pointer;
       }
       .copy:hover { color: var(--fg); }
-      .note { color: var(--muted); font-size: .9375rem; margin: .875rem 0 0; }
-      .btn {
-        display: inline-flex; align-items: center; gap: .5rem;
-        font-weight: 600; text-decoration: none;
-        background: var(--accent); color: var(--accent-fg);
-        border-radius: 10px; padding: .7rem 1.2rem;
-      }
-      .btn:hover { filter: brightness(1.07); }
-      a { color: inherit; text-underline-offset: 3px; }
+      .note { color: var(--muted); font-size: .9375rem; }
 
-      /* Every panel is rendered. The switcher reveals one; with JavaScript off
-         all three stay visible under their own headings, which is a worse page
-         but not a broken one. */
-      .panel + .panel { margin-top: 2rem; }
-      .panel h3 { font-size: .9375rem; color: var(--muted); margin: 0 0 .625rem; font-weight: 600; }
-      .js .panel { display: none; }
-      .js .panel[data-active] { display: block; }
-      .js .panel h3 { display: none; }
-      .js-only { display: none; }
-      .js .js-only { display: flex; }
-
-      /* Three tabs with an icon and a label each do not fit a 320 pt screen,
-         and they are what pushes the page into scrolling sideways. Below this
-         they share the row evenly and tighten up instead. */
-      @media (max-width: 23rem) {
-        .tabs { width: 100%; }
-        .tabs button {
-          flex: 1; justify-content: center;
-          gap: .3rem; padding: .4rem .3rem; font-size: .875rem;
-        }
+      .source { margin: 2.5rem 0 0; }
+      .source a {
+        color: var(--muted); font-size: .9375rem;
+        display: inline-flex; align-items: center; gap: .45rem;
       }
+      .source a:hover { color: var(--fg); }
+
+      /* The switcher is a JavaScript nicety. Without it the page shows the three
+         downloads and the command outright: a plainer page, not a broken one. */
+      .enhanced { display: none; }
+      .js .enhanced { display: block; }
+      .js .fallback { display: none; }
+      .fallback .cmd { margin-top: 1.25rem; }
 
       /* The command is wider than a phone, so it scrolls inside its box, and a
          Copy button floating over it ends up on top of the text. Below this
@@ -232,22 +259,8 @@ const TABS = [
         pre { padding-right: 1.125rem; }
         .copy {
           position: static; display: block; margin: .5rem 0 0 auto;
-          /* On the page ground now, not on the command box, so it needs the
-             other surface colour to stay visible. */
           background: var(--raised);
         }
-      }
-
-      footer {
-        border-top: 1px solid var(--line); margin-top: 4.5rem; padding-top: 1.75rem;
-        color: var(--muted); font-size: .9375rem;
-        display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.25rem;
-      }
-      footer a { color: var(--muted); display: inline-flex; align-items: center; gap: .4rem; }
-      footer a:hover { color: var(--fg); }
-      footer .spacer { margin-left: auto; }
-      @media (max-width: 34rem) {
-        footer .spacer { margin-left: 0; flex-basis: 100%; }
       }
     </style>
   </head>
@@ -255,90 +268,74 @@ const TABS = [
     <main>
       <div class="brand">
         <span class="mark" aria-hidden="true"></span>
-        <h1>Soul Player</h1>
+        <h1>Soul Audio Player</h1>
       </div>
 
       <img
         class="shot"
-        src="/screenshot.png"
+        src={`/screenshot.png?v=${shotHash}`}
         width="2880"
         height="1800"
-        alt="The Soul Player Albums view: a grid of album covers, a queue in the sidebar, and a track playing."
+        alt="The Soul Audio Player Albums view: a grid of album covers, a queue in the sidebar, and a track playing."
       />
 
       <section class="install">
-        <div class="install-head">
-          <h2>Install</h2>
-          <div class="tabs js-only" role="tablist" aria-label="Platform">
-            {TABS.map((tab) => (
-              <button type="button" role="tab" data-tab={tab.os} aria-selected={tab.os === 'linux'}>
-                <Fragment set:html={tab.icon} />{tab.name}
-              </button>
-            ))}
+        <div class="enhanced">
+          <div class="split">
+            <a class="btn" id="dl" href={proxied(first.download.url)}>
+              <span class="dl-icon" set:html={first.icon}></span>
+              <span class="dl-label">Download for {first.name}</span>
+            </a>
+            <button
+              class="split-toggle"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-label="Choose a different platform"
+            >
+              <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+            <ul class="menu" role="menu" hidden>
+              {PLATFORMS.map((p) => (
+                <li role="none">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={p.os === first.os}
+                    data-os={p.os}
+                    data-url={proxied(p.download.url)}
+                    data-label={`Download for ${p.name}`}
+                    data-terminal={p.terminal ? '1' : ''}
+                  >
+                    <Fragment set:html={p.icon} />{p.name}<span class="check">✓</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div class="cmd" id="dl-cmd">
+            <p class="note">Or install from the terminal; it verifies the download against the release checksums first:</p>
+            <pre><code id="cmd">{INSTALL}</code></pre>
+            <button class="copy" type="button" data-copy="cmd">Copy</button>
           </div>
         </div>
 
-        <div class="panel" data-os="linux" data-active>
-          <h3>Linux</h3>
+        <div class="fallback">
+          <p class="note">
+            Download for <a href={proxied(exe.url)}>Windows</a>, <a href={proxied(dmg.url)}>macOS</a>, or
+            <a href={proxied(appimage.url)}>Linux</a>.
+          </p>
           <div class="cmd">
-            <pre><code id="cmd-linux">{INSTALL}</code></pre>
-            <button class="copy" type="button" data-copy="cmd-linux">Copy</button>
+            <p class="note">On macOS or Linux you can also install from the terminal:</p>
+            <pre><code>{INSTALL}</code></pre>
           </div>
-          <p class="note">
-            Picks the right package for your system, verifies it against the release
-            checksums, and installs it. Read it first if you prefer:
-            <a href="/install.sh">install.sh</a>. Needs glibc 2.35 or newer.
-          </p>
-          <p class="note">
-            Or take the package yourself: <Fragment set:html={linuxLinks} />. Other
-            architectures are on the <a href={releaseUrl}>release page</a>.
-          </p>
         </div>
 
-        <div class="panel" data-os="macos">
-          <h3>macOS</h3>
-          <div class="cmd">
-            <pre><code id="cmd-macos">{INSTALL}</code></pre>
-            <button class="copy" type="button" data-copy="cmd-macos">Copy</button>
-          </div>
-          <p class="note">
-            Downloads the universal build, verifies it, and moves it to Applications.
-            Read it first if you prefer: <a href="/install.sh">install.sh</a>.
-          </p>
-          {dmg && (
-            <p class="note">
-              Or download <a href={dmg.url}>{dmg.name}</a> ({mb(dmg.size)}) and drag it
-              to Applications. One download runs natively on Apple silicon and Intel.
-            </p>
-          )}
-        </div>
-
-        <div class="panel" data-os="windows">
-          <h3>Windows</h3>
-          {exe && (
-            <p>
-              <a class="btn" href={exe.url}>
-                <Fragment set:html={windows} />Download the installer
-              </a>
-            </p>
-          )}
-          {exe && <p class="note">{exe.name}, {mb(exe.size)}, x86_64.</p>}
-        </div>
-
-        <p class="note">
-          Version {version}. <a href={releaseUrl}>Release notes</a>{
-            checksums && <> and <a href={checksums}>SHA256SUMS</a></>
-          }.
+        <p class="source">
+          <a href={REPO}><Fragment set:html={github} />Source on GitHub</a>
         </p>
       </section>
-
-      <footer>
-        <a href={REPO}><Fragment set:html={github} />Source</a>
-        <a href={`${REPO}/blob/main/docs/SERVER.md`}>Self-hosting</a>
-        <a href={`${REPO}/blob/main/docs/INSTALL.md`}>Install notes</a>
-        <a href={`${REPO}/issues/new?template=bug_report.yml`}>Report a bug</a>
-        <span class="spacer">Apache 2.0. Copyright &copy; 2026 datadir s. r. o.</span>
-      </footer>
     </main>
   </body>
 </html>

@@ -7,6 +7,7 @@
 
 pub(crate) mod cache;
 pub(crate) mod decode;
+pub(crate) mod disk;
 pub(crate) mod key;
 pub(crate) mod pool;
 
@@ -31,9 +32,14 @@ use pool::{PoolHandle, Priority, pool_size};
 /// downscaled thumbs plus a few viewer-size pages.
 const MEM_BUDGET: usize = 160 * 1024 * 1024;
 const FAILED_CAP: usize = 2048;
+/// Decoded ThumbHash placeholder textures, one per source key. Tiny (~32px), so a generous
+/// count bound is cheap; separate from `mem` so a placeholder outlives the thumb's eviction.
+const PLACEHOLDER_CAP: usize = 8192;
 
-/// A decode finished on the pool, waiting to be pumped into the cache on the UI thread.
-type Completion = (MediaKey, Tier, Produced);
+/// A decode finished on the pool, waiting to be pumped into the cache on the UI thread. The
+/// trailing `Option<u64>` is the content stamp computed when the request was scheduled, so
+/// `finish` can write the Thumb tier to the disk cache under the right key.
+type Completion = (MediaKey, Tier, Produced, Option<u64>);
 
 pub(crate) struct MediaFrame {
     pub placeholder: Option<Image>,
@@ -48,6 +54,13 @@ pub(crate) struct MediaCache {
     inflight: RefCell<HashSet<(MediaKey, Tier)>>,
     failed: RefCell<BoundedCache<(MediaKey, Tier), ()>>,
     has_art: RefCell<BoundedCache<u32, bool>>,
+    /// Persistent content-addressed thumb cache (decode-once-ever). `None` until `wire`
+    /// (production) or `set_disk_root_for_test`; when `None` the module behaves exactly as
+    /// the Task-2 skeleton (memory + pool only).
+    disk: Option<disk::DiskThumbCache>,
+    /// ThumbHash placeholder textures, keyed by source so a placeholder can be returned even
+    /// after the full thumb is evicted from `mem` and before a re-decode lands.
+    placeholders: RefCell<BoundedCache<MediaKey, Image>>,
     pool: Option<PoolHandle>,
     /// Decodes finished on the pool land here (thread-safe), then `pump` moves them into
     /// `mem`/`failed` on the UI thread. A panicking decode is recovered to `Produced::Failed`
@@ -85,6 +98,8 @@ impl MediaCache {
             inflight: RefCell::new(HashSet::new()),
             failed: RefCell::new(BoundedCache::new(FAILED_CAP)),
             has_art: RefCell::new(BoundedCache::new(16_384)),
+            disk: None,
+            placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             pool: None,
             done: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(test)]
@@ -97,10 +112,20 @@ impl MediaCache {
         if self.pool.is_none() {
             self.pool = Some(PoolHandle::new(pool_size()));
         }
+        // Open the persistent disk cache at the app's own cache dir. Skipped under `cfg(test)`
+        // so unit tests never touch the real cache dir; tests inject a tempdir root via
+        // `set_disk_root_for_test`.
+        #[cfg(not(test))]
+        if self.disk.is_none() {
+            self.disk = Some(disk::DiskThumbCache::open(
+                disk::DiskThumbCache::default_root(),
+            ));
+        }
     }
 
     pub(crate) fn clear(&self) {
         self.mem.borrow_mut().clear();
+        *self.placeholders.borrow_mut() = BoundedCache::new(PLACEHOLDER_CAP);
         self.inflight.borrow_mut().clear();
         *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
         lock_mailbox(&self.done).clear();
@@ -124,24 +149,118 @@ impl MediaCache {
         want: DisplaySize,
     ) -> MediaFrame {
         let tier = tier_for(want);
-        let ck = (key.clone(), tier);
-        if let Some(img) = self.mem.borrow_mut().get(&ck) {
+        if let Some(img) = self.mem.borrow_mut().get(&(key.clone(), tier)) {
             return MediaFrame {
-                placeholder: None,
+                placeholder: self.cached_placeholder(&key),
                 full: Some(img),
                 tier,
                 alpha: 1.0,
             };
         }
-        if self.failed.borrow().get(&ck).is_none() && self.inflight.borrow_mut().insert(ck.clone())
+        // The content stamp keys both the disk lookup and (threaded through the decode) the
+        // disk write. Only the Thumb tier is disk-cached, so skip the (possibly byte-fetching)
+        // stamp computation for Full.
+        let stamp = if tier == Tier::Thumb {
+            self.stamp_for(&key, host)
+        } else {
+            None
+        };
+        self.resolve(key, tier, host, app_handle, want, stamp)
+    }
+
+    /// Resolve a request whose Thumb is not already in memory: try the disk cache, else schedule
+    /// a decode. Returns the best frame available now (a disk-served thumb, or a cached
+    /// placeholder while the decode runs). Split out so `image_with_stamp_for_test` can drive
+    /// the disk + placeholder path with a known stamp and no real byte source.
+    fn resolve(
+        &self,
+        key: MediaKey,
+        tier: Tier,
+        host: &PlayerHandle,
+        app_handle: Option<AppHandle<crate::State>>,
+        want: DisplaySize,
+        stamp: Option<u64>,
+    ) -> MediaFrame {
+        if tier == Tier::Thumb
+            && let Some(stamp) = stamp
+            && let Some(frame) = self.try_disk(&key, tier, stamp)
         {
-            self.schedule(key, tier, host, app_handle, want);
+            return frame;
+        }
+        if self.failed.borrow().get(&(key.clone(), tier)).is_none()
+            && self.inflight.borrow_mut().insert((key.clone(), tier))
+        {
+            self.schedule(key.clone(), tier, host, app_handle, want, stamp);
         }
         MediaFrame {
-            placeholder: None,
+            placeholder: self.cached_placeholder(&key),
             full: None,
             tier,
             alpha: 1.0,
+        }
+    }
+
+    /// A disk hit (Thumb only): upload the stored thumb and decode its ThumbHash sidecar to a
+    /// placeholder, both without touching the source. The expensive decode happened once, long
+    /// ago, possibly in a previous run.
+    fn try_disk(&self, key: &MediaKey, tier: Tier, stamp: u64) -> Option<MediaFrame> {
+        let disk = self.disk.as_ref()?;
+        let cache = self.cache.as_ref()?;
+        let (w, h, rgba, hash) = disk.get(stamp)?;
+        let size_bytes = (w as usize) * (h as usize) * 4;
+        let img = cache.rgba(w, h, rgba);
+        self.mem
+            .borrow_mut()
+            .insert((key.clone(), tier), img.clone(), size_bytes.max(4));
+        let placeholder = self.build_placeholder(key, cache, &hash);
+        Some(MediaFrame {
+            placeholder,
+            full: Some(img),
+            tier,
+            alpha: 1.0,
+        })
+    }
+
+    /// Return the cached placeholder texture for a key, building and caching it from `hash` on
+    /// the first request. `None` only if the hash cannot be decoded.
+    fn build_placeholder(&self, key: &MediaKey, cache: &ImageCache, hash: &[u8]) -> Option<Image> {
+        if let Some(img) = self.placeholders.borrow().get(key).cloned() {
+            return Some(img);
+        }
+        let (pw, ph, prgba) = disk::placeholder_rgba(hash)?;
+        let img = cache.rgba(pw, ph, prgba);
+        self.placeholders
+            .borrow_mut()
+            .insert(key.clone(), img.clone());
+        Some(img)
+    }
+
+    fn cached_placeholder(&self, key: &MediaKey) -> Option<Image> {
+        self.placeholders.borrow().get(key).cloned()
+    }
+
+    /// The content stamp that keys the disk cache per source variant: core's content hash where
+    /// it already rides in the key (scans / remote covers), a cheap (size, mtime) mix for a
+    /// custom-cover file, or a hash of the embedded cover bytes. `None` for sources that decode
+    /// to encoded PNGs (generated covers, the artist avatar fallback), which are not disk-cached.
+    fn stamp_for(&self, key: &MediaKey, host: &PlayerHandle) -> Option<u64> {
+        match key {
+            MediaKey::Scan { stamp, .. } | MediaKey::AlbumCover { stamp, .. } => Some(*stamp),
+            MediaKey::CustomCover(path) => {
+                let m = std::fs::metadata(path).ok()?;
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0);
+                Some(key::mix_stamp(0, m.len(), mtime))
+            }
+            MediaKey::TrackEmbedded(id) => host.art(*id).map(|c| key::bytes_stamp(&c.bytes)),
+            MediaKey::Artist { cover_id, .. } => {
+                host.art(*cover_id).map(|c| key::bytes_stamp(&c.bytes))
+            }
+            MediaKey::Generated(_) => None,
         }
     }
 
@@ -152,6 +271,7 @@ impl MediaCache {
         host: &PlayerHandle,
         app_handle: Option<AppHandle<crate::State>>,
         want: DisplaySize,
+        stamp: Option<u64>,
     ) {
         let max_px = target_px(tier, want);
         let produce_fn = {
@@ -163,7 +283,7 @@ impl MediaCache {
             // No pool wired (an unwired cache): decode inline, recovering a panic to `Failed`.
             let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(produce_fn))
                 .unwrap_or(Produced::Failed);
-            self.finish(key, tier, p);
+            self.finish(key, tier, p, stamp);
             return;
         };
         let ck = (key, tier);
@@ -186,7 +306,7 @@ impl MediaCache {
                     produce_fn()
                 }))
                 .unwrap_or(Produced::Failed);
-                lock_mailbox(&done).push_back((ck.0, ck.1, p));
+                lock_mailbox(&done).push_back((ck.0, ck.1, p, stamp));
                 // Pump on the UI thread (which also redraws). A headless caller (tests/scenes)
                 // has no handle and drives `pump`/`settle` itself; the result just waits.
                 if let Some(h) = app_handle {
@@ -202,13 +322,13 @@ impl MediaCache {
         loop {
             let next = lock_mailbox(&self.done).pop_front();
             match next {
-                Some((key, tier, produced)) => self.finish(key, tier, produced),
+                Some((key, tier, produced, stamp)) => self.finish(key, tier, produced, stamp),
                 None => break,
             }
         }
     }
 
-    pub(crate) fn finish(&self, key: MediaKey, tier: Tier, produced: Produced) {
+    pub(crate) fn finish(&self, key: MediaKey, tier: Tier, produced: Produced, stamp: Option<u64>) {
         self.inflight.borrow_mut().remove(&(key.clone(), tier));
         let Some(cache) = self.cache.as_ref() else {
             return;
@@ -230,7 +350,23 @@ impl MediaCache {
                     .insert((key, tier), img, bytes_len.max(4));
             }
             Produced::Rgba { w, h, rgba } => {
-                let size_bytes = (w * h * 4) as usize;
+                let size_bytes = (w as usize) * (h as usize) * 4;
+                // Decode-once-ever: persist the downscaled Thumb plus a ThumbHash sidecar so the
+                // next view (and every later launch) is a sub-ms disk read. The hash is computed
+                // from a <=100px copy because the crate refuses anything larger. Encoded results
+                // (generated covers) take the `Encoded` arm above and are never disk-cached.
+                if tier == Tier::Thumb
+                    && let (Some(disk), Some(stamp)) = (self.disk.as_ref(), stamp)
+                {
+                    let hash = if w.max(h) <= 100 {
+                        disk::thumbhash_of(&rgba, w, h)
+                    } else {
+                        let (tw, th, trgba) = decode::downscale_rgba(w, h, rgba.clone(), 100);
+                        disk::thumbhash_of(&trgba, tw, th)
+                    };
+                    disk.put(stamp, w, h, &rgba, &hash);
+                    self.build_placeholder(&key, cache, &hash);
+                }
                 let img = cache.rgba(w, h, rgba);
                 self.mem
                     .borrow_mut()
@@ -242,6 +378,45 @@ impl MediaCache {
     #[cfg(test)]
     pub(crate) fn cached(&self, key: MediaKey, tier: Tier) -> Option<Image> {
         self.mem.borrow_mut().get(&(key, tier))
+    }
+
+    /// Test-only: point the disk cache at a tempdir (production wires the app cache dir).
+    #[cfg(test)]
+    pub(crate) fn set_disk_root_for_test(&mut self, root: std::path::PathBuf) {
+        self.disk = Some(disk::DiskThumbCache::open(root));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk(&self) -> Option<&disk::DiskThumbCache> {
+        self.disk.as_ref()
+    }
+
+    /// Test-only: drive the disk + placeholder path with a known stamp and no real byte source.
+    #[cfg(test)]
+    pub(crate) fn image_with_stamp_for_test(
+        &self,
+        key: MediaKey,
+        tier: Tier,
+        stamp: u64,
+    ) -> MediaFrame {
+        self.resolve(
+            key,
+            tier,
+            &PlayerHandle::offline(),
+            None,
+            DisplaySize {
+                px: 160.0,
+                scale: 2.0,
+            },
+            Some(stamp),
+        )
+    }
+
+    /// Test-only: drop all decoded thumbs from memory (the placeholder cache is untouched),
+    /// emulating LRU eviction so a cached placeholder can be observed without the full thumb.
+    #[cfg(test)]
+    pub(crate) fn evict_mem_for_test(&self) {
+        self.mem.borrow_mut().clear();
     }
 
     /// Test-only: block until every scheduled decode has landed on the pool and been pumped into
@@ -463,6 +638,120 @@ mod tests {
         assert!(
             media.cached(key2, Tier::Thumb).is_some(),
             "the pool still decodes after a panic"
+        );
+    }
+
+    #[test]
+    fn a_disk_hit_skips_decode_and_serves_a_placeholder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        media.set_disk_root_for_test(tmp.path().to_path_buf());
+        // Seed the disk cache directly: an 8x8 thumb + its thumbhash under a known stamp.
+        let (w, h) = (8u32, 8u32);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i % 255) as u8).collect();
+        let hash = disk::thumbhash_of(&rgba, w, h);
+        let stamp = key::bytes_stamp(b"seed-bytes");
+        media.disk().unwrap().put(stamp, w, h, &rgba, &hash);
+        // A key resolved to that stamp comes back from disk with a placeholder, no decode.
+        let frame = media.image_with_stamp_for_test(MediaKey::Generated(7), Tier::Thumb, stamp);
+        assert!(frame.full.is_some(), "served from disk, not decoded");
+        assert!(
+            frame.placeholder.is_some(),
+            "thumbhash placeholder available"
+        );
+    }
+
+    #[test]
+    fn disk_cache_survives_a_fresh_media_cache_and_skips_the_second_decode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_root = tmp.path().join("thumbs");
+        // A real file so `stamp_for(CustomCover)` has a (size, mtime) to hash; its bytes are
+        // never actually decoded because the decode is hooked.
+        let cover = tmp.path().join("cover.bin");
+        std::fs::write(&cover, b"not-actually-decoded").unwrap();
+        let key = MediaKey::CustomCover(cover.clone());
+        let decodes = Arc::new(AtomicUsize::new(0));
+
+        let rgba_hook = {
+            let decodes = decodes.clone();
+            move || {
+                decodes.fetch_add(1, Ordering::Relaxed);
+                Produced::Rgba {
+                    w: 8,
+                    h: 8,
+                    rgba: vec![5u8; 8 * 8 * 4],
+                }
+            }
+        };
+
+        // First cache: cold. The decode runs once and writes the disk entry + sidecar.
+        {
+            let mut media = MediaCache::new();
+            media.wire(std::sync::Arc::new(|| {}));
+            media.set_disk_root_for_test(disk_root.clone());
+            media.set_decode_hook(Arc::new(rgba_hook.clone()));
+            let _ = media.image(key.clone(), &PlayerHandle::offline(), None, want());
+            media.settle();
+            assert!(
+                media.cached(key.clone(), Tier::Thumb).is_some(),
+                "decoded and cached in memory"
+            );
+        }
+        assert_eq!(
+            decodes.load(Ordering::Relaxed),
+            1,
+            "exactly one cold decode"
+        );
+
+        // Second cache (simulated restart): same disk root. The disk hit serves the thumb and
+        // placeholder WITHOUT invoking the decoder again.
+        {
+            let mut media = MediaCache::new();
+            media.wire(std::sync::Arc::new(|| {}));
+            media.set_disk_root_for_test(disk_root.clone());
+            media.set_decode_hook(Arc::new(rgba_hook.clone()));
+            let frame = media.image(key.clone(), &PlayerHandle::offline(), None, want());
+            assert!(frame.full.is_some(), "served from disk on a fresh cache");
+            assert!(
+                frame.placeholder.is_some(),
+                "placeholder from the disk sidecar"
+            );
+        }
+        assert_eq!(
+            decodes.load(Ordering::Relaxed),
+            1,
+            "the second request read disk and never re-decoded the source"
+        );
+    }
+
+    #[test]
+    fn image_serves_a_cached_placeholder_before_the_full_thumb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        media.set_disk_root_for_test(tmp.path().to_path_buf());
+        // Seed a disk entry and take one disk hit, which caches the placeholder texture.
+        let (w, h) = (8u32, 8u32);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i % 255) as u8).collect();
+        let hash = disk::thumbhash_of(&rgba, w, h);
+        let stamp = key::bytes_stamp(b"ph-seed");
+        media.disk().unwrap().put(stamp, w, h, &rgba, &hash);
+        let key = MediaKey::Generated(7);
+        let seeded = media.image_with_stamp_for_test(key.clone(), Tier::Thumb, stamp);
+        assert!(
+            seeded.placeholder.is_some(),
+            "disk hit caches the placeholder"
+        );
+        // Evict the uploaded thumb, emulating memory pressure while the placeholder persists.
+        media.evict_mem_for_test();
+        // A plain request: the full thumb is gone and a decode is scheduled, but the cached
+        // placeholder is returned immediately so the UI shows it before the thumb re-arrives.
+        let frame = media.image(key, &PlayerHandle::offline(), None, want());
+        assert!(frame.full.is_none(), "the thumb is not ready yet");
+        assert!(
+            frame.placeholder.is_some(),
+            "the placeholder is shown before the thumb"
         );
     }
 }

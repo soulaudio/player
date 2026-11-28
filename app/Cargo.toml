@@ -130,6 +130,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # clears `deny.app.toml`'s licence/source/ban gates with no extra allow entry.
 # `image` has no JXL feature, so this is the only decoder for the format.
 jxl-oxide = "0.11"
+# ThumbHash: a ~23-byte perceptual hash computed from a decoded thumbnail, decoded
+# back to a ~32px blurred RGBA placeholder shown instantly under a still-loading
+# image (the blur-up crossfade lands in a later task). Pure Rust, ZERO dependencies,
+# MIT (already on `deny.app.toml`'s allow-list), so it clears the licence/source/ban
+# gates with no new entry. Stored in the disk thumb cache's sidecar and computed
+# app-side, so no core/.soulidx format change is needed.
+thumbhash = "0.1"
 # Enumerate connected monitors (stateless `DisplayInfo::all()`, no event loop) to
 # clamp a restored window on-screen when a display was unplugged / resized. Its
 # Windows backend uses `windows 0.62` (our exact pin, no version split) and it's
@@ -143,6 +150,10 @@ display-info = "0.5"
 # per-frame memoization holds. Installed only in the test build via a SAFE
 # `#[global_allocator]` declaration, so the crate stays `forbid(unsafe_code)`.
 alloc-probe = { path = "../crates/alloc-probe" }
+# Scratch directories for the media disk-cache tests (`media::disk`). Top-level, not
+# under the linux-only block below, so the cache round-trip / prune / corrupt-file
+# tests also build and run on the Windows dev host.
+tempfile = "3"
 
 # The Linux session E2E test (`tests/linux_session_e2e.rs`) spawns the REAL
 # binary and inspects the MPRIS session it publishes, so it needs a D-Bus
@@ -152,7 +163,6 @@ alloc-probe = { path = "../crates/alloc-probe" }
 # backend already compiles, so this adds no second D-Bus stack.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = "5"
-tempfile = "3"
 # Reading the compositor's window tree (`swaymsg -t get_tree`) in the session
 # E2E. Already a normal dependency, so this costs no extra build.
 serde_json = "1"

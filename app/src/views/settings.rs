@@ -54,6 +54,13 @@ use crate::{
 };
 use soul_player_host::{IndexingMode, LoudnessAnalysisMode};
 
+use crate::missing::{MissingGroup, MissingTrack};
+use crate::{
+    ask_forget_missing_group, ask_forget_missing_selected, cancel_forget_missing,
+    close_missing_review, confirm_forget_missing, open_missing_review, relink_missing,
+    toggle_missing, toggle_missing_group,
+};
+
 /// Preamp slider bounds, in dB (a conventional ReplayGain preamp range).
 const RG_PREAMP_MIN: f32 = -15.0;
 const RG_PREAMP_MAX: f32 = 15.0;
@@ -4241,11 +4248,18 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
             .child(appearance_card(s, p))
             .child(navigation_card(s, p))
             .child(language_card(s, p)),
-        SettingsTab::MusicData => col()
-            .key("settings-content")
-            .gap(space::LG)
-            .child(music_data_card(s, p))
-            .child(managed_library_card(s, p)),
+        SettingsTab::MusicData => {
+            let mut c = col()
+                .key("settings-content")
+                .gap(space::LG)
+                .child(music_data_card(s, p));
+            // The Missing files card only shows when something is actually missing,
+            // so the Sources page stays uncluttered on a healthy library.
+            if !s.missing.is_empty() {
+                c = c.child(missing_files_card(s, p));
+            }
+            c.child(managed_library_card(s, p))
+        }
         SettingsTab::Audio => audio_pipeline(s, p, cx),
         SettingsTab::Keyboard => keyboard_settings(s, p),
         SettingsTab::Updates => col()
@@ -4729,12 +4743,429 @@ pub fn settings_overlays(s: &State, p: &Palette, cx: &Cx<State>) -> Vec<El> {
             p,
         ));
     }
+    // The Missing files review sub-view draws over the Sources page (below the
+    // organize modal, which can still open from anywhere).
+    if let Some(modal) = missing_files_overlay(s, p) {
+        overlays.push(modal);
+    }
     // The managed-library organize modal draws over everything (and any route),
     // last, so it stacks above any dropdown panel still mounted beneath it.
     if let Some(modal) = organize_overlay(s, p) {
         overlays.push(modal);
     }
     overlays
+}
+
+// ── Missing files (card + review sub-view) ───────────────────────────────────
+//
+// Render-only: every decision (grouping, sorting, selection, the confirm wording,
+// the relink-failure message) lives in `crate::missing::MissingFilesModel`, built
+// from `host.ghosts()` in `apply_watch`. This renders `s.missing` and dispatches
+// the Locate / Forget actions to `crate::relink_missing` / the forget handlers.
+
+/// The Missing files card under Sources: a heading, the current missing count,
+/// and a "Review" button that opens the sub-view. The caller renders it only when
+/// something is missing, so it never shows a "0 missing" card.
+pub fn missing_files_card(s: &State, p: &Palette) -> El {
+    card("missing-files", p)
+        .child(
+            row()
+                .w_full()
+                .gap(space::MD)
+                .items_start()
+                .flex_wrap()
+                .child(
+                    heading(
+                        t!("settings.missingFiles.card").to_string(),
+                        t!("settings.missingFiles.cardDesc").to_string(),
+                        p,
+                    )
+                    .grow(1.0)
+                    .min_w(180.0),
+                )
+                .child(
+                    el().key("missing-files-review")
+                        .role("button")
+                        .label(t!("settings.missingFiles.review").to_string())
+                        .focusable(true)
+                        .center_y()
+                        .px(space::MD)
+                        .py(space::SM)
+                        .radius(radius::SM)
+                        .fill(p.primary)
+                        .cursor(Cursor::Pointer)
+                        .child(text(t!("settings.missingFiles.review").to_string()).color(p.bg))
+                        .on_press(open_missing_review),
+                ),
+        )
+        .child(
+            text(tn("settings.missingFiles.count", s.missing.total()))
+                .key("missing-files-count")
+                .font(type_::BODY)
+                .color(p.text_secondary)
+                .wrap(),
+        )
+}
+
+/// The Missing files review sub-view, a centered modal over the Sources page.
+/// `None` when it is not open.
+pub fn missing_files_overlay(s: &State, p: &Palette) -> Option<El> {
+    if !s.settings_missing_open {
+        return None;
+    }
+    Some(
+        col()
+            .key("missing-files-modal")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.45))
+            .child(missing_files_panel(s, p).modal(true, close_missing_review)),
+    )
+}
+
+/// The modal card shell (border, padding, width bounds), mirroring the organize
+/// modal so the two dialogs read alike.
+fn missing_panel_card(p: &Palette) -> El {
+    col()
+        .key("missing-files-card")
+        .fill(p.card)
+        .radius(radius::LG)
+        .border_sides([1.0; 4], p.border)
+        .padding(space::LG)
+        .gap(space::MD)
+        .min_w(ORGANIZE_CARD_MIN_W)
+        .max_w(ORGANIZE_CARD_MAX_W)
+}
+
+/// The modal's content: a header, then either the pending "Forget…" confirmation,
+/// the empty state, or the grouped list (with an error line + selection action).
+fn missing_files_panel(s: &State, p: &Palette) -> El {
+    let mut c = missing_panel_card(p).child(missing_panel_header(p));
+    // A pending confirmation takes over the body (the same move as the organizer).
+    if let Some(msg) = s.missing.confirm_message() {
+        return c.child(missing_confirm_block(msg, p));
+    }
+    if s.missing.is_empty() {
+        return c.child(
+            text(t!("settings.missingFiles.empty").to_string())
+                .key("missing-files-empty")
+                .font(type_::BODY)
+                .color(p.text_secondary)
+                .wrap(),
+        );
+    }
+    let mut list = col().key("missing-files-list").w_full().gap(space::MD);
+    for (i, g) in s.missing.groups().iter().enumerate() {
+        list = list.child(missing_group(s, i, g, p));
+    }
+    c = c.child(list);
+    if let Some(err) = &s.missing_error {
+        c = c.child(
+            text(err.clone())
+                .key("missing-files-error")
+                .font(type_::CAPTION)
+                .color(p.danger)
+                .wrap(),
+        );
+    }
+    if s.missing.selected_count() > 0 {
+        c = c.child(
+            row()
+                .key("missing-selection-bar")
+                .w_full()
+                .gap(space::SM)
+                .child(organize_button(
+                    "missing-forget-selected",
+                    t!("settings.missingFiles.forgetSelected").to_string(),
+                    true,
+                    p,
+                    ask_forget_missing_selected,
+                )),
+        );
+    }
+    c
+}
+
+/// The modal header: the title + description on the left, a close button right.
+fn missing_panel_header(p: &Palette) -> El {
+    row()
+        .w_full()
+        .gap(space::MD)
+        .items_start()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(space::XXS)
+                .child(organize_title(
+                    t!("settings.missingFiles.card").to_string(),
+                    p,
+                ))
+                .child(
+                    text(t!("settings.missingFiles.cardDesc").to_string())
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(
+            el().key("missing-files-close")
+                .role("button")
+                .label(t!("common.back").to_string())
+                .focusable(true)
+                .px(space::SM)
+                .py(space::XS)
+                .radius(radius::SM)
+                .fill(p.muted)
+                .cursor(Cursor::Pointer)
+                .child(
+                    text(t!("common.back").to_string())
+                        .font(type_::LABEL)
+                        .color(p.fg),
+                )
+                .on_press(close_missing_review),
+        )
+}
+
+/// The "Forget…" confirmation body: the counted warning + Cancel / Forget.
+fn missing_confirm_block(msg: String, p: &Palette) -> El {
+    col()
+        .key("missing-forget-confirm")
+        .w_full()
+        .gap(space::MD)
+        .child(text(msg).font(type_::BODY).color(p.fg).wrap())
+        .child(
+            row()
+                .gap(space::SM)
+                .flex_wrap()
+                .child(organize_button(
+                    "missing-forget-cancel",
+                    t!("common.cancel").to_string(),
+                    false,
+                    p,
+                    cancel_forget_missing,
+                ))
+                .child(organize_button(
+                    "missing-forget-go",
+                    t!("settings.missingFiles.forgetConfirmAction").to_string(),
+                    true,
+                    p,
+                    confirm_forget_missing,
+                )),
+        )
+}
+
+/// One album group: a select-all box + album/artist/count/"missing since", a
+/// per-group "Forget…", then its track rows.
+fn missing_group(s: &State, i: usize, g: &MissingGroup, p: &Palette) -> El {
+    let album = if g.album.is_empty() {
+        basename(&g.last_folder)
+    } else {
+        g.album.clone()
+    };
+    let mut c = col()
+        .key(format!("missing-group-{i}"))
+        .w_full()
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .items_center()
+                .flex_wrap()
+                .child(missing_check(
+                    format!("missing-group-check-{i}"),
+                    s.missing.group_all_selected(i),
+                    t!("settings.missingFiles.forgetSelected").to_string(),
+                    p,
+                    move |s: &mut State| toggle_missing_group(s, i),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(160.0)
+                        .gap(space::XXS)
+                        .child(text(album).font(type_::ITEM_STRONG).color(p.fg).wrap())
+                        .child(
+                            text(missing_group_subtitle(g))
+                                .font(type_::CAPTION)
+                                .color(p.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().key(format!("missing-forget-{i}"))
+                        .role("button")
+                        .label(t!("settings.missingFiles.forget").to_string())
+                        .focusable(true)
+                        .px(space::SM)
+                        .py(space::XS)
+                        .radius(radius::SM)
+                        .fill(p.muted)
+                        .cursor(Cursor::Pointer)
+                        .child(
+                            text(t!("settings.missingFiles.forget").to_string())
+                                .font(type_::LABEL)
+                                .color(p.fg),
+                        )
+                        .on_press(move |s: &mut State| ask_forget_missing_group(s, i)),
+                ),
+        );
+    for (j, track) in g.tracks.iter().enumerate() {
+        c = c.child(missing_track_row(s, i, j, g, track, p));
+    }
+    c
+}
+
+/// "Artist · N tracks · Missing <when>" for a group (artist dropped when blank).
+fn missing_group_subtitle(g: &MissingGroup) -> String {
+    let tracks = tn("settings.missingFiles.groupTracks", g.tracks.len());
+    let since = t!(
+        "settings.missingFiles.missingSince",
+        when => relative_time(now_unix(), Some(u64::from(g.missing_since_s)))
+    )
+    .to_string();
+    if g.artist.is_empty() {
+        format!("{tracks} · {since}")
+    } else {
+        format!("{} · {tracks} · {since}", g.artist)
+    }
+}
+
+/// One missing track row: a select box, its title + last path, and a "Locate…"
+/// button opening a native file dialog to relink it.
+fn missing_track_row(
+    s: &State,
+    i: usize,
+    j: usize,
+    g: &MissingGroup,
+    track: &MissingTrack,
+    p: &Palette,
+) -> El {
+    let key = track.key();
+    let title = if track.title.is_empty() {
+        basename(&track.last_path)
+    } else {
+        track.title.clone()
+    };
+    let select_key = key.clone();
+    row()
+        .key(format!("missing-row-{i}-{j}"))
+        .w_full()
+        .gap(space::SM)
+        .items_center()
+        .flex_wrap()
+        .child(missing_check(
+            format!("missing-check-{i}-{j}"),
+            s.missing.is_selected(&key),
+            title.clone(),
+            p,
+            move |s: &mut State| toggle_missing(s, select_key.clone()),
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(160.0)
+                .gap(space::XXS)
+                .child(text(title.clone()).font(type_::BODY).color(p.fg).truncate())
+                .child(
+                    text(track.last_path.to_string_lossy().into_owned())
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary)
+                        .truncate(),
+                ),
+        )
+        .child(missing_locate_button(i, j, g.root.clone(), track, p))
+}
+
+/// The per-row "Locate…" button: opens a native file dialog filtered to audio,
+/// starting in the track's last folder (or the nearest ancestor that still
+/// exists), and relinks the ghost to the chosen file.
+fn missing_locate_button(
+    i: usize,
+    j: usize,
+    root: std::path::PathBuf,
+    track: &MissingTrack,
+    p: &Palette,
+) -> El {
+    let uid = track.uid;
+    let title = if track.title.is_empty() {
+        basename(&track.last_path)
+    } else {
+        track.title.clone()
+    };
+    let start_dir = nearest_existing_dir(&track.last_path);
+    el().key(format!("missing-locate-{i}-{j}"))
+        .role("button")
+        .label(t!("settings.missingFiles.locate").to_string())
+        .focusable(true)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .fill(p.primary)
+        .cursor(Cursor::Pointer)
+        .child(
+            text(t!("settings.missingFiles.locate").to_string())
+                .font(type_::LABEL)
+                .color(p.bg),
+        )
+        .on_press_tx(move |_s: &mut State, tx: &mut Tx| {
+            let relink_root = root.clone();
+            tx.open_file(
+                FileDialogOptions {
+                    title: t!("settings.missingFiles.locateDialog", title => title.clone())
+                        .to_string(),
+                    directory: start_dir.clone(),
+                    ..Default::default()
+                }
+                .filter("Audio", crate::open_files::AUDIO_EXTS),
+                move |s: &mut State, result, _tx| {
+                    if let Ok(Some(path)) = result {
+                        relink_missing(s, relink_root.clone(), uid, path);
+                    }
+                },
+            );
+        })
+}
+
+/// A small square check box (shared by the group select-all and per-row ticks).
+fn missing_check(
+    key: String,
+    checked: bool,
+    label: String,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut t = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(TOGGLE_PX, TOGGLE_PX)
+        .radius(radius::XS)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(if checked { p.primary } else { p.muted })
+        .on_press(on_press);
+    if checked {
+        t = t.child(icon(&icons::CHECK, TOGGLE_ICON_PX).color(p.bg));
+    }
+    t
+}
+
+/// The nearest ancestor of `path` that still exists on disk, so a "Locate…"
+/// dialog opens somewhere real even after the whole folder was removed. `None`
+/// when no ancestor exists (or the path is bare).
+fn nearest_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
 }
 
 #[cfg(test)]

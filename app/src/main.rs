@@ -53,6 +53,7 @@ mod updater;
 // unit-tested on Linux/Windows CI too and `State` can name its types.
 mod macos_menu;
 mod media_session;
+mod missing;
 mod notify;
 mod open_files;
 mod organize_job;
@@ -700,6 +701,20 @@ struct State {
     /// closed by an outside press/Escape (`El::modal`) or the popover's own
     /// "Open sources settings" action. Ephemeral; mirrors `signal_path_open`.
     remote_health_open: bool,
+    /// The grouped, selectable Missing files model (every vanished track across
+    /// every source), rebuilt from `host.ghosts()` on each [`apply_watch`]. The
+    /// Sources "Missing files" card and its review sub-view render from it;
+    /// relink/purge mutate it and the host. Pure ([`crate::missing`]), so a
+    /// snapshot scene seeds it directly without a scan.
+    missing: missing::MissingFilesModel,
+    /// Whether the Missing files review sub-view (an overlay over the Sources
+    /// page) is open. Ephemeral; the card's "Review" action opens it.
+    settings_missing_open: bool,
+    /// A localized message for the last relink attempt that was refused (a file
+    /// outside the source, an unreadable pick, a failed save, …), shown in the
+    /// review sub-view until the next action. `None` when the last relink
+    /// succeeded or none has been tried.
+    missing_error: Option<String>,
     /// A transient "N files missing" notice for the Sources page, set from the
     /// host's [`Event::TracksMissing`] when a rescan finds files that vanished
     /// (`(root, count)`; `root` is kept for the Task 9 "Review" action). Cleared on
@@ -1159,6 +1174,9 @@ impl State {
             sources,
             remote_health_refreshing: false,
             remote_health_open: false,
+            missing: missing::MissingFilesModel::default(),
+            settings_missing_open: false,
+            missing_error: None,
             missing_notice: None,
             found_again_notice: None,
             identity_rebuilt_notice: None,
@@ -1906,6 +1924,11 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     // Tracks list while the sort pill stays highlighted.
     reapply_sort(s);
     s.sources = up.sources;
+    // Rebuild the Missing files model from the host's ghost list so the Sources
+    // card and its review sub-view reflect this scan (a relink/purge removes rows;
+    // `set_ghosts` keeps any still-valid selection). Cheap: the ghost list is small
+    // and only non-empty when something is actually missing.
+    s.missing.set_ghosts(s.host.ghosts());
     // A rescan that renumbered ids (an inserted album shifts every later id):
     // translate the TrackIds the UI still holds (now-playing, OS-media trackers) so
     // they keep pointing at the same songs against the fresh library.
@@ -1940,6 +1963,86 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
         reattach_after_identity_reset(s);
     } else {
         s.identity_rebuilt_notice = None;
+    }
+}
+
+// ── Missing files review sub-view actions (Task 9) ───────────────────────────
+//
+// The view is render-only; these are the actions it dispatches. The grouping /
+// selection / confirm logic lives in `crate::missing::MissingFilesModel`; the
+// relink / purge logic lives in the host. These just route between the two.
+
+/// Open the Missing files review sub-view (the Sources card's "Review" action).
+pub(crate) fn open_missing_review(s: &mut State) {
+    s.settings_missing_open = true;
+    s.missing_error = None;
+}
+
+/// Close the review sub-view, dropping any pending "Forget…" confirmation, the
+/// current selection, and the last error message, so it reopens clean.
+pub(crate) fn close_missing_review(s: &mut State) {
+    s.settings_missing_open = false;
+    s.missing.cancel_confirm();
+    s.missing.clear_selection();
+    s.missing_error = None;
+}
+
+/// Tick / untick one missing row.
+pub(crate) fn toggle_missing(s: &mut State, key: crate::missing::GhostKey) {
+    s.missing.toggle(key);
+}
+
+/// Tick / untick every row in group `i`.
+pub(crate) fn toggle_missing_group(s: &mut State, i: usize) {
+    s.missing.toggle_group(i);
+}
+
+/// Open a "Forget…" confirmation over the current selection.
+pub(crate) fn ask_forget_missing_selected(s: &mut State) {
+    s.missing.ask_forget_selected();
+}
+
+/// Open a "Forget…" confirmation over every row in group `i`.
+pub(crate) fn ask_forget_missing_group(s: &mut State, i: usize) {
+    s.missing.ask_forget_group(i);
+}
+
+/// Dismiss the pending "Forget…" confirmation without forgetting anything.
+pub(crate) fn cancel_forget_missing(s: &mut State) {
+    s.missing.cancel_confirm();
+}
+
+/// Confirm the pending "Forget…": purge exactly the confirmed ghosts, one call
+/// per source root (nothing else is ever touched), then refresh the model so the
+/// rows leave the list. Purge is a cache edit plus a durable identity write (no
+/// rescan), so it runs inline.
+pub(crate) fn confirm_forget_missing(s: &mut State) {
+    let Some(by_root) = s.missing.take_confirm() else {
+        return;
+    };
+    for (root, uids) in by_root {
+        s.host.purge_ghosts(&root, &uids);
+    }
+    let ghosts = s.host.ghosts();
+    s.missing.set_ghosts(ghosts);
+}
+
+/// Relink missing ghost `uid` in `root` to the file the user picked at `path`.
+/// On success the host republishes the library (its watch broadcast refreshes the
+/// rest of the UI) and the model is refreshed here so the row leaves the list at
+/// once. On failure a localized message is shown and nothing changes.
+pub(crate) fn relink_missing(s: &mut State, root: PathBuf, uid: u32, path: PathBuf) {
+    match s.host.relink_ghost(&root, uid, &path) {
+        Ok(_) => {
+            s.missing_error = None;
+            let ghosts = s.host.ghosts();
+            s.missing.set_ghosts(ghosts);
+        }
+        Err(failure) => {
+            s.missing_error = Some(crate::missing::MissingFilesModel::relink_failure_message(
+                &failure,
+            ));
+        }
     }
 }
 
@@ -5587,6 +5690,103 @@ fn scene_settings_music_skips(s: &mut State) {
         ],
     ));
 }
+
+/// A few vanished tracks across two albums, for the Missing files scenes (a scene
+/// host runs no scan, so the ghosts are seeded directly).
+fn scene_missing_ghosts() -> Vec<soul_player_host::GhostView> {
+    use soul_player_host::{GhostReason, GhostView};
+    let g = |uid: u32,
+             album_uid: u32,
+             artist: &str,
+             album: &str,
+             title: &str,
+             path: &str,
+             since: u32| GhostView {
+        root: PathBuf::from("/music"),
+        source_uid: 0x00C0_FFEE_0000_0001_u64,
+        uid,
+        album_uid,
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album: album.to_string(),
+        last_path: PathBuf::from(path),
+        missing_since_s: since,
+        reason: GhostReason::Missing,
+    };
+    vec![
+        g(
+            1,
+            10,
+            "Miles Davis",
+            "Kind of Blue",
+            "So What",
+            "/music/Kind of Blue/01.flac",
+            1_700_000_000,
+        ),
+        g(
+            2,
+            10,
+            "Miles Davis",
+            "Kind of Blue",
+            "Freddie Freeloader",
+            "/music/Kind of Blue/02.flac",
+            1_700_000_000,
+        ),
+        g(
+            3,
+            20,
+            "Nina Simone",
+            "Pastel Blues",
+            "Sinnerman",
+            "/music/Pastel Blues/05.flac",
+            1_710_000_000,
+        ),
+    ]
+}
+
+/// The Missing files review sub-view, listing two albums of vanished tracks with
+/// their Locate / Forget controls.
+fn scene_settings_missing_files(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.missing = missing::MissingFilesModel::from_ghosts(scene_missing_ghosts());
+    s.settings_missing_open = true;
+}
+
+/// The Missing files sub-view with nothing missing: its empty state.
+fn scene_settings_missing_files_empty(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.missing = missing::MissingFilesModel::default();
+    s.settings_missing_open = true;
+}
+
+/// A playlist whose one entry points at a file no library resolves, so it renders
+/// greyed as a missing entry.
+fn scene_playlist_with_missing_entry(s: &mut State) {
+    s.playlists = playlists::PlaylistStore::in_memory(vec![(
+        "Haunted",
+        vec![playlists::PlaylistEntry {
+            locator: soul_player_host::TrackLocator::Local {
+                path: "/music/gone/ghost.flac".to_string(),
+            },
+            snapshot: soul_player_host::TrackSnapshot {
+                title: "Ghost Track".to_string(),
+                artist: "The Departed".to_string(),
+                album: "Vanished".to_string(),
+                duration_secs: 212,
+                track_no: None,
+                disc_no: None,
+            },
+            mbid: None,
+            track_ref: None,
+            audio_key: None,
+        }],
+    )]);
+    s.route = Route::Playlist;
+    s.open_playlist = Some(s.playlists.list()[0].id);
+}
+
 fn scene_settings_music_de(s: &mut State) {
     apply_locale("de");
     s.route = Route::Settings;
@@ -6260,6 +6460,15 @@ fn main() -> anyhow::Result<()> {
             ("uninstall-dialog", scene_uninstall_dialog),
             ("settings-updates-native", scene_settings_updates_native),
             ("settings-music-skips", scene_settings_music_skips),
+            ("settings-missing-files", scene_settings_missing_files),
+            (
+                "settings-missing-files-empty",
+                scene_settings_missing_files_empty,
+            ),
+            (
+                "playlist-with-missing-entry",
+                scene_playlist_with_missing_entry,
+            ),
             ("settings-music-de", scene_settings_music_de),
             ("settings-audio-de", scene_settings_audio_de),
             ("settings-appearance-de", scene_settings_appearance_de),
@@ -10350,6 +10559,104 @@ mod tests {
         assert!(
             rt2.find("missing-notice").is_none(),
             "no notice when nothing is missing"
+        );
+    }
+
+    /// The Missing files card shows the count + Review when something is missing,
+    /// and is absent on a healthy library.
+    #[test]
+    fn missing_files_card_shows_count_and_review_or_hides() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = populated_state();
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::MusicData;
+        s.missing = missing::MissingFilesModel::from_ghosts(scene_missing_ghosts()); // 3 ghosts
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let count = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("missing-files-count"))
+            .and_then(|e| e.text)
+            .expect("the card renders its count");
+        assert!(
+            count.contains('3'),
+            "the card counts the missing tracks (any locale): {count:?}"
+        );
+        assert!(
+            rt.find("missing-files-review").is_some(),
+            "the Review button renders"
+        );
+
+        // A healthy library (no ghosts): the card is absent.
+        let mut s2 = populated_state();
+        s2.route = Route::Settings;
+        s2.settings_tab = SettingsTab::MusicData;
+        let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+        rt2.set_live_waker(std::sync::Arc::new(|| {}));
+        rt2.frame(0.0);
+        rt2.settle_all();
+        rt2.frame(0.0);
+        assert!(
+            rt2.find("missing-files").is_none(),
+            "no card when nothing is missing"
+        );
+    }
+
+    /// The review sub-view lists the album groups + a Locate control when open and
+    /// populated, and shows its empty state when nothing is missing.
+    #[test]
+    fn missing_files_overlay_lists_groups_and_shows_empty_state() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = populated_state();
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::MusicData;
+        s.missing = missing::MissingFilesModel::from_ghosts(scene_missing_ghosts());
+        s.settings_missing_open = true;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.find("missing-files-card").is_some(),
+            "the review modal renders"
+        );
+        assert!(
+            rt.find("missing-group-0").is_some() && rt.find("missing-group-1").is_some(),
+            "both album groups render"
+        );
+        assert!(
+            rt.find("missing-locate-0-0").is_some(),
+            "a per-row Locate button renders"
+        );
+
+        // Open with nothing missing: the empty state, no groups.
+        let mut s2 = populated_state();
+        s2.route = Route::Settings;
+        s2.settings_tab = SettingsTab::MusicData;
+        s2.settings_missing_open = true;
+        let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+        rt2.set_live_waker(std::sync::Arc::new(|| {}));
+        rt2.frame(0.0);
+        rt2.settle_all();
+        rt2.frame(0.0);
+        assert!(
+            rt2.find("missing-files-empty").is_some(),
+            "the empty state renders"
+        );
+        assert!(
+            rt2.find("missing-group-0").is_none(),
+            "no groups when nothing is missing"
         );
     }
 

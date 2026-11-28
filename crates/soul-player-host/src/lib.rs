@@ -75,13 +75,14 @@ pub use soul_audio_playlist::{
     select_cover, slugify,
 };
 pub use soul_player_backend::{
-    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, IDENTITY_VERSION, IdRemap,
-    Identity, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState, QueueState, RepeatMode,
-    ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, ScanStatePersister,
-    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef,
-    TrackView, album_identity_key, album_tracklist, disc_track_key,
+    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
+    IdRemap, Identity, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState, QueueState,
+    RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
+    ScanStatePersister, SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick,
+    TrackLoudness, TrackRef, TrackView, album_identity_key, album_tracklist, disc_track_key,
     is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
 };
+use soul_player_backend::{RelinkError, relink};
 
 type Subscriber = Box<dyn Fn(Event) + Send>;
 /// A handler for a background (watcher-triggered) library refresh (see
@@ -199,6 +200,114 @@ struct RootScanEvents {
     /// Ghosts matched to a path again this scan; drives [`Event::TracksRelinked`].
     relinked: usize,
 }
+
+/// A vanished track (a "ghost") a head renders in its Missing files view: a
+/// snapshot of what the file was, its last known path, and the stable identity a
+/// relink/purge addresses it by. Flattened from a root's [`ScanCache::ghosts`]
+/// with the root + its `source_uid` attached, so one list spans every source and
+/// each row knows which cache it belongs to. Pure data (no core types leak), so
+/// the app's [`missing`](../../app) model can be unit-tested without a library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostView {
+    /// The source root whose cache holds this ghost (the root a relink/purge
+    /// targets).
+    pub root: PathBuf,
+    /// That root's random library id, so a head can key user data on the full
+    /// `(source_uid, uid)` [`TrackRef`] exactly as a live track's.
+    pub source_uid: u64,
+    /// The ghost's stable per-source uid (the key a relink keeps and a purge
+    /// forgets).
+    pub uid: u32,
+    /// The album uid the track belonged to (for grouping ghosts by album).
+    pub album_uid: u32,
+    /// The last-known title tag, so the row reads like the track did even though
+    /// the file is gone.
+    pub title: String,
+    /// The last-known artist tag.
+    pub artist: String,
+    /// The last-known album tag (also groups ghosts by release).
+    pub album: String,
+    /// The track's last absolute path (where it was before it vanished): the
+    /// folder a "Locate…" dialog opens in and the text the row shows.
+    pub last_path: PathBuf,
+    /// Unix seconds of the scan that first found it missing (not when it was last
+    /// played): the "missing since" the row renders.
+    pub missing_since_s: u32,
+    /// Why it became a ghost ([`GhostReason::Missing`] = the file is gone,
+    /// [`GhostReason::Unreadable`] = present but could not be read).
+    pub reason: GhostReason,
+}
+
+/// What a successful [`relink_ghost`](PlayerHandle::relink_ghost) did: the live
+/// file now carries the ghost's `uid`, and (if the file already held a different
+/// identity) the uid that identity was displaced to, as a fresh ghost at that
+/// path. A head can note "one missing track was resolved" without re-reading the
+/// list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelinkOutcome {
+    /// The uid the chosen file now carries (the relinked ghost's uid).
+    pub uid: u32,
+    /// `Some(old)` when the chosen file already held a *different* live identity,
+    /// now displaced to a new ghost at that path (it can be relinked elsewhere or
+    /// purged); `None` when the file held no prior identity.
+    pub displaced: Option<u32>,
+}
+
+/// Why a [`relink_ghost`](PlayerHandle::relink_ghost) was refused. The core
+/// [`RelinkError`] cases plus the two the host enforces before calling core (the
+/// file must be a live track inside the same source root) and the persistence
+/// failure that rolls the relink back. A head maps each to a localized message;
+/// none of these panic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelinkFailure {
+    /// No ghost with this uid lives in the root anymore (already relinked or
+    /// purged, or the list the head holds is stale).
+    UnknownGhost(u32),
+    /// The chosen file is not a live, whole-file track at that path (it is
+    /// missing, could not be read, or is a cue/image container): nothing to give
+    /// the ghost's identity to.
+    UnknownPath(PathBuf),
+    /// A live track elsewhere already carries the ghost's uid, so relinking would
+    /// duplicate it; carries that track's path.
+    UidInUse(PathBuf),
+    /// The chosen file is not under this source root (a relink only re-points a
+    /// ghost at a file the same source already owns).
+    OutsideRoot(PathBuf),
+    /// No scan cache exists for this root (it is not a configured, scanned
+    /// source).
+    UnknownRoot(PathBuf),
+    /// The relink was applied in memory but its identity could not be persisted
+    /// durably, so it was rolled back (the on-disk state is unchanged); carries
+    /// the I/O error text.
+    NotSaved(String),
+}
+
+impl From<RelinkError> for RelinkFailure {
+    fn from(e: RelinkError) -> Self {
+        match e {
+            RelinkError::UnknownGhost(uid) => RelinkFailure::UnknownGhost(uid),
+            RelinkError::UnknownPath(path) => RelinkFailure::UnknownPath(path),
+            RelinkError::UidInUse(path) => RelinkFailure::UidInUse(path),
+        }
+    }
+}
+
+/// Whether `path` lies inside `root`, compared on the same normalized key the
+/// catalog bakes a locator by (forward slashes, case-insensitive), so a Windows
+/// file dialog's back-slashed, differently-cased path still matches the walked
+/// root. A relink only re-points a ghost at a file the same source already owns.
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let mut s = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+    let (root, path) = (norm(root), norm(path));
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
 /// Remote sources added so far: each authenticated server alongside its
 /// last-fetched per-root index blobs (see [`Inner::remotes`]).
 type RemoteSources = Vec<(Arc<RemoteServer>, Vec<IndexBlob>)>;
@@ -2625,6 +2734,130 @@ impl PlayerHandle {
             tracing::warn!(?root, error = %e, "could not persist a ghost purge; it re-applies next scan");
         }
         purged
+    }
+
+    /// Every vanished track across all scanned sources, as [`GhostView`]s (the
+    /// snapshot a head renders in Missing files): each root's
+    /// [`ScanCache::ghosts`] flattened with the root + its `source_uid` attached,
+    /// sorted by `(root, uid)` for a stable list. Reads the warm in-memory caches,
+    /// so a relink/purge is reflected on the next call without a rescan. Empty when
+    /// no source has a ghost.
+    #[must_use]
+    pub fn ghosts(&self) -> Vec<GhostView> {
+        let caches = self.inner.caches.lock().expect("caches mutex");
+        let mut out: Vec<GhostView> = caches
+            .iter()
+            .flat_map(|(root, cache)| {
+                let source_uid = cache.source_uid();
+                cache.ghosts().iter().map(move |g| GhostView {
+                    root: root.clone(),
+                    source_uid,
+                    uid: g.uid,
+                    album_uid: g.album_uid,
+                    title: g.title.clone(),
+                    artist: g.artist.clone(),
+                    album: g.album.clone(),
+                    last_path: g.path.clone(),
+                    missing_since_s: g.missing_since_s,
+                    reason: g.reason,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.root.cmp(&b.root).then(a.uid.cmp(&b.uid)));
+        out
+    }
+
+    /// Give the live file at `path` the identity of ghost `uid` in `root` (the user
+    /// says a missing track is really this file, after relocating / re-encoding it),
+    /// then rebake and publish so the file is live under the ghost's uid and every
+    /// playlist / cover keyed on it resolves again.
+    ///
+    /// The file must be a live, whole-file track **inside** `root`: a path outside
+    /// the root is refused ([`RelinkFailure::OutsideRoot`]); a path the cache has
+    /// not seen yet (a copy the watcher has not picked up) triggers one scoped
+    /// rescan of the root first so core has a live track to relink against. The
+    /// edited identity is persisted **before** its bake is published; a failed
+    /// write rolls the cache back and returns [`RelinkFailure::NotSaved`], so the
+    /// in-memory and on-disk state never diverge. The rebake re-reads no tags (the
+    /// file is already scanned) and the purged ghost's uid, like a purged one, is
+    /// never reissued.
+    ///
+    /// # Errors
+    /// See [`RelinkFailure`]; nothing is published on any error.
+    pub fn relink_ghost(
+        &self,
+        root: &Path,
+        uid: u32,
+        path: &Path,
+    ) -> Result<RelinkOutcome, RelinkFailure> {
+        // The chosen file must belong to the same source as the ghost.
+        if !path_is_under(path, root) {
+            return Err(RelinkFailure::OutsideRoot(path.to_path_buf()));
+        }
+        // The root must be a scanned source with a cache to relink within.
+        let already_live = {
+            let caches = self.inner.caches.lock().expect("caches mutex");
+            let Some(cache) = caches.get(root) else {
+                return Err(RelinkFailure::UnknownRoot(root.to_path_buf()));
+            };
+            cache.uid_of(path).is_some()
+        };
+        // A file the cache has not seen yet (never scanned) is scanned in once so
+        // core can relink against a live track; a file already present re-reads
+        // nothing. This intermediate publish is superseded by the rebake below.
+        if !already_live && path.is_file() {
+            let mut one = std::collections::HashSet::new();
+            one.insert(root.to_path_buf());
+            self.rescan_scoped(&one)
+                .map_err(|_| RelinkFailure::UnknownPath(path.to_path_buf()))?;
+        }
+        // Apply the relink in memory, keeping a clone to roll back to if the
+        // identity cannot be persisted. Core leaves the cache unchanged on its own
+        // errors (unknown ghost / path / uid in use), so those return directly.
+        let (outcome, identity, rollback) = {
+            let mut caches = self.inner.caches.lock().expect("caches mutex");
+            let Some(cache) = caches.get_mut(root) else {
+                return Err(RelinkFailure::UnknownRoot(root.to_path_buf()));
+            };
+            let rollback = cache.clone();
+            let displaced = relink(cache, uid, path)?;
+            (
+                RelinkOutcome { uid, displaced },
+                cache.identity().clone(),
+                rollback,
+            )
+        };
+        // Persist the edited identity DURABLY before publishing a bake that carries
+        // it (persist before publish). On failure, restore the pre-relink cache so
+        // memory matches disk, and report it rather than hand out an unsaved relink.
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        if let Err(e) = persister.persist_identity(root, &identity) {
+            self.inner
+                .caches
+                .lock()
+                .expect("caches mutex")
+                .insert(root.to_path_buf(), rollback);
+            return Err(RelinkFailure::NotSaved(e.to_string()));
+        }
+        // Rebake this root from its edited cache (the identity is already durable,
+        // so the scan's own persist is a no-op) and publish, so the relinked file is
+        // live under the ghost's uid. No tags are re-read: nothing on disk changed.
+        let mut one = std::collections::HashSet::new();
+        one.insert(root.to_path_buf());
+        match self.rescan_scoped(&one) {
+            Ok(report) => self.broadcast_watch(report.update),
+            Err(e) => tracing::warn!(
+                ?root,
+                error = %e,
+                "relink persisted but its rebake failed; the next rescan will publish it"
+            ),
+        }
+        Ok(outcome)
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
@@ -5538,5 +5771,268 @@ mod tests {
             Some(test_loudness(-9.5)),
             "views_by() overlays loudness too"
         );
+    }
+
+    // ---- Missing files: ghosts / relink / purge (Task 9) ----
+
+    /// A durable one-source handle over `root` holding two tracks of distinct
+    /// content (`keep.wav`, `gone.wav`); `gone.wav` is deleted and the source
+    /// rescanned so it becomes a ghost. Returns the handle and `gone.wav`'s uid.
+    fn handle_with_one_ghost(root: &Path) -> (PlayerHandle, u32) {
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone.wav has a uid before it vanishes")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap(); // rescan → it ghosts
+        (h, gone_uid)
+    }
+
+    /// A [`ScanStatePersister`] whose identity write can be switched to fail at
+    /// runtime: it succeeds during setup scans, then fails to exercise the
+    /// relink rollback.
+    struct TogglePersister {
+        fail: Arc<AtomicBool>,
+    }
+    impl ScanStatePersister for TogglePersister {
+        fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("disk full (test)"))
+            } else {
+                Ok(())
+            }
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+    }
+
+    #[test]
+    fn ghosts_lists_vanished_tracks_with_their_root_and_snapshot() {
+        let dir = tempfile::Builder::new()
+            .prefix("ghost_list")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        let ghosts = h.ghosts();
+        assert_eq!(ghosts.len(), 1, "exactly the deleted track is a ghost");
+        let g = &ghosts[0];
+        assert_eq!(
+            g.uid, gone_uid,
+            "the ghost carries the vanished track's uid"
+        );
+        assert_eq!(g.root, root, "tagged with the source root it belongs to");
+        assert_eq!(
+            g.last_path,
+            root.join("gone.wav"),
+            "the ghost remembers its last absolute path"
+        );
+        assert_eq!(
+            g.reason,
+            GhostReason::Missing,
+            "a deleted file reads as Missing"
+        );
+        assert_ne!(g.source_uid, 0, "a durable source stamps a real source_uid");
+    }
+
+    #[test]
+    fn relink_ghost_rebakes_so_the_chosen_file_is_live_under_the_ghost_uid() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_ok")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        // The user locates the track as a DIFFERENTLY encoded file (distinct
+        // content, so core's automatic reconcile does not claim it) and it scans in
+        // as a fresh, separate track.
+        std::fs::write(root.join("found.wav"), wav(32_000, 70_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let found_fresh = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found.wav scanned in");
+        assert_ne!(
+            found_fresh.uid, gone_uid,
+            "auto-scan gave it its own uid, not the ghost's"
+        );
+
+        let outcome = h
+            .relink_ghost(&root, gone_uid, &root.join("found.wav"))
+            .expect("relink succeeds");
+        assert_eq!(
+            outcome.uid, gone_uid,
+            "the file now carries the ghost's uid"
+        );
+        assert_eq!(
+            outcome.displaced,
+            Some(found_fresh.uid),
+            "the file's own prior identity was displaced to a new ghost"
+        );
+
+        // Published: the file resolves live under the GHOST's uid, and the ghost is
+        // gone from the list.
+        let now = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("still live after the rebake");
+        assert_eq!(
+            now.uid, gone_uid,
+            "the relinked file is published under the ghost's uid"
+        );
+        assert!(
+            !h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "the relinked ghost left the missing list"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_scans_an_unscanned_target_before_relinking() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_prescan")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        // A file the watcher has NOT scanned (no rescan after writing it).
+        std::fs::write(root.join("fresh.wav"), wav(22_050, 60_000)).unwrap();
+        assert!(
+            h.persistent_ref_of_path(&root.join("fresh.wav")).is_none(),
+            "the new file is not in the library yet"
+        );
+
+        let outcome = h
+            .relink_ghost(&root, gone_uid, &root.join("fresh.wav"))
+            .expect("relink scans the file in, then succeeds");
+        assert_eq!(outcome.uid, gone_uid);
+        let now = h
+            .persistent_ref_of_path(&root.join("fresh.wav"))
+            .expect("now live");
+        assert_eq!(
+            now.uid, gone_uid,
+            "the unscanned target was scanned in, then relinked"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_rolls_back_to_the_pre_clone_when_the_identity_is_not_saved() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_notsaved")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let fail = Arc::new(AtomicBool::new(false));
+        let h = PlayerHandle::offline().with_persister(Arc::new(TogglePersister {
+            fail: Arc::clone(&fail),
+        }));
+        // Setup (persister succeeds): two tracks, one ghost, plus a located file.
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone uid")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        std::fs::write(root.join("found.wav"), wav(32_000, 70_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let found_fresh = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found uid");
+
+        // Now the identity write fails: the relink must roll back.
+        fail.store(true, Ordering::SeqCst);
+        let err = h
+            .relink_ghost(&root, gone_uid, &root.join("found.wav"))
+            .expect_err("a failed persist is reported, not applied");
+        assert!(
+            matches!(err, RelinkFailure::NotSaved(_)),
+            "a persist failure maps to NotSaved, got {err:?}"
+        );
+        assert!(
+            h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "the ghost is restored (cache rolled back) after a failed save"
+        );
+        let still = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found.wav still live");
+        assert_eq!(
+            still.uid, found_fresh.uid,
+            "found.wav keeps its own uid; the un-saved relink did not take"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_refuses_an_unknown_ghost_an_outside_file_and_a_dead_path() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_errs")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        // No such ghost (the list the UI held is stale).
+        let e = h
+            .relink_ghost(&root, gone_uid.wrapping_add(777), &root.join("keep.wav"))
+            .expect_err("unknown ghost");
+        assert!(matches!(e, RelinkFailure::UnknownGhost(_)), "got {e:?}");
+
+        // A file outside the source root.
+        let outside = tempfile::Builder::new()
+            .prefix("relink_outside")
+            .tempdir()
+            .unwrap();
+        std::fs::write(outside.path().join("x.wav"), wav(48_000, 50_000)).unwrap();
+        let e = h
+            .relink_ghost(&root, gone_uid, &outside.path().join("x.wav"))
+            .expect_err("outside the root");
+        assert!(matches!(e, RelinkFailure::OutsideRoot(_)), "got {e:?}");
+
+        // A path under the root that is not (and never was) a live track.
+        let e = h
+            .relink_ghost(&root, gone_uid, &root.join("nope.wav"))
+            .expect_err("no live track there");
+        assert!(matches!(e, RelinkFailure::UnknownPath(_)), "got {e:?}");
+
+        // None of the above touched the ghost.
+        assert!(
+            h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "a refused relink leaves the ghost listed"
+        );
+    }
+
+    #[test]
+    fn purge_ghosts_forgets_only_the_selected_ghosts() {
+        let dir = tempfile::Builder::new()
+            .prefix("purge_sel")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("g1.wav"), wav(44_100, 90_000)).unwrap();
+        std::fs::write(root.join("g2.wav"), wav(32_000, 70_000)).unwrap();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let g1 = h
+            .persistent_ref_of_path(&root.join("g1.wav"))
+            .expect("g1 uid")
+            .uid;
+        let g2 = h
+            .persistent_ref_of_path(&root.join("g2.wav"))
+            .expect("g2 uid")
+            .uid;
+        std::fs::remove_file(root.join("g1.wav")).unwrap();
+        std::fs::remove_file(root.join("g2.wav")).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap(); // both ghost
+        assert_eq!(h.ghosts().len(), 2, "both deleted tracks are ghosts");
+
+        let purged = h.purge_ghosts(&root, &[g1]);
+        assert_eq!(purged, 1, "exactly the selected ghost is forgotten");
+        let remaining: Vec<u32> = h.ghosts().iter().map(|g| g.uid).collect();
+        assert_eq!(remaining, vec![g2], "only the unselected ghost remains");
     }
 }

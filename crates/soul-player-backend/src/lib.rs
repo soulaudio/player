@@ -59,14 +59,17 @@ pub use library::{
     IdRemap, IncrementalBuild, IndexBlob, Library, NoopPersister, RootScan, ScanStatePersister,
     empty_index_blob,
 };
-pub use soul_audio_catalog::{BrowseAxis, TrackRef};
+pub use soul_audio_catalog::{BrowseAxis, GhostReason, TrackRef};
 /// The importer's reusable scan cache + its version tag, surfaced so the host can
 /// persist it (warm startup) through the one backend contract. `Identity` /
 /// `Metadata` are the two halves a head persists separately (each with its own
 /// version), and `journal` the move-journal the host truncates after persisting.
+/// `Ghost`/`relink`/`purge_ghosts`/`RelinkError` are the missing-files surface the
+/// host exposes to a head (list vanished tracks, relink one to a user-picked file,
+/// forget it for good).
 pub use soul_audio_import::{
-    IDENTITY_VERSION, Identity, Metadata, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
-    SkipReason, SkippedGroup, journal, purge_ghosts,
+    Ghost, IDENTITY_VERSION, Identity, Metadata, RelinkError, SCAN_CACHE_VERSION, ScanCache,
+    ScanPhase, ScanProgress, SkipReason, SkippedGroup, journal, purge_ghosts, relink,
 };
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{

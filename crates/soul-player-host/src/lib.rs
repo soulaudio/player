@@ -1086,6 +1086,25 @@ pub struct PlayerHandle {
     inner: Arc<Inner>,
 }
 
+/// Raw side-file bytes for the scans gallery: the full-size image plus its mime and
+/// the stamps a decode cache keys on. Produced by [`PlayerHandle::side_bytes`].
+#[derive(Clone, Debug)]
+pub struct SideBytes {
+    /// The wire `Content-Type` (`image/jpeg`, `image/png`, …) of the side file.
+    pub mime: String,
+    /// The side file's full bytes.
+    pub bytes: Vec<u8>,
+    /// XXH3-64 of the bytes from the index, `0` when not computed.
+    pub content_key: u64,
+    /// Reserved for the remote 409 contract (Task 7); `0` for local reads.
+    pub index_version: u64,
+}
+
+/// Full-size cap for a side file (booklet scans run larger than cover art's 40 MiB).
+/// A side file whose index-recorded size exceeds this is rejected before any read, so a
+/// hostile or corrupt index cannot make a head pull a huge file into memory.
+pub const MAX_SIDE_BYTES: u64 = 64 * 1024 * 1024;
+
 impl Default for PlayerHandle {
     fn default() -> Self {
         Self::new()
@@ -2701,6 +2720,49 @@ impl PlayerHandle {
             return Vec::new();
         };
         lib.album_side_views(album_id)
+    }
+
+    /// Full-size bytes of side file `index` of `album`, read off the UI thread (call
+    /// from a decode worker, never a view). The backend resolves the guarded, under-root
+    /// path; this reader enforces the [`MAX_SIDE_BYTES`] cap on the index-recorded size
+    /// before reading, so an out-of-range, escaping, or oversized side file is a clean
+    /// `Err`. Local sources read the on-disk path; remote sources are wired in Task 7.
+    pub fn side_bytes(&self, album: AlbumUidRef, index: u32) -> anyhow::Result<SideBytes> {
+        use anyhow::{Context, anyhow, bail};
+        let lib = self
+            .inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .ok_or_else(|| anyhow!("no library loaded"))?;
+        let album_id = lib
+            .album_entries()
+            .into_iter()
+            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
+            .map(|e| e.album_id)
+            .ok_or_else(|| anyhow!("unknown album {album:?}"))?;
+        match lib.side_file_at(album_id, index) {
+            soul_player_backend::library::SideLookup::Found(loc) => {
+                if loc.size > MAX_SIDE_BYTES {
+                    bail!("side file {index} too large: {} bytes", loc.size);
+                }
+                let bytes = std::fs::read(&loc.path)
+                    .with_context(|| format!("reading side file {}", loc.path.display()))?;
+                Ok(SideBytes {
+                    mime: loc.content_type.to_string(),
+                    bytes,
+                    content_key: loc.content_key,
+                    index_version: 0, // stamped for the remote 409 contract in Task 7
+                })
+            }
+            soul_player_backend::library::SideLookup::Unknown => {
+                bail!("side file {index} not found for {album:?}")
+            }
+            soul_player_backend::library::SideLookup::Escape => {
+                bail!("side file {index} path escapes the source root")
+            }
+        }
     }
 
     /// A durable [`TrackLocator`] for track `id`, or `None` if no library is
@@ -4548,6 +4610,106 @@ mod tests {
             .expect("front image");
         assert_eq!(front.kind, SideKind::Image);
         assert!(front.name.ends_with("front.jpg"));
+    }
+
+    /// Stage a temp library whose one album holds a tiny `front.jpg` and `back.png`
+    /// (beside a track so the scan attributes them as side files). Returns the live
+    /// handle, the album ref, and the `TempDir` kept alive so the on-disk side files
+    /// survive a later byte read.
+    fn host_with_one_album_and_a_front_image() -> (PlayerHandle, AlbumUidRef, tempfile::TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix("host_side_bytes")
+            .tempdir()
+            .unwrap();
+        let album = dir.path().join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("front.jpg"), b"\xff\xd8\xff\xe0 tiny jpeg").unwrap();
+        std::fs::write(album.join("back.png"), b"\x89PNG tiny png").unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(dir.path().to_path_buf(), true)]).unwrap();
+        let album_ref = h
+            .views()
+            .into_iter()
+            .find_map(|v| v.album_ref)
+            .expect("the staged album has a durable ref");
+        (h, album_ref, dir)
+    }
+
+    #[test]
+    fn side_bytes_reads_a_local_side_image_and_reports_its_mime() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        let views = host.album_side_views(album);
+        let front = views
+            .iter()
+            .find(|v| v.name.ends_with("front.jpg"))
+            .expect("front.jpg is listed");
+
+        let got = host
+            .side_bytes(album, front.index)
+            .expect("front image bytes");
+        assert_eq!(got.mime, "image/jpeg");
+        assert!(!got.bytes.is_empty());
+        assert_eq!(
+            got.bytes, b"\xff\xd8\xff\xe0 tiny jpeg",
+            "the exact on-disk bytes are returned"
+        );
+
+        // The mime hint tracks the side file's container (here, its extension).
+        let back = views
+            .iter()
+            .find(|v| v.name.ends_with("back.png"))
+            .expect("back.png is listed");
+        assert_eq!(
+            host.side_bytes(album, back.index).unwrap().mime,
+            "image/png"
+        );
+    }
+
+    #[test]
+    fn side_bytes_errs_for_an_out_of_range_index() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        assert!(host.side_bytes(album, 999).is_err());
+    }
+
+    #[test]
+    fn side_bytes_errs_when_a_side_file_exceeds_the_cap_without_reading_it() {
+        let dir = tempfile::Builder::new()
+            .prefix("host_side_cap")
+            .tempdir()
+            .unwrap();
+        let album = dir.path().join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        // An oversized side file: its logical size is set just past the cap via
+        // `set_len`, so the test writes no gigabytes, and `side_bytes` must reject it
+        // on the index-recorded size BEFORE ever reading the bytes.
+        let big = std::fs::File::create(album.join("big.jpg")).unwrap();
+        big.set_len(MAX_SIDE_BYTES + 1).unwrap();
+        drop(big);
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(dir.path().to_path_buf(), true)]).unwrap();
+        let album_ref = h
+            .views()
+            .into_iter()
+            .find_map(|v| v.album_ref)
+            .expect("the staged album has a durable ref");
+        let idx = h
+            .album_side_views(album_ref)
+            .into_iter()
+            .find(|v| v.name.ends_with("big.jpg"))
+            .expect("big.jpg is listed")
+            .index;
+
+        let err = h
+            .side_bytes(album_ref, idx)
+            .expect_err("an over-cap side file is rejected");
+        assert!(
+            format!("{err:#}").contains("too large"),
+            "rejected by the size cap, not a read error: {err:#}"
+        );
     }
 
     /// A rescan whose `cfg` snapshot is stale (a source was removed after the scan

@@ -6608,6 +6608,10 @@ mod tests {
         );
         assert_eq!(tracks, 2047, "expected real-library track count");
         assert_eq!(album_count, 52, "expected real-library album count");
+        assert_eq!(
+            album_cover_candidates, 52,
+            "every album has a cover/side candidate attributed from the scan"
+        );
 
         // Every track resolves to a durable ref (the stable uid namespace).
         let cold_refs: BTreeSet<(u64, u32)> = cold

@@ -9947,6 +9947,40 @@ mod tests {
         v
     }
 
+    /// Like [`e2e_wav`] but filled with a 440/660 Hz tone instead of silence, so a
+    /// scan derives a NON-ZERO content fingerprint (`audio_key`): a silent buffer
+    /// fingerprints to 0, which would skip the audio-key-keyed paths (loudness v2).
+    fn e2e_wav_tone(rate: u32, frames: u32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let block_align = channels * 2;
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = frames * u32::from(block_align);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&byte_rate.to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / rate as f32;
+            let sample = ((2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.3 * (2.0 * std::f32::consts::PI * 660.0 * t).sin())
+                * 12_000.0;
+            let s = sample as i16;
+            v.extend_from_slice(&s.to_le_bytes());
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        v
+    }
+
     /// The `(source_uid, uid)` ref set of the live library (the stable uid namespace).
     fn e2e_ref_set(s: &State) -> std::collections::BTreeSet<(u64, u32)> {
         s.library
@@ -10034,16 +10068,9 @@ mod tests {
     #[test]
     fn e2e_first_launch_backs_up_the_v4_blob_and_reconciles_legacy_loudness() {
         let root = e2e_lib_dir("migrate");
-        let track = test_fixtures::put(
-            &root,
-            "Al/01.flac",
-            &test_fixtures::flac_with_comments(&[
-                "ALBUM=Mig",
-                "ARTIST=Legacy",
-                "TRACKNUMBER=1",
-                "TITLE=Keep",
-            ]),
-        );
+        // A real-PCM track (a tone, not silence) so its scanned content key is non-zero
+        // and the legacy->v2 loudness migration (keyed on the audio key) actually runs.
+        let track = test_fixtures::put(&root, "Al/01.wav", &e2e_wav_tone(48_000, 96_000));
         // A pre-v9 single-blob scan cache and a legacy loudness line sit in the config dir.
         let sp = config::soul_player_dir().unwrap();
         std::fs::create_dir_all(&sp).unwrap();
@@ -10077,8 +10104,9 @@ mod tests {
             sp.join("scan_caches.v4.bak").exists(),
             "the pre-v9 blob is backed up"
         );
-        // The legacy loudness reconciled: if the track carries a content key it migrated
-        // into the v2 cache; an unkeyable fixture keeps its (never-dropped) legacy line.
+        // The real-PCM track has a non-zero content key, so the legacy path-keyed
+        // loudness MUST migrate into the audio-key-keyed v2 cache (the migration path
+        // under test here, not the unkeyable-kept fallback).
         let key = s
             .host
             .library_audio_keys()
@@ -10086,17 +10114,23 @@ mod tests {
             .find(|(p, _)| p == &track)
             .map(|(_, k)| k)
             .unwrap_or(0);
-        if key != 0 {
-            assert!(
-                config::load_loudness_v2().iter().any(|(k, _)| *k == key),
-                "the legacy loudness migrated to v2 by the track's audio key"
-            );
-        } else {
-            assert!(
-                config::loudness_cache_path().unwrap().exists(),
-                "an unkeyable legacy loudness line is kept, never silently dropped"
-            );
-        }
+        assert_ne!(
+            key, 0,
+            "a real-PCM track yields a content audio key (so the v2-migration path runs)"
+        );
+        let migrated = config::load_loudness_v2()
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, m)| m);
+        assert!(
+            migrated.is_some(),
+            "the legacy loudness migrated to loudness.v2.tsv under the track's audio key"
+        );
+        assert_eq!(
+            migrated.unwrap().integrated_lufs,
+            e2e_loud().integrated_lufs,
+            "the migrated v2 entry carries the recorded loudness value"
+        );
     }
 
     /// Renaming a track's file on disk is reconciled as a MOVE: the playlist entry
@@ -10110,6 +10144,10 @@ mod tests {
         apply_watch(&mut s, up);
         assert_eq!(s.library.len(), 1);
         let id = s.library[0].id;
+        let before_ref = s
+            .host
+            .persistent_ref_of_path(&old)
+            .expect("the track has a uid before the rename");
         let pl = s.playlists.create("Mix");
         views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
         let entries = s.playlists.get(pl).unwrap().entries.clone();
@@ -10119,7 +10157,8 @@ mod tests {
         );
 
         // Rename on disk (what the watcher would see), then rescan.
-        std::fs::rename(&old, root.join("Al/renamed.wav")).unwrap();
+        let renamed = root.join("Al/renamed.wav");
+        std::fs::rename(&old, &renamed).unwrap();
         let up = s.host.rescan_sources().expect("rescan after rename");
         apply_watch(&mut s, up);
 
@@ -10128,6 +10167,17 @@ mod tests {
         assert!(
             s.missing_notice.is_none(),
             "no 'file missing' notice for a rename"
+        );
+        // The move preserves the SAME uid (a move, not a new-identity re-add): the new
+        // path carries the pre-rename ref and the old path no longer resolves.
+        assert_eq!(
+            s.host.persistent_ref_of_path(&renamed),
+            Some(before_ref),
+            "the renamed file keeps the pre-rename uid"
+        );
+        assert!(
+            s.host.persistent_ref_of_path(&old).is_none(),
+            "the old path no longer resolves after the move"
         );
         let entries = s.playlists.get(pl).unwrap().entries.clone();
         assert!(
@@ -10250,13 +10300,17 @@ mod tests {
             .iter()
             .find(|t| s.host.persistent_ref(t.id) == Some(the_ref))
             .expect("Mm is still in the library under its stable ref");
-        if old_id != m_now.id {
-            assert_eq!(
-                remapped,
-                Some(m_now.id),
-                "the remap translates the held id to Mm's new id (follows the song)"
-            );
-        }
+        // The inserted album MUST renumber Mm's volatile id, or the test would not
+        // exercise the remap at all.
+        assert_ne!(
+            old_id, m_now.id,
+            "inserting an album before Mm must renumber its TrackId (else no remap to test)"
+        );
+        assert_eq!(
+            remapped,
+            Some(m_now.id),
+            "the remap translates the held id to Mm's new id (follows the song, not the stale id)"
+        );
     }
 
     /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
@@ -10297,8 +10351,8 @@ mod tests {
             }
             None => {
                 // Not imported: the plain companion still imported (nothing silently lost)
-                // and the un-imported file was reported, either as a skip notice or simply
-                // absent from a library the companion still populates.
+                // and the un-imported file MUST be reported as skipped, never silently
+                // dropped (the "or skipped" half of the brief).
                 assert!(
                     s.library
                         .iter()
@@ -10306,8 +10360,8 @@ mod tests {
                     "the plain companion imported"
                 );
                 assert!(
-                    s.skip_notice.is_some() || s.library.len() == 1,
-                    "an un-imported file is surfaced as skipped, not silently dropped"
+                    s.skip_notice.is_some(),
+                    "an un-imported file is surfaced as a skip notice, not silently dropped"
                 );
             }
         }
@@ -10353,6 +10407,67 @@ mod tests {
         );
     }
 
+    /// A pre-v9 PATH-IDENTITY custom album cover (the `albumid-<fnv>` stem the brief
+    /// names, distinct from the title-keyed `album-<slug>` form above) adopts to the
+    /// album's `(source_uid, album_uid)` on launch, then is retired. The stem is the
+    /// FNV-1a of the album's stable path-identity key, so the fixture is written
+    /// exactly as the pre-v9 app wrote it.
+    #[test]
+    fn e2e_a_legacy_albumid_path_cover_adopts_to_the_album_uid() {
+        let root = e2e_lib_dir("albumid_adopt");
+        test_fixtures::put(
+            &root,
+            "Adoptable/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=PathAdopt",
+                "ARTIST=Painter",
+                "TRACKNUMBER=1",
+                "TITLE=Art",
+            ]),
+        );
+        // Phase 1: one launch to learn the album's stable path-identity key.
+        let key = {
+            let mut s = State::new(PlayerHandle::offline());
+            let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+            apply_watch(&mut s, up);
+            s.grouped_albums()
+                .iter()
+                .find(|a| a.name == "PathAdopt")
+                .expect("the album is present")
+                .identity_key
+                .clone()
+        };
+        assert!(!key.is_empty(), "the album has a path-identity key");
+        // Write a pre-v9 path-identity cover under the `albumid-<fnv1a64(key)>` stem (the
+        // exact name the pre-v9 app used) BEFORE the store that will adopt it loads.
+        let fnv = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let covers_dir = config::soul_player_dir().unwrap().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let legacy = covers_dir.join(format!("albumid-{fnv:016x}.png"));
+        std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+        // Phase 2: a fresh launch (the cover store reloads, seeing the legacy file)
+        // scans and adopts the albumid- cover to the album's uid.
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+        let album = album_identity_named(&s, "PathAdopt");
+        assert!(
+            matches!(album, covers::AlbumIdentity::Uid { .. }),
+            "the album keys on its (source_uid, album_uid)"
+        );
+        assert!(
+            s.covers.album_cover_path(&album).is_some(),
+            "the albumid-<fnv> path-identity cover adopted to the album uid"
+        );
+        assert!(
+            !legacy.exists(),
+            "the pre-v9 albumid- cover is retired (moved aside) once adopted"
+        );
+    }
+
     /// The organizer's in-root move records the journal so the scan keeps the track's
     /// uid (not a ghost + fresh uid); the album cover and the playlist entry follow,
     /// and the journal is truncated once the identity is persisted.
@@ -10389,6 +10504,14 @@ mod tests {
             std::fs::rename(&old, root.join("new/01.flac")).unwrap();
             soul_player_host::journal::record(&root, &[("old/01.flac", "new/01.flac")]).unwrap();
         }
+        // The organizer recorded the (old, new) pair in the root's move journal BEFORE
+        // the rescan: this is what lets the scan keep the uid instead of ghosting it.
+        assert!(
+            std::fs::read_to_string(soul_player_host::journal::path(&root))
+                .map(|s| s.contains("old/01.flac\tnew/01.flac"))
+                .unwrap_or(false),
+            "the move journal records the (old, new) pair before the rescan consumes it"
+        );
         let up = s
             .host
             .rescan_sources()

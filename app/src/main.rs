@@ -19466,6 +19466,155 @@ mod tests {
         );
     }
 
+    /// A multi-disc album (the Genshin OST layout: tracks + scans under `Disc N - <title>`
+    /// folders) renders the Scans section split into per-disc captioned groups, in disc
+    /// order, with each disc's cells under its caption.
+    #[test]
+    fn scans_grid_groups_a_multi_disc_album_into_ordered_disc_captions() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_multi_disc");
+        // One album folder; the scans carry a `Disc N - ` filename prefix, so the indexer
+        // reads disc 1 / disc 2 from the name (and the role from the rest). Keeping the
+        // tracks single-disc avoids the tracklist's own disc headers muddying the assertion.
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=GI",
+                "ARTIST=HOYO",
+                "TITLE=T1",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/Disc 1 - front.jpg",
+            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/Disc 1 - booklet.png",
+            &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/Disc 2 - front.jpg",
+            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/Disc 2 - back.jpg",
+            &scan_fixture_raster(60, 60, [200, 200, 60], image::ImageFormat::Jpeg),
+        );
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+
+        // The model spans two discs (so the section takes its multi-disc branch).
+        let model = s.scan_model(&album).expect("the album has image scans");
+        assert!(
+            model.multi_disc,
+            "a scan set across two discs is multi-disc"
+        );
+        assert_eq!(
+            model.items.len(),
+            4,
+            "four image scans across the two discs"
+        );
+        let disc_of: std::collections::HashMap<u32, u8> =
+            model.items.iter().map(|i| (i.index, i.disc)).collect();
+        assert_eq!(
+            disc_of.values().filter(|&&d| d == 1).count(),
+            2,
+            "two scans on disc 1"
+        );
+        assert_eq!(
+            disc_of.values().filter(|&&d| d == 2).count(),
+            2,
+            "two scans on disc 2"
+        );
+
+        // Pre-warm the thumbs (headless inline decode + Image::wait, the §Gaps note).
+        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        let host = s.host.clone();
+        for it in &model.items {
+            if let Some(img) =
+                s.scan_art
+                    .request(scan_art::Tier::Thumb, album, it, &host, None, 2.0, 176.0)
+            {
+                let _ = img.wait();
+            }
+        }
+
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "GI".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        // Tall enough that the tracklist + both disc groups lay out unclipped.
+        let mut rt = Runtime::new(s, view, (1100.0, 2000.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("scans-section")),
+            "the Scans section renders"
+        );
+
+        // The two disc captions render, in disc order (Disc 1 above Disc 2). Keyed, so they
+        // are addressed unambiguously, not confused with the tracklist's own disc headers.
+        let caption_y = |disc: u8| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(&format!("scans-disc-{disc}")))
+                .map(|e| e.rect[1])
+        };
+        let d1 = caption_y(1).expect("the Disc 1 scans caption renders");
+        let d2 = caption_y(2).expect("the Disc 2 scans caption renders");
+        assert!(d1 < d2, "Disc 1 caption is above Disc 2 (d1={d1}, d2={d2})");
+
+        // Each disc's cells sit under its caption: every disc-1 cell between the captions,
+        // every disc-2 cell below the Disc 2 caption.
+        let cells: Vec<(f32, u8)> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| {
+                let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+                Some((e.rect[1], disc_of[&idx]))
+            })
+            .collect();
+        assert_eq!(cells.len(), 4, "every scan drew a cell");
+        for (y, disc) in &cells {
+            match disc {
+                1 => assert!(
+                    *y > d1 && *y < d2,
+                    "a disc-1 cell sits under the Disc 1 caption (y={y}, d1={d1}, d2={d2})"
+                ),
+                2 => assert!(
+                    *y > d2,
+                    "a disc-2 cell sits under the Disc 2 caption (y={y}, d2={d2})"
+                ),
+                _ => unreachable!("the fixture only has discs 1 and 2"),
+            }
+        }
+    }
+
     /// Build a track with (or without) a loudness reading `(dr, integrated_lufs)`, for the
     /// client-side loudness-sort tests.
     fn tv_loud(id: u32, metrics: Option<(f32, f32)>) -> soul_player_host::TrackView {

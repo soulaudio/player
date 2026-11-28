@@ -76,8 +76,18 @@ fn cell_kind(has_image: bool, image_errored: bool, format: Option<ImageFormat>) 
 
 /// One scan cell: a fixed `cell_w`-wide box (its height from the scan's aspect ratio),
 /// requesting its thumb from the cache and drawing the texture, a decoding placeholder,
-/// or the broken-image icon. A press opens the fullscreen viewer at this scan.
-fn cell(s: &State, p: &Palette, scale: f32, model: &ScanModel, item: &ScanItem, cell_w: f32) -> El {
+/// or the broken-image icon. A press opens the fullscreen viewer at this scan, where
+/// `idx` is this scan's position in the FULL role-ordered `model.items` (the viewer's
+/// index space, Task 5), handed down by [`flow`] so no per-cell rescan is needed.
+fn cell(
+    s: &State,
+    p: &Palette,
+    scale: f32,
+    model: &ScanModel,
+    item: &ScanItem,
+    idx: usize,
+    cell_w: f32,
+) -> El {
     let aspect = item
         .dims
         .map_or(1.0, |(w, h)| h as f32 / w as f32)
@@ -89,11 +99,6 @@ fn cell(s: &State, p: &Palette, scale: f32, model: &ScanModel, item: &ScanItem, 
         .scan_art
         .request(Tier::Thumb, model.album, item, &host, app, scale, CELL);
     let album = model.album;
-    let idx = model
-        .items
-        .iter()
-        .position(|it| it.index == item.index)
-        .unwrap_or(0);
     let label = t!(role_key(item.role)).to_string();
     let base = el()
         .key(format!("scan-{}", item.index))
@@ -121,13 +126,14 @@ fn cell(s: &State, p: &Palette, scale: f32, model: &ScanModel, item: &ScanItem, 
 }
 
 /// A reflowing row of cells: the cell width fills `pane_w` evenly ([`grid::columns`]),
-/// and `flex_wrap` wraps to fewer columns as the real container narrows.
+/// and `flex_wrap` wraps to fewer columns as the real container narrows. Each entry is
+/// `(full-list position, scan)`, so the cell carries the viewer index without rescanning.
 fn flow(
     s: &State,
     p: &Palette,
     scale: f32,
     model: &ScanModel,
-    items: &[&ScanItem],
+    items: &[(usize, &ScanItem)],
     pane_w: f32,
 ) -> El {
     let (_cols, cell_w) = grid::columns(pane_w, CELL, space::GUTTER);
@@ -136,8 +142,8 @@ fn flow(
         .w_full()
         .flex_wrap()
         .gap(space::GUTTER);
-    for it in items {
-        r = r.child(cell(s, p, scale, model, it, cell_w));
+    for &(idx, it) in items {
+        r = r.child(cell(s, p, scale, model, it, idx, cell_w));
     }
     r
 }
@@ -161,6 +167,14 @@ pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &ScanModel) -> 
                 .color(p.text_secondary),
         );
     if model.multi_disc {
+        // The viewer indexes the FULL role-ordered list, so each grouped scan keeps its
+        // absolute position. One pass builds the index -> position lookup (O(n) total).
+        let pos: std::collections::HashMap<u32, usize> = model
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.index, i))
+            .collect();
         for (disc, items) in group_by_disc(model) {
             let caption = if disc == 0 {
                 // Disc 0 = whole-album scans (not tied to a disc): the generic count,
@@ -169,12 +183,19 @@ pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &ScanModel) -> 
             } else {
                 t!("album.disc", n => disc).to_string()
             };
+            let positioned: Vec<(usize, &ScanItem)> =
+                items.iter().map(|&it| (pos[&it.index], it)).collect();
             out = out
-                .child(text(caption).font(type_::SECTION).color(p.text_secondary))
-                .child(flow(s, p, scale, model, &items, pane_w));
+                .child(
+                    text(caption)
+                        .key(format!("scans-disc-{disc}"))
+                        .font(type_::SECTION)
+                        .color(p.text_secondary),
+                )
+                .child(flow(s, p, scale, model, &positioned, pane_w));
         }
     } else {
-        let all: Vec<&ScanItem> = model.items.iter().collect();
+        let all: Vec<(usize, &ScanItem)> = model.items.iter().enumerate().collect();
         out = out.child(flow(s, p, scale, model, &all, pane_w));
     }
     out
@@ -208,6 +229,9 @@ mod tests {
         assert_eq!(role_key(SideRole::Front), "scans.role.front");
         assert_eq!(role_key(SideRole::Booklet), "scans.role.booklet");
         assert_eq!(role_key(SideRole::Box), "scans.role.box");
+        // `Other` maps to `misc`, not the reserved `.other` plural-family suffix: the loose
+        // `starts_with` above would not catch a regression to the colliding `scans.role.other`.
+        assert_eq!(role_key(SideRole::Other), "scans.role.misc");
     }
 
     #[test]

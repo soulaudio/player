@@ -45,6 +45,8 @@ mod covers;
 #[cfg(test)]
 mod i18n_tests;
 mod logging;
+#[cfg(test)]
+mod media_bench;
 #[cfg(unix)]
 mod signal_quit;
 mod uninstall;

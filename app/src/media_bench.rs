@@ -1,0 +1,433 @@
+//! RELEASE decode benchmarks for the unified media-loading slice (Task 1 baseline).
+//!
+//! Run with `--release -- --ignored --nocapture`. These never assert timings; they print
+//! per-source/tier numbers so a before/after comparison (Tasks 4/5/7) is reproducible.
+//! Mirrors the repo's `#[ignore]` + `alloc_probe` bench convention (there is no criterion).
+//! Build in release: an unoptimized debug decode is 10-100x off.
+//!
+//! Two layers:
+//!   * synthetic, fixture-only benches (`bench_jxl_decode`, `bench_cover_decode`,
+//!     `bench_parallel_decode`) that always run and whose helpers (`fixture_jpeg`,
+//!     `fixture_jxl`, `time_ms`) Tasks 4/5/7 reuse for their before/after variants; and
+//!   * real-library benches (`bench_real_decode`, `bench_real_throughput`) that read the
+//!     actual `E:\audio-library` (env `SOUL_MEDIA_BENCH_LIB`, default `E:\audio-library`)
+//!     and measure the ACTUAL pain: a full-res JPEG XL booklet (~4500x2700) decoded for a
+//!     256px scan thumb, and a cover decoded full-res for a tile.
+//!
+//! Decode is measured in isolation from any GPU upload: JPEG/PNG covers decode through the
+//! `image` crate (the same decoder Rune's `ImageCache` drives internally) and JPEG XL scans
+//! through `crate::scan_art::decode_jxl_rgba`, both pure-CPU, no window, no texture upload.
+//! The real-library benches only ever READ files; they create/modify nothing under the lib.
+#![cfg(test)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+// ---- Synthetic fixtures + timing (interface reused by Tasks 4/5/7) ------------------------
+
+/// A `px`x`px` RGB JPEG, encoded in-memory (deterministic gradient), for a cover-decode
+/// baseline that needs no on-disk fixture.
+pub(crate) fn fixture_jpeg(px: u32) -> Vec<u8> {
+    let mut img = image::RgbImage::new(px, px);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .expect("encode jpeg");
+    out.into_inner()
+}
+
+/// The checked-in tiny JXL fixture (2x2) used by `scan_art`'s decode tests.
+pub(crate) fn fixture_jxl() -> Vec<u8> {
+    include_bytes!("testdata/tiny.jxl").to_vec()
+}
+
+/// Time `iters` runs of `f`, print the per-iter mean, return total ms.
+pub(crate) fn time_ms(label: &str, iters: u32, mut f: impl FnMut()) -> f64 {
+    let t = Instant::now();
+    for _ in 0..iters {
+        f();
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[bench] {label}: {iters} iters, {:.3} ms/iter, {ms:.1} ms total",
+        ms / iters as f64
+    );
+    ms
+}
+
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_jxl_decode() {
+    let bytes = fixture_jxl();
+    time_ms("jxl_decode cold (scan_art::decode_jxl_rgba)", 50, || {
+        let _ = std::hint::black_box(
+            crate::scan_art::decode_jxl_rgba(std::hint::black_box(&bytes)).unwrap(),
+        );
+    });
+}
+
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_cover_decode() {
+    // BASELINE of today's cover path: rune ImageCache::load_mime (PNG/JPEG only), full-res,
+    // no downscale. Tasks 4/7 re-run this after the module and compare.
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    let cache = rune::ImageCache::new(waker);
+    let jpeg = fixture_jpeg(1024);
+    time_ms("cover_decode cold (rune load_mime, full-res)", 50, || {
+        let img = cache.load_mime(jpeg.clone(), "image/jpeg", 160.0, 2.0);
+        let _ = std::hint::black_box(img.wait());
+    });
+}
+
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_parallel_decode() {
+    // Throughput of N cold JXL decodes serialized vs the scan pool is measured in Task 5;
+    // here record the single-thread cold-decode cost as the parallel-throughput denominator.
+    let bytes = fixture_jxl();
+    time_ms("jxl_decode x200 single-thread", 200, || {
+        let _ = std::hint::black_box(crate::scan_art::decode_jxl_rgba(&bytes).unwrap());
+    });
+}
+
+// ---- Real-library helpers -----------------------------------------------------------------
+
+/// The on-disk library root the real benches read, or `None` (printing a skip line) when it
+/// is absent. `SOUL_MEDIA_BENCH_LIB` overrides the default `E:\audio-library`.
+fn bench_lib_root() -> Option<PathBuf> {
+    let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+    if root.is_dir() {
+        Some(root)
+    } else {
+        println!(
+            "[bench] SKIP: {} is absent (set SOUL_MEDIA_BENCH_LIB to a library root to run it)",
+            root.display()
+        );
+        None
+    }
+}
+
+fn ext_lower(p: &Path) -> String {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_jxl(p: &Path) -> bool {
+    ext_lower(p) == "jxl"
+}
+
+/// A front-cover-ish raster: a `cover`/`front`/`folder` JPEG/PNG/WebP. Deliberately inclusive
+/// (`contains`) so disc-prefixed names (`Disc 1 - front.jpg`) count; the benches pick the
+/// LARGEST match, which is the full-res album front cover (the tile pain point).
+fn is_cover(p: &Path) -> bool {
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext_lower(p).as_str(), "jpg" | "jpeg" | "png" | "webp")
+        && (stem.contains("cover") || stem.contains("front") || stem == "folder")
+}
+
+/// Recursively collect every image path under `root` (read-only walk; opens nothing for write).
+fn walk_images(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                stack.push(p);
+            } else if matches!(
+                ext_lower(&p).as_str(),
+                "jxl" | "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tiff"
+            ) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn file_len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Decode a built-in raster (JPEG/PNG/WebP/...) to RGBA8 via the `image` crate: the same
+/// decode Rune's `ImageCache` performs internally, measured here with no GPU upload.
+fn decode_image_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    Some((w, h, rgba.into_raw()))
+}
+
+/// Downscale RGBA so the longest side <= `max_px` (mirrors `scan_art::downscale_rgba`; the
+/// scan thumb/full tiers run this after a full JXL decode). Never upscales.
+fn downscale_to(w: u32, h: u32, rgba: Vec<u8>, max_px: u32) -> (u32, u32, Vec<u8>) {
+    let longest = w.max(h);
+    if longest <= max_px || longest == 0 {
+        return (w, h, rgba);
+    }
+    let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+        return (w, h, Vec::new());
+    };
+    let scale = max_px as f32 / longest as f32;
+    let nw = (w as f32 * scale).round().max(1.0) as u32;
+    let nh = (h as f32 * scale).round().max(1.0) as u32;
+    let small = image::imageops::thumbnail(&img, nw, nh);
+    (nw, nh, small.into_raw())
+}
+
+/// (min, median) ms of a sample (ascending), the house report for a "few runs".
+fn min_median(times: &[f64]) -> (f64, f64) {
+    let mut v = times.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let min = v.first().copied().unwrap_or(0.0);
+    let med = v.get(v.len() / 2).copied().unwrap_or(0.0);
+    (min, med)
+}
+
+/// Run `f` (one cold decode, returning the decoded `(w, h, rgba_len)`) `runs` times and print
+/// min/median ms plus the decoded dimensions.
+fn bench_cold(label: &str, runs: u32, mut f: impl FnMut() -> Option<(u32, u32, usize)>) {
+    let mut times = Vec::with_capacity(runs as usize);
+    let mut last = None;
+    for _ in 0..runs {
+        let t = Instant::now();
+        let r = std::hint::black_box(f());
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        last = r;
+    }
+    match last {
+        Some((w, h, len)) => {
+            let (min, med) = min_median(&times);
+            println!(
+                "[bench] {label}: {w}x{h} -> {} MB rgba | cold min {min:.1} ms, median {med:.1} ms ({runs} runs)",
+                len as f64 / 1e6
+            );
+        }
+        None => println!("[bench] {label}: decode FAILED / no fixture"),
+    }
+}
+
+/// The warm in-memory hit: once a tier is decoded, a redraw serves the cached handle. Model
+/// it as an `Arc<[u8]>` clone out of a map (what the real byte-budgeted LRU does with a
+/// cheap `rune::Image` handle clone) to contrast cold-decode ms against warm-hit sub-us.
+fn bench_warm_hit(label: &str, rgba: &Arc<[u8]>) {
+    use std::collections::HashMap;
+    let mut mem: HashMap<&str, Arc<[u8]>> = HashMap::new();
+    mem.insert(label, rgba.clone());
+    let iters = 1_000_000u32;
+    let t = Instant::now();
+    for _ in 0..iters {
+        let _ = std::hint::black_box(mem.get(label).cloned());
+    }
+    let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    println!("[bench] {label} WARM in-memory hit: {us:.4} us/hit (handle clone, no decode)");
+}
+
+// ---- Real-library benches -----------------------------------------------------------------
+
+/// Per-source x tier COLD decode baseline against the REAL library, decode-only (no GPU):
+///   * cover  -- full-res JPEG/PNG decode, no downscale (today's `ArtCache` path for a tile);
+///   * artist -- the generated-avatar render + decode (art-less artists; with art they ride
+///     the same cover path above);
+///   * scan-thumb -- a full JXL decode of the largest booklet, downscaled to ~256px;
+///   * scan-full  -- the same full JXL decode, downscaled to a ~2048px viewer page.
+///
+/// Each reports min/median over a few runs plus the decoded dimensions, the two headline pain
+/// points are called out explicitly, and `alloc_probe` records what one cold decode allocates.
+#[test]
+#[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
+fn bench_real_decode() {
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    const RUNS: u32 = 5;
+    let images = walk_images(&root);
+    println!(
+        "[bench] library {} -- {} image files",
+        root.display(),
+        images.len()
+    );
+
+    // ---- Cover: the largest front cover, decoded full-res for a small tile -----------------
+    if let Some(cover) = images
+        .iter()
+        .filter(|p| is_cover(p))
+        .max_by_key(|p| file_len(p))
+    {
+        let bytes = std::fs::read(cover).unwrap_or_default();
+        println!(
+            "[bench] PAIN cover (full-res for a tile): {} ({:.1} MB on disk)",
+            cover.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+            bytes.len() as f64 / 1e6
+        );
+        bench_cold("cover decode full-res (image crate)", RUNS, || {
+            decode_image_rgba(&bytes).map(|(w, h, r)| (w, h, r.len()))
+        });
+        let (_, probe) = alloc_probe::measure(|| std::hint::black_box(decode_image_rgba(&bytes)));
+        println!(
+            "[bench] cover decode allocates {} ops, {:.1} MB",
+            probe.allocs,
+            probe.bytes as f64 / 1e6
+        );
+        if let Some((_, _, rgba)) = decode_image_rgba(&bytes) {
+            bench_warm_hit("cover", &Arc::from(rgba.into_boxed_slice()));
+        }
+    } else {
+        println!("[bench] no cover-named raster found; skipping cover tier");
+    }
+
+    // ---- Artist: the generated avatar (art-less artist) render + decode --------------------
+    {
+        let seed = 0x5EED_A17A_u64;
+        let png = soul_player_host::generated_cover::render_png(seed, 256);
+        println!(
+            "[bench] artist (generated avatar seed {seed:#x}): {:.1} KB png",
+            png.len() as f64 / 1e3
+        );
+        bench_cold("artist generated render+decode (256px)", RUNS, || {
+            let png = soul_player_host::generated_cover::render_png(seed, 256);
+            decode_image_rgba(&png).map(|(w, h, r)| (w, h, r.len()))
+        });
+    }
+
+    // ---- Scans: the largest JXL booklet, full-decoded then downscaled per tier -------------
+    if let Some(jxl) = images
+        .iter()
+        .filter(|p| is_jxl(p))
+        .max_by_key(|p| file_len(p))
+    {
+        let bytes = std::fs::read(jxl).unwrap_or_default();
+        match crate::scan_art::decode_jxl_rgba(&bytes) {
+            Ok((sw, sh, _)) => {
+                println!(
+                    "[bench] PAIN scan booklet (JXL, no reduced-res decode): {} -- {sw}x{sh} source, {:.1} MB on disk",
+                    jxl.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                    bytes.len() as f64 / 1e6
+                );
+                // The headline: jxl-oxide decodes the whole 4500x2700 image even for a 256px
+                // thumb (PR #505's reduced-res decode is unmerged), so this is the scan cost.
+                bench_cold("scan JXL decode-only (full source res)", RUNS, || {
+                    crate::scan_art::decode_jxl_rgba(&bytes)
+                        .ok()
+                        .map(|(w, h, r)| (w, h, r.len()))
+                });
+                bench_cold("scan-thumb (JXL full-decode + downscale 256)", RUNS, || {
+                    let (w, h, rgba) = crate::scan_art::decode_jxl_rgba(&bytes).ok()?;
+                    let (tw, th, t) = downscale_to(w, h, rgba, 256);
+                    Some((tw, th, t.len()))
+                });
+                bench_cold("scan-full (JXL full-decode + downscale 2048)", RUNS, || {
+                    let (w, h, rgba) = crate::scan_art::decode_jxl_rgba(&bytes).ok()?;
+                    let (fw, fh, f) = downscale_to(w, h, rgba, 2048);
+                    Some((fw, fh, f.len()))
+                });
+                let (_, probe) = alloc_probe::measure(|| {
+                    std::hint::black_box(crate::scan_art::decode_jxl_rgba(&bytes).ok())
+                });
+                println!(
+                    "[bench] scan JXL decode allocates {} ops, {:.1} MB",
+                    probe.allocs,
+                    probe.bytes as f64 / 1e6
+                );
+                if let Ok((w, h, rgba)) = crate::scan_art::decode_jxl_rgba(&bytes) {
+                    let (_, _, t) = downscale_to(w, h, rgba, 256);
+                    bench_warm_hit("scan-thumb", &Arc::from(t.into_boxed_slice()));
+                }
+            }
+            Err(e) => println!(
+                "[bench] largest JXL {} failed to decode: {e}",
+                jxl.display()
+            ),
+        }
+    } else {
+        println!("[bench] no JXL scan found; skipping scan tiers");
+    }
+}
+
+/// Decode throughput at a few worker-pool sizes: a batch of real JXL booklets decoded on
+/// 1/2/4/6 pure-CPU workers (no GPU), reporting wall time, images/sec and the speedup over
+/// single-thread. This is the parallel denominator Task 5's priority pool improves on.
+#[test]
+#[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
+fn bench_real_throughput() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let mut jxls: Vec<PathBuf> = walk_images(&root)
+        .into_iter()
+        .filter(|p| is_jxl(p))
+        .collect();
+    jxls.sort_by_key(|b| std::cmp::Reverse(file_len(b)));
+    jxls.truncate(12);
+    if jxls.is_empty() {
+        println!("[bench] no JXL scans found; skipping throughput");
+        return;
+    }
+    let batch: Vec<Arc<[u8]>> = jxls
+        .iter()
+        .filter_map(|p| {
+            std::fs::read(p)
+                .ok()
+                .map(|b| Arc::from(b.into_boxed_slice()))
+        })
+        .collect();
+    let total_mb: f64 = batch.iter().map(|b| b.len() as f64).sum::<f64>() / 1e6;
+    println!(
+        "[bench] throughput batch: {} JXL booklets, {total_mb:.1} MB total encoded",
+        batch.len()
+    );
+
+    let cores = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4);
+    let mut single_ms = 0.0_f64;
+    for &workers in &[1usize, 2, 4, 6] {
+        let next = AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let batch = &batch;
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= batch.len() {
+                            break;
+                        }
+                        let _ = std::hint::black_box(crate::scan_art::decode_jxl_rgba(&batch[i]));
+                    }
+                });
+            }
+        });
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if workers == 1 {
+            single_ms = ms;
+        }
+        println!(
+            "[bench] pool={workers} ({} cores avail): {ms:.0} ms total, {:.1} ms/img, {:.1} img/s, {:.2}x vs single",
+            cores,
+            ms / batch.len() as f64,
+            batch.len() as f64 / (ms / 1000.0),
+            if ms > 0.0 { single_ms / ms } else { 0.0 }
+        );
+    }
+}

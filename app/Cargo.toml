@@ -57,6 +57,14 @@ opt-level = 3
 # is realistic while testing. OS-call latency (WASAPI endpoint activation) is unaffected.
 [profile.dev.package.cpal]
 opt-level = 3
+# Image decode + GPU upload are pathological in an unoptimized dev build; opt these
+# so a debug run is representative enough to iterate on (release is still the bench target).
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.jxl-oxide]
+opt-level = 3
+[profile.dev.package.rune]
+opt-level = 3
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "07c369b13e8bd82c3f0a74164bd132965de88830", features = ["native-file-dialog"] }

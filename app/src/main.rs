@@ -1997,34 +1997,46 @@ pub(crate) fn toggle_missing_group(s: &mut State, i: usize) {
     s.missing.toggle_group(i);
 }
 
-/// Open a "Forget…" confirmation over the current selection.
+/// Open a "Forget…" confirmation over the current selection (clearing any stale
+/// relink error so it does not linger behind the confirmation).
 pub(crate) fn ask_forget_missing_selected(s: &mut State) {
+    s.missing_error = None;
     s.missing.ask_forget_selected();
 }
 
 /// Open a "Forget…" confirmation over every row in group `i`.
 pub(crate) fn ask_forget_missing_group(s: &mut State, i: usize) {
+    s.missing_error = None;
     s.missing.ask_forget_group(i);
 }
 
 /// Dismiss the pending "Forget…" confirmation without forgetting anything.
 pub(crate) fn cancel_forget_missing(s: &mut State) {
+    s.missing_error = None;
     s.missing.cancel_confirm();
 }
 
 /// Confirm the pending "Forget…": purge exactly the confirmed ghosts, one call
 /// per source root (nothing else is ever touched), then refresh the model so the
-/// rows leave the list. Purge is a cache edit plus a durable identity write (no
-/// rescan), so it runs inline.
+/// forgotten rows leave the list. Purge is a cache edit plus a durable identity
+/// write (no rescan), so it runs inline. A root whose purge could not be
+/// persisted is rolled back by the host and surfaced as a localized message, so a
+/// confirmed Forget never silently reappears next scan: its row stays (the refresh
+/// below reads the rolled-back cache) alongside the error.
 pub(crate) fn confirm_forget_missing(s: &mut State) {
     let Some(by_root) = s.missing.take_confirm() else {
         return;
     };
+    let mut failure: Option<soul_player_host::RelinkFailure> = None;
     for (root, uids) in by_root {
-        s.host.purge_ghosts(&root, &uids);
+        if let Err(e) = s.host.purge_ghosts(&root, &uids) {
+            failure = Some(e);
+        }
     }
     let ghosts = s.host.ghosts();
     s.missing.set_ghosts(ghosts);
+    s.missing_error =
+        failure.map(|f| crate::missing::MissingFilesModel::relink_failure_message(&f));
 }
 
 /// Relink missing ghost `uid` in `root` to the file the user picked at `path`.
@@ -4193,8 +4205,21 @@ fn organize_cross_root_rekey(
     for (from, to, src_root) in rekeys {
         s.playlists.rekey(from, to);
         // Auto-purge EXACTLY the ghost this move left in A (its uid now lives under
-        // B). Nothing else in A is ever auto-purged.
-        let purged = s.host.purge_ghosts(&src_root, &[from.uid]);
+        // B). Nothing else in A is ever auto-purged. Best-effort: a failed persist
+        // just re-applies the purge on the next scan (the move's own rescan already
+        // ran), so log and carry on rather than surface it to the user.
+        let purged = s
+            .host
+            .purge_ghosts(&src_root, &[from.uid])
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    ?src_root,
+                    ghost_uid = from.uid,
+                    error = ?e,
+                    "cross-root auto-purge could not persist; it re-applies next scan"
+                );
+                0
+            });
         tracing::info!(
             ?src_root,
             ghost_uid = from.uid,

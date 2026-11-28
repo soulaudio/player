@@ -278,8 +278,14 @@ pub enum RelinkFailure {
     UnknownRoot(PathBuf),
     /// The relink was applied in memory but its identity could not be persisted
     /// durably, so it was rolled back (the on-disk state is unchanged); carries
-    /// the I/O error text.
+    /// the I/O error text. [`purge_ghosts`](PlayerHandle::purge_ghosts) reuses it
+    /// for the same rollback contract.
     NotSaved(String),
+    /// The relink was durably persisted, but the follow-up rebake could not
+    /// republish the library, so the file is not yet live in the open library
+    /// (the next rescan will publish it); carries the error text. The on-disk
+    /// relink stands, it is only the in-memory view that is stale.
+    NotPublished(String),
 }
 
 impl From<RelinkError> for RelinkFailure {
@@ -2699,31 +2705,40 @@ impl PlayerHandle {
     }
 
     /// Forget specific ghosts (vanished tracks) in `root`'s scan cache for good,
-    /// returning how many were dropped. The organizer calls this after a
-    /// cross-root move to auto-purge **exactly** the source-root ghosts left by the
-    /// files it moved away (their uid now lives under the destination); no other
-    /// ghost is ever touched. Purges the warm in-memory cache and persists the
-    /// shrunken identity durably so the purge survives a restart (the published
-    /// bake still carries the ghost until the next rescan re-bakes `root` from the
-    /// purged prior, which no view ever shows). A `root` with no cache, or no
-    /// matching ghost, is a no-op returning 0.
-    pub fn purge_ghosts(&self, root: &Path, uids: &[u32]) -> usize {
+    /// returning how many were dropped. The Missing files view calls it when the
+    /// user confirms "Forget…"; the organizer calls it after a cross-root move to
+    /// auto-purge **exactly** the source-root ghosts left by the files it moved
+    /// away (their uid now lives under the destination); no other ghost is ever
+    /// touched. Purges the warm in-memory cache, then persists the shrunken
+    /// identity **durably** under the same discipline as
+    /// [`relink_ghost`](Self::relink_ghost): a failed write rolls the cache back to
+    /// the pre-purge clone and returns [`RelinkFailure::NotSaved`], so a user who
+    /// confirmed a Forget never sees the row silently reappear next scan with no
+    /// signal. A `root` with no cache, or no matching ghost, is `Ok(0)`.
+    ///
+    /// # Errors
+    /// [`RelinkFailure::NotSaved`] when the shrunken identity cannot be persisted
+    /// (the purge is rolled back; the on-disk state is unchanged).
+    pub fn purge_ghosts(&self, root: &Path, uids: &[u32]) -> Result<usize, RelinkFailure> {
         if uids.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        let (purged, identity) = {
+        let (purged, identity, rollback) = {
             let mut caches = self.inner.caches.lock().expect("caches mutex");
             let Some(cache) = caches.get_mut(root) else {
-                return 0;
+                return Ok(0);
             };
+            let rollback = cache.clone();
             let purged = soul_player_backend::purge_ghosts(cache, uids);
             if purged == 0 {
-                return 0;
+                return Ok(0);
             }
-            (purged, cache.identity().clone())
+            (purged, cache.identity().clone(), rollback)
         };
-        // Make the purge durable: the ghosts live in the Identity, so persist the
-        // shrunken one (best-effort; a failed write just re-purges next launch).
+        // Persist the shrunken identity before the purge is considered done. On
+        // failure, restore the pre-purge cache so the forgotten ghosts come back
+        // (in memory and on disk alike) and report it, rather than let a confirmed
+        // Forget quietly undo itself on the next scan.
         let persister = self
             .inner
             .persister
@@ -2731,9 +2746,14 @@ impl PlayerHandle {
             .expect("persister mutex")
             .clone();
         if let Err(e) = persister.persist_identity(root, &identity) {
-            tracing::warn!(?root, error = %e, "could not persist a ghost purge; it re-applies next scan");
+            self.inner
+                .caches
+                .lock()
+                .expect("caches mutex")
+                .insert(root.to_path_buf(), rollback);
+            return Err(RelinkFailure::NotSaved(e.to_string()));
         }
-        purged
+        Ok(purged)
     }
 
     /// Every vanished track across all scanned sources, as [`GhostView`]s (the
@@ -2849,15 +2869,27 @@ impl PlayerHandle {
         // live under the ghost's uid. No tags are re-read: nothing on disk changed.
         let mut one = std::collections::HashSet::new();
         one.insert(root.to_path_buf());
-        match self.rescan_scoped(&one) {
-            Ok(report) => self.broadcast_watch(report.update),
-            Err(e) => tracing::warn!(
-                ?root,
-                error = %e,
-                "relink persisted but its rebake failed; the next rescan will publish it"
-            ),
+        if let Ok(report) = self.rescan_scoped(&one) {
+            self.broadcast_watch(report.update);
         }
-        Ok(outcome)
+        // Confirm the republish actually took. A scan error OR a persist-held-back
+        // root (`rescan_scoped` returns `Ok` even then) would leave the open library
+        // on the pre-relink bake, so the file would not resolve to the ghost's uid.
+        // The relink is already durable, so this is `NotPublished` (the next rescan
+        // publishes it), not a lost edit; the head tells the user a rescan is
+        // needed rather than claim the track is playable now.
+        if self.persistent_ref_of_path(path).map(|r| r.uid) == Some(uid) {
+            Ok(outcome)
+        } else {
+            tracing::warn!(
+                ?root,
+                uid,
+                "relink persisted but the library could not be republished; a rescan will publish it"
+            );
+            Err(RelinkFailure::NotPublished(
+                "the library could not be republished".to_string(),
+            ))
+        }
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
@@ -5809,6 +5841,27 @@ mod tests {
         fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
     }
 
+    /// A [`ScanStatePersister`] that fails from the `fail_from`-th call onward
+    /// (counting every `persist_identity`), so a test can let setup scans and one
+    /// specific later write succeed and fail the very next one. Unlike the real
+    /// `FileScanState` it does not skip an unchanged write, so the relink rebake's
+    /// re-persist is a real, countable call.
+    struct CountingPersister {
+        calls: Arc<AtomicUsize>,
+        fail_from: Arc<AtomicUsize>,
+    }
+    impl ScanStatePersister for CountingPersister {
+        fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n >= self.fail_from.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("disk full (test)"))
+            } else {
+                Ok(())
+            }
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+    }
+
     #[test]
     fn ghosts_lists_vanished_tracks_with_their_root_and_snapshot() {
         let dir = tempfile::Builder::new()
@@ -6030,9 +6083,119 @@ mod tests {
         h.set_sources(&[(root.clone(), true)]).unwrap(); // both ghost
         assert_eq!(h.ghosts().len(), 2, "both deleted tracks are ghosts");
 
-        let purged = h.purge_ghosts(&root, &[g1]);
+        let purged = h.purge_ghosts(&root, &[g1]).expect("purge persists");
         assert_eq!(purged, 1, "exactly the selected ghost is forgotten");
         let remaining: Vec<u32> = h.ghosts().iter().map(|g| g.uid).collect();
         assert_eq!(remaining, vec![g2], "only the unselected ghost remains");
+    }
+
+    #[test]
+    fn purge_ghosts_rolls_back_and_reports_when_the_identity_is_not_saved() {
+        let dir = tempfile::Builder::new()
+            .prefix("purge_notsaved")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let fail = Arc::new(AtomicBool::new(false));
+        let h = PlayerHandle::offline().with_persister(Arc::new(TogglePersister {
+            fail: Arc::clone(&fail),
+        }));
+        // Setup (persister succeeds): one track, deleted, so it ghosts.
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone uid")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        assert_eq!(h.ghosts().len(), 1, "the deleted track is a ghost");
+
+        // Now the identity write fails: the purge must roll back and report it.
+        fail.store(true, Ordering::SeqCst);
+        let err = h
+            .purge_ghosts(&root, &[gone_uid])
+            .expect_err("a failed persist is reported, not applied");
+        assert!(
+            matches!(err, RelinkFailure::NotSaved(_)),
+            "a purge persist failure maps to NotSaved, got {err:?}"
+        );
+        assert!(
+            h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "the ghost is restored (cache rolled back) after a failed save, not silently forgotten"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_reports_not_published_when_the_rebake_cannot_persist() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_notpub")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        // Succeeds for every setup scan and the relink's own (explicit) persist, then
+        // fails from the next call on, so the rebake's re-persist holds the root back
+        // (the library is never republished with the relink).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let h = PlayerHandle::offline().with_persister(Arc::new(CountingPersister {
+            calls: Arc::clone(&calls),
+            fail_from: Arc::clone(&fail_from),
+        }));
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone uid")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        std::fs::write(root.join("found.wav"), wav(32_000, 70_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let found_fresh = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found uid");
+
+        // Let the explicit relink persist (the NEXT call) succeed, but fail the
+        // rebake's re-persist (the one after it).
+        let next = calls.load(Ordering::SeqCst);
+        fail_from.store(next + 1, Ordering::SeqCst);
+        let err = h
+            .relink_ghost(&root, gone_uid, &root.join("found.wav"))
+            .expect_err("a rebake that cannot republish is reported");
+        assert!(
+            matches!(err, RelinkFailure::NotPublished(_)),
+            "a failed republish maps to NotPublished, got {err:?}"
+        );
+        // The open library still shows the pre-relink identity (not republished).
+        assert_eq!(
+            h.persistent_ref_of_path(&root.join("found.wav"))
+                .expect("found.wav still live")
+                .uid,
+            found_fresh.uid,
+            "the library was not republished, so the file keeps its old uid"
+        );
+    }
+
+    #[test]
+    fn relink_failure_maps_core_relink_errors() {
+        // The exact conversion `relink_ghost` performs via `?`. `UidInUse` cannot be
+        // produced through the public scan/relink flow (relink consumes the ghost and
+        // uids stay unique; core's own test crafts the private identity directly), so
+        // its wiring is verified here on the conversion the host relies on.
+        let p = PathBuf::from("/music/x.flac");
+        assert_eq!(
+            RelinkFailure::from(RelinkError::UnknownGhost(7)),
+            RelinkFailure::UnknownGhost(7)
+        );
+        assert_eq!(
+            RelinkFailure::from(RelinkError::UnknownPath(p.clone())),
+            RelinkFailure::UnknownPath(p.clone())
+        );
+        assert_eq!(
+            RelinkFailure::from(RelinkError::UidInUse(p.clone())),
+            RelinkFailure::UidInUse(p)
+        );
     }
 }

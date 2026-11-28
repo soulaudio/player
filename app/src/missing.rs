@@ -239,6 +239,7 @@ impl MissingFilesModel {
             RelinkFailure::OutsideRoot(_) => "settings.missingFiles.errorOutside",
             RelinkFailure::UnknownRoot(_) => "settings.missingFiles.errorNoSource",
             RelinkFailure::NotSaved(_) => "settings.missingFiles.errorNotSaved",
+            RelinkFailure::NotPublished(_) => "settings.missingFiles.errorNotPublished",
         };
         t!(key).to_string()
     }
@@ -439,6 +440,20 @@ mod tests {
             MissingFilesModel::relink_failure_message(&RelinkFailure::NotSaved("disk full".into())),
             "That change could not be saved, so it was undone"
         );
+        // UidInUse (which the public flow cannot produce, so its wiring is only
+        // exercisable here) maps to its own localized message, not a fallback.
+        assert_eq!(
+            MissingFilesModel::relink_failure_message(&RelinkFailure::UidInUse(PathBuf::from(
+                "/music/other.flac"
+            ))),
+            "Another track already uses that file"
+        );
+        assert_eq!(
+            MissingFilesModel::relink_failure_message(&RelinkFailure::NotPublished(
+                "rebake failed".into()
+            )),
+            "Saved, but a rescan is needed before it shows"
+        );
         // Every variant maps to a non-empty message (no panic, no blank).
         for f in [
             RelinkFailure::UnknownGhost(1),
@@ -447,6 +462,7 @@ mod tests {
             RelinkFailure::OutsideRoot(PathBuf::from("z")),
             RelinkFailure::UnknownRoot(PathBuf::from("w")),
             RelinkFailure::NotSaved("e".into()),
+            RelinkFailure::NotPublished("e".into()),
         ] {
             assert!(!MissingFilesModel::relink_failure_message(&f).is_empty());
         }

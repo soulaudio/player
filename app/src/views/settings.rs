@@ -4977,7 +4977,9 @@ fn missing_group(s: &State, i: usize, g: &MissingGroup, p: &Palette) -> El {
                 .child(missing_check(
                     format!("missing-group-check-{i}"),
                     s.missing.group_all_selected(i),
-                    t!("settings.missingFiles.forgetSelected").to_string(),
+                    // The box toggles selection; its label says so (not "Forget"),
+                    // so a screen reader does not announce a delete action.
+                    t!("settings.missingFiles.selectAllIn", album => album.clone()).to_string(),
                     p,
                     move |s: &mut State| toggle_missing_group(s, i),
                 ))

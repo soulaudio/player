@@ -1081,6 +1081,20 @@ settings.missingFiles.errorNotSaved:
   zh: '该更改无法保存，已撤销'
   cs: 'Tuto změnu nelze uložit, proto byla vrácena zpět'
   ja: 'その変更は保存できなかったため、取り消されました'
+settings.missingFiles.errorNotPublished:
+  en: 'Saved, but a rescan is needed before it shows'
+  de: 'Gespeichert, aber ein erneuter Scan ist nötig, bevor es erscheint'
+  es: 'Guardado, pero se necesita volver a escanear para que aparezca'
+  zh: '已保存，但需要重新扫描后才会显示'
+  cs: 'Uloženo, ale než se zobrazí, je potřeba nové prohledání'
+  ja: '保存しましたが、表示するには再スキャンが必要です'
+settings.missingFiles.selectAllIn:
+  en: 'Select all in %{album}'
+  de: 'Alle in %{album} auswählen'
+  es: 'Seleccionar todo en %{album}'
+  zh: '选择 %{album} 中的全部'
+  cs: 'Vybrat vše v %{album}'
+  ja: '%{album} 内のすべてを選択'
 settings.missingFiles.relinked:
   en: 'Reconnected to the located file'
   de: 'Mit der gefundenen Datei verbunden'

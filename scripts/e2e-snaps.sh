@@ -30,9 +30,12 @@ data_native="$(cygpath -w "$data" 2>/dev/null || echo "$data")"
 scans_data="$root/app/testdata/lib"
 scans_data_native="$(cygpath -w "$scans_data" 2>/dev/null || echo "$scans_data")"
 
-snap() { # snap <name> <scene|-> <theme> [folder_native]
-  local name="$1" scene="$2" theme="$3" folder="${4:-$data_native}"
-  local args=(--snap "$out/$name.png" --size 1100x720 --scale 2 --theme "$theme")
+snap() { # snap <name> <scene|-> <theme> [folder_native] [size] [extra flags...]
+  local name="$1" scene="$2" theme="$3"
+  local folder="${4:-$data_native}" size="${5:-1100x720}"
+  local extra=()
+  [ "$#" -gt 5 ] && extra=("${@:6}")
+  local args=(--snap "$out/$name.png" --size "$size" --scale 2 --theme "$theme" "${extra[@]}")
   [ "$scene" != "-" ] && args+=(--scene "$scene")
   SOUL_PLAYER_FOLDER="$folder" SOUL_PLAYER_NO_UPDATE=1 "$exe" "${args[@]}" >/dev/null 2>&1
   echo "  $out/$name.png"
@@ -44,5 +47,10 @@ snap library-light -           light
 snap settings      settings    dark
 snap search        search      dark
 snap no-match      no-match    dark
-snap album-scans   album-scans dark "$scans_data_native"
+# `--frames 2` renders two frames before the snap so the cached thumbnails upload and
+# the measured content-pane width settles (one frame leaves muted placeholders). The
+# NARROW snap is a desktop-but-narrow 800px (above the 640 mobile breakpoint), so the
+# grid's own flex-wrap reflow to fewer columns is visible -- not the mobile nav menu.
+snap album-scans        album-scans dark "$scans_data_native" 1100x720 --frames 2
+snap album-scans-narrow album-scans dark "$scans_data_native" 800x720  --frames 2
 echo "Done. Open the PNGs to inspect the rendered UI."

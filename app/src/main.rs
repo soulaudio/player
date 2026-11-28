@@ -6130,6 +6130,16 @@ fn scene_album_scans(s: &mut State) {
             album: Some(a),
         });
         if let Some(model) = s.scan_model(&a) {
+            // Wire the texture cache BEFORE prewarming: a `--scene` runs in `into_parts`
+            // BEFORE `runtime_for` calls `setup_art`, so without this the cache is unwired
+            // and `ScanArtCache::finish` drops every decode, leaving the snapshot on muted
+            // placeholders. A no-op waker is enough headless; the later `setup_art` re-wire
+            // only swaps the `ImageCache`, and the already-decoded `Image` handles survive it.
+            s.scan_art.wire(std::sync::Arc::new(|| {}));
+            // Seed the render-only grid's pane width to the snapshot `--size` (1100), so the
+            // first laid-out frame already sizes the cells for the captured width; the second
+            // frame's measured content width then confirms it.
+            s.content_pane_w_px.set(1100.0);
             let host = s.host.clone();
             for it in &model.items {
                 if let Some(img) =
@@ -19476,9 +19486,10 @@ mod tests {
 
         let host = PlayerHandle::offline();
         let root = e2e_lib_dir("scans_multi_disc");
-        // One album folder; the scans carry a `Disc N - ` filename prefix, so the indexer
-        // reads disc 1 / disc 2 from the name (and the role from the rest). Keeping the
-        // tracks single-disc avoids the tracklist's own disc headers muddying the assertion.
+        // One album folder. A root-level `front.jpg` is a WHOLE-ALBUM scan (disc 0); the rest
+        // carry a `Disc N - ` filename prefix, so the indexer reads disc 1 / disc 2 from the
+        // name (and the role from the rest). Keeping the tracks single-disc avoids the
+        // tracklist's own disc headers muddying the assertion.
         test_fixtures::put(
             &root,
             "Album/01.flac",
@@ -19488,6 +19499,12 @@ mod tests {
                 "TITLE=T1",
                 "TRACKNUMBER=1",
             ]),
+        );
+        // Disc 0: a whole-album scan with no disc prefix (exercises the `disc == 0` caption).
+        test_fixtures::put(
+            &root,
+            "Album/front.jpg",
+            &scan_fixture_raster(60, 60, [180, 120, 60], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
@@ -19518,7 +19535,8 @@ mod tests {
             .find_map(|t| t.album_ref)
             .expect("the staged album has a durable ref");
 
-        // The model spans two discs (so the section takes its multi-disc branch).
+        // The model spans the whole album plus two discs (so the section takes its multi-disc
+        // branch), and `group_by_disc` splits it 1 / 2 / 2 across discs 0 / 1 / 2.
         let model = s.scan_model(&album).expect("the album has image scans");
         assert!(
             model.multi_disc,
@@ -19526,20 +19544,19 @@ mod tests {
         );
         assert_eq!(
             model.items.len(),
-            4,
-            "four image scans across the two discs"
+            5,
+            "five image scans: one whole-album plus two per disc"
         );
         let disc_of: std::collections::HashMap<u32, u8> =
             model.items.iter().map(|i| (i.index, i.disc)).collect();
+        let groups = crate::scans::group_by_disc(&model);
         assert_eq!(
-            disc_of.values().filter(|&&d| d == 1).count(),
-            2,
-            "two scans on disc 1"
-        );
-        assert_eq!(
-            disc_of.values().filter(|&&d| d == 2).count(),
-            2,
-            "two scans on disc 2"
+            groups
+                .iter()
+                .map(|(d, items)| (*d, items.len()))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (1, 2), (2, 2)],
+            "group_by_disc splits whole-album (0) then disc 1 then disc 2"
         );
 
         // Pre-warm the thumbs (headless inline decode + Image::wait, the §Gaps note).
@@ -19577,20 +19594,35 @@ mod tests {
             "the Scans section renders"
         );
 
-        // The two disc captions render, in disc order (Disc 1 above Disc 2). Keyed, so they
-        // are addressed unambiguously, not confused with the tracklist's own disc headers.
-        let caption_y = |disc: u8| {
+        // Every disc group's caption renders, keyed so it is addressed unambiguously (never
+        // confused with the tracklist's own disc headers), each with its EXPECTED text: the
+        // whole-album group counts through the plural family ("1 scan"), every real disc names
+        // itself ("Disc 1" / "Disc 2"). They stack in disc order (0 above 1 above 2).
+        let caption = |disc: u8| {
+            let key = format!("scans-disc-{disc}");
             rt.elements()
                 .iter()
-                .find(|e| e.key.as_deref() == Some(&format!("scans-disc-{disc}")))
-                .map(|e| e.rect[1])
+                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                .map(|e| (e.rect[1], e.text.as_deref().unwrap_or("").to_owned()))
         };
-        let d1 = caption_y(1).expect("the Disc 1 scans caption renders");
-        let d2 = caption_y(2).expect("the Disc 2 scans caption renders");
-        assert!(d1 < d2, "Disc 1 caption is above Disc 2 (d1={d1}, d2={d2})");
+        let (d0, t0) = caption(0).expect("the whole-album scans caption renders");
+        let (d1, t1) = caption(1).expect("the Disc 1 scans caption renders");
+        let (d2, t2) = caption(2).expect("the Disc 2 scans caption renders");
+        assert_eq!(
+            t0.as_str(),
+            crate::plural::tn("album.scans", 1).as_str(),
+            "the whole-album caption counts through the plural family"
+        );
+        assert_eq!(t1.as_str(), "Disc 1", "the disc-1 caption names its disc");
+        assert_eq!(t2.as_str(), "Disc 2", "the disc-2 caption names its disc");
+        assert!(
+            d0 < d1 && d1 < d2,
+            "captions stack in disc order (d0={d0}, d1={d1}, d2={d2})"
+        );
 
-        // Each disc's cells sit under its caption: every disc-1 cell between the captions,
-        // every disc-2 cell below the Disc 2 caption.
+        // Each disc's cells sit under its own caption and above the next group: the whole-album
+        // cell between captions 0 and 1, disc-1 cells between 1 and 2, disc-2 cells below 2.
+        // That is exactly `group_by_disc`'s split, rendered as separate flows.
         let cells: Vec<(f32, u8)> = rt
             .elements()
             .iter()
@@ -19599,9 +19631,13 @@ mod tests {
                 Some((e.rect[1], disc_of[&idx]))
             })
             .collect();
-        assert_eq!(cells.len(), 4, "every scan drew a cell");
+        assert_eq!(cells.len(), 5, "every scan drew a cell");
         for (y, disc) in &cells {
             match disc {
+                0 => assert!(
+                    *y > d0 && *y < d1,
+                    "the whole-album cell sits under caption 0 (y={y}, d0={d0}, d1={d1})"
+                ),
                 1 => assert!(
                     *y > d1 && *y < d2,
                     "a disc-1 cell sits under the Disc 1 caption (y={y}, d1={d1}, d2={d2})"
@@ -19610,9 +19646,115 @@ mod tests {
                     *y > d2,
                     "a disc-2 cell sits under the Disc 2 caption (y={y}, d2={d2})"
                 ),
-                _ => unreachable!("the fixture only has discs 1 and 2"),
+                _ => unreachable!("the fixture only has discs 0, 1 and 2"),
             }
         }
+    }
+
+    /// The scans grid REFLOWS: rendered at a narrow (but still desktop) window it packs
+    /// FEWER cells per row than at a wide one. Both widths render the SAME grid on the SAME
+    /// album page (not two different pages), so the column delta is the flow's own flex-wrap,
+    /// counted from the cells that share the top row's y.
+    #[test]
+    fn scans_grid_reflows_to_fewer_columns_at_a_narrower_width() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_reflow");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        // Enough scans that even the wide row is full (so the count is the column count, not
+        // just the scan count): a front, a back, and ten booklets = twelve single-disc scans.
+        test_fixtures::put(
+            &root,
+            "Album/front.jpg",
+            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/back.jpg",
+            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+        );
+        for i in 1..=10 {
+            test_fixtures::put(
+                &root,
+                &format!("Album/booklet ({i}).png"),
+                &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+            );
+        }
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        // The cells sharing the top row's y, at one desktop window width.
+        let top_row_cells = |window_w: f32| -> usize {
+            let mut s = State::new(host.clone());
+            let album = s
+                .library
+                .iter()
+                .find_map(|t| t.album_ref)
+                .expect("the staged album has a durable ref");
+            assert!(
+                !s.scan_model(&album)
+                    .expect("the album has image scans")
+                    .multi_disc,
+                "the reflow fixture is single-disc (one flow, no per-disc split)"
+            );
+            s.scan_art.wire(std::sync::Arc::new(|| {}));
+            s.open_album = Some(AlbumRef {
+                key: 0,
+                name: "A".into(),
+                album: Some(album),
+            });
+            s.route = Route::Album;
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(s, view, (window_w, 1600.0), env);
+            rt.set_live_waker(std::sync::Arc::new(|| {}));
+            rt.frame(0.0);
+            rt.frame(0.0); // the second frame reads back the measured content-pane width
+            let rects: Vec<[f32; 4]> = rt
+                .elements()
+                .iter()
+                .filter_map(|e| {
+                    e.key
+                        .as_deref()?
+                        .strip_prefix("scan-")?
+                        .parse::<u32>()
+                        .ok()?;
+                    Some(e.rect)
+                })
+                .collect();
+            assert!(!rects.is_empty(), "the grid drew cells at width {window_w}");
+            let top = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+            rects.iter().filter(|r| (r[1] - top).abs() < 1.0).count()
+        };
+
+        // Both widths stay above MOBILE_BREAKPOINT (640), so each renders the desktop grid,
+        // not the mobile nav menu: a true like-for-like reflow comparison.
+        let wide = top_row_cells(1600.0);
+        let narrow = top_row_cells(700.0);
+        assert!(
+            wide >= 2,
+            "a wide window packs several columns (got {wide})"
+        );
+        assert!(
+            narrow >= 1,
+            "a narrow window still packs at least one (got {narrow})"
+        );
+        assert!(
+            narrow < wide,
+            "the grid reflows to FEWER columns as it narrows (wide={wide}, narrow={narrow})"
+        );
     }
 
     /// Build a track with (or without) a loudness reading `(dr, integrated_lufs)`, for the

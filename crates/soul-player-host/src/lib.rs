@@ -4802,6 +4802,91 @@ mod tests {
         );
     }
 
+    /// Whether the active hold's dirty set holds `root`.
+    fn hold_dirty_has(h: &PlayerHandle, root: &Path) -> bool {
+        h.inner
+            .rescan_hold
+            .lock()
+            .expect("rescan_hold mutex")
+            .as_ref()
+            .is_some_and(|s| s.dirty.contains(root))
+    }
+
+    /// Whether the active hold's dirty set is empty.
+    fn hold_dirty_empty(h: &PlayerHandle) -> bool {
+        h.inner
+            .rescan_hold
+            .lock()
+            .expect("rescan_hold mutex")
+            .as_ref()
+            .is_some_and(|s| s.dirty.is_empty())
+    }
+
+    /// The core guarantee of [`PlayerHandle::hold_rescans`]: while held, a
+    /// watcher-triggered rescan is DEFERRED (recorded as dirty, not run), and the
+    /// guard's drop reconciles the deferred roots in exactly ONE scoped rescan,
+    /// unless a committed rescan already cleared them (then the drop is a no-op).
+    #[test]
+    fn hold_rescans_defers_watcher_rescans_and_reconciles_once_on_drop() {
+        let dir = folder_with("hold_rescans", &["a.wav"]);
+        let root = dir.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+
+        // Count the background-rescan broadcasts the drop fans out (as the watcher
+        // would), so "exactly one scoped rescan on drop" is observable.
+        let broadcasts = Arc::new(AtomicUsize::new(0));
+        {
+            let b = Arc::clone(&broadcasts);
+            h.on_watch_update(move |_up| {
+                b.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let affected: std::collections::HashSet<PathBuf> = std::iter::once(root.clone()).collect();
+
+        // A hold is up: a watcher event is deferred (recorded dirty), not rescanned.
+        {
+            let _hold = h.hold_rescans(std::slice::from_ref(&root));
+            assert!(
+                h.defer_watch_if_held(&affected),
+                "a watcher rescan is deferred while held"
+            );
+            assert!(
+                hold_dirty_has(&h, &root),
+                "the deferred root is recorded as dirty"
+            );
+            assert_eq!(
+                broadcasts.load(Ordering::SeqCst),
+                0,
+                "nothing is rescanned or broadcast while held"
+            );
+        } // drop reconciles
+        assert_eq!(
+            broadcasts.load(Ordering::SeqCst),
+            1,
+            "the guard's drop runs exactly one scoped rescan for the deferred root"
+        );
+
+        // A committed rescan WHILE held clears the dirty set, so the drop is a no-op
+        // (the organizer's own add_folder reconcile takes this path).
+        let before = broadcasts.load(Ordering::SeqCst);
+        {
+            let _hold = h.hold_rescans(std::slice::from_ref(&root));
+            assert!(h.defer_watch_if_held(&affected));
+            assert!(hold_dirty_has(&h, &root), "deferred before the commit");
+            h.rescan_sources().unwrap(); // a committed rescan_build clears dirty
+            assert!(
+                hold_dirty_empty(&h),
+                "a committed rescan clears the hold's dirty set"
+            );
+        } // drop sees nothing dirty
+        assert_eq!(
+            broadcasts.load(Ordering::SeqCst),
+            before,
+            "with the dirty set cleared, the drop runs no redundant second rescan"
+        );
+    }
+
     #[test]
     fn a_failing_persister_keeps_old_bytes_and_leaves_the_journal() {
         let a = folder_with("persist_fail", &["a.wav"]);

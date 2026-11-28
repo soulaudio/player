@@ -3902,36 +3902,95 @@ fn move_key(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// `p` relative to `root` (only when `p` is under `root`), `/`-separated and in the
-/// on-disk case, the form the move journal records. `None` when `p` is not under
-/// `root` (so a cross-root pair is never journaled).
+/// `p` relative to `root` (only when `p` is strictly under `root`), `/`-separated
+/// and in the on-disk case, the form the move journal records. `None` when `p` is
+/// not under `root` (so a cross-root pair is never journaled). Matches components
+/// case-insensitively on Windows, like the host's `same_root`, so a configured
+/// root whose stored case differs from the on-disk case still strips.
 fn rel_under(root: &std::path::Path, p: &std::path::Path) -> Option<String> {
-    let rel = p.strip_prefix(root).ok()?;
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("/"))
+    let mut rc = root.components();
+    let mut pc = p.components();
+    loop {
+        match rc.next() {
+            // `root` fully matched: the remaining `p` components are the relative
+            // path (kept in `p`'s on-disk case, which the journal records).
+            None => {
+                let parts: Vec<String> = pc
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                return (!parts.is_empty()).then(|| parts.join("/"));
+            }
+            Some(r) => {
+                let pcomp = pc.next()?; // `p` shorter than `root` -> not under it
+                if !components_match(pcomp.as_os_str(), r.as_os_str()) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Whether two path components are the same, case-insensitively on Windows (the
+/// case-insensitive filesystem), case-sensitively elsewhere. Mirrors the host's
+/// `same_root` / `path_under` so the app attributes paths to roots the same way
+/// the watcher and scanner do.
+fn components_match(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Whether `p` is within `root` (equal to, or under, it), matched component-wise
+/// and case-insensitively on Windows. `None`-free sibling of [`rel_under`] for a
+/// pure containment test.
+fn path_within(p: &std::path::Path, root: &std::path::Path) -> bool {
+    let mut rc = root.components();
+    let mut pc = p.components();
+    loop {
+        match rc.next() {
+            None => return true, // every `root` component matched
+            Some(r) => match pc.next() {
+                None => return false, // `p` shorter than `root`
+                Some(x) if components_match(x.as_os_str(), r.as_os_str()) => {}
+                Some(_) => return false,
+            },
+        }
+    }
 }
 
 /// The configured root that contains `p` (the longest matching one, so a nested
-/// root wins), or `None` if `p` is under none.
+/// root wins), or `None` if `p` is under none. Case-insensitive on Windows.
 fn containing_root<'a>(roots: &'a [PathBuf], p: &std::path::Path) -> Option<&'a PathBuf> {
     roots
         .iter()
-        .filter(|r| p.starts_with(r))
+        .filter(|r| path_within(p, r))
         .max_by_key(|r| r.components().count())
 }
 
-/// Each moved audio track's stable source identity (`TrackRef` + `AlbumUidRef`),
-/// keyed by its source path, captured while the source files are still in the
-/// library. Only MOVE entries that resolve to a live library track (i.e. under a
-/// configured local root) are captured; a fresh import from an unconfigured folder
-/// has no prior identity to carry, so it is simply absent.
+/// Whether a move from `src` to `dst` stays within a single configured root, i.e.
+/// SOME configured root contains BOTH ends. Such a move kept its uid via the move
+/// journal, so it is never cross-root re-keyed. Framed as "a common containing
+/// root exists" (not "the most-specific root of each end is equal") so a
+/// destination nested inside a source root, e.g. a managed-library folder picked
+/// inside an already-configured source, is correctly treated as in-root rather
+/// than misclassified as cross-root by the more-specific nested root.
+fn move_is_in_root(roots: &[PathBuf], src: &std::path::Path, dst: &std::path::Path) -> bool {
+    roots
+        .iter()
+        .any(|r| path_within(src, r) && path_within(dst, r))
+}
+
+/// Each moved audio track's stable source `TrackRef`, keyed by its source path,
+/// captured while the source files are still in the library. Only MOVE entries
+/// that resolve to a live library track (i.e. under a configured local root) are
+/// captured; a fresh import from an unconfigured folder has no prior identity to
+/// carry, so it is simply absent.
 fn organize_move_refs(
     s: &State,
     plan: &organize::OrganizePlan,
-) -> std::collections::HashMap<String, (soul_player_host::TrackRef, AlbumUidRef)> {
+) -> std::collections::HashMap<String, soul_player_host::TrackRef> {
     let moving: Vec<&organize::PlanEntry> = plan
         .entries
         .iter()
@@ -3943,19 +4002,12 @@ fn organize_move_refs(
     let locs: Vec<soul_player_host::TrackLocator> =
         moving.iter().map(|e| local_locator(&e.src)).collect();
     let ids = s.host.resolve_locators(&locs);
-    let album_ref_of: std::collections::HashMap<u32, AlbumUidRef> = s
-        .library
-        .iter()
-        .filter_map(|v| Some((v.id, v.album_ref?)))
-        .collect();
     moving
         .iter()
         .zip(ids)
         .filter_map(|(e, id)| {
-            let id = id?;
-            let tref = s.host.persistent_ref(id)?;
-            let aref = album_ref_of.get(&id).copied()?;
-            Some((move_key(&e.src), (tref, aref)))
+            let tref = s.host.persistent_ref(id?)?;
+            Some((move_key(&e.src), tref))
         })
         .collect()
 }
@@ -4001,7 +4053,7 @@ fn record_move_journals(roots: &[PathBuf], summary: &organize::Summary) {
 /// [`carry_album_covers`]. Runs against the live post-rescan library.
 fn organize_cross_root_rekey(
     s: &mut State,
-    move_refs: &std::collections::HashMap<String, (soul_player_host::TrackRef, AlbumUidRef)>,
+    move_refs: &std::collections::HashMap<String, soul_player_host::TrackRef>,
     summary: &organize::Summary,
 ) {
     if move_refs.is_empty() {
@@ -4017,19 +4069,19 @@ fn organize_cross_root_rekey(
         PathBuf,
     )> = Vec::new();
     for (src, dst) in &summary.moved_files {
-        let Some(&(from, _aref)) = move_refs.get(&move_key(src)) else {
+        let Some(&from) = move_refs.get(&move_key(src)) else {
             continue; // not a tracked library move (a fresh import)
         };
-        let src_root = containing_root(&roots, src).cloned();
-        let dst_root = containing_root(&roots, dst);
-        // In-root: the journal preserved the uid, nothing to re-key or purge.
-        if let (Some(a), Some(b)) = (src_root.as_ref(), dst_root)
-            && a == b
-        {
+        // In-root (some configured root contains BOTH ends): the journal preserved
+        // the uid, nothing to re-key or purge. Robust to a destination nested in a
+        // source root (that source root is the common one).
+        if move_is_in_root(&roots, src, dst) {
             continue;
         }
         // The source must be a configured root for its ghost to live there.
-        let Some(src_root) = src_root else { continue };
+        let Some(src_root) = containing_root(&roots, src).cloned() else {
+            continue;
+        };
         let Some(to) = s.host.persistent_ref_of_path(dst) else {
             continue; // the move did not land (failed/partial): leave the ref as-is
         };
@@ -9192,6 +9244,73 @@ mod tests {
             "the cross-root pair is not journaled in B either: {b_journal:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The organizer's path attribution matches the host's `same_root`: a root
+    /// whose stored case differs from the on-disk case still strips/contains (on
+    /// Windows), a sibling is never confused for a child, and a destination nested
+    /// inside a source root stays IN-ROOT rather than being misclassified as
+    /// cross-root by the more-specific nested root.
+    #[test]
+    fn organize_move_path_helpers_are_case_insensitive_and_handle_nested_dests() {
+        // Component-boundary: `rock` is never a prefix of `rockabilly`.
+        assert!(
+            rel_under(
+                std::path::Path::new("/m/rock"),
+                std::path::Path::new("/m/rockabilly/x")
+            )
+            .is_none()
+        );
+        assert!(!path_within(
+            std::path::Path::new("/m/rockabilly/x"),
+            std::path::Path::new("/m/rock")
+        ));
+        // A path equal to the root is "within" it but has no relative remainder.
+        assert!(path_within(
+            std::path::Path::new("/m/rock"),
+            std::path::Path::new("/m/rock")
+        ));
+        assert!(
+            rel_under(
+                std::path::Path::new("/m/rock"),
+                std::path::Path::new("/m/rock")
+            )
+            .is_none()
+        );
+
+        // Case-mismatched root prefix: the stored root is Mixed-case, the on-disk
+        // path lower-case. On Windows (case-insensitive FS) they must still match.
+        if cfg!(windows) {
+            let root = PathBuf::from("D:/Music/Library");
+            let file = PathBuf::from("D:/music/library/Artist/01.flac");
+            assert_eq!(rel_under(&root, &file).as_deref(), Some("Artist/01.flac"));
+            assert!(path_within(&file, &root));
+            assert_eq!(
+                containing_root(std::slice::from_ref(&root), &file),
+                Some(&root)
+            );
+        }
+
+        // Nested-dest: src under A, dst under A AND the nested root B = A/Organized.
+        // The move stays within A, so it is IN-ROOT (not cross-root).
+        let a = PathBuf::from("/lib");
+        let b = PathBuf::from("/lib/Organized");
+        let roots = vec![a.clone(), b.clone()];
+        let src = PathBuf::from("/lib/Downloads/x.flac");
+        let dst = PathBuf::from("/lib/Organized/Artist/x.flac");
+        assert!(
+            move_is_in_root(&roots, &src, &dst),
+            "a destination nested in a source root is still an in-root move"
+        );
+        // `containing_root` still picks the most-specific root for a single path.
+        assert_eq!(containing_root(&roots, &dst), Some(&b));
+        // A genuine cross-root move over DISJOINT roots is not in-root.
+        let disjoint = vec![PathBuf::from("/A"), PathBuf::from("/B")];
+        assert!(!move_is_in_root(
+            &disjoint,
+            std::path::Path::new("/A/x.flac"),
+            std::path::Path::new("/B/y.flac")
+        ));
     }
 
     #[test]

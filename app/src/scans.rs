@@ -4,10 +4,10 @@
 //! host resolves the catalog under its lock); `app/src/views/scans.rs` only
 //! renders the result. Mirrors the pure-module shape of `app/src/covers.rs`.
 #![forbid(unsafe_code)]
-// A complete scan model: the grid grouping (`group_by_disc`) and the viewer
-// index math (`next_index`/`prev_index`), plus the per-item fields the grid and
-// viewer read, gain their callers in the gallery views (Phase 1 Tasks 4-6).
-#![allow(dead_code)]
+// The grid grouping (`group_by_disc`) and the per-item fields gain their callers in
+// the Scans gallery grid (Phase 1 Task 4); the viewer index math (`next_index`/
+// `prev_index`) is wired by the fullscreen viewer (Task 6) and carries a targeted
+// `#[allow(dead_code)]` until then.
 
 use std::cmp::Ordering;
 
@@ -137,6 +137,7 @@ pub(crate) fn group_by_disc(m: &ScanModel) -> Vec<(u8, Vec<&ScanItem>)> {
     out
 }
 
+#[allow(dead_code)] // wired by the fullscreen viewer's Next control (Phase 1 Task 6)
 pub(crate) fn next_index(cur: usize, len: usize, wrap: bool) -> usize {
     if len == 0 {
         return 0;
@@ -150,6 +151,7 @@ pub(crate) fn next_index(cur: usize, len: usize, wrap: bool) -> usize {
     }
 }
 
+#[allow(dead_code)] // wired by the fullscreen viewer's Previous control (Phase 1 Task 6)
 pub(crate) fn prev_index(cur: usize, len: usize, wrap: bool) -> usize {
     if len == 0 {
         return 0;

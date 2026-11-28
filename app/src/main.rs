@@ -179,6 +179,26 @@ impl AlbumRef {
     }
 }
 
+/// The open fullscreen scans viewer: which album's gallery, and the index (into the
+/// role-ordered `ScanModel::items`) of the page being shown. Opened by a grid cell
+/// (`open_scans_viewer`); the overlay + keyboard navigation are Task 5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScansViewer {
+    pub album: AlbumUidRef,
+    pub cur: usize,
+}
+
+/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery.
+pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
+    s.scans_viewer = Some(ScansViewer { album, cur });
+}
+
+/// Close the fullscreen scans viewer (back to the album page).
+#[allow(dead_code)] // consumed by the viewer's close button + Escape arm (Task 5)
+pub(crate) fn close_scans_viewer(s: &mut State) {
+    s.scans_viewer = None;
+}
+
 /// One entry in the navigation back-stack: a full location (route + which
 /// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
 #[derive(Clone, PartialEq)]
@@ -1000,6 +1020,18 @@ struct State {
     /// Album-scans texture cache (`scan_art::ScanArtCache`): two-tier (thumb/full),
     /// bounded, JXL via `jxl-oxide`. Wired with the app's `Waker` in `setup_art`.
     scan_art: scan_art::ScanArtCache,
+    /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
+    /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
+    /// Task 5; the grid's cell `on_press` already routes here (writes it), but nothing
+    /// reads it until the Task 5 overlay composites from it.
+    #[allow(dead_code)] // read by the Task 5 fullscreen viewer overlay
+    scans_viewer: Option<ScansViewer>,
+    /// The content pane's laid-out device-independent width, cached each frame from
+    /// `cx.layout_size("content")` so render-only sections off the `cx` path (the album
+    /// Scans grid, via [`State::content_pane_w`]) can size their responsive flow without
+    /// a `Cx`. Interior-mutable (set through `&State` in `content_pane`); previous-frame
+    /// layout, like the zoom wrapper, so the first frame uses the stored default.
+    content_pane_w_px: std::cell::Cell<f32>,
     /// Settings → Updates: the update flow's status and its two switches (see
     /// `updater`). Fed by the background schedule and the page's buttons.
     update: updater::UpdateUi,
@@ -1268,6 +1300,9 @@ impl State {
             notify_last_id: None,
             art: ArtCache::new(),
             scan_art: scan_art::ScanArtCache::new(),
+            scans_viewer: None,
+            // A sane desktop default until the first layout measures the real pane.
+            content_pane_w_px: std::cell::Cell::new(900.0),
             update: updater::UpdateUi::load(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.
             crashed_last_session: false,
@@ -1436,7 +1471,6 @@ impl State {
     /// is skipped only when the digest and album both match, so a side-file-only change
     /// (a scan added or removed with the tracks unchanged) refreshes the model even though
     /// `library_fingerprint` would not move for it. The `None` result is cached too.
-    #[allow(dead_code)] // consumed by the scans section + viewer (Phase 1 Tasks 4-6)
     pub(crate) fn scan_model(&self, album: &AlbumUidRef) -> Option<std::rc::Rc<scans::ScanModel>> {
         let views = self.host.album_side_views(*album);
         let digest = scans::side_set_digest(&views);
@@ -1452,6 +1486,19 @@ impl State {
             .then(|| std::rc::Rc::new(scans::build_scan_model(&views, *album)));
         *self.scan_model_cache.borrow_mut() = Some((digest, *album, result.clone()));
         result
+    }
+
+    /// The album pane's inner width available to a render-only section below the
+    /// tracklist (the Scans grid), in device-independent points. Derived from the
+    /// content pane's measured width ([`State::content_pane_w_px`], cached each frame
+    /// in `content_pane`): the album page lays out at `size / ui_zoom`, so divide by
+    /// the zoom, then subtract the detail pane's `space::PANE` padding on each edge.
+    /// Clamped to at least one cell so a mid-resize or first-frame measurement never
+    /// yields a zero/negative width. The responsive flow reflows on the real container
+    /// width via flex-wrap regardless; this only sizes each cell to fill a row evenly.
+    pub(crate) fn content_pane_w(&self) -> f32 {
+        let outer = self.content_pane_w_px.get() / self.ui_zoom;
+        (outer - 2.0 * crate::ui::space::PANE).max(views::scans::CELL)
     }
 
     /// The open Artist detail page's discography: the artist's own tracks grouped into
@@ -4657,6 +4704,14 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
 }
 
 fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -> El {
+    // Cache the content pane's laid-out width so a render-only section off the `cx`
+    // path (the album Scans grid, via `State::content_pane_w`) can size its responsive
+    // flow. Read before building the page so the album detail sees this frame's value;
+    // the measurement is previous-frame layout (like the zoom wrapper below), so the
+    // very first frame keeps the stored default.
+    if let Some([w, _]) = cx.layout_size("content") {
+        s.content_pane_w_px.set(w);
+    }
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
@@ -6049,6 +6104,44 @@ fn scene_album_detail(s: &mut State) {
     s.now_playing_id = s.library.first().map(|t| t.id);
     s.playing = true;
 }
+/// The album detail page of the first loaded album that has image scans, with its
+/// thumbnail grid pre-warmed so `--snap` captures real textures (not placeholders).
+/// Headless decode is inline (no `app_handle`), so `Image::wait()` blocks until each
+/// thumb is decoded, `settle_all` does not wait for the decode worker (see the plan's
+/// §Gaps note). Pair with `SOUL_PLAYER_FOLDER=<an album dir with side images>`.
+fn scene_album_scans(s: &mut State) {
+    s.route = Route::Album;
+    // The first album whose side-file listing has at least one image scan.
+    let album = s
+        .library
+        .iter()
+        .filter_map(|t| t.album_ref)
+        .find(|a| s.scan_model(a).is_some());
+    if let Some(a) = album {
+        let name = s
+            .library
+            .iter()
+            .find(|t| t.album_ref == Some(a))
+            .and_then(|t| t.album.clone())
+            .map_or_else(|| "Album".to_string(), |n| n.to_string());
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name,
+            album: Some(a),
+        });
+        if let Some(model) = s.scan_model(&a) {
+            let host = s.host.clone();
+            for it in &model.items {
+                if let Some(img) =
+                    s.scan_art
+                        .request(scan_art::Tier::Thumb, a, it, &host, None, 2.0, 176.0)
+                {
+                    let _ = img.wait(); // headless: block until decoded so --snap sees pixels
+                }
+            }
+        }
+    }
+}
 fn scene_search(s: &mut State) {
     s.library_search = rune::TextEdit::new("aria");
 }
@@ -6548,6 +6641,7 @@ fn main() -> anyhow::Result<()> {
             ("settings-lang-open-de", scene_settings_lang_open_de),
             ("albums", scene_albums),
             ("album-detail", scene_album_detail),
+            ("album-scans", scene_album_scans),
             ("artists", scene_artists),
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
@@ -19160,6 +19254,215 @@ mod tests {
         assert!(
             s.scan_model(&album).is_none(),
             "an album whose images were all removed yields no scan model"
+        );
+    }
+
+    /// Encode a tiny solid-colour raster to in-memory bytes with real headers, so the
+    /// indexer reads a format + dims and `ScanArtCache` decodes a real texture.
+    #[cfg(test)]
+    fn scan_fixture_raster(w: u32, h: u32, rgb: [u8; 3], fmt: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, fmt)
+            .expect("encode the fixture image");
+        buf.into_inner()
+    }
+
+    /// The album Scans grid renders one cell per image scan, in the model's role order,
+    /// under a counted header, with the thumbs decoded (headless, via `Image::wait`).
+    #[test]
+    fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
+        use rune::{Env, Runtime};
+        use soul_player_host::SideRole;
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_grid");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        // A multi-format, multi-role side set: Front, Obi (JXL), two Booklets, Back.
+        test_fixtures::put(
+            &root,
+            "Album/front.jpg",
+            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/back.jpg",
+            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/booklet (1).png",
+            &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+        );
+        test_fixtures::put(
+            &root,
+            "Album/booklet (2).png",
+            &scan_fixture_raster(40, 56, [60, 200, 120], image::ImageFormat::Png),
+        );
+        test_fixtures::put(&root, "Album/obi.jxl", include_bytes!("testdata/tiny.jxl"));
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+
+        // The pure model: five image scans in role-rank order (Front < Obi < Booklet < Back),
+        // booklets natural-sorted (1 before 2).
+        let model = s.scan_model(&album).expect("the album has image scans");
+        assert_eq!(model.items.len(), 5, "every image side is a scan");
+        assert_eq!(
+            model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
+            vec![
+                SideRole::Front,
+                SideRole::Obi,
+                SideRole::Booklet,
+                SideRole::Booklet,
+                SideRole::Back,
+            ],
+            "cells order by role rank, then natural name (booklet 1 < 2)"
+        );
+
+        // Pre-warm the thumbs: headless decode is inline (no `app_handle`), so blocking on
+        // `Image::wait()` makes the render see real textures (the plan's §Gaps note).
+        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        let host = s.host.clone();
+        for it in &model.items {
+            if let Some(img) =
+                s.scan_art
+                    .request(scan_art::Tier::Thumb, album, it, &host, None, 2.0, 176.0)
+            {
+                let _ = img.wait();
+                assert!(
+                    img.error().is_none(),
+                    "the {:?} scan thumb decoded without error",
+                    it.role
+                );
+            }
+        }
+
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        // A tall window so the whole detail page (one track + the grid) lays out unclipped.
+        let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0); // the second frame reads back the measured content-pane width
+
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("scans-section")),
+            "the Scans section renders for an album with scans"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("5 scans")),
+            "the counted header reads '5 scans'"
+        );
+
+        // Cells in visual order (top-to-bottom, then left-to-right) follow the model order.
+        let by_index: std::collections::HashMap<u32, SideRole> =
+            model.items.iter().map(|i| (i.index, i.role)).collect();
+        let mut cells: Vec<([f32; 4], u32)> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| {
+                let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+                Some((e.rect, idx))
+            })
+            .collect();
+        assert_eq!(cells.len(), 5, "every scan drew a cell");
+        cells.sort_by(|a, b| {
+            a.0[1]
+                .partial_cmp(&b.0[1])
+                .unwrap()
+                .then(a.0[0].partial_cmp(&b.0[0]).unwrap())
+        });
+        assert_eq!(
+            cells
+                .iter()
+                .map(|(_, idx)| by_index[idx])
+                .collect::<Vec<_>>(),
+            model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
+            "the grid draws cells in the model's role order"
+        );
+    }
+
+    /// An album with no image scans renders no Scans section (the memo returns `None`,
+    /// so `album_detail` drops in the empty `scans-none` placeholder instead).
+    #[test]
+    fn scans_section_is_absent_for_an_album_with_no_image_scans() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_none_render");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("scans-section")),
+            "no Scans section renders for an album without scans"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("scans-none")),
+            "the empty placeholder stands in its place"
         );
     }
 

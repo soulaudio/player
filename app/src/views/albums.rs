@@ -998,6 +998,20 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
             .child(hero)
             .child(detail_track_header(p, false, false))
             .child(list)
+            // The album's side-image "Scans" gallery below the tracklist. Rendered only
+            // when the open album has image scans (the memo returns `None` otherwise, so
+            // an album with no scans shows no section).
+            .child(
+                match s
+                    .open_album
+                    .as_ref()
+                    .and_then(|a| a.album)
+                    .and_then(|a| s.scan_model(&a))
+                {
+                    Some(model) => crate::views::scans::section(s, p, scale, &model),
+                    None => el().key("scans-none"),
+                },
+            )
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })

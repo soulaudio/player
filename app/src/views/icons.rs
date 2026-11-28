@@ -296,3 +296,12 @@ pub static PAUSE: Icon = Icon {
     view: 24.0,
     body: r#"<rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor"/>"#,
 };
+
+/// Lucide "image-off": a framed picture struck through by a corner-to-corner
+/// slash, the broken-image placeholder a scan cell draws when its bytes cannot
+/// be decoded (an unsupported format, or a decode failure). Source:
+/// lucide.dev/icons/image-off.
+pub static IMAGE_OFF: Icon = stroke_icon!(
+    "image-off",
+    r#"<path d="M10.41 10.41a2 2 0 1 1-2.83-2.83 M13.5 13.5 6 21 M3.59 3.59A2 2 0 0 0 3 5v14a2 2 0 0 0 2 2h14a2 2 0 0 0 1.4-.59 M21 15V5a2 2 0 0 0-2-2H9 M2 2 l20 20"/>"#
+);

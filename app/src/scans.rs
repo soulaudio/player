@@ -163,6 +163,30 @@ pub(crate) fn prev_index(cur: usize, len: usize, wrap: bool) -> usize {
     }
 }
 
+/// A stable digest of an album's side-file SET: the count folded with each row's
+/// content stamp (its `content_key`, or a `(size, mtime_s)` mix when the core has not
+/// hashed it yet) in index order. [`crate::State::scan_model`] keys its memo on this so a
+/// side-file-only change (a scan added, removed, or re-saved while the tracks are
+/// unchanged) invalidates the cache; the track-only `library_fingerprint` does not move
+/// for such a change and would leave the Scans gallery stale.
+pub(crate) fn side_set_digest(views: &[SideView]) -> u64 {
+    let mut digest = views.len() as u64;
+    for v in views {
+        let stamp = if v.content_key != 0 {
+            v.content_key
+        } else {
+            v.size.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(v.mtime_s).rotate_left(32)
+        };
+        // A rolling FNV-style combine (order-sensitive over the stable side index),
+        // so an add, a remove, a content change, or a reorder all flip the digest.
+        digest = digest
+            .wrapping_mul(0x0000_0100_0000_01B3)
+            .wrapping_add(stamp)
+            .wrapping_add(u64::from(v.index));
+    }
+    digest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +275,32 @@ mod tests {
         assert_eq!(prev_index(0, 3, true), 2); // wrap at first
         assert_eq!(next_index(0, 1, false), 0);
         assert_eq!(prev_index(0, 1, true), 0);
+    }
+
+    #[test]
+    fn side_set_digest_moves_on_add_remove_or_content_change_but_is_stable_otherwise() {
+        let base = vec![img(0, SideRole::Front, 0, "front.jpg", 10, 10)];
+        assert_eq!(
+            side_set_digest(&base),
+            side_set_digest(&base.clone()),
+            "an unchanged side set keeps a stable digest"
+        );
+        let added = vec![
+            img(0, SideRole::Front, 0, "front.jpg", 10, 10),
+            img(1, SideRole::Booklet, 0, "booklet.jpg", 10, 10),
+        ];
+        assert_ne!(
+            side_set_digest(&base),
+            side_set_digest(&added),
+            "an added side file moves the digest"
+        );
+        // A re-saved scan (same name, new bytes -> new content_key) moves the digest.
+        let mut changed = base.clone();
+        changed[0].content_key = 0xDEAD_BEEF;
+        assert_ne!(
+            side_set_digest(&base),
+            side_set_digest(&changed),
+            "a content change moves the digest"
+        );
     }
 }

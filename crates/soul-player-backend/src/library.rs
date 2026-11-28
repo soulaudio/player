@@ -21,7 +21,8 @@ use std::sync::atomic::AtomicUsize;
 
 use embedded_io_adapters::std::FromStd;
 use soul_audio_catalog::{
-    AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, StrRef, TrackRef,
+    AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, SideRole,
+    StrRef, TrackRef,
 };
 use soul_audio_desktop::{OwnedDecoder, open_track};
 use soul_audio_import::{
@@ -343,6 +344,37 @@ pub enum SideLookup {
     /// The resolved path escaped the source root (hostile/corrupt index) → `404`
     /// (the caller warn-logs it).
     Escape,
+}
+
+/// A resolved side-file listing row for a head's gallery: catalog facts plus the
+/// album-root-relative `name`, so the app never touches the catalog or its lock.
+/// Image dims come from `SideDetail::Image`; non-images (and images whose header
+/// did not decode, e.g. AVIF/HEIC) keep `0x0`. From [`Library::album_side_views`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideView {
+    /// The catalog side index (dense from 0), as passed to
+    /// [`Library::side_file_at`] to fetch the bytes.
+    pub index: u32,
+    /// Coarse kind (image / pdf / info / lyrics / other).
+    pub kind: SideKind,
+    /// What the file shows (Cover Art Archive vocabulary).
+    pub role: SideRole,
+    /// Owning disc, `0` = whole album.
+    pub disc: u8,
+    /// Decoded image container, `None` when the header did not decode or not an image.
+    pub format: Option<ImageFormat>,
+    /// Image width in pixels, `0` when unknown / not an image.
+    pub width: u16,
+    /// Image height in pixels, `0` when unknown / not an image.
+    pub height: u16,
+    /// Album-root-relative path, `/`-separated.
+    pub name: String,
+    /// XXH3-64 of the bytes, `0` = not computed.
+    pub content_key: u64,
+    /// Size in bytes (from the index).
+    pub size: u64,
+    /// Modification time, seconds since the Unix epoch (from the index).
+    pub mtime_s: u32,
 }
 
 /// The wire `Content-Type` for a side file from its kind + detail. Images map to
@@ -864,6 +896,43 @@ impl Library {
             content_key: rec.content_key,
             image: side_image(rec.kind, &rec.detail),
         })
+    }
+
+    /// Every side file of `album` (as returned by [`album_entries`](Self::album_entries)),
+    /// resolved to a [`SideView`]. Image dims come from `SideDetail::Image`; non-images keep
+    /// `0x0`. A pure read from the already-fetched index (no byte fetch, no path resolution),
+    /// so a head can list an album's scans without touching the catalog or its lock.
+    #[must_use]
+    pub fn album_side_views(&self, album: AlbumId) -> Vec<SideView> {
+        let cat = self.cat();
+        let n = cat.side_file_count(album);
+        (0..n)
+            .filter_map(|i| {
+                let rec = cat.side_file(album, i).ok()?;
+                let name = read_string(|b| cat.resolve_str(rec.name, b))?;
+                let (format, width, height) = match rec.detail {
+                    SideDetail::Image {
+                        format,
+                        width,
+                        height,
+                    } => (format, width, height),
+                    _ => (None, 0, 0),
+                };
+                Some(SideView {
+                    index: i,
+                    kind: rec.kind,
+                    role: rec.role,
+                    disc: rec.disc,
+                    format,
+                    width,
+                    height,
+                    name,
+                    content_key: rec.content_key,
+                    size: rec.size,
+                    mtime_s: rec.mtime_s,
+                })
+            })
+            .collect()
     }
 
     /// The absolute file path for track `id`: `roots[source] / folder.path /
@@ -3427,6 +3496,47 @@ mod tests {
         assert_eq!(lib.resolve_persistent(r), Some(v.id));
         let a = v.album_ref.expect("album_ref");
         assert_eq!(a.source_uid, r.source_uid);
+    }
+
+    /// Build a non-ephemeral `Library` over one temp root holding one audio
+    /// track and a `front.jpg` beside it, through the identity-minting
+    /// incremental scan (so `album_entries` has an album to list).
+    fn library_with_one_album_and_a_front_image() -> Library {
+        let root = tmpdir("side_views_front");
+        // The album must be a SUBfolder of the scan root: a side file whose parent
+        // is the scan root itself is never attributed (`sidefiles::attribute`).
+        let album = root.join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("front.jpg"), b"jpeg").unwrap();
+        let target = AtomicUsize::new(1);
+        Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .expect("incremental scan of one album with a front image")
+        .library
+    }
+
+    #[test]
+    fn album_side_views_lists_image_rows_with_resolved_names_and_dims() {
+        let lib = library_with_one_album_and_a_front_image();
+        let a = lib.album_entries().into_iter().next().expect("one album");
+        let views = lib.album_side_views(a.album_id);
+        let front = views
+            .iter()
+            .find(|v| v.role == SideRole::Front)
+            .expect("front image");
+        assert_eq!(front.kind, SideKind::Image);
+        assert!(front.name.ends_with("front.jpg"));
+        assert_eq!(
+            front.index, 0,
+            "index is the catalog side index, dense from 0"
+        );
     }
 
     /// Scan `root` cold, then warm-rescan it after `mutate` changed it on disk,

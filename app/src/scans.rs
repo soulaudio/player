@@ -1,0 +1,255 @@
+//! Pure, render-ready model of an album's side IMAGES (the "Scans" gallery).
+//! No Rune/UI types, so the role/disc ordering and viewer index math are
+//! unit-tested headlessly. Fed by `soul_player_host::album_side_views` (the
+//! host resolves the catalog under its lock); `app/src/views/scans.rs` only
+//! renders the result. Mirrors the pure-module shape of `app/src/covers.rs`.
+#![forbid(unsafe_code)]
+// A complete scan model: the grid grouping (`group_by_disc`) and the viewer
+// index math (`next_index`/`prev_index`), plus the per-item fields the grid and
+// viewer read, gain their callers in the gallery views (Phase 1 Tasks 4-6).
+#![allow(dead_code)]
+
+use std::cmp::Ordering;
+
+use soul_player_host::{AlbumUidRef, ImageFormat, SideKind, SideRole, SideView};
+
+/// One browsable scan (an album side file of `SideKind::Image`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScanItem {
+    /// The catalog/endpoint side index; retained through filtering (addresses `/v0/side/.../{index}`).
+    pub index: u32,
+    pub role: SideRole,
+    /// 0 = whole album.
+    pub disc: u8,
+    pub format: Option<ImageFormat>,
+    /// `None` when `0x0` (avif/heic) or unknown.
+    pub dims: Option<(u16, u16)>,
+    /// Album-root-relative, `/`-separated.
+    pub name: String,
+    /// xxh3-64 of bytes from core; `0` = not computed.
+    pub content_key: u64,
+    pub size: u64,
+    pub mtime_s: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScanModel {
+    pub album: AlbumUidRef,
+    /// Role-ranked, then disc, then natural name.
+    pub items: Vec<ScanItem>,
+    pub multi_disc: bool,
+}
+
+/// Fixed role rank (Front is the de-facto cover; booklets form the bulk; back/box last).
+fn role_rank(role: SideRole) -> u8 {
+    match role {
+        SideRole::Front => 0,
+        SideRole::Medium => 1,
+        SideRole::Tray => 2,
+        SideRole::Obi => 3,
+        SideRole::Spine => 4,
+        SideRole::Booklet => 5,
+        SideRole::Liner => 6,
+        SideRole::Back => 7,
+        SideRole::Box => 8,
+        SideRole::Sticker => 9,
+        SideRole::Poster => 10,
+        SideRole::Matrix => 11,
+        SideRole::Other => 12,
+    }
+}
+
+/// Natural compare so `booklet (2)` < `booklet (10)`.
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut ca, mut cb) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (ca.peek().copied(), cb.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let na: String =
+                    std::iter::from_fn(|| ca.next_if(|c| c.is_ascii_digit())).collect();
+                let nb: String =
+                    std::iter::from_fn(|| cb.next_if(|c| c.is_ascii_digit())).collect();
+                let (va, vb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                match va.len().cmp(&vb.len()).then_with(|| va.cmp(vb)) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+            (Some(x), Some(y)) => {
+                ca.next();
+                cb.next();
+                match x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn build_scan_model(views: &[SideView], album: AlbumUidRef) -> ScanModel {
+    let mut items: Vec<ScanItem> = views
+        .iter()
+        .filter(|v| v.kind == SideKind::Image)
+        .map(|v| ScanItem {
+            index: v.index,
+            role: v.role,
+            disc: v.disc,
+            format: v.format,
+            dims: (v.width > 0 && v.height > 0).then_some((v.width, v.height)),
+            name: v.name.clone(),
+            content_key: v.content_key,
+            size: v.size,
+            mtime_s: v.mtime_s,
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        role_rank(a.role)
+            .cmp(&role_rank(b.role))
+            .then_with(|| a.disc.cmp(&b.disc))
+            .then_with(|| natural_cmp(&a.name, &b.name))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let mut discs: Vec<u8> = items.iter().map(|i| i.disc).collect();
+    discs.sort_unstable();
+    discs.dedup();
+    let multi_disc = discs.iter().any(|&d| d > 0) && discs.len() > 1;
+    ScanModel {
+        album,
+        items,
+        multi_disc,
+    }
+}
+
+/// Grid disc sections, ascending disc number (disc 0 = whole-album group first).
+pub(crate) fn group_by_disc(m: &ScanModel) -> Vec<(u8, Vec<&ScanItem>)> {
+    let mut out: Vec<(u8, Vec<&ScanItem>)> = Vec::new();
+    for it in &m.items {
+        match out.iter_mut().find(|(d, _)| *d == it.disc) {
+            Some((_, v)) => v.push(it),
+            None => out.push((it.disc, vec![it])),
+        }
+    }
+    out.sort_by_key(|(d, _)| *d);
+    out
+}
+
+pub(crate) fn next_index(cur: usize, len: usize, wrap: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if cur + 1 < len {
+        cur + 1
+    } else if wrap {
+        0
+    } else {
+        len - 1
+    }
+}
+
+pub(crate) fn prev_index(cur: usize, len: usize, wrap: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if cur > 0 {
+        cur - 1
+    } else if wrap {
+        len - 1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soul_player_host::{ImageFormat, SideKind, SideRole, SideView};
+
+    fn img(index: u32, role: SideRole, disc: u8, name: &str, w: u16, h: u16) -> SideView {
+        SideView {
+            index,
+            kind: SideKind::Image,
+            role,
+            disc,
+            format: Some(ImageFormat::Jpeg),
+            width: w,
+            height: h,
+            name: name.to_string(),
+            content_key: 0,
+            size: 100,
+            mtime_s: 0,
+        }
+    }
+
+    fn album() -> AlbumUidRef {
+        AlbumUidRef {
+            source_uid: 7,
+            album_uid: 3,
+        }
+    }
+
+    #[test]
+    fn build_scan_model_filters_images_and_orders_role_then_disc_then_natural_name() {
+        let views = vec![
+            img(0, SideRole::Back, 0, "back.jpg", 1000, 1000),
+            img(1, SideRole::Booklet, 0, "booklet (10).jpg", 1200, 1200),
+            img(2, SideRole::Booklet, 0, "booklet (2).jpg", 1200, 1200),
+            img(3, SideRole::Front, 0, "front.jpg", 1500, 1500),
+            SideView {
+                kind: SideKind::Info,
+                ..img(4, SideRole::Other, 0, "notes.txt", 0, 0)
+            },
+        ];
+        let m = build_scan_model(&views, album());
+        // Info dropped; Front first, Booklet natural-sorted (2 < 10), Back last.
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![3, 2, 1, 0]
+        );
+        assert_eq!(m.items[0].role, SideRole::Front);
+        assert_eq!(m.items[0].dims, Some((1500, 1500)));
+        assert!(!m.multi_disc);
+        assert_eq!(m.album, album());
+    }
+
+    #[test]
+    fn avif_zero_dims_become_none_and_index_is_preserved_through_filtering() {
+        let views = vec![SideView {
+            format: Some(ImageFormat::Avif),
+            ..img(5, SideRole::Front, 0, "f.avif", 0, 0)
+        }];
+        let m = build_scan_model(&views, album());
+        assert_eq!(m.items.len(), 1);
+        assert_eq!(m.items[0].index, 5, "original side index is not renumbered");
+        assert_eq!(m.items[0].dims, None);
+    }
+
+    #[test]
+    fn multi_disc_is_set_and_group_by_disc_partitions_in_disc_order() {
+        let views = vec![
+            img(0, SideRole::Front, 1, "d1/front.jpg", 10, 10),
+            img(1, SideRole::Booklet, 2, "d2/b.jpg", 10, 10),
+            img(2, SideRole::Front, 0, "front.jpg", 10, 10),
+        ];
+        let m = build_scan_model(&views, album());
+        assert!(m.multi_disc);
+        let groups = group_by_disc(&m);
+        assert_eq!(
+            groups.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn next_and_prev_clamp_and_wrap_at_both_ends_and_for_len_one() {
+        assert_eq!(next_index(2, 3, false), 2); // clamp at last
+        assert_eq!(next_index(2, 3, true), 0); // wrap at last
+        assert_eq!(prev_index(0, 3, false), 0); // clamp at first
+        assert_eq!(prev_index(0, 3, true), 2); // wrap at first
+        assert_eq!(next_index(0, 1, false), 0);
+        assert_eq!(prev_index(0, 1, true), 0);
+    }
+}

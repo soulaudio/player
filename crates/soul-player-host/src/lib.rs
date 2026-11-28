@@ -79,11 +79,12 @@ pub use soul_audio_playlist::{
 };
 pub use soul_player_backend::{
     AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
-    IdRemap, Identity, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState, QueueState,
-    RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
-    ScanStatePersister, SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick,
-    TrackLoudness, TrackRef, TrackView, album_identity_key, album_tracklist, disc_track_key,
-    is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
+    IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState,
+    QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
+    ScanStatePersister, SideKind, SideRole, SideView, SignalPath, SkipReason, SkippedGroup,
+    SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef, TrackView, album_identity_key,
+    album_tracklist, disc_track_key, is_unlocated_album_identity_key, journal,
+    unlocated_album_identity_key,
 };
 use soul_player_backend::{RelinkError, relink};
 
@@ -2683,6 +2684,25 @@ impl PlayerHandle {
         cover_bytes(&path)
     }
 
+    /// The album's side-file listing (roles, dims, names), resolved under the library
+    /// lock, so a head can list an album's scans without touching the catalog. Empty
+    /// when no library is open or the album is unknown. Structure only; the bytes come
+    /// from a later byte API.
+    pub fn album_side_views(&self, album: AlbumUidRef) -> Vec<SideView> {
+        let Some(lib) = self.inner.library.lock().expect("library mutex").clone() else {
+            return Vec::new();
+        };
+        let Some(album_id) = lib
+            .album_entries()
+            .into_iter()
+            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
+            .map(|e| e.album_id)
+        else {
+            return Vec::new();
+        };
+        lib.album_side_views(album_id)
+    }
+
     /// A durable [`TrackLocator`] for track `id`, or `None` if no library is
     /// open yet or the id doesn't resolve. Delegates to
     /// [`Library::locator_of`]; playlists store this instead of the volatile
@@ -4498,6 +4518,36 @@ mod tests {
             vec![a.path().to_path_buf(), b.path().to_path_buf()]
         );
         assert_eq!(h.views().len(), 3, "views() reflects the union");
+    }
+
+    #[test]
+    fn album_side_views_returns_the_front_image_for_a_staged_album() {
+        let dir = tempfile::Builder::new()
+            .prefix("host_side_views")
+            .tempdir()
+            .unwrap();
+        // The album lives in a SUBfolder of the scan root (a side file at the scan
+        // root itself is never attributed).
+        let album = dir.path().join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("front.jpg"), b"jpeg").unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(dir.path().to_path_buf(), true)]).unwrap();
+        let album_ref = h
+            .views()
+            .into_iter()
+            .find_map(|v| v.album_ref)
+            .expect("the staged album has a durable ref");
+
+        let views = h.album_side_views(album_ref);
+        let front = views
+            .iter()
+            .find(|v| v.role == SideRole::Front)
+            .expect("front image");
+        assert_eq!(front.kind, SideKind::Image);
+        assert!(front.name.ends_with("front.jpg"));
     }
 
     /// A rescan whose `cfg` snapshot is stale (a source was removed after the scan

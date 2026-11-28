@@ -60,6 +60,7 @@ mod organize_job;
 mod playlists;
 mod plural;
 mod report;
+mod scans;
 #[cfg(test)]
 mod test_fixtures;
 // The tray (Rune `Tray`) has Linux/Windows backends only; macOS uses `macos_menu`.
@@ -409,6 +410,10 @@ type PlaylistCoverCache = std::cell::RefCell<
 type AlbumPageCache =
     std::cell::RefCell<Option<(u64, AlbumRef, std::rc::Rc<views::albums::AlbumPage>)>>;
 
+/// Memoized scan (side-image) model: `(library_fp, album ref, model)` (see
+/// [`State::scan_model`]).
+type ScanModelCache = std::cell::RefCell<Option<(u64, AlbumUidRef, std::rc::Rc<scans::ScanModel>)>>;
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -443,6 +448,11 @@ struct State {
     /// memoized by (library fingerprint, album ref). `album_detail` otherwise
     /// re-resolved every member and rebuilt the tracklist EVERY frame.
     album_page_cache: AlbumPageCache,
+    /// The open album's scan (side-image) model, memoized by (library fingerprint,
+    /// album ref). Lazily filled by [`State::scan_model`]; consumed by the scans
+    /// gallery section + viewer (Phase 1 Tasks 4-6).
+    #[allow(dead_code)] // read by `scan_model`, whose callers land in Tasks 4-6
+    scan_model_cache: ScanModelCache,
     /// A shared `Rc` snapshot of the library for the virtualized Tracks list, so its
     /// per-row closures index the track data by `Rc` instead of CLONING every
     /// visible track every frame, a million clones/frame otherwise. Rebuilt only
@@ -1107,6 +1117,7 @@ impl State {
             genres_cache: std::cell::RefCell::new(None),
             artist_discography_cache: std::cell::RefCell::new(None),
             album_page_cache: std::cell::RefCell::new(None),
+            scan_model_cache: std::cell::RefCell::new(None),
             library_rc_cache: std::cell::RefCell::new(None),
             track_index_cache: std::cell::RefCell::new(None),
             visible_tracks_cache: std::cell::RefCell::new(None),
@@ -1407,6 +1418,31 @@ impl State {
         });
         *self.album_page_cache.borrow_mut() = Some((fp, r.clone(), page.clone()));
         Some(page)
+    }
+
+    /// The open album's scan (side-image) model, or `None` when it has no image side
+    /// files (the caller hides the Scans section). Memoized on `(library_fingerprint,
+    /// AlbumUidRef)`; the host resolves the side-file listing under its lock, so this
+    /// never touches the catalog.
+    #[allow(dead_code)] // consumed by the scans section + viewer (Phase 1 Tasks 4-6)
+    pub(crate) fn scan_model(&self, album: &AlbumUidRef) -> Option<std::rc::Rc<scans::ScanModel>> {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, ca, m)) = self.scan_model_cache.borrow().as_ref()
+            && *cfp == fp
+            && ca == album
+        {
+            return Some(m.clone());
+        }
+        let views = self.host.album_side_views(*album);
+        if views
+            .iter()
+            .all(|v| v.kind != soul_player_host::SideKind::Image)
+        {
+            return None; // no image scans -> no section/viewer
+        }
+        let m = std::rc::Rc::new(scans::build_scan_model(&views, *album));
+        *self.scan_model_cache.borrow_mut() = Some((fp, *album, m.clone()));
+        Some(m)
     }
 
     /// The open Artist detail page's discography: the artist's own tracks grouped into
@@ -19027,6 +19063,74 @@ mod tests {
             before,
             s.library_fingerprint(),
             "a re-grouped album must move the fingerprint so the album grouping refreshes"
+        );
+    }
+
+    #[test]
+    fn scan_model_is_none_for_an_album_with_no_image_sides() {
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_none");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        let s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        assert!(
+            s.scan_model(&album).is_none(),
+            "an album with no image side files yields no scan model"
+        );
+    }
+
+    #[test]
+    fn scan_model_is_memoized_until_the_library_fingerprint_changes() {
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_memo");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+
+        let m1 = s.scan_model(&album).expect("the album has an image scan");
+        let m2 = s.scan_model(&album).expect("still some on the second call");
+        assert!(
+            std::rc::Rc::ptr_eq(&m1, &m2),
+            "the same fingerprint reuses the memoized model"
+        );
+
+        // A fingerprint change (a rescan re-grouping the same ids) invalidates the memo.
+        s.library[0].album_key = s.library[0].album_key.wrapping_add(1);
+        let m3 = s
+            .scan_model(&album)
+            .expect("still some after a fingerprint change");
+        assert!(
+            !std::rc::Rc::ptr_eq(&m1, &m3),
+            "a fingerprint change recomputes a fresh model"
         );
     }
 

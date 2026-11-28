@@ -12,12 +12,44 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex, mpsc};
 
 use rune::{Image, ImageCache, Waker};
 use soul_player_host::{AlbumUidRef, ImageFormat, PlayerHandle};
 
 use crate::scans::ScanItem;
 use crate::views::player::BoundedCache;
+
+/// Decompression-bomb ceiling: a side image whose pixel count exceeds this is refused and
+/// routed to the broken-image placeholder, so a crafted file cannot drive a multi-gigabyte
+/// allocation (an alloc abort is uncatchable, unlike a decoder panic). Mirrors soul-server's
+/// `THUMB_MAX_PIXELS` (`crates/soul-server/src/proto/native.rs`).
+const MAX_PIXELS: u64 = 100_000_000;
+/// Input-byte ceiling before any decode is attempted, mirroring the host's `MAX_SIDE_BYTES`
+/// and soul-server's `THUMB_MAX_INPUT_BYTES`.
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A decode job handed to the bounded worker pool (reads bytes, decodes, marshals back).
+type DecodeJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Whether `w * h` exceeds the decompression-bomb ceiling. Saturating, so even the largest
+/// `u32` dimensions cannot overflow the product.
+fn exceeds_pixel_budget(w: u64, h: u64) -> bool {
+    w.saturating_mul(h) > MAX_PIXELS
+}
+
+/// Whether KNOWN index dimensions are over the pixel budget. `None` (unknown dims, e.g. a
+/// format the indexer could not measure) cannot be pre-judged, so it is not over budget here;
+/// the decoder's own gate backstops it.
+fn dims_over_budget(dims: Option<(u16, u16)>) -> bool {
+    matches!(dims, Some((w, h)) if exceeds_pixel_budget(u64::from(w), u64::from(h)))
+}
+
+/// Whether a side image is worth fetching + decoding at all: a supported format AND not a
+/// known decompression bomb. An un-decodable item goes straight to the broken placeholder.
+fn is_decodable(format: Option<ImageFormat>, dims: Option<(u16, u16)>) -> bool {
+    decode_kind(format) != Decode::Broken && !dims_over_budget(dims)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Tier {
@@ -97,12 +129,22 @@ pub(crate) enum Produced {
 const THUMB_CAP: usize = 256;
 /// Full-size viewer pages are large; only the current page and a little lookahead.
 const FULL_CAP: usize = 8;
+/// Remembered permanent failures (unsupported / over-size / decode error). Bounded so a huge
+/// broken library cannot grow it without end; a FIFO drop only costs one extra decode attempt.
+const FAILED_CAP: usize = 1024;
+/// Decode worker threads. Small and fixed: a 256-thumb grid must not spawn 256 OS threads.
+const DECODE_WORKERS: usize = 3;
 
 pub(crate) struct ScanArtCache {
     cache: Option<ImageCache>,
     thumbs: RefCell<BoundedCache<ScanKey, Image>>,
     full: RefCell<BoundedCache<ScanKey, Image>>,
     inflight: RefCell<HashSet<ScanKey>>,
+    /// Negative cache: keys whose decode permanently failed, so a redraw returns the
+    /// placeholder instead of re-reading + re-decoding on a fresh thread every frame.
+    failed: RefCell<BoundedCache<ScanKey, ()>>,
+    /// Bounded decode pool (set by `wire`); `None` until then (headless decodes inline).
+    jobs: Option<mpsc::Sender<DecodeJob>>,
 }
 
 impl Default for ScanArtCache {
@@ -118,18 +160,48 @@ impl ScanArtCache {
             thumbs: RefCell::new(BoundedCache::new(THUMB_CAP)),
             full: RefCell::new(BoundedCache::new(FULL_CAP)),
             inflight: RefCell::new(HashSet::new()),
+            failed: RefCell::new(BoundedCache::new(FAILED_CAP)),
+            jobs: None,
         }
     }
 
-    /// Wire the app's `Waker` so a finished decode wakes a redraw (`setup_art`).
+    /// Wire the app's `Waker` and spin up the bounded decode pool (`setup_art`). A finished
+    /// decode wakes a redraw; decodes run on `DECODE_WORKERS` threads, not one per request.
     pub(crate) fn wire(&mut self, waker: Waker) {
         self.cache = Some(ImageCache::new(waker));
+        if self.jobs.is_none() {
+            let (tx, rx) = mpsc::channel::<DecodeJob>();
+            let rx = Arc::new(Mutex::new(rx));
+            for _ in 0..DECODE_WORKERS {
+                let rx = rx.clone();
+                std::thread::Builder::new()
+                    .name("scan-decode".into())
+                    .spawn(move || {
+                        loop {
+                            // Hold the lock only across `recv`, so a job wakes exactly one
+                            // worker and the rest stay parked (mirrors Rune's `ImageCache`).
+                            let job = {
+                                let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.recv()
+                            };
+                            match job {
+                                Ok(job) => job(),
+                                Err(_) => break, // the cache (and its Sender) was dropped
+                            }
+                        }
+                    })
+                    .expect("scan decode worker");
+            }
+            self.jobs = Some(tx);
+        }
     }
 
-    /// Drop every cached texture and in-flight marker (e.g. on a library swap).
+    /// Drop every cached texture, in-flight marker, and remembered failure (e.g. on a
+    /// library swap). The decode pool is kept.
     pub(crate) fn clear(&self) {
         *self.thumbs.borrow_mut() = BoundedCache::new(THUMB_CAP);
         *self.full.borrow_mut() = BoundedCache::new(FULL_CAP);
+        *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
         self.inflight.borrow_mut().clear();
     }
 
@@ -161,7 +233,14 @@ impl ScanArtCache {
         if let Some(img) = self.tier(tier).borrow().get(&key) {
             return Some(img.clone());
         }
-        if decode_kind(item.format) == Decode::Broken {
+        // A remembered permanent failure is not re-fetched/re-decoded every frame.
+        if self.failed.borrow().get(&key).is_some() {
+            return None;
+        }
+        // Unsupported format or a known decompression bomb: remember it and draw the
+        // placeholder, never fetching the bytes or spawning a decode.
+        if !is_decodable(item.format, item.dims) {
+            self.failed.borrow_mut().insert(key, ());
             return None;
         }
         if !self.inflight.borrow_mut().insert(key) {
@@ -173,12 +252,13 @@ impl ScanArtCache {
         match app_handle {
             Some(h) => {
                 let host = host.clone();
-                std::thread::spawn(move || {
+                let job: DecodeJob = Box::new(move || {
                     let p = produce(&host);
                     h.update(move |s: &mut crate::State, _tx: &mut rune::Tx| {
                         s.scan_art.finish(tier, key, p)
                     });
                 });
+                self.enqueue(key, job);
                 None
             }
             None => {
@@ -190,10 +270,27 @@ impl ScanArtCache {
         }
     }
 
+    /// Hand a decode job to the bounded pool. If the pool is absent or its workers have
+    /// stopped, drop the in-flight marker so a later frame can retry rather than wedge the
+    /// cell as "decoding" forever.
+    fn enqueue(&self, key: ScanKey, job: DecodeJob) {
+        match self.jobs.as_ref() {
+            Some(tx) if tx.send(job).is_ok() => {}
+            _ => {
+                self.inflight.borrow_mut().remove(&key);
+            }
+        }
+    }
+
     /// Land a produced decode on the UI thread: hand the bytes to Rune and cache the handle.
-    /// A `Failed` decode caches nothing, so the view keeps drawing the broken placeholder.
+    /// A `Failed` decode is remembered in the negative cache (not retried every frame); the
+    /// view keeps drawing the broken placeholder for it.
     pub(crate) fn finish(&self, tier: Tier, key: ScanKey, produced: Produced) {
         self.inflight.borrow_mut().remove(&key);
+        if let Produced::Failed = produced {
+            self.failed.borrow_mut().insert(key, ());
+            return;
+        }
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
@@ -205,7 +302,7 @@ impl ScanArtCache {
                 scale,
             } => cache.load_mime(bytes, &mime, px, scale),
             Produced::Rgba { w, h, rgba } => cache.rgba(w, h, rgba),
-            Produced::Failed => return, // uncached -> view shows the broken placeholder
+            Produced::Failed => unreachable!("handled above"),
         };
         self.tier(tier).borrow_mut().insert(key, image);
     }
@@ -220,6 +317,12 @@ impl ScanArtCache {
     #[cfg(test)]
     pub(crate) fn tier_len(&self, tier: Tier) -> usize {
         self.tier(tier).borrow().len()
+    }
+
+    /// Test-only: whether `key` is remembered as a permanent failure (negative cache).
+    #[cfg(test)]
+    pub(crate) fn is_failed(&self, key: ScanKey) -> bool {
+        self.failed.borrow().get(&key).is_some()
     }
 }
 
@@ -237,6 +340,11 @@ fn produce(
     let Ok(side) = host.side_bytes(album, index) else {
         return Produced::Failed;
     };
+    // Bound the input at the call site: the host caps side bytes too, but neither this path
+    // nor Rune's own decoder limits are ours to rely on, so refuse an oversize buffer here.
+    if side.bytes.len() as u64 > MAX_DECODE_BYTES {
+        return Produced::Failed;
+    }
     match decode_kind(format) {
         Decode::ImageCrate => Produced::Encoded {
             bytes: side.bytes,
@@ -260,20 +368,36 @@ fn produce(
 }
 
 /// Decode a JPEG XL to 8-bit straight-alpha sRGB RGBA (one 2D keyframe). `jxl-oxide` is
-/// pinned at `0.11`; `render_frame` + `image_all_channels` are its 0.11 accessors.
+/// pinned at `0.11`; `render_frame` + `image_all_channels` are its 0.11 accessors. Refuses a
+/// decompression bomb from the header's DECLARED dimensions before `render_frame` allocates
+/// any pixel buffer (an allocation abort is uncatchable), and bounds the input size.
 pub(crate) fn decode_jxl_rgba(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     use jxl_oxide::JxlImage;
+    if bytes.len() as u64 > MAX_DECODE_BYTES {
+        anyhow::bail!("jxl input of {} bytes exceeds the decode cap", bytes.len());
+    }
     // `jxl-oxide`'s error is a boxed `dyn Error`, which `?` can't lift into `anyhow` directly.
     let image = JxlImage::builder()
         .read(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow::anyhow!("jxl read: {e}"))?;
+    // Gate on the declared size BEFORE decoding: `render_frame` would allocate `w*h*channels`
+    // floats for a crafted 60000x60000 header and OOM-abort the whole process.
+    let (dw, dh) = (u64::from(image.width()), u64::from(image.height()));
+    if dw == 0 || dh == 0 || exceeds_pixel_budget(dw, dh) {
+        anyhow::bail!("jxl dimensions {dw}x{dh} exceed the decode budget");
+    }
     let render = image
         .render_frame(0)
         .map_err(|e| anyhow::anyhow!("jxl render: {e}"))?;
     let fb = render.image_all_channels();
     let (w, h, ch) = (fb.width() as u32, fb.height() as u32, fb.channels());
+    if ch == 0 {
+        anyhow::bail!("jxl frame has no channels");
+    }
+    // Gated above, so `w*h <= MAX_PIXELS`; the u64 product cannot overflow the `usize` cap.
+    let cap = usize::try_from(u64::from(w) * u64::from(h) * 4).unwrap_or(0);
     let src = fb.buf(); // &[f32], row-major, `ch` channels
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let mut out = Vec::with_capacity(cap);
     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     for px in src.chunks_exact(ch) {
         match ch {
@@ -331,19 +455,95 @@ mod tests {
         let a = scan_stamp(0, 10, 20);
         let b = scan_stamp(0, 11, 20);
         assert_ne!(a, b, "a size change changes the stamp");
+        let c = scan_stamp(0, 10, 21);
+        assert_ne!(a, c, "an mtime-only change changes the stamp");
     }
 
     #[test]
     fn decode_jxl_rgba_decodes_a_tiny_fixture_to_rgba8() {
         let bytes = include_bytes!("testdata/tiny.jxl");
         let (w, h, rgba) = decode_jxl_rgba(bytes).expect("tiny.jxl decodes");
+        assert_eq!((w, h), (2, 2), "the fixture is the known 2x2 image");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        assert!(w >= 1 && h >= 1);
     }
 
     #[test]
     fn decode_jxl_rgba_errs_on_truncated_bytes_without_panicking() {
         assert!(decode_jxl_rgba(b"not a jxl").is_err());
+    }
+
+    /// `FF 0A` + a `SizeHeader` declaring `w x h` (18-bit `size()` fields) + an
+    /// `all_default` metadata bit + zero padding so `jxl-oxide` parses the header. Lets a
+    /// test hand `decode_jxl_rgba` a decompression bomb without owning gigabytes of pixels.
+    fn crafted_jxl_header(w: u32, h: u32) -> Vec<u8> {
+        // LSB-first bit writer, matching the JXL codestream bit order.
+        let mut bits: Vec<u8> = Vec::new();
+        let mut put = |value: u32, n: u32| {
+            for i in 0..n {
+                bits.push(((value >> i) & 1) as u8);
+            }
+        };
+        put(0, 1); // small = false
+        put(2, 2); // height selector -> 1 + u(18)
+        put(h - 1, 18);
+        put(0, 3); // ratio = 0 (explicit width)
+        put(2, 2); // width selector -> 1 + u(18)
+        put(w - 1, 18);
+        put(1, 1); // ImageMetadata all_default = true
+        let mut out = vec![0xFF, 0x0A];
+        let mut packed = vec![0u8; bits.len().div_ceil(8)];
+        for (i, b) in bits.iter().enumerate() {
+            if *b == 1 {
+                packed[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&packed);
+        out.extend(std::iter::repeat_n(0u8, 128)); // enough for the header-bundle read
+        out
+    }
+
+    #[test]
+    fn decode_jxl_rgba_rejects_a_header_declaring_a_decompression_bomb() {
+        // The header parses (declared 30000x30000 = 9e8 pixels), but the pixel-budget gate
+        // rejects it BEFORE render_frame allocates any buffer: Err, never an OOM abort.
+        let bomb = crafted_jxl_header(30_000, 30_000);
+        let err = decode_jxl_rgba(&bomb).expect_err("a 9e8-pixel header is refused");
+        assert!(
+            err.to_string().contains("exceed"),
+            "the dimension gate fired before decode, not render: {err}"
+        );
+    }
+
+    #[test]
+    fn exceeds_pixel_budget_flags_a_bomb_passes_normal_sizes_and_never_overflows() {
+        assert!(exceeds_pixel_budget(30_000, 30_000));
+        assert!(!exceeds_pixel_budget(4_000, 4_000));
+        assert!(!exceeds_pixel_budget(0, 0));
+        // Saturating math: the largest possible product does not panic on overflow.
+        assert!(exceeds_pixel_budget(
+            u64::from(u32::MAX),
+            u64::from(u32::MAX)
+        ));
+    }
+
+    #[test]
+    fn decodability_skips_unsupported_formats_and_decompression_bombs() {
+        assert!(dims_over_budget(Some((30_000, 30_000))));
+        assert!(!dims_over_budget(Some((200, 200))));
+        assert!(!dims_over_budget(None), "unknown dims cannot be pre-judged");
+        assert!(is_decodable(Some(ImageFormat::Jpeg), Some((200, 200))));
+        assert!(
+            !is_decodable(Some(ImageFormat::Jpeg), Some((30_000, 30_000))),
+            "an oversize image is routed to the placeholder, never fetched/decoded"
+        );
+        assert!(
+            !is_decodable(Some(ImageFormat::Avif), None),
+            "unsupported -> placeholder"
+        );
+        assert!(
+            is_decodable(Some(ImageFormat::Jxl), None),
+            "unknown dims are still tried; decode_jxl_rgba's gate backstops"
+        );
     }
 
     // ---- Cache-level behaviour (headless, no PlayerHandle needed) -------------------------
@@ -406,12 +606,17 @@ mod tests {
             "a hit returns the same handle, no re-decode"
         );
 
-        // A failed decode is never cached: the view falls back to the broken placeholder.
+        // A failed decode caches no texture but is REMEMBERED (negative cache), so a later
+        // frame returns the placeholder without re-fetching/re-decoding (no decode storm).
         let miss = ScanKey::new(album(), &item(1, ImageFormat::Jxl, 2), Tier::Thumb);
         cache.finish(Tier::Thumb, miss, Produced::Failed);
         assert!(
             cache.cached(Tier::Thumb, miss).is_none(),
-            "a failure caches nothing"
+            "a failure caches no texture"
+        );
+        assert!(
+            cache.is_failed(miss),
+            "a failure is remembered so it is not retried every frame"
         );
     }
 

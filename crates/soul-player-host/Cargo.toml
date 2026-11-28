@@ -129,6 +129,11 @@ features = ["coreaudio-exclusive"]
 
 [dev-dependencies]
 tempfile = "3"
+# The read-only real-library check (`real_library_v9_cold_then_warm`, `#[ignore]`)
+# drives the backend scan engine and reads core `ScanStats::files_opened` to assert a
+# warm rescan opens zero files, a stat the host boundary does not surface. Dev-only;
+# the shipped host reaches core's scan through `soul-player-backend`, not directly.
+soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
 # Test-only counting global allocator for constraint-driven memory tests (assert a
 # hot path allocates nothing). Kept in its own crate so this one stays
 # `#![forbid(unsafe_code)]` while still installing the allocator in the test build.

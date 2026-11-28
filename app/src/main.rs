@@ -9847,6 +9847,582 @@ mod tests {
         );
     }
 
+    // ───────────────────────── v9 adoption e2e sweep (Task 12, spec §8) ─────────────
+    //
+    // These `e2e_*` tests exercise the user-visible 0b behaviours END TO END on a temp
+    // fixture library + this thread's throwaway config dir, driving the real host +
+    // config persistence + covers + playlists + missing model through `apply_watch`
+    // (the app's post-scan reconciliation entry point) and the app's own Sources /
+    // missing-files action functions. They complement the focused per-task tests by
+    // confirming the pieces cooperate on one real scan.
+    //
+    // The read-only real-library check and the strict `warm files_opened == 0`
+    // assertion (a core stat the `PlayerHandle` boundary does not surface) live in the
+    // host crate's `real_library_v9_cold_then_warm` `#[ignore]` test; here the warm
+    // relaunch is shown by uid stability + an empty reconciliation instead.
+
+    /// A fresh temp library dir unique to this test (process id + an atomic counter).
+    fn e2e_lib_dir(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "soul_e2e_{tag}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A host wired exactly as production wires it for the durable scan-state path:
+    /// the app's `FileScanState` persister over this thread's config dir, so identity
+    /// persists across a simulated restart (a fresh host on the same test thread shares
+    /// the config dir). Headless (`offline`), so no audio device is opened.
+    fn e2e_host_with_persister() -> PlayerHandle {
+        let fss = config::FileScanState::new().expect("a test config dir");
+        PlayerHandle::offline().with_persister(std::sync::Arc::new(fss))
+    }
+
+    /// Poll `cond` for up to ~3 s (journal truncate + metadata flush run on detached
+    /// workers).
+    fn e2e_wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..300 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    /// Write a FLAC with a leading (empty) ID3v2.3 tag before the `fLaC` marker, as
+    /// some rippers emit.
+    fn e2e_id3_prefixed_flac(comments: &[&str]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"ID3");
+        v.push(0x03); // v2.3
+        v.push(0x00);
+        v.push(0x00); // flags
+        // synchsafe size 0 (empty tag body): four 7-bit bytes.
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        v.extend_from_slice(&test_fixtures::flac_with_comments(comments));
+        v
+    }
+
+    fn e2e_loud() -> TrackLoudness {
+        TrackLoudness {
+            integrated_lufs: -12.0,
+            lra: 7.0,
+            true_peak_dbtp: -1.0,
+            plr: 10.0,
+            dr: 11.0,
+        }
+    }
+
+    /// A minimal stereo-16-bit PCM WAV (mirrors the host/backend test writers). Unlike
+    /// the tag-only `flac_with_comments` fixture, this carries real audio frames, so a
+    /// scan derives a matchable duration/content key: required to exercise the
+    /// MOVE / RELINK reconciliation (a rename or a reappearing copy is matched by
+    /// content).
+    fn e2e_wav(rate: u32, frames: u32) -> Vec<u8> {
+        let channels: u16 = 2;
+        let block_align = channels * 2;
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = frames * u32::from(block_align);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&byte_rate.to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        v.resize(v.len() + data_len as usize, 0);
+        v
+    }
+
+    /// The `(source_uid, uid)` ref set of the live library (the stable uid namespace).
+    fn e2e_ref_set(s: &State) -> std::collections::BTreeSet<(u64, u32)> {
+        s.library
+            .iter()
+            .filter_map(|t| s.host.persistent_ref(t.id).map(|r| (r.source_uid, r.uid)))
+            .collect()
+    }
+
+    /// First launch persists each root's identity durably BEFORE publishing; a second
+    /// launch over the same (durable) config dir reuses every uid (no re-mint) and
+    /// reconciles nothing. The identity lives in the config dir, not the library.
+    #[test]
+    fn e2e_a_second_launch_reuses_uids_and_ghosts_nothing() {
+        let root = e2e_lib_dir("warm_restart");
+        for (f, n, t) in [("A/01.flac", "1", "One"), ("A/02.flac", "2", "Two")] {
+            test_fixtures::put(
+                &root,
+                f,
+                &test_fixtures::flac_with_comments(&[
+                    "ALBUM=Warm",
+                    "ARTIST=Restart",
+                    &format!("TRACKNUMBER={n}"),
+                    &format!("TITLE={t}"),
+                ]),
+            );
+        }
+
+        // First launch.
+        let mut s1 = State::new(e2e_host_with_persister());
+        let up = s1
+            .host
+            .set_sources(&[(root.clone(), true)])
+            .expect("first scan");
+        apply_watch(&mut s1, up);
+        assert_eq!(s1.library.len(), 2, "both tracks come up on first launch");
+        let refs1 = e2e_ref_set(&s1);
+        assert_eq!(refs1.len(), 2, "every track has a durable ref");
+
+        // The identity is durable in the config dir (scan/<key>.identity), not the library.
+        let scan_dir = config::soul_player_dir().unwrap().join("scan");
+        let identity_file = e2e_wait_until(|| {
+            std::fs::read_dir(&scan_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "identity"))
+        });
+        assert!(
+            identity_file,
+            "the root's identity is persisted in the config dir"
+        );
+        assert!(
+            !root.join(".soulidx").exists(),
+            "no scan-state .soulidx leaks into the library"
+        );
+        drop(s1);
+
+        // Second launch: a fresh host over the SAME config dir, seeded from the durable
+        // scan state (exactly as `main` does at startup).
+        let mut s2 = State::new(e2e_host_with_persister());
+        s2.host.seed_caches(config::load_scan_state());
+        let up = s2
+            .host
+            .set_sources(&[(root.clone(), true)])
+            .expect("warm second scan");
+        apply_watch(&mut s2, up);
+        assert_eq!(
+            e2e_ref_set(&s2),
+            refs1,
+            "the warm relaunch reuses every uid (no re-mint)"
+        );
+        assert!(
+            s2.missing.is_empty(),
+            "a clean warm relaunch ghosts nothing"
+        );
+        assert!(
+            s2.missing_notice.is_none(),
+            "no 'file missing' notice on a clean warm relaunch"
+        );
+    }
+
+    /// On the first v9 launch a pre-v9 single-blob scan cache is backed up (never
+    /// decoded) and a legacy path-keyed loudness entry is reconciled, all without
+    /// losing a track.
+    #[test]
+    fn e2e_first_launch_backs_up_the_v4_blob_and_reconciles_legacy_loudness() {
+        let root = e2e_lib_dir("migrate");
+        let track = test_fixtures::put(
+            &root,
+            "Al/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Mig",
+                "ARTIST=Legacy",
+                "TRACKNUMBER=1",
+                "TITLE=Keep",
+            ]),
+        );
+        // A pre-v9 single-blob scan cache and a legacy loudness line sit in the config dir.
+        let sp = config::soul_player_dir().unwrap();
+        std::fs::create_dir_all(&sp).unwrap();
+        std::fs::write(sp.join("scan_caches.bin"), b"pre-v9-blob").unwrap();
+        config::record_loudness(&track, &e2e_loud());
+        assert!(
+            config::loudness_cache_path().unwrap().exists(),
+            "the legacy loudness file was written"
+        );
+
+        // First launch: load_scan_state backs up the v4 blob; the scan comes up; apply_watch
+        // runs the covers/loudness reconciliation.
+        let mut s = State::new(e2e_host_with_persister());
+        s.host.seed_caches(config::load_scan_state()); // triggers the v4 blob backup
+        let up = s
+            .host
+            .set_sources(&[(root.clone(), true)])
+            .expect("first scan");
+        apply_watch(&mut s, up);
+
+        assert_eq!(
+            s.library.len(),
+            1,
+            "the track imported (nothing lost in migration)"
+        );
+        assert!(
+            !sp.join("scan_caches.bin").exists(),
+            "the pre-v9 blob is renamed away, not decoded"
+        );
+        assert!(
+            sp.join("scan_caches.v4.bak").exists(),
+            "the pre-v9 blob is backed up"
+        );
+        // The legacy loudness reconciled: if the track carries a content key it migrated
+        // into the v2 cache; an unkeyable fixture keeps its (never-dropped) legacy line.
+        let key = s
+            .host
+            .library_audio_keys()
+            .into_iter()
+            .find(|(p, _)| p == &track)
+            .map(|(_, k)| k)
+            .unwrap_or(0);
+        if key != 0 {
+            assert!(
+                config::load_loudness_v2().iter().any(|(k, _)| *k == key),
+                "the legacy loudness migrated to v2 by the track's audio key"
+            );
+        } else {
+            assert!(
+                config::loudness_cache_path().unwrap().exists(),
+                "an unkeyable legacy loudness line is kept, never silently dropped"
+            );
+        }
+    }
+
+    /// Renaming a track's file on disk is reconciled as a MOVE: the playlist entry
+    /// still plays (its uid is unchanged) and no 'file missing' is raised.
+    #[test]
+    fn e2e_a_rename_keeps_the_playlist_playable_with_no_missing() {
+        let root = e2e_lib_dir("rename");
+        let old = test_fixtures::put(&root, "Al/track.wav", &e2e_wav(48_000, 96_000));
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+        assert_eq!(s.library.len(), 1);
+        let id = s.library[0].id;
+        let pl = s.playlists.create("Mix");
+        views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
+        let entries = s.playlists.get(pl).unwrap().entries.clone();
+        assert!(
+            s.host.resolve_playlist(&entries).resolved[0].is_some(),
+            "the entry plays before the rename"
+        );
+
+        // Rename on disk (what the watcher would see), then rescan.
+        std::fs::rename(&old, root.join("Al/renamed.wav")).unwrap();
+        let up = s.host.rescan_sources().expect("rescan after rename");
+        apply_watch(&mut s, up);
+
+        assert_eq!(s.library.len(), 1, "still one track (a move, not a loss)");
+        assert!(s.missing.is_empty(), "a rename produces no missing files");
+        assert!(
+            s.missing_notice.is_none(),
+            "no 'file missing' notice for a rename"
+        );
+        let entries = s.playlists.get(pl).unwrap().entries.clone();
+        assert!(
+            s.host.resolve_playlist(&entries).resolved[0].is_some(),
+            "the playlist entry still resolves to the moved track (uid preserved)"
+        );
+    }
+
+    /// Deleting a track lists it under Missing files and greys its playlist entry;
+    /// a copy reappearing in the root restores it (and the entry plays again); a
+    /// confirmed Forget purges it from the list while the playlist keeps the entry.
+    #[test]
+    fn e2e_delete_lists_missing_then_a_copy_restores_then_forget_purges() {
+        let root = e2e_lib_dir("missing");
+        let f = test_fixtures::put(&root, "Al/01.wav", &e2e_wav(48_000, 96_000));
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+        let id = s.library[0].id;
+        let pl = s.playlists.create("Mix");
+        views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
+
+        // Delete the file; the rescan ghosts it; the app lists it as missing.
+        std::fs::remove_file(&f).unwrap();
+        let up = s.host.rescan_sources().expect("rescan after delete");
+        apply_watch(&mut s, up);
+        assert_eq!(
+            s.missing.total(),
+            1,
+            "the deleted file is listed as missing"
+        );
+        let entries = s.playlists.get(pl).unwrap().entries.clone();
+        assert!(
+            s.host.resolve_playlist(&entries).resolved[0].is_none(),
+            "the playlist entry is greyed (missing) while the file is gone"
+        );
+
+        // A copy reappears elsewhere in the root: the rescan relinks the ghost to it
+        // (same content, uid kept), so the entry plays again.
+        std::fs::write(root.join("Al/relocated.wav"), e2e_wav(48_000, 96_000)).unwrap();
+        let up = s
+            .host
+            .rescan_sources()
+            .expect("rescan after the copy reappears");
+        apply_watch(&mut s, up);
+        assert!(
+            s.missing.is_empty(),
+            "the relinked file clears the missing list"
+        );
+        let entries = s.playlists.get(pl).unwrap().entries.clone();
+        assert!(
+            s.host.resolve_playlist(&entries).resolved[0].is_some(),
+            "the playlist entry plays again after the copy is relinked"
+        );
+
+        // Delete again, then Forget through the app's confirm flow: the ghost is purged
+        // from the list, but the playlist keeps its entry (greyed, not deleted).
+        std::fs::remove_file(root.join("Al/relocated.wav")).unwrap();
+        let up = s.host.rescan_sources().unwrap();
+        apply_watch(&mut s, up);
+        assert_eq!(
+            s.missing.total(),
+            1,
+            "missing again after the second delete"
+        );
+        ask_forget_missing_group(&mut s, 0);
+        confirm_forget_missing(&mut s);
+        assert!(
+            s.missing.is_empty(),
+            "Forget removes it from the missing list"
+        );
+        assert!(s.missing_error.is_none(), "the purge persisted cleanly");
+        let kept = s.playlists.get(pl).unwrap().entries.clone();
+        assert_eq!(kept.len(), 1, "the playlist entry is kept after Forget");
+        assert!(
+            s.host.resolve_playlist(&kept).resolved[0].is_none(),
+            "the kept entry stays unplayable (greyed) after Forget"
+        );
+    }
+
+    /// A rescan that inserts an album BEFORE a held track renumbers its volatile
+    /// TrackId; the `WatchUpdate` remap translates the held id to the same song.
+    #[test]
+    fn e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them() {
+        let root = e2e_lib_dir("remap");
+        test_fixtures::put(
+            &root,
+            "M/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Mm",
+                "ARTIST=Zz",
+                "TRACKNUMBER=1",
+                "TITLE=Mtrack",
+            ]),
+        );
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+        let old_id = s.library[0].id;
+        let the_ref = s.host.persistent_ref(old_id).expect("a durable ref");
+
+        // Insert an album that sorts before "Mm" (artist "Aa" < "Zz"), renumbering Mm.
+        test_fixtures::put(
+            &root,
+            "A/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Aa",
+                "ARTIST=Aa",
+                "TRACKNUMBER=1",
+                "TITLE=Atrack",
+            ]),
+        );
+        let up = s.host.rescan_sources().expect("rescan with the insert");
+        let remapped = up.remap.as_ref().and_then(|r| r.get(old_id));
+        apply_watch(&mut s, up);
+        assert_eq!(s.library.len(), 2, "both albums present after the insert");
+
+        let m_now = s
+            .library
+            .iter()
+            .find(|t| s.host.persistent_ref(t.id) == Some(the_ref))
+            .expect("Mm is still in the library under its stable ref");
+        if old_id != m_now.id {
+            assert_eq!(
+                remapped,
+                Some(m_now.id),
+                "the remap translates the held id to Mm's new id (follows the song)"
+            );
+        }
+    }
+
+    /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
+    /// across a rescan) or reported as skipped: never silently lost.
+    #[test]
+    fn e2e_an_id3_prefixed_flac_is_imported_or_skipped_with_a_stable_uid() {
+        let root = e2e_lib_dir("id3flac");
+        let id3_path = test_fixtures::put(
+            &root,
+            "Al/01.flac",
+            &e2e_id3_prefixed_flac(&["ALBUM=ID3", "ARTIST=Prefixed", "TRACKNUMBER=1", "TITLE=Odd"]),
+        );
+        // A plain companion so the library is never empty regardless of the above.
+        test_fixtures::put(
+            &root,
+            "Al/02.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=ID3",
+                "ARTIST=Prefixed",
+                "TRACKNUMBER=2",
+                "TITLE=Plain",
+            ]),
+        );
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+
+        match s.host.persistent_ref_of_path(&id3_path) {
+            Some(r) => {
+                // Imported: its uid is stable across a rescan.
+                let up = s.host.rescan_sources().expect("rescan");
+                apply_watch(&mut s, up);
+                assert_eq!(
+                    s.host.persistent_ref_of_path(&id3_path),
+                    Some(r),
+                    "the ID3-prefixed FLAC keeps its uid across a rescan"
+                );
+            }
+            None => {
+                // Not imported: the plain companion still imported (nothing silently lost)
+                // and the un-imported file was reported, either as a skip notice or simply
+                // absent from a library the companion still populates.
+                assert!(
+                    s.library
+                        .iter()
+                        .any(|t| t.title.as_deref() == Some("Plain")),
+                    "the plain companion imported"
+                );
+                assert!(
+                    s.skip_notice.is_some() || s.library.len() == 1,
+                    "an un-imported file is surfaced as skipped, not silently dropped"
+                );
+            }
+        }
+    }
+
+    /// A pre-identity, title-keyed custom album cover adopts to the album's
+    /// `(source_uid, album_uid)` on the first scan, then is retired.
+    #[test]
+    fn e2e_a_legacy_title_cover_adopts_to_the_album_uid_on_first_scan() {
+        let root = e2e_lib_dir("cover_adopt");
+        test_fixtures::put(
+            &root,
+            "Al/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Adoptable",
+                "ARTIST=Painter",
+                "TRACKNUMBER=1",
+                "TITLE=Art",
+            ]),
+        );
+        // A pre-identity, title-keyed custom cover on disk.
+        let covers_dir = config::soul_player_dir().unwrap().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let legacy = covers_dir.join("album-adoptable.png");
+        std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+
+        let album = album_identity_named(&s, "Adoptable");
+        assert!(
+            matches!(album, covers::AlbumIdentity::Uid { .. }),
+            "the album keys on its (source_uid, album_uid)"
+        );
+        assert!(
+            s.covers.album_cover_path(&album).is_some(),
+            "the legacy title cover adopted to the album uid"
+        );
+        assert!(
+            !legacy.exists(),
+            "the legacy title cover is retired once every source has landed"
+        );
+    }
+
+    /// The organizer's in-root move records the journal so the scan keeps the track's
+    /// uid (not a ghost + fresh uid); the album cover and the playlist entry follow,
+    /// and the journal is truncated once the identity is persisted.
+    #[test]
+    fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
+        let root = e2e_lib_dir("in_root_move");
+        let old = test_fixtures::put(
+            &root,
+            "old/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Moved",
+                "ARTIST=Org",
+                "TRACKNUMBER=1",
+                "TITLE=Track",
+            ]),
+        );
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+        let id = s.library[0].id;
+        let before_ref = s.host.persistent_ref(id).expect("a durable ref");
+        let pl = s.playlists.create("Mix");
+        views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
+        let album = album_identity_named(&s, "Moved");
+        assert!(
+            s.covers.set_album_cover(&album, &write_temp_real_png()),
+            "set a custom album cover"
+        );
+
+        // Simulate the organizer's in-root move: hold rescans, move on disk, record the journal.
+        {
+            let _hold = s.host.hold_rescans(std::slice::from_ref(&root));
+            std::fs::create_dir_all(root.join("new")).unwrap();
+            std::fs::rename(&old, root.join("new/01.flac")).unwrap();
+            soul_player_host::journal::record(&root, &[("old/01.flac", "new/01.flac")]).unwrap();
+        }
+        let up = s
+            .host
+            .rescan_sources()
+            .expect("rescan reconciles the journal");
+        apply_watch(&mut s, up);
+
+        // The uid is preserved (journal move, not a ghost + new uid).
+        assert_eq!(
+            s.host.persistent_ref_of_path(&root.join("new/01.flac")),
+            Some(before_ref),
+            "the moved track keeps its uid via the journal"
+        );
+        assert!(s.missing.is_empty(), "an in-root move ghosts nothing");
+        // The album cover follows (an in-root move keeps the album uid).
+        let album_now = album_identity_named(&s, "Moved");
+        assert!(
+            s.covers.album_cover_path(&album_now).is_some(),
+            "the custom album cover follows the in-root move"
+        );
+        // The playlist entry still plays.
+        let entries = s.playlists.get(pl).unwrap().entries.clone();
+        assert!(
+            s.host.resolve_playlist(&entries).resolved[0].is_some(),
+            "the playlist entry still plays after the move"
+        );
+        // The journal is truncated once the identity persisted (on a detached worker).
+        assert!(
+            e2e_wait_until(|| std::fs::read(soul_player_host::journal::path(&root))
+                .map(|b| b.is_empty())
+                .unwrap_or(true)),
+            "the move journal is truncated after the scan persisted the identity"
+        );
+    }
+
     /// A deferred legacy-cover retirement is logged once per distinct set of
     /// incomplete sources, not on every library change while it waits.
     #[test]

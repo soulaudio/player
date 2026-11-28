@@ -6496,4 +6496,234 @@ mod tests {
             RelinkFailure::UidInUse(p)
         );
     }
+
+    /// READ-ONLY end-to-end check against a real on-disk library. `#[ignore]`d; run
+    /// manually with (default root `E:\audio-library`, override via the env var):
+    ///
+    /// ```text
+    /// SOUL_PLAYER_FOLDER=E:/audio-library \
+    ///   CARGO_TARGET_DIR=E:/cargo-target/ng-phase0b CARGO_BUILD_JOBS=4 \
+    ///   cargo test --manifest-path crates/soul-player-host/Cargo.toml \
+    ///     real_library_v9_cold_then_warm -- --ignored --nocapture
+    /// ```
+    ///
+    /// Drives the real backend scan + bake path the host runs internally (the
+    /// persist-identity-before-publish sequence), using the backend `Library` for the
+    /// aggregate (so the stack's catalog, not just a raw outcome, is exercised) and the
+    /// core scan directly for the warm `files_opened` stat the `PlayerHandle` boundary
+    /// does not surface. It asserts:
+    ///  - the library comes up (2047 tracks, 52 albums),
+    ///  - a warm rescan opens **0** files and reissues no uid (identical `Identity`),
+    ///  - the identity encodes to bytes that live in the (temp) config dir, not the library,
+    ///  - and the library is **byte-for-byte unchanged** (no path / size / mtime change,
+    ///    and no `.soulidx/` lock or journal appears, since nothing is recorded).
+    ///
+    /// It never writes under the library root. Cold / warm timing is printed, not gated.
+    #[test]
+    #[ignore]
+    fn real_library_v9_cold_then_warm() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Instant, SystemTime};
+
+        let lib_dir = std::env::var_os("SOUL_PLAYER_FOLDER")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+        if !lib_dir.is_dir() {
+            eprintln!(
+                "SKIP real_library_v9_cold_then_warm: {} is absent \
+                 (set SOUL_PLAYER_FOLDER to a real library to run it)",
+                lib_dir.display()
+            );
+            return;
+        }
+
+        // A recursive snapshot of the library tree: path -> (len, mtime). Deterministic
+        // (BTreeMap), so `before == after` is a byte-for-byte unchanged assertion.
+        fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
+            let mut out = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(md) = e.metadata() else { continue };
+                    if md.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.insert(p, (md.len(), md.modified().ok()));
+                    }
+                }
+            }
+            out
+        }
+
+        let before = snapshot(&lib_dir);
+        assert!(!before.is_empty(), "the library snapshot is non-empty");
+        let soulidx_before = lib_dir.join(soul_audio_import::INDEX_DIR).exists();
+
+        // A temp config dir stands in for the app's config dir: the identity bytes are
+        // written here, never under the library.
+        let cfg = tempfile::Builder::new()
+            .prefix("real_lib_cfg")
+            .tempdir()
+            .unwrap();
+
+        let roots = vec![lib_dir.clone()];
+        let no_loudness: HashMap<u64, TrackLoudness> = HashMap::new();
+        let target = AtomicUsize::new(4);
+        let mut noprog = |_p: ScanProgress| {};
+
+        // --- COLD scan + bake through the backend Library (the host's scan engine) ---
+        let t = Instant::now();
+        let cold = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &target,
+            &mut noprog,
+            &no_loudness,
+        )
+        .expect("cold scan+bake of the real library");
+        let cold_elapsed = t.elapsed();
+
+        let tracks = cold.library.len();
+        let albums: BTreeSet<(u64, u32)> = cold
+            .library
+            .views_by(BrowseAxis::Album)
+            .iter()
+            .filter_map(|v| v.album_ref.as_ref().map(|a| (a.source_uid, a.album_uid)))
+            .collect();
+        let album_count = albums.len();
+        let album_cover_candidates = cold.roots[0]
+            .covers
+            .iter()
+            .filter(|c| !c.is_empty())
+            .count();
+        eprintln!(
+            "cold: {tracks} tracks, {album_count} albums, {album_cover_candidates} albums with a \
+             cover/side candidate, in {cold_elapsed:?}"
+        );
+        assert_eq!(tracks, 2047, "expected real-library track count");
+        assert_eq!(album_count, 52, "expected real-library album count");
+
+        // Every track resolves to a durable ref (the stable uid namespace).
+        let cold_refs: BTreeSet<(u64, u32)> = cold
+            .library
+            .all_track_ids()
+            .into_iter()
+            .filter_map(|id| {
+                cold.library
+                    .persistent_ref(id)
+                    .map(|r| (r.source_uid, r.uid))
+            })
+            .collect();
+        assert_eq!(
+            cold_refs.len(),
+            tracks,
+            "every track has a persistent (source_uid, uid) ref"
+        );
+
+        // persist-identity-before-publish: the identity is encoded and written to the
+        // CONFIG dir (what `ScanStatePersister::persist_identity` does), never under the
+        // library. Record its size.
+        let cold_identity = cold.roots[0].cache.identity().clone();
+        let identity_bytes = cold_identity.encode();
+        let id_path = cfg.path().join("root-0.identity");
+        std::fs::write(&id_path, &identity_bytes).unwrap();
+        let identity_size = std::fs::metadata(&id_path).unwrap().len();
+        eprintln!(
+            "identity: {identity_size} bytes at {} (source_uid {:#018x})",
+            id_path.display(),
+            cold_identity.source_uid()
+        );
+        assert!(identity_size > 0, "the identity encodes to non-empty bytes");
+        assert!(
+            std::fs::read(&id_path).unwrap() == identity_bytes,
+            "the identity round-trips from the config dir"
+        );
+
+        // --- WARM rescan (the warm cache as prior; nothing changed on disk) ---
+        let warm_prior = cold.caches[0].clone();
+        let t = Instant::now();
+        let warm = soul_audio_import::scan_incremental_throttled(
+            &lib_dir,
+            &warm_prior,
+            4,
+            &target,
+            &mut noprog,
+        )
+        .expect("warm rescan of the real library");
+        let warm_elapsed = t.elapsed();
+        eprintln!(
+            "warm: files_opened={}, side_headers_read={}, dirs_listed={}, \
+             added={}, changed={}, removed={} in {warm_elapsed:?}",
+            warm.stats.files_opened,
+            warm.stats.side_headers_read,
+            warm.stats.dirs_listed,
+            warm.added.len(),
+            warm.changed.len(),
+            warm.removed.len(),
+        );
+        assert_eq!(
+            warm.stats.files_opened, 0,
+            "a warm rescan of an unchanged library opens no files"
+        );
+        assert!(
+            warm.added.is_empty() && warm.changed.is_empty() && warm.removed.is_empty(),
+            "a warm rescan reconciles nothing (no added/changed/removed)"
+        );
+        assert!(
+            warm.ghosts.is_empty() && warm.moves.is_empty() && warm.relinked.is_empty(),
+            "a warm rescan ghosts/moves/relinks nothing"
+        );
+        // The warm scan reissues no uid: its identity equals the cold one (order-
+        // independent `PartialEq`, stronger than a raw byte compare).
+        assert_eq!(
+            cold_identity,
+            *warm.cache.identity(),
+            "the warm rescan reuses the exact uid namespace (no reissue)"
+        );
+        assert!(
+            warm.journal_mark.is_empty(),
+            "no journal was read, so nothing would be truncated (an empty mark)"
+        );
+
+        // --- The library is byte-for-byte unchanged, and no scan-state leaked into it ---
+        let after = snapshot(&lib_dir);
+        let created_or_changed: Vec<&PathBuf> = after
+            .iter()
+            .filter(|(p, m)| before.get(*p) != Some(*m))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(
+            created_or_changed.is_empty(),
+            "paths were created or modified under the read-only library: {created_or_changed:?}"
+        );
+        let removed: Vec<&PathBuf> = before.keys().filter(|p| !after.contains_key(*p)).collect();
+        assert!(
+            removed.is_empty(),
+            "paths disappeared from the read-only library: {removed:?}"
+        );
+        assert_eq!(before, after, "the library is byte-for-byte unchanged");
+        // No `.soulidx/` lock or journal appeared (identity/scan state is the app's, in
+        // the config dir): either it was already there, or (the normal case) it is absent.
+        let soulidx_after = lib_dir.join(soul_audio_import::INDEX_DIR).exists();
+        assert_eq!(
+            soulidx_before, soulidx_after,
+            "a .soulidx scan-state artifact must not appear under the library (none is recorded)"
+        );
+        assert!(
+            !soulidx_after,
+            "the read-only library has no .soulidx directory (scan state lives in the config dir)"
+        );
+
+        eprintln!(
+            "PASS real_library_v9_cold_then_warm: {tracks} tracks / {album_count} albums; \
+             warm files_opened=0; identity {identity_size} B in the config dir; library unchanged. \
+             cold {cold_elapsed:?}, warm {warm_elapsed:?}"
+        );
+    }
 }

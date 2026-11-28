@@ -7,11 +7,17 @@
 //! baked `.soulidx` bytes so they can be shipped to a remote client, and a
 //! trivial framing format to bundle several of them into one blob.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Context;
-use soul_player_backend::{IncrementalBuild, IndexBlob, Library, ScanCache};
+use serde::{Deserialize, Serialize};
+use soul_player_backend::{
+    AlbumEntry, CoverChoice, Identity, IncrementalBuild, IndexBlob, Library, Metadata,
+    SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, SideFileLocation, SideImage, SideLookup,
+    journal, load_covers,
+};
 
 use crate::domain::IndexVersion;
 use crate::domain::ports::IndexPort;
@@ -27,8 +33,22 @@ pub struct CoreIndex {
     /// payload framed by [`index_bytes`](IndexPort::index_bytes). Each is a
     /// shared [`IndexBlob`] carried straight out of the scan, never deep-copied.
     source_bytes: Vec<IndexBlob>,
-    #[allow(dead_code)] // kept for a future `rescan`; not read yet.
+    /// The watched roots, parallel to [`source_uids`](Self::source_uids).
     roots: Vec<PathBuf>,
+    /// Each root's random `source_uid` (parallel to `roots`), the stable library
+    /// id a client addresses side files + thumbnails by.
+    source_uids: Vec<u64>,
+    /// Per-source, per-local-album cover candidates (from `RootScan::covers`),
+    /// indexed `[source][local_album]`: the source for a `cover`-slot thumbnail.
+    covers: Vec<Vec<Vec<CoverChoice>>>,
+    /// `(source_uid, album_uid)` → the album's location, built once per scan so a
+    /// side/thumb request resolves a stable uid to the volatile `AlbumId` without
+    /// rescanning the album space (user decision D7).
+    albums: HashMap<(u64, u32), AlbumEntry>,
+    /// The durable state directory this index persisted its identity under and
+    /// keeps its thumbnail cache in; `None` for a stateless cold scan (the
+    /// legacy [`scan`](Self::scan), kept for tests).
+    state_dir: Option<PathBuf>,
     version: AtomicU64,
 }
 
@@ -42,30 +62,504 @@ impl CoreIndex {
     /// per root (`scan_many` keeps only a reader built from them, discarding
     /// the bytes), exactly the payload `index_bytes` needs to serve a
     /// client. Version starts at 1.
+    ///
+    /// This is the **stateless** entry point: it mints a fresh `source_uid` per
+    /// root every call, so it is kept only for tests and callers that do not
+    /// need identity to survive a restart. A real server uses
+    /// [`scan_with_state`](Self::scan_with_state) so its library identity is
+    /// durable (a client's remote playlist refs stay valid across restarts).
     pub fn scan(roots: Vec<PathBuf>) -> anyhow::Result<Self> {
         let priors = vec![ScanCache::default(); roots.len()];
-        let threads = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(4);
-        let target = AtomicUsize::new(threads);
-        // The server has no loudness analysis (no playback actor), so bake without it.
-        let no_loudness = std::collections::HashMap::new();
-        let IncrementalBuild { library, bytes, .. } = Library::scan_many_incremental(
-            &roots,
-            &priors,
-            threads,
-            &target,
-            &mut |_| {},
-            &no_loudness,
-        )
-        .context("scanning configured roots")?;
-        Ok(Self {
+        let build = run_scan(&roots, &priors)?;
+        Ok(Self::assemble(build, roots, None))
+    }
+
+    /// Scan `roots`, persisting each root's library [`Identity`] durably under
+    /// `state_dir` **before** keeping its bake, so the `source_uid` and uids are
+    /// **stable across restarts** (the companion to the desktop app's durable
+    /// identity): a prior identity under `state_dir` is loaded as the scan's
+    /// prior, so core reuses the same `source_uid` instead of minting a new
+    /// library namespace. The move journal is truncated only **after** the
+    /// identity is on disk. The re-extractable metadata half is persisted
+    /// best-effort (a lost write only re-reads files next boot).
+    ///
+    /// A persist failure at boot is fatal (returns `Err`): the server would
+    /// otherwise serve uids that are not durable, which a crash could re-mint.
+    pub fn scan_with_state(roots: Vec<PathBuf>, state_dir: &Path) -> anyhow::Result<Self> {
+        let persister = ServerScanState::new(state_dir);
+        let priors: Vec<ScanCache> = roots
+            .iter()
+            .map(|r| persister.load_prior(r).unwrap_or_default())
+            .collect();
+        let build = run_scan(&roots, &priors)?;
+        // Persist each rescanned root's identity BEFORE keeping its bake; only
+        // then truncate its move journal. A persist failure fails the boot.
+        for rs in &build.roots {
+            persister
+                .persist_identity(&rs.root, rs.cache.identity())
+                .with_context(|| {
+                    format!("persisting library identity for {}", rs.root.display())
+                })?;
+            persister.persist_metadata(&rs.root, rs.cache.metadata());
+            if let Err(e) = journal::truncate(&rs.root, &rs.journal_mark) {
+                tracing::warn!(root = %rs.root.display(), "move-journal truncate failed: {e}");
+            }
+        }
+        Ok(Self::assemble(build, roots, Some(state_dir.to_path_buf())))
+    }
+
+    /// Build a [`CoreIndex`] from a finished scan: capture the baked bytes, the
+    /// per-source identities, the per-album cover candidates, and the
+    /// `(source_uid, album_uid)` → album map. Version starts at 1.
+    fn assemble(build: IncrementalBuild, roots: Vec<PathBuf>, state_dir: Option<PathBuf>) -> Self {
+        let IncrementalBuild {
+            library,
+            bytes,
+            roots: root_scans,
+            ..
+        } = build;
+        let source_uids = library.source_uids().to_vec();
+        let covers = root_scans.into_iter().map(|r| r.covers).collect();
+        let albums = library
+            .album_entries()
+            .into_iter()
+            .map(|e| ((e.source_uid, e.album_uid), e))
+            .collect();
+        Self {
             library,
             source_bytes: bytes,
             roots,
+            source_uids,
+            covers,
+            albums,
+            state_dir,
             version: AtomicU64::new(1),
-        })
+        }
     }
+
+    /// The `source_uid` minted for library root `root` (matched case-insensitively
+    /// on Windows, where the filesystem is), or `None` when `root` is not one of
+    /// this index's roots.
+    #[must_use]
+    pub fn source_uid_of(&self, root: &Path) -> Option<u64> {
+        let want = normalized_root(root);
+        self.roots
+            .iter()
+            .position(|r| normalized_root(r) == want)
+            .map(|i| self.source_uids[i])
+    }
+
+    /// Every album's `(source_uid, album_uid)` address, for a client (or a test)
+    /// that wants to enumerate the side-file/thumbnail targets the index serves.
+    #[must_use]
+    pub fn album_refs(&self) -> Vec<(u64, u32)> {
+        self.albums.keys().copied().collect()
+    }
+
+    /// Resolve side file `n` of album `(source_uid, album_uid)` for serving.
+    #[must_use]
+    pub fn side_file(&self, source_uid: u64, album_uid: u32, n: u32) -> SideServe {
+        let Some(entry) = self.albums.get(&(source_uid, album_uid)) else {
+            return SideServe::NotFound;
+        };
+        match self.library.side_file_at(entry.album_id, n) {
+            SideLookup::Found(loc) => SideServe::Found {
+                content_type: loc.content_type,
+                etag: side_etag(&loc),
+                path: loc.path,
+            },
+            SideLookup::Unknown => SideServe::NotFound,
+            SideLookup::Escape => SideServe::PathEscape,
+        }
+    }
+
+    /// Resolve the thumbnail source for `(source_uid, album_uid)` at `slot`: a
+    /// side-file image to decode, or the album's chosen cover bytes.
+    #[must_use]
+    pub fn thumb(&self, source_uid: u64, album_uid: u32, slot: ThumbSlot) -> ThumbSource {
+        let Some(entry) = self.albums.get(&(source_uid, album_uid)) else {
+            return ThumbSource::NotFound;
+        };
+        match slot {
+            ThumbSlot::Side(n) => match self.library.side_file_at(entry.album_id, n) {
+                SideLookup::Found(loc) => match loc.image {
+                    SideImage::Raster => ThumbSource::Image {
+                        etag: side_etag(&loc),
+                        path: loc.path,
+                    },
+                    SideImage::Unsupported => ThumbSource::Unsupported,
+                    SideImage::NotImage => ThumbSource::NotFound,
+                },
+                _ => ThumbSource::NotFound,
+            },
+            ThumbSlot::Cover => {
+                let candidates = self
+                    .covers
+                    .get(entry.source)
+                    .and_then(|per_album| per_album.get(entry.local_album));
+                match candidates {
+                    Some(cands) => match load_covers(std::slice::from_ref(cands))
+                        .into_iter()
+                        .next()
+                        .flatten()
+                    {
+                        // The cover changes only when the index is rebuilt, so the
+                        // index version keys its (disk-cached) thumbnail.
+                        Some(bytes) => ThumbSource::Cover {
+                            etag: format!("\"cover-v{}\"", self.version.load(Ordering::SeqCst)),
+                            bytes,
+                        },
+                        None => ThumbSource::NotFound,
+                    },
+                    None => ThumbSource::NotFound,
+                }
+            }
+        }
+    }
+
+    /// The thumbnail disk-cache directory (`<state_dir>/thumbs`), or `None` for a
+    /// stateless index (thumbnails are then re-decoded each request).
+    #[must_use]
+    pub fn thumb_cache_dir(&self) -> Option<PathBuf> {
+        self.state_dir.as_ref().map(|d| d.join("thumbs"))
+    }
+}
+
+/// Which thumbnail an album addresses: a side-file image by index, or the
+/// album's chosen cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbSlot {
+    /// The album's chosen cover (from `ScanOutcome::covers`).
+    Cover,
+    /// Side file `n` (must be a raster image).
+    Side(u32),
+}
+
+/// The outcome of resolving a side file for serving ([`CoreIndex::side_file`]).
+pub enum SideServe {
+    /// A readable side file under the source root.
+    Found {
+        /// Its absolute on-disk path.
+        path: PathBuf,
+        /// The wire `Content-Type`.
+        content_type: &'static str,
+        /// The `ETag` value (quoted): the content key, else `<size>-<mtime>`.
+        etag: String,
+    },
+    /// Unknown source/album/n, or the file is gone → `404`.
+    NotFound,
+    /// The resolved path escaped the source root → `404` (warn-logged).
+    PathEscape,
+}
+
+/// The outcome of resolving a thumbnail source ([`CoreIndex::thumb`]).
+pub enum ThumbSource {
+    /// A side-file image to decode from disk.
+    Image {
+        /// Its absolute on-disk path.
+        path: PathBuf,
+        /// The `ETag` value (quoted), from the side file's content key / stamp.
+        etag: String,
+    },
+    /// The album's chosen cover, already read into memory.
+    Cover {
+        /// The cover's bytes (an image file, or an embedded picture).
+        bytes: Vec<u8>,
+        /// The `ETag` value (quoted), keyed on the index version.
+        etag: String,
+    },
+    /// An image whose container the thumbnailer does not decode → `415`.
+    Unsupported,
+    /// Unknown source/album/slot, a non-image side file, or no cover → `404`.
+    NotFound,
+}
+
+/// The `ETag` value (quoted) for a side file: its content key when computed,
+/// else a `<size>-<mtime_s>` stamp.
+fn side_etag(loc: &SideFileLocation) -> String {
+    if loc.content_key != 0 {
+        format!("\"{:016x}\"", loc.content_key)
+    } else {
+        format!("\"{}-{}\"", loc.size, loc.mtime_s)
+    }
+}
+
+/// Run the shared library scan over `roots` with the given `priors` (one per
+/// root, an empty [`ScanCache`] for a cold root). The server has no playback
+/// actor, so it bakes without loudness.
+fn run_scan(roots: &[PathBuf], priors: &[ScanCache]) -> anyhow::Result<IncrementalBuild> {
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let target = AtomicUsize::new(threads);
+    let no_loudness = HashMap::new();
+    Library::scan_many_incremental(roots, priors, threads, &target, &mut |_| {}, &no_loudness)
+        .context("scanning configured roots")
+}
+
+// ---------------------------------------------------------------------------
+// Durable per-root scan state (server side of the v9 identity persistence seam)
+//
+// Layout under `<state_dir>/scan/`:
+//   roots.toml          { "<root path>" = { key, source_uid } }
+//   <key>.identity      `Identity::encode()` bytes (durable: fsync'd)
+//   <key>.metadata      postcard `{ version, Metadata }` (best-effort)
+//
+// This mirrors the desktop app's `config::FileScanState` (the two halves are
+// versioned and persisted separately; identity durably and before the bake is
+// kept, metadata best-effort), minus retirement: a server's roots come from its
+// config and never churn mid-process.
+// ---------------------------------------------------------------------------
+
+/// The server's filesystem-backed [`ScanStatePersister`]: persists each library
+/// root's durable [`Identity`] and disposable [`Metadata`] under `<state_dir>/scan/`.
+struct ServerScanState {
+    /// The `<state_dir>/scan` directory the side files live under.
+    scan_dir: PathBuf,
+    /// Serializes the `roots.toml` read-modify-write (defensive: scans are
+    /// sequential at boot today, but keeps a future concurrent rescan safe).
+    roots_lock: std::sync::Mutex<()>,
+}
+
+impl ServerScanState {
+    fn new(state_dir: &Path) -> Self {
+        Self {
+            scan_dir: state_dir.join("scan"),
+            roots_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn roots_toml(&self) -> PathBuf {
+        self.scan_dir.join("roots.toml")
+    }
+    fn identity_path(&self, key: &str) -> PathBuf {
+        self.scan_dir.join(format!("{key}.identity"))
+    }
+    fn metadata_path(&self, key: &str) -> PathBuf {
+        self.scan_dir.join(format!("{key}.metadata"))
+    }
+
+    /// Record (or refresh) `root`'s `roots.toml` entry, best-effort, serialized
+    /// so a concurrent update is never lost.
+    fn upsert_root(&self, root: &Path, key: &str, source_uid: u64) {
+        let _guard = self.roots_lock.lock().expect("roots lock poisoned");
+        let mut map = read_roots(&self.roots_toml());
+        map.insert(
+            root.to_string_lossy().into_owned(),
+            RootEntry {
+                key: key.to_owned(),
+                source_uid: format!("{source_uid:016x}"),
+            },
+        );
+        write_roots(&self.roots_toml(), &map);
+    }
+}
+
+impl ScanStatePersister for ServerScanState {
+    fn persist_identity(&self, root: &Path, identity: &Identity) -> std::io::Result<()> {
+        let encoded = identity.encode();
+        let key = root_key(root);
+        let path = self.identity_path(&key);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        durable_write(&path, &encoded)?;
+        self.upsert_root(root, &key, identity.source_uid());
+        Ok(())
+    }
+
+    fn persist_metadata(&self, root: &Path, metadata: &Metadata) {
+        let key = root_key(root);
+        let path = self.metadata_path(&key);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let payload = PersistedMetadata {
+            version: SCAN_CACHE_VERSION,
+            metadata: metadata.clone(),
+        };
+        if let Ok(bytes) = postcard::to_allocvec(&payload) {
+            let _ = atomic_write(&path, &bytes);
+        }
+    }
+
+    fn load_prior(&self, root: &Path) -> Option<ScanCache> {
+        let key = root_key(root);
+        let identity = decode_identity_or_quarantine(&self.identity_path(&key))?;
+        let metadata = load_metadata(&self.metadata_path(&key));
+        Some(ScanCache::from_parts(identity, metadata))
+    }
+
+    fn recorded_source_uid(&self, root: &Path) -> Option<u64> {
+        let entry = read_roots(&self.roots_toml()).remove(&root.to_string_lossy().into_owned())?;
+        u64::from_str_radix(&entry.source_uid, 16).ok()
+    }
+}
+
+/// One `roots.toml` entry: the per-root file `key` plus the library `source_uid`
+/// (16-hex, because a random `u64` exceeds TOML's i64 integer range).
+#[derive(Serialize, Deserialize, Clone)]
+struct RootEntry {
+    key: String,
+    source_uid: String,
+}
+
+/// The on-disk metadata side file: the re-extractable [`Metadata`] half plus the
+/// [`SCAN_CACHE_VERSION`] it was written with. A load whose stored version
+/// differs discards just the metadata (a re-read), never the identity.
+#[derive(Serialize, Deserialize)]
+struct PersistedMetadata {
+    version: u32,
+    metadata: Metadata,
+}
+
+/// FNV-1a (64-bit) over bytes, the stable hash behind a per-root file `key`.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A root's canonical string form for hashing/matching: components joined with
+/// `/`, ASCII case-folded on Windows (whose filesystem is case-insensitive), so
+/// `E:/Lib` and `e:/lib` resolve to the same `key` and the same `source_uid`.
+fn normalized_root(root: &Path) -> String {
+    let mut s = String::new();
+    for (i, c) in root.components().enumerate() {
+        if i > 0 {
+            s.push('/');
+        }
+        let part = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            s.push_str(&part.to_ascii_lowercase());
+        } else {
+            s.push_str(&part);
+        }
+    }
+    s
+}
+
+/// The per-root file stem: a 16-hex FNV-1a of the [`normalized_root`], short and
+/// filesystem-safe (a raw path is not a legal file name).
+fn root_key(root: &Path) -> String {
+    format!("{:016x}", fnv1a64(normalized_root(root).as_bytes()))
+}
+
+/// Read `roots.toml` into its root-path → entry map (empty if missing/malformed).
+fn read_roots(path: &Path) -> std::collections::BTreeMap<String, RootEntry> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Write the `roots.toml` map (best-effort, atomic), creating `scan/` as needed.
+fn write_roots(path: &Path, map: &std::collections::BTreeMap<String, RootEntry>) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(body) = toml::to_string(map) {
+        let _ = atomic_write(path, body.as_bytes());
+    }
+}
+
+/// Decode an identity file, or quarantine it and return `None`. A file that does
+/// not decode (corrupt, or written by a newer build) is renamed aside
+/// (`<name>.corrupt-<unix-seconds>`) and the root is treated as gone (a cold
+/// scan that mints a fresh namespace), so stale bytes can never be read as live
+/// uids.
+fn decode_identity_or_quarantine(path: &Path) -> Option<Identity> {
+    let bytes = std::fs::read(path).ok()?;
+    match Identity::decode(&bytes) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut dest = path.as_os_str().to_owned();
+            dest.push(format!(".corrupt-{ts}"));
+            let _ = std::fs::rename(path, PathBuf::from(dest));
+            tracing::warn!(
+                ?path,
+                "library identity could not be decoded ({e}); quarantined"
+            );
+            None
+        }
+    }
+}
+
+/// Load a root's metadata side file, version-checked. A missing/unreadable/
+/// malformed file, or one written with a different [`SCAN_CACHE_VERSION`], yields
+/// [`Metadata::default`] (a re-read): the metadata is disposable.
+fn load_metadata(path: &Path) -> Metadata {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Metadata::default();
+    };
+    match postcard::from_bytes::<PersistedMetadata>(&bytes) {
+        Ok(p) if p.version == SCAN_CACHE_VERSION => p.metadata,
+        _ => Metadata::default(),
+    }
+}
+
+/// Best-effort atomic write: into a `<file>.tmp` sibling, then renamed over the
+/// target, so a reader never sees a torn file. For the disposable metadata and
+/// `roots.toml` (the identity uses the stronger [`durable_write`]).
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Durable write of the one piece of state that must never be lost once a bake
+/// depending on it is kept: the per-root library [`Identity`]. Writes + fsyncs a
+/// `<file>.tmp`, renames it over the target, then re-fsyncs the target (and, on
+/// unix, the parent directory) so the rename itself is durable. Every step's
+/// error is propagated: a failed durability barrier fails the write, and the
+/// caller then refuses to keep a bake whose uids might not survive a crash.
+fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Make the rename (and the bytes) durable. The file is reopened with write
+    // access so `FlushFileBuffers` is permitted on Windows.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl IndexPort for CoreIndex {
@@ -144,6 +638,29 @@ mod tests {
     /// manifest dir, two levels up to the repo root).
     fn testdata_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
+    }
+
+    /// The Task 2 carry: the server's library identity must survive a restart.
+    /// A second `scan_with_state` over the same `state_dir` reloads the persisted
+    /// identity and reuses the SAME `source_uid` instead of minting a new library
+    /// namespace (which would break every remote playlist ref against it).
+    #[test]
+    fn core_index_keeps_its_source_uid_across_a_restart() {
+        let state = tempfile::tempdir().unwrap();
+        let root0 = testdata_dir();
+        let roots = vec![root0.clone()];
+
+        let a = CoreIndex::scan_with_state(roots.clone(), state.path()).expect("first scan");
+        let uid1 = a.source_uid_of(&root0).expect("a source_uid for root0");
+        assert_ne!(uid1, 0, "a persisted root has a real source_uid");
+        drop(a);
+
+        let b = CoreIndex::scan_with_state(roots, state.path()).expect("restart scan");
+        assert_eq!(
+            b.source_uid_of(&root0),
+            Some(uid1),
+            "no new library per restart"
+        );
     }
 
     #[test]

@@ -20,13 +20,15 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use embedded_io_adapters::std::FromStd;
-use soul_audio_catalog::{BrowseAxis, Catalog, CatalogError, StrRef, TrackRef};
+use soul_audio_catalog::{
+    AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, StrRef, TrackRef,
+};
 use soul_audio_desktop::{OwnedDecoder, open_track};
 use soul_audio_import::{
     CoverChoice, Identity, Metadata, Move, ScanCache, ScanProgress, SkippedGroup, journal,
 };
 use soul_audio_index::IndexReader;
-use soul_audio_multicatalog::{MultiCatalog, pack, unpack};
+use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{
     CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, resolve_locator_ids,
 };
@@ -280,6 +282,141 @@ pub struct Located {
     pub source: usize,
     /// The file's path relative to that source's root, native components.
     pub rel: PathBuf,
+}
+
+/// One album's global identity and its location within the aggregate, from
+/// [`Library::album_entries`]. The `local_album` indexes the per-root cover
+/// candidate vector a head keeps (`RootScan::covers`); the `album_id` is the
+/// packed [`AlbumId`] to pass to [`Library::side_file_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlbumEntry {
+    /// The owning source's random `source_uid`.
+    pub source_uid: u64,
+    /// The album's stable per-source uid.
+    pub album_uid: u32,
+    /// The album's packed (volatile) [`AlbumId`] in the current bake.
+    pub album_id: AlbumId,
+    /// The owning source's index (into [`Library::source_uids`] / roots).
+    pub source: usize,
+    /// The album's local id within its source (indexes the per-root cover vec).
+    pub local_album: usize,
+}
+
+/// Whether a side file is a raster image a thumbnailer can decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideImage {
+    /// A raster image in a container the thumbnailer decodes (JPEG/PNG/WebP/GIF/BMP/TIFF).
+    Raster,
+    /// An image in a container the thumbnailer does not decode (JXL/AVIF/HEIC) → `415`.
+    Unsupported,
+    /// Not an image side file (a PDF, info/log, lyrics, …) → never thumbnailed.
+    NotImage,
+}
+
+/// A resolved side file: its absolute on-disk path plus the facts a server
+/// needs to serve it (content type, size/mtime/content-key for the `ETag`, and
+/// whether it can be thumbnailed). From [`Library::side_file_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideFileLocation {
+    /// The absolute, canonicalized path, verified to live under the source root.
+    pub path: PathBuf,
+    /// The wire `Content-Type` (`image/*`, `application/pdf`, `text/plain; charset=utf-8`, …).
+    pub content_type: &'static str,
+    /// The side file's size in bytes (from the index).
+    pub size: u64,
+    /// Modification time, seconds since the Unix epoch (from the index).
+    pub mtime_s: u32,
+    /// XXH3-64 of the bytes, `0` when not computed (then the `ETag` falls back
+    /// to `<size>-<mtime_s>`).
+    pub content_key: u64,
+    /// Whether/how this side file can be thumbnailed.
+    pub image: SideImage,
+}
+
+/// The result of resolving a side file ([`Library::side_file_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SideLookup {
+    /// The side file resolved to a readable path under the source root.
+    Found(SideFileLocation),
+    /// `n` is out of range, the row is unreadable, or the file is gone → `404`.
+    Unknown,
+    /// The resolved path escaped the source root (hostile/corrupt index) → `404`
+    /// (the caller warn-logs it).
+    Escape,
+}
+
+/// The wire `Content-Type` for a side file from its kind + detail. Images map to
+/// `image/<container>` (falling back to the file extension when the scan stored
+/// no decoded format); info/log and lyrics are UTF-8 text; a PDF is
+/// `application/pdf`; anything else is an opaque octet-stream.
+fn side_content_type(kind: SideKind, detail: &SideDetail, name: &str) -> &'static str {
+    match kind {
+        SideKind::Image => match detail {
+            SideDetail::Image {
+                format: Some(format),
+                ..
+            } => image_mime(*format),
+            // No decoded format on the row: fall back to the file extension.
+            _ => image_mime_from_ext(name),
+        },
+        SideKind::Pdf => "application/pdf",
+        SideKind::Info | SideKind::Lyrics => "text/plain; charset=utf-8",
+        SideKind::Other => "application/octet-stream",
+    }
+}
+
+/// The `image/*` MIME for a decoded [`ImageFormat`].
+fn image_mime(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Png => "image/png",
+        ImageFormat::Webp => "image/webp",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::Bmp => "image/bmp",
+        ImageFormat::Tiff => "image/tiff",
+        ImageFormat::Jxl => "image/jxl",
+        ImageFormat::Avif => "image/avif",
+        ImageFormat::Heic => "image/heic",
+    }
+}
+
+/// A best-effort `image/*` MIME from a file name's extension, for an image side
+/// file whose row carries no decoded format.
+fn image_mime_from_ext(name: &str) -> &'static str {
+    match name
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("tif" | "tiff") => "image/tiff",
+        Some("jxl") => "image/jxl",
+        Some("avif") => "image/avif",
+        Some("heic" | "heif") => "image/heic",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether a side file can be thumbnailed, from its kind + detail.
+fn side_image(kind: SideKind, detail: &SideDetail) -> SideImage {
+    match kind {
+        SideKind::Image => match detail {
+            SideDetail::Image {
+                format: Some(ImageFormat::Jxl | ImageFormat::Avif | ImageFormat::Heic),
+                ..
+            } => SideImage::Unsupported,
+            // A raster container, or an image whose format the scan could not
+            // read (treated as raster: the decoder sniffs it, and an undecodable
+            // one surfaces as a thumbnail error rather than a wrong 415).
+            _ => SideImage::Raster,
+        },
+        _ => SideImage::NotImage,
+    }
 }
 
 /// A baked `.soulidx` blob, shared behind an `Arc` rather than deep-copied. A
@@ -602,6 +739,108 @@ impl Library {
         m.write_text(&mut buf);
         // `write_text` writes exactly 36 ASCII bytes (hex + hyphens): valid UTF-8.
         core::str::from_utf8(&buf).ok().map(str::to_owned)
+    }
+
+    /// Every album's global identity and location, in source/local order: one
+    /// [`AlbumEntry`] per album across all sources. A head builds a
+    /// `(source_uid, album_uid)` → [`AlbumEntry`] map from this once per index
+    /// version to address side files and covers by their stable uid rather than
+    /// the volatile per-bake [`AlbumId`]. An album with no uid (an ephemeral
+    /// source, `source_uid == 0`) is skipped: it has no stable address to serve.
+    #[must_use]
+    pub fn album_entries(&self) -> Vec<AlbumEntry> {
+        let cat = self.cat();
+        let mut out = Vec::with_capacity(cat.album_count() as usize);
+        // Album ids are packed `(source, local)`, dense within each member from
+        // 0; probe each member's local id space until `album` reports the end, so
+        // the `local_album` recorded here aligns with the per-root cover vec a
+        // head keeps (`RootScan::covers`, indexed by local album id).
+        for source in 0..self.source_uids.len() {
+            let source_uid = self.source_uids[source];
+            let mut local = 0u32;
+            loop {
+                let Ok(album_id) = try_pack(source as u32, local) else {
+                    break;
+                };
+                if cat.album(album_id).is_err() {
+                    break;
+                }
+                if source_uid != 0
+                    && let Some(album_uid) = cat.album_uid(album_id)
+                    && album_uid != 0
+                {
+                    out.push(AlbumEntry {
+                        source_uid,
+                        album_uid,
+                        album_id,
+                        source,
+                        local_album: local as usize,
+                    });
+                }
+                local += 1;
+            }
+        }
+        out
+    }
+
+    /// Resolve side file `n` of the album at the packed [`AlbumId`] `album_id`
+    /// (as returned by [`album_entries`](Self::album_entries)) to its absolute
+    /// local path plus the wire facts a server needs to serve it. The path is
+    /// `root / folder_path(album.folder) / name`, canonicalized and verified to
+    /// stay under the source root:
+    /// - [`SideLookup::Found`] with the resolved location,
+    /// - [`SideLookup::Unknown`] when `n` is out of range, the row is unreadable,
+    ///   or the file is gone from disk,
+    /// - [`SideLookup::Escape`] when the resolved path escapes the source root
+    ///   (a hostile/corrupt index): the caller treats it as a 404 and warns.
+    #[must_use]
+    pub fn side_file_at(&self, album_id: AlbumId, n: u32) -> SideLookup {
+        let cat = self.cat();
+        if n >= cat.side_file_count(album_id) {
+            return SideLookup::Unknown;
+        }
+        let Ok(rec) = cat.side_file(album_id, n) else {
+            return SideLookup::Unknown;
+        };
+        let Ok(album) = cat.album(album_id) else {
+            return SideLookup::Unknown;
+        };
+        let (Some(name), Some(folder_rel)) = (
+            read_string(|b| cat.resolve_str(rec.name, b)),
+            read_string(|b| cat.folder_path(album.folder, b)),
+        ) else {
+            return SideLookup::Unknown;
+        };
+        let (source, _) = unpack(album_id);
+        let Some(root) = self.roots.get(source as usize) else {
+            return SideLookup::Unknown;
+        };
+        // Build `root / folder_rel / name`, both `/`-separated, re-split into
+        // native components.
+        let mut path = root.clone();
+        for seg in folder_rel.split('/').filter(|s| !s.is_empty()) {
+            path.push(seg);
+        }
+        for seg in name.split('/').filter(|s| !s.is_empty()) {
+            path.push(seg);
+        }
+        // Canonicalize both and confirm the file stays under the root: this
+        // resolves `..`/symlinks, so a crafted `name` cannot escape. A file that
+        // vanished since the scan fails to canonicalize → `Unknown` (a 404).
+        let (Ok(canon), Ok(root_canon)) = (path.canonicalize(), root.canonicalize()) else {
+            return SideLookup::Unknown;
+        };
+        if !canon.starts_with(&root_canon) {
+            return SideLookup::Escape;
+        }
+        SideLookup::Found(SideFileLocation {
+            path: canon,
+            content_type: side_content_type(rec.kind, &rec.detail, &name),
+            size: rec.size,
+            mtime_s: rec.mtime_s,
+            content_key: rec.content_key,
+            image: side_image(rec.kind, &rec.detail),
+        })
     }
 
     /// The absolute file path for track `id`: `roots[source] / folder.path /

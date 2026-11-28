@@ -56,8 +56,8 @@ pub use driver::{
 pub use fingerprint::{Fingerprint, fingerprint_file, fingerprint_pcm};
 pub use identify::{AcousticId, IdentifyCache};
 pub use library::{
-    IdRemap, IncrementalBuild, IndexBlob, Library, NoopPersister, RootScan, ScanStatePersister,
-    empty_index_blob,
+    AlbumEntry, IdRemap, IncrementalBuild, IndexBlob, Library, NoopPersister, RootScan,
+    ScanStatePersister, SideFileLocation, SideImage, SideLookup, empty_index_blob,
 };
 pub use soul_audio_catalog::{BrowseAxis, GhostReason, TrackRef};
 /// The importer's reusable scan cache + its version tag, surfaced so the host can
@@ -68,8 +68,9 @@ pub use soul_audio_catalog::{BrowseAxis, GhostReason, TrackRef};
 /// host exposes to a head (list vanished tracks, relink one to a user-picked file,
 /// forget it for good).
 pub use soul_audio_import::{
-    Ghost, IDENTITY_VERSION, Identity, Metadata, RelinkError, SCAN_CACHE_VERSION, ScanCache,
-    ScanPhase, ScanProgress, SkipReason, SkippedGroup, journal, purge_ghosts, relink,
+    CoverChoice, Ghost, IDENTITY_VERSION, Identity, Metadata, RelinkError, SCAN_CACHE_VERSION,
+    ScanCache, ScanPhase, ScanProgress, SkipReason, SkippedGroup, journal, load_covers,
+    purge_ghosts, relink,
 };
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{

@@ -14,7 +14,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Form, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, async_trait};
@@ -23,12 +23,18 @@ use serde::{Deserialize, Serialize};
 use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
 use crate::auth::throttle::LoginThrottle;
-use crate::domain::ports::IndexPort;
+use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
-use crate::index::CoreIndex;
+use crate::index::{CoreIndex, SideServe, ThumbSlot, ThumbSource};
 use crate::media::FsMedia;
 use crate::store::FileUsers;
+
+/// The response header carrying the index version a side-file/thumbnail response
+/// was resolved against. A client that baked its catalog at a different version
+/// (its `album_uid` → index `n` mapping may have shifted) gets a `409 Conflict`
+/// so it refetches `/v0/index` and retries, never the wrong image (decision D7).
+const INDEX_VERSION_HEADER: &str = "x-soul-index-version";
 
 /// The concrete `Services` instantiation the native protocol serves,
 /// the real core/filesystem/flat-file adapters, not the domain layer's test
@@ -97,6 +103,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v0/ping", get(ping))
         .route("/v0/index", get(index))
         .route("/v0/track/:id", get(track))
+        .route("/v0/side/:source_uid/:album_uid/:n", get(side))
+        .route("/v0/thumb/:source_uid/:album_uid/:slot", get(thumb))
         .route("/v0/art/:album_id", get(art))
         .route(
             "/.well-known/openid-configuration",
@@ -223,46 +231,72 @@ async fn index(State(services): State<AppState>, _auth: Authed, headers: HeaderM
 // GET /v0/track/{id}: auth required, Range-capable
 // ---------------------------------------------------------------------------
 
-/// Parse a single-range `Range: bytes=START-END` header value. `END` is
-/// optional (an open range to end-of-file). Suffix ranges (`bytes=-500`) and
-/// multi-range requests aren't supported in v0, both fail to parse and fall
-/// back to a full response, same as no `Range` header at all.
-fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
+/// A parsed single `Range` header value (multi-range requests are not
+/// supported: they fail to parse and fall back to a full `200`, same as no
+/// `Range` at all).
+enum RangeSpec {
+    /// `bytes=START-END`: `END` optional (an open range to end-of-file).
+    FromStart { start: u64, end: Option<u64> },
+    /// `bytes=-N`: the last `N` bytes of the resource.
+    Suffix(u64),
+}
+
+/// Parse a single-range `Range: bytes=…` header value: `bytes=START-END`
+/// (`END` optional), or the suffix form `bytes=-N` (the last `N` bytes). Any
+/// other shape (multi-range, garbage) returns `None` and the caller serves the
+/// whole resource.
+fn parse_range(value: &str) -> Option<RangeSpec> {
     let spec = value.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
+    if start.is_empty() {
+        // Suffix range `bytes=-N`: `end` holds `N`, and an empty `N` is invalid.
+        return Some(RangeSpec::Suffix(end.parse().ok()?));
+    }
     let start: u64 = start.parse().ok()?;
     let end = if end.is_empty() {
         None
     } else {
         Some(end.parse().ok()?)
     };
-    Some((start, end))
+    Some(RangeSpec::FromStart { start, end })
 }
 
-async fn track(
-    State(services): State<AppState>,
-    Path(id): Path<u32>,
-    _auth: Authed,
-    headers: HeaderMap,
+/// Serve `reader` (a seekable byte source of total length `len`) as an HTTP
+/// response, honouring a single `Range` header (`206` + `Content-Range`, or
+/// `416` when unsatisfiable) and streaming the body in bounded chunks so a
+/// large file is never held in memory at once. Shared by the track, side-file
+/// and thumbnail endpoints. `Content-Type` is set from `content_type`; callers
+/// add any further headers (`ETag`, `X-Soul-Index-Version`) to the result.
+async fn ranged_body(
+    reader: Box<dyn crate::domain::ports::ReadSeek>,
+    len: u64,
+    headers: &HeaderMap,
+    content_type: &str,
 ) -> Response {
-    let (reader, len) = match services.open_track(id) {
-        Ok(ok) => ok,
-        Err(error) => return error_status(&error).into_response(),
-    };
-
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_range);
 
     // Resolve the window to serve: a 206 slice for a Range request, else the
-    // whole file as a 200.
+    // whole resource as a 200.
     let (status, start, body_len, content_range) = match range {
-        Some((start, end_requested)) => {
-            let last_byte = len.saturating_sub(1);
-            let end = end_requested.unwrap_or(last_byte).min(last_byte);
+        Some(spec) => {
+            let (start, end) = match spec {
+                RangeSpec::FromStart { start, end } => {
+                    let last_byte = len.saturating_sub(1);
+                    (start, end.unwrap_or(last_byte).min(last_byte))
+                }
+                // The last N bytes; N clamped to the whole resource.
+                RangeSpec::Suffix(n) => {
+                    if n == 0 {
+                        return range_not_satisfiable(len);
+                    }
+                    (len.saturating_sub(n), len.saturating_sub(1))
+                }
+            };
             if len == 0 || start > end {
-                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                return range_not_satisfiable(len);
             }
             let slice_len = end - start + 1;
             (
@@ -293,7 +327,7 @@ async fn track(
 
     let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, body_len);
     if let Some(content_range) = content_range {
@@ -302,6 +336,29 @@ async fn track(
     builder
         .body(stream_track_body(reader, body_len))
         .expect("static headers + a streamed body always build")
+}
+
+/// A `416 Range Not Satisfiable` carrying `Content-Range: bytes */<len>`, as
+/// RFC 7233 §4.4 requires so the client learns the current length.
+fn range_not_satisfiable(len: u64) -> Response {
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+        .body(Body::empty())
+        .expect("static headers + empty body always build")
+}
+
+async fn track(
+    State(services): State<AppState>,
+    Path(id): Path<u32>,
+    _auth: Authed,
+    headers: HeaderMap,
+) -> Response {
+    let (reader, len) = match services.open_track(id) {
+        Ok(ok) => ok,
+        Err(error) => return error_status(&error).into_response(),
+    };
+    ranged_body(reader, len, &headers, "application/octet-stream").await
 }
 
 /// Chunk size for a streamed track body. Bounds the server's per-request read
@@ -341,14 +398,405 @@ fn stream_track_body(reader: Box<dyn crate::domain::ports::ReadSeek>, len: u64) 
 }
 
 // ---------------------------------------------------------------------------
-// GET /v0/art/{album_id}: auth required, documented 404 stub
+// Index-version skew helpers (shared by /v0/side and /v0/thumb): a client bakes
+// its catalog at some index version and addresses side files/thumbnails by the
+// per-album index `n`, which shifts when the library is rebaked. Every response
+// carries `X-Soul-Index-Version`; a client may echo the version it baked
+// against, and a mismatch is a clean 409 (refetch /v0/index + retry), never the
+// wrong image.
 // ---------------------------------------------------------------------------
 
-/// Cover-art serving is a documented follow-up (see the design spec's "Out"
-/// list): `IndexPort` has no art accessor yet, so there's nothing to look up.
-/// Always `404` until that lands.
-async fn art(_auth: Authed, Path(_album_id): Path<u32>) -> StatusCode {
-    StatusCode::NOT_FOUND
+/// The version a client baked its catalog against, from its request's
+/// `X-Soul-Index-Version` header (absent / unparsable → `None`, so an old
+/// client that sends nothing is served normally).
+fn client_index_version(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(HeaderName::from_static(INDEX_VERSION_HEADER))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// Stamp `X-Soul-Index-Version: version` onto `resp` (overwriting any prior
+/// value), so every side/thumb response tells the client the version it was
+/// resolved against.
+fn with_index_version(mut resp: Response, version: u64) -> Response {
+    resp.headers_mut().insert(
+        HeaderName::from_static(INDEX_VERSION_HEADER),
+        HeaderValue::from(version),
+    );
+    resp
+}
+
+/// A `409 Conflict` carrying the current `X-Soul-Index-Version`: the client
+/// baked against a different version, so its `n` may address a different side
+/// file. It must refetch `/v0/index` and retry.
+fn version_conflict(version: u64) -> Response {
+    with_index_version(
+        (
+            StatusCode::CONFLICT,
+            "index version changed; refetch /v0/index and retry",
+        )
+            .into_response(),
+        version,
+    )
+}
+
+/// A bare `status` response carrying the current index version.
+fn status_with_version(status: StatusCode, version: u64) -> Response {
+    with_index_version(status.into_response(), version)
+}
+
+/// Parse a `source_uid` path segment (16-hex, optional `0x`), `None` for junk.
+fn parse_source_uid(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()
+}
+
+// ---------------------------------------------------------------------------
+// GET /v0/side/{source_uid}/{album_uid}/{n}: auth required, Range-capable
+// ---------------------------------------------------------------------------
+
+/// Serve side file `n` of album `(source_uid, album_uid)`: its original bytes,
+/// `Content-Type` from the file kind, `ETag` (content key or `<size>-<mtime>`)
+/// with `If-None-Match` → `304`, and `Range` support. Unknown/escaping → `404`;
+/// a client that baked against a different index version → `409` (decision D7).
+async fn side(
+    State(state): State<AppState>,
+    Path((source_uid, album_uid, n)): Path<(String, u32, u32)>,
+    _auth: Authed,
+    headers: HeaderMap,
+) -> Response {
+    let version = state.services.index.version().0;
+    if client_index_version(&headers).is_some_and(|client| client != version) {
+        return version_conflict(version);
+    }
+    let Some(source_uid) = parse_source_uid(&source_uid) else {
+        return status_with_version(StatusCode::NOT_FOUND, version);
+    };
+
+    match state.services.index.side_file(source_uid, album_uid, n) {
+        SideServe::NotFound => status_with_version(StatusCode::NOT_FOUND, version),
+        SideServe::PathEscape => {
+            tracing::warn!(
+                source_uid,
+                album_uid,
+                n,
+                "side-file path escaped its source root"
+            );
+            status_with_version(StatusCode::NOT_FOUND, version)
+        }
+        SideServe::Found {
+            path,
+            content_type,
+            etag,
+        } => {
+            // If-None-Match: the client already holds this exact file.
+            if headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                == Some(etag.as_str())
+            {
+                return with_index_version(not_modified(&etag), version);
+            }
+            let (reader, len) = match (
+                state.services.media.open(&path),
+                state.services.media.len(&path),
+            ) {
+                (Ok(reader), Ok(len)) => (reader, len),
+                // The indexed file is gone / unreadable since the scan → 404.
+                _ => return status_with_version(StatusCode::NOT_FOUND, version),
+            };
+            let mut resp = ranged_body(reader, len, &headers, content_type).await;
+            if let Ok(value) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, value);
+            }
+            with_index_version(resp, version)
+        }
+    }
+}
+
+/// A `304 Not Modified` carrying `ETag: etag`.
+fn not_modified(etag: &str) -> Response {
+    let mut builder = Response::builder().status(StatusCode::NOT_MODIFIED);
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        builder = builder.header(header::ETAG, value);
+    }
+    builder
+        .body(Body::empty())
+        .expect("a 304 with an ETag always builds")
+}
+
+// ---------------------------------------------------------------------------
+// GET /v0/thumb/{source_uid}/{album_uid}/{n|cover}?size=S: auth required
+// ---------------------------------------------------------------------------
+
+/// The thumbnail size requested (`?size=S`), snapped to a fixed ladder.
+#[derive(Deserialize)]
+struct ThumbParams {
+    size: Option<u32>,
+}
+
+/// Snap a requested thumbnail size to the nearest of the fixed ladder
+/// `{128, 256, 512, 1024}` (default `256`), so the disk cache has a bounded key
+/// space and a client cannot force an arbitrary-sized decode.
+fn snap_thumb_size(requested: Option<u32>) -> u32 {
+    const LADDER: [u32; 4] = [128, 256, 512, 1024];
+    match requested {
+        None => 256,
+        Some(s) => *LADDER
+            .iter()
+            .min_by_key(|&&v| v.abs_diff(s))
+            .expect("the ladder is non-empty"),
+    }
+}
+
+/// Serve a JPEG thumbnail of a side-file image or the album's chosen cover.
+/// `size` snaps to `{128,256,512,1024}`. Images decode under tight `image`
+/// limits on a bounded pool (max 2 concurrent decodes); JXL/AVIF/HEIC → `415`.
+/// The result is disk-cached under `<state_dir>/thumbs`. Same `409`/version
+/// contract as `/v0/side`.
+async fn thumb(
+    State(state): State<AppState>,
+    Path((source_uid, album_uid, slot)): Path<(String, u32, String)>,
+    _auth: Authed,
+    headers: HeaderMap,
+    Query(params): Query<ThumbParams>,
+) -> Response {
+    let version = state.services.index.version().0;
+    if client_index_version(&headers).is_some_and(|client| client != version) {
+        return version_conflict(version);
+    }
+    let Some(source_uid) = parse_source_uid(&source_uid) else {
+        return status_with_version(StatusCode::NOT_FOUND, version);
+    };
+    let slot_enum = match slot.as_str() {
+        "cover" => ThumbSlot::Cover,
+        other => match other.parse::<u32>() {
+            Ok(n) => ThumbSlot::Side(n),
+            Err(_) => return status_with_version(StatusCode::NOT_FOUND, version),
+        },
+    };
+    let size = snap_thumb_size(params.size);
+
+    let (source_bytes, etag) = match state.services.index.thumb(source_uid, album_uid, slot_enum) {
+        ThumbSource::NotFound => return status_with_version(StatusCode::NOT_FOUND, version),
+        ThumbSource::Unsupported => {
+            return status_with_version(StatusCode::UNSUPPORTED_MEDIA_TYPE, version);
+        }
+        ThumbSource::Cover { bytes, etag } => (bytes, etag),
+        ThumbSource::Image { path, etag } => match std::fs::read(&path) {
+            Ok(bytes) => (bytes, etag),
+            // The indexed image is gone since the scan → 404.
+            Err(_) => return status_with_version(StatusCode::NOT_FOUND, version),
+        },
+    };
+
+    // If-None-Match: the client already holds this exact (slot, size, etag) thumb.
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        == Some(etag.as_str())
+    {
+        return with_index_version(not_modified(&etag), version);
+    }
+
+    let cache_file = state
+        .services
+        .index
+        .thumb_cache_dir()
+        .map(|dir| thumb_cache_path(&dir, source_uid, album_uid, &slot, size, &etag));
+
+    // Disk-cache hit: serve the cached JPEG without decoding.
+    if let Some(file) = &cache_file
+        && let Ok(bytes) = std::fs::read(file)
+    {
+        return with_index_version(jpeg_response(bytes, &etag, &headers).await, version);
+    }
+
+    // Decode + resize + encode on the blocking pool, gated to at most 2 at once.
+    let jpeg = match render_thumbnail(source_bytes, size).await {
+        Ok(jpeg) => jpeg,
+        // Undecodable / over-limit image: nothing to thumbnail.
+        Err(_) => return status_with_version(StatusCode::UNSUPPORTED_MEDIA_TYPE, version),
+    };
+
+    if let Some(file) = cache_file {
+        write_thumb_cache(&file, &jpeg);
+    }
+    with_index_version(jpeg_response(jpeg, &etag, &headers).await, version)
+}
+
+/// Build a JPEG thumbnail response (`image/jpeg`, `ETag`, `Range`-capable) from
+/// in-memory `jpeg` bytes.
+async fn jpeg_response(jpeg: Vec<u8>, etag: &str, headers: &HeaderMap) -> Response {
+    let len = jpeg.len() as u64;
+    let reader: Box<dyn crate::domain::ports::ReadSeek> = Box::new(std::io::Cursor::new(jpeg));
+    let mut resp = ranged_body(reader, len, headers, "image/jpeg").await;
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(header::ETAG, value);
+    }
+    resp
+}
+
+/// The biggest the thumbnail disk cache may grow before an LRU prune.
+const THUMB_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest side-file/cover image the thumbnailer will decode (input bytes).
+const THUMB_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// The largest decoded image the thumbnailer will accept (pixels); bounds the
+/// decode allocation (~ `pixels × 4` bytes).
+const THUMB_MAX_PIXELS: u64 = 100_000_000;
+
+/// At most this many image decodes run at once: decoding is CPU- and
+/// memory-heavy, so a burst of thumbnail requests can't exhaust the box.
+static THUMB_DECODE: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// A failure to turn source image bytes into a JPEG thumbnail.
+#[derive(Debug)]
+struct ThumbError;
+
+/// Decode `bytes`, resize to fit `size`×`size`, and re-encode as JPEG, bounded
+/// by [`THUMB_MAX_INPUT_BYTES`] / [`THUMB_MAX_PIXELS`] and run on the blocking
+/// pool under the [`THUMB_DECODE`] semaphore (max 2 concurrent).
+async fn render_thumbnail(bytes: Vec<u8>, size: u32) -> Result<Vec<u8>, ThumbError> {
+    let _permit = THUMB_DECODE
+        .acquire()
+        .await
+        .expect("the thumbnail semaphore is never closed");
+    tokio::task::spawn_blocking(move || encode_thumbnail(&bytes, size))
+        .await
+        .map_err(|_| ThumbError)?
+}
+
+/// The blocking half of [`render_thumbnail`]: decode under `image` limits,
+/// resize preserving aspect, and JPEG-encode (dropping any alpha).
+fn encode_thumbnail(bytes: &[u8], size: u32) -> Result<Vec<u8>, ThumbError> {
+    if bytes.len() as u64 > THUMB_MAX_INPUT_BYTES {
+        return Err(ThumbError);
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ThumbError)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(30_000);
+    limits.max_image_height = Some(30_000);
+    limits.max_alloc = Some(THUMB_MAX_PIXELS * 4);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|_| ThumbError)?;
+    if u64::from(img.width()) * u64::from(img.height()) > THUMB_MAX_PIXELS {
+        return Err(ThumbError);
+    }
+    // `thumbnail` preserves aspect and fits within size×size; JPEG has no alpha,
+    // so flatten to RGB before encoding.
+    let thumb = image::DynamicImage::ImageRgb8(img.thumbnail(size, size).to_rgb8());
+    let mut out = Vec::new();
+    thumb
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .map_err(|_| ThumbError)?;
+    Ok(out)
+}
+
+/// The disk-cache path for a thumbnail:
+/// `<cache>/<source_uid:016x>/<album_uid>-<slot>-<size>-<etag>.jpg`. The `etag`
+/// is sanitised to filesystem-safe characters.
+fn thumb_cache_path(
+    cache_dir: &std::path::Path,
+    source_uid: u64,
+    album_uid: u32,
+    slot: &str,
+    size: u32,
+    etag: &str,
+) -> std::path::PathBuf {
+    let safe_slot = sanitize_cache_component(slot);
+    let safe_etag = sanitize_cache_component(etag);
+    cache_dir
+        .join(format!("{source_uid:016x}"))
+        .join(format!("{album_uid}-{safe_slot}-{size}-{safe_etag}.jpg"))
+}
+
+/// Keep only `[A-Za-z0-9._-]` of a cache-path component (the `etag` carries
+/// quotes; a `slot` is already `cover` or a number), so it is a legal file name.
+fn sanitize_cache_component(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Write `jpeg` to the cache `file` (creating its parent), best-effort, then
+/// LRU-prune the cache if it grew past [`THUMB_CACHE_MAX_BYTES`].
+fn write_thumb_cache(file: &std::path::Path, jpeg: &[u8]) {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // A temp sibling + rename, so a concurrent reader never sees a torn JPEG.
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    if std::fs::write(&tmp, jpeg).is_ok() && std::fs::rename(&tmp, file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    // The cache root is two levels up (`<cache>/<source_uid>/<file>`).
+    if let Some(cache_root) = file.parent().and_then(std::path::Path::parent) {
+        prune_thumb_cache(cache_root, THUMB_CACHE_MAX_BYTES);
+    }
+}
+
+/// LRU-prune the thumbnail cache rooted at `dir`: if the total size of its
+/// `.jpg` files exceeds `max_bytes`, delete the oldest (by modification time)
+/// until it is back under. Best-effort (a prune failure is never fatal).
+fn prune_thumb_cache(dir: &std::path::Path, max_bytes: u64) {
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    // Cache is one level of per-source subdirectories under `dir`.
+    let Ok(sources) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for source in sources.flatten() {
+        let Ok(entries) = std::fs::read_dir(source.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total += meta.len();
+            files.push((mtime, meta.len(), entry.path()));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /v0/art/{album_id}: retired → 410 Gone
+// ---------------------------------------------------------------------------
+
+/// The old per-`album_id` cover-art stub is retired in favour of
+/// `/v0/thumb/{source_uid}/{album_uid}/{n|cover}` (addressed by the stable album
+/// uid, not a volatile `album_id`). It answers `410 Gone` for one release so a
+/// stale client sees a clean, permanent signal rather than a silent `404`.
+async fn art(Path(_album_id): Path<u32>) -> StatusCode {
+    StatusCode::GONE
 }
 
 // ---------------------------------------------------------------------------

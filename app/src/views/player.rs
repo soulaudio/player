@@ -150,7 +150,7 @@ const HAS_ART_CACHE_CAP: usize = 16_384;
 /// caches so browsing a large library can't grow them without bound. FIFO (not strict
 /// LRU) keeps reads borrow-free (`get` is `&self`), and under a forward scroll the
 /// oldest-inserted cover is also the least likely to be revisited.
-struct BoundedCache<K, V> {
+pub(crate) struct BoundedCache<K, V> {
     map: HashMap<K, V>,
     /// Keys in insertion order; the front is the next eviction victim.
     order: VecDeque<K>,
@@ -158,7 +158,9 @@ struct BoundedCache<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
-    fn new(cap: usize) -> Self {
+    // `pub(crate)` so the scans gallery's `ScanArtCache` (`crate::scan_art`) reuses this
+    // same FIFO-bounded cache for its two texture tiers rather than duplicating it.
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -166,7 +168,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         }
     }
 
-    fn get<Q>(&self, k: &Q) -> Option<&V>
+    pub(crate) fn get<Q>(&self, k: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -174,7 +176,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.map.get(k)
     }
 
-    fn insert(&mut self, k: K, v: V) {
+    pub(crate) fn insert(&mut self, k: K, v: V) {
         if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());
             while self.order.len() > self.cap {
@@ -197,7 +199,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
 }

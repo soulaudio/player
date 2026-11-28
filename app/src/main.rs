@@ -60,6 +60,7 @@ mod organize_job;
 mod playlists;
 mod plural;
 mod report;
+mod scan_art;
 mod scans;
 #[cfg(test)]
 mod test_fixtures;
@@ -996,6 +997,9 @@ struct State {
     /// Cover-art decode cache (`views::player::ArtCache`), wired up with the
     /// app's `Waker` in `setup_art` below.
     art: ArtCache,
+    /// Album-scans texture cache (`scan_art::ScanArtCache`): two-tier (thumb/full),
+    /// bounded, JXL via `jxl-oxide`. Wired with the app's `Waker` in `setup_art`.
+    scan_art: scan_art::ScanArtCache,
     /// Settings → Updates: the update flow's status and its two switches (see
     /// `updater`). Fed by the background schedule and the page's buttons.
     update: updater::UpdateUi,
@@ -1263,6 +1267,7 @@ impl State {
             focused: true,
             notify_last_id: None,
             art: ArtCache::new(),
+            scan_art: scan_art::ScanArtCache::new(),
             update: updater::UpdateUi::load(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.
             crashed_last_session: false,
@@ -5420,11 +5425,12 @@ fn start_taskbar_icon_theming(
     let _ = (hwnd, tray_host, ah);
 }
 
-/// `AppSpec::setup`: wires the app's `Waker` into the cover-art cache
-/// (cheat-sheet §5b/§6a) so decoded covers wake a redraw instead of needing
-/// a poll loop.
+/// `AppSpec::setup`: wires the app's `Waker` into the cover-art cache and the
+/// album-scans texture cache (cheat-sheet §5b/§6a) so a decoded cover or scan
+/// wakes a redraw instead of needing a poll loop.
 fn setup_art(s: &mut State, waker: Waker) {
-    s.art.wire(waker);
+    s.art.wire(waker.clone());
+    s.scan_art.wire(waker);
 }
 
 /// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:

@@ -45,6 +45,7 @@ mod covers;
 #[cfg(test)]
 mod i18n_tests;
 mod logging;
+mod media;
 #[cfg(test)]
 mod media_bench;
 #[cfg(unix)]
@@ -1110,6 +1111,11 @@ struct State {
     /// Album-scans texture cache (`scan_art::ScanArtCache`): two-tier (thumb/full),
     /// bounded, JXL via `jxl-oxide`. Wired with the app's `Waker` in `setup_art`.
     scan_art: scan_art::ScanArtCache,
+    /// The unified media-loading cache (`media::MediaCache`): covers, artists, scans,
+    /// generated and custom images decode through one priority pool into a byte-budgeted
+    /// LRU. Wired with the app's `Waker` in `setup_art`; consumers are repointed onto it
+    /// in later tasks (this task only stands the module up).
+    media: media::MediaCache,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
     /// Task 5; the grid's cell `on_press` already routes here (writes it), but nothing
@@ -1390,6 +1396,7 @@ impl State {
             notify_last_id: None,
             art: ArtCache::new(),
             scan_art: scan_art::ScanArtCache::new(),
+            media: media::MediaCache::new(),
             scans_viewer: None,
             // A sane desktop default until the first layout measures the real pane.
             content_pane_w_px: std::cell::Cell::new(900.0),
@@ -5587,6 +5594,7 @@ fn start_taskbar_icon_theming(
 /// wakes a redraw instead of needing a poll loop.
 fn setup_art(s: &mut State, waker: Waker) {
     s.art.wire(waker.clone());
+    s.media.wire(waker.clone());
     s.scan_art.wire(waker);
 }
 

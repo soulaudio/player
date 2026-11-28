@@ -462,6 +462,20 @@ impl RemoteLibrary {
     pub fn library(&self) -> Arc<Library> {
         Arc::clone(&self.lib)
     }
+
+    /// The remote server backing aggregate `source` (its index into the
+    /// combined roots this was [`build`](Self::build)t from), or `None` when
+    /// that source is a LOCAL root (or out of range). Lets the host route a
+    /// side-file / thumbnail byte fetch for a remote album straight to its
+    /// owning server, the read-only analogue of what [`path_of`](Self::path_of)
+    /// does for a track id.
+    #[must_use]
+    pub fn server_for_source(&self, source: usize) -> Option<Arc<RemoteServer>> {
+        match self.resolve.get(source)? {
+            SourceResolve::Local => None,
+            SourceResolve::Remote { server, .. } => Some(Arc::clone(server)),
+        }
+    }
 }
 
 impl TrackSource for RemoteLibrary {
@@ -1823,6 +1837,191 @@ mod tests {
         assert!(
             fetch_side(&remote, source_uid, album_uid ^ 0xffff, 0).is_err(),
             "fetch_side of an unknown album errors"
+        );
+    }
+
+    /// Stand up an in-process server over a one-album library whose only side
+    /// file is `cover.png`, connect a fresh host to it, and resolve the remote
+    /// album's durable ref plus its image side index. The returned `TempDir`
+    /// holds the album's files, which the server reads on every `/v0/side`, so
+    /// the caller must keep it alive for the test's duration.
+    fn remote_album_host() -> (
+        tempfile::TempDir,
+        TestServer,
+        crate::PlayerHandle,
+        crate::AlbumUidRef,
+        u32,
+    ) {
+        let root = tempfile::tempdir().expect("album library root");
+        let album = root.path().join("The Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::copy(testdata_dir().join("tone.flac"), album.join("01.flac")).unwrap();
+        fs::write(album.join("cover.png"), PNG_1X1).unwrap();
+
+        let server = start_server_over(vec![root.path().to_path_buf()]);
+        let handle = crate::PlayerHandle::offline();
+        handle
+            .add_remote_source_with_tokens(&server.url, login_as_test_user(&server))
+            .expect("connect the host to the remote server");
+
+        let album_ref = handle
+            .views()
+            .into_iter()
+            .find(|v| v.remote_source.is_some())
+            .and_then(|v| v.album_ref)
+            .expect("the synced remote album has a durable ref");
+        let index = handle
+            .album_side_views(album_ref)
+            .into_iter()
+            .find(|v| v.kind == crate::SideKind::Image)
+            .map_or(0, |v| v.index);
+        (root, server, handle, album_ref, index)
+    }
+
+    #[test]
+    fn side_bytes_fetches_a_remote_side_image_through_v0_side() {
+        let (_root, _server, host, album, index) = remote_album_host();
+
+        let got = host.side_bytes(album, index).expect("remote side bytes");
+        assert!(
+            got.mime.starts_with("image/"),
+            "a remote side reports an image mime, got {:?}",
+            got.mime
+        );
+        assert_eq!(
+            got.bytes, PNG_1X1,
+            "the exact remote side-file bytes round-trip through /v0/side"
+        );
+    }
+
+    #[test]
+    fn side_thumb_fetches_a_server_rendered_jpeg_for_a_remote_side() {
+        let (_root, _server, host, album, index) = remote_album_host();
+
+        let thumb = host
+            .side_thumb(album, index, 256)
+            .expect("remote side thumbnail");
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(
+            &thumb.bytes[..2],
+            &[0xFF, 0xD8],
+            "the server renders a JPEG thumbnail regardless of the source format"
+        );
+    }
+
+    #[test]
+    fn side_bytes_of_an_out_of_range_remote_side_errs_without_looping() {
+        let (_root, _server, host, album, _index) = remote_album_host();
+
+        // n = 999 is past the album's side table: the server 404s, the one-shot
+        // refetch+retry 404s again, and the error surfaces (-> placeholder), never
+        // a hang or a wrong image.
+        assert!(
+            host.side_bytes(album, 999).is_err(),
+            "an out-of-range remote side is a clean Err"
+        );
+    }
+
+    #[test]
+    fn remote_side_response_carries_the_index_version_and_409s_on_a_stale_one() {
+        let (_root, server, _host, _album, _index) = remote_album_host();
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        let source_uid = server
+            .services
+            .index
+            .source_uid_of(_root.path())
+            .expect("a source_uid for the scanned root");
+        let album_uid = server
+            .services
+            .index
+            .album_refs()
+            .into_iter()
+            .find(|&(s, _)| s == source_uid)
+            .expect("one album")
+            .1;
+        let version = server.services.index.version().0;
+        let path = format!("{}/v0/side/{source_uid:016x}/{album_uid}/0", server.url);
+
+        // A plain request stamps the current index version and serves the bytes.
+        let ok = reqwest::blocking::Client::new()
+            .get(&path)
+            .bearer_auth(remote.access_token())
+            .send()
+            .expect("GET /v0/side");
+        assert!(ok.status().is_success(), "a current request is served");
+        let stamped: u64 = ok
+            .headers()
+            .get("x-soul-index-version")
+            .expect("the response carries X-Soul-Index-Version")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            stamped, version,
+            "the stamp is the server's current version"
+        );
+
+        // A client that baked against a DIFFERENT version gets a clean 409.
+        let conflict = reqwest::blocking::Client::new()
+            .get(&path)
+            .bearer_auth(remote.access_token())
+            .header("x-soul-index-version", (version + 1).to_string())
+            .send()
+            .expect("GET /v0/side with a stale version");
+        assert_eq!(
+            conflict.status(),
+            reqwest::StatusCode::CONFLICT,
+            "a stale index version is a 409: refetch /v0/index and retry"
+        );
+    }
+
+    #[test]
+    fn with_index_skew_retry_refetches_the_index_once_and_a_recovering_fetch_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = start_server();
+        let handle = crate::PlayerHandle::offline();
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        // First attempt fails (a simulated 409 index-version skew), the retry (after
+        // the index refetch) succeeds.
+        let calls = AtomicUsize::new(0);
+        let got = handle.with_index_skew_retry(&remote, || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("simulated index-version skew (409)")
+            }
+            Ok(42u32)
+        });
+        assert_eq!(got.expect("the retry recovers"), 42);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "exactly one refetch + retry: the fetch runs twice, never looping"
+        );
+    }
+
+    #[test]
+    fn with_index_skew_retry_surfaces_the_error_after_a_single_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = start_server();
+        let handle = crate::PlayerHandle::offline();
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        // A genuine 404 (the side is gone) fails both times: the error surfaces, so the
+        // caller draws the broken-image placeholder. The fetch still runs only twice.
+        let calls = AtomicUsize::new(0);
+        let got: anyhow::Result<u32> = handle.with_index_skew_retry(&remote, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("persistent failure (genuine 404)")
+        });
+        assert!(got.is_err(), "a persistent failure surfaces as Err");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one retry only: never an infinite loop"
         );
     }
 

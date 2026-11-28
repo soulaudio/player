@@ -1105,6 +1105,36 @@ pub struct SideBytes {
 /// hostile or corrupt index cannot make a head pull a huge file into memory.
 pub const MAX_SIDE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Best-effort image MIME from a buffer's magic bytes, covering the raster formats the
+/// scans gallery decodes. The remote `/v0/side` endpoint hands back a side file's
+/// original bytes without a usable `Content-Type` on this path, so the decode worker
+/// sniffs the container here; `None` for anything unrecognized (the caller falls back to
+/// `application/octet-stream`).
+fn mime_from_bytes(bytes: &[u8]) -> Option<String> {
+    let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        "image/tiff"
+    } else if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20])
+    {
+        "image/jxl"
+    } else {
+        return None;
+    };
+    Some(mime.to_string())
+}
+
 impl Default for PlayerHandle {
     fn default() -> Self {
         Self::new()
@@ -2706,29 +2736,130 @@ impl PlayerHandle {
     /// The album's side-file listing (roles, dims, names), resolved under the library
     /// lock, so a head can list an album's scans without touching the catalog. Empty
     /// when no library is open or the album is unknown. Structure only; the bytes come
-    /// from a later byte API.
+    /// from [`side_bytes`](Self::side_bytes). Works for a remote album too: its side
+    /// table is baked into the index the client already holds.
     pub fn album_side_views(&self, album: AlbumUidRef) -> Vec<SideView> {
         let Some(lib) = self.inner.library.lock().expect("library mutex").clone() else {
             return Vec::new();
         };
-        let Some(album_id) = lib
-            .album_entries()
-            .into_iter()
-            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
-            .map(|e| e.album_id)
-        else {
+        let Some(album_id) = self.resolve_album_id(&lib, album) else {
             return Vec::new();
         };
         lib.album_side_views(album_id)
     }
 
+    /// The volatile catalog album id (`AlbumId`, a `u32` alias) for `album`'s stable
+    /// `(source_uid, album_uid)` in `lib`'s current bake, or `None` if no album
+    /// matches (an unknown ref, or a ref into a source that has since dropped out).
+    /// Shared by [`album_side_views`](Self::album_side_views) and the local arm of
+    /// [`side_bytes`](Self::side_bytes), which both address a side file by album id.
+    fn resolve_album_id(&self, lib: &Library, album: AlbumUidRef) -> Option<u32> {
+        lib.album_entries()
+            .into_iter()
+            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
+            .map(|e| e.album_id)
+    }
+
+    /// The remote server backing `album`, or `None` when `album` is LOCAL (or no
+    /// remotes are active). Maps the album to its aggregate source index (via
+    /// `album_entries`) and reads that source's resolver from the live
+    /// [`RemoteLibrary`]. `Err` only when remotes are active but no album matches
+    /// the ref (so the caller surfaces it rather than silently falling through to
+    /// the local reader, which would then fail the same way).
+    fn remote_server_for(&self, album: AlbumUidRef) -> anyhow::Result<Option<Arc<RemoteServer>>> {
+        // Clone-and-drop the remote_library guard BEFORE locking `library`, so the
+        // two are never held together (the same library-then-remote discipline
+        // `set_remote_library` keeps). No remotes active -> every album is local.
+        let Some(remote_lib) = self
+            .inner
+            .remote_library
+            .lock()
+            .expect("remote_library mutex")
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let lib = self
+            .inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no library loaded"))?;
+        let source = lib
+            .album_entries()
+            .into_iter()
+            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
+            .map(|e| e.source)
+            .ok_or_else(|| anyhow::anyhow!("unknown album {album:?}"))?;
+        Ok(remote_lib.server_for_source(source))
+    }
+
+    /// Run `f` (a remote side/thumb fetch); on ANY error refetch that server's
+    /// `/v0/index` once, rebuild the aggregate, and retry `f` EXACTLY once. A
+    /// non-2xx from the server (a `409` index-version skew, or a `404` for a side
+    /// index `n` that shifted when the server rebaked) collapses to an `Err` that
+    /// is indistinguishable here, so the one-shot refetch+retry covers both. A
+    /// still-`Err` second attempt surfaces to the caller, which draws the
+    /// broken-image placeholder, never an infinite loop, never a wrong image (an
+    /// `Err` yields no bytes).
+    fn with_index_skew_retry<T>(
+        &self,
+        server: &Arc<RemoteServer>,
+        f: impl Fn() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match f() {
+            Ok(value) => Ok(value),
+            Err(_first) => {
+                // Best-effort: a refetch failure (server briefly offline) must not
+                // swallow the retry; the retry re-reads the freshest state we have.
+                let _ = self.refetch_remote_index(server);
+                f()
+            }
+        }
+    }
+
+    /// Refetch one remote server's `/v0/index`, swap its cached blobs in place, and
+    /// rebuild the aggregate, so a subsequent fetch addresses the server's CURRENT
+    /// side-file table. A no-op (beyond the rebuild) if `server` is not a retained
+    /// remote. Errors only if the index fetch itself fails.
+    fn refetch_remote_index(&self, server: &Arc<RemoteServer>) -> anyhow::Result<()> {
+        let blobs = remote::fetch_index(server)?;
+        {
+            let mut remotes = self.inner.remotes.lock().expect("remotes mutex");
+            for (existing, existing_blobs) in remotes.iter_mut() {
+                if existing.url == server.url {
+                    *existing_blobs = blobs;
+                    break;
+                }
+            }
+        }
+        self.rebuild_remote_library();
+        Ok(())
+    }
+
     /// Full-size bytes of side file `index` of `album`, read off the UI thread (call
-    /// from a decode worker, never a view). The backend resolves the guarded, under-root
-    /// path; this reader enforces the [`MAX_SIDE_BYTES`] cap on the index-recorded size
-    /// before reading, so an out-of-range, escaping, or oversized side file is a clean
-    /// `Err`. Local sources read the on-disk path; remote sources are wired in Task 7.
+    /// from a decode worker, never a view). A LOCAL album reads the guarded, under-root
+    /// on-disk path (the [`MAX_SIDE_BYTES`] cap is enforced on the index-recorded size
+    /// before any read, so an out-of-range, escaping, or oversized side file is a clean
+    /// `Err`). A REMOTE album pulls the original bytes from its server's `/v0/side`
+    /// endpoint, with a one-shot index-skew refetch+retry
+    /// ([`with_index_skew_retry`](Self::with_index_skew_retry)).
     pub fn side_bytes(&self, album: AlbumUidRef, index: u32) -> anyhow::Result<SideBytes> {
         use anyhow::{Context, anyhow, bail};
+        if let Some(server) = self.remote_server_for(album)? {
+            let bytes = self.with_index_skew_retry(&server, || {
+                remote::fetch_side(&server, album.source_uid, album.album_uid, index)
+            })?;
+            return Ok(SideBytes {
+                // `/v0/side` returns the original bytes; sniff the mime so the decode
+                // worker can pick the right built-in decoder.
+                mime: mime_from_bytes(&bytes).unwrap_or_else(|| "application/octet-stream".into()),
+                bytes,
+                content_key: 0,
+                index_version: 0,
+            });
+        }
         let lib = self
             .inner
             .library
@@ -2736,11 +2867,8 @@ impl PlayerHandle {
             .expect("library mutex")
             .clone()
             .ok_or_else(|| anyhow!("no library loaded"))?;
-        let album_id = lib
-            .album_entries()
-            .into_iter()
-            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
-            .map(|e| e.album_id)
+        let album_id = self
+            .resolve_album_id(&lib, album)
             .ok_or_else(|| anyhow!("unknown album {album:?}"))?;
         match lib.side_file_at(album_id, index) {
             soul_player_backend::library::SideLookup::Found(loc) => {
@@ -2753,7 +2881,7 @@ impl PlayerHandle {
                     mime: loc.content_type.to_string(),
                     bytes,
                     content_key: loc.content_key,
-                    index_version: 0, // stamped for the remote 409 contract in Task 7
+                    index_version: 0, // local reads carry no server index version
                 })
             }
             soul_player_backend::library::SideLookup::Unknown => {
@@ -2763,6 +2891,33 @@ impl PlayerHandle {
                 bail!("side file {index} path escapes the source root")
             }
         }
+    }
+
+    /// A server-rendered JPEG thumbnail of side `index` of a REMOTE `album`, at about
+    /// `px` pixels (the server snaps to `{128,256,512,1024}`), for the grid's Thumb
+    /// tier: far less bandwidth than the original, and already a built-in format Rune's
+    /// pool decodes. Remote-only, a local album has no server to render it, so this is
+    /// an `Err` (the decode worker falls back to [`side_bytes`](Self::side_bytes) + a
+    /// local decode). Same one-shot index-skew refetch+retry as `side_bytes`.
+    pub fn side_thumb(&self, album: AlbumUidRef, index: u32, px: u32) -> anyhow::Result<SideBytes> {
+        let server = self
+            .remote_server_for(album)?
+            .ok_or_else(|| anyhow::anyhow!("side_thumb is remote-only"))?;
+        let bytes = self.with_index_skew_retry(&server, || {
+            remote::fetch_thumb(
+                &server,
+                album.source_uid,
+                album.album_uid,
+                remote::ThumbSlot::Side(index),
+                px,
+            )
+        })?;
+        Ok(SideBytes {
+            mime: "image/jpeg".into(),
+            bytes,
+            content_key: 0,
+            index_version: 0,
+        })
     }
 
     /// A durable [`TrackLocator`] for track `id`, or `None` if no library is
@@ -4671,6 +4826,27 @@ mod tests {
     fn side_bytes_errs_for_an_out_of_range_index() {
         let (host, album, _dir) = host_with_one_album_and_a_front_image();
         assert!(host.side_bytes(album, 999).is_err());
+    }
+
+    #[test]
+    fn side_thumb_is_remote_only_for_a_local_album() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        let views = host.album_side_views(album);
+        let front = views
+            .iter()
+            .find(|v| v.name.ends_with("front.jpg"))
+            .expect("front.jpg is listed");
+        // A local album has no server to render a thumbnail: side_thumb is a clean Err,
+        // so the decode worker falls back to side_bytes + a local decode.
+        let err = host
+            .side_thumb(album, front.index, 256)
+            .expect_err("side_thumb has no local source");
+        assert!(
+            format!("{err:#}").contains("remote-only"),
+            "rejected as remote-only, got: {err:#}"
+        );
+        // The local byte reader still works for the same side (no regression).
+        assert!(host.side_bytes(album, front.index).is_ok());
     }
 
     #[test]

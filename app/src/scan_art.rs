@@ -337,15 +337,37 @@ fn produce(
     px: f32,
     scale: f32,
 ) -> Produced {
-    let Ok(side) = host.side_bytes(album, index) else {
-        return Produced::Failed;
+    // A REMOTE source exposes a server-rendered JPEG thumbnail for the grid's Thumb tier:
+    // far less bandwidth than the original, and already a built-in format Rune's pool
+    // decodes (the server thumbnails even a JXL/AVIF source to JPEG). Fall back to the
+    // original bytes for a LOCAL source, or a format the server refuses to thumbnail
+    // (JXL/AVIF -> 415); those decode by their catalog format below.
+    let (side, from_thumb) = match tier {
+        Tier::Thumb => match host.side_thumb(album, index, px.round() as u32) {
+            Ok(side) => (side, true),
+            Err(_) => match host.side_bytes(album, index) {
+                Ok(side) => (side, false),
+                Err(_) => return Produced::Failed,
+            },
+        },
+        Tier::Full => match host.side_bytes(album, index) {
+            Ok(side) => (side, false),
+            Err(_) => return Produced::Failed,
+        },
     };
     // Bound the input at the call site: the host caps side bytes too, but neither this path
     // nor Rune's own decoder limits are ours to rely on, so refuse an oversize buffer here.
     if side.bytes.len() as u64 > MAX_DECODE_BYTES {
         return Produced::Failed;
     }
-    match decode_kind(format) {
+    // A server thumbnail is always JPEG regardless of the source's catalog format, so it
+    // decodes through Rune's pool even for a JXL/AVIF source; original bytes decode by format.
+    let decode = if from_thumb {
+        Decode::ImageCrate
+    } else {
+        decode_kind(format)
+    };
+    match decode {
         Decode::ImageCrate => Produced::Encoded {
             bytes: side.bytes,
             mime: side.mime,

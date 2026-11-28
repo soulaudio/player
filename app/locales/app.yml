@@ -969,6 +969,13 @@ settings.missingFilesFoundAgain.other:
   zh: '找回 %{n} 个丢失的文件'
   cs: 'Nalezeno %{n} chybějících souborů'
   ja: '%{n} 個の見つからないファイルを再検出しました'
+settings.identityRebuiltNotice:
+  en: 'Library identity for %{name} was rebuilt; playlists and covers were re-attached by file path'
+  de: 'Die Bibliothekskennung für %{name} wurde neu aufgebaut; Wiedergabelisten und Cover wurden anhand des Dateipfads neu zugeordnet'
+  es: 'La identidad de biblioteca de %{name} se reconstruyó; las listas de reproducción y las portadas se volvieron a asociar por ruta de archivo'
+  zh: '%{name} 的音乐库标识已重建；播放列表和封面已按文件路径重新关联'
+  cs: 'Identita knihovny pro %{name} byla znovu sestavena; playlisty a obaly byly znovu připojeny podle cesty k souboru'
+  ja: '%{name} のライブラリ識別子が再構築されました。プレイリストとカバーはファイルパスで再接続されました'
 settings.indexing:
   en: 'Indexing speed'
   de: 'Indexierungsgeschwindigkeit'

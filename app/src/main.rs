@@ -710,6 +710,21 @@ struct State {
     /// [`Event::TracksRelinked`] when a rescan matched ghosts back to a path.
     /// Same last-scan lifecycle as [`missing_notice`](Self::missing_notice).
     found_again_notice: Option<(PathBuf, usize)>,
+    /// A one-time "library identity for %{name} was rebuilt" notice for the Sources
+    /// page, set from the host's [`Event::LibraryIdentityRebuilt`] when a root's
+    /// durable identity was lost and a cold scan minted a new `source_uid`. Holds
+    /// the re-minted root (its display name fills the notice). Shown once (the host
+    /// fires the event exactly once per reset) and cleared on the next scan with no
+    /// reset. Distinct from the transient missing notices: this one survives the
+    /// [`apply_watch`] of the scan that set it (the event lands *before* that
+    /// apply), the re-attach having already run.
+    identity_rebuilt_notice: Option<PathBuf>,
+    /// Set by the same [`Event::LibraryIdentityRebuilt`] and consumed by the next
+    /// [`apply_watch`]: the trigger to re-attach user data (playlists + covers) to
+    /// the fresh identity by file path, against the freshly published library. A
+    /// one-shot so a normal rescan never re-attaches (which would, e.g., resurrect
+    /// a cleared cover from the `covers/index.tsv` hint).
+    identity_reset_pending: bool,
     /// What the most recent scan passed over, for the Sources page: the source
     /// root and the per-extension groups with their reason, from the host's
     /// [`Event::TracksSkipped`]. `None` when the last scan imported everything it
@@ -1140,6 +1155,8 @@ impl State {
             remote_health_open: false,
             missing_notice: None,
             found_again_notice: None,
+            identity_rebuilt_notice: None,
+            identity_reset_pending: false,
             skip_notice: None,
             source_limit_notice: false,
             playback_notice: None,
@@ -1841,6 +1858,19 @@ impl State {
             Event::LibraryStateNotSaved { root, error } => {
                 tracing::error!(?root, %error, "library scan state was not saved");
             }
+            // A root's durable identity was lost, so a cold scan minted a fresh
+            // `source_uid`: every stored ref under the old uid is stale. Stash the
+            // one-time notice and arm the re-attach; the `apply_watch` that follows
+            // this event (events land before the scan's WatchUpdate) re-attaches
+            // playlists + covers by file path against the freshly published library.
+            Event::LibraryIdentityRebuilt { root } => {
+                tracing::warn!(
+                    ?root,
+                    "library identity rebuilt; re-attaching user data by path"
+                );
+                self.identity_rebuilt_notice = Some(root.clone());
+                self.identity_reset_pending = true;
+            }
         }
     }
 }
@@ -1892,6 +1922,90 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     s.scan_progress = None;
     adopt_legacy_album_covers(s);
     reconcile_loudness(s);
+    // An identity reset this scan (the `Event::LibraryIdentityRebuilt` landed just
+    // before this apply): re-attach user data to the fresh identity by file path,
+    // now the new library is live and its path identities are recorded (the
+    // `adopt_legacy_album_covers` pass above ran `note_album_identity` for every
+    // album). Keep the one-time notice set so the Sources page shows it. A later
+    // scan with no reset clears a stale notice (the event fires once per reset, so
+    // the notice is only ever re-set by a genuine new reset).
+    if s.identity_reset_pending {
+        s.identity_reset_pending = false;
+        reattach_after_identity_reset(s);
+    } else {
+        s.identity_rebuilt_notice = None;
+    }
+}
+
+/// Build the heal fixes for a resolved playlist: for each entry the resolver matched
+/// onto a live track by a weaker key than its (now stale) ref (locator / audio key /
+/// MBID, [`ResolvedPlaylist::healable`]), the current `(track_ref, audio_key,
+/// locator)` of that track, so a later resolution goes straight by ref. An entry
+/// that resolved by its ref, by nothing, or ambiguously yields no fix (stays
+/// untouched). The caller applies these through [`PlaylistStore::heal`] (one write
+/// per playlist, idempotent).
+fn heal_fixes(
+    host: &PlayerHandle,
+    resolved: &soul_player_host::ResolvedPlaylist,
+) -> Vec<playlists::EntryFix> {
+    (0..resolved.resolved.len())
+        .filter(|&i| resolved.healable(i))
+        .filter_map(|i| {
+            let id = resolved.resolved[i]?;
+            Some(playlists::EntryFix {
+                index: i,
+                track_ref: host.persistent_ref(id)?,
+                audio_key: host.audio_key(id).map(soul_player_host::HexU64),
+                locator: host.locator_of(id)?,
+            })
+        })
+        .collect()
+}
+
+/// Re-attach user data to a root's rebuilt identity BY FILE PATH, after an identity
+/// reset re-minted its `source_uid` (so every stored `(source_uid, uid)` /
+/// `(source_uid, album_uid)` ref is stale). Runs once per reset, from
+/// [`apply_watch`], against the freshly published library:
+///
+/// - **Playlists** re-resolve each stale ref through the locator / audio-key / MBID
+///   fallbacks ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so
+///   the entry points at the same song under its new ref (not missing).
+/// - **Custom album covers** re-attach from `covers/index.tsv` (the path identity a
+///   cover was stored under) to the album's new uid stem
+///   ([`covers::CoverStore::reattach_by_path`]), copied losslessly.
+///
+/// Nothing is read through the old uids: the new uids are resolved from the live
+/// catalog, and only a path identity bridges the old and new covers.
+fn reattach_after_identity_reset(s: &mut State) {
+    // Heal every playlist against the new library. Clone each playlist's entries so
+    // the resolve (borrows the host) and the heal (borrows the store mutably) don't
+    // overlap the immutable store borrow.
+    let ids: Vec<playlists::PlaylistId> = s.playlists.list().iter().map(|p| p.id).collect();
+    for id in ids {
+        let Some(entries) = s.playlists.get(id).map(|p| p.entries.clone()) else {
+            continue;
+        };
+        let resolved = s.host.resolve_playlist(&entries);
+        let fixes = heal_fixes(&s.host, &resolved);
+        if !fixes.is_empty() {
+            s.playlists.heal(id, fixes);
+        }
+    }
+    // Re-attach custom album covers by their stable path identity. `grouped_albums`
+    // has already stamped each album's fresh uid identity + path key (the cache was
+    // refilled against the new library above).
+    let albums = s.grouped_albums();
+    let reattached = s.covers.reattach_by_path(
+        albums
+            .iter()
+            .map(|a| (&a.identity, a.identity_key.as_str())),
+    );
+    if reattached > 0 {
+        tracing::info!(
+            reattached,
+            "re-attached custom album covers by path after an identity reset"
+        );
+    }
 }
 
 /// After a scan lands, reconcile the loudness caches against the live library:
@@ -8716,6 +8830,127 @@ mod tests {
             "the startup scan's editions adopted the cover too"
         );
         assert!(!legacy.exists(), "retired once the startup scan landed");
+    }
+
+    /// After an identity reset (a root's durable identity is lost, so a fresh cold
+    /// scan mints a new `source_uid`), a playlist entry that pointed at the OLD
+    /// `(source_uid, uid)` re-resolves BY FILE PATH and heals to the NEW `TrackRef`
+    /// (the same song, not missing), and a custom album cover re-attaches by its
+    /// stable path identity to the album's new uid. The one-time notice names the
+    /// rebuilt root, and a following NORMAL rescan (no reset) neither re-attaches
+    /// nor re-raises the notice.
+    #[test]
+    fn playlists_and_covers_reattach_by_path_after_a_reset() {
+        let root =
+            std::env::temp_dir().join(format!("soul_rune_identity_reset_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Resettable",
+                "ARTIST=The Phoenix",
+                "TRACKNUMBER=1",
+                "TITLE=Rise",
+            ]),
+        );
+
+        // First launch: scan, store a playlist entry + a custom album cover, both
+        // keyed to the ORIGINAL source_uid. (Config is this test thread's own temp
+        // dir, so the second launch below shares the playlists + covers on disk.)
+        let mut s1 = State::new(PlayerHandle::offline());
+        let up = s1.host.add_folder(&root).expect("first scan");
+        apply_watch(&mut s1, up);
+        let track = s1.library[0].id;
+        let old_source_uid = s1.host.persistent_ref(track).expect("a ref").source_uid;
+        let pl = s1.playlists.create("My Mix");
+        views::add_to_playlist::add_track_to_playlist(&mut s1, track, pl);
+        let old_album = album_identity_named(&s1, "Resettable");
+        assert!(
+            matches!(old_album, covers::AlbumIdentity::Uid { source_uid, .. } if source_uid == old_source_uid),
+            "the album is keyed by its original uid"
+        );
+        assert!(
+            s1.covers
+                .set_album_cover(&old_album, &write_temp_real_png())
+        );
+        drop(s1);
+
+        // Second launch (a fresh host over the same config): the durable identity is
+        // gone, so a cold scan mints a NEW source_uid. The host's reset detection
+        // emits `LibraryIdentityRebuilt` (modelled here: the event lands before the
+        // scan's WatchUpdate), then the apply re-attaches by path.
+        let mut s2 = State::new(PlayerHandle::offline());
+        let up = s2
+            .host
+            .add_folder(&root)
+            .expect("cold rescan mints a new source_uid");
+        s2.apply(&Event::LibraryIdentityRebuilt { root: root.clone() });
+        apply_watch(&mut s2, up);
+
+        let new_source_uid = s2
+            .host
+            .persistent_ref(s2.library[0].id)
+            .expect("a ref")
+            .source_uid;
+        assert_ne!(
+            new_source_uid, old_source_uid,
+            "the cold rescan minted a fresh namespace"
+        );
+
+        // The playlist entry healed onto the new identity and re-resolves to a live
+        // track (not missing).
+        let healed = s2.playlists.get(pl).expect("the playlist reloaded");
+        assert_eq!(
+            healed.entries[0]
+                .track_ref
+                .expect("a healed ref")
+                .source_uid,
+            new_source_uid,
+            "the stale entry healed to the re-minted identity by path"
+        );
+        let resolved = s2.host.resolve_playlist(&healed.entries);
+        assert!(
+            resolved.resolved[0].is_some(),
+            "the entry re-resolves to a live track, not missing"
+        );
+
+        // The custom cover re-attached by path to the new album uid.
+        let new_album = album_identity_named(&s2, "Resettable");
+        assert!(
+            matches!(&new_album, covers::AlbumIdentity::Uid { source_uid, .. } if *source_uid == new_source_uid),
+            "the album is now keyed by the new uid"
+        );
+        assert!(
+            s2.covers.album_cover_path(&new_album).is_some(),
+            "the custom cover re-attached by its stable path identity"
+        );
+
+        // The one-time notice names the rebuilt root; the re-attach one-shot is spent.
+        assert_eq!(
+            s2.identity_rebuilt_notice.as_deref(),
+            Some(root.as_path()),
+            "the one-time notice names the rebuilt root"
+        );
+        assert!(
+            !s2.identity_reset_pending,
+            "the re-attach one-shot is consumed"
+        );
+
+        // A following NORMAL rescan (unchanged source_uid) does NOT re-attach and
+        // clears the one-time notice: clearing the cover and rescanning must not
+        // resurrect it from the index.
+        s2.covers.clear_album_cover(&new_album);
+        let up = s2.host.rescan_sources().expect("a plain rescan");
+        apply_watch(&mut s2, up);
+        assert!(
+            s2.identity_rebuilt_notice.is_none(),
+            "a normal rescan clears the one-time notice"
+        );
+        assert!(
+            s2.covers.album_cover_path(&new_album).is_none(),
+            "a normal rescan never re-attaches (a cleared cover stays cleared)"
+        );
     }
 
     /// A deferred legacy-cover retirement is logged once per distinct set of

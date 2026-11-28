@@ -1875,6 +1875,22 @@ fn music_data_card(s: &State, p: &Palette) -> El {
                 .wrap(),
         );
     }
+    // A one-time "library identity rebuilt" notice (host `Event::LibraryIdentityRebuilt`):
+    // the root's durable identity was lost, so a cold scan minted a new `source_uid`
+    // and the app re-attached playlists + custom covers by file path. Secondary
+    // colour: nothing was lost, it is reassurance (the re-attach already ran).
+    if let Some(root) = &s.identity_rebuilt_notice {
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+        c = c.child(
+            text(t!("settings.identityRebuiltNotice", name => name).to_string())
+                .key("identity-rebuilt-notice")
+                .color(p.text_secondary)
+                .wrap(),
+        );
+    }
     // What the last scan passed over (host `Event::TracksSkipped`), cleared on the
     // next Sources refresh like the deletion warning above. Secondary colour, not
     // accent: nothing is broken and no action is required, it exists so a user

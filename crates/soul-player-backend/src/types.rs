@@ -400,6 +400,20 @@ pub enum Event {
         /// The underlying I/O error, for the notice and the log.
         error: String,
     },
+    /// A rescan found a root's durable identity was **gone** (lost / corrupt /
+    /// quarantined), so the scan minted a NEW `source_uid` for it: every stored
+    /// `(source_uid, uid)` / `(source_uid, album_uid)` ref under this root is now
+    /// stale. Detected by comparing the scan's fresh `source_uid` against the one
+    /// the persister last recorded for the root (its `roots.toml` entry). Emitted
+    /// **once** per reset (the persister records the new uid, so the next scan
+    /// matches and stays silent), only for a root whose bake was durably persisted
+    /// and published. The app treats every ref with the old `source_uid` as stale
+    /// and re-attaches user data (playlists, custom covers) to the new identity BY
+    /// FILE PATH: nothing is lost, weaker refs re-resolve and heal to the new uids.
+    LibraryIdentityRebuilt {
+        /// The source root whose identity was re-minted.
+        root: PathBuf,
+    },
 }
 
 /// Now-playing + transport snapshot, emitted ~8×/s and on any change.

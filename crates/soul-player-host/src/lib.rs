@@ -1206,8 +1206,35 @@ impl PlayerHandle {
         // scan's deltas would describe a change the live library doesn't carry.
         let mut scan_events: Vec<RootScanEvents> = Vec::new();
         for rs in root_scans {
+            // Detect an identity reset BEFORE persisting (which rewrites the
+            // persister's record to the fresh uid): the root is still on record
+            // with a DIFFERENT `source_uid`, so its durable identity was lost /
+            // corrupt / quarantined and the scan minted a new namespace. Every
+            // stored ref under the old uid is now stale; the app re-attaches user
+            // data by path on the [`Event::LibraryIdentityRebuilt`] below. A
+            // never-seen root (first scan) records `None`, so it is not a reset.
+            let identity_reset = persister
+                .recorded_source_uid(&rs.root)
+                .is_some_and(|recorded| recorded != rs.source_uid);
             match persister.persist_identity(&rs.root, rs.cache.identity()) {
                 Ok(()) => {
+                    // Only a committed (durably persisted, published) root signals a
+                    // rebuild: a held-back root keeps its prior bytes, so re-attaching
+                    // against a library it does not carry would be premature. Fired
+                    // here, after the new uid is on disk and before the library goes
+                    // live; the persister now records the new uid, so the next scan
+                    // matches and this fires exactly once per reset.
+                    if identity_reset {
+                        tracing::warn!(
+                            root = ?rs.root,
+                            source_uid = rs.source_uid,
+                            "library identity was rebuilt (a fresh namespace was minted); \
+                             re-attaching playlists and covers by file path"
+                        );
+                        self.emit(Event::LibraryIdentityRebuilt {
+                            root: rs.root.clone(),
+                        });
+                    }
                     if !rs.journal_mark.is_empty() {
                         truncate_marks.push((rs.root.clone(), rs.journal_mark));
                     }
@@ -4558,6 +4585,83 @@ mod tests {
         assert!(
             journal_has_pending_lines(&root),
             "the move journal is not truncated while the identity is unsaved"
+        );
+    }
+
+    /// A [`ScanStatePersister`] that models an identity reset: a root is on record
+    /// with a stale `source_uid` (as `roots.toml` keeps it after its `.identity`
+    /// file is quarantined), but no durable identity remains ([`load_prior`] is the
+    /// default `None`), so the host cold-scans it into a fresh namespace. Once a
+    /// scan persists, it records that root's new uid, so a later (warm) rescan with
+    /// the same uid is NOT a reset, exactly as the real `FileScanState` behaves via
+    /// `roots.toml`.
+    #[derive(Default)]
+    struct ResetPersister {
+        stale: u64,
+        recorded: Mutex<std::collections::HashMap<PathBuf, u64>>,
+    }
+    impl ScanStatePersister for ResetPersister {
+        fn persist_identity(&self, root: &Path, identity: &Identity) -> std::io::Result<()> {
+            self.recorded
+                .lock()
+                .expect("recorded mutex")
+                .insert(root.to_path_buf(), identity.source_uid());
+            Ok(())
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+        fn recorded_source_uid(&self, root: &Path) -> Option<u64> {
+            Some(
+                self.recorded
+                    .lock()
+                    .expect("recorded mutex")
+                    .get(root)
+                    .copied()
+                    .unwrap_or(self.stale),
+            )
+        }
+    }
+
+    #[test]
+    fn a_changed_source_uid_for_a_known_root_is_detected() {
+        let a = folder_with("identity_reset", &["a.wav"]);
+        let root = a.path().to_path_buf();
+        // The persister still records an OLD source_uid for this root (its
+        // `roots.toml` entry survived the identity being quarantined), but a cold
+        // scan mints a fresh one.
+        let h = PlayerHandle::offline().with_persister(Arc::new(ResetPersister {
+            stale: 0xABCD_0000_0000_0001,
+            ..Default::default()
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+
+        // Cold scan: the fresh source_uid differs from the one on record -> reset.
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let rebuilt = |events: &Arc<Mutex<Vec<Event>>>| -> usize {
+            events
+                .lock()
+                .expect("ev mutex")
+                .iter()
+                .filter(|e| matches!(e, Event::LibraryIdentityRebuilt { root: r } if *r == root))
+                .count()
+        };
+        assert_eq!(
+            rebuilt(&events),
+            1,
+            "a scan whose source_uid differs from the record emits LibraryIdentityRebuilt"
+        );
+
+        // A plain warm rescan (the record now holds the fresh uid, so the scan's
+        // uid matches it) is NOT a reset: no second notice.
+        std::fs::write(root.join("b.wav"), wav(48_000, 96_000)).unwrap();
+        h.rescan_sources().unwrap();
+        assert_eq!(
+            rebuilt(&events),
+            1,
+            "a normal rescan with an unchanged source_uid fires no further rebuild"
         );
     }
 

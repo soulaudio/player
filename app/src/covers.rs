@@ -622,9 +622,10 @@ impl CoverStore {
     /// [`INDEX_FILE`] under the same path identity is copied to the new stem
     /// (lossless, the old file is left as-is). Returns how many re-attached.
     /// Idempotent: an album that already has its own cover is skipped.
-    // Wired into the identity-reset flow in Task 7; the store owns it now so the
-    // re-attach is covered where the `index.tsv` it reads is written.
-    #[allow(dead_code)]
+    ///
+    /// Wired into the identity-reset flow (Task 7): `main::reattach_after_identity_reset`
+    /// calls it with every live album's fresh uid identity + stable path key after a
+    /// root's `source_uid` was re-minted.
     pub(crate) fn reattach_by_path<'a>(
         &mut self,
         albums: impl IntoIterator<Item = (&'a AlbumIdentity, &'a str)>,

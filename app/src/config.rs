@@ -1947,6 +1947,16 @@ impl ScanStatePersister for FileScanState {
         let metadata = load_metadata(&self.metadata_path(&key));
         Some(ScanCache::from_parts(identity, metadata))
     }
+
+    fn recorded_source_uid(&self, root: &Path) -> Option<u64> {
+        // The `source_uid` last written to `roots.toml` for this root (16-hex, as
+        // `upsert_root` stores it). The host compares it against the scan's fresh
+        // uid to spot an identity reset: a quarantined / lost identity leaves the
+        // `roots.toml` entry in place (only the `.identity` file is renamed aside),
+        // so the stale uid is still here while a cold scan mints a new one.
+        let entry = read_roots(&self.roots_toml()).remove(&root.to_string_lossy().into_owned())?;
+        u64::from_str_radix(&entry.source_uid, 16).ok()
+    }
 }
 
 #[cfg(test)]

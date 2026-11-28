@@ -140,6 +140,17 @@ pub trait ScanStatePersister: Send + Sync {
     fn load_prior(&self, _root: &Path) -> Option<ScanCache> {
         None
     }
+    /// The `source_uid` this persister last durably recorded for `root` (its
+    /// `roots.toml` entry), if any. The host reads it **before**
+    /// [`persist_identity`](Self::persist_identity) overwrites it, and compares it
+    /// against the scan's fresh `source_uid`: a recorded uid that differs means the
+    /// durable identity was lost and core minted a new namespace (an identity
+    /// reset), so the host re-attaches user data by path. `None` for a never-seen
+    /// root (a first scan, not a reset) or a persister with no durable record
+    /// (server / tests), so neither reports a false reset.
+    fn recorded_source_uid(&self, _root: &Path) -> Option<u64> {
+        None
+    }
 }
 
 /// A [`ScanStatePersister`] that persists nothing: the default for a headless /

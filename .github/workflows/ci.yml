@@ -385,10 +385,25 @@ jobs:
       - name: No em dashes
         run: sh scripts/check-em-dashes.sh
 
+  installer-banner:
+    name: installer banner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      # The installer's presentation layer (packaging/install.sh banner): shell
+      # lint, then the network-free banner tests. --severity=warning ignores the
+      # two pre-existing SC2086 info notes on $curl_retry while still failing on
+      # any new warning or error. test-banner.sh re-runs itself under dash
+      # (Ubuntu's /bin/sh) to catch bashisms sh tolerates.
+      - name: Lint and test the installer banner
+        run: |
+          shellcheck --severity=warning -s sh packaging/install.sh packaging/test-banner.sh
+          sh packaging/test-banner.sh
+
   ci-success:
     name: CI success
     runs-on: ubuntu-latest
-    needs: [rust, rune, rune-windows, rune-wayland, prose]
+    needs: [rust, rune, rune-windows, rune-wayland, prose, installer-banner]
     if: always()
     steps:
       - name: Require all checks to pass
@@ -412,7 +427,8 @@ jobs:
                       "rust=${{ needs.rust.result }}" \
                       "rune=${{ needs.rune.result }}" \
                       "rune-windows=${{ needs.rune-windows.result }}" \
-                      "rune-wayland=${{ needs.rune-wayland.result }}"; do
+                      "rune-wayland=${{ needs.rune-wayland.result }}" \
+                      "installer-banner=${{ needs.installer-banner.result }}"; do
             job=${pair%%=*}
             result=${pair#*=}
             case "$result" in

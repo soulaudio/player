@@ -3906,6 +3906,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("shell")
                     .grow(1.0)
                     .min_h(0.0)
+                    // Let the shell shrink below its content's min-content width. Without
+                    // this a wide browse grid's min-content latches the shell (and so the
+                    // whole app) wider than the window on resize-DOWN, the content, and
+                    // the title band with it, overflow past the right edge and shove the
+                    // `_ [] X` controls off-screen. Pairs with `min_w(0)` on `content` and
+                    // each browse page so the grid reflows instead of overflowing.
+                    .min_w(0.0)
                     .child(views::titlebar::bar(s, &p, cx, mobile))
                     .child(content_pane(s, &p, cx, scale)),
             )
@@ -4028,11 +4035,16 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
             .key("content-zoom")
             .w(pane_w / s.ui_zoom)
             .h(pane_h / s.ui_zoom)
+            // Hold the zoom frame to its measured width; a browse grid's min-content must
+            // not expand it past the pane (see `shell`'s note), or the page overflows.
+            .min_w(0.0)
             .scale(s.ui_zoom)
             .origin(0.0, 0.0)
             .child(page)
     };
-    let mut content = col().key("content").grow(1.0).min_h(0.0);
+    // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
+    // min-content can't hold it open when the window shrinks (reflow, don't overflow).
+    let mut content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
     // A standing "couldn't play that track" banner sits above whatever page is showing, so the
     // reason a play attempt produced silence is visible everywhere, not buried in one page.
     if let Some(banner) = playback_notice_banner(s, p) {
@@ -5196,6 +5208,58 @@ fn scene_grid(s: &mut State) {
     seed_demo_library(s);
     s.route = Route::Albums;
 }
+/// Albums with the genre Filters panel OPEN over a library spanning MANY genres, so
+/// `--snap` (and `genre_filter_chips_wrap_and_stay_visible_on_desktop_and_mobile`) can
+/// validate the chip row's wrap + padding + width at desktop and mobile widths.
+fn scene_albums_filters(s: &mut State) {
+    const MANY_GENRES: &[&str] = &[
+        "Ambient",
+        "Classical",
+        "Electronic",
+        "Folk",
+        "Jazz",
+        "Hip-Hop",
+        "Rock",
+        "Pop",
+        "Metal",
+        "Blues",
+        "Country",
+        "Reggae",
+        "Soul",
+        "Funk",
+        "Disco",
+        "Techno",
+        "House",
+        "Drum & Bass",
+        "Experimental",
+        "Post-Rock",
+        "Shoegaze",
+        "Synthwave",
+        "Trip-Hop",
+        "Downtempo",
+    ];
+    let mut lib = Vec::new();
+    let mut id = 1u32;
+    for (a, genre) in MANY_GENRES.iter().enumerate() {
+        for t in 1..=2u32 {
+            lib.push(soul_player_host::TrackView {
+                id,
+                title: Some(format!("Track {t}")),
+                artist: Some(format!("Artist {:02}", a + 1).into()),
+                album: Some(format!("Album {:02}", a + 1).into()),
+                genre: Some((*genre).into()),
+                duration_secs: 180.0,
+                album_key: (a as u32) + 1,
+                ..Default::default()
+            });
+            id += 1;
+        }
+    }
+    s.library = lib;
+    s.route = Route::Albums;
+    s.albums_filters_open = true;
+    s.mobile_show_content = true; // show the Albums content (not the menu) on mobile
+}
 /// The seeded Albums grid with playback running: a track part-way through, a
 /// populated Up Next, and the transport lit. The app at rest shows an empty
 /// queue and "Nothing playing", which is the one state nobody uses it in, so
@@ -5764,6 +5828,7 @@ fn main() -> anyhow::Result<()> {
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
             ("grid", scene_grid),
+            ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),
             ("grid-z150", scene_grid_z150),
             ("grid-z200", scene_grid_z200),
@@ -6183,6 +6248,389 @@ mod tests {
             "a committing frame scaled with the library ({small} allocs at 2k tracks vs \
              {large} at 20k): the tracks list is re-keying every row, is \
              virtual_rows_version missing?"
+        );
+    }
+
+    /// Repro for "resizing the window DOWN keeps the old (wider) grid width, which
+    /// shoves the `_ [] X` controls off the top-right". The browse chain
+    /// (shell → content → albums → scroll) has `min_h(0)` but no `min_w(0)`, so the
+    /// grid's min-content latches every ancestor wide: on resize-down the whole app
+    /// overflows the narrower window instead of the grid reflowing. The grid must fit
+    /// the new width AND the titlebar band (which carries the controls at its right
+    /// edge) must stay inside the window.
+    #[test]
+    fn shrinking_the_window_reflows_the_album_grid_and_keeps_the_controls_in_view() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = Route::Albums;
+        let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0); // settle wide, the grid fills 2000pt
+        let narrow = 1000.0_f32;
+        rt.set_viewport((narrow, 1000.0), 1.0); // drag the window smaller
+        rt.frame(0.0);
+        rt.frame(0.0); // let the grid catch up to the narrower width
+
+        let mut max_card_right = 0.0f32;
+        for slot in 0..20 {
+            if let Some((r, op)) = rt.presented(&format!("album-{slot}"))
+                && op > 0.01
+            {
+                max_card_right = max_card_right.max(r[0] + r[2]);
+            }
+        }
+        assert!(max_card_right > 0.0, "album cards render after the resize");
+        assert!(
+            max_card_right <= narrow + 1.0,
+            "after shrinking to {narrow}pt the album grid stayed wide and overflows (a card \
+             reaches {max_card_right}pt), it must reflow to the narrower window"
+        );
+
+        let (band, _) = rt.presented("titlebar").expect("the titlebar band renders");
+        assert!(
+            band[0] + band[2] <= narrow + 1.0,
+            "the titlebar band overflows the {narrow}pt window (right={}), overflow is what \
+             pushes the _ [] X controls off the top-right",
+            band[0] + band[2]
+        );
+    }
+
+    /// Repro for "the artists grid is glitchy and constantly moving". The same missing
+    /// `min_w(0)` lets the grid's own width feed back into the width it is measured at,
+    /// so the layout never converges and the cards jitter frame to frame. At a FIXED
+    /// window size and no state change, the grid must be perfectly still.
+    #[test]
+    fn the_artists_grid_is_stable_at_rest() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = Route::Artists;
+        let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+        for _ in 0..4 {
+            rt.frame(0.0); // settle
+        }
+        let before = rt
+            .presented("artist-0")
+            .map(|(r, _)| [r[0].round(), r[1].round(), r[2].round()]);
+        for _ in 0..8 {
+            rt.frame(0.0); // more frames at the SAME size, nothing should move
+        }
+        let after = rt
+            .presented("artist-0")
+            .map(|(r, _)| [r[0].round(), r[1].round(), r[2].round()]);
+        assert!(before.is_some(), "the first artist card renders");
+        assert_eq!(
+            before, after,
+            "the artists grid is not at rest, the first card moved from {before:?} to {after:?} \
+             over 8 idle frames (an oscillating width-measurement feedback loop)"
+        );
+    }
+
+    /// The Artists grid must reflow on resize-down just like Albums (same browse chain,
+    /// same `min_w(0)` fix), not stay stuck at the old wide width and overflow.
+    #[test]
+    fn shrinking_the_window_reflows_the_artist_grid() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = Route::Artists;
+        let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let narrow = 1000.0_f32;
+        rt.set_viewport((narrow, 1000.0), 1.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let mut max_card_right = 0.0f32;
+        for slot in 0..8 {
+            if let Some((r, op)) = rt.presented(&format!("artist-{slot}"))
+                && op > 0.01
+            {
+                max_card_right = max_card_right.max(r[0] + r[2]);
+            }
+        }
+        assert!(max_card_right > 0.0, "artist cards render after the resize");
+        assert!(
+            max_card_right <= narrow + 1.0,
+            "after shrinking to {narrow}pt the artist grid overflows (a card reaches \
+             {max_card_right}pt), it must reflow to the narrower window"
+        );
+    }
+
+    /// Comprehensive net: after the window shrinks, NOTHING on any browse page may run
+    /// off the window horizontally (reuses `horizontal_overflows`, which checks every
+    /// drawn element, cards, the title band, the `_ [] X` controls, text). Before the
+    /// `min_w(0)` fix the grid's min-content held the whole app open at the old width,
+    /// so dozens of elements overflowed the narrower window. Sweeps all four grid pages.
+    #[test]
+    fn browse_pages_do_not_overflow_the_window_after_it_shrinks() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let routes = [
+            ("albums", Route::Albums),
+            ("artists", Route::Artists),
+            ("genres", Route::Genres),
+            ("playlists", Route::Playlists),
+        ];
+        let narrow = 900.0_f32;
+        let mut failures = Vec::new();
+        for (name, route) in routes {
+            let mut s = State::new(PlayerHandle::offline());
+            seed_demo_library(&mut s);
+            s.route = route;
+            let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+            rt.frame(0.0);
+            rt.frame(0.0); // settle wide
+            rt.set_viewport((narrow, 1000.0), 1.0); // drag the window smaller
+            rt.frame(0.0);
+            rt.frame(0.0); // settle narrow
+            for bad in horizontal_overflows(&rt, narrow) {
+                failures.push(format!("[{name} shrunk to {narrow}pt] {bad}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "elements overflow the window after resize-down:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// The browse grids must show a scrollbar thumb when the grid overflows (they now
+    /// reuse `scrollbar::attach_managed`, same as the Tracks list, before, the grids
+    /// scrolled but drew no bar). Covers albums + artists, which the seeded demo library
+    /// fills past a short viewport. Mirrors `library_scroll_shows_a_scrollbar_thumb…`,
+    /// including the live waker the Live-bound thumb rect needs to land.
+    #[test]
+    fn browse_grids_show_a_scrollbar_thumb_when_they_overflow() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        for (route, bar_key) in [
+            (Route::Albums, "albums-scrollbar"),
+            (Route::Artists, "artists-scrollbar"),
+        ] {
+            let mut s = State::new(PlayerHandle::offline());
+            seed_demo_library(&mut s);
+            s.route = route;
+            // A short window so the seeded grid overflows vertically and must scroll.
+            let mut rt = Runtime::new(s, view, (1100.0, 300.0), env);
+            rt.set_live_waker(std::sync::Arc::new(|| {}));
+            rt.frame(0.0);
+            rt.frame(0.0);
+            let (thumb, _) = rt
+                .presented(bar_key)
+                .unwrap_or_else(|| panic!("{bar_key} thumb lays out over the overflowing grid"));
+            assert!(
+                thumb[3] > 0.0,
+                "{bar_key} must have height when the grid overflows, got {thumb:?}"
+            );
+        }
+    }
+
+    /// The genre Filters chips must WRAP to fit the window and show in full, at both a
+    /// desktop and a mobile width, not run off one line (desktop) or get clipped by a
+    /// too-short reveal panel (mobile). Uses a library spanning many genres so the chips
+    /// must wrap to several rows.
+    #[test]
+    fn genre_filter_chips_wrap_and_stay_visible_on_desktop_and_mobile() {
+        const N_GENRES: usize = 24; // matches scene_albums_filters
+        // Hold the locale lock across the whole test (it pins "en" for a deterministic
+        // layout AND keeps this test from racing the locale-string assertions).
+        let _locale = config::use_test_locale("en");
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        for (label, w, h) in [("desktop", 1440.0_f32, 900.0_f32), ("mobile", 460.0, 840.0)] {
+            let mut s = State::new(PlayerHandle::offline());
+            scene_albums_filters(&mut s); // many genres, Filters open, mobile content shown
+            let mut rt = Runtime::new(s, view, (w, h), env);
+            rt.frame(0.0);
+            rt.frame(0.0); // settle the reveal-panel height
+
+            // The reveal panel that holds the chips, it must be tall enough to contain
+            // every row (the mobile bug pinned it to a too-short measured height).
+            let (panel, _) = rt
+                .presented("albums-genre-chips-reveal")
+                .expect("the Filters chip panel renders when open");
+            let panel_bottom = panel[1] + panel[3];
+            let chips: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("albums-genre-chip-"))
+                })
+                .map(|e| (e.key.clone(), e.rect))
+                .collect();
+            assert_eq!(
+                chips.len(),
+                N_GENRES,
+                "{label}: all {N_GENRES} genre chips lay out, got {}",
+                chips.len()
+            );
+            for (key, rect) in &chips {
+                let [x, y, cw, ch] = *rect;
+                // (a) within the window horizontally (no one-line overflow).
+                assert!(
+                    x >= -1.0 && x + cw <= w + 1.0,
+                    "{label}: chip {key:?} runs off the window (rect {rect:?}, window {w})"
+                );
+                // (b) inside the reveal panel vertically (not clipped below it).
+                assert!(
+                    y + ch <= panel_bottom + 1.0,
+                    "{label}: chip {key:?} (bottom {}) is clipped below the Filters panel \
+                     (bottom {panel_bottom})",
+                    y + ch
+                );
+            }
+            // (c) the chips are spaced off the grid, the first album card sits clearly
+            // below the lowest chip, not flush against it.
+            let lowest_chip_bottom = chips
+                .iter()
+                .map(|(_, r)| r[1] + r[3])
+                .fold(0.0_f32, f32::max);
+            let (card, _) = rt
+                .presented("album-0")
+                .expect("the first album card renders below the filters");
+            assert!(
+                card[1] >= lowest_chip_bottom + 4.0,
+                "{label}: the album grid butts against the filter chips (card top {}, chips \
+                 bottom {lowest_chip_bottom})",
+                card[1]
+            );
+            // (d) the grid scroll area keeps real height below the filters, a 0 pt-tall
+            // scroll (a `.grow()` in an unbounded column) would hide the whole grid.
+            let (scroll, _) = rt
+                .presented("albums-scroll")
+                .expect("the albums scroll area renders");
+            assert!(
+                scroll[3] > 50.0,
+                "{label}: the albums scroll area is only {:.0}pt tall below the open filters \
+                 (grid hidden)",
+                scroll[3]
+            );
+        }
+    }
+
+    /// The responsivity net: EVERY page must contain itself horizontally, nothing runs
+    /// off or is clipped, at a sweep of desktop widths, at mobile widths, AND after a
+    /// live resize-DOWN from wide to narrow (the path the `min_w(0)` fixes address, where
+    /// a stale wide layout would otherwise overflow the shrunk window). Reuses
+    /// `horizontal_overflows` (checks every drawn element) over a seeded library so the
+    /// grids, lists and detail pages all have real content. Collects ALL offenders into
+    /// one report so a regression names every page + width it breaks at.
+    #[test]
+    fn every_page_is_responsive_across_widths_and_on_resize_down() {
+        let _locale = config::use_test_locale("en");
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        // (label, setup), each setup builds a fully-populated State for that page.
+        type Page = (&'static str, fn(&mut State));
+        let pages: &[Page] = &[
+            ("home", |s| {
+                seed_demo_library(s);
+                s.route = Route::Home;
+            }),
+            ("library", |s| {
+                seed_demo_library(s);
+                s.route = Route::Library;
+            }),
+            ("albums", |s| {
+                seed_demo_library(s);
+                s.route = Route::Albums;
+            }),
+            ("albums-filters", scene_albums_filters),
+            ("artists", |s| {
+                seed_demo_library(s);
+                s.route = Route::Artists;
+            }),
+            ("genres", |s| {
+                seed_demo_library(s);
+                s.route = Route::Genres;
+            }),
+            ("playlists", |s| {
+                seed_demo_library(s);
+                s.route = Route::Playlists;
+            }),
+            ("album-detail", scene_album_detail),
+            ("artist-detail", scene_artist_detail),
+            ("genre-detail", scene_demo_genre),
+            ("playlist-detail", scene_playlist_detail),
+            ("settings", |s| {
+                s.route = Route::Settings;
+            }),
+        ];
+        // Desktop range (down to just above the mobile breakpoint) and mobile range.
+        let desktop = [1920.0_f32, 1440.0, 1100.0, 820.0, 700.0];
+        let mobile = [600.0_f32, 480.0, 360.0];
+        let mut failures = Vec::new();
+
+        for (label, setup) in pages {
+            for &w in &desktop {
+                let mut s = State::new(PlayerHandle::offline());
+                setup(&mut s);
+                let mut rt = Runtime::new(s, view, (w, 900.0), env);
+                rt.frame(0.0);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, w) {
+                    failures.push(format!("[{label} @ {w:.0}pt] {bad}"));
+                }
+            }
+            for &w in &mobile {
+                let mut s = State::new(PlayerHandle::offline());
+                setup(&mut s);
+                s.mobile_show_content = true; // show the page, not the mobile menu
+                let mut rt = Runtime::new(s, view, (w, 900.0), env);
+                rt.frame(0.0);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, w) {
+                    failures.push(format!("[{label} @ {w:.0}pt mobile] {bad}"));
+                }
+            }
+            // Live resize-DOWN: open wide, then shrink in steps (stays on desktop so the
+            // test isolates grid/content reflow from the desktop↔mobile shell swap).
+            let mut s = State::new(PlayerHandle::offline());
+            setup(&mut s);
+            let mut rt = Runtime::new(s, view, (1920.0, 900.0), env);
+            rt.frame(0.0);
+            rt.frame(0.0);
+            for &w in &[1440.0_f32, 1100.0, 820.0, 700.0] {
+                rt.set_viewport((w, 900.0), 1.0);
+                rt.frame(0.0);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, w) {
+                    failures.push(format!("[{label} resized 1920->{w:.0}pt] {bad}"));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} responsivity overflow(s) across pages/widths:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 
@@ -13121,7 +13569,7 @@ mod tests {
         assert_eq!(rt.state.dragging_slider, None, "the drag has ended");
     }
 
-    /// Scrolling the wheel over the volume row nudges the volume, up (dy < 0)
+    /// Scrolling the wheel over the volume row nudges the volume, up (dy > 0)
     /// louder, down quieter, the end-to-end path through `on_wheel` →
     /// `wheel_volume_delta` → `set_volume`. Starts mid-range so both directions
     /// move (the default 1.0 is already at the ceiling).
@@ -13137,16 +13585,16 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("volume-row").expect("the volume row renders");
-        // Scroll up → one 5% step louder.
-        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+        // Scroll up (dy > 0) → one 5% step louder.
+        rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
         rt.frame(0.0);
         assert!(
             (rt.state.volume - 0.55).abs() < 1e-6,
             "scroll up raised the volume, got {}",
             rt.state.volume
         );
-        // Scroll down → back to 0.5.
-        rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+        // Scroll down (dy < 0) → back to 0.5.
+        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
         rt.frame(0.0);
         assert!(
             (rt.state.volume - 0.50).abs() < 1e-6,

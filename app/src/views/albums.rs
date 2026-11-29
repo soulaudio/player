@@ -484,8 +484,15 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         let genres = s.album_genre_set();
         let mut chip_row = row()
             .key("albums-genre-chips")
+            // Fill the pane width so `flex_wrap` has a bound to wrap within; without it
+            // the row hugs its content and lays every chip out on ONE line that runs off
+            // the window (clipping the rest) instead of wrapping to more rows.
+            .w_full()
             .px(space::PANE)
             .pt(space::SM)
+            // Space the chips off the grid below, the last (bottom) chip row otherwise
+            // butts straight against the first album row.
+            .pb(space::MD)
             .gaps(space::SM, space::SM)
             .flex_wrap();
         for (i, g) in genres.iter().enumerate() {
@@ -585,7 +592,15 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         grid
     };
-    let mut page = col().key("albums").grow(1.0).min_h(0.0).child(search_bar);
+    // `min_w(0)`: the page (whose width is read back as the grid's `pane`) must track
+    // its parent, not its own grid's min-content, otherwise shrinking the window leaves
+    // the grid stuck at the old width, overflowing (and pushing the window controls off).
+    let mut page = col()
+        .key("albums")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(search_bar);
     if let Some(chip_row) = chips {
         // Fully shown while open; the shared `reveal` fade+collapse (same as the
         // sidebar) drives only the fade-OUT (open=false, progress 1->0): fade at full
@@ -609,12 +624,16 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .clip_rounded(radius::SM)
             .opacity(op)
             .child(chip_row);
-        if let Some(h) = natural_h {
+        // While fully OPEN, hug the content so every wrapped chip row shows, a narrow
+        // (mobile) window wraps the chips to more rows than a `natural_h` measured at a
+        // wider layout would allow, so pinning the height there clips the lower rows.
+        // The measured height is only needed to drive the fade-OUT collapse (hf < 1).
+        if !filters_open && let Some(h) = natural_h {
             wrapper = wrapper.h(h * hf);
         }
         page = page.child(wrapper);
     }
-    page.child(
+    page.child(crate::views::scrollbar::attach_managed(
         // Scroll on the growing wrapper, NOT the grid itself. A flex-wrap grid that is
         // the growing scroll element has flexbox stretch its wrapped lines to fill the
         // height, spreading the rows apart whenever the library doesn't fill the window
@@ -629,8 +648,12 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .scroll_edge_fade(24.0)
             .grow(1.0)
             .min_h(0.0)
+            .min_w(0.0)
             .child(body),
-    )
+        "albums-scroll",
+        "albums-scrollbar",
+        p,
+    ))
 }
 
 /// One row on the album detail page: the track number (or a ⏸/▶ state glyph when

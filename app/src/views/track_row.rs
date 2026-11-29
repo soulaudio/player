@@ -7,7 +7,9 @@
 //! forbids any other file from re-implementing a track row.
 #![forbid(unsafe_code)]
 
-use rune::{Align, Cursor, El, PointerPress, PopupItem, PopupMenu, Tx, col, el, icon, row, text};
+use rune::{
+    Align, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, Tx, col, el, icon, row, text,
+};
 use soul_player_host::{Command, TrackLoudness, TrackView};
 
 use crate::State;
@@ -55,6 +57,21 @@ pub(crate) struct TrackRow {
     pub(crate) show_album: bool,
     /// Column-gating tier from the pane width.
     pub(crate) width: RowWidth,
+}
+
+/// The column-gating tier for a DETAIL page's track table (Genre / Album / Artist), from
+/// its measured pane width (`page_key` is the page root's key, read from last frame's
+/// layout). Detail pages never fold to `Compact` (a detail hero already implies a roomy
+/// pane), so this is a two-way split on the wide threshold; [`track_list`] keeps its own
+/// three-tier pick for the full-window Tracks page. Returns `Standard` before the first
+/// layout (no measured width yet).
+///
+/// [`track_list`]: crate::views::library::track_list
+pub(crate) fn detail_row_width(cx: &Cx<State>, page_key: &str) -> RowWidth {
+    match cx.layout_size(page_key) {
+        Some([w, _]) if w > 760.0 => RowWidth::Wide,
+        _ => RowWidth::Standard,
+    }
 }
 
 /// The Integrated-LUFS cell for a track row: `-14.0`, or `·` until the track is analyzed

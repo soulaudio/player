@@ -176,7 +176,7 @@ fn search_bar(s: &State, p: &Palette) -> El {
 /// reveals/hides the sort-pill bar, so the pills aren't shown by default. Lit while
 /// open or while a client-side loudness sort is active (so it reads as "a non-default
 /// sort is on" even when collapsed).
-fn sort_toggle(s: &State, p: &Palette) -> El {
+pub(crate) fn sort_toggle(s: &State, p: &Palette) -> El {
     let lit = s.tracks_sort_open || s.loudness_sort.is_some();
     row()
         .key("tracks-sort-toggle")
@@ -418,7 +418,7 @@ fn loudness_sort_button(
 /// client-side loudness sort (DR / Loudness). When a loudness sort is active the axis pills
 /// dim (the two are mutually exclusive). Wraps on a narrow pane so the extra pills stay
 /// reachable rather than overflowing.
-fn sort_bar(s: &State, p: &Palette) -> El {
+pub(crate) fn sort_bar(s: &State, p: &Palette) -> El {
     let a = s.sort_axis;
     let ls = s.loudness_sort;
     // An axis pill reads active only when no loudness sort is overriding it.

@@ -459,7 +459,8 @@ struct State {
     /// frame (and, with a search active, ran `track_matches` over every track in the
     /// genre each frame, ~most of the library for a genre like "Rock"). Recomputed
     /// only when the library, the open genre, or the query changes.
-    visible_genre_tracks_cache: std::cell::RefCell<Option<(u64, String, String, VisibleTracks)>>,
+    visible_genre_tracks_cache:
+        std::cell::RefCell<Option<(u64, String, String, Option<LoudnessKey>, VisibleTracks)>>,
     /// The Albums grid's visible album indices, memoized by (library fingerprint,
     /// lowercased query, genre filter). The genre/search filter otherwise rebuilt
     /// its index Vec, allocating a lowercased `String` per album, EVERY frame over
@@ -1506,10 +1507,12 @@ impl State {
     /// lowercased, matching `track_matches`'s contract.
     pub(crate) fn visible_genre_tracks(&self, genre: &str, ids: &[u32], q: &str) -> VisibleTracks {
         let fp = self.library_fingerprint();
-        if let Some((cfp, cg, cq, vt)) = self.visible_genre_tracks_cache.borrow().as_ref()
+        let sort = self.loudness_sort;
+        if let Some((cfp, cg, cq, cs, vt)) = self.visible_genre_tracks_cache.borrow().as_ref()
             && *cfp == fp
             && cg == genre
             && cq == q
+            && *cs == sort
         {
             return vt.clone();
         }
@@ -1531,9 +1534,31 @@ impl State {
                 kept.push(id);
             }
         }
+        // Honor the shared Tracks loudness sort so toggling DR / Loudness reorders the
+        // genre list exactly as it does the Tracks page. The base order (no loudness
+        // sort) is the grouping's library order, which already follows `sort_axis`.
+        // Stable, highest-value-first, un-analyzed last, mirroring `sort_by_loudness`.
+        if let Some(key) = sort {
+            use std::cmp::Ordering;
+            let lib = &self.library;
+            let mut order: Vec<usize> = (0..idxs.len()).collect();
+            order.sort_by(|&a, &b| {
+                match (
+                    loudness_metric(&lib[idxs[a]], key),
+                    loudness_metric(&lib[idxs[b]], key),
+                ) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+            });
+            idxs = order.iter().map(|&i| idxs[i]).collect();
+            kept = order.iter().map(|&i| kept[i]).collect();
+        }
         let vt: VisibleTracks = (idxs.into(), kept.into());
         *self.visible_genre_tracks_cache.borrow_mut() =
-            Some((fp, genre.to_string(), q.to_string(), vt.clone()));
+            Some((fp, genre.to_string(), q.to_string(), sort, vt.clone()));
         vt
     }
 
@@ -4058,7 +4083,7 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
         Route::Artists => views::artists::artists_page(s, p, cx, scale).grow(1.0),
         Route::Artist => views::artists::artist_detail(s, p, cx, scale).grow(1.0),
         Route::Genres => views::genres::genres_page(s, p, cx).grow(1.0),
-        Route::Genre => views::genres::genre_detail(s, p, scale).grow(1.0),
+        Route::Genre => views::genres::genre_detail(s, p, cx, scale).grow(1.0),
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
         Route::Playlist => views::playlist_detail::page(s, p, scale).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx).grow(1.0),
@@ -16243,8 +16268,12 @@ mod tests {
         );
         assert!(rt.find("detail-back").is_some(), "a back link renders");
         assert!(
-            rt.find("album-track-0").is_some(),
-            "the genre's tracks are listed"
+            rt.find("track-1").is_some(),
+            "the genre's tracks are listed (shared track row, keyed by id)"
+        );
+        assert!(
+            rt.find("track-cover-1").is_some(),
+            "genre rows show the 32px cover thumbnail (full Tracks-table parity)"
         );
         click(&mut rt, "genre-play-all");
         assert_eq!(
@@ -16304,16 +16333,94 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("genre-search").is_some(), "the search box renders");
         assert!(
-            rt.find("album-track-0").is_some() && rt.find("album-track-1").is_some(),
+            rt.find("track-1").is_some() && rt.find("track-2").is_some(),
             "both tracks show"
         );
-        // Type a query that matches only "Blue".
+        // Type a query that matches only "Blue" (track 1).
         rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
         rt.frame(0.0);
-        assert!(rt.find("album-track-0").is_some(), "the match stays");
+        assert!(rt.find("track-1").is_some(), "the match stays");
         assert!(
-            rt.find("album-track-1").is_none(),
+            rt.find("track-2").is_none(),
             "the non-match is filtered out"
+        );
+    }
+
+    /// Toggling the shared Tracks loudness sort reorders the genre's track list, the same
+    /// control and state the Tracks page uses. Two tracks whose DR order differs from their
+    /// base (title) order must swap top-to-bottom when DR sort turns on.
+    #[test]
+    fn toggling_the_loudness_sort_reorders_the_genre_list() {
+        fn dr_track(id: u32, title: &str, dr: f32) -> soul_player_host::TrackView {
+            soul_player_host::TrackView {
+                id,
+                title: Some(title.into()),
+                artist: Some("A".into()),
+                album: Some("Alb".into()),
+                genre: Some("Jazz".into()),
+                duration_secs: 1.0,
+                loudness: Some(soul_player_host::TrackLoudness {
+                    integrated_lufs: -14.0,
+                    lra: 5.0,
+                    true_peak_dbtp: -1.0,
+                    plr: 8.0,
+                    dr,
+                }),
+                album_key: crate::views::albums::test_album_key(Some("Alb")),
+                ..Default::default()
+            }
+        }
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.show_loudness_columns = true;
+        // Base (title) order is track 1 ("Aaa") then track 2 ("Bbb"); DR order is the
+        // reverse (track 2 has the higher DR, so it sorts first under DR).
+        s.library = vec![dr_track(1, "Aaa", 6.0), dr_track(2, "Bbb", 14.0)];
+        s.route = Route::Genre;
+        s.open_genre = Some("Jazz".into());
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Row order top-to-bottom, read by each row's vertical position.
+        let order = |rt: &Runtime<State>| -> Vec<u32> {
+            let mut rows: Vec<(f32, u32)> = [1u32, 2]
+                .iter()
+                .filter_map(|&id| rt.find(&format!("track-{id}")).map(|(_, y)| (y, id)))
+                .collect();
+            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            rows.into_iter().map(|(_, id)| id).collect()
+        };
+        assert_eq!(order(&rt), vec![1, 2], "base order follows the title axis");
+
+        // Turn on the DR sort, the way `set_loudness_sort` does: record it AND physically
+        // re-sort the library (its `host.views_by` re-fetch is skipped here since this
+        // headless handle has no scanned library to re-fetch). The genre list then
+        // reorders exactly as the Tracks page does.
+        rt.update(|st: &mut State, _tx: &mut Tx| {
+            st.loudness_sort = Some(LoudnessKey::Dr);
+            sort_by_loudness(&mut st.library, LoudnessKey::Dr);
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let sorted_ids = rt.state.visible_genre_tracks("Jazz", &[2, 1], "").1;
+        assert_eq!(
+            &*sorted_ids,
+            &[2, 1],
+            "visible_genre_tracks returns the genre in DR order (track 2 first)"
+        );
+        assert_eq!(
+            order(&rt),
+            vec![2, 1],
+            "DR sort puts the higher-DR track (2) first"
         );
     }
 

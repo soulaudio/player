@@ -65,7 +65,6 @@ mod organize_job;
 mod playlists;
 mod plural;
 mod report;
-mod scan_art;
 mod scans;
 #[cfg(test)]
 mod test_fixtures;
@@ -224,14 +223,15 @@ pub(crate) fn prefetch_viewer(s: &State) {
     let last = model.items.len().saturating_sub(1);
     for i in [v.cur.saturating_sub(1), v.cur, (v.cur + 1).min(last)] {
         if let Some(item) = model.items.get(i) {
-            let _ = s.scan_art.request(
-                scan_art::Tier::Full,
-                v.album,
+            let _ = s.media.scan_image(
                 item,
+                v.album,
                 &host,
                 s.app_handle.clone(),
-                2.0,
-                2048.0,
+                media::DisplaySize {
+                    px: 2048.0,
+                    scale: 2.0,
+                },
             );
         }
     }
@@ -1105,13 +1105,10 @@ struct State {
     /// Last track id a now-playing toast was considered for, independent of the
     /// media session (`media_last_id`) so the toast fires on every platform.
     notify_last_id: Option<u32>,
-    /// Album-scans texture cache (`scan_art::ScanArtCache`): two-tier (thumb/full),
-    /// bounded, JXL via `jxl-oxide`. Wired with the app's `Waker` in `setup_art`.
-    scan_art: scan_art::ScanArtCache,
-    /// The unified media-loading cache (`media::MediaCache`): covers, artists, generated
-    /// and custom images decode through one priority pool into a byte-budgeted LRU + disk
-    /// thumb cache, with ThumbHash placeholders. Wired with the app's `Waker` in `setup_art`;
-    /// covers + artists route through it (the scans gallery joins in Task 5).
+    /// The unified media-loading cache (`media::MediaCache`): covers, artists, generated,
+    /// custom images AND the album-scans gallery decode through one priority pool into a
+    /// byte-budgeted LRU + content-addressed disk thumb cache, with ThumbHash placeholders.
+    /// Wired with the app's `Waker` in `setup_art`.
     media: media::MediaCache,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
@@ -1391,7 +1388,6 @@ impl State {
             media_last_push: None,
             focused: true,
             notify_last_id: None,
-            scan_art: scan_art::ScanArtCache::new(),
             media: media::MediaCache::new(),
             scans_viewer: None,
             // A sane desktop default until the first layout measures the real pane.
@@ -5592,12 +5588,11 @@ fn start_taskbar_icon_theming(
     let _ = (hwnd, tray_host, ah);
 }
 
-/// `AppSpec::setup`: wires the app's `Waker` into the unified media cache and the
-/// album-scans texture cache (cheat-sheet §5b/§6a) so a decoded cover or scan
-/// wakes a redraw instead of needing a poll loop.
+/// `AppSpec::setup`: wires the app's `Waker` into the unified media cache (covers, artists,
+/// custom/generated images and the album-scans gallery; cheat-sheet §5b/§6a) so a decoded cover
+/// or scan wakes a redraw instead of needing a poll loop.
 fn setup_art(s: &mut State, waker: Waker) {
-    s.media.wire(waker.clone());
-    s.scan_art.wire(waker);
+    s.media.wire(waker);
 }
 
 /// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:
@@ -6227,11 +6222,31 @@ fn scene_album_detail(s: &mut State) {
     s.now_playing_id = s.library.first().map(|t| t.id);
     s.playing = true;
 }
+/// Headless `--scene` helper: schedule one album scan's texture through the media cache and block
+/// (pumping the decode pool via `settle`) until it lands, so `--snap` captures real pixels instead
+/// of the decoding placeholder. A scene runs in `into_parts` BEFORE `runtime_for` calls
+/// `setup_art`, so the cache has no `AppHandle` to pump the pool and must drive `settle` itself; a
+/// later `setup_art` only swaps the `ImageCache`, and the already-decoded `Image` handles survive.
+/// The cache must already be `wire`d by the caller.
+fn warm_scan_for_scene(
+    s: &State,
+    album: AlbumUidRef,
+    item: &scans::ScanItem,
+    want: media::DisplaySize,
+) {
+    let host = s.host.clone();
+    let _ = s.media.scan_image(item, album, &host, None, want);
+    s.media.settle();
+    if let Some(img) = s.media.scan_image(item, album, &host, None, want).full {
+        let _ = img.wait(); // headless: block until decoded so --snap sees pixels
+    }
+}
+
 /// The album detail page of the first loaded album that has image scans, with its
-/// thumbnail grid pre-warmed so `--snap` captures real textures (not placeholders).
-/// Headless decode is inline (no `app_handle`), so `Image::wait()` blocks until each
-/// thumb is decoded, `settle_all` does not wait for the decode worker (see the plan's
-/// §Gaps note). Pair with `SOUL_PLAYER_FOLDER=<an album dir with side images>`.
+/// thumbnail grid pre-warmed so `--snap` captures real textures (not placeholders). A headless
+/// scene has no `app_handle`, so the decodes run on the pool and `warm_scan_for_scene` blocks on
+/// `settle` + `Image::wait` until each thumb is ready. Pair with
+/// `SOUL_PLAYER_FOLDER=<an album dir with side images>`.
 fn scene_album_scans(s: &mut State) {
     s.route = Route::Album;
     // The RICHEST album by scan count (the one whose side-file listing has the most image
@@ -6265,24 +6280,26 @@ fn scene_album_scans(s: &mut State) {
             album: Some(a),
         });
         if let Some(model) = s.scan_model(&a) {
-            // Wire the texture cache BEFORE prewarming: a `--scene` runs in `into_parts`
-            // BEFORE `runtime_for` calls `setup_art`, so without this the cache is unwired
-            // and `ScanArtCache::finish` drops every decode, leaving the snapshot on muted
-            // placeholders. A no-op waker is enough headless; the later `setup_art` re-wire
-            // only swaps the `ImageCache`, and the already-decoded `Image` handles survive it.
-            s.scan_art.wire(std::sync::Arc::new(|| {}));
+            // Wire the media cache BEFORE prewarming: a `--scene` runs in `into_parts` BEFORE
+            // `runtime_for` calls `setup_art`, so without this the cache is unwired and `finish`
+            // drops every decode, leaving the snapshot on muted placeholders. A no-op waker is
+            // enough headless; the later `setup_art` re-wire only swaps the `ImageCache`, and the
+            // already-decoded `Image` handles survive it.
+            s.media.wire(std::sync::Arc::new(|| {}));
             // Seed the render-only grid's pane width to the snapshot `--size` (1100), so the
             // first laid-out frame already sizes the cells for the captured width; the second
             // frame's measured content width then confirms it.
             s.content_pane_w_px.set(1100.0);
-            let host = s.host.clone();
             for it in &model.items {
-                if let Some(img) =
-                    s.scan_art
-                        .request(scan_art::Tier::Thumb, a, it, &host, None, 2.0, 176.0)
-                {
-                    let _ = img.wait(); // headless: block until decoded so --snap sees pixels
-                }
+                warm_scan_for_scene(
+                    s,
+                    a,
+                    it,
+                    media::DisplaySize {
+                        px: 176.0,
+                        scale: 2.0,
+                    },
+                );
             }
         }
     }
@@ -6297,13 +6314,15 @@ fn scene_album_scans_viewer(s: &mut State) {
         if let Some(model) = s.scan_model(&a)
             && let Some(item) = model.items.first()
         {
-            let host = s.host.clone();
-            if let Some(img) =
-                s.scan_art
-                    .request(scan_art::Tier::Full, a, item, &host, None, 2.0, 2048.0)
-            {
-                let _ = img.wait(); // headless: block until decoded so --snap sees pixels
-            }
+            warm_scan_for_scene(
+                s,
+                a,
+                item,
+                media::DisplaySize {
+                    px: 2048.0,
+                    scale: 2.0,
+                },
+            );
         }
     }
 }
@@ -6319,13 +6338,15 @@ fn scene_album_scans_viewer_next(s: &mut State) {
         if let Some(model) = s.scan_model(&a)
             && let Some(item) = model.items.get(1)
         {
-            let host = s.host.clone();
-            if let Some(img) =
-                s.scan_art
-                    .request(scan_art::Tier::Full, a, item, &host, None, 2.0, 2048.0)
-            {
-                let _ = img.wait(); // headless: block until decoded so --snap sees pixels
-            }
+            warm_scan_for_scene(
+                s,
+                a,
+                item,
+                media::DisplaySize {
+                    px: 2048.0,
+                    scale: 2.0,
+                },
+            );
         }
     }
 }
@@ -19448,7 +19469,7 @@ mod tests {
     }
 
     /// Encode a tiny solid-colour raster to in-memory bytes with real headers, so the
-    /// indexer reads a format + dims and `ScanArtCache` decodes a real texture.
+    /// indexer reads a format + dims and the media cache decodes a real texture.
     #[cfg(test)]
     fn scan_fixture_raster(w: u32, h: u32, rgb: [u8; 3], fmt: image::ImageFormat) -> Vec<u8> {
         let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
@@ -19527,15 +19548,21 @@ mod tests {
             "cells order by role rank, then natural name (booklet 1 < 2)"
         );
 
-        // Pre-warm the thumbs: headless decode is inline (no `app_handle`), so blocking on
-        // `Image::wait()` makes the render see real textures (the plan's §Gaps note).
-        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        // Pre-warm the thumbs through the media pool: schedule each, `settle` until the pool lands
+        // them, then re-request (a mem hit) and block on `Image::wait()` so the render sees real
+        // textures (the media cache replaces scan_art's former inline decode).
+        s.media.wire(std::sync::Arc::new(|| {}));
         let host = s.host.clone();
+        let want = media::DisplaySize {
+            px: 176.0,
+            scale: 2.0,
+        };
         for it in &model.items {
-            if let Some(img) =
-                s.scan_art
-                    .request(scan_art::Tier::Thumb, album, it, &host, None, 2.0, 176.0)
-            {
+            let _ = s.media.scan_image(it, album, &host, None, want);
+        }
+        s.media.settle();
+        for it in &model.items {
+            if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
                 let _ = img.wait();
                 assert!(
                     img.error().is_none(),
@@ -19653,15 +19680,20 @@ mod tests {
             "front sorts before back"
         );
 
-        // Pre-warm the full-size textures headless (inline decode; block on `wait`), so the
-        // viewer renders a real image, not the decoding placeholder (plan §Gaps).
-        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        // Pre-warm the full-size textures through the media pool (schedule, `settle`, then block on
+        // `wait`), so the viewer renders a real image, not the decoding placeholder.
+        s.media.wire(std::sync::Arc::new(|| {}));
         let host = s.host.clone();
+        let want = media::DisplaySize {
+            px: 2048.0,
+            scale: 2.0,
+        };
         for it in &model.items {
-            if let Some(img) =
-                s.scan_art
-                    .request(scan_art::Tier::Full, album, it, &host, None, 2.0, 2048.0)
-            {
+            let _ = s.media.scan_image(it, album, &host, None, want);
+        }
+        s.media.settle();
+        for it in &model.items {
+            if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
                 let _ = img.wait();
                 assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
             }
@@ -19935,9 +19967,10 @@ mod tests {
             .iter()
             .find_map(|t| t.album_ref)
             .expect("the staged album has a durable ref");
-        // Wire the cache so a headless (no `app_handle`) request decodes inline and caches;
-        // without this `finish` drops every decode and nothing warms.
-        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        // Wire the media cache so a headless request schedules on the pool and `finish` can
+        // upload; without a wired `ImageCache`, `finish` drops every decode and nothing warms. A
+        // test that needs the decode to have LANDED calls `s.media.settle()` after scheduling.
+        s.media.wire(std::sync::Arc::new(|| {}));
         (s, album)
     }
 
@@ -20063,26 +20096,28 @@ mod tests {
         let model = s.scan_model(&album).expect("image scans");
         let len = model.items.len();
         assert!(len >= 3, "need at least three scans to have two neighbours");
-        // The full-size cache key for item `i` (the same stamp scheme the cache keys on).
+        // The full-size media key for item `i` (the same stamp scheme the cache keys on).
         let full_key = |i: usize| {
             let it = &model.items[i];
-            scan_art::ScanKey {
+            media::MediaKey::Scan {
                 source_uid: album.source_uid,
                 album_uid: album.album_uid,
                 index: it.index,
-                tier: scan_art::Tier::Full,
-                stamp: scan_art::scan_stamp(it.content_key, it.size, it.mtime_s),
+                stamp: media::key::mix_stamp(it.content_key, it.size, it.mtime_s),
             }
         };
-        let keys: Vec<scan_art::ScanKey> = (0..len).map(full_key).collect();
+        let keys: Vec<media::MediaKey> = (0..len).map(full_key).collect();
 
         open_scans_viewer(&mut s, album, 0);
-        // Step to the middle: the current page and both neighbours (0, 1, 2) warm.
+        // Step to the middle: the current page and both neighbours (0, 1, 2) warm. The prefetch
+        // schedules on the pool (no `app_handle` here), so `settle` lands the decodes before the
+        // cache assertions.
         assert!(viewer_key(&mut s, &Key::Right, false));
         assert_eq!(s.scans_viewer.unwrap().cur, 1);
+        s.media.settle();
         for (i, key) in keys.iter().take(3).enumerate() {
             assert!(
-                s.scan_art.cached(scan_art::Tier::Full, *key).is_some(),
+                s.media.cached(key.clone(), media::Tier::Full).is_some(),
                 "a step warms neighbour {i}"
             );
         }
@@ -20091,15 +20126,16 @@ mod tests {
         // page and its left neighbour.
         assert!(viewer_key(&mut s, &Key::End, false));
         assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
+        s.media.settle();
         assert!(
-            s.scan_art
-                .cached(scan_art::Tier::Full, keys[len - 1])
+            s.media
+                .cached(keys[len - 1].clone(), media::Tier::Full)
                 .is_some(),
             "the last page is warm"
         );
         assert!(
-            s.scan_art
-                .cached(scan_art::Tier::Full, keys[len - 2])
+            s.media
+                .cached(keys[len - 2].clone(), media::Tier::Full)
                 .is_some(),
             "the last page's left neighbour is warm"
         );
@@ -20182,23 +20218,23 @@ mod tests {
 
     /// Read-only verification against the real on-disk library (Phase 1 Task 8). Scans the
     /// real `E:\audio-library` (HOYO-MiX: 52 albums / 2047 tracks) through the real host plus
-    /// the app's `scan_model` and `ScanArtCache` into THIS thread's throwaway config dir, picks
-    /// the richest album by scan count (Genshin Symphony (Live): 72 side images, 68 JPEG XL +
-    /// 4 JPEG), and asserts: the grid model enumerates exactly 72 image scans (`SideKind::Image`
-    /// only; any Info/Lyrics/Pdf side is excluded), role-ordered (Front first), multi-disc; every
-    /// scan decodes to a real texture or resolves to a placeholder without panicking; and the
-    /// read-only library is BYTE-FOR-BYTE unchanged, with no `.soulidx` / lock / cache artifact
-    /// created under it (the scan state lives in the config dir). The cold thumbnail decode wall
-    /// time is printed, not gated. Mirrors the host crate's `real_library_v9_cold_then_warm`
-    /// snapshot discipline, one layer up (through `scan_model` + `ScanArtCache`, the gallery's
-    /// own path).
+    /// the app's `scan_model` and the unified media cache into THIS thread's throwaway config dir,
+    /// picks the richest album by scan count (Genshin Symphony (Live)), and asserts: the grid model
+    /// enumerates the expected image-scan count (`SideKind::Image` only; any Info/Lyrics/Pdf side is
+    /// excluded; the external Front cover is excluded as a duplicate of the album header), role-
+    /// ordered, multi-disc; every scan decodes to a real texture or resolves to a placeholder
+    /// without panicking; and the read-only library is BYTE-FOR-BYTE unchanged, with no `.soulidx`
+    /// / lock / cache artifact created under it (the scan state lives in the config dir). The cold
+    /// thumbnail decode wall time is printed, not gated. Mirrors the host crate's
+    /// `real_library_v9_cold_then_warm` snapshot discipline, one layer up (through `scan_model` +
+    /// the media cache, the gallery's own path).
     ///
     /// Note: side files are attributed to an album only when the album is a SUBFOLDER of the
     /// scanned root (not when the album folder itself is the root), so this points at the
     /// library root and selects the album, rather than scanning the bare album folder.
     ///
     /// `#[ignore]` (needs `E:\audio-library`); point it elsewhere with `SOUL_PLAYER_FOLDER` (a
-    /// library root whose richest album carries the 72-scan Genshin Symphony layout):
+    /// library root whose richest album carries the 71-scan Genshin Symphony layout):
     ///   cargo test --manifest-path app/Cargo.toml real_library_scans_v1 -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -20270,12 +20306,16 @@ mod tests {
             .expect("at least one album resolves an image-bearing scan model");
         let model = s.scan_model(&album).expect("the album has image scans");
 
-        // (1) Exactly 72 image scans, role-ordered (Front is the de-facto cover, first),
-        // multi-disc (album-level disc 0 scans plus `Disc 1 - ...` prefixed disc 1 scans).
+        // (1) Exactly 71 image scans, role-ordered (Front is the de-facto cover, first),
+        // multi-disc (album-level disc 0 scans plus `Disc 1 - ...` prefixed disc 1 scans). The
+        // album's external Front cover side file is excluded as a duplicate of the album header
+        // (the scans-fix pass), so the count is 71 (was 72); it is a JPEG, so the JXL count is
+        // unchanged (verified on `E:\audio-library`: items=71, item[0]=Front, jxl=68).
         assert_eq!(
             model.items.len(),
-            72,
-            "the richest album has 72 side images (68 JPEG XL + 4 JPEG); got {}",
+            71,
+            "the richest album has 71 side images (68 JPEG XL + 3 JPEG; the external Front cover is \
+             excluded as the album-header duplicate); got {}",
             model.items.len()
         );
         assert_eq!(
@@ -20294,18 +20334,24 @@ mod tests {
             .count();
         assert_eq!(jxl, 68, "68 of the scans are JPEG XL; got {jxl}");
 
-        // (2) Every scan decodes to a real texture or resolves to a placeholder, no panic.
-        // Headless decode is inline (`app_handle = None`), so `Image::wait()` blocks until each
-        // thumb is decoded; a `Decode::Broken` side (none here) would yield `None` (placeholder).
-        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        // (2) Every scan decodes to a real texture or resolves to a placeholder, no panic. The
+        // media pool decodes off the UI thread; schedule every thumb, `settle` until the pool
+        // lands them, then re-request (a mem hit) and block on `Image::wait()`. A `Decode::Broken`
+        // or decode-failed side yields `None` (the broken placeholder).
+        s.media.wire(std::sync::Arc::new(|| {}));
         let host = s.host.clone();
+        let want = media::DisplaySize {
+            px: 176.0,
+            scale: 2.0,
+        };
         let t = Instant::now();
+        for it in &model.items {
+            let _ = s.media.scan_image(it, album, &host, None, want);
+        }
+        s.media.settle();
         let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
         for it in &model.items {
-            match s
-                .scan_art
-                .request(scan_art::Tier::Thumb, album, it, &host, None, 2.0, 176.0)
-            {
+            match s.media.scan_image(it, album, &host, None, want).full {
                 Some(img) => {
                     let _ = img.wait();
                     if img.error().is_some() {
@@ -20320,7 +20366,7 @@ mod tests {
         let elapsed = t.elapsed();
         assert_eq!(
             decoded + placeholder + errored,
-            72,
+            71,
             "every scan resolves to a texture or a placeholder, none panics"
         );
         assert_eq!(errored, 0, "no scan decodes to a texture error");
@@ -20502,14 +20548,19 @@ mod tests {
             "group_by_disc splits whole-album (0) then disc 1 then disc 2"
         );
 
-        // Pre-warm the thumbs (headless inline decode + Image::wait, the §Gaps note).
-        s.scan_art.wire(std::sync::Arc::new(|| {}));
+        // Pre-warm the thumbs through the media pool (schedule, `settle`, then block on `wait`).
+        s.media.wire(std::sync::Arc::new(|| {}));
         let host = s.host.clone();
+        let want = media::DisplaySize {
+            px: 176.0,
+            scale: 2.0,
+        };
         for it in &model.items {
-            if let Some(img) =
-                s.scan_art
-                    .request(scan_art::Tier::Thumb, album, it, &host, None, 2.0, 176.0)
-            {
+            let _ = s.media.scan_image(it, album, &host, None, want);
+        }
+        s.media.settle();
+        for it in &model.items {
+            if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
                 let _ = img.wait();
             }
         }
@@ -20651,7 +20702,7 @@ mod tests {
                     .multi_disc,
                 "the reflow fixture is single-disc (one flow, no per-disc split)"
             );
-            s.scan_art.wire(std::sync::Arc::new(|| {}));
+            s.media.wire(std::sync::Arc::new(|| {}));
             s.open_album = Some(AlbumRef {
                 key: 0,
                 name: "A".into(),

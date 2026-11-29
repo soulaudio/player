@@ -142,8 +142,8 @@ pub(crate) struct BoundedCache<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
-    // `pub(crate)` so the scans gallery's `ScanArtCache` (`crate::scan_art`) reuses this
-    // same FIFO-bounded cache for its two texture tiers rather than duplicating it.
+    // `pub(crate)` so the unified media module (`crate::media`) reuses this same FIFO-bounded
+    // cache for its negative / has-art / placeholder / stamp caches rather than duplicating it.
     pub(crate) fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),

@@ -15,18 +15,19 @@ pub(crate) use key::{DisplaySize, MediaKey, Tier};
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rune::{AppHandle, Image, ImageCache, Waker};
-use soul_player_host::{PlayerHandle, generated_cover};
+use soul_player_host::{AlbumUidRef, ImageFormat, PlayerHandle, generated_cover};
 
+use crate::scans::ScanItem;
 use crate::views::player::BoundedCache;
 use cache::ByteLru;
 use decode::{Produced, decode_any_rgba};
-use key::{disk_stamp, size_bucket, target_px, tier_for};
+use key::{disk_stamp, mix_stamp, size_bucket, target_px, tier_for};
 use pool::{PoolHandle, Priority, pool_size};
 
 /// Memory budget for decoded textures (bytes). 160 MB generously covers a scroll window of
@@ -101,6 +102,12 @@ pub(crate) struct MediaCache {
     /// no-per-frame-tag-read goal). Keeps `image` off the tag parser / filesystem on every frame a
     /// cover is pending (`None` is cached too) and is the staleness reference `finish` compares to.
     stamps: RefCell<BoundedCache<MediaKey, Option<u64>>>,
+    /// The catalog `ImageFormat` of each scan side, remembered by `scan_image` so the off-thread
+    /// `produce_scan` can route a LOCAL original to the right decoder (jxl-oxide vs the image
+    /// crate) without threading the format into the hashed `MediaKey::Scan`. Keyed by the scan's
+    /// identity `(source_uid, album_uid, index)`; `schedule` reads it when a scan decode is
+    /// enqueued. Cleared on a library swap (`clear`).
+    scan_formats: RefCell<HashMap<(u64, u32, u32), Option<ImageFormat>>>,
     pool: Option<PoolHandle>,
     /// Decodes finished on the pool land here (thread-safe), then `pump` moves them into
     /// `mem`/`failed` on the UI thread. A panicking decode is recovered to `Produced::Failed`
@@ -141,6 +148,7 @@ impl MediaCache {
             disk: None,
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
+            scan_formats: RefCell::new(HashMap::new()),
             pool: None,
             done: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(test)]
@@ -173,6 +181,7 @@ impl MediaCache {
         self.mem.borrow_mut().clear();
         *self.placeholders.borrow_mut() = BoundedCache::new(PLACEHOLDER_CAP);
         *self.stamps.borrow_mut() = BoundedCache::new(STAMP_CAP);
+        self.scan_formats.borrow_mut().clear();
         self.inflight.borrow_mut().clear();
         *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
         lock_mailbox(&self.done).clear();
@@ -250,6 +259,54 @@ impl MediaCache {
             None
         };
         self.resolve(key, tier, bucket, host, app_handle, want, content, disk_key)
+    }
+
+    /// The scans gallery's entry point: resolve a grid thumb (Thumb tier) or the viewer's full
+    /// page (Full tier) for one album scan side, decoded through the same pool + disk + placeholder
+    /// pipeline as every other image (the big JPEG XL win: a scan thumb decodes once, then is a
+    /// disk read on every later view and across restart). Builds the `MediaKey::Scan` (stamped by
+    /// the side's content hash / size+mtime), remembers the side's catalog format so the off-thread
+    /// producer can pick the decoder (jxl-oxide vs the image crate) without threading the format
+    /// into the hashed key, and delegates to `image`. The tier follows the display size (`want`): a
+    /// 176pt grid cell draws a Thumb, the 2048pt viewer a Full. An undecodable side (AVIF/HEIC, or a
+    /// known decompression bomb) is negatively cached WITHOUT any byte fetch, and the view draws the
+    /// broken-image icon for it (its `MediaFrame.full` is `None`). Mirrors the old
+    /// `scan_art::ScanArtCache::request`.
+    pub(crate) fn scan_image(
+        &self,
+        item: &ScanItem,
+        album: AlbumUidRef,
+        host: &PlayerHandle,
+        app_handle: Option<AppHandle<crate::State>>,
+        want: DisplaySize,
+    ) -> MediaFrame {
+        let key = MediaKey::Scan {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            index: item.index,
+            stamp: mix_stamp(item.content_key, item.size, item.mtime_s),
+        };
+        let tier = tier_for(want);
+        let bucket = cache_bucket(tier, want);
+        let ck = (key.clone(), tier, bucket);
+        // A remembered permanent failure (unsupported format / bomb / decode error) is neither
+        // re-gated nor re-fetched every frame; show any cached placeholder.
+        if self.failed.borrow().get(&ck).is_some() {
+            return MediaFrame::new(None, self.cached_placeholder(&ck), tier);
+        }
+        // An un-decodable side is routed to the broken placeholder WITHOUT a byte fetch (mirrors
+        // `scan_art`'s pre-fetch gate): no server round trip or local read for an AVIF/HEIC side or
+        // a header-declared decompression bomb.
+        if !decode::is_decodable(item.format, item.dims) {
+            self.failed.borrow_mut().insert(ck, ());
+            return MediaFrame::new(None, None, tier);
+        }
+        // Remember the side's format for the off-thread producer, then resolve through the shared
+        // path (memory hit -> disk hit -> schedule a decode); `schedule` reads the format back.
+        self.scan_formats
+            .borrow_mut()
+            .insert((album.source_uid, album.album_uid, item.index), item.format);
+        self.image(key, host, app_handle, want)
     }
 
     /// Resolve a request whose Thumb is not already in memory: try the disk cache, else schedule
@@ -370,10 +427,26 @@ impl MediaCache {
     ) {
         let tier = ck.1;
         let max_px = target_px(tier, want);
+        // A scan routes a LOCAL original to jxl-oxide or the image crate by its catalog format,
+        // which `scan_image` stashed by scan identity (the hashed `MediaKey::Scan` can't carry it).
+        let scan_format = match &ck.0 {
+            MediaKey::Scan {
+                source_uid,
+                album_uid,
+                index,
+                ..
+            } => self
+                .scan_formats
+                .borrow()
+                .get(&(*source_uid, *album_uid, *index))
+                .copied()
+                .flatten(),
+            _ => None,
+        };
         let produce_fn = {
             let key = ck.0.clone();
             let host = host.clone();
-            move || produce(&host, &key, max_px, want)
+            move || produce(&host, &key, max_px, want, scan_format)
         };
         let disk = self.disk.clone();
         let Some(pool) = self.pool.as_ref() else {
@@ -576,9 +649,12 @@ impl MediaCache {
         self.mem.borrow_mut().clear();
     }
 
-    /// Test-only: block until every scheduled decode has landed on the pool and been pumped into
-    /// the cache, so a headless test can observe the result deterministically.
-    #[cfg(test)]
+    /// Block until every scheduled decode has landed on the pool and been pumped into the cache,
+    /// so a headless caller can observe the result deterministically. Used by tests and by the
+    /// `--scene` snapshot helpers (which run before `setup_art`, so they have no `AppHandle` to
+    /// pump the pool and must drive it themselves); the interactive app never calls this (its
+    /// pool pumps via `AppHandle::update`). Always terminates: every decode lands in `mem`/`failed`
+    /// (a panicking one recovers to `Failed`), draining `inflight`.
     pub(crate) fn settle(&self) {
         loop {
             self.pump();
@@ -631,8 +707,15 @@ fn persist_thumb(
     Some(hash)
 }
 
-/// Off-UI-thread byte fetch + decode per key variant.
-fn produce(host: &PlayerHandle, key: &MediaKey, max_px: u32, want: DisplaySize) -> Produced {
+/// Off-UI-thread byte fetch + decode per key variant. `format` carries a scan side's catalog
+/// format (from `scan_formats`); it is `None` for every non-scan key.
+fn produce(
+    host: &PlayerHandle,
+    key: &MediaKey,
+    max_px: u32,
+    want: DisplaySize,
+    format: Option<ImageFormat>,
+) -> Produced {
     match key {
         MediaKey::TrackEmbedded(id) => match host.art(*id) {
             Some(cover) => decode_any_rgba(&cover.bytes, &cover.mime, max_px),
@@ -666,19 +749,100 @@ fn produce(host: &PlayerHandle, key: &MediaKey, max_px: u32, want: DisplaySize) 
             scale: want.scale,
         },
         MediaKey::Scan { .. } | MediaKey::AlbumCover { .. } => {
-            produce_remote(host, key, max_px, want)
+            produce_remote(host, key, max_px, want, format)
         }
     }
 }
 
+/// The byte-fetch producers for the two host-backed sources. The scan path is wired here (Task
+/// 5); the remote `AlbumCover` thumbnail lands in Task 7.
 fn produce_remote(
-    _host: &PlayerHandle,
-    _key: &MediaKey,
-    _max_px: u32,
-    _want: DisplaySize,
+    host: &PlayerHandle,
+    key: &MediaKey,
+    max_px: u32,
+    want: DisplaySize,
+    format: Option<ImageFormat>,
 ) -> Produced {
-    // Scan + remote cover byte-fetch lands in Task 5 / Task 7.
-    Produced::Failed
+    match key {
+        MediaKey::Scan {
+            source_uid,
+            album_uid,
+            index,
+            ..
+        } => produce_scan(
+            host,
+            AlbumUidRef {
+                source_uid: *source_uid,
+                album_uid: *album_uid,
+            },
+            *index,
+            format,
+            max_px,
+            want,
+        ),
+        // Remote album-grid covers (the server `ThumbSlot::Cover` thumbnail) land in Task 7.
+        MediaKey::AlbumCover { .. } => Produced::Failed,
+        _ => Produced::Failed,
+    }
+}
+
+/// Fetch one album scan side's bytes and hand back either the server/built-in encoded bytes
+/// (Rune's pool decodes those, with its own mips) or a jxl-oxide-decoded + downscaled RGBA. A
+/// REMOTE source exposes a server-rendered JPEG thumbnail for the grid's Thumb tier (far less
+/// bandwidth, already a built-in format); fall back to the original bytes for a LOCAL source or a
+/// format the server refuses to thumbnail (JXL/AVIF -> 415), which then decode by catalog format.
+/// Lifted verbatim from `scan_art::produce`; the tier follows the display size.
+fn produce_scan(
+    host: &PlayerHandle,
+    album: AlbumUidRef,
+    index: u32,
+    format: Option<ImageFormat>,
+    max_px: u32,
+    want: DisplaySize,
+) -> Produced {
+    let tier = tier_for(want);
+    let (side, from_thumb) = match tier {
+        Tier::Thumb => match host.side_thumb(album, index, max_px) {
+            Ok(side) => (side, true),
+            Err(_) => match host.side_bytes(album, index) {
+                Ok(side) => (side, false),
+                Err(_) => return Produced::Failed,
+            },
+        },
+        // Full (and the never-requested Placeholder) tier: the original bytes, decoded by format.
+        _ => match host.side_bytes(album, index) {
+            Ok(side) => (side, false),
+            Err(_) => return Produced::Failed,
+        },
+    };
+    // Bound the input at the call site: the host caps side bytes too, but refuse an oversize
+    // buffer here rather than rely on a decoder's own limits.
+    if side.bytes.len() as u64 > decode::MAX_DECODE_BYTES {
+        return Produced::Failed;
+    }
+    // A server thumbnail is always JPEG regardless of the source's catalog format, so it decodes
+    // through Rune's pool even for a JXL/AVIF source; original bytes decode by their format.
+    let decode = if from_thumb {
+        decode::Decode::ImageCrate
+    } else {
+        decode::decode_kind(format)
+    };
+    match decode {
+        decode::Decode::ImageCrate => Produced::Encoded {
+            bytes: side.bytes,
+            mime: side.mime,
+            px: want.px,
+            scale: want.scale,
+        },
+        decode::Decode::Jxl => match decode::decode_jxl_rgba(&side.bytes) {
+            Ok((w, h, rgba)) => {
+                let (w, h, rgba) = decode::downscale_rgba(w, h, rgba, max_px);
+                Produced::Rgba { w, h, rgba }
+            }
+            Err(_) => Produced::Failed,
+        },
+        decode::Decode::Broken => Produced::Failed,
+    }
 }
 
 fn mime_from_ext(path: &std::path::Path) -> &'static str {
@@ -1171,6 +1335,116 @@ mod tests {
             count_thumb_files(&root),
             1,
             "the opportunistic prune enforced the one-entry budget"
+        );
+    }
+
+    // ---- Scans (Task 5): scan_image keys, dedups, and gates undecodable sides ---------------
+
+    fn scan_item(index: u32, format: ImageFormat, content_key: u64) -> ScanItem {
+        ScanItem {
+            index,
+            role: soul_player_host::SideRole::Front,
+            disc: 0,
+            format: Some(format),
+            dims: Some((2, 2)),
+            name: format!("s{index}.img"),
+            content_key,
+            size: 100,
+            mtime_s: 0,
+        }
+    }
+
+    fn scan_album() -> AlbumUidRef {
+        AlbumUidRef {
+            source_uid: 7,
+            album_uid: 3,
+        }
+    }
+
+    /// A grid thumb for one scan side decodes ONCE on the pool (two concurrent requests dedup to
+    /// a single decode) and is then served from memory: the per-view full-JXL decode is gone.
+    #[test]
+    fn a_scan_thumb_decodes_once_on_the_pool_and_is_memoized() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        media.set_decode_hook(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            Produced::Rgba {
+                w: 2,
+                h: 2,
+                rgba: vec![7u8; 16],
+            }
+        }));
+        let host = PlayerHandle::offline();
+        let item = scan_item(0, ImageFormat::Jxl, 0xABCD);
+        let album = scan_album();
+        // Two requests for the same scan before the first lands: exactly ONE decode on the pool.
+        let f1 = media.scan_image(&item, album, &host, None, want());
+        let f2 = media.scan_image(&item, album, &host, None, want());
+        assert!(
+            f1.full.is_none() && f2.full.is_none(),
+            "neither request is ready synchronously (it decodes on the pool)"
+        );
+        media.settle();
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "one decode served two concurrent scan-thumb requests"
+        );
+        let key = MediaKey::Scan {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            index: item.index,
+            stamp: key::mix_stamp(item.content_key, item.size, item.mtime_s),
+        };
+        assert!(
+            media.cached(key, Tier::Thumb).is_some(),
+            "the scan thumb is memoized, not re-decoded every frame"
+        );
+    }
+
+    /// An AVIF/HEIC side (no in-tree decoder) is routed to the broken placeholder WITHOUT any
+    /// byte fetch or decode, and is negatively cached so a repeat frame does not retry it.
+    #[test]
+    fn an_undecodable_scan_is_broken_without_a_byte_fetch_or_decode() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        media.set_decode_hook(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            Produced::Rgba {
+                w: 2,
+                h: 2,
+                rgba: vec![0u8; 16],
+            }
+        }));
+        let host = PlayerHandle::offline();
+        let item = scan_item(1, ImageFormat::Avif, 1);
+        let album = scan_album();
+        let frame = media.scan_image(&item, album, &host, None, want());
+        media.settle();
+        assert!(
+            frame.full.is_none(),
+            "an AVIF side has no in-tree decoder, so no texture comes back"
+        );
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "an undecodable side is never fetched or decoded"
+        );
+        assert!(
+            media.inflight.borrow().is_empty(),
+            "nothing was scheduled for an undecodable side"
+        );
+        // A second request still does not fetch (negatively cached, not re-gated).
+        let _ = media.scan_image(&item, album, &host, None, want());
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "a repeat request for a broken side still does not decode"
         );
     }
 }

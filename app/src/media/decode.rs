@@ -25,8 +25,10 @@ pub(crate) enum Decode {
     Broken,
 }
 
-/// Which decoder a known catalog format routes to. Dead until Task 5 repoints `scan_art`'s
-/// callers here and deletes `scan_art`; kept now so that migration is a lift, not a rewrite.
+/// Which decoder a known catalog format routes to. Built-in raster formats ride the `image`
+/// crate; JPEG XL needs `jxl-oxide`; AVIF/HEIC and unknown formats have no in-tree decoder, so
+/// they resolve to the broken-image placeholder (never a crash). The single `decode_kind`: the
+/// scans gallery's former `scan_art::decode_kind` was folded in here in Task 5.
 pub(crate) fn decode_kind(format: Option<ImageFormat>) -> Decode {
     match format {
         Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Webp)
@@ -38,6 +40,21 @@ pub(crate) fn decode_kind(format: Option<ImageFormat>) -> Decode {
 
 pub(crate) fn exceeds_pixel_budget(w: u64, h: u64) -> bool {
     w.saturating_mul(h) > MAX_PIXELS
+}
+
+/// Whether KNOWN index dimensions are over the pixel budget. `None` (unknown dims, e.g. a
+/// format the indexer could not measure) cannot be pre-judged, so it is not over budget here;
+/// the decoder's own gate backstops it.
+pub(crate) fn dims_over_budget(dims: Option<(u16, u16)>) -> bool {
+    matches!(dims, Some((w, h)) if exceeds_pixel_budget(u64::from(w), u64::from(h)))
+}
+
+/// Whether a side image is worth fetching + decoding at all: a supported format AND not a
+/// known decompression bomb. An un-decodable item goes straight to the broken placeholder,
+/// never fetched. Lifted from `scan_art`, where it gated the scan grid; the media module's
+/// scan producer uses it to skip a pointless byte fetch of an AVIF/HEIC/over-size side.
+pub(crate) fn is_decodable(format: Option<ImageFormat>, dims: Option<(u16, u16)>) -> bool {
+    decode_kind(format) != Decode::Broken && !dims_over_budget(dims)
 }
 
 /// Decode arbitrary cover/custom bytes to RGBA at `max_px`, auto-detecting the format from
@@ -85,7 +102,8 @@ pub(crate) fn decode_any_rgba(bytes: &[u8], mime: &str, max_px: u32) -> Produced
 }
 
 /// Decode one JPEG XL keyframe to 8-bit straight-alpha sRGB RGBA. Gated on the declared
-/// dimensions before allocation (an alloc abort is uncatchable). jxl-oxide 0.11 accessors.
+/// dimensions before allocation (an alloc abort is uncatchable). jxl-oxide 0.12 accessors
+/// (`render_frame(0)` + `image_all_channels()`, unchanged from 0.11).
 pub(crate) fn decode_jxl_rgba(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     use jxl_oxide::JxlImage;
     if bytes.len() as u64 > MAX_DECODE_BYTES {
@@ -151,10 +169,41 @@ mod tests {
 
     #[test]
     fn decode_kind_matches_scan_art() {
+        assert_eq!(decode_kind(Some(ImageFormat::Jpeg)), Decode::ImageCrate);
         assert_eq!(decode_kind(Some(ImageFormat::Webp)), Decode::ImageCrate);
+        assert_eq!(decode_kind(Some(ImageFormat::Tiff)), Decode::ImageCrate);
         assert_eq!(decode_kind(Some(ImageFormat::Jxl)), Decode::Jxl);
         assert_eq!(decode_kind(Some(ImageFormat::Avif)), Decode::Broken);
+        assert_eq!(decode_kind(Some(ImageFormat::Heic)), Decode::Broken);
         assert_eq!(decode_kind(None), Decode::Broken);
+    }
+
+    #[test]
+    fn decode_jxl_rgba_errs_on_truncated_bytes_without_panicking() {
+        assert!(decode_jxl_rgba(b"not a jxl").is_err());
+    }
+
+    /// The scan grid's decodability gate (lifted from `scan_art`): an unsupported format or a
+    /// known decompression bomb is refused BEFORE a byte fetch; unknown dims are still tried
+    /// (the decoder's own gate backstops a header bomb).
+    #[test]
+    fn decodability_skips_unsupported_formats_and_decompression_bombs() {
+        assert!(dims_over_budget(Some((30_000, 30_000))));
+        assert!(!dims_over_budget(Some((200, 200))));
+        assert!(!dims_over_budget(None), "unknown dims cannot be pre-judged");
+        assert!(is_decodable(Some(ImageFormat::Jpeg), Some((200, 200))));
+        assert!(
+            !is_decodable(Some(ImageFormat::Jpeg), Some((30_000, 30_000))),
+            "an oversize image is routed to the placeholder, never fetched/decoded"
+        );
+        assert!(
+            !is_decodable(Some(ImageFormat::Avif), None),
+            "unsupported -> placeholder"
+        );
+        assert!(
+            is_decodable(Some(ImageFormat::Jxl), None),
+            "unknown dims are still tried; decode_jxl_rgba's gate backstops"
+        );
     }
 
     #[test]

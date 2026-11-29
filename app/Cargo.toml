@@ -122,14 +122,14 @@ raw-window-handle = "0.6"
 # Decode the bundled app icon (PNG) to RGBA for the system-tray icon, and decode
 # user-picked cover images (jpeg/webp/gif in addition to png) for the Edit-Artwork
 # crop step, which crops + re-encodes the result back to PNG (png keeps encode).
-# `tiff`/`bmp` are explicit so the scans gallery (`scan_art.rs`) decodes those
+# `tiff`/`bmp` are explicit so the media module (`media/decode.rs`) decodes those
 # side-image formats through this crate rather than relying on transitive features.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff", "bmp"] }
 # JPEG XL decode for album scan side images, pure-Rust (no C/FFI, keeps the head
 # `#![forbid(unsafe_code)]`-friendly), MIT OR Apache-2.0, from crates.io, so it
 # clears `deny.app.toml`'s licence/source/ban gates with no extra allow entry.
 # `image` has no JXL feature, so this is the only decoder for the format.
-jxl-oxide = "0.11"
+jxl-oxide = "0.12"
 # ThumbHash: a ~23-byte perceptual hash computed from a decoded thumbnail, decoded
 # back to a ~32px blurred RGBA placeholder shown instantly under a still-loading
 # image (the blur-up crossfade lands in a later task). Pure Rust, ZERO dependencies,

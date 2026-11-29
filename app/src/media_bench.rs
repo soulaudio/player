@@ -16,7 +16,7 @@
 //!
 //! Decode is measured in isolation from any GPU upload: JPEG/PNG covers decode through the
 //! `image` crate (the same decoder Rune's `ImageCache` drives internally) and JPEG XL scans
-//! through `crate::scan_art::decode_jxl_rgba`, both pure-CPU, no window, no texture upload.
+//! through `crate::media::decode::decode_jxl_rgba`, both pure-CPU, no window, no texture upload.
 //! The real-library benches only ever READ files; they create/modify nothing under the lib.
 #![cfg(test)]
 
@@ -40,7 +40,7 @@ pub(crate) fn fixture_jpeg(px: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-/// The checked-in tiny JXL fixture (2x2) used by `scan_art`'s decode tests.
+/// The checked-in tiny JXL fixture (2x2) used by `media::decode`'s JXL tests.
 pub(crate) fn fixture_jxl() -> Vec<u8> {
     include_bytes!("testdata/tiny.jxl").to_vec()
 }
@@ -63,11 +63,15 @@ pub(crate) fn time_ms(label: &str, iters: u32, mut f: impl FnMut()) -> f64 {
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_jxl_decode() {
     let bytes = fixture_jxl();
-    time_ms("jxl_decode cold (scan_art::decode_jxl_rgba)", 50, || {
-        let _ = std::hint::black_box(
-            crate::scan_art::decode_jxl_rgba(std::hint::black_box(&bytes)).unwrap(),
-        );
-    });
+    time_ms(
+        "jxl_decode cold (media::decode::decode_jxl_rgba)",
+        50,
+        || {
+            let _ = std::hint::black_box(
+                crate::media::decode::decode_jxl_rgba(std::hint::black_box(&bytes)).unwrap(),
+            );
+        },
+    );
 }
 
 #[test]
@@ -132,7 +136,7 @@ fn bench_parallel_decode() {
     // here record the single-thread cold-decode cost as the parallel-throughput denominator.
     let bytes = fixture_jxl();
     time_ms("jxl_decode x200 single-thread", 200, || {
-        let _ = std::hint::black_box(crate::scan_art::decode_jxl_rgba(&bytes).unwrap());
+        let _ = std::hint::black_box(crate::media::decode::decode_jxl_rgba(&bytes).unwrap());
     });
 }
 
@@ -216,7 +220,7 @@ fn decode_image_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, rgba.into_raw()))
 }
 
-/// Downscale RGBA so the longest side <= `max_px` (mirrors `scan_art::downscale_rgba`; the
+/// Downscale RGBA so the longest side <= `max_px` (mirrors `media::decode::downscale_rgba`; the
 /// scan thumb/full tiers run this after a full JXL decode). Never upscales.
 fn downscale_to(w: u32, h: u32, rgba: Vec<u8>, max_px: u32) -> (u32, u32, Vec<u8>) {
     let longest = w.max(h);
@@ -355,7 +359,7 @@ fn bench_real_decode() {
         .max_by_key(|p| file_len(p))
     {
         let bytes = std::fs::read(jxl).unwrap_or_default();
-        match crate::scan_art::decode_jxl_rgba(&bytes) {
+        match crate::media::decode::decode_jxl_rgba(&bytes) {
             Ok((sw, sh, _)) => {
                 println!(
                     "[bench] PAIN scan booklet (JXL, no reduced-res decode): {} -- {sw}x{sh} source, {:.1} MB on disk",
@@ -365,29 +369,29 @@ fn bench_real_decode() {
                 // The headline: jxl-oxide decodes the whole 4500x2700 image even for a 256px
                 // thumb (PR #505's reduced-res decode is unmerged), so this is the scan cost.
                 bench_cold("scan JXL decode-only (full source res)", RUNS, || {
-                    crate::scan_art::decode_jxl_rgba(&bytes)
+                    crate::media::decode::decode_jxl_rgba(&bytes)
                         .ok()
                         .map(|(w, h, r)| (w, h, r.len()))
                 });
                 bench_cold("scan-thumb (JXL full-decode + downscale 256)", RUNS, || {
-                    let (w, h, rgba) = crate::scan_art::decode_jxl_rgba(&bytes).ok()?;
+                    let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
                     let (tw, th, t) = downscale_to(w, h, rgba, 256);
                     Some((tw, th, t.len()))
                 });
                 bench_cold("scan-full (JXL full-decode + downscale 2048)", RUNS, || {
-                    let (w, h, rgba) = crate::scan_art::decode_jxl_rgba(&bytes).ok()?;
+                    let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
                     let (fw, fh, f) = downscale_to(w, h, rgba, 2048);
                     Some((fw, fh, f.len()))
                 });
                 let (_, probe) = alloc_probe::measure(|| {
-                    std::hint::black_box(crate::scan_art::decode_jxl_rgba(&bytes).ok())
+                    std::hint::black_box(crate::media::decode::decode_jxl_rgba(&bytes).ok())
                 });
                 println!(
                     "[bench] scan JXL decode allocates {} ops, {:.1} MB",
                     probe.allocs,
                     probe.bytes as f64 / 1e6
                 );
-                if let Ok((w, h, rgba)) = crate::scan_art::decode_jxl_rgba(&bytes) {
+                if let Ok((w, h, rgba)) = crate::media::decode::decode_jxl_rgba(&bytes) {
                     let (_, _, t) = downscale_to(w, h, rgba, 256);
                     bench_warm_hit("scan-thumb", &Arc::from(t.into_boxed_slice()));
                 }
@@ -454,7 +458,8 @@ fn bench_real_throughput() {
                         if i >= batch.len() {
                             break;
                         }
-                        let _ = std::hint::black_box(crate::scan_art::decode_jxl_rgba(&batch[i]));
+                        let _ =
+                            std::hint::black_box(crate::media::decode::decode_jxl_rgba(&batch[i]));
                     }
                 });
             }
@@ -471,4 +476,85 @@ fn bench_real_throughput() {
             if ms > 0.0 { single_ms / ms } else { 0.0 }
         );
     }
+}
+
+/// The Task 5 headline, measured on the largest REAL JXL booklet: the scan-thumb path goes from a
+/// full-JXL decode on EVERY view to a one-time decode that writes the disk thumb cache, after which
+/// every later view and every restart is a sub-millisecond disk read + an instant ThumbHash
+/// placeholder. Decode once (writes disk), read forever. Reports three numbers through the REAL
+/// module primitives (`media::decode::decode_jxl_rgba`, `media::disk::DiskThumbCache`,
+/// `media::disk::thumbhash_of`/`placeholder_rgba`): the COLD full-JXL decode+downscale, the WARM
+/// disk read (the win), and the placeholder decode latency. Reads E: only; writes a tempdir thumb
+/// cache it deletes. The end-to-end "a fresh MediaCache serves disk without re-decoding" guarantee
+/// is asserted by the `media` unit test `disk_cache_survives_a_fresh_media_cache_and_skips_the_second_decode`.
+#[test]
+#[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
+fn bench_scan_disk_hit() {
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let Some(jxl) = walk_images(&root)
+        .into_iter()
+        .filter(|p| is_jxl(p))
+        .max_by_key(|p| file_len(p))
+    else {
+        println!("[bench] no JXL scan found; skipping scan disk-hit bench");
+        return;
+    };
+    let bytes = std::fs::read(&jxl).unwrap_or_default();
+    const RUNS: u32 = 5;
+    const THUMB_PX: u32 = 256;
+
+    // (1) COLD: the full JXL decode + downscale to a 256px grid thumb, the per-view cost today.
+    println!(
+        "[bench] scan disk-hit source: {} ({:.1} MB on disk)",
+        jxl.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+        bytes.len() as f64 / 1e6
+    );
+    bench_cold(
+        "scan-thumb COLD (full JXL decode + downscale 256)",
+        RUNS,
+        || {
+            let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
+            let (tw, th, t) = crate::media::decode::downscale_rgba(w, h, rgba, THUMB_PX);
+            Some((tw, th, t.len()))
+        },
+    );
+
+    // Decode once to obtain the thumb + its ThumbHash sidecar, then write a REAL disk entry (what
+    // the worker does on the first view in production).
+    let Ok((w, h, rgba)) = crate::media::decode::decode_jxl_rgba(&bytes) else {
+        println!("[bench] largest JXL failed to decode; skipping disk-hit measurement");
+        return;
+    };
+    let (tw, th, thumb) = crate::media::decode::downscale_rgba(w, h, rgba, THUMB_PX);
+    // ThumbHash wants a <=100px source, matching `persist_thumb`.
+    let (hw, hh, hrgba) = crate::media::decode::downscale_rgba(tw, th, thumb.clone(), 100);
+    let hash = crate::media::disk::thumbhash_of(&hrgba, hw, hh);
+    let disk_root = std::env::temp_dir().join(format!("soul-scan-diskhit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&disk_root);
+    let disk = crate::media::disk::DiskThumbCache::open(disk_root.clone());
+    let stamp: u64 = 0x5CA4_D15C; // a fixed content stamp for the measurement entry
+    disk.put(stamp, tw, th, &thumb, &hash);
+
+    // (2) WARM: read the stored thumb back, exactly what `try_disk` does on a later view / restart
+    // (a `std::fs::read` of the small thumb; no JXL decode). This is the lever.
+    bench_cold("scan-thumb WARM (disk read, no decode)", 50, || {
+        let (gw, gh, grgba, _hash) = disk.get(stamp)?;
+        Some((gw, gh, grgba.len()))
+    });
+
+    // (3) Placeholder latency: the ThumbHash -> ~32px blurred RGBA shown instantly under a still
+    // loading scan. Decoded from the disk sidecar, so it is available on the very first disk hit.
+    bench_cold("scan placeholder (thumbhash -> rgba)", 50, || {
+        let (pw, ph, prgba) = crate::media::disk::placeholder_rgba(&hash)?;
+        Some((pw, ph, prgba.len()))
+    });
+
+    println!(
+        "[bench] scan disk-hit HEADLINE: first view decodes the full JXL once (writes the disk \
+         thumb above), every later view + restart is the WARM disk read (no JXL decode), with the \
+         ThumbHash placeholder available instantly"
+    );
+    let _ = std::fs::remove_dir_all(&disk_root);
 }

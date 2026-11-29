@@ -1,8 +1,8 @@
 //! Renders the album "Scans" gallery (a role-ordered, reflowing thumbnail grid) and its
 //! fullscreen [`overlay`] viewer from the pure `scans::ScanModel`. Visualization only:
-//! ordering/counts live in `app/src/scans.rs`, decode/caching in `app/src/scan_art.rs`, and
+//! ordering/counts live in `app/src/scans.rs`, decode/caching in the `app/src/media` module, and
 //! the open/close, prefetch and keyboard driving (`viewer_key`) in `app/src/main.rs`. Each
-//! grid cell asks `State.scan_art` for its thumb; while that decodes the cell is a muted
+//! grid cell asks `State.media` for its thumb; while that decodes the cell is a muted
 //! placeholder box, and an undecodable scan (an unsupported format or a decode failure) draws
 //! the broken-image icon. Clicking a cell calls `open_scans_viewer`; [`overlay`] then draws
 //! the chosen scan fit to the viewport over a dimmed modal backdrop, with Close / Previous /
@@ -13,7 +13,7 @@ use rune::{Color, Cursor, El, SurfaceFit, col, el, icon, row, text};
 use soul_player_host::{ImageFormat, SideRole};
 
 use crate::State;
-use crate::scan_art::{self, Decode, Tier};
+use crate::media::{self, DisplaySize, decode::Decode};
 use crate::scans::{ScanItem, ScanModel, group_by_disc};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -68,7 +68,7 @@ fn cell_kind(has_image: bool, image_errored: bool, format: Option<ImageFormat>) 
         (true, false) => CellKind::Thumb,
         (true, true) => CellKind::Broken,
         (false, _) => {
-            if scan_art::decode_kind(format) == Decode::Broken {
+            if media::decode::decode_kind(format) == Decode::Broken {
                 CellKind::Broken
             } else {
                 CellKind::Decoding
@@ -111,8 +111,15 @@ fn cell(
     let host = s.host.clone();
     let app = s.app_handle.clone();
     let image = s
-        .scan_art
-        .request(Tier::Thumb, model.album, item, &host, app, scale, CELL);
+        .media
+        .scan_image(
+            item,
+            model.album,
+            &host,
+            app,
+            DisplaySize { px: CELL, scale },
+        )
+        .full;
     let album = model.album;
     let label = t!(role_key(item.role)).to_string();
     let base = el()
@@ -275,8 +282,8 @@ fn nav_button(
 /// a dimmed backdrop, with a caption (role, dimensions, "i / n"), on-screen Close / Previous /
 /// Next controls, and a focus trap. `None` when the viewer is closed, the album has no scan
 /// model, or the index is out of range. Visualization only: the index math lives in
-/// `app/src/scans.rs`, the open/close + prefetch in `app/src/main.rs`, decode in
-/// `app/src/scan_art.rs`. Composited over the shell by `crate::view`.
+/// `app/src/scans.rs`, the open/close + prefetch in `app/src/main.rs`, decode in the
+/// `app/src/media` module. Composited over the shell by `crate::view`.
 pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let v = s.scans_viewer?;
     let model = s.scan_model(&v.album)?;
@@ -285,8 +292,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let host = s.host.clone();
     let app = s.app_handle.clone();
     let image = s
-        .scan_art
-        .request(Tier::Full, v.album, item, &host, app, scale, 2048.0);
+        .media
+        .scan_image(item, v.album, &host, app, DisplaySize { px: 2048.0, scale })
+        .full;
 
     // "Front \u{00b7} 3000\u{00d7}3000 \u{00b7} 1 / 5" (role, dims, position). The dimensions
     // segment is dropped when the scan reports no size (avif/heic 0x0), rather than show a

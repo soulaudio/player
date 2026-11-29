@@ -12,9 +12,7 @@
 //!   * any line carrying the marker `// arch-allow:` (the crop export encode/dimension read, the
 //!     systray one-shot icon, a test that decodes a pipeline's own output);
 //!   * whole test-only files (`#![cfg(test)]`): the release benchmarks (`media_bench.rs`) and this
-//!     file's own forbidden-token list are fixtures, not a second app decoder;
-//!   * `scan_art.rs` TEMPORARILY, until Task 5 deletes it and folds its JXL decode into
-//!     `media/decode.rs` (remove the `scan_art.rs` guard then).
+//!     file's own forbidden-token list are fixtures, not a second app decoder.
 //!
 //! Test-fixture ENCODERS (`image::RgbImage::new`, `.save(...)`) are not decode entry points and
 //! never match the forbidden list.
@@ -73,9 +71,6 @@ fn image_decode_is_confined_to_the_media_module() {
     for (path, text) in &files {
         if path.starts_with(&media) {
             continue; // the module itself is the one allowed decoder
-        }
-        if path.ends_with("scan_art.rs") {
-            continue; // arch-allow: until Task 5 migration deletes scan_art.rs
         }
         // A test-only file (`#![cfg(test)]`) holds fixtures and benchmarks, not a second app
         // decoder: the release benches decode fixtures, and this very file lists the forbidden

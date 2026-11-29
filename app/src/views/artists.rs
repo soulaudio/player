@@ -193,17 +193,51 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
 /// An artist card's non-cover height (name + "{n} albums · {n} tracks").
 const ARTIST_CAPTION_H: f32 = 48.0;
 
+/// The Artists page's cold-first-visit SKELETON (F-P1): the search bar over a neutral
+/// placeholder grid (circular tiles), shown while the artist grouping builds off the UI
+/// thread. Mirrors the real page's layout keys so the scroll viewport carries over.
+fn artists_skeleton(s: &State, p: &Palette, pane: f32) -> El {
+    let search = crate::views::library::search_box(
+        &s.artist_search,
+        "artists-search",
+        t!("artists.searchPlaceholder", count => 0).to_string(),
+        p,
+        |st: &mut State| &mut st.artist_search,
+    );
+    let search_bar = crate::views::library::page_search_bar("artists", search, None);
+    let grid = grid::skeleton_grid("artists-grid", pane, true, ARTIST_CAPTION_H, p);
+    col()
+        .key("artists")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(search_bar)
+        .child(
+            col()
+                .key("artists-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .child(grid),
+        )
+}
+
 pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let q = s.artist_search.text.to_lowercase();
-    // Grouping is MEMOIZED (see `State::grouped_artists`); search narrows it to a
-    // list of INDICES, never cloning the (potentially huge) artist list per frame.
-    let grouped = s.grouped_artists();
-    // Memoized on the State (see `State::visible_artists`): the search filter runs
-    // only when the library or the query changes, not every frame.
-    let visible: Rc<[usize]> = s.visible_artists(&q);
     // Reuse the albums grid's responsive column rule; read this page's own pane
     // width (first frame has no prior layout → a sensible desktop fallback).
     let pane = cx.layout_size("artists").map(|[w, _]| w).unwrap_or(820.0);
+    // Grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (F-P1):
+    // paint a skeleton grid until it lands so the first visit never stalls on the
+    // O(library) group. Search then narrows the ready grouping to a list of INDICES.
+    let Some(grouped) = s.grouped_artists_ready() else {
+        return artists_skeleton(s, p, pane);
+    };
+    // Memoized on the State (see `State::visible_artists`): the search filter runs
+    // only when the library or the query changes, not every frame.
+    let visible: Rc<[usize]> = s.visible_artists(&q);
 
     let search = crate::views::library::search_box(
         &s.artist_search,

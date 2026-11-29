@@ -64,6 +64,9 @@ const first = PLATFORMS[0];
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" href="/favicon-light.png" />
     <link rel="icon" type="image/png" media="(prefers-color-scheme: dark)" href="/favicon-dark.png" />
+    <!-- The wordmark font sets the above-the-fold <h1>; preload it so it paints
+         with the hero. crossorigin is required on font preloads even same-origin. -->
+    <link rel="preload" href="/fonts/SoulAudioHandDrawn.woff2" as="font" type="font/woff2" crossorigin />
     <script src="/switch.js" defer is:inline></script>
     <link rel="canonical" href="https://player.soulaudio.co/" />
     <meta property="og:title" content="Soul Audio Player" />
@@ -82,6 +85,17 @@ const first = PLATFORMS[0];
          Fraunces sets the wordmark and nothing else: a display serif with real
          character, which the page can afford in exactly one place. Work Sans
          reads everything else, and JetBrains Mono takes the shell command. */
+      /* Hand-drawn marker wordmark: a caps-only display face built from the
+         original Soul Audio scans. It sets the <h1> beside the emblem. */
+      @font-face {
+        font-family: "SoulAudioHandDrawn";
+        /* WOFF2 for all modern browsers; WOFF falls back for pre-2016 / IE11
+           (~99%+ coverage). EOT/SVG are obsolete and deliberately omitted. */
+        src: url("/fonts/SoulAudioHandDrawn.woff2") format("woff2"),
+             url("/fonts/SoulAudioHandDrawn.woff") format("woff");
+        font-weight: 400;
+        font-display: swap;
+      }
       @font-face {
         font-family: "Fraunces";
         src: url("/fonts/fraunces-600.woff2") format("woff2");
@@ -164,9 +178,13 @@ const first = PLATFORMS[0];
         mask: url(/soul-mark.svg) center / contain no-repeat;
       }
       h1 {
-        font-family: "Fraunces", Georgia, serif;
-        font-size: clamp(2.25rem, 7.5vw, 4rem); font-weight: 600;
-        line-height: 1.05; margin: 0; letter-spacing: -.02em;
+        font-family: "SoulAudioHandDrawn", "Fraunces", Georgia, serif;
+        font-size: clamp(2.5rem, 8vw, 4.25rem); font-weight: 400;
+        /* caps-only face: uppercase the wordmark, and don't let the browser fake
+           a 600 weight the font has no glyphs for. */
+        text-transform: uppercase; font-synthesis: none;
+        /* the font carries its own optical spacing + kerning, so no manual tracking. */
+        line-height: 1.0; margin: 0; letter-spacing: 0;
         max-width: 100%; text-align: center;
       }
       img.shot {
@@ -290,7 +308,7 @@ const first = PLATFORMS[0];
     <main>
       <div class="brand">
         <span class="mark" aria-hidden="true"></span>
-        <h1>Soul Audio Player</h1>
+        <h1 aria-label="Soul Audio Player">Player</h1>
       </div>
 
       <img

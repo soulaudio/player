@@ -43,5 +43,12 @@ out=$(run COLUMNS=80 LC_ALL=C)
 noline "ascii: no block mark" '█' "$out"
 hasline "ascii: hash mark" '#####' "$out"
 
+# --- colour on the installer's own lines (forced, so no pty is needed) ---
+esc=$(printf '\033')
+out=$(env CLICOLOR_FORCE=1 SOUL_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
+hasline "err: coloured when colour is forced" "$esc" "$out"
+out=$(env NO_COLOR=1 CLICOLOR_FORCE=1 SOUL_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
+noline "err: NO_COLOR wins, stays plain" "$esc" "$out"
+
 printf '\n%s\n' "banner tests: $fails failed"
 [ "$fails" -eq 0 ]

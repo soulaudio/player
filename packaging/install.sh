@@ -33,7 +33,7 @@
 set -eu
 
 # Colour variables, empty until detect_term (below) resolves them.
-ACCENT='' BOLD='' RESET=''
+ACCENT='' BOLD='' GREEN='' RED='' RESET=''
 
 REPO="${SOUL_PLAYER_REPO:-soulaudio/soul-player-ng}"
 # SOUL_PLAYER_RELEASES_URL points the script at a mirror laid out like a GitHub
@@ -45,7 +45,7 @@ MIN_GLIBC_MAJOR=2
 MIN_GLIBC_MINOR=35
 
 say() { printf '%s\n' "$*"; }
-err() { printf 'install: %s\n' "$*" >&2; exit 1; }
+err() { printf '%sinstall:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
 
 # Probe the terminal once: width (for the banner), colour, and charset. Sets
 # TERM_COLS, HAVE_WIDTH, USE_UTF8, COLOR_ON, ACCENT, BOLD, RESET. Run before
@@ -94,6 +94,8 @@ detect_term() {
 	if [ "$COLOR_ON" = 1 ]; then
 		RESET=$(tput sgr0 2>/dev/null || printf '\033[0m')
 		BOLD=$(tput bold 2>/dev/null || printf '\033[1m')
+		GREEN=$(tput setaf 2 2>/dev/null || printf '\033[32m')
+		RED=$(tput setaf 1 2>/dev/null || printf '\033[31m')
 		# The brand purple is not a standard ANSI colour, so pick by capability.
 		case "${COLORTERM:-}" in
 			truecolor | 24bit) ACCENT=$(printf '\033[38;2;104;69;201m') ;;
@@ -492,7 +494,7 @@ fi
 
 [ "$actual" = "$expected" ] ||
 	err "checksum mismatch for ${asset}: expected ${expected}, got ${actual}. NOT installing."
-say "Checksum OK."
+printf '%s%s%s\n' "$GREEN" "Checksum OK." "$RESET"
 
 # ---------------------------------------------------------------- install ---
 

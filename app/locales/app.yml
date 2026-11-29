@@ -2285,6 +2285,13 @@ settings.collapse:
   zh: '收起'
   cs: 'Sbalit'
   ja: '折りたたむ'
+settings.eqEditCard:
+  en: 'Edit card'
+  de: 'Karte bearbeiten'
+  es: 'Editar tarjeta'
+  zh: '编辑卡片'
+  cs: 'Upravit kartu'
+  ja: 'カードを編集'
 
 # Signal-path panel (the stage-by-stage decode->output chain). Non-English values
 # are initial translations for native-speaker review; "ReplayGain"/"DSP / EQ" are

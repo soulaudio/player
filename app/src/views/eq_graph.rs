@@ -2,15 +2,20 @@
 //! Pro-Q style plot: a log-frequency × dB display of the combined EQ response,
 //! with a draggable node per band. Dragging a node moves its **frequency** (x)
 //! and **gain** (y); the **mouse wheel** over the graph widens/narrows the nearest
-//! band's **Q** (curvature); **double-clicking** a node cycles its filter shape.
-//! Gain-less shapes (cuts / notch) have no gain to set, so their vertical drag
-//! adjusts Q instead.
+//! band's **Q** (curvature); **double-clicking** a node removes its band (or adds a
+//! bell on an empty spot). Gain-less shapes (cuts / notch) have no gain to set, so
+//! their vertical drag adjusts Q instead. A **shelf** node rides its half-gain
+//! crossing (`gain/2`, where the RBJ curve actually sits at f0), not the plateau, so
+//! the handle stays on the line.
 //!
 //! The curve, grid and fill are drawn with [`rune::Shape`] in fractional
 //! coordinates; the nodes are absolutely-positioned handles on top. All pointer
 //! gestures live on the graph container (whose `Drag`/`WheelEvent` coordinates are
 //! in its own layout points), so the handles are purely visual.
 #![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use rune::{
     Color, Cursor, Cx, Drag, El, LineCap, Phase, Shape, WheelEvent, canvas, col, el, row, text,
@@ -23,8 +28,8 @@ use soul_player_host::{
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
 use crate::{
-    State, add_eq_band, remove_eq_band, set_eq_band, set_eq_band_enabled, set_eq_band_q,
-    unit_bands, unit_preamp,
+    State, add_eq_band, arm_dsp_card, dsp_card_armed, remove_eq_band, set_eq_band,
+    set_eq_band_enabled, set_eq_band_q, unit_bands, unit_preamp,
 };
 
 /// Graph height, in points.
@@ -40,18 +45,35 @@ const VIZ_FS: f32 = 48_000.0;
 const NODE_D: f32 = 15.0;
 /// How near (points) a press must land to a node to count as grabbing/cycling it.
 const GRAB_PX: f32 = 20.0;
-/// Curve resolution (polyline points across the frequency range).
-const CURVE_N: usize = 160;
+/// Curve resolution (polyline points across the frequency range). Higher than a
+/// hand-drawn plot needs, so sharp high-Q bells and the shelf knees stay smooth; the
+/// curve is memoized (see `memoized_curves`) so the extra points cost nothing per
+/// frame while the spectrum animates.
+const CURVE_N: usize = 256;
 /// Spectrum-analyzer display range (dBFS): the top and bottom of the plot.
 const SPEC_TOP_DB: f32 = -8.0;
 const SPEC_BOT_DB: f32 = -72.0;
 /// Geometric Q step per wheel notch (Shift = fine).
 const Q_STEP: f32 = 1.15;
 const Q_STEP_FINE: f32 = 1.05;
-/// Frequency axis ticks: vertical grid lines + bottom labels.
-const FREQ_TICKS: [(f32, &str); 3] = [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")];
-/// dB axis ticks: horizontal grid lines + left-edge labels.
-const DB_TICKS: [(f32, &str); 3] = [(12.0, "+12"), (0.0, "0"), (-12.0, "−12")];
+/// Frequency axis LABELS along the bottom (the grid lines themselves are the full
+/// 1-2-..-9 log decade grid, see `freq_grid_lines`).
+const FREQ_TICKS: [(f32, &str); 6] = [
+    (30.0, "30"),
+    (100.0, "100"),
+    (300.0, "300"),
+    (1000.0, "1k"),
+    (3000.0, "3k"),
+    (10_000.0, "10k"),
+];
+/// dB axis LABELS up the left edge.
+const DB_TICKS: [(f32, &str); 5] = [
+    (12.0, "+12"),
+    (6.0, "+6"),
+    (0.0, "0"),
+    (-6.0, "−6"),
+    (-12.0, "−12"),
+];
 
 /// Fractional x (0..1) of a frequency on the log axis.
 fn x_frac(f: f32) -> f32 {
@@ -61,6 +83,18 @@ fn x_frac(f: f32) -> f32 {
 /// The frequency (Hz) at fractional x (the inverse of [`x_frac`]).
 fn freq_at(xf: f32) -> f32 {
     FREQ_MIN * (FREQ_MAX / FREQ_MIN).powf(xf.clamp(0.0, 1.0))
+}
+
+/// The vertical log-frequency grid lines as `(freq_hz, is_major)`: the `1·10ⁿ` decade
+/// lines are major (brighter), the `2..9·10ⁿ` lines minor, plus the 20 kHz edge, all
+/// within the visible range. The classic EQ frequency grid, so a level reads at a
+/// glance between the decade labels.
+fn freq_grid_lines() -> impl Iterator<Item = (f32, bool)> {
+    [10.0_f32, 100.0, 1000.0, 10_000.0]
+        .into_iter()
+        .flat_map(|decade| (1..10).map(move |m| (decade * m as f32, m == 1)))
+        .filter(|&(f, _)| (FREQ_MIN..FREQ_MAX).contains(&f))
+        .chain(std::iter::once((FREQ_MAX, true)))
 }
 
 /// Fractional y (0..1, top-down) of a dB value, `+DB_SPAN` at the top, 0 dB
@@ -80,12 +114,38 @@ fn q_at(yf: f32) -> f32 {
     Q_MAX * (Q_MIN / Q_MAX).powf(yf.clamp(0.0, 1.0))
 }
 
-/// A node's fractional y: its gain for gain shapes, the centre line for cuts/notch.
+/// Whether a band is a shelf (low/high). A shelf's draggable handle rides its
+/// half-gain crossing, not the plateau: the RBJ shelf the DSP crate implements
+/// passes through `gain/2` dB at its corner frequency f0 (asserted in
+/// `shelves_cross_half_their_gain_at_the_corner_frequency`), so drawing the node at
+/// the plateau would float it off the curve and make the line appear to move at half
+/// the drag speed, the "shelf acts weird" symptom.
+fn is_shelf(kind: BandKind) -> bool {
+    matches!(kind, BandKind::LowShelf | BandKind::HighShelf)
+}
+
+/// A node's fractional y: a shelf rides its half-gain crossing (`gain/2`, where its
+/// curve actually sits at f0), a bell its peak (`gain`), a gain-less cut/notch the
+/// centre line (its vertical drag sets Q instead).
 fn node_yf(band: &Band) -> f32 {
-    if band.kind.uses_gain() {
+    if is_shelf(band.kind) {
+        y_frac(band.gain_db / 2.0)
+    } else if band.kind.uses_gain() {
         y_frac(band.gain_db)
     } else {
         y_frac(0.0)
+    }
+}
+
+/// The gain (dB) a vertical drag to fractional `yf` targets for a gain shape. A
+/// shelf's handle tracks its half-gain crossing, so dragging it to `yf` puts the
+/// plateau at `2×` that level (the handle stays under the cursor); a bell's handle is
+/// its peak, so it maps 1:1. Both are clamped to the legal range by `clamp_band`.
+fn drag_gain_db(kind: BandKind, yf: f32) -> f32 {
+    if is_shelf(kind) {
+        db_at(yf) * 2.0
+    } else {
+        db_at(yf)
     }
 }
 
@@ -144,13 +204,7 @@ fn spec_yf(db: f32) -> f32 {
 /// area, and the output (input + EQ response) as an outline, so you see the
 /// playing content *and* how the EQ reshapes it. Columns are log-spaced to match
 /// the x-axis, so `col/(n-1)` is the fractional x directly.
-fn draw_spectrum(
-    mut sh: Shape,
-    spectrum: &[f32],
-    bands: &[Band],
-    preamp: f32,
-    p: &Palette,
-) -> Shape {
+fn draw_spectrum(mut sh: Shape, spectrum: &[f32], col_off: &[f32], p: &Palette) -> Shape {
     if spectrum.len() < 2 {
         return sh;
     }
@@ -167,16 +221,17 @@ fn draw_spectrum(
     area.push([0.0, 1.0]);
     sh = sh.fill(area, p.text_secondary.alpha(0.42));
     sh = sh.stroke(input, 1.2, p.text_secondary.alpha(0.85));
-    // Output spectrum (input + EQ response) as a brighter outline, the gap between
-    // it and the input fill is the EQ's effect.
+    // Output spectrum (input + EQ response) as a brighter outline, the gap between it
+    // and the input fill is the EQ's effect. The per-column EQ offset is precomputed
+    // and memoized (it only moves when the bands do), so an animating spectrum just
+    // adds a cached offset instead of redesigning every band's biquad each frame.
     let output: Vec<[f32; 2]> = spectrum
         .iter()
         .enumerate()
         .map(|(i, &db)| {
-            let f = freq_at(i as f32 / span);
             [
                 i as f32 / span,
-                spec_yf(db + eq_magnitude_db(bands, preamp, f, VIZ_FS)),
+                spec_yf(db + col_off.get(i).copied().unwrap_or(0.0)),
             ]
         })
         .collect();
@@ -195,31 +250,135 @@ fn curve_points(mag_db: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// The grid + live spectrum + 0 dB baseline + filled area + (selected band +
-/// overall) response curves, in fractional [0,1]² coordinates.
-fn graph_shape(
+/// A per-unit memo of the expensive EQ-curve computation. The overall curve, the
+/// selected band's isolated curve, and the per-spectrum-column EQ offsets all depend
+/// only on the bands + preamp (+ selection), never on the live spectrum, so they are
+/// cached by a fingerprint and reused every frame the spectrum animates behind a
+/// static EQ, instead of redesigning every band's biquad at every sample point each
+/// frame (the `coeffs` design runs `sin/cos/pow/sqrt`, so that was the hot spot).
+#[derive(Default)]
+struct CurveMemo {
+    key: u64,
+    curve: Vec<[f32; 2]>,
+    sel_curve: Vec<[f32; 2]>,
+    col_key: u64,
+    col_len: usize,
+    col_off: Vec<f32>,
+}
+
+thread_local! {
+    static CURVE_MEMO: RefCell<HashMap<usize, CurveMemo>> = RefCell::new(HashMap::new());
+}
+
+/// Fold the bands + preamp (+ selection) into a change key: an equal key means the
+/// drawn response is identical, so the cached curves may be reused. FNV-1a over the
+/// raw bit patterns, so any parameter nudge (including a sign-only flip) changes it.
+fn curve_key(bands: &[Band], preamp: f32, selected: Option<usize>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |x: u32| {
+        for byte in x.to_le_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for b in bands {
+        mix(b.kind as u32);
+        mix(b.freq.to_bits());
+        mix(b.gain_db.to_bits());
+        mix(b.q.to_bits());
+        mix(u32::from(b.enabled));
+    }
+    mix(preamp.to_bits());
+    mix(selected.map_or(u32::MAX, |i| i as u32));
+    h
+}
+
+/// Fetch unit `unit`'s memoized curves, recomputing only when the EQ changed. Returns
+/// the overall curve, the selected band's isolated curve (empty = nothing selected or
+/// the band is bypassed), and the EQ offset (dB) at each spectrum column.
+fn memoized_curves(
+    unit: usize,
     bands: &[Band],
     preamp: f32,
     selected: Option<usize>,
+    spectrum_len: usize,
+) -> (Vec<[f32; 2]>, Vec<[f32; 2]>, Vec<f32>) {
+    let key = curve_key(bands, preamp, selected);
+    // The column offsets only shade the spectrum, so they ignore the selection.
+    let col_key = curve_key(bands, preamp, None);
+    CURVE_MEMO.with(|m| {
+        let mut map = m.borrow_mut();
+        let memo = map.entry(unit).or_default();
+        if memo.key != key || memo.curve.is_empty() {
+            memo.curve = curve_points(|f| eq_magnitude_db(bands, preamp, f, VIZ_FS));
+            memo.sel_curve = match selected {
+                Some(i) if bands.get(i).is_some_and(|b| b.enabled) => {
+                    let band = bands[i];
+                    curve_points(|f| band_magnitude_db(&band, f, VIZ_FS))
+                }
+                _ => Vec::new(),
+            };
+            memo.key = key;
+        }
+        if memo.col_key != col_key || memo.col_len != spectrum_len {
+            memo.col_off = if spectrum_len >= 2 {
+                let span = (spectrum_len - 1) as f32;
+                (0..spectrum_len)
+                    .map(|i| eq_magnitude_db(bands, preamp, freq_at(i as f32 / span), VIZ_FS))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            memo.col_key = col_key;
+            memo.col_len = spectrum_len;
+        }
+        (
+            memo.curve.clone(),
+            memo.sel_curve.clone(),
+            memo.col_off.clone(),
+        )
+    })
+}
+
+/// The grid + live spectrum + 0 dB baseline + filled area + (selected band +
+/// overall) response curves, in fractional [0,1]² coordinates. The `curve`,
+/// `sel_curve` and `col_off` are precomputed + memoized by the caller so an
+/// animating spectrum does not redesign the filters every frame.
+fn graph_shape(
+    curve: Vec<[f32; 2]>,
+    sel_curve: Vec<[f32; 2]>,
+    col_off: &[f32],
     spectrum: &[f32],
     p: &Palette,
 ) -> Shape {
-    let grid = p.border.alpha(0.5);
+    let minor = p.border.alpha(0.22);
+    let major = p.border.alpha(0.5);
     let base = y_frac(0.0);
     let mut sh = Shape::new().view_box(1.0, 1.0);
-    // Horizontal dB grid (±6, ±12 edges).
-    for &db in &[-12.0, -6.0, 6.0, 12.0] {
+    // Horizontal dB grid: faint lines every 3 dB so a boost reads to the dB, the ±12
+    // edges a touch brighter. The 0 dB baseline is drawn brightest below.
+    for db in [-9.0, -6.0, -3.0, 3.0, 6.0, 9.0] {
         let y = y_frac(db);
-        sh = sh.line([0.0, y], [1.0, y], 1.0, LineCap::Butt, grid);
+        sh = sh.line([0.0, y], [1.0, y], 1.0, LineCap::Butt, minor);
     }
-    // Vertical decade grid (100 Hz / 1 kHz / 10 kHz).
-    for (f, _) in FREQ_TICKS {
+    for &db in &[-12.0, 12.0] {
+        let y = y_frac(db);
+        sh = sh.line([0.0, y], [1.0, y], 1.0, LineCap::Butt, major);
+    }
+    // Vertical log-frequency grid: the full 1-2-..-9 per decade (decades brighter), so
+    // a frequency reads between the labels, like a hardware analyser.
+    for (f, is_major) in freq_grid_lines() {
         let x = x_frac(f);
-        sh = sh.line([x, 0.0], [x, 1.0], 1.0, LineCap::Butt, grid);
+        sh = sh.line(
+            [x, 0.0],
+            [x, 1.0],
+            1.0,
+            LineCap::Butt,
+            if is_major { major } else { minor },
+        );
     }
     // The live spectrum, behind the EQ curve.
-    sh = draw_spectrum(sh, spectrum, bands, preamp, p);
-    let curve = curve_points(|f| eq_magnitude_db(bands, preamp, f, VIZ_FS));
+    sh = draw_spectrum(sh, spectrum, col_off, p);
     // Fill the band between the curve and the 0 dB baseline, split into contiguous
     // runs at each baseline crossing so boosts *and* cuts shade without the
     // self-intersection a single polygon would produce. Skipped when the spectrum
@@ -245,15 +404,11 @@ fn graph_shape(
         }
         sh = fill_run_to_base(sh, &run, base, fill);
     }
-    // 0 dB baseline a touch brighter.
+    // 0 dB baseline, brightest.
     sh = sh.line([0.0, base], [1.0, base], 1.0, LineCap::Butt, p.border);
     // The selected band's own (thin) response, so you see its shape in isolation.
-    if let Some(i) = selected {
-        let band = bands[i];
-        if band.enabled {
-            let bc = curve_points(|f| band_magnitude_db(&band, f, VIZ_FS));
-            sh = sh.stroke(bc, 1.0, p.accent.alpha(0.85));
-        }
+    if !sel_curve.is_empty() {
+        sh = sh.stroke(sel_curve, 1.0, p.accent.alpha(0.85));
     }
     // The overall curve, thick, on top.
     sh.stroke(curve, 2.0, p.primary)
@@ -330,12 +485,16 @@ pub(crate) fn eq_graph(unit: usize, s: &State, p: &Palette, cx: &Cx<State>) -> E
     let preamp = unit_preamp(s, unit);
     // The selected band index, but only when the selection belongs to this unit.
     let selected = s.eq_selected.and_then(|(u, i)| (u == unit).then_some(i));
+    // Memoized so the curve is only recomputed when the EQ changes, not every frame the
+    // live spectrum animates behind it.
+    let (curve, sel_curve, col_off) =
+        memoized_curves(unit, bands, preamp, selected, s.spectrum.len());
     let mut graph = col()
         .key(graph_key)
         .w_full()
         .h(GRAPH_H)
         .child(
-            canvas(graph_shape(bands, preamp, selected, &s.spectrum, p))
+            canvas(graph_shape(curve, sel_curve, &col_off, &s.spectrum, p))
                 .w_full()
                 .h_full(),
         )
@@ -347,6 +506,9 @@ pub(crate) fn eq_graph(unit: usize, s: &State, p: &Palette, cx: &Cx<State>) -> E
             let yf = (d.y / gh.max(1.0)).clamp(0.0, 1.0);
             match d.phase {
                 Phase::Down => {
+                    // Clicking into the graph arms this card, so its node / number-box
+                    // wheel gestures start adjusting values (see `dsp_card_armed`).
+                    arm_dsp_card(st, unit);
                     // Is the press on an existing handle?
                     let grabbed = (!unit_bands(st, unit).is_empty()).then(|| {
                         let bands = unit_bands(st, unit);
@@ -382,7 +544,7 @@ pub(crate) fn eq_graph(unit: usize, s: &State, p: &Palette, cx: &Cx<State>) -> E
                         let mut b = start;
                         b.freq = freq_at(xf);
                         if b.kind.uses_gain() {
-                            b.gain_db = db_at(yf);
+                            b.gain_db = drag_gain_db(b.kind, yf);
                         } else {
                             b.q = q_at(yf);
                         }
@@ -397,7 +559,9 @@ pub(crate) fn eq_graph(unit: usize, s: &State, p: &Palette, cx: &Cx<State>) -> E
         // Shift+wheel as a horizontal delta (`dx`, `dy == 0`), so read whichever axis
         // carries it or the fine step would always narrow one way.
         .on_wheel(move |st: &mut State, e: WheelEvent, _tx| {
-            if unit_bands(st, unit).is_empty() {
+            // Only an armed card's wheel adjusts Q; otherwise let it scroll the page, so
+            // scrolling past the EQ never nudges a band by accident. Click the card first.
+            if !dsp_card_armed(st, unit) || unit_bands(st, unit).is_empty() {
                 return false;
             }
             let raw = if e.dy != 0.0 { e.dy } else { e.dx };
@@ -508,6 +672,76 @@ mod tests {
     }
 
     #[test]
+    fn shelves_cross_half_their_gain_at_the_corner_frequency() {
+        // The RBJ shelf (what the DSP crate implements) plateaus at the full gain but
+        // passes through exactly gain/2 (dB) at its corner frequency f0, for every Q.
+        // This is the standard the shelf handle rides on: the node sits at y_frac(g/2),
+        // on the curve, not at the plateau. Verifying it here both answers "does the
+        // shelf follow standards?" (yes) and backstops `node_yf`'s shelf branch.
+        for &q in &[0.4_f32, 0.707, 1.5, 4.0] {
+            for &g in &[6.0_f32, -8.0, 12.0] {
+                for kind in [BandKind::LowShelf, BandKind::HighShelf] {
+                    let b = Band {
+                        kind,
+                        freq: 200.0,
+                        gain_db: g,
+                        q,
+                        enabled: true,
+                    };
+                    let at_f0 = band_magnitude_db(&b, 200.0, VIZ_FS);
+                    assert!(
+                        (at_f0 - g / 2.0).abs() < 0.25,
+                        "{kind:?} Q{q} {g}dB: expected ~{} dB at f0, got {at_f0}",
+                        g / 2.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shelf_node_rides_the_half_gain_point_not_the_plateau() {
+        // A +12 dB low shelf's handle sits at gain/2 = +6 dB, which is where its curve
+        // actually crosses f0, not at the +12 plateau (the old "floating node" bug).
+        let shelf = Band {
+            kind: BandKind::LowShelf,
+            freq: 80.0,
+            gain_db: 12.0,
+            q: 0.7,
+            enabled: true,
+        };
+        assert!(
+            (node_yf(&shelf) - y_frac(6.0)).abs() < 1e-6,
+            "shelf node should ride gain/2, not the plateau"
+        );
+        // And that y is on the drawn curve: node_yf ~= y_frac(curve at f0).
+        let on_curve = y_frac(band_magnitude_db(&shelf, shelf.freq, VIZ_FS));
+        assert!(
+            (node_yf(&shelf) - on_curve).abs() < 0.02,
+            "shelf node must sit on the curve at f0 ({} vs {on_curve})",
+            node_yf(&shelf)
+        );
+        // A bell's handle stays at its peak gain (unchanged behaviour).
+        let bell = Band {
+            kind: BandKind::Peaking,
+            freq: 1000.0,
+            gain_db: 9.0,
+            q: 1.0,
+            enabled: true,
+        };
+        assert!((node_yf(&bell) - y_frac(9.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dragging_a_shelf_targets_twice_the_handle_level() {
+        // Dragging a shelf handle to +6 dB sets a +12 dB plateau (the handle rides the
+        // half-gain point), while a bell maps 1:1.
+        assert!((drag_gain_db(BandKind::LowShelf, y_frac(6.0)) - 12.0).abs() < 1e-3);
+        assert!((drag_gain_db(BandKind::HighShelf, y_frac(-4.0)) + 8.0).abs() < 1e-3);
+        assert!((drag_gain_db(BandKind::Peaking, y_frac(6.0)) - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn a_boosted_band_lifts_the_overall_curve_above_centre() {
         let mut bands = default_bands();
         bands[4].gain_db = GAIN_LIMIT_DB; // 2 kHz bell
@@ -521,5 +755,57 @@ mod tests {
             })
             .unwrap();
         assert!(near_2k[1] < 0.5, "a boost should sit above the centre line");
+    }
+
+    #[test]
+    fn the_graph_wheel_adjusts_q_only_when_the_card_is_armed() {
+        use rune::{Env, Runtime, WheelEvent};
+
+        fn eqv(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            eq_graph(0, s, &p, cx)
+        }
+
+        let _locale = crate::config::use_test_locale("en");
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        // A known unit with the full default band set, so the test does not depend on
+        // whatever chain the config happens to hold.
+        s.dsp_units = vec![soul_player_host::DspUnit::Eq(
+            soul_player_host::EqUnit::default(),
+        )];
+        s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // armed from the start
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(s, eqv, (780.0, 240.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (x, y) = rt.find("eq-graph-0").expect("the EQ graph renders");
+
+        // Armed: the wheel over the graph adjusts the nearest band's Q.
+        let before: Vec<f32> = unit_bands(&rt.state, 0).iter().map(|b| b.q).collect();
+        assert!(!before.is_empty(), "the test unit has bands to adjust");
+        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+        rt.frame(0.0);
+        assert!(
+            rt.state.eq_selected.is_some(),
+            "the wheel reached the graph handler"
+        );
+        let armed: Vec<f32> = unit_bands(&rt.state, 0).iter().map(|b| b.q).collect();
+        assert_ne!(
+            before, armed,
+            "an armed card's wheel widens/narrows the nearest band's Q"
+        );
+
+        // Disarm (as clicking outside would), then the same wheel is ignored, it falls
+        // through to the page scroll so scrolling past the EQ changes nothing.
+        rt.update(|st: &mut State, _tx: &mut rune::Tx| crate::disarm_dsp_card(st));
+        rt.frame(0.0);
+        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+        rt.frame(0.0);
+        let disarmed: Vec<f32> = unit_bands(&rt.state, 0).iter().map(|b| b.q).collect();
+        assert_eq!(armed, disarmed, "a disarmed card must ignore the wheel");
     }
 }

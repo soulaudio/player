@@ -857,6 +857,13 @@ struct State {
     /// The `(unit, band)` whose handle is selected/focused (shows its per-band curve
     /// + a readout). `None` when nothing is selected.
     eq_selected: Option<(usize, usize)>,
+    /// Which DSP unit's card is "active" (armed): the unit index, or `None`. A card is
+    /// armed by clicking into it and disarmed by clicking outside (or its pencil
+    /// toggle). Only an armed card's node / number-box WHEEL gestures adjust values;
+    /// over an unarmed card the wheel falls through to the page scroll, so scrolling
+    /// past the EQ never changes a value by accident. Shifted/cleared alongside the
+    /// other `dsp_*` indices when units are removed or reordered.
+    dsp_active: Option<usize>,
     /// In-flight Ableton-style number-box drag in the band table: `(unit, band,
     /// which number, the value at the press)`, so the vertical drag applies
     /// absolutely from the press point. `None` when not dragging a number.
@@ -1167,6 +1174,7 @@ impl State {
             playlist_drag: None,
             eq_drag: None,
             eq_selected: None,
+            dsp_active: None,
             eq_num_drag: None,
             eq_edit: None,
             eq_edit_buf: rune::TextEdit::new(""),
@@ -2793,6 +2801,27 @@ fn clear_eq_editor(s: &mut State) {
     s.eq_selected = None;
     s.eq_drag = None;
     s.dsp_rename = None;
+    // Disarm the card too: unit indices shift on add/remove/reorder/profile-switch (the
+    // callers of this), so a stale armed index would point at the wrong card.
+    s.dsp_active = None;
+}
+
+/// Arm DSP unit `i`'s card (clicking into it), so its node / number-box wheel gestures
+/// adjust values; clears any armed card first so only one is ever active.
+pub(crate) fn arm_dsp_card(s: &mut State, i: usize) {
+    s.dsp_active = Some(i);
+}
+
+/// Disarm whatever card is armed (clicking outside, or the pencil toggle), so wheel
+/// gestures over the EQ fall through to the page scroll again.
+pub(crate) fn disarm_dsp_card(s: &mut State) {
+    s.dsp_active = None;
+}
+
+/// Whether unit `i`'s card is armed, so its node / number-box wheel gestures adjust
+/// values instead of scrolling the page.
+pub(crate) fn dsp_card_armed(s: &State, i: usize) -> bool {
+    s.dsp_active == Some(i)
 }
 
 /// Toggle whether unit `i`'s card is expanded (its body shown).
@@ -4954,6 +4983,10 @@ fn scene_settings_audio_eq(s: &mut State) {
     s.dsp_expanded = vec![true, false, false];
     // Select a mid band (unit 0, band 4) so its per-band curve shows.
     s.eq_selected = Some((0, 4));
+    // Arm unit 0's card (as clicking into it would), so `--snap` shows the armed state:
+    // the accent outline + the lit pencil that mark a card whose nodes/values take the
+    // wheel.
+    s.dsp_active = Some(0);
     // A synthetic spectrum (pink-ish decline + a few bumps) so `--snap` shows the
     // analyzer behind the curve, there is no live audio in a headless snapshot.
     s.spectrum = (0..SPECTRUM_COLS)
@@ -4976,6 +5009,7 @@ fn scene_settings_audio_eq_off(s: &mut State) {
     // Unit 0 (the open card) disabled, so its body dims under the lit header toggle.
     s.dsp_units[0].set_enabled(false);
     s.eq_selected = None;
+    s.dsp_active = None; // an off card isn't armed for editing
 }
 fn scene_settings_about(s: &mut State) {
     s.route = Route::Settings;
@@ -10428,6 +10462,7 @@ mod tests {
         s.settings_tab = SettingsTab::Audio;
         active_eq_mut(&mut s).enabled = true;
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its graph takes the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("eq-graph-0").expect("the EQ graph renders");
@@ -10573,6 +10608,7 @@ mod tests {
         active_eq_mut(&mut s).enabled = true;
         active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
         rt.frame(0.0);
         let (x, y) = rt
@@ -10608,6 +10644,7 @@ mod tests {
         active_eq_mut(&mut s).enabled = true;
         active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
         rt.frame(0.0);
         let (x, y) = rt
@@ -10651,6 +10688,7 @@ mod tests {
         active_eq_mut(&mut s).enabled = true;
         active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
         rt.frame(0.0);
         let (x, y) = rt
@@ -11504,6 +11542,7 @@ mod tests {
             eq.bands = soul_player_host::default_bands().to_vec();
         }
         s.dsp_expanded = vec![true, true];
+        s.dsp_active = Some(1); // arm card 1, the one this test scrolls
         let mut rt = Runtime::new(s, view, (1500.0, 4200.0), env);
         rt.frame(0.0);
         // Both graphs render their own nodes, namespaced by unit.

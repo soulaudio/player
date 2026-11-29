@@ -58,6 +58,7 @@ mod organize_job;
 mod playlists;
 mod plural;
 mod report;
+mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
 // The tray (Rune `Tray`) has Linux/Windows backends only; macOS uses `macos_menu`.
@@ -892,6 +893,15 @@ struct State {
     /// Whether Shift is held (tracked via `Key::Modifier`), so a number drag can
     /// fine-tune, the `Drag` event carries no modifiers, unlike the wheel's.
     shift_held: bool,
+    /// The live, rebindable keyboard-shortcut table (defaults + the user's overrides).
+    /// `handle_key` dispatches through it and Settings → Keyboard edits it.
+    shortcuts: shortcuts::Shortcuts,
+    /// The action whose Settings → Keyboard row is "listening" for a new chord, or `None`.
+    /// While set, the next real key press is captured as that action's binding.
+    kbd_capturing: Option<shortcuts::ShortcutAction>,
+    /// The last rejected rebind, `(the action being bound, the action that already owns the
+    /// key)`, so the pane can note the clash. Cleared on the next successful bind or capture.
+    kbd_conflict: Option<(shortcuts::ShortcutAction, shortcuts::ShortcutAction)>,
     /// The latest spectrum-analyzer columns (smoothed dBFS, 20 Hz…20 kHz log) the
     /// EQ graph draws behind the curve. Empty when not playing / tab hidden. Pulled
     /// from the host by `spectrum_poll` at frame rate.
@@ -1185,6 +1195,9 @@ impl State {
             profile_rename_buf: rune::TextEdit::new(""),
             eq_wheel_accum: 0.0,
             shift_held: false,
+            shortcuts: shortcuts::Shortcuts::from_overrides(&config::load_keybinds()),
+            kbd_capturing: None,
+            kbd_conflict: None,
             spectrum: Vec::new(),
             spectrum_seq: 0,
             managed_dest,
@@ -4868,41 +4881,84 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.key_repeat() {
         return false;
     }
+    // Rebinding: while a Settings → Keyboard row is "listening", capture the next real
+    // chord as that action's new binding (Escape cancels, a taken chord is refused with a
+    // note), and consume the event either way so it never also fires the old binding.
+    if let Some(action) = s.kbd_capturing {
+        // Only honour capture with the Keyboard pane actually open; if the user navigated
+        // away with a row still armed, drop it so the next keypress isn't swallowed.
+        let on_pane = s.route == Route::Settings && s.settings_tab == SettingsTab::Keyboard;
+        if !on_pane {
+            s.kbd_capturing = None;
+        } else {
+            if matches!(ev.key, Key::Escape) {
+                s.kbd_capturing = None;
+            } else if let Some(chord) = shortcuts::event_to_chord(ev) {
+                match s
+                    .shortcuts
+                    .conflict(&chord, action, rune::KeyPlatform::current())
+                {
+                    Some(other) => {
+                        // Keep the old binding; tell the pane which action owns the key.
+                        s.kbd_conflict = Some((action, other));
+                        s.kbd_capturing = None;
+                    }
+                    None => {
+                        s.shortcuts.set(action, chord);
+                        s.kbd_capturing = None;
+                        s.kbd_conflict = None;
+                        config::save_keybinds(&s.shortcuts.overrides());
+                    }
+                }
+            }
+            // A bare modifier (not yet a full chord) keeps listening; all consumed.
+            return true;
+        }
+    }
     // An open dropdown is light-dismiss (no modal): Escape closes it. Its backdrop
     // handles the outside-press + scroll dismissals.
     if s.open_dropdown.is_some() && matches!(ev.key, Key::Escape) {
         close_dropdown(s);
         return true;
     }
-    // The Tracks filter is a focused text input now (`library_search`), which
-    // handles its own typing/Backspace/Escape when focused; a focused field
-    // consumes keys before this handler, so no search-mode branch is needed here.
+    // Focus the Tracks filter with "/" (a focused field then consumes keys itself); not a
+    // rebindable transport action, and route-specific, so it stays a dedicated branch.
+    if let Key::Text(t) = &ev.key
+        && t == "/"
+        && matches!(s.route, Route::Library)
+    {
+        s.library_search.focused = true;
+        return true;
+    }
+    // The rebindable transport shortcuts, dispatched through the live keybinding table so
+    // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
+    if let Some(action) = s.shortcuts.action_for(ev) {
+        dispatch_shortcut(s, action);
+        return true;
+    }
+    // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
+    // 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`. Not rebindable.
     match &ev.key {
-        // Ctrl-chord playback bindings, matching the original soul-player's
-        // Keyboard settings tab (Play/Pause, Next, Prev, Volume Up/Down, Mute).
-        // Guarded on `ev.mods.ctrl` and placed BEFORE the plain arms so a ctrl
-        // chord never falls through to the unmodified handler. Search-input mode
-        // already returned above, so these never fire while typing a filter.
-        Key::Text(t) if t == " " && ev.mods.ctrl => s.host.send(Command::TogglePlay),
-        Key::Right if ev.mods.ctrl => s.host.send(Command::Next),
-        Key::Left if ev.mods.ctrl => s.host.send(Command::Prev),
-        Key::Up if ev.mods.ctrl => set_volume(s, s.volume + 0.05),
-        Key::Down if ev.mods.ctrl => set_volume(s, s.volume - 0.05),
-        Key::Text(t) if ev.mods.ctrl && t.eq_ignore_ascii_case("m") => {
-            s.host.send(Command::ToggleMute)
-        }
-        Key::Text(t) if t == "/" && matches!(s.route, Route::Library) => {
-            s.library_search.focused = true
-        }
-        Key::Text(t) if t == " " => s.host.send(Command::TogglePlay),
-        Key::Right => s.host.send(Command::Next),
-        Key::Left => s.host.send(Command::Prev),
-        Key::Up => set_volume(s, s.volume + 0.05),
-        Key::Down => set_volume(s, s.volume - 0.05),
-        Key::Text(t) if t.eq_ignore_ascii_case("s") => {
-            s.host.send(Command::SetShuffle(!s.shuffle));
-        }
-        Key::Text(t) if t.eq_ignore_ascii_case("r") => {
+        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
+        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
+        Key::Command('0') => set_zoom(s, 1.0),
+        _ => return false,
+    }
+    true
+}
+
+/// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+    use shortcuts::ShortcutAction as A;
+    match action {
+        A::PlayPause => s.host.send(Command::TogglePlay),
+        A::Next => s.host.send(Command::Next),
+        A::Prev => s.host.send(Command::Prev),
+        A::VolumeUp => set_volume(s, s.volume + 0.05),
+        A::VolumeDown => set_volume(s, s.volume - 0.05),
+        A::Mute => s.host.send(Command::ToggleMute),
+        A::Shuffle => s.host.send(Command::SetShuffle(!s.shuffle)),
+        A::RepeatCycle => {
             let next = match s.repeat {
                 RepeatMode::Off => RepeatMode::All,
                 RepeatMode::All => RepeatMode::One,
@@ -4910,14 +4966,34 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             };
             s.host.send(Command::SetRepeat(next));
         }
-        // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out,
-        // "0" resets to 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`.
-        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
-        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
-        Key::Command('0') => set_zoom(s, 1.0),
-        _ => return false,
     }
-    true
+}
+
+/// Settings → Keyboard: start "listening" for `action`'s new chord (the next key press is
+/// captured by `handle_key`). Toggles off if the same row is already listening.
+pub(crate) fn start_kbd_capture(s: &mut State, action: shortcuts::ShortcutAction) {
+    s.kbd_conflict = None;
+    s.kbd_capturing = if s.kbd_capturing == Some(action) {
+        None
+    } else {
+        Some(action)
+    };
+}
+
+/// Restore one action to its default binding and persist.
+pub(crate) fn reset_keybind(s: &mut State, action: shortcuts::ShortcutAction) {
+    s.shortcuts.reset(action);
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
+}
+
+/// Restore every shortcut to its default binding and persist.
+pub(crate) fn reset_all_keybinds(s: &mut State) {
+    s.shortcuts.reset_all();
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
 }
 
 /// Snapshot scenes for headless e2e rendering (`--scene NAME`): each is a named
@@ -9199,6 +9275,219 @@ mod tests {
         assert!(cmds.contains(&Command::Prev), "Ctrl+Left skips to previous");
         assert!(cmds.contains(&Command::ToggleMute), "Ctrl+M toggles mute");
         assert!(rt.state.volume > before, "Ctrl+Up raises the volume");
+    }
+
+    fn plain(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods::default(),
+        }
+    }
+    fn ctrl_ev(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        }
+    }
+
+    /// E2E: rebinding a shortcut in the Keyboard pane actually changes what the key does,
+    /// and it survives a restart. Clicks the Play/Pause pill to start listening, presses a
+    /// plain `P` to capture it, then `P` drives play/pause while the old Ctrl+Space no longer
+    /// does, and a fresh `State` off the same config keeps the override.
+    #[test]
+    fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new()); // clean slate
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Click the Play/Pause pill → that row listens for a new key.
+        click_key(&mut rt, "kbd-edit-play-pause");
+        rt.frame(0.0);
+        assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+        // Press plain P → captured, listening ends, the binding is no longer the default.
+        rt.key(plain(Key::Text("p".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.kbd_capturing, None,
+            "a captured key ends listening"
+        );
+        assert!(
+            !rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+            "Play/Pause was rebound"
+        );
+
+        // P now toggles play; the old Ctrl+Space no longer does.
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(plain(Key::Text("p".to_string())));
+        rt.frame(0.0);
+        let cmds = rt.state.host.recorded_commands();
+        assert_eq!(cmds.len(), base + 1, "P toggles play now");
+        assert_eq!(cmds.last(), Some(&Command::TogglePlay));
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(ctrl_ev(Key::Text(" ".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.host.recorded_commands().len(),
+            base,
+            "the old Ctrl+Space binding is gone"
+        );
+
+        // Persisted: a simulated restart off the same config reads the override back.
+        let s2 = State::new(PlayerHandle::offline());
+        assert!(
+            !s2.shortcuts.is_default(ShortcutAction::PlayPause),
+            "the rebind survives a restart"
+        );
+    }
+
+    /// A rebind to a key another action already owns is refused (the old binding stays) and
+    /// the clash is noted, so two actions never share a chord.
+    #[test]
+    fn a_conflicting_rebind_is_refused_and_noted() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Listen on Next, then press Ctrl+Left, which Prev already owns.
+        click_key(&mut rt, "kbd-edit-next");
+        rt.frame(0.0);
+        rt.key(ctrl_ev(Key::Left));
+        rt.frame(0.0);
+        assert!(
+            rt.state.shortcuts.is_default(ShortcutAction::Next),
+            "a taken key is refused, Next keeps its default"
+        );
+        assert_eq!(
+            rt.state.kbd_conflict.map(|(_, owner)| owner),
+            Some(ShortcutAction::Prev),
+            "the clash names Prev as the owner"
+        );
+        assert_eq!(rt.state.kbd_capturing, None);
+
+        // Ctrl+Left still means Prev (never Next).
+        rt.key(ctrl_ev(Key::Left));
+        rt.frame(0.0);
+        let cmds = rt.state.host.recorded_commands();
+        assert!(cmds.contains(&Command::Prev) && !cmds.contains(&Command::Next));
+    }
+
+    /// Resetting a rebound shortcut restores its default, through the per-row reset button.
+    #[test]
+    fn resetting_a_rebound_shortcut_restores_the_default() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Rebind Mute to plain J through the pane.
+        click_key(&mut rt, "kbd-edit-mute");
+        rt.frame(0.0);
+        rt.key(plain(Key::Text("j".to_string())));
+        rt.frame(0.0);
+        assert!(!rt.state.shortcuts.is_default(ShortcutAction::Mute));
+        // J now mutes, Ctrl+M no longer does.
+        rt.key(plain(Key::Text("j".to_string())));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .host
+                .recorded_commands()
+                .contains(&Command::ToggleMute)
+        );
+
+        // A changed row shows a reset affordance; triggering it (what the button's press
+        // calls) restores the default and persists.
+        assert!(
+            rt.find("kbd-reset-mute").is_some(),
+            "a rebound row shows a reset button"
+        );
+        reset_keybind(&mut rt.state, ShortcutAction::Mute);
+        rt.frame(0.0);
+        assert!(rt.state.shortcuts.is_default(ShortcutAction::Mute));
+        // Ctrl+M mutes again; the reset persisted (a restart reads it as default).
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(ctrl_ev(Key::Text("m".to_string())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.host.recorded_commands().len(), base + 1);
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::ToggleMute)
+        );
+        assert!(
+            State::new(PlayerHandle::offline())
+                .shortcuts
+                .is_default(ShortcutAction::Mute)
+        );
+    }
+
+    /// Navigating away from the Keyboard pane with a row still "listening" drops the
+    /// capture, so a later keypress elsewhere is never swallowed as a rebind.
+    #[test]
+    fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        click_key(&mut rt, "kbd-edit-play-pause");
+        rt.frame(0.0);
+        assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+        // Switch tabs with the row still armed, then press a key.
+        rt.update(|st: &mut State, _tx: &mut rune::Tx| st.settings_tab = SettingsTab::Audio);
+        rt.frame(0.0);
+        rt.key(plain(Key::Text("x".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.kbd_capturing, None,
+            "the stale capture was dropped"
+        );
+        assert!(
+            rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+            "no accidental rebind happened"
+        );
     }
 
     /// Capstone end-to-end: the whole Playlists lifecycle driven through ONE

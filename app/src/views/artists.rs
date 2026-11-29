@@ -136,7 +136,6 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             circular: true,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
-            dr: None, // artists span albums; DR is an album-level indicator
         },
         card_w,
         scale,
@@ -233,8 +232,13 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .key("artists")
         .grow(1.0)
         .min_h(0.0)
+        // `min_w(0)`: track the parent width, not the grid's min-content, so the grid
+        // reflows on resize-down instead of overflowing (see `albums_page`). Without it
+        // the measured width feeds back on itself and the grid never settles, the live
+        // symptom was the Artists grid "constantly moving".
+        .min_w(0.0)
         .child(search_bar)
-        .child(
+        .child(crate::views::scrollbar::attach_managed(
             // Scroll on the growing wrapper, not the grid, see `albums_page`: a flex-wrap
             // grid that is itself the growing scroll element stretches its wrapped rows
             // down the viewport when they don't fill it. Natural-height grid, growing
@@ -247,8 +251,12 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)
+                .min_w(0.0)
                 .child(grid),
-        )
+            "artists-scroll",
+            "artists-scrollbar",
+            p,
+        ))
 }
 
 /// An artist's detail page (the original's ArtistPage): a back link, a circular
@@ -441,8 +449,6 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         circular: false,
                         play_ids: alb.ids.clone(),
                         remote_source: alb.remote_source.clone(),
-                        // Same loudness-columns toggle as the Tracks page + album grid.
-                        dr: s.show_loudness_columns.then_some(alb.dr).flatten(),
                     },
                     card_w,
                     scale,
@@ -462,20 +468,27 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
     }
 
-    col().key("artist-detail").grow(1.0).min_h(0.0).child(
-        col()
-            .key("artist-detail-content")
-            .padding(space::PANE)
-            .child(hero)
-            .child(top)
-            .child(disc)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(24.0)
-            .grow(1.0)
-            .min_h(0.0),
-    )
+    col()
+        .key("artist-detail")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(
+            col()
+                .key("artist-detail-content")
+                .padding(space::PANE)
+                .child(hero)
+                .child(top)
+                .child(disc)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                // `min_w(0)`: the discography grid must reflow on resize-down, not overflow.
+                .min_w(0.0),
+        )
 }
 
 /// One Discography row (list mode): a small square cover, the album name, and

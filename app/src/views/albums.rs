@@ -347,10 +347,6 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             circular: false,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
-            // The DR badge follows the same loudness-columns toggle the Tracks
-            // page uses (Settings -> Appearance), so turning loudness off hides
-            // it on the album grid cards too.
-            dr: s.show_loudness_columns.then_some(a.dr).flatten(),
         },
         card_w,
         scale,
@@ -484,8 +480,15 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         let genres = s.album_genre_set();
         let mut chip_row = row()
             .key("albums-genre-chips")
+            // Fill the pane width so `flex_wrap` has a bound to wrap within; without it
+            // the row hugs its content and lays every chip out on ONE line that runs off
+            // the window (clipping the rest) instead of wrapping to more rows.
+            .w_full()
             .px(space::PANE)
             .pt(space::SM)
+            // Space the chips off the grid below, the last (bottom) chip row otherwise
+            // butts straight against the first album row.
+            .pb(space::MD)
             .gaps(space::SM, space::SM)
             .flex_wrap();
         for (i, g) in genres.iter().enumerate() {
@@ -585,7 +588,15 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         grid
     };
-    let mut page = col().key("albums").grow(1.0).min_h(0.0).child(search_bar);
+    // `min_w(0)`: the page (whose width is read back as the grid's `pane`) must track
+    // its parent, not its own grid's min-content, otherwise shrinking the window leaves
+    // the grid stuck at the old width, overflowing (and pushing the window controls off).
+    let mut page = col()
+        .key("albums")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(search_bar);
     if let Some(chip_row) = chips {
         // Fully shown while open; the shared `reveal` fade+collapse (same as the
         // sidebar) drives only the fade-OUT (open=false, progress 1->0): fade at full
@@ -609,12 +620,16 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .clip_rounded(radius::SM)
             .opacity(op)
             .child(chip_row);
-        if let Some(h) = natural_h {
+        // While fully OPEN, hug the content so every wrapped chip row shows, a narrow
+        // (mobile) window wraps the chips to more rows than a `natural_h` measured at a
+        // wider layout would allow, so pinning the height there clips the lower rows.
+        // The measured height is only needed to drive the fade-OUT collapse (hf < 1).
+        if !filters_open && let Some(h) = natural_h {
             wrapper = wrapper.h(h * hf);
         }
         page = page.child(wrapper);
     }
-    page.child(
+    page.child(crate::views::scrollbar::attach_managed(
         // Scroll on the growing wrapper, NOT the grid itself. A flex-wrap grid that is
         // the growing scroll element has flexbox stretch its wrapped lines to fill the
         // height, spreading the rows apart whenever the library doesn't fill the window
@@ -629,8 +644,12 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .scroll_edge_fade(24.0)
             .grow(1.0)
             .min_h(0.0)
+            .min_w(0.0)
             .child(body),
-    )
+        "albums-scroll",
+        "albums-scrollbar",
+        p,
+    ))
 }
 
 /// One row on the album detail page: the track number (or a ⏸/▶ state glyph when
@@ -1513,10 +1532,12 @@ mod tests {
         );
     }
 
-    /// Through the real Albums grid: an album whose tracks are analyzed shows a DR badge on
-    /// its cover carrying the mean DR; an un-analyzed album shows none.
+    /// The album DR indicator belongs on the detail page, not the grid: album grid cards
+    /// never paint a DR badge on the cover, even for a fully-analyzed album with the
+    /// loudness columns turned on. (The album DR still rides the detail header's meta line,
+    /// see `album_detail_header_shows_the_album_dr_when_analyzed`.)
     #[test]
-    fn album_card_shows_the_mean_dr_badge_when_analyzed() {
+    fn album_grid_cards_never_show_a_dr_badge() {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1539,14 +1560,14 @@ mod tests {
         };
 
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
-        // Album "X": mean(6, 12) = 9 → "DR9". Album "Y": un-analyzed → no badge.
+        // Album "X" is fully analyzed (mean 9), "Y" is not: neither may paint a badge.
         s.library = vec![
             dr_track(1, "X", Some(6.0)),
             dr_track(2, "X", Some(12.0)),
             dr_track(3, "Y", None),
         ];
         s.route = crate::Route::Albums;
-        s.show_loudness_columns = true; // DR badges follow this toggle
+        s.show_loudness_columns = true; // even with loudness on, the grid stays badge-free
 
         let env = Env {
             system_dark: true,
@@ -1556,28 +1577,9 @@ mod tests {
         rt.frame(0.0);
 
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-        let dr_badges: Vec<&String> = texts.iter().filter(|t| t.starts_with("DR")).collect();
-        assert_eq!(
-            dr_badges,
-            vec!["DR9"],
-            "exactly the analyzed album shows its mean-DR badge; got {texts:?}"
-        );
-
-        // The DR badge follows the loudness-columns toggle, same as the Tracks
-        // page: turning it off hides the badge on the album grid cards.
-        rt.update(|st: &mut State, _tx: &mut rune::Tx| st.show_loudness_columns = false);
-        rt.frame(0.0);
-        // Skip `exiting` elements: the removed badge lingers mid exit-animation
-        // with its stale "DR9" text until it settles.
-        let after: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| !e.exiting)
-            .filter_map(|e| e.text)
-            .collect();
         assert!(
-            !after.iter().any(|t| t.starts_with("DR")),
-            "loudness off -> no DR badge on the album cards; got {after:?}"
+            !texts.iter().any(|t| t.starts_with("DR")),
+            "album grid cards must not paint a DR badge, DR belongs on the detail page; got {texts:?}"
         );
     }
 

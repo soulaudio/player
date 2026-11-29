@@ -3067,6 +3067,38 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
         p.text_secondary,
         move |st| remove_dsp_unit(st, i),
     );
+    // Armed = this card is "selected" for wheel edits (click into it to arm). Shown as
+    // an accent outline + a lit pencil; clicking the pencil toggles it.
+    let armed = crate::dsp_card_armed(s, i);
+    let pencil = {
+        let (pc, tip) = if armed {
+            (
+                p.primary,
+                "Editing this card: scroll a node or value to adjust. Click to stop editing.",
+            )
+        } else {
+            (
+                p.text_secondary.alpha(0.5),
+                "Edit this card: scroll a node or value to adjust. Click a node, a value, or this icon to start.",
+            )
+        };
+        el().key(format!("dsp-edit-{i}"))
+            .role("button")
+            .label(t!("settings.eqEditCard").to_string())
+            .help(tip.to_string())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(space::XXS)
+            .center()
+            .child(icon(&icons::PENCIL, 14.0).color(pc))
+            .on_press(move |st: &mut State| {
+                if crate::dsp_card_armed(st, i) {
+                    crate::disarm_dsp_card(st);
+                } else {
+                    crate::arm_dsp_card(st, i);
+                }
+            })
+    };
     let header = row()
         .w_full()
         .center_y()
@@ -3075,6 +3107,7 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
         .child(chevron)
         .child(label)
         .child(el().grow(1.0))
+        .child(pencil)
         .child(enable)
         .child(remove);
     let mut unit_card = col()
@@ -3082,10 +3115,13 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
         .w_full()
         .gap(space::SM)
         // A bordered inset panel on the page surface, so each unit reads as its own
-        // card within the DSP stage card.
+        // card within the DSP stage card. An armed card gets an accent outline.
         .fill(p.bg)
         .radius(radius::MD)
-        .border_sides([1.0; 4], p.border)
+        .border_sides(
+            if armed { [1.6; 4] } else { [1.0; 4] },
+            if armed { p.primary } else { p.border },
+        )
         .padding(space::MD)
         .child(header);
     if expanded {
@@ -3414,11 +3450,20 @@ fn num_field(
             .cursor(Cursor::ResizeRow)
             .on_double_press(move |st: &mut State| eq_edit_start(st, unit, i, field))
             .on_drag(move |st: &mut State, d: &mut Drag, _tx| match d.phase {
-                Phase::Down => eq_num_drag_start(st, unit, i, field),
+                Phase::Down => {
+                    // Clicking a value arms this card, so its wheel gestures adjust.
+                    crate::arm_dsp_card(st, unit);
+                    eq_num_drag_start(st, unit, i, field);
+                }
                 Phase::Move => eq_num_drag_move(st, d.dy),
                 Phase::Up => eq_num_drag_end(st),
             })
             .on_wheel(move |st: &mut State, ev: WheelEvent, _tx| {
+                // Only an armed card's number boxes take the wheel; otherwise let it
+                // scroll the page, so scrolling past the band table never nudges a value.
+                if !crate::dsp_card_armed(st, unit) {
+                    return false;
+                }
                 // Windows turns Shift+wheel into a HORIZONTAL wheel: the delta then
                 // arrives in `dx` with `dy == 0`, so read whichever axis carries it
                 // (otherwise Shift+scroll, the fine-tune gesture, does nothing).

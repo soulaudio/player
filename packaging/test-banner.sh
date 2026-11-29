@@ -5,6 +5,7 @@
 # environment-overridable, so almost every branch is testable without a pty.
 set -eu
 
+# shellcheck disable=SC1007  # CDPATH= is a deliberate one-shot prefix for cd
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 INSTALL="${HERE}/install.sh"
 fails=0
@@ -60,6 +61,21 @@ snap "wide utf8" 80 C.UTF-8 wide-utf8.txt
 snap "wide ascii" 80 C wide-ascii.txt
 snap "medium" 40 C medium-ascii.txt
 snap "plain" 20 C plain.txt
+
+# Re-run the whole file under other shells when present, to catch bashisms the
+# dev shell tolerates. BANNER_SHELL stops infinite recursion.
+if [ -z "${BANNER_SHELL:-}" ]; then
+	for alt in dash busybox; do
+		if command -v "$alt" >/dev/null 2>&1; then
+			printf '\n== re-running under %s ==\n' "$alt"
+			if [ "$alt" = busybox ]; then
+				BANNER_SHELL=1 busybox sh "$0" || fails=$((fails + 1))
+			else
+				BANNER_SHELL=1 "$alt" "$0" || fails=$((fails + 1))
+			fi
+		fi
+	done
+fi
 
 printf '\n%s\n' "banner tests: $fails failed"
 [ "$fails" -eq 0 ]

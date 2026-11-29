@@ -60,22 +60,28 @@ fn role_rank(role: SideRole) -> u8 {
 }
 
 /// The identity used to recognize a duplicate scan: the core content hash when it was computed
-/// (`content_key != 0`, an exact xxh3-64 of the bytes), else the `(size, (width, height))` pair.
-/// For multi-MB photographic scans the size + recorded dimensions together are an extremely strong
-/// duplicate signal; size alone is not (two different scans can share a byte count), so dims are
-/// always folded in. `None` when neither a hash nor dimensions are known, which is never treated
-/// as a duplicate (an un-hashed AVIF/HEIC with no decoded header is kept as-is, never collapsed).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// (`content_key != 0`, an exact xxh3-64 of the bytes), else the `(size, (width, height),
+/// normalized basename)` tuple. For multi-MB photographic scans the size + recorded dimensions
+/// together are an extremely strong duplicate signal, but NOT strong enough alone to risk silently
+/// erasing a genuinely different low-entropy picture (e.g. a flat-color divider scan) that happens
+/// to share a cover's exact byte size and dims; the normalized basename (see [`normalized_basename`])
+/// corroborates that the two sides are really the same picture (a plain name and its `Disc N - `
+/// prefixed copy normalize to the same basename). `None` when neither a hash nor dimensions are
+/// known, which is never treated as a duplicate (an un-hashed AVIF/HEIC with no decoded header is
+/// kept as-is, never collapsed).
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum DupKey {
     Content(u64),
-    SizeDims(u64, u16, u16),
+    SizeDims(u64, u16, u16, String),
 }
 
 fn dup_key(item: &ScanItem) -> Option<DupKey> {
     if item.content_key != 0 {
         Some(DupKey::Content(item.content_key))
     } else {
-        item.dims.map(|(w, h)| DupKey::SizeDims(item.size, w, h))
+        item.dims.map(|(w, h)| {
+            DupKey::SizeDims(item.size, w, h, normalized_basename(&item.name).to_string())
+        })
     }
 }
 
@@ -85,10 +91,52 @@ fn view_dup_key(v: &SideView) -> Option<DupKey> {
     if v.content_key != 0 {
         Some(DupKey::Content(v.content_key))
     } else if v.width > 0 && v.height > 0 {
-        Some(DupKey::SizeDims(v.size, v.width, v.height))
+        Some(DupKey::SizeDims(
+            v.size,
+            v.width,
+            v.height,
+            normalized_basename(&v.name).to_string(),
+        ))
     } else {
         None
     }
+}
+
+/// Normalizes a side's album-root-relative, `/`-separated `name` to a comparable basename: the
+/// last `/`-segment, with a leading `Disc <digits> - ` token stripped case-insensitively (the
+/// real-world shape `"Disc 1 - cover.jpg"` -> `"cover.jpg"`). Used to corroborate the `(size,
+/// dims)` duplicate fallback, so two different low-entropy scans that happen to share an exact
+/// byte size and decoded dimensions are never merged as the same picture; the genuine duplicate
+/// shape (a plain name and its `Disc N - ` prefixed copy) still normalizes to the same basename.
+/// Total and panic-free: a name with no matching prefix, or no `/`, is returned unchanged.
+fn normalized_basename(name: &str) -> &str {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    strip_disc_prefix(base)
+}
+
+/// Strips a leading `Disc <digits> - ` token from `s` (case-insensitive on the `Disc`/`disc`
+/// letters), else returns `s` unchanged. Byte-index-free (walks `chars()` and slices only at
+/// `char::len_utf8` boundaries), so it never panics on non-ASCII input.
+fn strip_disc_prefix(s: &str) -> &str {
+    let mut consumed = 0usize;
+    let mut chars = s.chars();
+    for expected in "disc ".chars() {
+        match chars.next() {
+            Some(c) if c.to_ascii_lowercase() == expected => consumed += c.len_utf8(),
+            _ => return s,
+        }
+    }
+    let after_literal = &s[consumed..];
+    let digits_len: usize = after_literal
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .map(char::len_utf8)
+        .sum();
+    if digits_len == 0 {
+        return s;
+    }
+    let after_digits = &after_literal[digits_len..];
+    after_digits.strip_prefix(" - ").unwrap_or(s)
 }
 
 /// Whether `a` is a better surviving representative of a duplicate set than `b`: the lower `disc`,
@@ -100,9 +148,12 @@ fn is_better_rep(a: &ScanItem, b: &ScanItem) -> bool {
 
 /// Drop content-duplicate sides in place, keeping one representative per duplicate set (chosen by
 /// [`is_better_rep`]). Two sides collapse only when their [`dup_key`] is equal, so sides with
-/// DIFFERENT non-zero `content_key`s (genuinely distinct content) are never merged, and a side
-/// whose identity cannot be confirmed (no hash, no dims) is always kept. Order-preserving for the
-/// survivors (the caller sorts them afterwards).
+/// DIFFERENT non-zero `content_key`s (genuinely distinct content) are never merged, a side whose
+/// identity cannot be confirmed (no hash, no dims) is always kept, and under the `(size, dims)`
+/// fallback (`content_key == 0`) two sides collapse only when their normalized basenames ALSO
+/// match (folded into `dup_key`'s `SizeDims` variant), so two different same-size/dims scans with
+/// different names are never falsely merged. Order-preserving for the survivors (the caller sorts
+/// them afterwards).
 fn dedup_same_content(items: &mut Vec<ScanItem>) {
     use std::collections::HashMap;
     // The current best surviving index per duplicate key; updated as a better representative is
@@ -181,7 +232,12 @@ pub(crate) fn build_scan_model(
     // of it (e.g. a `Disc 1 - cover.jpg` sitting beside the plain `cover.jpg` the header names) are
     // dropped from the grid: the cover picture is shown once, in the header, and never again in the
     // gallery. Without this, a copy of the cover under a disc prefix would survive the by-index drop
-    // and form a lone bogus "Disc N" group of the album cover.
+    // and form a lone bogus "Disc N" group of the album cover. The equality is `view_dup_key`, whose
+    // `(size, dims)` fallback (`content_key == 0`, the local-scan reality) also requires the two
+    // sides' NORMALIZED BASENAMES to match (see `normalized_basename`): a hash match alone is exact
+    // identity and needs no name corroboration, but a size+dims match alone is not strong enough to
+    // drop a side with ZERO survivors, so a genuinely different low-entropy scan (a flat-color
+    // divider) that happens to share the cover's exact byte size and dims is never erased.
     let cover_key = cover_side
         .and_then(|ci| {
             views
@@ -472,6 +528,120 @@ mod tests {
             "both the header cover and its disc-1 copy are gone; only the booklet remains"
         );
         assert!(!m.multi_disc, "no bogus disc-1 cover group survives");
+    }
+
+    #[test]
+    fn a_scan_sharing_the_covers_size_and_dims_but_a_different_name_is_not_dropped_as_a_cover_copy()
+    {
+        // The header cover is `cover.jpg`; a GENUINELY DIFFERENT scan (`sticker.jpg`, a flat-color
+        // divider in the real-world case) happens to share its exact byte size AND decoded dims
+        // (`content_key == 0`, so the match is pure `(size, dims)`). Dropping it as a cover copy
+        // would erase a real picture with ZERO survivors; the normalized-basename corroboration
+        // means a (size, dims) match alone, with a non-matching name, is not a cover copy.
+        let mut cover = img(3, SideRole::Front, 0, "cover.jpg", 2000, 2000);
+        cover.size = 198_917;
+        let mut sticker = img(0, SideRole::Sticker, 0, "sticker.jpg", 2000, 2000);
+        sticker.size = 198_917; // same size+dims as the cover, but a different picture
+        let m = build_scan_model(&[cover, sticker], album(), Some(3));
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![0],
+            "the sticker survives: a (size,dims) match alone, without a matching name, is not a \
+             cover copy"
+        );
+        assert_eq!(m.items[0].role, SideRole::Sticker);
+    }
+
+    #[test]
+    fn two_distinct_same_size_dims_scans_with_different_names_are_not_merged() {
+        // Same `(size, dims)`, `content_key == 0` (no core hash), but genuinely DIFFERENT pictures
+        // (different basenames, no `Disc N - ` relationship between them): the general dedup's
+        // `(size, dims)` fallback must not merge them away.
+        let mut a = img(0, SideRole::Booklet, 0, "insert-a.jpg", 1800, 1200);
+        a.size = 777_000;
+        let mut b = img(1, SideRole::Booklet, 0, "insert-b.jpg", 1800, 1200);
+        b.size = 777_000; // coincidentally identical size+dims, but a DIFFERENT scan
+        let m = build_scan_model(&[a, b], album(), None);
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![0, 1],
+            "different basenames: never falsely merged despite identical (size, dims)"
+        );
+    }
+
+    #[test]
+    fn a_parenthesized_booklet_name_and_its_disc_prefixed_copy_still_collapse() {
+        // The real duplicate shape, with a parenthesized filename: `booklet (1).jxl` and its
+        // `Disc 1 - ` prefixed copy normalize to the SAME basename (`booklet (1).jxl`), so they
+        // still collapse to one survivor even with the added name corroboration.
+        let mut plain = img(0, SideRole::Booklet, 0, "booklet (1).jxl", 3000, 2000);
+        plain.size = 6_000_000;
+        let mut disc1 = img(
+            1,
+            SideRole::Booklet,
+            1,
+            "Disc 1 - booklet (1).jxl",
+            3000,
+            2000,
+        );
+        disc1.size = 6_000_000; // byte-identical copy, Disc-prefixed name
+        let m = build_scan_model(&[plain, disc1], album(), None);
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![0],
+            "the Disc-prefixed copy normalizes to the same basename and still collapses"
+        );
+        assert!(!m.multi_disc, "the only 'disc 1' was a duplicate file");
+    }
+
+    #[test]
+    fn is_better_rep_ties_break_by_name_length_then_by_index() {
+        // Same disc: a shorter name outranks a longer one, even when the longer-named side has the
+        // lower index (the name-length leg is checked before the index leg).
+        let short_name_higher_index = ScanItem {
+            index: 9,
+            role: SideRole::Front,
+            disc: 0,
+            format: Some(ImageFormat::Jpeg),
+            dims: None,
+            name: "ab.jpg".to_string(),
+            content_key: 0,
+            size: 1,
+            mtime_s: 0,
+        };
+        let long_name_lower_index = ScanItem {
+            index: 1,
+            name: "abcdefgh.jpg".to_string(),
+            ..short_name_higher_index.clone()
+        };
+        assert!(
+            is_better_rep(&short_name_higher_index, &long_name_lower_index),
+            "same disc: the shorter name wins even against a lower index"
+        );
+        assert!(
+            !is_better_rep(&long_name_lower_index, &short_name_higher_index),
+            "the longer name never outranks the shorter one on the same disc"
+        );
+
+        // Same disc AND the same name length: the lower index wins.
+        let lower_index = ScanItem {
+            index: 2,
+            name: "abc.jpg".to_string(),
+            ..short_name_higher_index.clone()
+        };
+        let higher_index = ScanItem {
+            index: 7,
+            name: "xyz.jpg".to_string(), // same length as "abc.jpg"
+            ..short_name_higher_index.clone()
+        };
+        assert!(
+            is_better_rep(&lower_index, &higher_index),
+            "same disc, same name length: the lower index wins"
+        );
+        assert!(
+            !is_better_rep(&higher_index, &lower_index),
+            "the higher index never outranks the lower one once disc and name length tie"
+        );
     }
 
     #[test]

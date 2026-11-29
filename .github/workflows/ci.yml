@@ -215,6 +215,16 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --release bench_queue_op_latency -- --ignored --nocapture
 
+      # Scans de-duplication gate (Resp-D Fix 1): a RELEASE run of the #[ignore]
+      # `bench_scan_grid_dedup`, whose synthetic layer asserts `build_scan_model` collapses a
+      # purely-duplicate "multi-disc" album (byte-identical `Disc 1 - ` copies) to its single-disc
+      # unique set, so a regression that stopped de-duplicating scans fails here. Release-only +
+      # deterministic (the synthetic layer needs no real library; the real-library layer self-skips
+      # when SOUL_MEDIA_BENCH_LIB is absent and only prints before/after counts and fill wall-clock).
+      - name: Scans dedup gate (release)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --release bench_scan_grid_dedup -- --ignored --nocapture
+
       # macOS e2e against the system Now Playing service (what Control Center, the lock
       # screen, media keys and AirPods read/drive): the real app autoplays silent tagged
       # tracks into a BlackHole output; `media-control` asserts metadata + artwork and

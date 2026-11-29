@@ -21981,7 +21981,10 @@ mod tests {
                 "TRACKNUMBER=1",
             ]),
         );
-        // A multi-format, multi-role side set: Front, Obi (JXL), two Booklets, Back.
+        // A multi-format, multi-role side set: Front, Obi (JXL), two Booklets, Back. Each raster
+        // has DISTINCT dimensions so the content-dedup (keyed on `(size, dims)` for a local scan
+        // with no content hash) keeps all five: same-size solid-color JPEGs/PNGs encode to the
+        // same byte length regardless of color, so equal-dimension fixtures would collapse to one.
         test_fixtures::put(
             &root,
             "Album/front.jpg",
@@ -21990,7 +21993,7 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
@@ -22000,7 +22003,7 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/booklet (2).png",
-            &scan_fixture_raster(40, 56, [60, 200, 120], image::ImageFormat::Png),
+            &scan_fixture_raster(42, 58, [60, 200, 120], image::ImageFormat::Png),
         );
         test_fixtures::put(&root, "Album/obi.jxl", include_bytes!("testdata/tiny.jxl"));
         host.set_sources(&[(root.clone(), true)]).expect("scan");
@@ -22319,10 +22322,13 @@ mod tests {
             "Album/booklet.png",
             &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
         );
+        // Distinct dimensions from the 60x60 `front.jpg` cover so the content-aware cover drop (which
+        // removes byte-identical COPIES of the header cover) keeps this genuinely-different Back scan:
+        // a solid-color JPEG of a given size encodes to the same byte length regardless of color.
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         host.set_sources(&[(root.clone(), true)]).expect("scan");
 
@@ -22435,10 +22441,14 @@ mod tests {
             "Album/booklet.png",
             &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
         );
+        // Distinct dimensions from `front.jpg` so the content-dedup (keyed on `(size, dims)` when
+        // the local scan computes no content hash) keeps this a separate scan: a solid-color JPEG
+        // of a given size encodes to the same byte length regardless of color, so two 60x60 JPEGs
+        // would otherwise collapse to one.
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         host.set_sources(&[(root.clone(), true)]).expect("scan");
         let mut s = State::new(host);
@@ -22772,31 +22782,59 @@ mod tests {
             .expect("scan the library");
         let mut s = State::new(host);
 
-        // The richest album: the one whose image-scan model has the most items (the Genshin
-        // Symphony (Live) gallery). Collect the distinct album refs first so each is scanned once.
+        // The album with the most RAW image side files (the Genshin Symphony (Live) gallery, whose
+        // disc-1 scans are byte-identical duplicates of its disc-0 scans). Selecting by the raw
+        // on-disk side count (not the de-duplicated model count) reliably targets that duplicate
+        // album, so the dedup-collapse assertion below has duplicates to collapse. Collect the
+        // distinct album refs first so each is scanned once.
         let mut refs: Vec<soul_player_host::AlbumUidRef> =
             s.library.iter().filter_map(|t| t.album_ref).collect();
         refs.sort_by_key(|a| (a.source_uid, a.album_uid));
         refs.dedup();
+        let raw_image_count = |a: &soul_player_host::AlbumUidRef| {
+            s.host
+                .album_side_views(*a)
+                .iter()
+                .filter(|v| v.kind == soul_player_host::SideKind::Image)
+                .count()
+        };
         let album = refs
             .iter()
             .copied()
             .filter(|a| s.scan_model(a).is_some())
-            .max_by_key(|a| s.scan_model(a).map_or(0, |m| m.items.len()))
+            .max_by_key(raw_image_count)
             .expect("at least one album resolves an image-bearing scan model");
         let model = s.scan_model(&album).expect("the album has image scans");
 
-        // (1) Exactly 71 image scans, role-ordered (Front is the de-facto cover, first),
-        // multi-disc (album-level disc 0 scans plus `Disc 1 - ...` prefixed disc 1 scans). The
-        // album's external Front cover side file is excluded as a duplicate of the album header
-        // (the scans-fix pass), so the count is 71 (was 72); it is a JPEG, so the JXL count is
-        // unchanged (verified on `E:\audio-library`: items=71, item[0]=Front, jxl=68).
+        // (1) The raw gallery lists 71 image side files (the external Front cover is already excluded
+        // as the album-header duplicate). On disk EVERY scan exists twice -- a plain name and a byte-
+        // identical `Disc 1 - ` prefixed copy -- so the host parses the prefixed set as "disc 1" and
+        // trips a FALSE multi-disc of the same pictures. The content de-duplication (Resp-D Fix 1)
+        // collapses each byte-identical pair to its lower-disc representative, and the content-aware
+        // cover drop removes the `Disc 1 - cover.jpg` copy of the header cover too, so the grid shows
+        // each unique scan ONCE, the false second disc is gone, and the model is SINGLE-disc and
+        // ~half the raw count. Role-ordered (Front leads). The raw side count is read from the host to
+        // prove the collapse (verified on `E:\audio-library`: raw=71, unique=35, jxl=34, multi_disc
+        // false).
+        let cover = s.host.album_cover_side_index(album);
+        let raw_images = s
+            .host
+            .album_side_views(album)
+            .iter()
+            .filter(|v| v.kind == soul_player_host::SideKind::Image && Some(v.index) != cover)
+            .count();
+        let unique = model.items.len();
         assert_eq!(
-            model.items.len(),
-            71,
-            "the richest album has 71 side images (68 JPEG XL + 3 JPEG; the external Front cover is \
-             excluded as the album-header duplicate); got {}",
-            model.items.len()
+            raw_images, 71,
+            "the raw gallery lists 71 image side files (pre-dedup); got {raw_images}"
+        );
+        assert_eq!(
+            unique, 35,
+            "content dedup collapses the byte-identical disc-1 duplicates to 35 unique scans; got {unique}"
+        );
+        assert!(
+            unique < raw_images,
+            "the duplicates really collapsed: {unique} unique < {raw_images} raw"
         );
         assert_eq!(
             model.items[0].role,
@@ -22804,15 +22842,16 @@ mod tests {
             "the grid leads with the Front cover"
         );
         assert!(
-            model.multi_disc,
-            "the album is multi-disc (disc-0 album scans + disc-1 `Disc 1 - ...` scans)"
+            !model.multi_disc,
+            "every disc-1 scan (including the cover copy) was a duplicate, so after dedup the album \
+             is single-disc"
         );
         let jxl = model
             .items
             .iter()
             .filter(|i| i.format == Some(soul_player_host::ImageFormat::Jxl))
             .count();
-        assert_eq!(jxl, 68, "68 of the scans are JPEG XL; got {jxl}");
+        assert_eq!(jxl, 34, "34 of the unique scans are JPEG XL; got {jxl}");
 
         // (2) Every scan decodes to a real texture or resolves to a placeholder, no panic. The
         // media pool decodes off the UI thread; schedule every thumb, `settle` until the pool
@@ -22846,8 +22885,8 @@ mod tests {
         let elapsed = t.elapsed();
         assert_eq!(
             decoded + placeholder + errored,
-            71,
-            "every scan resolves to a texture or a placeholder, none panics"
+            unique,
+            "every unique scan resolves to a texture or a placeholder, none panics"
         );
         assert_eq!(errored, 0, "no scan decodes to a texture error");
 
@@ -22879,11 +22918,11 @@ mod tests {
         );
 
         eprintln!(
-            "PASS real_library_scans_v1: richest album has {} scans ({jxl} JXL + {} other), \
-             decoded {decoded} / {placeholder} placeholder, multi_disc={}; library byte-for-byte \
-             unchanged ({} files scanned); thumb decode wall {elapsed:?}",
-            model.items.len(),
-            model.items.len() - jxl,
+            "PASS real_library_scans_v1: richest album {raw_images} raw scans -> {unique} unique \
+             after dedup ({jxl} JXL + {} other), decoded {decoded} / {placeholder} placeholder, \
+             multi_disc={}; library byte-for-byte unchanged ({} files scanned); thumb decode wall \
+             {elapsed:?}",
+            unique - jxl,
             model.multi_disc,
             before.len(),
         );
@@ -22975,10 +23014,14 @@ mod tests {
             "Album/front.jpg",
             &scan_fixture_raster(60, 60, [180, 120, 60], image::ImageFormat::Jpeg),
         );
+        // Each disc's scans carry DISTINCT dimensions so the content-dedup keeps them: this is a
+        // GENUINE multi-disc album (different pictures per disc), not the duplicate-file case the
+        // dedup collapses, and equal-size solid-color rasters would otherwise alias on `(size,
+        // dims)` (a local scan computes no content hash).
         test_fixtures::put(
             &root,
             "Album/Disc 1 - front.jpg",
-            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [200, 60, 60], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
@@ -22988,12 +23031,12 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/Disc 2 - front.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(64, 64, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
             "Album/Disc 2 - back.jpg",
-            &scan_fixture_raster(60, 60, [200, 200, 60], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(66, 66, [200, 200, 60], image::ImageFormat::Jpeg),
         );
         host.set_sources(&[(root.clone(), true)]).expect("scan");
 
@@ -23157,13 +23200,16 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
-        for i in 1..=10 {
+        // Each booklet gets a DISTINCT height so the content-dedup keeps all ten: byte-identical
+        // PNGs (same dims + color) collapse to one, which would leave too few cells to reflow. The
+        // small height spread does not change the fixed grid column width, only each cell's aspect.
+        for i in 1..=10u32 {
             test_fixtures::put(
                 &root,
                 &format!("Album/booklet ({i}).png"),
-                &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+                &scan_fixture_raster(40, 56 + i, [60, 200, 60], image::ImageFormat::Png),
             );
         }
         host.set_sources(&[(root.clone(), true)]).expect("scan");

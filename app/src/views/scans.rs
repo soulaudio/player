@@ -110,16 +110,18 @@ fn cell(
     }
     let host = s.host.clone();
     let app = s.app_handle.clone();
-    let image = s
-        .media
-        .scan_image(
-            item,
-            model.album,
-            &host,
-            app,
-            DisplaySize { px: CELL, scale },
-        )
-        .full;
+    let frame = s.media.scan_image(
+        item,
+        model.album,
+        &host,
+        app,
+        DisplaySize { px: CELL, scale },
+    );
+    let image = frame.full;
+    // The ThumbHash placeholder (a tiny blurred preview) the media slice already returned; drawn
+    // while the sharp thumb is still decoding so a revisit fills instantly instead of flashing a
+    // muted box. Reading the already-returned frame does no I/O or decode (the arch boundary).
+    let placeholder = frame.placeholder;
     let album = model.album;
     let label = t!(role_key(item.role)).to_string();
     let base = el()
@@ -142,8 +144,13 @@ fn cell(
         CellKind::Broken => base
             .center()
             .child(icon(&icons::IMAGE_OFF, (cell_w * 0.35).round()).color(p.text_secondary)),
-        // Decoding: the muted box is the placeholder (no child).
-        CellKind::Decoding => base,
+        // Decoding: paint the blurred ThumbHash placeholder when one is cached (a revisit, where
+        // the disk sidecar already produced it) so the cell fills instantly and refines to the
+        // sharp thumb; fall back to the muted box when no placeholder exists yet.
+        CellKind::Decoding => match placeholder {
+            Some(ph) => base.pixels_fit(ph.pixels(), SurfaceFit::Fit),
+            None => base,
+        },
     }
 }
 

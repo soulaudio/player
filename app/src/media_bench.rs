@@ -558,3 +558,187 @@ fn bench_scan_disk_hit() {
     );
     let _ = std::fs::remove_dir_all(&disk_root);
 }
+
+/// The scans de-duplication win (Resp-D Fix 1), measured two ways:
+///   * a SYNTHETIC Genshin-shaped duplicate album that ALWAYS runs: `N` unique scans each also
+///     present as a byte-identical `Disc 1 - ` copy (the plain name parsed as disc 0, the prefixed
+///     copy as disc 1), with no content hash and matching `(size, dims)` -- the real-library shape.
+///     `build_scan_model` must collapse it to `N` single-disc survivors; that invariant is asserted
+///     RELEASE-gated (a debug build just prints, mirroring `bench_nav_first_paint`); and
+///   * a REAL-library layer (self-skips when `SOUL_MEDIA_BENCH_LIB` is absent): the richest album's
+///     raw image-scan count vs its unique count after dedup, `multi_disc` before/after, and the cold
+///     scan-grid "all thumbs ready" wall-clock for the RAW set (decodes the duplicates too) vs the
+///     DEDUPED set, on the decode pool. The per-scan cold JXL decode is unchanged (jxl-oxide 0.12.6
+///     exposes no reduced-resolution decode; see `bench_scan_disk_hit` for the per-scan number), so
+///     the grid-fill win is entirely the duplicate decodes the dedup removes (~2x for this album).
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_scan_grid_dedup() {
+    use soul_player_host::{AlbumUidRef, ImageFormat, PlayerHandle, SideKind, SideRole, SideView};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // ---- Synthetic layer: a purely-duplicate "multi-disc" album (always runs) ------------------
+    const N: u32 = 35;
+    let mk = |index: u32, disc: u8, name: String, w: u16, h: u16, size: u64| SideView {
+        index,
+        kind: SideKind::Image,
+        role: SideRole::Booklet,
+        disc,
+        format: Some(ImageFormat::Jxl),
+        width: w,
+        height: h,
+        name,
+        content_key: 0, // a local scan computes none; dedup falls back to (size, dims)
+        size,
+        mtime_s: 0,
+    };
+    let mut views: Vec<SideView> = Vec::new();
+    for k in 0..N {
+        // Distinct dims + size per UNIQUE scan (distinct pictures never alias); the `Disc 1 - `
+        // copy is byte-identical to its plain sibling (same size + dims), so it collapses.
+        let (w, h) = (4000 + u16::try_from(k).unwrap(), 2700);
+        let size = 5_000_000 + u64::from(k);
+        views.push(mk(2 * k, 0, format!("booklet ({k}).jxl"), w, h, size));
+        views.push(mk(
+            2 * k + 1,
+            1,
+            format!("Disc 1 - booklet ({k}).jxl"),
+            w,
+            h,
+            size,
+        ));
+    }
+    let album = AlbumUidRef {
+        source_uid: 1,
+        album_uid: 1,
+    };
+    let model = crate::scans::build_scan_model(&views, album, None);
+    let raw = views.len();
+    let unique = model.items.len();
+    println!(
+        "[bench] synthetic dedup: {raw} raw sides -> {unique} unique, multi_disc {}",
+        model.multi_disc
+    );
+    if cfg!(debug_assertions) {
+        if unique != N as usize || model.multi_disc {
+            println!(
+                "    (debug build: got {unique} unique / multi_disc {}, expected {N} / false; run --release to gate)",
+                model.multi_disc
+            );
+        }
+    } else {
+        assert_eq!(
+            unique, N as usize,
+            "every byte-identical duplicate collapses to one representative"
+        );
+        assert!(
+            !model.multi_disc,
+            "an album whose only second disc was duplicate files is single-disc"
+        );
+    }
+
+    // ---- Real-library layer (self-skips when the library is absent) ----------------------------
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let _g = crate::config::use_test_config_dir();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(root.clone(), true)])
+        .expect("scan the library");
+    let s = crate::State::new(host);
+    let mut refs: Vec<AlbumUidRef> = s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let raw_image_count = |a: &AlbumUidRef| {
+        s.host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == SideKind::Image)
+            .count()
+    };
+    let Some(album) = refs.iter().copied().max_by_key(raw_image_count) else {
+        println!("[bench] no album with image sides; skipping real dedup");
+        return;
+    };
+    let views = s.host.album_side_views(album);
+    let cover = s.host.album_cover_side_index(album);
+    // Raw image sides shown in the grid today (every image side minus the header cover file).
+    let raw_sides: Vec<(u32, Option<ImageFormat>)> = views
+        .iter()
+        .filter(|v| v.kind == SideKind::Image && Some(v.index) != cover)
+        .map(|v| (v.index, v.format))
+        .collect();
+    let model = crate::scans::build_scan_model(&views, album, cover);
+    let unique_sides: Vec<(u32, Option<ImageFormat>)> =
+        model.items.iter().map(|i| (i.index, i.format)).collect();
+    let raw = raw_sides.len();
+    let unique = unique_sides.len();
+    println!(
+        "[bench] REAL scan dedup: richest album {raw} grid scans -> {unique} unique ({} duplicates collapsed), multi_disc {}",
+        raw.saturating_sub(unique),
+        model.multi_disc
+    );
+
+    // Cold scan-grid fill: decode each side at the 256px grid thumb tier on a worker pool (full JXL
+    // decode + downscale, the fallback path), read-only. The dups decode identically, so the RAW
+    // set is the "before" wall-clock and the deduped set the "after".
+    const THUMB_PX: u32 = 256;
+    let workers = crate::media::pool::pool_size();
+    let fill = |sides: &[(u32, Option<ImageFormat>)]| -> std::time::Duration {
+        let next = AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                let host = s.host.clone();
+                let next = &next;
+                sc.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= sides.len() {
+                            break;
+                        }
+                        let (index, format) = sides[i];
+                        let Ok(side) = host.side_bytes(album, index) else {
+                            continue;
+                        };
+                        if side.bytes.len() as u64 > crate::media::decode::MAX_DECODE_BYTES {
+                            continue;
+                        }
+                        match crate::media::decode::decode_kind(format) {
+                            crate::media::decode::Decode::Jxl => {
+                                if let Ok((w, h, rgba)) =
+                                    crate::media::decode::decode_jxl_rgba(&side.bytes)
+                                {
+                                    let _ = std::hint::black_box(
+                                        crate::media::decode::downscale_rgba(w, h, rgba, THUMB_PX),
+                                    );
+                                }
+                            }
+                            crate::media::decode::Decode::ImageCrate => {
+                                let _ =
+                                    std::hint::black_box(crate::media::decode::decode_any_rgba(
+                                        &side.bytes,
+                                        &side.mime,
+                                        THUMB_PX,
+                                    ));
+                            }
+                            crate::media::decode::Decode::Broken => {}
+                        }
+                    }
+                });
+            }
+        });
+        t.elapsed()
+    };
+    let raw_fill = fill(&raw_sides);
+    let deduped_fill = fill(&unique_sides);
+    let speedup = raw_fill.as_secs_f64() / deduped_fill.as_secs_f64().max(f64::MIN_POSITIVE);
+    println!(
+        "[bench] cold scan-grid fill ({workers} workers): RAW {raw} scans {raw_fill:?} -> DEDUPED {unique} scans {deduped_fill:?} ({speedup:.2}x faster)"
+    );
+    println!(
+        "[bench] scan-grid HEADLINE: content dedup shows each scan once ({raw} -> {unique}) and the \
+         cold grid decodes only the unique scans; the per-scan cold JXL decode is unchanged \
+         (jxl-oxide 0.12.6 has no reduced-resolution decode)."
+    );
+}

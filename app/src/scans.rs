@@ -59,6 +59,82 @@ fn role_rank(role: SideRole) -> u8 {
     }
 }
 
+/// The identity used to recognize a duplicate scan: the core content hash when it was computed
+/// (`content_key != 0`, an exact xxh3-64 of the bytes), else the `(size, (width, height))` pair.
+/// For multi-MB photographic scans the size + recorded dimensions together are an extremely strong
+/// duplicate signal; size alone is not (two different scans can share a byte count), so dims are
+/// always folded in. `None` when neither a hash nor dimensions are known, which is never treated
+/// as a duplicate (an un-hashed AVIF/HEIC with no decoded header is kept as-is, never collapsed).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DupKey {
+    Content(u64),
+    SizeDims(u64, u16, u16),
+}
+
+fn dup_key(item: &ScanItem) -> Option<DupKey> {
+    if item.content_key != 0 {
+        Some(DupKey::Content(item.content_key))
+    } else {
+        item.dims.map(|(w, h)| DupKey::SizeDims(item.size, w, h))
+    }
+}
+
+/// [`dup_key`] computed straight from a raw [`SideView`] (used to recognize copies of the header
+/// cover before it is filtered out). `0x0` dims are treated as unknown, exactly like [`dup_key`].
+fn view_dup_key(v: &SideView) -> Option<DupKey> {
+    if v.content_key != 0 {
+        Some(DupKey::Content(v.content_key))
+    } else if v.width > 0 && v.height > 0 {
+        Some(DupKey::SizeDims(v.size, v.width, v.height))
+    } else {
+        None
+    }
+}
+
+/// Whether `a` is a better surviving representative of a duplicate set than `b`: the lower `disc`,
+/// then the shorter `name`, then the lower `index`. So the plain disc-0 `front.jpg` outranks its
+/// `Disc 1 - front.jpg` copy (lower disc), and among same-disc copies the shorter/earlier name.
+fn is_better_rep(a: &ScanItem, b: &ScanItem) -> bool {
+    (a.disc, a.name.len(), a.index) < (b.disc, b.name.len(), b.index)
+}
+
+/// Drop content-duplicate sides in place, keeping one representative per duplicate set (chosen by
+/// [`is_better_rep`]). Two sides collapse only when their [`dup_key`] is equal, so sides with
+/// DIFFERENT non-zero `content_key`s (genuinely distinct content) are never merged, and a side
+/// whose identity cannot be confirmed (no hash, no dims) is always kept. Order-preserving for the
+/// survivors (the caller sorts them afterwards).
+fn dedup_same_content(items: &mut Vec<ScanItem>) {
+    use std::collections::HashMap;
+    // The current best surviving index per duplicate key; updated as a better representative is
+    // found so a third copy always compares against the winner so far.
+    let mut rep: HashMap<DupKey, usize> = HashMap::new();
+    let mut keep = vec![true; items.len()];
+    for i in 0..items.len() {
+        let Some(key) = dup_key(&items[i]) else {
+            continue; // identity unconfirmable: never a duplicate
+        };
+        match rep.get(&key).copied() {
+            None => {
+                rep.insert(key, i);
+            }
+            Some(j) => {
+                if is_better_rep(&items[i], &items[j]) {
+                    keep[j] = false;
+                    rep.insert(key, i);
+                } else {
+                    keep[i] = false;
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    items.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+}
+
 /// Natural compare so `booklet (2)` < `booklet (10)`.
 fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut ca, mut cb) = (a.chars().peekable(), b.chars().peekable());
@@ -101,10 +177,24 @@ pub(crate) fn build_scan_model(
     album: AlbumUidRef,
     cover_side: Option<u32>,
 ) -> ScanModel {
+    // The album header already shows the cover, so the cover side file AND any byte-identical COPY
+    // of it (e.g. a `Disc 1 - cover.jpg` sitting beside the plain `cover.jpg` the header names) are
+    // dropped from the grid: the cover picture is shown once, in the header, and never again in the
+    // gallery. Without this, a copy of the cover under a disc prefix would survive the by-index drop
+    // and form a lone bogus "Disc N" group of the album cover.
+    let cover_key = cover_side
+        .and_then(|ci| {
+            views
+                .iter()
+                .find(|v| v.index == ci && v.kind == SideKind::Image)
+        })
+        .and_then(view_dup_key);
     let mut items: Vec<ScanItem> = views
         .iter()
         .filter(|v| v.kind == SideKind::Image)
-        .filter(|v| Some(v.index) != cover_side)
+        .filter(|v| {
+            Some(v.index) != cover_side && (cover_key.is_none() || view_dup_key(v) != cover_key)
+        })
         .map(|v| ScanItem {
             index: v.index,
             role: v.role,
@@ -117,6 +207,13 @@ pub(crate) fn build_scan_model(
             mtime_s: v.mtime_s,
         })
         .collect();
+    // Collapse sides that are the SAME picture before sorting, so a scan physically present more
+    // than once (a library with byte-identical `front.jpg` and `Disc 1 - front.jpg` copies) is
+    // shown once and decoded once, and an album whose only "second disc" was duplicate files
+    // collapses back to a single flat grid. The surviving `items` are what `multi_disc` is then
+    // recomputed from, and what the viewer pages. Runs on the RAW side set that `side_set_digest`
+    // already summarized, so the change-detector digest is unaffected.
+    dedup_same_content(&mut items);
     items.sort_by(|a, b| {
         role_rank(a.role)
             .cmp(&role_rank(b.role))
@@ -205,6 +302,9 @@ mod tests {
     use super::*;
     use soul_player_host::{ImageFormat, SideKind, SideRole, SideView};
 
+    // Distinct `size` per index so two genuinely-distinct fixtures never alias on the content
+    // dedup's `(size, dims)` fallback (`content_key` stays 0, the local-scan reality): a test that
+    // WANTS a duplicate sets a matching `size`/`content_key` explicitly (see the dedup tests).
     fn img(index: u32, role: SideRole, disc: u8, name: &str, w: u16, h: u16) -> SideView {
         SideView {
             index,
@@ -216,7 +316,7 @@ mod tests {
             height: h,
             name: name.to_string(),
             content_key: 0,
-            size: 100,
+            size: 100 + u64::from(index),
             mtime_s: 0,
         }
     }
@@ -306,6 +406,117 @@ mod tests {
         assert_eq!(
             groups.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
             vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn same_content_key_across_discs_collapses_to_the_lower_disc_and_is_single_disc() {
+        // The same picture carries the SAME non-zero content hash under two different disc
+        // attributions (a byte-identical file listed plain and under a `Disc 1 - ` prefix). It
+        // collapses to ONE survivor, the lower-disc copy, and with no genuine second disc left the
+        // album is single-disc.
+        let mut plain = img(0, SideRole::Front, 0, "front.jpg", 4000, 3000);
+        plain.content_key = 0xFEED_BEEF;
+        let mut disc1 = img(1, SideRole::Front, 1, "Disc 1 - front.jpg", 4000, 3000);
+        disc1.content_key = 0xFEED_BEEF; // identical bytes -> identical hash
+        let m = build_scan_model(&[plain, disc1], album(), None);
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![0],
+            "the duplicate collapses to the lower-disc (plain) representative"
+        );
+        assert_eq!(m.items[0].disc, 0, "the surviving copy is the disc-0 one");
+        assert!(
+            !m.multi_disc,
+            "with the duplicate second disc gone the album is single-disc"
+        );
+    }
+
+    #[test]
+    fn zero_content_key_duplicates_collapse_on_size_and_dims() {
+        // The real-library shape: a local scan carries NO content hash (`content_key == 0`), so the
+        // duplicate is recognized by identical `(size, dims)`. A disc-0 `front.jpg` and a disc-1
+        // `Disc 1 - front.jpg` of the same byte size and dimensions collapse to the disc-0 one.
+        let mut plain = img(0, SideRole::Front, 0, "front.jpg", 4072, 2716);
+        plain.size = 5_123_456;
+        let mut disc1 = img(1, SideRole::Front, 1, "Disc 1 - front.jpg", 4072, 2716);
+        disc1.size = 5_123_456; // byte-identical copy
+        // A genuinely different booklet (different size) must survive alongside the collapse.
+        let mut booklet = img(2, SideRole::Booklet, 0, "booklet (1).jxl", 4072, 2716);
+        booklet.size = 6_000_000;
+        let m = build_scan_model(&[plain, disc1, booklet], album(), None);
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![0, 2],
+            "the duplicate front collapses to disc 0; the distinct booklet is kept"
+        );
+        assert!(!m.multi_disc, "the only 'disc 1' was a duplicate file");
+    }
+
+    #[test]
+    fn a_copy_of_the_header_cover_is_dropped_so_it_is_not_shown_in_a_bogus_disc_group() {
+        // The header cover is `cover.jpg` (disc 0); a byte-identical `Disc 1 - cover.jpg` (disc 1,
+        // same size + dims, no content hash) sits beside it. Dropping only the cover BY INDEX would
+        // leave the disc-1 copy to form a lone bogus "Disc 1" group of the album cover; the content-
+        // aware drop removes it too, so the gallery shows neither and stays single-disc.
+        let mut cover = img(3, SideRole::Front, 0, "cover.jpg", 2000, 2000);
+        cover.size = 198_917;
+        let mut disc1_cover = img(4, SideRole::Front, 1, "Disc 1 - cover.jpg", 2000, 2000);
+        disc1_cover.size = 198_917; // byte-identical copy of the header cover
+        let mut booklet = img(0, SideRole::Booklet, 0, "booklet.jxl", 3000, 2000);
+        booklet.size = 500_000;
+        let m = build_scan_model(&[cover, disc1_cover, booklet], album(), Some(3));
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![0],
+            "both the header cover and its disc-1 copy are gone; only the booklet remains"
+        );
+        assert!(!m.multi_disc, "no bogus disc-1 cover group survives");
+    }
+
+    #[test]
+    fn a_genuine_multi_disc_album_with_distinct_content_is_not_collapsed() {
+        // A GENUINE multi-disc album: a disc-1 front and a disc-2 front of the SAME role and dims
+        // but DIFFERENT content (distinct non-zero hashes). They must BOTH survive, and the album
+        // stays multi-disc: a different-content pair is never a duplicate.
+        let mut d1 = img(0, SideRole::Front, 1, "Disc 1 - front.jpg", 3000, 3000);
+        d1.content_key = 0xAAAA_0001;
+        let mut d2 = img(1, SideRole::Front, 2, "Disc 2 - front.jpg", 3000, 3000);
+        d2.content_key = 0xBBBB_0002; // different bytes -> different hash
+        let m = build_scan_model(&[d1, d2], album(), None);
+        assert_eq!(
+            m.items.len(),
+            2,
+            "distinct-content discs are never collapsed"
+        );
+        assert!(m.multi_disc, "two genuine discs remain multi-disc");
+        let groups = group_by_disc(&m);
+        assert_eq!(
+            groups.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn an_unconfirmable_side_without_a_hash_or_dims_is_never_collapsed() {
+        // Two AVIF sides with no computed hash AND no decoded dimensions (0x0 -> dims None) share a
+        // byte size by coincidence; with no way to confirm they are the same picture, both are kept
+        // (the dedup refuses to guess on size alone).
+        let a = SideView {
+            format: Some(ImageFormat::Avif),
+            size: 2048,
+            ..img(0, SideRole::Front, 0, "a.avif", 0, 0)
+        };
+        let b = SideView {
+            format: Some(ImageFormat::Avif),
+            size: 2048,
+            ..img(1, SideRole::Back, 0, "b.avif", 0, 0)
+        };
+        let m = build_scan_model(&[a, b], album(), None);
+        assert_eq!(
+            m.items.len(),
+            2,
+            "unknown-dims, unhashed sides are not collapsed on size alone"
         );
     }
 

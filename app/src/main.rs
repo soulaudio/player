@@ -16286,6 +16286,37 @@ mod tests {
         );
     }
 
+    /// The genre hero shows a generated cover (seeded from the genre name), not the old
+    /// muted music-note icon tile. The generated cover fills the full `DETAIL_COVER`
+    /// square (176); the icon tile was a smaller 120 box, so the drawn width distinguishes
+    /// the two without peeking at pixels.
+    #[test]
+    fn the_genre_hero_shows_a_generated_cover_not_an_icon_tile() {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.library = vec![genre_track(1, "Rock"), genre_track(2, "Rock")];
+        s.route = Route::Genre;
+        s.open_genre = Some("Rock".into());
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        let (rect, _) = rt
+            .presented("genre-cover")
+            .expect("the genre hero renders a cover");
+        assert!(
+            rect[2] > 150.0,
+            "the genre hero shows the full-size generated cover (176), not the 120 icon tile (drawn width {})",
+            rect[2]
+        );
+    }
+
     #[test]
     fn genre_in_page_search_filters_the_track_list() {
         let mut s = State::new(PlayerHandle::recording());

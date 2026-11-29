@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, row, text};
-use soul_player_host::TrackView;
+use soul_player_host::{TrackView, generated_cover};
 
 use crate::State;
 use crate::theme::Palette;
@@ -246,12 +246,17 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         fmt_total_dur(total)
     );
 
+    // A deterministic generated cover seeded from the genre name (the same seed-art the
+    // art-less album / artist covers use), replacing the old muted music-note tile. A
+    // genre is a computed grouping, so its art is always derived, never user-settable
+    // (hence no artwork target below).
+    let seed = generated_cover::artist_seed(&genre.name).unwrap_or(0);
     let hero = detail_hero(
         s,
         p,
         scale,
         "genre",
-        HeroArt::Icon(&icons::MUSIC),
+        HeroArt::Generated { seed },
         t!("genre.eyebrow").to_uppercase(),
         genre.name.clone(),
         genre.remote_source.clone(),
@@ -259,7 +264,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         meta,
         Some(&icons::CLOCK),
         detail_actions("genre-play-all", genre.ids.clone(), p),
-        None, // genres have no editable artwork (icon tile)
+        None, // genres have no editable artwork (derived cover)
     );
 
     let q = s.genre_search.text.to_lowercase();

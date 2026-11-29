@@ -257,7 +257,7 @@ impl ArtCache {
     }
 
     /// The generated cover for `seed` (rendered once, then memoized and shared).
-    fn generated_image(&self, seed: u64, scale: f32) -> Option<Image> {
+    pub(crate) fn generated_image(&self, seed: u64, scale: f32) -> Option<Image> {
         if let Some(image) = self.generated.borrow().get(&seed) {
             return Some(image.clone());
         }
@@ -367,7 +367,7 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
 }
 
 /// An element showing `image` (or the placeholder if it failed).
-fn image_el(image: Option<Image>, size: f32, corner: f32, p: &Palette) -> El {
+pub(crate) fn image_el(image: Option<Image>, size: f32, corner: f32, p: &Palette) -> El {
     match image {
         Some(image) if image.error().is_none() => el()
             .key("cover")

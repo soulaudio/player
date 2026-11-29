@@ -1430,6 +1430,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "soul-audio-library"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "embedded-io-adapters",
+ "soul-audio-catalog",
+ "soul-audio-import",
+ "soul-audio-multicatalog",
+ "soul-audio-playlist",
+ "soul-audio-repository",
+]
+
+[[package]]
 name = "soul-audio-loudness"
 version = "0.1.0"
 
@@ -1494,6 +1507,7 @@ dependencies = [
  "soul-audio-engine",
  "soul-audio-import",
  "soul-audio-index",
+ "soul-audio-library",
  "soul-audio-loudness",
  "soul-audio-multicatalog",
  "soul-audio-playlist",

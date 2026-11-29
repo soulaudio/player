@@ -562,7 +562,8 @@ impl Library {
     /// symlink cycles terminate, only an unreadable root errors) is the
     /// importer's. Errors if any root fails to scan.
     pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
-        let mut members: Vec<Box<dyn Catalog + Send>> = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
         let mut counts = Vec::with_capacity(roots.len());
         let mut source_uids = Vec::with_capacity(roots.len());
         for root in roots {
@@ -607,7 +608,8 @@ impl Library {
         loudness: &HashMap<u64, TrackLoudness>,
     ) -> anyhow::Result<IncrementalBuild> {
         let max_threads = max_threads.max(1);
-        let mut members: Vec<Box<dyn Catalog + Send>> = Vec::with_capacity(roots.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(roots.len());
         let mut counts = Vec::with_capacity(roots.len());
         let mut source_uids = Vec::with_capacity(roots.len());
         let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
@@ -707,7 +709,8 @@ impl Library {
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
         debug_assert_eq!(roots.len(), bytes.len(), "one baked index per root");
-        let mut members: Vec<Box<dyn Catalog + Send>> = Vec::with_capacity(bytes.len());
+        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
+            Vec::with_capacity(bytes.len());
         let mut counts = Vec::with_capacity(bytes.len());
         let mut source_uids = Vec::with_capacity(bytes.len());
         for b in bytes {

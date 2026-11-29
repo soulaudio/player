@@ -98,6 +98,74 @@ fn dr_cell(t: &TrackView, p: &Palette) -> El {
         .w(44.0)
 }
 
+/// The per-track context menu, shared by the row's right-click and the ⋯ "more"
+/// button so BOTH triggers show exactly the same actions (as Spotify's row does:
+/// one menu, several ways to open it). "Go to artist" / "Go to album" appear only
+/// when the track carries that metadata. "Add to playlist" is a native menu ITEM
+/// opening the themed `views::add_to_playlist` overlay (not a `PopupMenu::picker`,
+/// which the arch test bans only for selection dropdowns).
+fn track_menu(has_artist: bool, has_album: bool) -> PopupMenu {
+    let mut m = PopupMenu::new()
+        .item(PopupItem::new("play", t!("player.play").to_string()))
+        .item(PopupItem::new(
+            "play-next",
+            t!("library.playNext").to_string(),
+        ))
+        .item(PopupItem::new(
+            "enqueue",
+            t!("library.addToQueue").to_string(),
+        ));
+    if has_artist {
+        m = m.item(PopupItem::new(
+            "go-to-artist",
+            t!("track.goToArtist").to_string(),
+        ));
+    }
+    if has_album {
+        m = m.item(PopupItem::new(
+            "go-to-album",
+            t!("track.goToAlbum").to_string(),
+        ));
+    }
+    m.item(PopupItem::new(
+        "add-to-playlist",
+        t!("playlists.addTo").to_string(),
+    ))
+}
+
+/// The pick handler shared by the row's right-click and the ⋯ button: dispatches the
+/// chosen [`track_menu`] item. `play_ids`/`start` drive Play (the visible context);
+/// `tid` the single-track actions; `artist`/`album` the navigation items. `FnOnce`
+/// since each opened menu resolves once; the callers clone the captured data per open.
+fn track_pick(
+    tid: u32,
+    play_ids: Vec<u32>,
+    start: u32,
+    artist: Option<String>,
+    album: Option<crate::AlbumRef>,
+) -> impl FnOnce(&mut State, Option<&str>, &mut Tx) {
+    move |st: &mut State, picked, _tx: &mut Tx| match picked {
+        Some("play") => st.host.send(Command::PlayContext {
+            ids: play_ids,
+            start,
+        }),
+        Some("play-next") => st.host.send(Command::PlayNext(tid)),
+        Some("enqueue") => st.host.send(Command::Enqueue(tid)),
+        Some("go-to-artist") => {
+            if let Some(a) = artist {
+                crate::navigate_to(st, crate::Route::Artist, None, Some(a), None, None);
+            }
+        }
+        Some("go-to-album") => {
+            if let Some(a) = album {
+                crate::navigate_to(st, crate::Route::Album, Some(a), None, None, None);
+            }
+        }
+        Some("add-to-playlist") => crate::open_add_to_playlist(st, tid),
+        _ => {}
+    }
+}
+
 /// One track row. `ids` is the id list of the *currently visible* (possibly
 /// filtered) tracks, so playing starts a context over exactly what's on screen;
 /// `index` is the row's position within it.
@@ -115,7 +183,21 @@ pub(crate) fn track_row(
     let ids = ids.to_vec();
     let start = index as u32;
     let tid = t.id; // Copy out of the borrow so the button/menu closures can own it.
-    let menu_ids = ids.clone(); // the context menu's "Play" needs its own copy.
+    // The context menu is opened from two places (row right-click + the ⋯ button),
+    // each an `Fn` that may fire repeatedly, so each gets its OWN owned copy of the
+    // play context and navigation targets to clone from per open.
+    let menu_ids = ids.clone();
+    let more_ids = ids.clone();
+    let artist_nav = t.artist.as_deref().map(str::to_string);
+    let album_nav = t.album.as_deref().map(|n| crate::AlbumRef {
+        key: t.album_key,
+        name: n.to_string(),
+    });
+    let has_artist = artist_nav.is_some();
+    let has_album = album_nav.is_some();
+    let more_artist = artist_nav.clone();
+    let more_album = album_nav.clone();
+    let more_anchor = format!("track-more-{tid}");
     let artist = t.artist.as_deref().unwrap_or_default().to_string();
     // Accessible name for the whole row (keyboard focus / screen readers).
     let row_label = {
@@ -185,6 +267,9 @@ pub(crate) fn track_row(
         .role("button")
         .label(row_label)
         .focusable(true)
+        // Track hover (and keyboard focus landing inside) so the trailing ⋯ button
+        // fades in, the way Spotify reveals its row "more" affordance on hover.
+        .hover_group_focus()
         .gap(space::MD)
         .center_y()
         .px(space::MD)
@@ -279,58 +364,53 @@ pub(crate) fn track_row(
         }
     }
     r
-        // Add-to-queue (`+`): appends the track to the override queue, which
-        // shows up in the "Up Next" sidebar. Nested in the clickable row, but
-        // Rune hit-tests to the innermost target, so pressing it enqueues
-        // without also starting playback.
+        // The Spotify-style "more" (⋯) button: the single affordance replacing the
+        // old inline `+`. It is transparent at rest (`group_opacity`) and fades in
+        // while the row is hovered or keyboard-focused (the row is a
+        // `hover_group_focus`), then opens the SAME context menu as a right-click,
+        // anchored to drop from the button. Nested in the clickable row, but Rune
+        // hit-tests to the innermost target, so pressing it opens the menu without
+        // also starting playback. Kept `focusable` so Tab reaches it (arriving
+        // reveals it), with its label for assistive tech.
         .child(
-            el().key(format!("enqueue-{}", t.id))
+            el().key(format!("track-more-{}", t.id))
                 .role("button")
-                .label(t!("library.addToQueue").to_string())
+                .label(t!("track.moreOptions").to_string())
                 .focusable(true)
+                .group_opacity(0.0, 1.0)
                 .padding(space::SNUG)
                 .radius(radius::SM)
-                .fill(p.muted)
                 .cursor(Cursor::Pointer)
                 .hover(p.fg.alpha(fx::HOVER))
                 .press(p.fg.alpha(fx::PRESS))
-                .child(icon(&icons::PLUS, 14.0).color(p.text_secondary))
-                .on_press(move |st: &mut State| st.host.send(Command::Enqueue(tid))),
+                .child(icon(&icons::MORE_HORIZONTAL, 16.0).color(p.text_secondary))
+                .on_press_tx(move |_st: &mut State, tx: &mut Tx| {
+                    tx.popup_menu(
+                        track_menu(has_artist, has_album),
+                        more_anchor.clone(),
+                        track_pick(
+                            tid,
+                            more_ids.clone(),
+                            start,
+                            more_artist.clone(),
+                            more_album.clone(),
+                        ),
+                    );
+                }),
         )
-        // Right-click: a context menu with the fuller per-track actions (Play,
-        // Play next, Add to queue, Add to playlist). Anchored at the click
-        // point. "Add to playlist" is a native menu ITEM opening the themed
-        // `views::add_to_playlist` overlay (not a `PopupMenu::picker`, which the
-        // arch test bans only for selection dropdowns). Where popup menus aren't
-        // supported, the inline + button remains the add-to-queue fallback.
+        // Right-click anywhere on the row opens the same menu, anchored at the click
+        // point. One menu, two triggers (see [`track_menu`]).
         .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-            let play_ids = menu_ids.clone();
             tx.popup_menu(
-                PopupMenu::new()
-                    .item(PopupItem::new("play", t!("player.play").to_string()))
-                    .item(PopupItem::new(
-                        "play-next",
-                        t!("library.playNext").to_string(),
-                    ))
-                    .item(PopupItem::new(
-                        "enqueue",
-                        t!("library.addToQueue").to_string(),
-                    ))
-                    .item(PopupItem::new(
-                        "add-to-playlist",
-                        t!("playlists.addTo").to_string(),
-                    )),
+                track_menu(has_artist, has_album),
                 press,
-                move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                    Some("play") => st.host.send(Command::PlayContext {
-                        ids: play_ids.clone(),
-                        start,
-                    }),
-                    Some("play-next") => st.host.send(Command::PlayNext(tid)),
-                    Some("enqueue") => st.host.send(Command::Enqueue(tid)),
-                    Some("add-to-playlist") => crate::open_add_to_playlist(st, tid),
-                    _ => {}
-                },
+                track_pick(
+                    tid,
+                    menu_ids.clone(),
+                    start,
+                    artist_nav.clone(),
+                    album_nav.clone(),
+                ),
             );
         })
         .on_press(move |st: &mut State| {
@@ -355,7 +435,7 @@ pub(crate) fn track_row(
 /// `.w(..)`/`.grow(1.0)`), so each label sits directly over its row's cells at
 /// every pane width. Purely decorative text, so it carries no role/label of
 /// its own; the leading `#`, the cover-thumbnail gap and the trailing
-/// enqueue-button gap are blank spacers sized to match their row counterpart.
+/// ⋯ more-button gap are blank spacers sized to match their row counterpart.
 pub(crate) fn track_header_row(p: &Palette, spec: &TrackRow, show_loudness: bool) -> El {
     let compact = spec.width == RowWidth::Compact;
     let label = |s: String| text(s).font(type_::CAPTION).color(p.text_secondary);
@@ -417,12 +497,12 @@ pub(crate) fn track_header_row(p: &Palette, spec: &TrackRow, show_loudness: bool
             r = r.child(label(t!("library.colLufs").to_uppercase()).w(64.0));
         }
     }
-    // A blank spacer the same size as the row's `+` enqueue button (icon +
+    // A blank spacer the same size as the row's trailing ⋯ "more" button (icon +
     // its padding), so the header's trailing edge lines up with the rows'.
     r.child(
-        el().key("tracks-header-enqueue-spacer")
+        el().key("tracks-header-more-spacer")
             .padding(space::SNUG)
-            .child(icon(&icons::PLUS, 14.0).color(p.text_secondary.alpha(0.0))),
+            .child(icon(&icons::MORE_HORIZONTAL, 16.0).color(p.text_secondary.alpha(0.0))),
     )
 }
 
@@ -596,6 +676,104 @@ mod tests {
         assert!(
             !album.iter().any(|t| t == "Amp"),
             "Album spec hides the album column",
+        );
+    }
+
+    /// The Tracks row carries the ⋯ "more" button (and no longer the inline `+`): the
+    /// single trigger that opens the shared context menu on click.
+    #[test]
+    fn row_shows_the_more_button_not_the_plus() {
+        let rt = rendered(probe_tracks);
+        assert!(
+            rt.find("track-more-1").is_some(),
+            "the ⋯ more-options button is present",
+        );
+        assert!(
+            rt.find("enqueue-1").is_none(),
+            "the old inline + button is gone",
+        );
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("track-more-1"))
+                .and_then(|e| e.label)
+                .as_deref(),
+            Some("More options"),
+            "the ⋯ button is labelled for assistive tech",
+        );
+    }
+
+    /// `track_menu` shows Go-to-artist / Go-to-album only when the track carries that
+    /// metadata; the core actions (play/next/queue/playlist) are always present.
+    #[test]
+    fn track_menu_shows_navigation_only_with_metadata() {
+        let full = track_menu(true, true);
+        for id in ["play", "play-next", "enqueue", "add-to-playlist"] {
+            assert!(full.find(id).is_some(), "core action {id} is present");
+        }
+        assert!(full.find("go-to-artist").is_some());
+        assert!(full.find("go-to-album").is_some());
+
+        let bare = track_menu(false, false);
+        assert!(
+            bare.find("go-to-artist").is_none(),
+            "no artist -> no go-to-artist item",
+        );
+        assert!(
+            bare.find("go-to-album").is_none(),
+            "no album -> no go-to-album item",
+        );
+        assert!(bare.find("play").is_some(), "core actions remain");
+    }
+
+    fn blank_view(_s: &State, _cx: &mut Cx<State>) -> El {
+        el().key("root")
+    }
+
+    /// The shared pick handler (used by both the right-click and the ⋯ button) fires the
+    /// right action: Play sends a `PlayContext` over the visible ids; Go-to-artist /
+    /// Go-to-album navigate to the matching detail page.
+    #[test]
+    fn track_pick_plays_and_navigates() {
+        let mut rt = Runtime::new(
+            State::new(PlayerHandle::recording()),
+            blank_view,
+            (800.0, 200.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+
+        rt.update(|st: &mut State, tx: &mut Tx| {
+            track_pick(1, vec![1, 2, 3], 0, Some("Composer".into()), None)(st, Some("play"), tx)
+        });
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::PlayContext {
+                ids: vec![1, 2, 3],
+                start: 0,
+            }),
+            "Play starts a context over the visible ids",
+        );
+
+        rt.update(|st: &mut State, tx: &mut Tx| {
+            track_pick(1, vec![1], 0, Some("Composer".into()), None)(st, Some("go-to-artist"), tx)
+        });
+        assert!(matches!(rt.state.route, crate::Route::Artist));
+        assert_eq!(rt.state.open_artist.as_deref(), Some("Composer"));
+
+        rt.update(|st: &mut State, tx: &mut Tx| {
+            track_pick(1, vec![1], 0, None, Some(crate::AlbumRef::by_name("Amp")))(
+                st,
+                Some("go-to-album"),
+                tx,
+            )
+        });
+        assert!(matches!(rt.state.route, crate::Route::Album));
+        assert_eq!(
+            rt.state.open_album.as_ref().map(|a| a.name.as_str()),
+            Some("Amp"),
         );
     }
 }

@@ -17867,9 +17867,12 @@ mod tests {
         );
     }
 
-    /// Each track row offers an add-to-queue button (`Command::Enqueue`).
+    /// Each track row carries the Spotify-style ⋯ "more" button (keyed
+    /// `track-more-{id}`, revealed on hover) that opens the shared context menu, and
+    /// no longer the old inline `+` enqueue button. The menu's own actions are
+    /// unit-tested in `views::track_row::tests`.
     #[test]
-    fn track_rows_offer_add_to_queue() {
+    fn track_rows_offer_the_more_menu_button() {
         let host = PlayerHandle::offline();
         host.open_folder(&testdata_dir()).expect("scan testdata");
         let s = State::new(host);
@@ -17881,8 +17884,12 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         assert!(
-            rt.find(&format!("enqueue-{first_id}")).is_some(),
-            "a track row offers an add-to-queue button"
+            rt.find(&format!("track-more-{first_id}")).is_some(),
+            "a track row offers the ⋯ more-options button"
+        );
+        assert!(
+            rt.find(&format!("enqueue-{first_id}")).is_none(),
+            "the old inline + enqueue button is gone"
         );
     }
 

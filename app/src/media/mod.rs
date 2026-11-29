@@ -43,6 +43,9 @@ const STAMP_CAP: usize = 16_384;
 /// Bound for the scan-format side table, matching the other per-key caches so it cannot grow
 /// without end across a long browse of many distinct scans.
 const SCAN_FORMAT_CAP: usize = 16_384;
+/// Bound for the confirmed-art-presence table (`id -> has embedded art`), matching the other
+/// per-id caches so a long browse of a huge library cannot grow it without end.
+const ART_PRESENT_CAP: usize = 16_384;
 
 /// A size-aware cache slot: the source key, its tier, and the resolution bucket (128/256/512,
 /// the same buckets as the disk key, `key::size_bucket`). Folding the bucket in means a 32px
@@ -112,6 +115,13 @@ pub(crate) struct MediaCache {
     /// reaches the pool, so an eviction can never strand a scheduled decode; a re-requested visible
     /// cell simply re-inserts its format.
     scan_formats: RefCell<BoundedCache<(u64, u32, u32), Option<ImageFormat>>>,
+    /// CONFIRMED embedded-art presence per track / cover id, learned as a byproduct of a cover
+    /// decode on the worker (`produce` already reads `host.art(id)`; it records whether it found a
+    /// real embedded picture or fell back to the generated cover). Thread-shared (`Arc<Mutex>`) so
+    /// the decode WORKER writes it off the UI thread; the UI thread only ever READS it, non-
+    /// blocking, via `art_present_cached` (used by playlist-cover classification). `None` (absent)
+    /// until the id's cover has decoded once. Bounded like its sibling caches.
+    art_present: Arc<Mutex<BoundedCache<u32, bool>>>,
     pool: Option<PoolHandle>,
     /// Decodes finished on the pool land here (thread-safe), then `pump` moves them into
     /// `mem`/`failed` on the UI thread. A panicking decode is recovered to `Produced::Failed`
@@ -141,6 +151,23 @@ fn lock_mailbox(
     done.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_art(
+    art: &Mutex<BoundedCache<u32, bool>>,
+) -> std::sync::MutexGuard<'_, BoundedCache<u32, bool>> {
+    art.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The id a cover decode's art-presence is recorded against: the track id for an embedded cover,
+/// the cover-track id for an artist avatar. `None` for the sources that carry no embedded-picture
+/// question (scans, remote album covers, custom-cover files, generated covers).
+fn art_id_of(key: &MediaKey) -> Option<u32> {
+    match key {
+        MediaKey::TrackEmbedded { id, .. } => Some(*id),
+        MediaKey::Artist { cover_id, .. } => Some(*cover_id),
+        _ => None,
+    }
+}
+
 impl MediaCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -152,6 +179,7 @@ impl MediaCache {
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
             scan_formats: RefCell::new(BoundedCache::new(SCAN_FORMAT_CAP)),
+            art_present: Arc::new(Mutex::new(BoundedCache::new(ART_PRESENT_CAP))),
             pool: None,
             done: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(test)]
@@ -185,9 +213,44 @@ impl MediaCache {
         *self.placeholders.borrow_mut() = BoundedCache::new(PLACEHOLDER_CAP);
         *self.stamps.borrow_mut() = BoundedCache::new(STAMP_CAP);
         *self.scan_formats.borrow_mut() = BoundedCache::new(SCAN_FORMAT_CAP);
+        *lock_art(&self.art_present) = BoundedCache::new(ART_PRESENT_CAP);
         self.inflight.borrow_mut().clear();
         *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
         lock_mailbox(&self.done).clear();
+    }
+
+    /// The CONFIRMED embedded-art presence for a track / cover id, or `None` until that id's cover
+    /// has decoded once. A pure, NON-BLOCKING cache read on the UI thread (a mutex lock over a tiny
+    /// map, no file or tag I/O). The worker records it during the cover decode (`produce` already
+    /// reads `host.art(id)`), so the answer becomes available a frame or two after a cover is first
+    /// requested.
+    pub(crate) fn art_present_cached(&self, id: u32) -> Option<bool> {
+        lock_art(&self.art_present).get(&id).copied()
+    }
+
+    /// Non-blocking art-presence for playlist-cover classification (replaces the old blocking
+    /// `has_art` probe): the CONFIRMED answer if this id's cover has decoded, else `false` AFTER
+    /// scheduling that decode (the same tile the playlist will show, at `want`) so the real answer
+    /// arrives on a later frame. The contract the caller relies on: an art-less playlist classifies
+    /// as `Placeholder` and stays there (every candidate is confirmed art-less); an arted playlist
+    /// shows the placeholder for a frame or two, then refines to its real Single / Mosaic once the
+    /// covers confirm art. A wrong cover is NEVER shown on the strength of a guess, and the UI
+    /// thread never blocks on a tag read.
+    pub(crate) fn art_confirmed(
+        &self,
+        host: &PlayerHandle,
+        app_handle: Option<AppHandle<crate::State>>,
+        id: u32,
+        seed: Option<u64>,
+        want: DisplaySize,
+    ) -> bool {
+        if let Some(known) = self.art_present_cached(id) {
+            return known;
+        }
+        // Not yet known: ensure the cover decode is scheduled (so the worker learns + records the
+        // answer), and classify as "no art yet" for now.
+        let _ = self.image(MediaKey::TrackEmbedded { id, seed }, host, app_handle, want);
+        false
     }
 
     /// Drop every cached tier of a custom-cover file so the next request re-reads and
@@ -450,16 +513,21 @@ impl MediaCache {
             move || produce(&host, &key, max_px, want, scan_format)
         };
         let disk = self.disk.clone();
+        let art_id = art_id_of(&ck.0);
         let Some(pool) = self.pool.as_ref() else {
             // No pool wired (an unwired cache): decode inline, recovering a panic to `Failed`.
-            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(produce_fn))
-                .unwrap_or(Produced::Failed);
+            let (p, present) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(produce_fn))
+                .unwrap_or((Produced::Failed, None));
+            if let (Some(b), Some(id)) = (present, art_id) {
+                lock_art(&self.art_present).insert(id, b);
+            }
             let hash = persist_thumb(disk.as_deref(), tier, &p, disk_key);
             self.finish(ck, p, hash, content);
             return;
         };
         let tok = token(&ck);
         let done = self.done.clone();
+        let art_present = self.art_present.clone();
         #[cfg(test)]
         let hook = self.decode_hook.clone();
         pool.submit(
@@ -469,14 +537,20 @@ impl MediaCache {
                 // Recover a panicking decode to `Failed` so the key is negatively cached
                 // (recoverable), never left in-flight (zombied). The worker also catch_unwinds,
                 // as a backstop for a panic outside the decode itself.
-                let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    #[cfg(test)]
-                    if let Some(hook) = &hook {
-                        return (**hook)();
-                    }
-                    produce_fn()
-                }))
-                .unwrap_or(Produced::Failed);
+                let (p, present) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        #[cfg(test)]
+                        if let Some(hook) = &hook {
+                            return ((**hook)(), None);
+                        }
+                        produce_fn()
+                    }))
+                    .unwrap_or((Produced::Failed, None));
+                // Record the confirmed art-presence off the UI thread (the one `host.art` read is
+                // in `produce`), so playlist-cover classification can read it non-blocking.
+                if let (Some(b), Some(id)) = (present, art_id) {
+                    lock_art(&art_present).insert(id, b);
+                }
                 // Persist the thumb + ThumbHash sidecar HERE, on the worker, so the UI thread
                 // (`finish`) does no file I/O. The sidecar rides the mailbox so `finish` builds
                 // the placeholder texture without re-hashing or re-reading disk.
@@ -577,6 +651,13 @@ impl MediaCache {
     #[cfg(test)]
     pub(crate) fn scan_format_table_len(&self) -> usize {
         self.scan_formats.borrow().len()
+    }
+
+    /// Test-only: seed the confirmed-art-presence table, to drive playlist-cover classification
+    /// without decoding (production populates this on the worker during a cover decode).
+    #[cfg(test)]
+    pub(crate) fn note_art_present_for_test(&self, id: u32, present: bool) {
+        lock_art(&self.art_present).insert(id, present);
     }
 
     /// Test-only: the content-addressed id of a cached custom-cover texture (whichever tier /
@@ -715,60 +796,67 @@ fn persist_thumb(
 }
 
 /// Off-UI-thread byte fetch + decode per key variant. `format` carries a scan side's catalog
-/// format (from `scan_formats`); it is `None` for every non-scan key.
+/// format (from `scan_formats`); it is `None` for every non-scan key. Returns the decoded result
+/// plus, for an embedded-cover / artist-avatar key, whether the source actually carried an embedded
+/// picture (`Some(true)`) or fell back to the generated cover (`Some(false)`); `None` for every key
+/// that carries no embedded-picture question. `schedule` records that bit into `art_present` so
+/// playlist-cover classification can read it NON-BLOCKING on the UI thread (the single `host.art`
+/// read that answers it happens HERE, on the worker, never twice).
 fn produce(
     host: &PlayerHandle,
     key: &MediaKey,
     max_px: u32,
     want: DisplaySize,
     format: Option<ImageFormat>,
-) -> Produced {
+) -> (Produced, Option<bool>) {
+    let encoded = |seed: u64| Produced::Encoded {
+        bytes: generated_cover::render_png(seed, max_px),
+        mime: "image/png".into(),
+        px: want.px,
+        scale: want.scale,
+    };
     match key {
         // The embedded picture if the track carries one, else the generated cover for `seed`
         // (folds the old UI-thread `has_art` probe: the blocking `host.art` read happens HERE, on
         // the worker). The byte fetch + decode is already worker territory; the view got a
-        // placeholder immediately and this result streams in via `pump`.
+        // placeholder immediately and this result streams in via `pump`. The trailing bool is the
+        // confirmed art-presence (`true` = embedded picture, `false` = generated fallback).
         MediaKey::TrackEmbedded { id, seed } => match host.art(*id) {
-            Some(cover) => decode_any_rgba(&cover.bytes, &cover.mime, max_px),
-            None => match seed {
-                Some(seed) => Produced::Encoded {
-                    bytes: generated_cover::render_png(*seed, max_px),
-                    mime: "image/png".into(),
-                    px: want.px,
-                    scale: want.scale,
+            Some(cover) => (
+                decode_any_rgba(&cover.bytes, &cover.mime, max_px),
+                Some(true),
+            ),
+            None => (
+                match seed {
+                    Some(s) => encoded(*s),
+                    None => Produced::Failed,
                 },
-                None => Produced::Failed,
-            },
+                Some(false),
+            ),
         },
-        MediaKey::Artist { cover_id, seed } => {
-            if let Some(cover) = host.art(*cover_id) {
-                decode_any_rgba(&cover.bytes, &cover.mime, max_px)
-            } else if let Some(seed) = seed {
-                Produced::Encoded {
-                    bytes: generated_cover::render_png(*seed, max_px),
-                    mime: "image/png".into(),
-                    px: want.px,
-                    scale: want.scale,
-                }
-            } else {
-                Produced::Failed
-            }
+        MediaKey::Artist { cover_id, seed } => match host.art(*cover_id) {
+            Some(cover) => (
+                decode_any_rgba(&cover.bytes, &cover.mime, max_px),
+                Some(true),
+            ),
+            None => (
+                match seed {
+                    Some(s) => encoded(*s),
+                    None => Produced::Failed,
+                },
+                Some(false),
+            ),
+        },
+        MediaKey::CustomCover(path) => {
+            let p = match std::fs::read(path) {
+                Ok(bytes) => decode_any_rgba(&bytes, mime_from_ext(path), max_px),
+                Err(_) => Produced::Failed,
+            };
+            (p, None)
         }
-        MediaKey::CustomCover(path) => match std::fs::read(path) {
-            Ok(bytes) => {
-                let mime = mime_from_ext(path);
-                decode_any_rgba(&bytes, mime, max_px)
-            }
-            Err(_) => Produced::Failed,
-        },
-        MediaKey::Generated(seed) => Produced::Encoded {
-            bytes: generated_cover::render_png(*seed, max_px),
-            mime: "image/png".into(),
-            px: want.px,
-            scale: want.scale,
-        },
+        MediaKey::Generated(seed) => (encoded(*seed), None),
         MediaKey::Scan { .. } | MediaKey::AlbumCover { .. } => {
-            produce_remote(host, key, max_px, want, format)
+            (produce_remote(host, key, max_px, want, format), None)
         }
     }
 }
@@ -1070,6 +1158,73 @@ mod tests {
         );
         // A generated cover decodes to an encoded PNG and is not disk-cached, so it has no stamp.
         assert_eq!(media.content_stamp(&MediaKey::Generated(1)), None);
+    }
+
+    /// The folded generated-FALLBACK arm (`TrackEmbedded { None => seed }`, and the same for an
+    /// `Artist` avatar) decodes to a REAL, non-error cover when the track carries no embedded art,
+    /// and the worker records the CONFIRMED art-presence (here `false`, no embedded picture) so
+    /// playlist-cover classification can read it non-blocking. A layout test could not tell a
+    /// decoded fallback tile from a `Produced::Failed` one; this asserts real pixels.
+    #[test]
+    fn an_art_less_track_decodes_its_generated_fallback_and_records_confirmed_absence() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let host = PlayerHandle::offline(); // host.art is always None -> the seed fallback
+        assert_eq!(
+            media.art_present_cached(77),
+            None,
+            "art-presence is unknown before any decode"
+        );
+        let key = MediaKey::TrackEmbedded {
+            id: 77,
+            seed: Some(0xC0FFEE),
+        };
+        let _ = media.image(key.clone(), &host, None, want());
+        media.settle();
+        let img = media
+            .cached(key, Tier::Thumb)
+            .expect("the generated fallback decoded (not Produced::Failed)");
+        assert!(img.wait().is_ok(), "the fallback produces real pixels");
+        assert!(img.error().is_none(), "the fallback is not an error tile");
+        assert_eq!(
+            media.art_present_cached(77),
+            Some(false),
+            "the worker confirmed the track carries no embedded art"
+        );
+
+        // The artist avatar seed-fallback decodes the same way and is keyed by its cover-track id.
+        let akey = MediaKey::Artist {
+            cover_id: 88,
+            seed: Some(0xBEEF),
+        };
+        let _ = media.image(akey.clone(), &host, None, want());
+        media.settle();
+        let aimg = media
+            .cached(akey, Tier::Thumb)
+            .expect("the artist seed fallback decoded");
+        assert!(aimg.wait().is_ok() && aimg.error().is_none());
+        assert_eq!(media.art_present_cached(88), Some(false));
+    }
+
+    /// `art_confirmed` is the non-blocking playlist predicate: it returns the CONFIRMED answer when
+    /// known, and `false` (never a guess) while unknown, scheduling the decode so the answer lands.
+    #[test]
+    fn art_confirmed_is_false_until_a_decode_confirms_it_then_reflects_the_truth() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let host = PlayerHandle::offline();
+        // Unknown on the first ask: classify as no-art (but schedule the decode to learn it).
+        assert!(
+            !media.art_confirmed(&host, None, 5, Some(1), want()),
+            "an unknown id reads false (never a wrong-cover guess)"
+        );
+        media.settle();
+        // Now confirmed art-less (offline host) and stable across asks.
+        assert!(!media.art_confirmed(&host, None, 5, Some(1), want()));
+        assert_eq!(media.art_present_cached(5), Some(false));
+        // A seeded "has art" id reads true without any blocking probe.
+        media.note_art_present_for_test(9, true);
+        assert!(media.art_confirmed(&host, None, 9, None, want()));
     }
 
     #[test]

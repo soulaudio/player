@@ -193,6 +193,17 @@ jobs:
             cargo test
           fi
 
+      # Nav-instant latency gate (nav-latency-report B1): a RELEASE run of the #[ignore]
+      # `bench_nav_first_paint`, whose budget assert FAILS if a browse nav no longer paints
+      # within one 16 ms frame, i.e. if blocking cover I/O or un-memoized grouping creeps back
+      # onto the view build. Release-only (debug is unoptimized, ~50-100x slower, so the assert
+      # is release-gated); the synthetic B1 layer needs no real library, so it is deterministic.
+      # Runs once on Linux (first-paint is a CPU budget); the real-library B2 layer self-skips
+      # when SOUL_MEDIA_BENCH_LIB is absent.
+      - name: Nav first-paint budget (release)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --release bench_nav_first_paint -- --ignored --nocapture
+
       # macOS e2e against the system Now Playing service (what Control Center, the lock
       # screen, media keys and AirPods read/drive): the real app autoplays silent tagged
       # tracks into a BlackHole output; `media-control` asserts metadata + artwork and

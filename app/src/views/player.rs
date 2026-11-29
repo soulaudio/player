@@ -1070,6 +1070,13 @@ mod tests {
         image.wait().expect("embedded cover should decode");
         assert!(image.is_ready());
         assert!(image.error().is_none());
+        // The worker confirmed this track DOES carry an embedded picture (vs the generated
+        // fallback), the signal playlist-cover classification reads non-blocking.
+        assert_eq!(
+            media.art_present_cached(id),
+            Some(true),
+            "a real embedded cover records confirmed art-presence for its id"
+        );
 
         // Cached: a second request is a pure memory hit, the same decoded handle.
         let again = media

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text, text_input};
 
 use crate::State;
+use crate::media::DisplaySize;
 use crate::playlists::cover::choose_playlist_cover;
 use crate::playlists::{PlaylistCover, PlaylistSummary};
 use crate::theme::Palette;
@@ -30,7 +31,16 @@ use crate::views::player::{cover, cover_from_path};
 /// library open at all) are dropped before the art-presence check, so this
 /// never panics without a library loaded: everything just resolves to
 /// `PlaylistCover::Placeholder`.
-fn playlist_cover(s: &State, summary: &PlaylistSummary) -> PlaylistCover {
+///
+/// The art-presence predicate `select_cover` classifies by is now NON-BLOCKING (F1, nav-instant):
+/// `MediaCache::art_confirmed` returns the CONFIRMED answer when the candidate's cover has decoded,
+/// else `false` after scheduling that decode off the UI thread. So on the first frame every
+/// candidate reads "no art yet" and the card classifies as `Placeholder` (never a wrong cover on a
+/// guess); once the covers confirm art it refines to the real Single / Mosaic. An art-less playlist
+/// stays `Placeholder` (every candidate is confirmed art-less), matching the pre-fix semantics
+/// without the old per-tile blocking `host.art` read. `card_w`/`scale` are the tile size the probe
+/// decodes at, so it is the SAME decode the card later shows, not a throwaway.
+fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32) -> PlaylistCover {
     // Index the memoized per-playlist cover ids (resolved ONCE per library/playlists
     // change) instead of rebuilding a full-catalog locator map per card per frame.
     let cover_ids = s.playlist_cover_ids();
@@ -47,12 +57,12 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary) -> PlaylistCover {
         .custom_cover
         .clone()
         .map(|p| p.to_string_lossy().into_owned());
-    // Art-presence is no longer probed synchronously on the UI thread (F1, nav-instant): every
-    // resolved, album-distinct entry is treated as cover-bearing, and each tile then resolves its
-    // real cover or a generated fallback off the decode pool (via `cover`), the same universal
-    // fallback the album and artist grids use. A playlist with no resolvable entries still falls
-    // to the shared placeholder tile.
-    choose_playlist_cover(custom, &resolved, |_id| true)
+    let want = DisplaySize { px: card_w, scale };
+    choose_playlist_cover(custom, &resolved, |id| {
+        let seed = crate::views::player::generated_seed_for_track(s, id);
+        s.media
+            .art_confirmed(&s.host, s.app_handle.clone(), id, seed, want)
+    })
 }
 
 /// Render a playlist's cover square at `size` pt: the user-set custom cover image
@@ -115,7 +125,7 @@ fn playlist_cover_el(
 /// stays addressable across filtering.
 fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32, scale: f32) -> El {
     let id = summary.id;
-    let which = playlist_cover(s, summary);
+    let which = playlist_cover(s, summary, card_w, scale);
     let key_prefix = format!("playlist-cover-{id}");
     let cover_area = el()
         .key(format!("{key_prefix}-area"))
@@ -520,6 +530,81 @@ mod tests {
             "adding a playlist invalidates the memo"
         );
         assert_eq!(third.len(), 3);
+    }
+
+    /// Classification regression guard: an art-less playlist (every resolved candidate confirmed
+    /// to carry NO embedded art) stays `Placeholder`, NOT a generated mosaic/single. This restores
+    /// the pre-fix semantics via the NON-BLOCKING `art_confirmed` predicate (no per-tile blocking
+    /// `host.art` read), driving `choose_playlist_cover` exactly as `playlist_cover` does.
+    #[test]
+    fn an_art_less_playlist_classifies_as_placeholder() {
+        let _locale = crate::config::use_test_locale("en");
+        let _g = crate::config::use_test_config_dir();
+        let mut s = State::new(PlayerHandle::offline());
+        s.media.wire(std::sync::Arc::new(|| {}));
+        let want = DisplaySize {
+            px: 160.0,
+            scale: 2.0,
+        };
+        let resolved: Vec<(u32, String)> = vec![
+            (10, "a".into()),
+            (11, "b".into()),
+            (12, "c".into()),
+            (13, "d".into()),
+        ];
+        // Confirmed art-less for every candidate (what the worker records for an art-less track).
+        for &(id, _) in &resolved {
+            s.media.note_art_present_for_test(id, false);
+        }
+        let which = choose_playlist_cover(None, &resolved, |id| {
+            s.media.art_confirmed(&s.host, None, id, None, want)
+        });
+        assert!(
+            matches!(which, PlaylistCover::Placeholder),
+            "no candidate carries art, so the playlist must stay the placeholder tile"
+        );
+    }
+
+    /// Classification: a playlist whose candidates DO carry embedded art refines to the real cover,
+    /// four distinct-album arted candidates to a 2x2 Mosaic, one to a Single, exactly the selection
+    /// the old blocking predicate produced.
+    #[test]
+    fn an_arted_playlist_classifies_as_mosaic_or_single() {
+        let _locale = crate::config::use_test_locale("en");
+        let _g = crate::config::use_test_config_dir();
+        let mut s = State::new(PlayerHandle::offline());
+        s.media.wire(std::sync::Arc::new(|| {}));
+        let want = DisplaySize {
+            px: 160.0,
+            scale: 2.0,
+        };
+        // Four distinct-album candidates, all confirmed to carry art -> a mosaic of all four.
+        let four: Vec<(u32, String)> = vec![
+            (10, "a".into()),
+            (11, "b".into()),
+            (12, "c".into()),
+            (13, "d".into()),
+        ];
+        for &(id, _) in &four {
+            s.media.note_art_present_for_test(id, true);
+        }
+        let mosaic = choose_playlist_cover(None, &four, |id| {
+            s.media.art_confirmed(&s.host, None, id, None, want)
+        });
+        assert!(
+            matches!(mosaic, PlaylistCover::Mosaic(ref ids) if *ids == vec![10, 11, 12, 13]),
+            "four arted distinct-album candidates classify as a 2x2 mosaic"
+        );
+        // A single arted candidate -> Single.
+        let one: Vec<(u32, String)> = vec![(20, "z".into())];
+        s.media.note_art_present_for_test(20, true);
+        let single = choose_playlist_cover(None, &one, |id| {
+            s.media.art_confirmed(&s.host, None, id, None, want)
+        });
+        assert!(
+            matches!(single, PlaylistCover::Single(20)),
+            "one arted candidate classifies as a single cover"
+        );
     }
 
     /// Each playlist row shows its name and its track count.

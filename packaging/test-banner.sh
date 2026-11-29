@@ -50,5 +50,16 @@ hasline "err: coloured when colour is forced" "$esc" "$out"
 out=$(env NO_COLOR=1 CLICOLOR_FORCE=1 SOUL_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
 noline "err: NO_COLOR wins, stays plain" "$esc" "$out"
 
+# --- golden snapshots (colour off; catches any change to the baked art) ---
+snap() { # label, COLUMNS, LC_ALL, golden file
+	_got=$(run COLUMNS="$2" LC_ALL="$3")
+	_want=$(cat "${HERE}/testdata/banner/$4")
+	if [ "$_got" = "$_want" ]; then ok "snapshot $1"; else no "snapshot $1 drifted"; fi
+}
+snap "wide utf8" 80 C.UTF-8 wide-utf8.txt
+snap "wide ascii" 80 C wide-ascii.txt
+snap "medium" 40 C medium-ascii.txt
+snap "plain" 20 C plain.txt
+
 printf '\n%s\n' "banner tests: $fails failed"
 [ "$fails" -eq 0 ]

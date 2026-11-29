@@ -3,7 +3,7 @@
 //! display tier, cached to byte-budgeted memory + a disk thumb cache, with a ThumbHash
 //! placeholder and a blur-up crossfade. Enforced by `crate::arch_tests` (Task 4).
 #![forbid(unsafe_code)]
-#![allow(dead_code)] // consumers/variants land in Tasks 4-7, mirroring scan_art.rs staging.
+#![allow(dead_code)] // the remaining variants/consumers (now-playing, remote AlbumCover) land in Task 7.
 
 pub(crate) mod cache;
 pub(crate) mod decode;
@@ -15,7 +15,7 @@ pub(crate) use key::{DisplaySize, MediaKey, Tier};
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,9 @@ const PLACEHOLDER_CAP: usize = 8192;
 /// Memoized content stamps per source key, so `image` does not re-read tags / re-stat a file
 /// every frame while a cover is pending (the disk key then folds the size bucket in per call).
 const STAMP_CAP: usize = 16_384;
+/// Bound for the scan-format side table, matching the other per-key caches so it cannot grow
+/// without end across a long browse of many distinct scans.
+const SCAN_FORMAT_CAP: usize = 16_384;
 
 /// A size-aware cache slot: the source key, its tier, and the resolution bucket (128/256/512,
 /// the same buckets as the disk key, `key::size_bucket`). Folding the bucket in means a 32px
@@ -105,9 +108,11 @@ pub(crate) struct MediaCache {
     /// The catalog `ImageFormat` of each scan side, remembered by `scan_image` so the off-thread
     /// `produce_scan` can route a LOCAL original to the right decoder (jxl-oxide vs the image
     /// crate) without threading the format into the hashed `MediaKey::Scan`. Keyed by the scan's
-    /// identity `(source_uid, album_uid, index)`; `schedule` reads it when a scan decode is
-    /// enqueued. Cleared on a library swap (`clear`).
-    scan_formats: RefCell<HashMap<(u64, u32, u32), Option<ImageFormat>>>,
+    /// identity `(source_uid, album_uid, index)`. Bounded like its sibling caches: `schedule` reads
+    /// the format synchronously and captures it BY VALUE into the decode closure BEFORE the job
+    /// reaches the pool, so an eviction can never strand a scheduled decode; a re-requested visible
+    /// cell simply re-inserts its format.
+    scan_formats: RefCell<BoundedCache<(u64, u32, u32), Option<ImageFormat>>>,
     pool: Option<PoolHandle>,
     /// Decodes finished on the pool land here (thread-safe), then `pump` moves them into
     /// `mem`/`failed` on the UI thread. A panicking decode is recovered to `Produced::Failed`
@@ -148,7 +153,7 @@ impl MediaCache {
             disk: None,
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
-            scan_formats: RefCell::new(HashMap::new()),
+            scan_formats: RefCell::new(BoundedCache::new(SCAN_FORMAT_CAP)),
             pool: None,
             done: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(test)]
@@ -181,7 +186,7 @@ impl MediaCache {
         self.mem.borrow_mut().clear();
         *self.placeholders.borrow_mut() = BoundedCache::new(PLACEHOLDER_CAP);
         *self.stamps.borrow_mut() = BoundedCache::new(STAMP_CAP);
-        self.scan_formats.borrow_mut().clear();
+        *self.scan_formats.borrow_mut() = BoundedCache::new(SCAN_FORMAT_CAP);
         self.inflight.borrow_mut().clear();
         *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
         lock_mailbox(&self.done).clear();
@@ -270,8 +275,8 @@ impl MediaCache {
     /// into the hashed key, and delegates to `image`. The tier follows the display size (`want`): a
     /// 176pt grid cell draws a Thumb, the 2048pt viewer a Full. An undecodable side (AVIF/HEIC, or a
     /// known decompression bomb) is negatively cached WITHOUT any byte fetch, and the view draws the
-    /// broken-image icon for it (its `MediaFrame.full` is `None`). Mirrors the old
-    /// `scan_art::ScanArtCache::request`.
+    /// broken-image icon for it (its `MediaFrame.full` is `None`). This is the scans gallery's one
+    /// entry point into the cache (the former standalone scan-art cache's `request`).
     pub(crate) fn scan_image(
         &self,
         item: &ScanItem,
@@ -294,8 +299,8 @@ impl MediaCache {
         if self.failed.borrow().get(&ck).is_some() {
             return MediaFrame::new(None, self.cached_placeholder(&ck), tier);
         }
-        // An un-decodable side is routed to the broken placeholder WITHOUT a byte fetch (mirrors
-        // `scan_art`'s pre-fetch gate): no server round trip or local read for an AVIF/HEIC side or
+        // An un-decodable side is routed to the broken placeholder WITHOUT a byte fetch (the
+        // pre-fetch decodability gate): no server round trip or local read for an AVIF/HEIC side or
         // a header-declared decompression bomb.
         if !decode::is_decodable(item.format, item.dims) {
             self.failed.borrow_mut().insert(ck, ());
@@ -572,6 +577,12 @@ impl MediaCache {
         self.mem.borrow_mut().get(&(key, tier, bucket))
     }
 
+    /// Test-only: the live entry count of the scan-format side table (to assert it is bounded).
+    #[cfg(test)]
+    pub(crate) fn scan_format_table_len(&self) -> usize {
+        self.scan_formats.borrow().len()
+    }
+
     /// Test-only: the content-addressed id of a cached custom-cover texture (whichever tier /
     /// size is cached), or `None`. Lets a call-site test assert `forget_path` ran, by checking a
     /// re-decode of a replaced file yields a DIFFERENT id (ids are content-addressed).
@@ -791,7 +802,7 @@ fn produce_remote(
 /// REMOTE source exposes a server-rendered JPEG thumbnail for the grid's Thumb tier (far less
 /// bandwidth, already a built-in format); fall back to the original bytes for a LOCAL source or a
 /// format the server refuses to thumbnail (JXL/AVIF -> 415), which then decode by catalog format.
-/// Lifted verbatim from `scan_art::produce`; the tier follows the display size.
+/// The scans gallery's byte-fetch producer; the tier follows the display size.
 fn produce_scan(
     host: &PlayerHandle,
     album: AlbumUidRef,
@@ -1445,6 +1456,101 @@ mod tests {
             count.load(Ordering::Relaxed),
             0,
             "a repeat request for a broken side still does not decode"
+        );
+    }
+
+    fn scan_key(album: AlbumUidRef, item: &ScanItem) -> MediaKey {
+        MediaKey::Scan {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            index: item.index,
+            stamp: key::mix_stamp(item.content_key, item.size, item.mtime_s),
+        }
+    }
+
+    /// The Task 5 headline, proven end-to-end for the SCAN path through the module: a scan thumb
+    /// (`MediaKey::Scan`) decodes the JXL exactly ONCE, writes the disk thumb + ThumbHash sidecar,
+    /// and a FRESH `MediaCache` on the same disk root serves it WITHOUT re-decoding (the decode
+    /// counter stays at 1). The decode is the real `decode_jxl_rgba` of the checked-in fixture,
+    /// counted. This is the sub-ms-on-repeat / across-restart win the scans migration buys.
+    #[test]
+    fn a_scan_decodes_once_then_a_fresh_cache_serves_the_thumb_from_disk_without_re_decoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_root = tmp.path().join("thumbs");
+        let album = scan_album();
+        let item = scan_item(0, ImageFormat::Jxl, 0xABCD);
+        let decodes = Arc::new(AtomicUsize::new(0));
+        // The decode hook runs the REAL jxl-oxide decode of the tiny fixture, counted, so a serve
+        // that re-decodes is caught (the counter would exceed 1).
+        let jxl_hook = {
+            let decodes = decodes.clone();
+            move || {
+                decodes.fetch_add(1, Ordering::Relaxed);
+                match decode::decode_jxl_rgba(include_bytes!("../testdata/tiny.jxl")) {
+                    Ok((w, h, rgba)) => Produced::Rgba { w, h, rgba },
+                    Err(_) => Produced::Failed,
+                }
+            }
+        };
+
+        // Cold: the scan decodes once and the worker writes the disk entry + sidecar.
+        {
+            let mut media = MediaCache::new();
+            media.wire(std::sync::Arc::new(|| {}));
+            media.set_disk_root_for_test(disk_root.clone());
+            media.set_decode_hook(Arc::new(jxl_hook.clone()));
+            let _ = media.scan_image(&item, album, &PlayerHandle::offline(), None, want());
+            media.settle();
+            assert!(
+                media.cached(scan_key(album, &item), Tier::Thumb).is_some(),
+                "the scan thumb decoded and cached in memory"
+            );
+        }
+        assert_eq!(
+            decodes.load(Ordering::Relaxed),
+            1,
+            "exactly one cold JXL decode for the scan"
+        );
+
+        // Fresh cache (simulated restart), same disk root: the scan serves from the disk thumb and
+        // its ThumbHash sidecar WITHOUT invoking the decoder again.
+        {
+            let mut media = MediaCache::new();
+            media.wire(std::sync::Arc::new(|| {}));
+            media.set_disk_root_for_test(disk_root.clone());
+            media.set_decode_hook(Arc::new(jxl_hook.clone()));
+            let frame = media.scan_image(&item, album, &PlayerHandle::offline(), None, want());
+            assert!(frame.full.is_some(), "the scan thumb is served from disk");
+            assert!(
+                frame.placeholder.is_some(),
+                "the ThumbHash placeholder comes from the disk sidecar"
+            );
+        }
+        assert_eq!(
+            decodes.load(Ordering::Relaxed),
+            1,
+            "the fresh cache read the disk thumb and never re-decoded the scan"
+        );
+    }
+
+    /// The scan-format side table is BOUNDED (like `failed`/`has_art`/`stamps`), so browsing many
+    /// distinct scans in one session cannot grow it without end.
+    #[test]
+    fn scan_formats_is_bounded_and_does_not_grow_without_end() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        media.set_decode_hook(Arc::new(|| Produced::Failed));
+        let host = PlayerHandle::offline();
+        let album = scan_album();
+        // Browse many MORE distinct scans than the table's bound.
+        for i in 0..(SCAN_FORMAT_CAP as u32 + 512) {
+            let item = scan_item(i, ImageFormat::Jxl, u64::from(i) + 1);
+            let _ = media.scan_image(&item, album, &host, None, want());
+        }
+        assert_eq!(
+            media.scan_format_table_len(),
+            SCAN_FORMAT_CAP,
+            "the scan-format side table is a bounded cache, not an unbounded HashMap"
         );
     }
 }

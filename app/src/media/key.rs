@@ -83,7 +83,7 @@ pub(crate) fn disk_stamp(content_stamp: u64, target_px: u32) -> u64 {
     content_stamp ^ u64::from(size_bucket(target_px)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// Target longest-side pixels for a tier (device px), clamped like `scan_art`.
+/// Target longest-side pixels for a tier (device px), clamped to the grid / viewer tiers.
 pub(crate) fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     let dev = (want.px * want.scale).round();
     match tier {

@@ -168,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_kind_matches_scan_art() {
+    fn decode_kind_routes_each_format_to_its_decoder() {
         assert_eq!(decode_kind(Some(ImageFormat::Jpeg)), Decode::ImageCrate);
         assert_eq!(decode_kind(Some(ImageFormat::Webp)), Decode::ImageCrate);
         assert_eq!(decode_kind(Some(ImageFormat::Tiff)), Decode::ImageCrate);

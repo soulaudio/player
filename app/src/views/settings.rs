@@ -4193,57 +4193,112 @@ fn switch_row(
 // ── Keyboard shortcuts ───────────────────────────────────────────────────────
 
 /// The **Keyboard** category pane (mirrors the original soul-player's Keyboard
-/// settings tab): a heading over a read-only card listing the six fixed playback
-/// shortcuts, each an action label on the left and its key binding in a muted
-/// pill on the right. Rebinding / "Reset to Defaults" is intentionally omitted,
-/// the bindings are fixed for now, so the pills render read-only (not focusable).
-/// The binding strings (e.g. `Ctrl+Space`) are literal key names, not localized;
-/// the action labels are. `handle_key` wires the Ctrl-chord variants these list.
-fn keyboard_settings(_s: &State, p: &Palette) -> El {
-    // (action label, binding literal, row-key suffix).
-    let shortcuts = [
-        (
-            t!("settings.kbdPlayPause").to_string(),
-            "Ctrl+Space",
-            "play-pause",
-        ),
-        (t!("settings.kbdNext").to_string(), "Ctrl+→", "next"),
-        (t!("settings.kbdPrev").to_string(), "Ctrl+←", "prev"),
-        (t!("settings.kbdVolUp").to_string(), "Ctrl+↑", "vol-up"),
-        (t!("settings.kbdVolDown").to_string(), "Ctrl+↓", "vol-down"),
-        (t!("settings.kbdMute").to_string(), "Ctrl+M", "mute"),
-    ];
+/// settings tab), now **editable**: a heading over a card listing every rebindable
+/// playback shortcut, each an action label on the left and its current chord in a pill
+/// on the right. Clicking a pill arms that row to "listen" for a new key (the next press
+/// in `handle_key` is captured); a changed row grows a per-row reset, a clashing key is
+/// refused with a note, and a "Reset all" restores the defaults. The pills show the
+/// live binding via `Chord::label_on` (so they track the real `handle_key` table), and
+/// the action labels are localized.
+fn keyboard_settings(s: &State, p: &Palette) -> El {
+    let platform = rune::KeyPlatform::current();
     let mut list = card("settings-keyboard-card", p);
-    for (label, binding, action) in shortcuts {
+    for action in crate::shortcuts::ShortcutAction::ALL {
+        let capturing = s.kbd_capturing == Some(action);
+        // The chord pill doubles as the "change shortcut" button; while listening it reads
+        // "Press a key…" and lights up.
+        let pill_text = if capturing {
+            t!("settings.kbdListening").to_string()
+        } else {
+            s.shortcuts.chord(action).label_on(platform)
+        };
+        let (pill_fill, pill_fg) = if capturing {
+            (p.primary.alpha(0.18), p.primary)
+        } else {
+            (p.muted, p.text_secondary)
+        };
+        let pill = text(pill_text)
+            .font(type_::CAPTION.mono())
+            .color(pill_fg)
+            .px(space::SM)
+            .py(space::XS)
+            .radius(radius::SM)
+            .fill(pill_fill)
+            .key(format!("kbd-edit-{}", action.id()))
+            .role("button")
+            .label(t!("settings.kbdRebind").to_string())
+            .help(t!("settings.kbdRebind").to_string())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .on_press(move |st: &mut State| crate::start_kbd_capture(st, action));
+        let mut right = row().center_y().gap(space::SM).child(pill);
+        // A changed row grows a reset-to-default affordance (circular-arrow icon button),
+        // with an explicit size so it is a solid, separated hit target next to the pill.
+        if !s.shortcuts.is_default(action) {
+            right = right.child(
+                el().key(format!("kbd-reset-{}", action.id()))
+                    .role("button")
+                    .label(t!("settings.kbdReset").to_string())
+                    .help(t!("settings.kbdReset").to_string())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(26.0, 22.0)
+                    .radius(radius::SM)
+                    .fill(p.muted)
+                    .center()
+                    .child(icon(&icons::REFRESH, 13.0).color(p.text_secondary))
+                    .on_press(move |st: &mut State| crate::reset_keybind(st, action)),
+            );
+        }
         list = list.child(
             row()
-                .key(format!("kbd-row-{action}"))
+                .key(format!("kbd-row-{}", action.id()))
                 .center_y()
                 .justify_between()
                 .py(space::SM)
-                .child(text(label).color(p.fg))
-                .child(
-                    el().radius(radius::SM)
-                        .fill(p.muted)
-                        .px(space::SM)
-                        .py(space::XS)
-                        .child(
-                            text(binding.to_string())
-                                .font(type_::CAPTION)
-                                .color(p.text_secondary),
-                        ),
-                ),
+                .child(text(t!(action.label_key()).to_string()).color(p.fg))
+                .child(right),
         );
     }
-    col()
+    let mut pane = col()
         .key("settings-keyboard-pane")
         .gap(space::LG)
         .child(heading(
             t!("settings.keyboardShortcuts").to_string(),
             t!("settings.keyboardShortcutsDesc").to_string(),
             p,
-        ))
-        .child(list)
+        ));
+    // A refused rebind (the key was already taken) leaves a note naming the owner.
+    if let Some((_, other)) = s.kbd_conflict {
+        pane = pane.child(
+            text(t!("settings.kbdConflict", action => t!(other.label_key())).to_string())
+                .font(type_::CAPTION)
+                .color(p.accent)
+                .key("kbd-conflict"),
+        );
+    }
+    pane = pane.child(list);
+    // "Reset all to defaults", only once something has actually changed.
+    if !s.shortcuts.all_default() {
+        pane = pane.child(
+            row().justify_end().child(
+                text(t!("settings.kbdResetAll").to_string())
+                    .font(type_::LABEL)
+                    .color(p.text_secondary)
+                    .px(space::SM)
+                    .py(space::XS)
+                    .radius(radius::SM)
+                    .fill(p.muted)
+                    .key("kbd-reset-all")
+                    .role("button")
+                    .label(t!("settings.kbdResetAll").to_string())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .on_press(crate::reset_all_keybinds),
+            ),
+        );
+    }
+    pane
 }
 
 // ── Page ─────────────────────────────────────────────────────────────────────

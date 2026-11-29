@@ -243,6 +243,11 @@ struct Config {
     /// the Move to Applications prompt), so that folder isn't asked about again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     move_prompt_kept: Option<String>,
+    /// Settings → Keyboard: the user's rebound shortcuts, as `action-id -> canonical
+    /// chord string` (see `crate::shortcuts`). Only CHANGED bindings are stored, so new
+    /// defaults still take effect; a config from before rebinding loads this as empty.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    keybinds: HashMap<String, String>,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
@@ -411,6 +416,7 @@ impl Default for Config {
             update_auto_check: true,
             update_auto_install: false,
             move_prompt_kept: None,
+            keybinds: HashMap::new(),
         }
     }
 }
@@ -838,6 +844,18 @@ pub fn load_nav_hidden() -> Vec<String> {
 pub fn save_nav_hidden(hidden: &[String]) {
     let mut cfg = load();
     cfg.nav_hidden = hidden.to_vec();
+    save(&cfg);
+}
+
+/// The user's rebound keyboard shortcuts (`action-id -> chord string`); empty = all default.
+pub fn load_keybinds() -> HashMap<String, String> {
+    load().keybinds
+}
+
+/// Persist the rebound keyboard shortcuts (only the non-default overrides).
+pub fn save_keybinds(keybinds: &HashMap<String, String>) {
+    let mut cfg = load();
+    cfg.keybinds = keybinds.clone();
     save(&cfg);
 }
 
@@ -1582,9 +1600,11 @@ mod tests {
             update_auto_check: false,
             update_auto_install: true,
             move_prompt_kept: Some("/Users/me/Downloads/Soul Player.app".into()),
+            keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
+        assert_eq!(back.keybinds, cfg.keybinds, "keybinds round-trip");
         assert_eq!(back.sources, cfg.sources);
         assert_eq!(back.remotes, cfg.remotes);
         assert_eq!(back.remotes_disabled, cfg.remotes_disabled);

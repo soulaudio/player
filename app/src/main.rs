@@ -3907,7 +3907,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(p.bg)
-                .child(views::sidebar::sidebar(s, &p, cx, scale, true, 0.0))
+                .child(views::sidebar::sidebar(
+                    s,
+                    &p,
+                    cx,
+                    scale,
+                    views::sidebar::SidebarMode::Menu,
+                    0.0,
+                ))
         };
         col()
             .key("app-root")
@@ -3933,7 +3940,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 // swap. The handle itself renders the visible rail.
                 col().key("sidebar-slot").w(0.0).h_full()
             } else {
-                views::sidebar::sidebar(s, &p, cx, scale, false, sidebar_top)
+                views::sidebar::sidebar(s, &p, cx, scale, views::sidebar::SidebarMode::Rail, sidebar_top)
             })
             .child(views::sidebar::resize_handle(s.sidebar_collapsed, &p))
             .child(
@@ -18071,6 +18078,46 @@ mod tests {
         assert!(
             rt.find("sidebar").is_some(),
             "the sidebar menu is shown again"
+        );
+    }
+
+    /// The mobile menu is a launcher, not a rail: it shows NO selection chrome.
+    /// Even on a route that would light a tab on desktop, the menu drops every nav
+    /// dot (option B) so nothing reads as "selected".
+    #[test]
+    fn the_mobile_menu_drops_the_nav_selection_dots() {
+        // Narrow window + menu shown, on the Albums route (a desktop rail would
+        // fill the Albums dot).
+        let rt = booted(500.0, 720.0, |s| s.route = Route::Albums);
+        assert!(rt.find("sidebar").is_some(), "the mobile menu renders");
+        for key in [
+            "nav-home-dot",
+            "nav-albums-dot",
+            "nav-artists-dot",
+            "nav-playlists-dot",
+            "nav-genres-dot",
+            "nav-library-dot",
+        ] {
+            assert!(
+                rt.find(key).is_none(),
+                "{key} must not render on the mobile menu (no selection chrome)"
+            );
+        }
+    }
+
+    /// The desktop rail keeps its nav dots (the selection indicator): the menu-only
+    /// suppression must not leak onto desktop.
+    #[test]
+    fn the_desktop_rail_keeps_the_nav_selection_dots() {
+        // A wide window boots the desktop rail (booted sets sidebar_collapsed = false).
+        let rt = booted(1100.0, 720.0, |s| s.route = Route::Albums);
+        assert!(
+            rt.find("nav-albums-dot").is_some(),
+            "the rail shows the active nav dot"
+        );
+        assert!(
+            rt.find("nav-home-dot").is_some(),
+            "the rail shows every nav dot"
         );
     }
 

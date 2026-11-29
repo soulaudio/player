@@ -471,22 +471,27 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
     }
 
-    col().key("artist-detail").grow(1.0).min_h(0.0).min_w(0.0).child(
-        col()
-            .key("artist-detail-content")
-            .padding(space::PANE)
-            .child(hero)
-            .child(top)
-            .child(disc)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(24.0)
-            .grow(1.0)
-            .min_h(0.0)
-            // `min_w(0)`: the discography grid must reflow on resize-down, not overflow.
-            .min_w(0.0),
-    )
+    col()
+        .key("artist-detail")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(
+            col()
+                .key("artist-detail-content")
+                .padding(space::PANE)
+                .child(hero)
+                .child(top)
+                .child(disc)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                // `min_w(0)`: the discography grid must reflow on resize-down, not overflow.
+                .min_w(0.0),
+        )
 }
 
 /// One Discography row (list mode): a small square cover, the album name, and

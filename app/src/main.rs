@@ -5213,9 +5213,29 @@ fn scene_grid(s: &mut State) {
 /// validate the chip row's wrap + padding + width at desktop and mobile widths.
 fn scene_albums_filters(s: &mut State) {
     const MANY_GENRES: &[&str] = &[
-        "Ambient", "Classical", "Electronic", "Folk", "Jazz", "Hip-Hop", "Rock", "Pop",
-        "Metal", "Blues", "Country", "Reggae", "Soul", "Funk", "Disco", "Techno", "House",
-        "Drum & Bass", "Experimental", "Post-Rock", "Shoegaze", "Synthwave", "Trip-Hop",
+        "Ambient",
+        "Classical",
+        "Electronic",
+        "Folk",
+        "Jazz",
+        "Hip-Hop",
+        "Rock",
+        "Pop",
+        "Metal",
+        "Blues",
+        "Country",
+        "Reggae",
+        "Soul",
+        "Funk",
+        "Disco",
+        "Techno",
+        "House",
+        "Drum & Bass",
+        "Experimental",
+        "Post-Rock",
+        "Shoegaze",
+        "Synthwave",
+        "Trip-Hop",
         "Downtempo",
     ];
     let mut lib = Vec::new();
@@ -6258,10 +6278,10 @@ mod tests {
 
         let mut max_card_right = 0.0f32;
         for slot in 0..20 {
-            if let Some((r, op)) = rt.presented(&format!("album-{slot}")) {
-                if op > 0.01 {
-                    max_card_right = max_card_right.max(r[0] + r[2]);
-                }
+            if let Some((r, op)) = rt.presented(&format!("album-{slot}"))
+                && op > 0.01
+            {
+                max_card_right = max_card_right.max(r[0] + r[2]);
             }
         }
         assert!(max_card_right > 0.0, "album cards render after the resize");
@@ -6336,10 +6356,10 @@ mod tests {
         rt.frame(0.0);
         let mut max_card_right = 0.0f32;
         for slot in 0..8 {
-            if let Some((r, op)) = rt.presented(&format!("artist-{slot}")) {
-                if op > 0.01 {
-                    max_card_right = max_card_right.max(r[0] + r[2]);
-                }
+            if let Some((r, op)) = rt.presented(&format!("artist-{slot}"))
+                && op > 0.01
+            {
+                max_card_right = max_card_right.max(r[0] + r[2]);
             }
         }
         assert!(max_card_right > 0.0, "artist cards render after the resize");
@@ -6527,7 +6547,8 @@ mod tests {
             scale: 1.0,
         };
         // (label, setup), each setup builds a fully-populated State for that page.
-        let pages: &[(&str, fn(&mut State))] = &[
+        type Page = (&'static str, fn(&mut State));
+        let pages: &[Page] = &[
             ("home", |s| {
                 seed_demo_library(s);
                 s.route = Route::Home;

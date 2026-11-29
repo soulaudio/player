@@ -91,6 +91,9 @@ fn bench_cover_decode_media() {
     // file and decodes it DOWN to the 320px tile (Thumb) on the priority pool, instead of the
     // full-res rune `load_mime` the `bench_cover_decode` baseline above measures. Disk caching
     // is off under `cfg(test)`, so "cold" is a pure decode; "warm" is a pure memory hit.
+    // CAVEAT: the "cold" ms also includes a `forget_path` + `settle` (pump + thread yield) per
+    // iter, a small fixed overhead on top of the decode, so treat it as an upper bound; the
+    // decode itself is the dominant term and the comparison to the baseline stays directional.
     use crate::media::{DisplaySize, MediaCache, MediaKey};
     let dir = std::env::temp_dir().join(format!("soul-media-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

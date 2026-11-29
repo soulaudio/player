@@ -13569,7 +13569,7 @@ mod tests {
         assert_eq!(rt.state.dragging_slider, None, "the drag has ended");
     }
 
-    /// Scrolling the wheel over the volume row nudges the volume, up (dy < 0)
+    /// Scrolling the wheel over the volume row nudges the volume, up (dy > 0)
     /// louder, down quieter, the end-to-end path through `on_wheel` →
     /// `wheel_volume_delta` → `set_volume`. Starts mid-range so both directions
     /// move (the default 1.0 is already at the ceiling).
@@ -13585,16 +13585,16 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("volume-row").expect("the volume row renders");
-        // Scroll up → one 5% step louder.
-        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+        // Scroll up (dy > 0) → one 5% step louder.
+        rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
         rt.frame(0.0);
         assert!(
             (rt.state.volume - 0.55).abs() < 1e-6,
             "scroll up raised the volume, got {}",
             rt.state.volume
         );
-        // Scroll down → back to 0.5.
-        rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+        // Scroll down (dy < 0) → back to 0.5.
+        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
         rt.frame(0.0);
         assert!(
             (rt.state.volume - 0.50).abs() < 1e-6,

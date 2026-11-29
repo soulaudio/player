@@ -49,7 +49,7 @@ fn icon(dark: bool) -> Option<TrayIcon> {
     } else {
         include_bytes!("../icons/icon-light.png")
     };
-    let img = image::load_from_memory(png).ok()?.to_rgba8();
+    let img = image::load_from_memory(png).ok()?.to_rgba8(); // arch-allow: one-shot tray icon from a bundled PNG at startup, no MediaCache in scope
     let (w, h) = img.dimensions();
     Some(TrayIcon::rgba(w, h, img.into_raw()))
 }

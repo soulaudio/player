@@ -47,7 +47,7 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary) -> PlaylistCover {
         .custom_cover
         .clone()
         .map(|p| p.to_string_lossy().into_owned());
-    choose_playlist_cover(custom, &resolved, |id| s.host.art(id).is_some())
+    choose_playlist_cover(custom, &resolved, |id| s.media.has_art(&s.host, id))
 }
 
 /// Render a playlist's cover square at `size` pt: the user-set custom cover image

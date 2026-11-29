@@ -40,6 +40,8 @@ use soul_player_host::{
 };
 
 mod app_location;
+#[cfg(test)]
+mod arch_tests;
 mod config;
 mod covers;
 #[cfg(test)]
@@ -74,8 +76,6 @@ mod theme;
 mod ui;
 mod update;
 mod views;
-
-use views::player::ArtCache;
 
 /// The UI locales shipped besides the English fallback (see `locales/app.yml`).
 pub(crate) const LOCALES: &[&str] = &["en", "de", "es", "zh", "cs", "ja"];
@@ -1105,16 +1105,13 @@ struct State {
     /// Last track id a now-playing toast was considered for, independent of the
     /// media session (`media_last_id`) so the toast fires on every platform.
     notify_last_id: Option<u32>,
-    /// Cover-art decode cache (`views::player::ArtCache`), wired up with the
-    /// app's `Waker` in `setup_art` below.
-    art: ArtCache,
     /// Album-scans texture cache (`scan_art::ScanArtCache`): two-tier (thumb/full),
     /// bounded, JXL via `jxl-oxide`. Wired with the app's `Waker` in `setup_art`.
     scan_art: scan_art::ScanArtCache,
-    /// The unified media-loading cache (`media::MediaCache`): covers, artists, scans,
-    /// generated and custom images decode through one priority pool into a byte-budgeted
-    /// LRU. Wired with the app's `Waker` in `setup_art`; consumers are repointed onto it
-    /// in later tasks (this task only stands the module up).
+    /// The unified media-loading cache (`media::MediaCache`): covers, artists, generated
+    /// and custom images decode through one priority pool into a byte-budgeted LRU + disk
+    /// thumb cache, with ThumbHash placeholders. Wired with the app's `Waker` in `setup_art`;
+    /// covers + artists route through it (the scans gallery joins in Task 5).
     media: media::MediaCache,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
@@ -1394,7 +1391,6 @@ impl State {
             media_last_push: None,
             focused: true,
             notify_last_id: None,
-            art: ArtCache::new(),
             scan_art: scan_art::ScanArtCache::new(),
             media: media::MediaCache::new(),
             scans_viewer: None,
@@ -4645,6 +4641,13 @@ fn settle_scrub(scrub: Option<f64>, still_dragging: bool, position: f64) -> Opti
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Drain the media cache's completion mailbox every frame: a decode finishes on the
+    // priority pool, lands its texture + ThumbHash sidecar in the mailbox, and is uploaded
+    // into the cache HERE on the UI thread. A worker also pokes `pump` via `AppHandle::update`
+    // when it finishes, but pumping each frame guarantees a decoded cover appears even for a
+    // request issued before the app handle was wired (`pump` is interior-mutable, so `&State`
+    // suffices and there is no per-frame tag read or disk I/O when the mailbox is empty).
+    s.media.pump();
     let p = theme::palette(is_dark(s.theme_pref, cx.system_dark()));
     let scale = cx.env().scale;
     // Keyboard focus ring in the theme's own colour (the old app's
@@ -5589,11 +5592,10 @@ fn start_taskbar_icon_theming(
     let _ = (hwnd, tray_host, ah);
 }
 
-/// `AppSpec::setup`: wires the app's `Waker` into the cover-art cache and the
+/// `AppSpec::setup`: wires the app's `Waker` into the unified media cache and the
 /// album-scans texture cache (cheat-sheet §5b/§6a) so a decoded cover or scan
 /// wakes a redraw instead of needing a poll loop.
 fn setup_art(s: &mut State, waker: Waker) {
-    s.art.wire(waker.clone());
     s.media.wire(waker.clone());
     s.scan_art.wire(waker);
 }

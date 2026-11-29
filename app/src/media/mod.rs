@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rune::{AppHandle, Image, ImageCache, Waker};
@@ -167,6 +168,24 @@ impl MediaCache {
         let v = host.art(id).is_some();
         self.has_art.borrow_mut().insert(id, v);
         v
+    }
+
+    /// Drop every cached tier of a custom-cover file so the next request re-reads and
+    /// re-decodes it. A playlist's custom cover is overwritten in place at the SAME path
+    /// (`PlaylistStore::set_custom_cover`), so the in-memory entry (keyed by path, not
+    /// content) would otherwise keep serving the stale decode after a same-extension
+    /// replace. Mirrors the old `ArtCache::forget_path`. The disk entry (keyed by the new
+    /// file's size+mtime) differs from the stale one, so it is not re-read.
+    pub(crate) fn forget_path(&self, path: &Path) {
+        let key = MediaKey::CustomCover(path.to_path_buf());
+        self.stamps.borrow_mut().remove(&key);
+        self.placeholders.borrow_mut().remove(&key);
+        for tier in [Tier::Placeholder, Tier::Thumb, Tier::Full] {
+            let ck = (key.clone(), tier);
+            self.mem.borrow_mut().remove(&ck);
+            self.failed.borrow_mut().remove(&ck);
+            self.inflight.borrow_mut().remove(&ck);
+        }
     }
 
     pub(crate) fn image(
@@ -412,6 +431,20 @@ impl MediaCache {
     #[cfg(test)]
     pub(crate) fn cached(&self, key: MediaKey, tier: Tier) -> Option<Image> {
         self.mem.borrow_mut().get(&(key, tier))
+    }
+
+    /// Test-only: the content-addressed id of a cached custom-cover texture (whichever tier
+    /// is cached), or `None`. Lets a call-site test assert `forget_path` ran, by checking a
+    /// re-decode of a replaced file yields a DIFFERENT id (ids are content-addressed).
+    #[cfg(test)]
+    pub(crate) fn cached_path_id(&self, path: &Path) -> Option<rune::ImageId> {
+        let key = MediaKey::CustomCover(path.to_path_buf());
+        for tier in [Tier::Full, Tier::Thumb] {
+            if let Some(img) = self.mem.borrow_mut().get(&(key.clone(), tier)) {
+                return Some(img.id());
+            }
+        }
+        None
     }
 
     /// Test-only: point the disk cache at a tempdir (production wires the app cache dir).

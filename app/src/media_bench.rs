@@ -86,6 +86,44 @@ fn bench_cover_decode() {
 
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_cover_decode_media() {
+    // AFTER: today's cover path routed through the media module. A `CustomCover` reads the
+    // file and decodes it DOWN to the 320px tile (Thumb) on the priority pool, instead of the
+    // full-res rune `load_mime` the `bench_cover_decode` baseline above measures. Disk caching
+    // is off under `cfg(test)`, so "cold" is a pure decode; "warm" is a pure memory hit.
+    use crate::media::{DisplaySize, MediaCache, MediaKey};
+    let dir = std::env::temp_dir().join(format!("soul-media-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cover.jpg");
+    std::fs::write(&path, fixture_jpeg(1024)).unwrap();
+    let host = soul_player_host::PlayerHandle::offline();
+    let want = DisplaySize {
+        px: 160.0,
+        scale: 2.0,
+    };
+
+    let mut media = MediaCache::new();
+    media.wire(std::sync::Arc::new(|| {}));
+    // Cold: `forget_path` drops the prior decode so each iter re-reads + re-decodes the 1024px
+    // JPEG down to the 320px tile on the pool (one pool, reused, so no per-iter thread spawn).
+    time_ms("cover_decode cold (media module, tile-size)", 50, || {
+        media.forget_path(&path);
+        let _ = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
+        media.settle();
+    });
+
+    // Warm: decode once, then time pure memory hits (no file read, no decode).
+    let _ = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
+    media.settle();
+    time_ms("cover_decode warm (media memory hit)", 10_000, || {
+        let f = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
+        let _ = std::hint::black_box(f.full);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_parallel_decode() {
     // Throughput of N cold JXL decodes serialized vs the scan pool is measured in Task 5;
     // here record the single-thread cold-decode cost as the parallel-throughput denominator.

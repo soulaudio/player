@@ -51,6 +51,15 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         }
     }
 
+    /// Drop one entry (if present), reclaiming its bytes. Used to invalidate a custom-cover
+    /// texture when its file is replaced in place (see `MediaCache::forget_path`).
+    pub(crate) fn remove(&mut self, k: &K) {
+        if let Some((_, b)) = self.map.remove(k) {
+            self.bytes -= b;
+            self.order.retain(|x| x != k);
+        }
+    }
+
     fn touch(&mut self, k: &K) {
         self.order.retain(|x| x != k);
         self.order.push_back(k.clone());

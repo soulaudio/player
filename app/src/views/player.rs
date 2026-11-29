@@ -6,19 +6,16 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Borrow;
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rune::tok::motion;
-use rune::{
-    Align, Cursor, Cx, El, Icon, Image, ImageCache, SurfaceFit, Waker, WheelEvent, col, el, icon,
-    row, text,
-};
+use rune::{Align, Cursor, Cx, El, Icon, Image, SurfaceFit, WheelEvent, col, el, icon, row, text};
 use soul_player_host::generated_cover;
-use soul_player_host::{Command, PlayerHandle, RepeatMode, SignalPath, SourceFormat, TrackView};
+use soul_player_host::{Command, RepeatMode, SignalPath, SourceFormat, TrackView};
 
+use crate::media::{DisplaySize, MediaKey};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
@@ -109,10 +106,6 @@ fn signal_path_summary(sp: &SignalPath) -> String {
 const COVER_SIZE: f32 = 40.0;
 /// Queue-row cover side: the old app's small `TrackItem` thumbnail (`w-8`, 32 px).
 pub const QUEUE_COVER: f32 = 32.0;
-/// Covers decode at this size (×the device scale), generous so the 160 pt
-/// album-grid cards stay crisp, with the 40 pt now-playing and 36 pt queue
-/// covers downscaling from the same cached decode.
-const DECODE_PX: f32 = 160.0;
 /// NowPlayingPanel padding: the old app's `p-4` (16 px).
 const NP_PAD: f32 = space::LG;
 /// The controls block below the now-playing row (old app's `px-4 pt-2 pb-4`).
@@ -135,15 +128,6 @@ const ROW_GAP: f32 = space::SM;
 /// centre play/pause button is a touch larger.
 const BTN_SIZE: f32 = 32.0;
 const PLAY_SIZE: f32 = 40.0;
-
-/// Max decoded covers kept in each image cache. A decoded cover is tens to hundreds
-/// of KB (RGBA at `DECODE_PX`), so without a bound a long browse session over a large
-/// library grows the caches monotonically toward an out-of-memory. 512 covers is a
-/// generous working set (roughly 50-150 MB) that comfortably covers a scroll window.
-const COVER_CACHE_CAP: usize = 512;
-/// `has_art` holds only a cheap `bool` per id, so it can keep a much larger working
-/// set before its bound matters.
-const HAS_ART_CACHE_CAP: usize = 16_384;
 
 /// A size-bounded insertion-ordered (FIFO) cache: at most `cap` live entries; inserting
 /// a NEW key past the cap evicts the oldest-inserted one. Used for the decoded-cover
@@ -188,7 +172,9 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.map.insert(k, v);
     }
 
-    fn remove<Q>(&mut self, k: &Q)
+    // `pub(crate)` so `media::MediaCache::forget_path` can invalidate a replaced custom
+    // cover across its negative/placeholder/stamp caches (all `BoundedCache`).
+    pub(crate) fn remove<Q>(&mut self, k: &Q)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -201,141 +187,6 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
-    }
-}
-
-/// Cover-art decode cache (cheat-sheet §6a). Rune's pre-release has no
-/// "load this track's art" helper, so this wraps `rune::ImageCache` +
-/// `PlayerHandle::art` with a per-id memo, each cover decodes once, not
-/// once per ~8 Hz `Tick` re-render. `cache` is `None` until `AppSpec::setup`
-/// (see `main.rs`) wires the app's `Waker` into it; before that, and
-/// whenever a track has no art or is still decoding, callers fall back to a
-/// themed placeholder box (`cover_el` below) rather than blocking the panel.
-pub struct ArtCache {
-    cache: Option<ImageCache>,
-    images: RefCell<BoundedCache<u32, Image>>,
-    /// Memoized decodes keyed by an absolute file path rather than a track
-    /// id, for covers that live on disk independent of any track (a
-    /// playlist's custom cover image). Kept separate from `images` since the
-    /// two never collide and never need to invalidate each other.
-    path_images: RefCell<BoundedCache<PathBuf, Image>>,
-    /// Generated covers (`soul_player_host::generated_cover`) for albums / artists with no
-    /// art, keyed by their seed, every track of an art-less album shares one decode.
-    generated: RefCell<BoundedCache<u64, Image>>,
-    /// Whether a track has real art (artist avatars ask before choosing art vs generated).
-    has_art: RefCell<BoundedCache<u32, bool>>,
-}
-
-impl ArtCache {
-    pub fn new() -> Self {
-        Self {
-            cache: None,
-            images: RefCell::new(BoundedCache::new(COVER_CACHE_CAP)),
-            path_images: RefCell::new(BoundedCache::new(COVER_CACHE_CAP)),
-            generated: RefCell::new(BoundedCache::new(COVER_CACHE_CAP)),
-            has_art: RefCell::new(BoundedCache::new(HAS_ART_CACHE_CAP)),
-        }
-    }
-
-    /// Called once from `AppSpec::setup` with the app's `Waker`: the decode
-    /// workers call it when a cover finishes, so the next frame just picks
-    /// up the now-ready pixels with no further plumbing (`examples/live-values`'s
-    /// pattern, cheat-sheet §5b).
-    pub fn wire(&mut self, waker: Waker) {
-        self.cache = Some(ImageCache::new(waker));
-    }
-
-    fn image_for(&self, id: u32, host: &PlayerHandle, scale: f32) -> Option<Image> {
-        if let Some(image) = self.images.borrow().get(&id) {
-            return Some(image.clone());
-        }
-        let cache = self.cache.as_ref()?;
-        let cover = host.art(id)?;
-        let image = cache.load_mime(cover.bytes, &cover.mime, DECODE_PX, scale);
-        self.images.borrow_mut().insert(id, image.clone());
-        Some(image)
-    }
-
-    /// The generated cover for `seed` (rendered once, then memoized and shared).
-    fn generated_image(&self, seed: u64, scale: f32) -> Option<Image> {
-        if let Some(image) = self.generated.borrow().get(&seed) {
-            return Some(image.clone());
-        }
-        let cache = self.cache.as_ref()?;
-        // Rendered at the decode size (capped, a generated gradient gains nothing above it).
-        let px = (DECODE_PX * scale).clamp(64.0, 320.0) as u32;
-        let png = generated_cover::render_png(seed, px);
-        let image = cache.load_mime(png, "image/png", DECODE_PX, scale);
-        self.generated.borrow_mut().insert(seed, image.clone());
-        Some(image)
-    }
-
-    /// Like [`Self::image_for`] but keyed by an absolute file path instead of
-    /// a track id, for a cover image that lives on disk on its own (a
-    /// playlist's custom cover). Reads the file once, memoizes the decode by
-    /// path, and returns `None`, never panicking, when the cache isn't wired
-    /// yet or the file can't be read.
-    ///
-    /// `pub(crate)` so the artwork-crop dialogue
-    /// (`views::artwork_crop`) can draw the source image at an arbitrary
-    /// displayed size + offset (a custom `pixels_fit`), which `cover_from_path`,
-    /// fixed to a square `Fit` box, can't express.
-    pub(crate) fn image_for_path(&self, path: &Path, scale: f32) -> Option<Image> {
-        if let Some(image) = self.path_images.borrow().get(path) {
-            return Some(image.clone());
-        }
-        let cache = self.cache.as_ref()?;
-        let bytes = std::fs::read(path).ok()?;
-        let image = cache.load_mime(bytes, mime_from_ext(path), DECODE_PX, scale);
-        self.path_images
-            .borrow_mut()
-            .insert(path.to_path_buf(), image.clone());
-        Some(image)
-    }
-
-    /// Drop `path`'s memoized decode, if any, so the next [`Self::image_for_path`]
-    /// re-reads the file from disk instead of serving a stale cached image.
-    /// A playlist's custom cover always lives at the same `cover.<ext>` path
-    /// (`PlaylistStore::set_custom_cover` overwrites it in place), so without
-    /// this, replacing a cover with a different image of the same extension
-    /// would keep showing the old one until restart.
-    pub fn forget_path(&self, path: &Path) {
-        self.path_images.borrow_mut().remove(path);
-    }
-
-    /// Test-only: `path`'s currently memoized decode's content-addressed
-    /// [`rune::ImageId`] (`rune::Image::id`), if any. Lets a test assert
-    /// [`Self::forget_path`] actually ran at a call site by checking that a
-    /// re-read picks up a *different* id (new file bytes hash differently),
-    /// rather than comparing decoded pixels, which the tiny fixture images
-    /// tests use never produce (they're deliberately too small to decode).
-    #[cfg(test)]
-    pub(crate) fn path_image_id(&self, path: &Path) -> Option<rune::ImageId> {
-        self.path_images.borrow().get(path).map(Image::id)
-    }
-}
-
-/// Guess a cover image's MIME type from its file extension (lower-cased).
-/// Covers the extensions a playlist custom cover can be saved under
-/// (`playlists::store::CUSTOM_COVER_EXTENSIONS`); anything else defaults to
-/// JPEG, matching the backend's own embedded/external cover-art guesser.
-fn mime_from_ext(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        _ => "image/jpeg",
-    }
-}
-
-impl Default for ArtCache {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -390,19 +241,23 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    // `host.art` re-reads tags, so remember which cover tracks have none.
-    let known = s.art.has_art.borrow().get(&cover_id).copied();
-    let has_art = known.unwrap_or_else(|| {
-        let has = s.host.art(cover_id).is_some();
-        s.art.has_art.borrow_mut().insert(cover_id, has);
-        has
-    });
-    if has_art {
+    // A cover track with real art shares the `TrackEmbedded` decode with the grid / now-playing
+    // (`s.media.has_art` memoizes the tag read). Art-less: the generated cover seeded by the
+    // ARTIST (not the album), so an art-less artist keeps one look everywhere. The `Artist` key
+    // resolves `host.art(cover_id)` else that seed inside the module's off-thread `produce`.
+    if s.media.has_art(&s.host, cover_id) {
         return cover(s, Some(cover_id), size, corner, p, scale);
     }
-    let image =
-        generated_cover::artist_seed(artist).and_then(|seed| s.art.generated_image(seed, scale));
-    image_el(image, size, corner, p)
+    let frame = s.media.image(
+        MediaKey::Artist {
+            cover_id,
+            seed: generated_cover::artist_seed(artist),
+        },
+        &s.host,
+        s.app_handle.clone(),
+        DisplaySize { px: size, scale },
+    );
+    image_el(frame.full, size, corner, p)
 }
 
 /// A rounded cover box at `size` pt: the track's decoded art if ready, else its generated
@@ -412,31 +267,32 @@ pub fn cover(s: &State, id: Option<u32>, size: f32, corner: f32, p: &Palette, sc
     let Some(id) = id else {
         return cover_placeholder(size, corner, p);
     };
-    match s.art.image_for(id, &s.host, scale) {
-        // Carry the pixels as soon as the image exists and has not errored, even
-        // while it is still decoding. Pending pixels draw nothing (the muted box
-        // reads as the placeholder until they land), but the element now owns the
-        // `Pixels` source, so rune subscribes its repaint waker and swaps in the
-        // cover the instant that specific decode finishes, with no dependence on
-        // a playback/scan tick. A missing or failed image keeps the note.
-        Some(image) if image.error().is_none() => el()
-            .key("cover")
-            .size(size, size)
-            .radius(corner)
-            .fill(p.muted)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit),
-        Some(_) => cover_placeholder(size, corner, p),
-        None => {
-            let image =
-                generated_seed_for_track(s, id).and_then(|seed| s.art.generated_image(seed, scale));
-            if let Some(image) = &image {
-                // Memoize under the track id too: later frames skip the art lookup and the
-                // library scan entirely, exactly like a track with real art.
-                s.art.images.borrow_mut().insert(id, image.clone());
-            }
-            image_el(image, size, corner, p)
-        }
+    let want = DisplaySize { px: size, scale };
+    // A track with real art: request it through the module and draw it when the decode lands.
+    // While it decodes, `frame.full` is `None`, so `image_el` shows the muted placeholder (the
+    // old "carry pending pixels" behaviour), NOT the generated cover, so a track with art never
+    // flashes a gradient first. `has_art` is memoized, so this is not a per-frame tag read.
+    if s.media.has_art(&s.host, id) {
+        let frame = s.media.image(
+            MediaKey::TrackEmbedded(id),
+            &s.host,
+            s.app_handle.clone(),
+            want,
+        );
+        return image_el(frame.full, size, corner, p);
     }
+    // Art-less: the generated cover (album, else artist, seeded). Decoded at the tile size,
+    // cached + shared by every track of the album, exactly like the old per-seed memo.
+    if let Some(seed) = generated_seed_for_track(s, id) {
+        let frame = s.media.image(
+            MediaKey::Generated(seed),
+            &s.host,
+            s.app_handle.clone(),
+            want,
+        );
+        return image_el(frame.full, size, corner, p);
+    }
+    cover_placeholder(size, corner, p)
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -451,17 +307,13 @@ pub fn cover_from_path(
     p: &Palette,
     scale: f32,
 ) -> El {
-    match s.art.image_for_path(path, scale) {
-        // Same as [`cover`]: carry pixels while decoding so the element owns the
-        // source and repaints itself when the decode lands.
-        Some(image) if image.error().is_none() => el()
-            .key("cover")
-            .size(size, size)
-            .radius(corner)
-            .fill(p.muted)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit),
-        _ => cover_placeholder(size, corner, p),
-    }
+    let frame = s.media.image(
+        MediaKey::CustomCover(path.to_path_buf()),
+        &s.host,
+        s.app_handle.clone(),
+        DisplaySize { px: size, scale },
+    );
+    image_el(frame.full, size, corner, p)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a
@@ -983,11 +835,12 @@ mod tests {
     use soul_player_host::PlayerHandle;
 
     use super::{
-        ArtCache, BoundedCache, generated_seed_for_track, group_remote_source, player_panel,
+        BoundedCache, generated_seed_for_track, group_remote_source, player_panel,
         wheel_volume_delta,
     };
     use crate::State;
     use crate::config;
+    use crate::media::{DisplaySize, MediaCache, MediaKey, Tier};
 
     /// The cover caches must stay BOUNDED: browsing a large library decodes one cover
     /// per distinct track id scrolled past, each tens to hundreds of KB, so an
@@ -1188,15 +1041,14 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata")
     }
 
-    /// `ArtCache::image_for` resolves and decodes real cover-art bytes end to
-    /// end (`PlayerHandle::art` -> `ImageCache::load_mime`), independent of
-    /// whether the track is actually playing: `arted.flac`'s metadata-only
-    /// fixture carries embedded art that never starts a Null-sink playback
-    /// within a short virtual-clock window, which is why the player-panel
-    /// snapshots fall back to the placeholder for it, this test proves the
-    /// cache itself, not the unrelated playback race.
+    /// `MediaCache::image(TrackEmbedded)` resolves and decodes real cover-art bytes end to
+    /// end (`PlayerHandle::art` -> the module's off-thread decode -> `ImageCache::rgba`),
+    /// independent of whether the track is actually playing: `arted.flac`'s metadata-only
+    /// fixture carries embedded art that never starts a Null-sink playback within a short
+    /// virtual-clock window, which is why the player-panel snapshots fall back to the
+    /// placeholder for it, this test proves the module itself, not the unrelated playback race.
     #[test]
-    fn image_for_decodes_a_known_embedded_cover() {
+    fn media_decodes_a_known_embedded_cover() {
         let host = PlayerHandle::offline();
         let views = host.open_folder(&testdata_dir()).expect("scan testdata/");
         let id = views
@@ -1205,18 +1057,27 @@ mod tests {
             .expect("arted.flac view")
             .id;
 
-        let mut art = ArtCache::new();
-        art.wire(Arc::new(|| {}));
-        let image = art
-            .image_for(id, &host, 2.0)
-            .expect("known embedded art should resolve");
+        let mut media = MediaCache::new();
+        media.wire(Arc::new(|| {}));
+        let want = DisplaySize {
+            px: 160.0,
+            scale: 2.0,
+        };
+        // Headless: `image` schedules on the pool; `settle` lands the decode in the cache.
+        let _ = media.image(MediaKey::TrackEmbedded(id), &host, None, want);
+        media.settle();
+        let image = media
+            .cached(MediaKey::TrackEmbedded(id), Tier::Thumb)
+            .expect("known embedded art should resolve through the module");
         image.wait().expect("embedded cover should decode");
         assert!(image.is_ready());
         assert!(image.error().is_none());
 
-        // Cached: a second call returns the same decoded handle, not a fresh
-        // decode (the per-id memo `image_for` exists for).
-        let again = art.image_for(id, &host, 2.0).expect("memoized lookup");
+        // Cached: a second request is a pure memory hit, the same decoded handle.
+        let again = media
+            .image(MediaKey::TrackEmbedded(id), &host, None, want)
+            .full
+            .expect("memoized lookup");
         assert_eq!(again.id(), image.id());
     }
 
@@ -1242,7 +1103,7 @@ mod tests {
             .clone()
             .expect("meta.wav has an album tag");
 
-        s.art.wire(Arc::new(|| {}));
+        s.media.wire(Arc::new(|| {}));
         let seed = generated_seed_for_track(&s, a).expect("album seed");
         assert_eq!(Some(seed), gc::album_seed(&album));
         assert_eq!(
@@ -1250,11 +1111,26 @@ mod tests {
             Some(seed),
             "same album, same cover"
         );
-        let image = s.art.generated_image(seed, 2.0).expect("generated");
+        let want = DisplaySize {
+            px: 160.0,
+            scale: 2.0,
+        };
+        let _ = s
+            .media
+            .image(MediaKey::Generated(seed), &s.host, None, want);
+        s.media.settle();
+        let image = s
+            .media
+            .cached(MediaKey::Generated(seed), Tier::Thumb)
+            .expect("generated");
         image.wait().expect("generated cover decodes");
         assert!(image.error().is_none());
         assert_eq!(
-            s.art.generated_image(seed, 2.0).unwrap().id(),
+            s.media
+                .image(MediaKey::Generated(seed), &s.host, None, want)
+                .full
+                .unwrap()
+                .id(),
             image.id(),
             "memoized: one decode per album"
         );

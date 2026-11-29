@@ -3878,7 +3878,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|size| size[0])
         .filter(|w| *w > 0.0)
         .unwrap_or(1100.0);
-    let mobile = window_w < views::sidebar::MOBILE_BREAKPOINT;
+    // The app-wide responsive handle for this frame, derived once from the
+    // committed root width. Consumers read `vp.is_mobile()` instead of comparing
+    // against a breakpoint literal (enforced by the arch test). `mobile` stays a
+    // local alias because several sites below (the shell branch, the title bar)
+    // already read a bool.
+    let vp = ui::Viewport::from_width(window_w);
+    let mobile = vp.is_mobile();
 
     // The window shell. `app-root` keeps the key `window_w`/mobile detection
     // measure (a row or col reports its laid-out width identically).
@@ -17903,6 +17909,87 @@ mod tests {
     // flips to full-screen content (`mobileShowContent`), and a back bar returns.
     // Collapse and the resize handle are desktop-only. See the original's
     // `MainLayout` / `LeftSidebar` / `NavBar`.
+
+    /// The responsive breakpoint has exactly one reader: `ui::Viewport::from_width`.
+    /// Every other "are we mobile?" decision must go through `Viewport` / `LayoutMode`,
+    /// never a bespoke constant or a hand-rolled width-vs-640 comparison. This keeps
+    /// the responsive mode one enforced concept across the whole app, not just the
+    /// sidebar. (Companion to `dropdowns_only_use_the_shared_component`.)
+    ///
+    /// Scans every `src/**/*.rs`, comments stripped. A line is skipped if it contains
+    /// the `contains` call so this scanner's own predicate lines, which necessarily
+    /// hold the banned substrings, never self-flag while `main.rs` (where the scanner
+    /// lives and where `view()` decides mobile) stays in scope. A bare 640 literal is
+    /// NOT an offense: it is a legitimate window HEIGHT in several test viewports; only
+    /// a comparison against 640 is.
+    #[test]
+    fn mobile_is_only_decided_through_the_viewport() {
+        use std::path::PathBuf;
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let is_ui = rel == "ui.rs";
+                let text = std::fs::read_to_string(&path).expect("read src file");
+                for (i, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    // Skip the scanner's own predicate lines (and any incidental string
+                    // search), so the banned substrings in this test do not self-flag.
+                    if code.contains(".contains(") {
+                        continue;
+                    }
+                    // Offender messages must NOT themselves contain the banned
+                    // substrings (these lines lack the contains call, so they are
+                    // scanned): keep them token-free so the scanner never self-flags.
+                    let here = |msg: &str| format!("{rel}:{} {} // {}", i + 1, line.trim(), msg);
+                    // (a) the breakpoint symbol may be read only inside ui.rs.
+                    if !is_ui && code.contains("breakpoint::MOBILE") {
+                        offenders.push(here("reads the breakpoint symbol outside ui.rs; use ui::Viewport"));
+                    }
+                    // (b) nobody may re-introduce a bespoke breakpoint constant.
+                    if code.contains("MOBILE_BREAKPOINT") {
+                        offenders.push(here("declares a bespoke breakpoint const; use ui::Viewport"));
+                    }
+                    // (c) no hand-rolled width/breakpoint comparison outside ui.rs.
+                    if !is_ui
+                        && (code.contains("< 640")
+                            || code.contains("<= 640")
+                            || code.contains("> 640")
+                            || code.contains(">= 640")
+                            || code.contains("<640")
+                            || code.contains("<=640")
+                            || code.contains(">640")
+                            || code.contains(">=640")
+                            || code.contains("640 <")
+                            || code.contains("640 >")
+                            || code.contains("640<")
+                            || code.contains("640>"))
+                    {
+                        offenders.push(here("hand-rolls a width/breakpoint comparison; use ui::Viewport"));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "responsive checks must go through ui::Viewport, not a bespoke breakpoint:\n{}",
+            offenders.join("\n")
+        );
+    }
 
     /// Boot `view` at a logical window size, settling two frames so the root's
     /// committed width drives the mobile branch (the first frame reads no prior

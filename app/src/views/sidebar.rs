@@ -25,10 +25,6 @@ pub const MAX_WIDTH: f32 = 480.0;
 pub const COLLAPSE_THRESHOLD: f32 = 200.0;
 /// Width of the collapsed rail (the old app's `CollapsedSidebarStrip`, `w-3`).
 pub const STRIP_WIDTH: f32 = 12.0;
-/// Below this logical window width the shell goes single-pane "mobile": the
-/// sidebar is the full-width menu and a nav tap flips to full-screen content.
-/// Matches the original's `MOBILE_BREAKPOINT` (Tailwind `sm`, 640 px).
-pub const MOBILE_BREAKPOINT: f32 = 640.0;
 /// Width of the invisible drag strip straddling the sidebar's right edge.
 const HANDLE_WIDTH: f32 = 6.0;
 

@@ -591,7 +591,11 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let width = cx
         .layout_size("library-page")
         .map(|[w, _]| {
-            if w <= 640.0 {
+            // The compact boundary IS the app-wide mobile breakpoint, routed through
+            // `Viewport` so the pane folds its columns on the same line the shell goes
+            // single-pane (no second, drifting 640 literal). The wide-columns boundary
+            // (760) is library-specific and stays a local literal.
+            if crate::ui::Viewport::from_width(w).is_mobile() {
                 RowWidth::Compact
             } else if w > 760.0 {
                 RowWidth::Wide

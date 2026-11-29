@@ -347,10 +347,6 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             circular: false,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
-            // The DR badge follows the same loudness-columns toggle the Tracks
-            // page uses (Settings -> Appearance), so turning loudness off hides
-            // it on the album grid cards too.
-            dr: s.show_loudness_columns.then_some(a.dr).flatten(),
         },
         card_w,
         scale,
@@ -1536,10 +1532,12 @@ mod tests {
         );
     }
 
-    /// Through the real Albums grid: an album whose tracks are analyzed shows a DR badge on
-    /// its cover carrying the mean DR; an un-analyzed album shows none.
+    /// The album DR indicator belongs on the detail page, not the grid: album grid cards
+    /// never paint a DR badge on the cover, even for a fully-analyzed album with the
+    /// loudness columns turned on. (The album DR still rides the detail header's meta line,
+    /// see `album_detail_header_shows_the_album_dr_when_analyzed`.)
     #[test]
-    fn album_card_shows_the_mean_dr_badge_when_analyzed() {
+    fn album_grid_cards_never_show_a_dr_badge() {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1562,14 +1560,14 @@ mod tests {
         };
 
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
-        // Album "X": mean(6, 12) = 9 → "DR9". Album "Y": un-analyzed → no badge.
+        // Album "X" is fully analyzed (mean 9), "Y" is not: neither may paint a badge.
         s.library = vec![
             dr_track(1, "X", Some(6.0)),
             dr_track(2, "X", Some(12.0)),
             dr_track(3, "Y", None),
         ];
         s.route = crate::Route::Albums;
-        s.show_loudness_columns = true; // DR badges follow this toggle
+        s.show_loudness_columns = true; // even with loudness on, the grid stays badge-free
 
         let env = Env {
             system_dark: true,
@@ -1579,28 +1577,9 @@ mod tests {
         rt.frame(0.0);
 
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-        let dr_badges: Vec<&String> = texts.iter().filter(|t| t.starts_with("DR")).collect();
-        assert_eq!(
-            dr_badges,
-            vec!["DR9"],
-            "exactly the analyzed album shows its mean-DR badge; got {texts:?}"
-        );
-
-        // The DR badge follows the loudness-columns toggle, same as the Tracks
-        // page: turning it off hides the badge on the album grid cards.
-        rt.update(|st: &mut State, _tx: &mut rune::Tx| st.show_loudness_columns = false);
-        rt.frame(0.0);
-        // Skip `exiting` elements: the removed badge lingers mid exit-animation
-        // with its stale "DR9" text until it settles.
-        let after: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| !e.exiting)
-            .filter_map(|e| e.text)
-            .collect();
         assert!(
-            !after.iter().any(|t| t.starts_with("DR")),
-            "loudness off -> no DR badge on the album cards; got {after:?}"
+            !texts.iter().any(|t| t.starts_with("DR")),
+            "album grid cards must not paint a DR badge, DR belongs on the detail page; got {texts:?}"
         );
     }
 

@@ -32,7 +32,7 @@ soul-audio-index = { git = "https://github.com/soulaudio/soul-audio-core", branc
 # `N = 0` (zero-cost passthrough) so catalog readers go through the same
 # cache-capable seam the DAP uses, behavior-preserving for now. Path dep: not
 # yet on the core crate's git main.
-soul-audio-repository = { path = "D:/dev/soulaudio/core-soulidx-cache/crates/soul-audio-repository" }
+soul-audio-repository = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-repository" }
 soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
 # Portable no_std playlist model (durable locators + snapshots, editable
 # playlists, cover selection), shared with the DAP firmware; `types.rs`

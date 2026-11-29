@@ -7407,6 +7407,131 @@ mod tests {
         );
     }
 
+    /// NAV-INSTANT benchmark (nav-latency-report B1/B2): click -> first-paint and click ->
+    /// content-ready for the browse pages, driving the REAL top-level [`view`] through the
+    /// `Runtime`.
+    ///
+    /// * first-paint = the wall time of the first `rt.frame()` after `s.route = route` (the frame
+    ///   that mounts the new page). With the cover byte/tag I/O moved off the UI thread (F1) this
+    ///   is pure view-build + layout and is INDEPENDENT of whether the covers are cold, which is
+    ///   the whole point: the page opens immediately and covers stream in. BEFORE the fix, this
+    ///   first frame paid up to two blocking `host.art` reads PER visible tile (~30-40 USB-drive
+    ///   cover reads), which was the "noticeable moment".
+    /// * content-ready = settle the decode pool (pump every scheduled cover) + one more frame: how
+    ///   long the first screenful of covers takes to resolve on the 3..6-worker pool.
+    ///
+    /// B1 (synthetic, offline host): always runs; covers fall back to generated PNGs (no disk/tag
+    /// I/O), isolating the CPU first-paint cost and asserting it stays well under a 16 ms frame
+    /// (the tripwire against blocking work creeping back onto the view build). B2 (the REAL
+    /// library, `SOUL_MEDIA_BENCH_LIB`, default `E:\audio-library`, READ-ONLY): opens the library
+    /// through the host so `host.art` serves real embedded covers, and reports the real cold
+    /// content-ready; skipped (printed) when the library is absent.
+    ///
+    /// `#[ignore]`, release: run with
+    ///   `cargo test -p soul-player-rune --release bench_nav_first_paint -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_nav_first_paint() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        /// One first-paint + content-ready pass over the browse routes for an already-built State.
+        /// `budget_ms` asserts the first-paint budget (synthetic only); the real library just
+        /// reports (its first-paint is cover-independent, its content-ready reflects real decodes).
+        fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
+            s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
+            s.route = Route::Home;
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+            rt.frame(0.0); // mount the chrome once so we time the NAV, not first startup
+            rt.frame(0.016);
+            for (name, route) in [
+                ("Albums", Route::Albums),
+                ("Artists", Route::Artists),
+                ("Tracks", Route::Library),
+            ] {
+                rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
+                let t = Instant::now();
+                rt.frame(1.0); // click -> first-paint (builds + lays out the new page)
+                let first_paint = t.elapsed();
+                let t = Instant::now();
+                rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle()); // pump the visible covers
+                rt.frame(2.0);
+                let content_ready = t.elapsed();
+                eprintln!(
+                    "[nav {label}] {name:<8} first-paint {first_paint:>10.2?}   content-ready {content_ready:>10.2?}"
+                );
+                if let Some(budget) = budget_ms {
+                    let ms = first_paint.as_secs_f64() * 1000.0;
+                    assert!(
+                        ms < budget,
+                        "[nav {label}] {name} first-paint {ms:.2} ms exceeds the {budget:.0} ms \
+                         budget: a nav must paint within a frame, so a regression here means \
+                         blocking work (cover I/O, un-memoized grouping) crept back onto the view."
+                    );
+                }
+                // Back to Home between routes so each nav is a fresh page mount.
+                rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
+                rt.frame(3.0);
+            }
+        }
+
+        fn synth_lib(n: u32) -> Vec<TrackView> {
+            (0..n)
+                .map(|i| {
+                    let album = i / 12;
+                    let artist = album / 8;
+                    TrackView {
+                        id: i,
+                        title: Some(format!("Track {i}")),
+                        artist: Some(Arc::from(format!("Artist {artist}"))),
+                        album: Some(Arc::from(format!("Album {album}"))),
+                        genre: Some(Arc::from(format!("Genre {}", artist % 10))),
+                        duration_secs: 180.0,
+                        album_key: album,
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        }
+
+        // ---- B1: synthetic, offline host (always runs) ----------------------------------------
+        for &n in &[2_047u32, 50_000] {
+            let mut s = State::new(PlayerHandle::offline());
+            s.library = synth_lib(n);
+            run(&format!("synthetic n={n}"), s, Some(16.0));
+        }
+
+        // ---- B2: the REAL library (read-only), if present -------------------------------------
+        let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("E:/audio-library"));
+        if root.is_dir() {
+            let host = PlayerHandle::offline();
+            match host.open_folder(&root) {
+                Ok(views) if !views.is_empty() => {
+                    eprintln!(
+                        "[nav real] library {} -- {} tracks (real embedded covers, read-only)",
+                        root.display(),
+                        views.len()
+                    );
+                    let mut s = State::new(host);
+                    s.library = views;
+                    run("real", s, None);
+                }
+                _ => eprintln!("[nav real] SKIP: could not open {}", root.display()),
+            }
+        } else {
+            eprintln!(
+                "[nav real] SKIP: {} absent (set SOUL_MEDIA_BENCH_LIB to a library root)",
+                root.display()
+            );
+        }
+    }
+
     /// Diagnostic: breaks the 1M cold-open cost down by memoized method, to pinpoint
     /// what a page's first frame actually spends its time on. `#[ignore]`; run with
     /// `cargo test -p soul-player-rune --release bench_cold_open -- --ignored --nocapture`.

@@ -47,7 +47,12 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary) -> PlaylistCover {
         .custom_cover
         .clone()
         .map(|p| p.to_string_lossy().into_owned());
-    choose_playlist_cover(custom, &resolved, |id| s.media.has_art(&s.host, id))
+    // Art-presence is no longer probed synchronously on the UI thread (F1, nav-instant): every
+    // resolved, album-distinct entry is treated as cover-bearing, and each tile then resolves its
+    // real cover or a generated fallback off the decode pool (via `cover`), the same universal
+    // fallback the album and artist grids use. A playlist with no resolvable entries still falls
+    // to the shared placeholder tile.
+    choose_playlist_cover(custom, &resolved, |_id| true)
 }
 
 /// Render a playlist's cover square at `size` pt: the user-set custom cover image

@@ -3,7 +3,14 @@ use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MediaKey {
-    TrackEmbedded(u32),
+    /// A track's cover: its embedded picture if it carries one, else the generated cover for
+    /// `seed` (album, then artist), else nothing. The `seed` folds the old `has_art`-probe branch
+    /// into the module: a view requests this ONE key and gets the best tier instantly, with the
+    /// embedded-vs-generated decision (and its blocking `host.art` read) resolved on the worker.
+    TrackEmbedded {
+        id: u32,
+        seed: Option<u64>,
+    },
     Artist {
         cover_id: u32,
         seed: Option<u64>,

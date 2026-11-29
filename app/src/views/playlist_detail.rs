@@ -565,12 +565,15 @@ pub fn page(s: &State, p: &Palette, scale: f32) -> El {
             path,
             circular: false,
         },
+        // The first playable track's cover (its embedded art, else a generated fallback, resolved
+        // off the UI thread by the shared `cover` path): no synchronous `has_art` probe gates the
+        // hero (F1, nav-instant). An empty playlist still shows the music glyph.
         None => match resolved.play_ids.first() {
-            Some(&cid) if s.media.has_art(&s.host, cid) => HeroArt::Cover {
+            Some(&cid) => HeroArt::Cover {
                 id: cid,
                 circular: false,
             },
-            _ => HeroArt::Icon(&icons::MUSIC),
+            None => HeroArt::Icon(&icons::MUSIC),
         },
     };
 

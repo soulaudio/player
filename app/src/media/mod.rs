@@ -91,7 +91,6 @@ pub(crate) struct MediaCache {
     mem: RefCell<ByteLru<CacheKey>>,
     inflight: RefCell<HashSet<CacheKey>>,
     failed: RefCell<BoundedCache<CacheKey, ()>>,
-    has_art: RefCell<BoundedCache<u32, bool>>,
     /// Persistent content-addressed thumb cache (decode-once-ever). `None` until `wire`
     /// (production) or `set_disk_root_for_test`; when `None` the module behaves exactly as
     /// the Task-2 skeleton (memory + pool only). `Arc` so a decode worker can write + prune it
@@ -149,7 +148,6 @@ impl MediaCache {
             mem: RefCell::new(ByteLru::new(MEM_BUDGET)),
             inflight: RefCell::new(HashSet::new()),
             failed: RefCell::new(BoundedCache::new(FAILED_CAP)),
-            has_art: RefCell::new(BoundedCache::new(16_384)),
             disk: None,
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
@@ -190,16 +188,6 @@ impl MediaCache {
         self.inflight.borrow_mut().clear();
         *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
         lock_mailbox(&self.done).clear();
-    }
-
-    /// Whether a track has real art (memoized; `host.art` re-reads tags).
-    pub(crate) fn has_art(&self, host: &PlayerHandle, id: u32) -> bool {
-        if let Some(v) = self.has_art.borrow().get(&id).copied() {
-            return v;
-        }
-        let v = host.art(id).is_some();
-        self.has_art.borrow_mut().insert(id, v);
-        v
     }
 
     /// Drop every cached tier of a custom-cover file so the next request re-reads and
@@ -255,8 +243,9 @@ impl MediaCache {
         }
         // The content stamp (size-INDEPENDENT, memoized) does double duty: the disk key folds it
         // with the thumb-size bucket (so the disk entry is size-aware), and `finish` compares it
-        // to detect a stale completion. The tag/stat is read at most once per key, not per frame.
-        let content = self.content_stamp(&key, host);
+        // to detect a stale completion. It is derived from in-memory ids / a cheap stat, never a
+        // blocking cover read on the UI thread (F1), and is memoized per key regardless.
+        let content = self.content_stamp(&key);
         // Only the Thumb tier is disk-cached.
         let disk_key = if tier == Tier::Thumb {
             content.map(|s| disk_stamp(s, target_px(tier, want)))
@@ -386,21 +375,30 @@ impl MediaCache {
     }
 
     /// Memoized `stamp_for`: compute the content stamp once per key and cache it (`None`
-    /// included), so a pending cover doesn't re-parse tags / re-stat its file every frame.
-    fn content_stamp(&self, key: &MediaKey, host: &PlayerHandle) -> Option<u64> {
+    /// included), so a pending cover doesn't re-stat its file every frame.
+    fn content_stamp(&self, key: &MediaKey) -> Option<u64> {
         if let Some(s) = self.stamps.borrow().get(key).copied() {
             return s;
         }
-        let s = self.stamp_for(key, host);
+        let s = self.stamp_for(key);
         self.stamps.borrow_mut().insert(key.clone(), s);
         s
     }
 
-    /// The content stamp that keys the disk cache per source variant: core's content hash where
-    /// it already rides in the key (scans / remote covers), a cheap (size, mtime) mix for a
-    /// custom-cover file, or a hash of the embedded cover bytes. `None` for sources that decode
-    /// to encoded PNGs (generated covers, the artist avatar fallback), which are not disk-cached.
-    fn stamp_for(&self, key: &MediaKey, host: &PlayerHandle) -> Option<u64> {
+    /// The content stamp that keys the disk cache per source variant. The rule is cheap and
+    /// in-memory ON THE UI THREAD: core's content hash where it already rides in the key (scans /
+    /// remote covers), a cheap (size, mtime) stat for a custom-cover FILE path, or the track /
+    /// cover id itself for an embedded cover. `None` for sources that decode to encoded PNGs
+    /// (generated covers), which are not disk-cached.
+    ///
+    /// F1 (nav-instant): an embedded cover is keyed by its track / cover id, NOT by a hash of the
+    /// embedded bytes. Hashing the bytes meant a full `host.art(id)` read (open the audio file,
+    /// extract the PICTURE block) on the UI thread inside `image` for every pending tile. The id
+    /// is already in the key, so keying by it moves the ONLY remaining byte read onto the decode
+    /// worker (see `produce`). The id is stable within a library bake; a rescan that renumbers ids
+    /// changes the disk key (a re-decode, never a stale serve), and embedded art is not replaced
+    /// in place the way a custom-cover file is (so no staleness guard is needed for it).
+    fn stamp_for(&self, key: &MediaKey) -> Option<u64> {
         match key {
             MediaKey::Scan { stamp, .. } | MediaKey::AlbumCover { stamp, .. } => Some(*stamp),
             MediaKey::CustomCover(path) => {
@@ -413,10 +411,8 @@ impl MediaCache {
                     .unwrap_or(0);
                 Some(key::mix_stamp(0, m.len(), mtime))
             }
-            MediaKey::TrackEmbedded(id) => host.art(*id).map(|c| key::bytes_stamp(&c.bytes)),
-            MediaKey::Artist { cover_id, .. } => {
-                host.art(*cover_id).map(|c| key::bytes_stamp(&c.bytes))
-            }
+            MediaKey::TrackEmbedded { id, .. } => Some(u64::from(*id)),
+            MediaKey::Artist { cover_id, .. } => Some(u64::from(*cover_id)),
             MediaKey::Generated(_) => None,
         }
     }
@@ -728,9 +724,21 @@ fn produce(
     format: Option<ImageFormat>,
 ) -> Produced {
     match key {
-        MediaKey::TrackEmbedded(id) => match host.art(*id) {
+        // The embedded picture if the track carries one, else the generated cover for `seed`
+        // (folds the old UI-thread `has_art` probe: the blocking `host.art` read happens HERE, on
+        // the worker). The byte fetch + decode is already worker territory; the view got a
+        // placeholder immediately and this result streams in via `pump`.
+        MediaKey::TrackEmbedded { id, seed } => match host.art(*id) {
             Some(cover) => decode_any_rgba(&cover.bytes, &cover.mime, max_px),
-            None => Produced::Failed,
+            None => match seed {
+                Some(seed) => Produced::Encoded {
+                    bytes: generated_cover::render_png(*seed, max_px),
+                    mime: "image/png".into(),
+                    px: want.px,
+                    scale: want.scale,
+                },
+                None => Produced::Failed,
+            },
         },
         MediaKey::Artist { cover_id, seed } => {
             if let Some(cover) = host.art(*cover_id) {
@@ -1031,19 +1039,53 @@ mod tests {
         );
     }
 
+    /// F1 (nav-instant): an embedded cover's disk-cache stamp is derived from the track / cover
+    /// id already in the key, NOT from a `host.art` read of the embedded bytes. So `content_stamp`
+    /// does NO blocking cover read on the UI thread: an OFFLINE host (whose `art` is always None)
+    /// still yields a stable, non-`None` stamp. The pre-F1 rule (hash the embedded bytes) returned
+    /// `None` here, which is exactly the per-tile UI-thread tag read that caused the nav lag.
+    #[test]
+    fn an_embedded_cover_stamp_comes_from_the_id_not_a_blocking_tag_read() {
+        let media = MediaCache::new(); // unwired: no pool, no host needed to stamp
+        assert_eq!(
+            media.content_stamp(&MediaKey::TrackEmbedded { id: 42, seed: None }),
+            Some(42),
+            "the track cover is keyed by its id, with no cover read"
+        );
+        assert_eq!(
+            media.content_stamp(&MediaKey::TrackEmbedded {
+                id: 42,
+                seed: Some(0xABCD)
+            }),
+            Some(42),
+            "the generated-fallback seed does not change the id-derived stamp"
+        );
+        assert_eq!(
+            media.content_stamp(&MediaKey::Artist {
+                cover_id: 7,
+                seed: None
+            }),
+            Some(7),
+            "an artist avatar is keyed by its cover id, with no cover read"
+        );
+        // A generated cover decodes to an encoded PNG and is not disk-cached, so it has no stamp.
+        assert_eq!(media.content_stamp(&MediaKey::Generated(1)), None);
+    }
+
     #[test]
     fn a_failed_source_is_remembered_not_retried() {
         let mut media = MediaCache::new();
         media.wire(std::sync::Arc::new(|| {}));
         let host = PlayerHandle::offline();
-        // An art-less track id on an offline host -> host.art is None -> Failed.
-        let _ = media.image(MediaKey::TrackEmbedded(999), &host, None, want());
+        // An art-less track id on an offline host with no generated fallback seed -> host.art is
+        // None -> Failed.
+        let key = MediaKey::TrackEmbedded {
+            id: 999,
+            seed: None,
+        };
+        let _ = media.image(key.clone(), &host, None, want());
         media.settle();
-        assert!(
-            media
-                .cached(MediaKey::TrackEmbedded(999), Tier::Thumb)
-                .is_none()
-        );
+        assert!(media.cached(key.clone(), Tier::Thumb).is_none());
         assert!(
             media.inflight.borrow().is_empty(),
             "a resolved decode leaves nothing in-flight"
@@ -1052,16 +1094,12 @@ mod tests {
             media
                 .failed
                 .borrow()
-                .get(&(
-                    MediaKey::TrackEmbedded(999),
-                    Tier::Thumb,
-                    cache_bucket(Tier::Thumb, want())
-                ))
+                .get(&(key.clone(), Tier::Thumb, cache_bucket(Tier::Thumb, want())))
                 .is_some(),
             "the failure is negatively cached"
         );
         // A second call neither reschedules nor re-marks the key in-flight.
-        let _ = media.image(MediaKey::TrackEmbedded(999), &host, None, want());
+        let _ = media.image(key, &host, None, want());
         assert!(
             media.inflight.borrow().is_empty(),
             "the negative cache prevents a retry"
@@ -1533,7 +1571,7 @@ mod tests {
         );
     }
 
-    /// The scan-format side table is BOUNDED (like `failed`/`has_art`/`stamps`), so browsing many
+    /// The scan-format side table is BOUNDED (like `failed`/`stamps`), so browsing many
     /// distinct scans in one session cannot grow it without end.
     #[test]
     fn scan_formats_is_bounded_and_does_not_grow_without_end() {

@@ -1328,6 +1328,46 @@ mod tests {
         );
     }
 
+    /// Skeleton-first (F4): the VERY FIRST frame after navigating to Albums paints the page
+    /// structure AND a placeholder cover tile per visible card, never a blank/frozen wait. With
+    /// the cover byte/tag I/O moved off the UI thread (F1), that first frame builds without
+    /// blocking on any decode, so the grid is populated with skeleton tiles immediately and fills
+    /// in as covers resolve on the pool. The offline host decodes nothing synchronously, so a
+    /// cold first frame that still contains the card chrome + cover tiles is the proof.
+    #[test]
+    fn albums_paints_structure_and_skeleton_tiles_on_the_first_frame() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            albums_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = synth_library(240); // ~20 albums
+        s.route = crate::Route::Albums;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // the cold first frame: no prior layout, no decoded covers
+        let els = rt.elements();
+        let has_cards = els
+            .iter()
+            .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("album-")));
+        let cover_tiles = els
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("cover-area"))
+            .count();
+        assert!(
+            has_cards,
+            "the album cards are built on the first frame (structure appears immediately)"
+        );
+        assert!(
+            cover_tiles > 0,
+            "every visible card shows a skeleton/placeholder cover tile on the first frame, got {cover_tiles}"
+        );
+    }
+
     /// An album's `remote_source` is the unanimous host across every one of
     /// its tracks; a mix of remote and local has no consensus and must show
     /// no badge.

@@ -540,12 +540,15 @@ impl CoverStore {
         }
     }
 
-    /// The absolute path to the stored cover for `stem`, if one was recorded
-    /// AND the file still exists on disk (a set-but-missing file, e.g. deleted
-    /// out-of-band, resolves to `None`). One map lookup plus, for a stem that
-    /// has a cover, one metadata call; never a directory listing.
+    /// The absolute path to the stored cover for `stem`, if one was recorded. A single map
+    /// lookup with NO filesystem stat: the `known` map is maintained authoritatively
+    /// (set / clear / import / rekey all update it), so a browse grid trusts it. F5 (nav-instant)
+    /// dropped the per-call `is_file` stat this otherwise paid per visible custom-covered tile
+    /// per committing frame. A cover deleted OUT OF BAND (bypassing the store) is handled
+    /// downstream rather than stat-gated here: the media module's worker read of the returned
+    /// path fails and the tile shows its placeholder, off the UI thread.
     fn cover_path(&self, stem: &str) -> Option<PathBuf> {
-        self.known.get(stem).filter(|p| p.is_file()).cloned()
+        self.known.get(stem).cloned()
     }
 
     /// Artist `name`'s custom avatar path, or `None` if unset/missing.
@@ -1139,15 +1142,21 @@ mod tests {
     }
 
     #[test]
-    fn a_set_but_deleted_file_resolves_to_none() {
+    fn a_set_but_deleted_file_still_resolves_to_its_known_path() {
+        // F5 (nav-instant): `cover_path` trusts the authoritative `known` map and does NO
+        // per-call `is_file` stat (that stat ran per visible custom-covered tile per frame). A
+        // file deleted OUT OF BAND (bypassing the store) therefore still resolves to its recorded
+        // path; the stale decode fails on the media worker and the tile falls to its placeholder,
+        // off the UI thread, rather than blocking a browse frame on a filesystem stat.
         let gone = uid(1);
         let mut s = CoverStore::load();
         assert!(s.set_album_cover(&gone, &write_temp_png()));
         let path = s.album_cover_path(&gone).unwrap();
         fs::remove_file(&path).unwrap(); // deleted out-of-band
-        assert!(
-            s.album_cover_path(&gone).is_none(),
-            "a vanished file resolves to None even while the stem is still known"
+        assert_eq!(
+            s.album_cover_path(&gone),
+            Some(path),
+            "the known path is returned without a stat; the missing file is handled off-thread"
         );
     }
 

@@ -217,17 +217,25 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
         .or_else(|| t.artist.as_deref().and_then(generated_cover::artist_seed))
 }
 
-/// An element showing `image` (or the placeholder if it failed).
-fn image_el(image: Option<Image>, size: f32, corner: f32, p: &Palette) -> El {
-    match image {
-        Some(image) if image.error().is_none() => el()
-            .key("cover")
+/// The best tier of a resolved [`MediaFrame`] available RIGHT NOW: the decoded cover if ready,
+/// else its instant ThumbHash placeholder (a ~32px blur-up, present on a disk hit / revisit),
+/// else the neutral skeleton tile. The view never blocks on a decode, so a browse grid paints its
+/// structure + skeleton tiles immediately and fills in as covers resolve off the pool (F4).
+fn image_el(frame: crate::media::MediaFrame, size: f32, corner: f32, p: &Palette) -> El {
+    let pixels = |img: &Image| {
+        el().key("cover")
             .size(size, size)
             .radius(corner)
             .fill(p.muted)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit),
-        _ => cover_placeholder(size, corner, p),
+            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+    };
+    if let Some(image) = frame.full.as_ref().filter(|i| i.error().is_none()) {
+        return pixels(image);
     }
+    if let Some(ph) = frame.placeholder.as_ref().filter(|i| i.error().is_none()) {
+        return pixels(ph);
+    }
+    cover_placeholder(size, corner, p)
 }
 
 /// An artist avatar: the cover track's real art if it has any, else the generated cover
@@ -241,13 +249,10 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    // A cover track with real art shares the `TrackEmbedded` decode with the grid / now-playing
-    // (`s.media.has_art` memoizes the tag read). Art-less: the generated cover seeded by the
-    // ARTIST (not the album), so an art-less artist keeps one look everywhere. The `Artist` key
-    // resolves `host.art(cover_id)` else that seed inside the module's off-thread `produce`.
-    if s.media.has_art(&s.host, cover_id) {
-        return cover(s, Some(cover_id), size, corner, p, scale);
-    }
+    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the `Artist`
+    // key resolves the cover track's real art if it carries any, else the generated cover seeded
+    // by the ARTIST (not the album, so an art-less artist keeps one look everywhere), all inside
+    // the module's off-thread `produce`. The view gets the best tier instantly and fills in later.
     let frame = s.media.image(
         MediaKey::Artist {
             cover_id,
@@ -257,7 +262,7 @@ pub fn artist_cover(
         s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame.full, size, corner, p)
+    image_el(frame, size, corner, p)
 }
 
 /// A rounded cover box at `size` pt: the track's decoded art if ready, else its generated
@@ -268,31 +273,22 @@ pub fn cover(s: &State, id: Option<u32>, size: f32, corner: f32, p: &Palette, sc
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    // A track with real art: request it through the module and draw it when the decode lands.
-    // While it decodes, `frame.full` is `None`, so `image_el` shows the muted placeholder (the
-    // old "carry pending pixels" behaviour), NOT the generated cover, so a track with art never
-    // flashes a gradient first. `has_art` is memoized, so this is not a per-frame tag read.
-    if s.media.has_art(&s.host, id) {
-        let frame = s.media.image(
-            MediaKey::TrackEmbedded(id),
-            &s.host,
-            s.app_handle.clone(),
-            want,
-        );
-        return image_el(frame.full, size, corner, p);
-    }
-    // Art-less: the generated cover (album, else artist, seeded). Decoded at the tile size,
-    // cached + shared by every track of the album, exactly like the old per-seed memo.
-    if let Some(seed) = generated_seed_for_track(s, id) {
-        let frame = s.media.image(
-            MediaKey::Generated(seed),
-            &s.host,
-            s.app_handle.clone(),
-            want,
-        );
-        return image_el(frame.full, size, corner, p);
-    }
-    cover_placeholder(size, corner, p)
+    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the module
+    // returns the best tier instantly (a cached thumb / ThumbHash placeholder, else the neutral
+    // skeleton via `image_el`) and schedules the embedded-cover read on the worker, falling back
+    // to the generated cover (album, else artist seeded) when the track carries no art. A track
+    // WITH art shows the skeleton while it decodes, never a gradient flash; an art-less track
+    // resolves to its seeded cover. First paint is immediate whether the cover is cold or warm.
+    let frame = s.media.image(
+        MediaKey::TrackEmbedded {
+            id,
+            seed: generated_seed_for_track(s, id),
+        },
+        &s.host,
+        s.app_handle.clone(),
+        want,
+    );
+    image_el(frame, size, corner, p)
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -313,7 +309,7 @@ pub fn cover_from_path(
         s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame.full, size, corner, p)
+    image_el(frame, size, corner, p)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a
@@ -1063,11 +1059,13 @@ mod tests {
             px: 160.0,
             scale: 2.0,
         };
-        // Headless: `image` schedules on the pool; `settle` lands the decode in the cache.
-        let _ = media.image(MediaKey::TrackEmbedded(id), &host, None, want);
+        // Headless: `image` schedules on the pool; `settle` lands the decode in the cache. A
+        // real embedded cover resolves even with no fallback seed (the embedded art wins).
+        let key = MediaKey::TrackEmbedded { id, seed: None };
+        let _ = media.image(key.clone(), &host, None, want);
         media.settle();
         let image = media
-            .cached(MediaKey::TrackEmbedded(id), Tier::Thumb)
+            .cached(key.clone(), Tier::Thumb)
             .expect("known embedded art should resolve through the module");
         image.wait().expect("embedded cover should decode");
         assert!(image.is_ready());
@@ -1075,7 +1073,7 @@ mod tests {
 
         // Cached: a second request is a pure memory hit, the same decoded handle.
         let again = media
-            .image(MediaKey::TrackEmbedded(id), &host, None, want)
+            .image(key, &host, None, want)
             .full
             .expect("memoized lookup");
         assert_eq!(again.id(), image.id());

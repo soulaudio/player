@@ -28,6 +28,35 @@ pub(crate) enum RowWidth {
     Wide,
 }
 
+/// What the leading cell shows (when the row is not the now-playing one, which always shows
+/// the play/pause glyph): the row's running position, or an explicit track number (an album
+/// detail's per-disc numbering).
+#[derive(Clone, Copy)]
+pub(crate) enum TrackNumber {
+    /// `index + 1`, the position within the visible list (Tracks, Genre, Artist top songs).
+    RowIndex,
+    /// A fixed number, e.g. an album track's number within its disc.
+    Explicit(u32),
+}
+
+/// How a caller configures the shared [`track_row`]. The Tracks and Genre lists show the cover
+/// thumbnail + artist/album columns; the Album detail shows a track number and no cover (the
+/// album's own cover is the hero); the Artist "Top Songs" hides the artist column (it is
+/// constant). The loudness (DR/LUFS) columns, the ⋯ menu, enqueue and play are shared by all.
+#[derive(Clone, Copy)]
+pub(crate) struct TrackRow {
+    /// Show the 32px album thumbnail in the title column.
+    pub(crate) show_cover: bool,
+    /// The leading-cell number.
+    pub(crate) number: TrackNumber,
+    /// Show the artist column (and, when compact, the artist under the title).
+    pub(crate) show_artist: bool,
+    /// Show the album column.
+    pub(crate) show_album: bool,
+    /// Column-gating tier from the pane width.
+    pub(crate) width: RowWidth,
+}
+
 /// The Integrated-LUFS cell for a track row: `-14.0`, or `·` until the track is analyzed
 /// (or if it is below the measurement gate / silent).
 fn lufs_cell(t: &TrackView, p: &Palette) -> El {
@@ -78,10 +107,10 @@ pub(crate) fn track_row(
     t: &TrackView,
     ids: &[u32],
     index: usize,
-    width: RowWidth,
+    spec: &TrackRow,
     scale: f32,
 ) -> El {
-    let compact = width == RowWidth::Compact;
+    let compact = spec.width == RowWidth::Compact;
     let playing = s.now_playing_id == Some(t.id);
     let ids = ids.to_vec();
     let start = index as u32;
@@ -112,7 +141,7 @@ pub(crate) fn track_row(
     // Compact (narrow pane) drops the artist/album columns, the old app's
     // TrackList hides them below `sm`, so the artist rides under the title as a
     // subtitle instead of disappearing. Wide keeps the title a single line.
-    let title_block: El = if compact && !artist.is_empty() {
+    let title_block: El = if compact && spec.show_artist && !artist.is_empty() {
         col()
             .key("track-titleblock")
             .gap(space::XXS)
@@ -131,21 +160,25 @@ pub(crate) fn track_row(
     // Cover + title hug each other, mirroring the old app's `flex items-center`
     // title column with its `w-8 h-8 rounded-lg` (32 px) thumbnail. The pair
     // grows to fill the title column; `min_w(0)` lets the title truncate.
-    let title_col = row()
+    let mut title_col = row()
         .key("track-title")
         .gap(space::SM)
         .center_y()
         .grow(1.0)
-        .min_w(0.0)
-        .child(el().key(format!("track-cover-{}", t.id)).child(cover(
+        .min_w(0.0);
+    // The cover thumbnail rides only when the caller asks for it (Tracks, Genre); the
+    // Album / Artist detail hide it since the page already shows the album / artist cover.
+    if spec.show_cover {
+        title_col = title_col.child(el().key(format!("track-cover-{}", t.id)).child(cover(
             s,
             Some(t.id),
             32.0,
             radius::MD,
             p,
             scale,
-        )))
-        .child(title_block);
+        )));
+    }
+    let title_col = title_col.child(title_block);
 
     let mut r = row()
         .key(format!("track-{}", t.id))
@@ -174,8 +207,13 @@ pub(crate) fn track_row(
             if playing {
                 text(if s.playing { "⏸" } else { "▶" }).color(p.accent)
             } else {
-                text(format!("{}", index + 1)).color(p.text_secondary)
+                let n = match spec.number {
+                    TrackNumber::RowIndex => index as u32 + 1,
+                    TrackNumber::Explicit(n) => n,
+                };
+                text(format!("{n}")).color(p.text_secondary)
             }
+            .key(format!("track-num-{}", t.id))
             .font(type_::ITEM)
             .align(Align::Center)
             .w(28.0),
@@ -186,33 +224,34 @@ pub(crate) fn track_row(
     if let Some(host) = &t.remote_source {
         r = r.child(remote_badge(t.id, host, p));
     }
-    // The standard layout keeps the artist and album as their own columns; the
-    // compact layout dropped them above (artist moved under the title).
-    if !compact {
-        r = r
-            .child(
-                text(artist)
-                    .font(type_::ITEM)
-                    .color(p.text_secondary)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                text(t.album.as_deref().unwrap_or_default())
-                    .font(type_::ITEM)
-                    .color(p.text_secondary)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
+    // The standard layout keeps the artist and album as their own columns (each only when
+    // the caller wants it); the compact layout dropped the artist above (under the title).
+    if !compact && spec.show_artist {
+        r = r.child(
+            text(artist)
+                .font(type_::ITEM)
+                .color(p.text_secondary)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    }
+    if !compact && spec.show_album {
+        r = r.child(
+            text(t.album.as_deref().unwrap_or_default())
+                .font(type_::ITEM)
+                .color(p.text_secondary)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     }
     // The FORMAT badge, mirroring the old app's column order (artist/album,
     // then FORMAT, then duration). Like Integrated LUFS, it only joins on a
     // wide pane: the standard tier's artist/album/duration/DR already fill its
     // width budget (a narrower sidebar panel, e.g. the Up Next queue, can pinch
     // a `> 760` content pane back below that threshold).
-    if width == RowWidth::Wide
+    if spec.width == RowWidth::Wide
         && let Some(fmt) = &t.format
     {
         r = r.child(
@@ -235,7 +274,7 @@ pub(crate) fn track_row(
     // shows "·" until the background sweep analyzes the track.
     if s.show_loudness_columns {
         r = r.child(dr_cell(t, p));
-        if width == RowWidth::Wide {
+        if spec.width == RowWidth::Wide {
             r = r.child(lufs_cell(t, p));
         }
     }
@@ -317,26 +356,28 @@ pub(crate) fn track_row(
 /// every pane width. Purely decorative text, so it carries no role/label of
 /// its own; the leading `#`, the cover-thumbnail gap and the trailing
 /// enqueue-button gap are blank spacers sized to match their row counterpart.
-pub(crate) fn track_header_row(p: &Palette, width: RowWidth, show_loudness: bool) -> El {
-    let compact = width == RowWidth::Compact;
+pub(crate) fn track_header_row(p: &Palette, spec: &TrackRow, show_loudness: bool) -> El {
+    let compact = spec.width == RowWidth::Compact;
     let label = |s: String| text(s).font(type_::CAPTION).color(p.text_secondary);
 
     // The title header hugs a blank spacer the width of the row's cover
     // thumbnail, same gap, so TITLE lands over the row's title text rather
-    // than over its cover.
-    let title_header = row()
+    // than over its cover (only when the rows carry a cover).
+    let mut title_header = row()
         .key("tracks-header-title")
         .gap(space::SM)
         .center_y()
         .grow(1.0)
-        .min_w(0.0)
-        .child(el().key("tracks-header-cover-spacer").size(32.0, 32.0))
-        .child(
-            label(t!("library.colTitle").to_uppercase())
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
+        .min_w(0.0);
+    if spec.show_cover {
+        title_header = title_header.child(el().key("tracks-header-cover-spacer").size(32.0, 32.0));
+    }
+    let title_header = title_header.child(
+        label(t!("library.colTitle").to_uppercase())
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
 
     let mut r = row()
         .key("tracks-header")
@@ -346,22 +387,23 @@ pub(crate) fn track_header_row(p: &Palette, width: RowWidth, show_loudness: bool
         .py(space::XS)
         .child(el().key("tracks-header-index").w(28.0))
         .child(title_header);
-    if !compact {
-        r = r
-            .child(
-                label(t!("library.colArtist").to_uppercase())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                label(t!("library.colAlbum").to_uppercase())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
+    if !compact && spec.show_artist {
+        r = r.child(
+            label(t!("library.colArtist").to_uppercase())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
     }
-    if width == RowWidth::Wide {
+    if !compact && spec.show_album {
+        r = r.child(
+            label(t!("library.colAlbum").to_uppercase())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    if spec.width == RowWidth::Wide {
         r = r.child(
             el().key("tracks-header-format")
                 .w(52.0)
@@ -371,7 +413,7 @@ pub(crate) fn track_header_row(p: &Palette, width: RowWidth, show_loudness: bool
     r = r.child(label(t!("library.colDuration").to_uppercase()).w(56.0));
     if show_loudness {
         r = r.child(label(t!("library.colDr").to_uppercase()).w(44.0));
-        if width == RowWidth::Wide {
+        if spec.width == RowWidth::Wide {
             r = r.child(label(t!("library.colLufs").to_uppercase()).w(64.0));
         }
     }
@@ -387,6 +429,8 @@ pub(crate) fn track_header_row(p: &Palette, width: RowWidth, show_loudness: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+    use soul_player_host::PlayerHandle;
 
     fn loud(dr: f32) -> TrackLoudness {
         TrackLoudness {
@@ -408,5 +452,150 @@ mod tests {
         assert_eq!(displayable_dr(Some(loud(f32::INFINITY))), None);
         assert_eq!(displayable_dr(Some(loud(f32::NEG_INFINITY))), None);
         assert_eq!(displayable_dr(None), None);
+    }
+
+    // Two representative specs rendered through a real headless `Runtime`, so the
+    // config flags are asserted against the actual element tree `track_row` emits.
+    // `width: Wide` is pinned so the column gating is driven by the spec, not by the
+    // probe viewport's measured width.
+
+    /// The Tracks/Genre spec: cover thumbnail, running position, artist + album columns.
+    const TRACKS_SPEC: TrackRow = TrackRow {
+        show_cover: true,
+        number: TrackNumber::RowIndex,
+        show_artist: true,
+        show_album: true,
+        width: RowWidth::Wide,
+    };
+
+    /// The Album-detail spec: no cover (the album's own art is the hero), an explicit
+    /// per-disc track number, and neither artist nor album column (both constant here).
+    const ALBUM_SPEC: TrackRow = TrackRow {
+        show_cover: false,
+        number: TrackNumber::Explicit(7),
+        show_artist: false,
+        show_album: false,
+        width: RowWidth::Wide,
+    };
+
+    fn probe_track() -> TrackView {
+        TrackView {
+            id: 1,
+            title: Some("Aria".into()),
+            artist: Some("Composer".into()),
+            album: Some("Amp".into()),
+            duration_secs: 60.0,
+            ..Default::default()
+        }
+    }
+
+    fn probe_tracks(s: &State, _cx: &mut Cx<State>) -> El {
+        track_row(
+            s,
+            &crate::theme::palette(true),
+            &s.library[0],
+            &[1u32],
+            0,
+            &TRACKS_SPEC,
+            2.0,
+        )
+    }
+
+    fn probe_album(s: &State, _cx: &mut Cx<State>) -> El {
+        track_row(
+            s,
+            &crate::theme::palette(true),
+            &s.library[0],
+            &[1u32],
+            0,
+            &ALBUM_SPEC,
+            2.0,
+        )
+    }
+
+    fn rendered(view: fn(&State, &mut Cx<State>) -> El) -> Runtime<State> {
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = vec![probe_track()];
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1000.0, 200.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    fn texts(rt: &Runtime<State>) -> Vec<String> {
+        rt.elements().into_iter().filter_map(|e| e.text).collect()
+    }
+
+    /// The Tracks spec shows the cover thumbnail; the Album spec hides it (the album
+    /// detail already shows the album art as its hero).
+    #[test]
+    fn cover_is_shown_only_when_the_spec_asks_for_it() {
+        assert!(
+            rendered(probe_tracks).find("track-cover-1").is_some(),
+            "Tracks spec (show_cover) renders the 32px thumbnail",
+        );
+        assert!(
+            rendered(probe_album).find("track-cover-1").is_none(),
+            "Album spec (no cover) omits the thumbnail",
+        );
+    }
+
+    /// `RowIndex` numbers by list position (`index + 1`); `Explicit` shows the given
+    /// number (an album track's per-disc number).
+    #[test]
+    fn leading_number_follows_the_spec() {
+        let tracks = rendered(probe_tracks);
+        assert_eq!(
+            tracks
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("track-num-1"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("1"),
+            "RowIndex numbers by position (index 0 -> 1)",
+        );
+        let album = rendered(probe_album);
+        assert_eq!(
+            album
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("track-num-1"))
+                .and_then(|e| e.text)
+                .as_deref(),
+            Some("7"),
+            "Explicit(7) shows the given track number",
+        );
+    }
+
+    /// The artist and album columns render only when the spec enables them. The Tracks
+    /// spec shows both; the Album spec folds both away.
+    #[test]
+    fn artist_and_album_columns_follow_the_spec() {
+        let tracks = texts(&rendered(probe_tracks));
+        assert!(
+            tracks.iter().any(|t| t == "Composer"),
+            "Tracks spec shows the artist column",
+        );
+        assert!(
+            tracks.iter().any(|t| t == "Amp"),
+            "Tracks spec shows the album column",
+        );
+        let album = texts(&rendered(probe_album));
+        assert!(
+            !album.iter().any(|t| t == "Composer"),
+            "Album spec hides the artist column",
+        );
+        assert!(
+            !album.iter().any(|t| t == "Amp"),
+            "Album spec hides the album column",
+        );
     }
 }

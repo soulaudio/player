@@ -11,7 +11,7 @@ use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
 use crate::views::scrollbar;
-use crate::views::track_row::{RowWidth, track_header_row, track_row};
+use crate::views::track_row::{RowWidth, TrackNumber, TrackRow, track_header_row, track_row};
 
 thread_local! {
     /// Per-render-thread thumb geometry for the track-list scroll viewport.
@@ -230,6 +230,16 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             }
         })
         .unwrap_or(RowWidth::Standard);
+    // The Tracks page shows the full row: cover thumbnail, running position, and the
+    // artist/album columns (width-gated inside `track_row`). Album/Artist/Genre details
+    // build their own `TrackRow` with different flags off the same component.
+    let spec = TrackRow {
+        show_cover: true,
+        number: TrackNumber::RowIndex,
+        show_artist: true,
+        show_album: true,
+        width,
+    };
     if s.library.is_empty() {
         // Cold launch with no SOUL_PLAYER_FOLDER: a usable entry point rather
         // than a blank list.
@@ -310,7 +320,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         &build_lib[build_vis[i]],
                         &build_ids,
                         i,
-                        width,
+                        &spec,
                         scale,
                     )
                 },
@@ -348,7 +358,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     if s.tracks_sort_open {
         page = page.child(sort_bar(s, p));
     }
-    page.child(track_header_row(p, width, s.show_loudness_columns))
+    page.child(track_header_row(p, &spec, s.show_loudness_columns))
         .child(body)
 }
 

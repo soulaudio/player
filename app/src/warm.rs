@@ -42,9 +42,10 @@ enum WarmKey {
     Albums(u64),
     Artists(u64),
     Playlist(u64, PlaylistId, u64),
-    // (library fp, album source_uid, album_uid): `AlbumUidRef` is not `Hash`, so its
-    // fields ride the key directly.
-    Scan(u64, u64, u32),
+    // (album source_uid, album_uid): `AlbumUidRef` is not `Hash`, so its fields ride the key
+    // directly. Deduped per album (NOT per side-set digest), so repeated visits that
+    // re-validate the same album while a build runs collapse to one in-flight job.
+    Scan(u64, u32),
 }
 
 /// A finished build, waiting in the mailbox to be pumped into its memo cache on the UI
@@ -66,10 +67,21 @@ pub(crate) enum WarmResult {
         resolved: ResolvedPlaylist,
     },
     Scan {
-        lib_fp: u64,
         album: AlbumUidRef,
-        model: Option<ScanModel>,
+        /// The album's side-set digest the build observed (`scans::side_set_digest`), stored
+        /// so a later visit can tell whether the side set moved without the UI thread ever
+        /// listing side files.
+        digest: u64,
+        build: ScanBuild,
     },
+}
+
+/// The outcome of an off-thread scan (re-)validation (the F-P1 staleness fix): the album's
+/// side-set digest either matched the cached one (`Unchanged`, keep the cached model) or moved
+/// (`Rebuilt`, swap in the freshly built model; `None` = the album has no browsable image sides).
+pub(crate) enum ScanBuild {
+    Unchanged,
+    Rebuilt(Option<ScanModel>),
 }
 
 impl WarmResult {
@@ -80,9 +92,7 @@ impl WarmResult {
             WarmResult::Playlist {
                 lib_fp, id, ent_fp, ..
             } => WarmKey::Playlist(*lib_fp, *id, *ent_fp),
-            WarmResult::Scan { lib_fp, album, .. } => {
-                WarmKey::Scan(*lib_fp, album.source_uid, album.album_uid)
-            }
+            WarmResult::Scan { album, .. } => WarmKey::Scan(album.source_uid, album.album_uid),
         }
     }
 }
@@ -235,20 +245,30 @@ impl Warmer {
 
     pub(crate) fn ensure_scan(
         &self,
-        lib_fp: u64,
         album: AlbumUidRef,
+        prev_digest: Option<u64>,
         host: &PlayerHandle,
         ah: Option<AppHandle<State>>,
     ) {
         let host = host.clone();
         let done = self.done.clone();
-        let key = WarmKey::Scan(lib_fp, album.source_uid, album.album_uid);
+        let key = WarmKey::Scan(album.source_uid, album.album_uid);
         self.spawn(key, ah, move || {
-            let model = crate::build_scan_model_for(&host, album);
+            // List the album's side set ONCE, off the UI thread, and digest it. The model is
+            // rebuilt only when that digest moved (a side-file-only change the track-only
+            // `library_fingerprint` never reflects); an unchanged digest keeps the cached
+            // model, so a revisit never rebuilds needlessly.
+            let views = host.album_side_views(album);
+            let digest = crate::scans::side_set_digest(&views);
+            let build = if prev_digest == Some(digest) {
+                ScanBuild::Unchanged
+            } else {
+                ScanBuild::Rebuilt(crate::scan_model_from_views(&host, album, &views))
+            };
             lock(&done).push_back(WarmResult::Scan {
-                lib_fp,
                 album,
-                model,
+                digest,
+                build,
             });
         });
     }

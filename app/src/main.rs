@@ -341,6 +341,9 @@ pub(crate) fn navigate_to(
     s.open_artist = open_artist;
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
+    // A fresh visit: the album-detail Scans gallery must re-validate its side set off the UI
+    // thread (F-P1), so a side-file-only change since the last visit cannot serve stale.
+    s.scan_revalidated.set(false);
     s.mobile_show_content = true;
     // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
     // open track context menu so it never lingers over the new page.
@@ -373,6 +376,8 @@ pub(crate) fn go_back(s: &mut State) {
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
     s.album_genre_filter.clear();
+    // A fresh visit: re-validate the album-detail Scans gallery's side set off-thread (F-P1).
+    s.scan_revalidated.set(false);
     s.playlist_new_buf = rune::TextEdit::new("");
     s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
@@ -514,12 +519,15 @@ type AlbumPageCache =
 type ScanModelCache =
     std::cell::RefCell<Option<(u64, AlbumUidRef, Option<std::rc::Rc<scans::ScanModel>>)>>;
 
-/// Memoized ASYNC scan model for the album-detail VIEW: `(library_fp, album, model)`,
-/// filled off the UI thread by the warmer (F-P1). Keyed on `library_fingerprint` + the
-/// album (not the side-set digest the sync [`ScanModelCache`] uses), because computing
-/// that digest needs the very `host.album_side_views` call this cache defers off-thread.
-/// A side-file-only change without a library change is rare and refreshes on the next
-/// visit; the digest-exact sync path still backs scenes / commands / tests.
+/// Memoized ASYNC scan model for the album-detail VIEW: `(side-set digest, album, model)`,
+/// filled off the UI thread by the warmer (F-P1). The digest is computed off-thread (listing
+/// an album's side set must not block the UI thread), so the UI thread cannot re-key on it
+/// directly; instead each VISIT re-validates: a navigation clears [`State::scan_revalidated`],
+/// and the first request of a fresh visit re-lists + re-digests the album's side set off the
+/// UI thread (deduped) and rebuilds the model only when the digest moved. Staleness is thus
+/// BOUNDED to the last visit, matching the digest-exact sync [`State::scan_model`] intent (a
+/// side-file-only change the track-only `library_fingerprint` never reflects); that sync path
+/// still backs scenes / commands / tests / the fullscreen viewer.
 type ScanModelAsyncCache =
     std::cell::RefCell<Option<(u64, AlbumUidRef, Option<std::rc::Rc<scans::ScanModel>>)>>;
 
@@ -574,6 +582,11 @@ struct State {
     /// [`State::scan_model_ready`]). Filled by the warmer so the first album-detail
     /// paint shows the tracklist immediately and the Scans section streams in.
     scan_model_async_cache: ScanModelAsyncCache,
+    /// Whether [`State::scan_model_async_cache`] has been re-validated since the last
+    /// navigation (the F-P1 staleness fix). Cleared by [`navigate_to`] / [`go_back`] so the
+    /// first album-detail request of a fresh visit re-lists the album's side set off the UI
+    /// thread and rebuilds the cached model when its digest moved; set once that lands.
+    scan_revalidated: std::cell::Cell<bool>,
     /// A shared `Rc` snapshot of the library for the virtualized Tracks list, so its
     /// per-row closures index the track data by `Rc` instead of CLONING every
     /// visible track every frame, a million clones/frame otherwise. Rebuilt only
@@ -1326,6 +1339,7 @@ impl State {
             album_page_cache: std::cell::RefCell::new(None),
             scan_model_cache: std::cell::RefCell::new(None),
             scan_model_async_cache: std::cell::RefCell::new(None),
+            scan_revalidated: std::cell::Cell::new(false),
             library_rc_cache: std::cell::RefCell::new(None),
             library_arc_cache: std::cell::RefCell::new(None),
             warmer: warm::Warmer::new(),
@@ -1672,23 +1686,40 @@ impl State {
         None
     }
 
-    /// The album scan model for the detail VIEW: `Ready(model)` once the off-thread
-    /// build has landed (F-P1), else `Pending` while it builds (the Scans section paints
-    /// nothing / a neutral placeholder meanwhile). Unwired -> build synchronously via
-    /// [`scan_model`](Self::scan_model), so scenes / tests are unchanged.
+    /// The album scan model for the detail VIEW: `Ready(model)` once the off-thread build has
+    /// landed (F-P1), else `Pending` while the FIRST build runs (the Scans section paints a
+    /// stride-matched placeholder meanwhile). A cached model is served on a revisit while its
+    /// side set is re-validated off the UI thread (see [`ScanModelAsyncCache`]), so a
+    /// side-file-only change can never leave the gallery stale past the next visit. Unwired ->
+    /// build synchronously via [`scan_model`](Self::scan_model), so scenes / tests are unchanged.
     pub(crate) fn scan_model_ready(&self, album: &AlbumUidRef) -> ScanReady {
-        let lib_fp = self.library_fingerprint();
-        if let Some((cfp, ca, result)) = self.scan_model_async_cache.borrow().as_ref()
-            && *cfp == lib_fp
-            && ca == album
-        {
-            return ScanReady::Ready(result.clone());
-        }
+        // Unwired (headless tests / command handlers): the digest-exact sync path, which
+        // re-lists + re-digests on every call, so it is never stale.
         if !self.warmer.is_wired() {
             return ScanReady::Ready(self.scan_model(album));
         }
+        // A model cached for THIS album. Snapshot it (and its digest) and drop the borrow
+        // before scheduling, so a re-validation never re-enters the RefCell.
+        let cached = {
+            let c = self.scan_model_async_cache.borrow();
+            match c.as_ref() {
+                Some((digest, ca, model)) if ca == album => Some((*digest, model.clone())),
+                _ => None,
+            }
+        };
+        if let Some((digest, model)) = cached {
+            // Not yet re-validated this visit: re-list + re-digest the side set off the UI
+            // thread (deduped), serving the cached model meanwhile (no skeleton flash). A
+            // digest match keeps this model; a change swaps the rebuild in via `pump_warm`.
+            if !self.scan_revalidated.get() {
+                self.warmer
+                    .ensure_scan(*album, Some(digest), &self.host, self.app_handle.clone());
+            }
+            return ScanReady::Ready(model);
+        }
+        // Nothing cached for this album yet: build it off the UI thread, placeholder meanwhile.
         self.warmer
-            .ensure_scan(lib_fp, *album, &self.host, self.app_handle.clone());
+            .ensure_scan(*album, None, &self.host, self.app_handle.clone());
         ScanReady::Pending
     }
 
@@ -1723,14 +1754,28 @@ impl State {
                     }
                 }
                 warm::WarmResult::Scan {
-                    lib_fp,
                     album,
-                    model,
+                    digest,
+                    build,
                 } => {
-                    if lib_fp == self.library_fingerprint() {
-                        *self.scan_model_async_cache.borrow_mut() =
-                            Some((lib_fp, album, model.map(std::rc::Rc::new)));
+                    match build {
+                        warm::ScanBuild::Rebuilt(model) => {
+                            *self.scan_model_async_cache.borrow_mut() =
+                                Some((digest, album, model.map(std::rc::Rc::new)));
+                        }
+                        // The side set was unchanged: keep the cached model, just re-stamp its
+                        // (equal) digest on the matching entry.
+                        warm::ScanBuild::Unchanged => {
+                            if let Some((cd, ca, _)) =
+                                self.scan_model_async_cache.borrow_mut().as_mut()
+                                && *ca == album
+                            {
+                                *cd = digest;
+                            }
+                        }
                     }
+                    // The cache now reflects this album's side set as of this visit.
+                    self.scan_revalidated.set(true);
                 }
             }
         }
@@ -2714,21 +2759,22 @@ pub(crate) fn build_resolved_playlist(
     host.resolve_playlist(entries)
 }
 
-/// Build an album's scan (side-image) model OFF the UI thread (the warm worker, F-P1).
-/// Mirrors the body of [`State::scan_model`]: lists the album's side files under the
-/// host lock, drops the side the header already shows as the cover, and returns `None`
-/// when the album has no browsable image sides.
-pub(crate) fn build_scan_model_for(
+/// Build an album's scan (side-image) model OFF the UI thread (the warm worker, F-P1) from an
+/// ALREADY-LISTED side set, so the warm job lists the album's sides ONCE (for both the side-set
+/// digest AND the model). Drops the side the header already shows as the cover, and returns
+/// `None` when the album has no browsable image sides. Mirrors the build half of
+/// [`State::scan_model`].
+pub(crate) fn scan_model_from_views(
     host: &PlayerHandle,
     album: AlbumUidRef,
+    views: &[soul_player_host::SideView],
 ) -> Option<scans::ScanModel> {
-    let views = host.album_side_views(album);
     if views
         .iter()
         .any(|v| v.kind == soul_player_host::SideKind::Image)
     {
         let cover_side = host.album_cover_side_index(album);
-        let model = scans::build_scan_model(&views, album, cover_side);
+        let model = scans::build_scan_model(views, album, cover_side);
         (!model.items.is_empty()).then_some(model)
     } else {
         None
@@ -8979,9 +9025,10 @@ mod tests {
             let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
             rt.frame(0.0); // mount the chrome once so we time the NAV, not first startup
             rt.frame(0.016);
-            // `gate` = enforce the <16 ms re-nav budget on this route. Settings is a large
-            // static form of pre-existing (library-independent) cost unrelated to F-P1, so
-            // it is REPORTED but not gated.
+            // `gate` = enforce the <16 ms re-nav budget on this route. Every route is gated:
+            // a re-nav paints a warm (or library-independent) page, which must land within a
+            // frame. Settings is a large static form (~2 ms, well under budget), gated like the
+            // rest so a regression that put blocking work on its re-nav would fail the budget.
             for (name, route, gate) in [
                 ("Albums", Route::Albums, true),
                 ("Artists", Route::Artists, true),
@@ -8989,7 +9036,7 @@ mod tests {
                 ("Album", Route::Album, true),
                 ("Artist", Route::Artist, true),
                 ("Playlist", Route::Playlist, true),
-                ("Settings", Route::Settings, false),
+                ("Settings", Route::Settings, true),
                 ("Home", Route::Home, true),
             ] {
                 rt.update(move |s: &mut State, _tx: &mut Tx| setup_route(s, route, pid));
@@ -9048,9 +9095,14 @@ mod tests {
             }
         }
 
-        /// Skeleton-first + pre-warmed measurement for the four cold-first-visit pages
-        /// (F-P1), with the warmer WIRED so the off-thread build path is exercised. Per page
-        /// it reports two figures:
+        /// Skeleton-first + pre-warmed measurement for the five cold-first-visit pages (F-P1),
+        /// including Home (the DEFAULT landing route, whose cold first paint builds BOTH the
+        /// album and artist groupings), with the warmer WIRED so the off-thread build path is
+        /// exercised. This is where a COLD Home landing is actually measured: the `run` loop
+        /// above mounts the chrome at `Route::Home` first (pre-warming it), so its re-nav "Home"
+        /// entry can never prove a cold Home fix; here Home is mounted on a neutral route and
+        /// navigated to cold, so a regression to a synchronous Home would redden its gate. Per
+        /// page it reports two figures:
         ///
         /// * `raw-cold` = the first frame at the page on a cold cache: the warmer has not
         ///   landed, so the view paints a SKELETON (no O(library) build on the UI thread).
@@ -9070,6 +9122,9 @@ mod tests {
                 ("Artists", Route::Artists),
                 ("Album", Route::Album),
                 ("Playlist", Route::Playlist),
+                // Home is the DEFAULT landing route: its cold first paint builds BOTH the album
+                // and artist groupings, so gate it here (a synchronous Home would blow 16 ms).
+                ("Home", Route::Home),
             ] {
                 let mut s = make();
                 s.media.wire(Arc::new(|| {}));
@@ -22416,6 +22471,177 @@ mod tests {
         assert!(
             s.scan_model(&album).is_none(),
             "an album whose images were all removed yields no scan model"
+        );
+    }
+
+    /// The ASYNC scan model (the album-detail Scans gallery's off-thread path) re-validates its
+    /// side set off the UI thread on each VISIT (the F-P1 staleness fix): after a side-file-only
+    /// change (tracks, and so `library_fingerprint`, unchanged), a REVISIT rebuilds the model
+    /// instead of serving the stale cached one. The sync `scan_model` guards this for its own
+    /// path; this pins the async `scan_model_ready` path the album-detail VIEW actually uses.
+    #[test]
+    fn async_scan_model_rebuilds_on_a_side_set_change_across_a_revisit() {
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("async_scans_staleness");
+        // Embedded cover art, so `front.jpg` is a genuine scan (not the dropped header cover).
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        s.warmer.wire(); // the async (off-thread) scan path, as the running app uses
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+
+        let ready_model = |sr: ScanReady| -> Option<std::rc::Rc<crate::scans::ScanModel>> {
+            match sr {
+                ScanReady::Ready(m) => m,
+                ScanReady::Pending => panic!("expected a Ready scan model, got Pending"),
+            }
+        };
+
+        // First visit: the model builds off the UI thread (Pending until it lands).
+        assert!(
+            matches!(s.scan_model_ready(&album), ScanReady::Pending),
+            "a cold first visit is Pending while the model builds off-thread"
+        );
+        s.settle_warm();
+        let m1 = ready_model(s.scan_model_ready(&album)).expect("one image scan (front.jpg)");
+        assert_eq!(
+            m1.items.len(),
+            1,
+            "front.jpg is the only scan on the first visit"
+        );
+
+        // A side-file-only change (add a booklet scan) with the SAME tracks: the library
+        // fingerprint must NOT move, so a fingerprint-keyed async cache would serve stale.
+        let fp_before = s.library_fingerprint();
+        test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+        s.host
+            .set_sources(&[(root.clone(), true)])
+            .expect("rescan picks up the added side file");
+        assert_eq!(
+            s.library_fingerprint(),
+            fp_before,
+            "a side-file-only change does not move the track-only library fingerprint"
+        );
+
+        // Same visit (not re-validated yet): the cached model is still served, unchanged.
+        assert_eq!(
+            ready_model(s.scan_model_ready(&album)).map(|m| m.items.len()),
+            Some(1),
+            "within one visit the cached model is served (staleness is bounded to the visit)"
+        );
+        s.settle_warm();
+
+        // A REVISIT (a navigation clears `scan_revalidated`): the side set is re-validated off
+        // the UI thread and the model is rebuilt to include the newly added scan.
+        s.scan_revalidated.set(false);
+        let _ = s.scan_model_ready(&album); // serves stale + schedules the off-thread re-validate
+        s.settle_warm();
+        let m2 = ready_model(s.scan_model_ready(&album)).expect("the album still has image scans");
+        assert_eq!(
+            m2.items.len(),
+            2,
+            "the revisit rebuilt the model with the added scan (not the stale one-image model)"
+        );
+    }
+
+    /// The album-detail Scans section streams in off the UI thread (F-P1): with the warmer wired
+    /// and the album grouping already warm, the first frame that reaches the section shows the
+    /// `scans-pending` placeholder and NO grid; once the scan model lands it flips to the real
+    /// `scans-section`. Asserts the skeleton-vs-real distinction and the real scan count.
+    #[test]
+    fn album_detail_scans_section_goes_pending_then_ready_off_thread() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_pending_ready");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+        test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.warmer.wire();
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+
+        // Placeholder on the first build (asserted at the STATE level so it is DETERMINISTIC):
+        // the async accessor reports `Pending` on the first visit, which the album-detail view
+        // renders as the `scans-pending` placeholder. (An offline scan build is near-instant, so
+        // a RENDERED Pending frame is racy: the worker's repaint poke lands the model within the
+        // same `rt.frame`. The state accessor pins the Pending branch without that race.)
+        assert!(
+            matches!(s.scan_model_ready(&album), ScanReady::Pending),
+            "the Scans section is Pending (placeholder) on the first visit, before the model builds"
+        );
+        s.settle_warm();
+        match s.scan_model_ready(&album) {
+            ScanReady::Ready(Some(m)) => assert_eq!(
+                m.items.len(),
+                2,
+                "both scans (front + booklet) resolve once the off-thread model settles"
+            ),
+            _ => panic!("expected a Ready scan model after the off-thread build settles"),
+        }
+
+        // Through the real album-detail VIEW: once the grouping warms, the real `scans-section`
+        // renders (the model is cached from above), never the pending placeholder. Ignore
+        // `exiting` elements (a replaced key lingers through its exit transition).
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+        let has = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+        };
+        rt.frame(0.0); // page-level skeleton while the album grouping builds off-thread
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(0.0); // grouping warm -> real page; second frame reads back the pane width
+        rt.frame(0.0);
+        assert!(
+            has(&rt, "scans-section"),
+            "the real Scans grid renders in the album-detail view once the model is warm"
+        );
+        assert!(
+            !has(&rt, "scans-pending"),
+            "no pending placeholder once the real grid paints"
         );
     }
 

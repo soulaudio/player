@@ -940,7 +940,14 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         crate::views::scans::section(s, p, scale, &model)
                     }
                     crate::ScanReady::Ready(None) => el().key("scans-none"),
-                    crate::ScanReady::Pending => el().key("scans-pending"),
+                    // A stride-matched placeholder (section pad + ~one cell row) while the
+                    // model builds off-thread, so the tracklist above does not jump when the
+                    // gallery streams in on an album's first visit (F5). No fill: reserved
+                    // space, not a gray slab below the tracklist.
+                    crate::ScanReady::Pending => el()
+                        .key("scans-pending")
+                        .w_full()
+                        .h(space::SECTION + crate::views::scans::CELL),
                 },
                 None => el().key("scans-none"),
             })
@@ -1360,6 +1367,72 @@ mod tests {
                 .count(),
             0,
             "the skeleton tiles are gone once the real grid paints"
+        );
+    }
+
+    /// Skeleton-first for the album DETAIL page (F-P1): with the off-thread grouping wired, the
+    /// cold first frame at an open album paints the neutral hero SKELETON (no real tracklist),
+    /// and once the warmer settles the real page appears with its real track rows. Asserts the
+    /// skeleton-vs-real distinction (and the real track-row count), not `is_some`.
+    #[test]
+    fn album_detail_shows_a_page_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            album_detail(s, &p, cx.env().scale)
+        }
+        let has = |rt: &Runtime<State>, key: &str| {
+            rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        // AlbA has two tracks (so the real tracklist has `album-track-0` and `-1`), AlbB one.
+        s.library = vec![
+            atv(1, "Artist", "AlbA"),
+            atv(2, "Artist", "AlbA"),
+            atv(3, "Artist", "AlbB"),
+        ];
+        s.warmer.wire(); // the grouping now builds off the UI thread -> page skeleton first
+        s.open_album = Some(crate::AlbumRef {
+            key: crate::views::albums::test_album_key(Some("AlbA")),
+            name: "AlbA".into(),
+            album: None,
+        });
+        s.route = crate::Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // cold: grouping not landed -> the album-detail page skeleton
+        assert!(
+            has(&rt, "album-skeleton-hero"),
+            "the cold first frame paints the album-detail skeleton hero"
+        );
+        assert!(
+            !has(&rt, "album-tracks-header"),
+            "no real tracklist header before the off-thread grouping lands"
+        );
+        assert!(
+            !has(&rt, "album-track-0"),
+            "no real track rows before the off-thread grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.grouped_albums().len(),
+            2,
+            "the grouping resolves to the real 2 albums"
+        );
+        assert!(
+            has(&rt, "album-tracks-header")
+                && has(&rt, "album-track-0")
+                && has(&rt, "album-track-1"),
+            "the real tracklist (header + both AlbA track rows) appears after the grouping lands"
+        );
+        assert!(
+            !has(&rt, "album-skeleton-hero"),
+            "the skeleton hero is gone once the real page paints"
         );
     }
 

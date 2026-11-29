@@ -955,4 +955,75 @@ mod tests {
             "a changed year source must invalidate the cache"
         );
     }
+
+    /// Skeleton-first with the OFF-THREAD builder wired (F-P1): the cold first frame paints
+    /// placeholder tiles and NO real artist cards (the O(library) grouping has not landed);
+    /// once the warmer settles, the real cards appear with the real artist count. The Artists
+    /// grid's analogue of `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`, so the
+    /// Artists cold first visit never blocks its first paint on the grouping either.
+    #[test]
+    fn artists_shows_a_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            artists_page(s, &p, cx, cx.env().scale)
+        }
+        // Real artist cards are keyed `artist-{n}`; the silhouette glyph is also keyed
+        // `artist-glyph`, so count only the digit-suffixed CARD keys (not `is_some`).
+        let real_cards = |rt: &mut Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("artist-"))
+                        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .count()
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![tv(1, "Bach"), tv(2, "Satie"), tv(3, "Ravel")]; // 3 artists
+        s.warmer.wire(); // the grouping now builds off the UI thread -> skeleton first
+        s.route = crate::Route::Artists;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // cold: grouping not landed -> skeleton tiles, NO real cards
+        let skeleton_tiles = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+            .count();
+        assert!(
+            skeleton_tiles > 0,
+            "the cold first frame paints skeleton tiles, got {skeleton_tiles}"
+        );
+        assert_eq!(
+            real_cards(&mut rt),
+            0,
+            "no real artist cards appear before the off-thread grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped into the cache) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.grouped_artists().len(),
+            3,
+            "the grouping resolves to the real 3 artists"
+        );
+        assert!(
+            real_cards(&mut rt) > 0,
+            "the real artist cards appear after the grouping lands"
+        );
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+                .count(),
+            0,
+            "the skeleton tiles are gone once the real grid paints"
+        );
+    }
 }

@@ -847,6 +847,71 @@ mod tests {
         (rt, id)
     }
 
+    /// Skeleton-first with the OFF-THREAD whole-catalog resolution wired (F-P1): the cold first
+    /// frame paints placeholder entry rows (muted covers, NOT playable); once the warmer
+    /// settles, the rows resolve to real, playable entries and the real resolved count. Asserts
+    /// the skeleton-vs-real distinction and the real count (not `is_some`). The Playlist detail's
+    /// analogue of the browse grids' always-run skeleton tests.
+    #[test]
+    fn playlist_detail_shows_a_skeleton_until_the_off_thread_resolution_lands() {
+        let _cfg = config::use_test_config_dir();
+        let host = PlayerHandle::recording();
+        let views = host.open_folder(&testdata_dir()).expect("scan testdata/");
+        let loc_a = host.locator_of(views[0].id).expect("a resolves");
+        let loc_b = host.locator_of(views[1].id).expect("b resolves");
+        let mut store = PlaylistStore::load();
+        let id = store.create("Mix");
+        store.add_entry(id, entry_from(&views[0], loc_a));
+        store.add_entry(id, entry_from(&views[1], loc_b));
+
+        let mut s = State::new(host);
+        s.warmer.wire(); // the whole-catalog resolution now builds off the UI thread
+        s.route = Route::Playlist;
+        s.open_playlist = Some(id);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+
+        let skeleton_covers = |rt: &Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("skeleton-cover"))
+                .count()
+        };
+        // Cold: the resolution has not landed -> placeholder rows (muted covers). The real,
+        // playable `playlist-row-0` track element is absent (a skeleton row is keyed
+        // `playlist-entry-0` only, with no inner playable element).
+        rt.frame(0.0);
+        assert!(
+            skeleton_covers(&rt) > 0,
+            "the cold first frame paints placeholder entry rows"
+        );
+        assert!(
+            !row_is_playable(&rt, "playlist-row-0"),
+            "no real, playable track row before the resolution lands"
+        );
+
+        // Settle the warmer (the resolution lands + is pumped) + one frame.
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            skeleton_covers(&rt),
+            0,
+            "the placeholder rows are gone once the resolution lands"
+        );
+        assert!(
+            row_is_playable(&rt, "playlist-row-0"),
+            "the real rows resolve to playable track entries once the resolution lands"
+        );
+        assert_eq!(
+            rt.state
+                .resolved_playlist_ready(id)
+                .expect("resolved after settle")
+                .play_ids
+                .len(),
+            2,
+            "both entries resolve in the real model"
+        );
+    }
+
     /// A playlist holding exactly one entry whose locator never resolves,
     /// titled `title` in its captured snapshot, backed by `host`. Caller
     /// must hold `config::use_test_config_dir()` for the duration.

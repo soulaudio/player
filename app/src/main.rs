@@ -7568,6 +7568,159 @@ mod tests {
         }
     }
 
+    /// QUEUE-INSTANT benchmark (responsiveness-audit F-Q1 / §1b): a queue op -> the frame that
+    /// repaints after it, and a steady playback tick over a populated queue, must each land within
+    /// one 60 Hz frame (16 ms). BEFORE virtualizing + memoizing the rail (`views/queue.rs`), a
+    /// populated queue rebuilt + laid out + text-shaped ~150 context rows on EVERY frame, so a
+    /// queue op cost 13-34 ms (add-album up to 34) and every ~8 Hz playback tick paid the same;
+    /// now the rail windows its rows (only the viewport's worth build) and a steady tick reuses
+    /// every built row via its `memo`.
+    ///
+    /// Routed on Home to isolate the sidebar rail. Covers are warmed (`media.settle`) so a steady
+    /// tick has no pending decode and the memo holds. `#[ignore]`, release-gated (a debug build is
+    /// ~50-100x slower, so it only REPORTS there); run with:
+    ///   `cargo test -p soul-player-rune --release --bin soul-player bench_queue_op_latency -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_queue_op_latency() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        const BUDGET_MS: f64 = 16.0;
+
+        fn gate(label: &str, name: &str, ms: f64) {
+            if cfg!(debug_assertions) {
+                if ms >= BUDGET_MS {
+                    eprintln!(
+                        "    (debug build: {name} {ms:.2} ms over the {BUDGET_MS:.0} ms RELEASE budget, expected; run --release to gate)"
+                    );
+                }
+            } else {
+                assert!(
+                    ms < BUDGET_MS,
+                    "[queue {label}] {name} {ms:.2} ms exceeds the {BUDGET_MS:.0} ms frame budget: \
+                     a queue op / steady tick must repaint within a frame (is the rail still \
+                     virtualized + memoized?)"
+                );
+            }
+        }
+
+        fn measure_op(
+            rt: &mut Runtime<State>,
+            label: &str,
+            name: &str,
+            t: f64,
+            mutate: impl FnOnce(&mut State),
+        ) {
+            rt.update(move |s: &mut State, _tx: &mut Tx| mutate(s));
+            let start = Instant::now();
+            rt.frame(t);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("[queue {label}] {name:<10} {ms:>8.2} ms");
+            gate(label, name, ms);
+        }
+
+        fn run(label: &str, mut s: State) {
+            s.media.wire(Arc::new(|| {}));
+            s.sidebar_collapsed = false;
+            s.route = Route::Home; // isolate the rail (audit §1b)
+            let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+            assert!(ids.len() >= 20, "need a realistic library");
+            s.now_playing_id = ids.first().copied();
+            // A populated queue: 8 manual rows + a 1000-long context (the view caps the band at
+            // CONTEXT_CAP built rows; the model windows it).
+            s.up_next = ids.iter().skip(1).take(8).copied().collect();
+            s.context_ids = ids.iter().copied().cycle().take(1000).collect();
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+            rt.frame(0.0);
+            rt.frame(0.016);
+            // Warm covers so a steady tick has no decode landing (the memo holds).
+            rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
+            rt.frame(0.02);
+            rt.frame(0.03);
+
+            // Steady playback tick over the UNCHANGED queue: re-run the view (as a ~8 Hz tick
+            // does) and time the repaint; it must rebuild NO rows (the memo holds).
+            crate::views::queue::reset_row_builds();
+            rt.invalidate();
+            let start = Instant::now();
+            rt.frame(0.1);
+            let steady_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let steady_builds = crate::views::queue::row_builds();
+            eprintln!(
+                "[queue {label}] steady-tick {steady_ms:>8.2} ms ({steady_builds} row builds)"
+            );
+            gate(label, "steady-tick", steady_ms);
+            if !cfg!(debug_assertions) {
+                assert_eq!(
+                    steady_builds, 0,
+                    "[queue {label}] a steady tick rebuilt {steady_builds} rows: the rail's memo \
+                     must hold over an unchanged queue"
+                );
+            }
+
+            // Each op mutates the queue; time the frame that repaints after it.
+            let album: Vec<u32> = ids.iter().copied().take(12).collect();
+            measure_op(&mut rt, label, "add-album", 1.0, move |s: &mut State| {
+                s.up_next.extend(album)
+            });
+            measure_op(&mut rt, label, "add-track", 2.0, |s: &mut State| {
+                let v = s.up_next.first().copied().unwrap_or(0);
+                s.up_next.push(v);
+            });
+            measure_op(&mut rt, label, "play-next", 3.0, |s: &mut State| {
+                let v = s.up_next.first().copied().unwrap_or(0);
+                s.up_next.insert(0, v);
+            });
+            measure_op(&mut rt, label, "reorder", 4.0, |s: &mut State| {
+                if s.up_next.len() >= 2 {
+                    s.up_next.swap(0, 1);
+                }
+            });
+            measure_op(&mut rt, label, "remove", 5.0, |s: &mut State| {
+                if !s.up_next.is_empty() {
+                    s.up_next.remove(0);
+                }
+            });
+            measure_op(&mut rt, label, "clear", 6.0, |s: &mut State| {
+                s.up_next.clear()
+            });
+        }
+
+        // B1: synthetic, offline host (always runs) at Genshin scale and larger.
+        for &n in &[2_047u32, 50_000] {
+            let mut s = State::new(PlayerHandle::offline());
+            s.library = synth_tracks(n);
+            run(&format!("synthetic n={n}"), s);
+        }
+
+        // B2: the REAL library (read-only), if present (real embedded covers on the rail).
+        let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("E:/audio-library"));
+        if root.is_dir() {
+            let host = PlayerHandle::offline();
+            if let Ok(views) = host.open_folder(&root)
+                && !views.is_empty()
+            {
+                eprintln!(
+                    "[queue real] library {} -- {} tracks (real embedded covers, read-only)",
+                    root.display(),
+                    views.len()
+                );
+                let mut s = State::new(host);
+                s.library = views;
+                run("real", s);
+            }
+        } else {
+            eprintln!("[queue real] SKIP: {} absent", root.display());
+        }
+    }
+
     /// Diagnostic: breaks the 1M cold-open cost down by memoized method, to pinpoint
     /// what a page's first frame actually spends its time on. `#[ignore]`; run with
     /// `cargo test -p soul-player-rune --release bench_cold_open -- --ignored --nocapture`.
@@ -21362,11 +21515,13 @@ mod tests {
         );
     }
 
-    /// A very deep context (a thousand-track playlist / all-library shuffle) is
-    /// bounded to `CONTEXT_CAP` laid-out rows plus a "+N more" summary, so the
-    /// sidebar's per-frame cost stays flat however long the upcoming queue runs.
+    /// A very deep context (a thousand-track playlist / all-library shuffle) is VIRTUALIZED: the
+    /// rail builds only the rows in (and just around) its viewport, far fewer than the
+    /// `CONTEXT_CAP` model cap, so the sidebar's per-frame cost stays flat however long the queue
+    /// runs. The "+N more" summary caps the model above the context rows; it sits at the top, so
+    /// it mounts once scrolled to.
     #[test]
-    fn a_deep_context_is_capped_with_a_more_row() {
+    fn a_deep_context_virtualizes_to_a_window_with_a_more_row_at_the_top() {
         use crate::views::queue::CONTEXT_CAP;
         let host = PlayerHandle::offline();
         host.open_folder(&testdata_dir()).expect("scan testdata");
@@ -21382,7 +21537,8 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
-        let rows = rt
+        rt.frame(1.0); // fill the overscan window
+        let built = rt
             .elements()
             .into_iter()
             .filter(|e| {
@@ -21391,13 +21547,19 @@ mod tests {
                     .is_some_and(|k| k.starts_with("queue-context-body-"))
             })
             .count();
+        // The win: only a viewport window builds, strictly fewer than the 150-cap the old rail
+        // laid out every frame.
         assert!(
-            rows <= CONTEXT_CAP,
-            "a 1000-row context lays out at most {CONTEXT_CAP} rows, got {rows}"
+            built > 0 && built < CONTEXT_CAP,
+            "the deep context virtualizes to a viewport window, not all {CONTEXT_CAP} rows, got {built}"
         );
+        // The "+N more" row caps the model above the context band (at the top); scroll up to it.
+        rt.update(|_, tx| tx.scroll_to_instant("queue-content", 0.0, 0.0));
+        rt.frame(2.0);
+        rt.frame(3.0);
         assert!(
             rt.find("queue-context-more").is_some(),
-            "the dropped rows are summarised by a +N more row"
+            "scrolled to the top, the dropped rows are summarised by a +N more row"
         );
     }
 
@@ -23039,6 +23201,128 @@ mod tests {
         assert!(
             rt.find("drop-line").is_none(),
             "the drop indicator is gone once released"
+        );
+    }
+
+    /// The rail is memoized: a steady playback tick (the view re-running ~8x/sec with the queue
+    /// unchanged) must reuse every mounted row and rebuild NONE of them. This is the "queue feels
+    /// laggy on every tick" regression the virtualize+memo change fixes; the probe counts real
+    /// `context_row`/`manual_row` builds (each a `memo` miss).
+    #[test]
+    fn a_steady_playback_tick_rebuilds_no_queue_rows() {
+        let mut s = State::new(PlayerHandle::offline());
+        s.sidebar_collapsed = false;
+        s.library = synth_tracks(300);
+        s.now_playing_id = Some(0);
+        s.up_next = (1..6).collect();
+        s.context_ids = (6..80).collect();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0); // settle the virtual window
+        crate::views::queue::reset_row_builds();
+        // Several steady ticks: re-run the view with the queue unchanged.
+        for t in 2..7 {
+            rt.invalidate();
+            rt.frame(f64::from(t));
+        }
+        assert_eq!(
+            crate::views::queue::row_builds(),
+            0,
+            "a steady tick reused every mounted queue row (the rail's memo held)"
+        );
+    }
+
+    /// A cover that decodes AFTER a row was built must still stream into the row, even though the
+    /// row is memoized and a `MediaFrame` is a snapshot: the media generation bumps when a tier
+    /// lands and the row's `memo` version folds it in, so the row rebuilds to the new tier (and
+    /// then holds again once nothing more decodes).
+    #[test]
+    fn a_landed_cover_rebuilds_the_memoized_rows_then_holds() {
+        let mut s = State::new(PlayerHandle::offline());
+        s.sidebar_collapsed = false;
+        s.library = synth_tracks(20);
+        s.now_playing_id = Some(0);
+        s.context_ids = (0..4).collect();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0);
+        crate::views::queue::reset_row_builds();
+        // A cover landing bumps the generation (driven deterministically, no decode-pool race).
+        rt.update(|s: &mut State, _tx: &mut Tx| s.media.bump_generation_for_test());
+        rt.frame(2.0);
+        assert!(
+            crate::views::queue::row_builds() > 0,
+            "a generation bump (a cover landed) rebuilds the memoized rows so the new tier streams in"
+        );
+        // No further bump: steady ticks rebuild nothing again.
+        crate::views::queue::reset_row_builds();
+        rt.invalidate();
+        rt.frame(3.0);
+        rt.invalidate();
+        rt.frame(4.0);
+        assert_eq!(
+            crate::views::queue::row_builds(),
+            0,
+            "with the generation stable again, a steady tick rebuilds no rows"
+        );
+    }
+
+    /// A short queue still hugs the BOTTOM of the rail (against the now-playing panel), not the
+    /// top: the flex spacer that pushes it down now lives above the virtualized growth stack
+    /// inside the scroll. Behaviour-identical to the old banded rail.
+    #[test]
+    fn a_short_queue_hugs_the_bottom_of_the_rail() {
+        let host = PlayerHandle::offline();
+        host.open_folder(&testdata_dir()).expect("scan testdata");
+        let mut s = State::new(host);
+        s.sidebar_collapsed = false;
+        let ids: Vec<u32> = s.library.iter().take(4).map(|t| t.id).collect();
+        assert!(ids.len() >= 4, "testdata has enough tracks");
+        s.now_playing_id = Some(ids[0]);
+        s.up_next = ids[1..2].to_vec(); // one manual row
+        s.context_ids = ids[2..].to_vec(); // two context rows
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        // A tall window so the rail dwarfs the short queue and the spacer is clearly non-zero.
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0);
+        let vp = rt
+            .presented("queue-content")
+            .expect("the queue viewport renders")
+            .0;
+        // The soonest manual row (queue-manual-0) sits at the very bottom, against now playing.
+        let soonest = rt
+            .presented("queue-manual-0")
+            .expect("the soonest manual row renders")
+            .0;
+        assert!(
+            (vp[1] + vp[3]) - (soonest[1] + soonest[3]) < 24.0,
+            "the soonest row hugs the viewport bottom: row ends {}, viewport ends {}",
+            soonest[1] + soonest[3],
+            vp[1] + vp[3]
+        );
+        // And the short queue is pushed DOWN, not floating at the top: its top (the context
+        // header) starts well below the viewport top.
+        let header = rt
+            .presented("queue-next-from")
+            .expect("the context header renders")
+            .0;
+        assert!(
+            header[1] > vp[1] + 24.0,
+            "a short queue is pushed to the bottom, not left at the top: header top {}, viewport top {}",
+            header[1],
+            vp[1]
         );
     }
 

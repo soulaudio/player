@@ -12,7 +12,7 @@ pub(crate) mod pool;
 
 pub(crate) use key::{DisplaySize, MediaKey, Tier};
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -121,6 +121,15 @@ pub(crate) struct MediaCache {
     /// `mem`/`failed` on the UI thread. A panicking decode is recovered to `Produced::Failed`
     /// before it reaches the mailbox, so `finish` always runs and a key is never left zombied.
     done: Arc<Mutex<VecDeque<Completion>>>,
+    /// Bumped on the UI thread each time `finish` lands a new cover tier (a Thumb / Full / its
+    /// ThumbHash placeholder). A MEMOIZED view that paints covers (the sidebar queue rail, which
+    /// reuses each row's built subtree while the queue is unchanged) folds this into its row
+    /// version, so a cover that decodes AFTER the row was first built still streams in: the bump
+    /// invalidates the memo once and the row rebuilds to the sharper tier. A `MediaFrame` is a
+    /// snapshot (`full`/`placeholder` are the tiers ready when `image` was called), so without
+    /// this a memoized row would freeze at its build-time tier. UI-thread only (`finish` runs via
+    /// `pump`), so a plain `Cell`.
+    generation: Cell<u64>,
     /// Test-only decode override: when set the pool runs this instead of `produce`, so a test can
     /// count decodes (dedup) or force a panic (recovery) against the real pool.
     #[cfg(test)]
@@ -176,9 +185,18 @@ impl MediaCache {
             art_present: Arc::new(Mutex::new(BoundedCache::new(ART_PRESENT_CAP))),
             pool: None,
             done: Arc::new(Mutex::new(VecDeque::new())),
+            generation: Cell::new(0),
             #[cfg(test)]
             decode_hook: None,
         }
+    }
+
+    /// A counter bumped whenever a cover tier lands in the cache ([`generation`](Self::generation)).
+    /// A memoized cover-painting view folds this into its row version so a cover that decodes after
+    /// a row was built still streams in (the row rebuilds once on the bump). Stable while nothing
+    /// decodes, so a steady playback tick over an unchanged queue does no row rebuilding.
+    pub(crate) fn art_generation(&self) -> u64 {
+        self.generation.get()
     }
 
     pub(crate) fn wire(&mut self, waker: Waker) {
@@ -601,6 +619,7 @@ impl MediaCache {
                 let bytes_len = bytes.len();
                 let img = cache.load_mime(bytes, &mime, px, scale);
                 self.mem.borrow_mut().insert(ck, img, bytes_len.max(4));
+                self.generation.set(self.generation.get().wrapping_add(1));
             }
             Produced::Rgba { w, h, rgba } => {
                 let size_bytes = (w as usize) * (h as usize) * 4;
@@ -611,6 +630,7 @@ impl MediaCache {
                 }
                 let img = cache.rgba(w, h, rgba);
                 self.mem.borrow_mut().insert(ck, img, size_bytes.max(4));
+                self.generation.set(self.generation.get().wrapping_add(1));
             }
         }
     }
@@ -737,6 +757,13 @@ impl MediaCache {
             }
             std::thread::yield_now();
         }
+    }
+
+    /// Test-only: bump the art generation as a landed cover decode would, so a test can drive the
+    /// memoized-view refresh deterministically without racing the decode pool.
+    #[cfg(test)]
+    pub(crate) fn bump_generation_for_test(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     #[cfg(test)]

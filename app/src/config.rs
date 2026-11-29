@@ -164,8 +164,13 @@ struct Config {
     /// remote added before this field existed loads enabled.
     #[serde(default)]
     remotes_disabled: Vec<String>,
-    /// Theme preference: `system` | `light` | `dark`.
+    /// Theme preference: `system` | `light` | `dark`. Legacy, kept only to
+    /// migrate into `active_theme` on the first load after this upgrade.
     theme: String,
+    /// Selected theme: `system` | `day` | `night` | a custom theme id. The
+    /// source of truth for the palette; migrated from `theme` when absent.
+    #[serde(default)]
+    active_theme: String,
     /// Resizable sidebar width (clamped to the legal range on load).
     sidebar_width: f32,
     /// Whether the sidebar is collapsed to its rail.
@@ -393,6 +398,7 @@ impl Default for Config {
             remotes: Vec::new(),
             remotes_disabled: Vec::new(),
             theme: "system".into(),
+            active_theme: String::new(),
             sidebar_width: DEFAULT_WIDTH,
             sidebar_collapsed: false,
             ui_zoom: 1.0,
@@ -424,13 +430,29 @@ impl Default for Config {
 /// Load the config: defaults if missing/garbled, migrating the pre-TOML
 /// plain-text files (`sources.txt`/`theme.txt`/`sidebar.txt`) on first run.
 fn load() -> Config {
-    if let Some(p) = config_path()
+    let mut cfg = if let Some(p) = config_path()
         && let Ok(body) = std::fs::read_to_string(&p)
         && let Ok(cfg) = toml::from_str::<Config>(&body)
     {
-        return cfg;
+        cfg
+    } else {
+        migrate_legacy().unwrap_or_default()
+    };
+    migrate_theme(&mut cfg);
+    cfg
+}
+
+/// One-time migration: the old `theme` ("system"/"light"/"dark") becomes
+/// `active_theme` ("system"/"day"/"night") when the new key is absent.
+fn migrate_theme(cfg: &mut Config) {
+    if cfg.active_theme.is_empty() {
+        cfg.active_theme = match cfg.theme.as_str() {
+            "light" => "day",
+            "dark" => "night",
+            _ => "system",
+        }
+        .to_string();
     }
-    migrate_legacy().unwrap_or_default()
 }
 
 /// Write `bytes` to `path` atomically: write a sibling temp file, then rename it
@@ -659,15 +681,15 @@ pub fn set_remote_enabled(url: &str, enabled: bool) {
     save(&cfg);
 }
 
-/// The saved theme preference ("system"/"light"/"dark").
-pub fn load_theme_pref() -> Option<String> {
-    Some(load().theme)
+/// The saved theme id ("system"/"day"/"night"/a custom id).
+pub fn load_active_theme() -> String {
+    load().active_theme
 }
 
-/// Persist the theme preference.
-pub fn save_theme_pref(pref: &str) {
+/// Persist the selected theme id.
+pub fn save_active_theme(id: &str) {
     let mut cfg = load();
-    cfg.theme = pref.to_string();
+    cfg.active_theme = id.to_string();
     save(&cfg);
 }
 
@@ -1465,6 +1487,28 @@ mod tests {
         assert_eq!(mode, "auto", "and sees only defaults there");
     }
 
+    /// The legacy `theme` key ("light"/"dark"/"system") migrates to
+    /// `active_theme` ("day"/"night"/"system") when the new key is absent.
+    #[test]
+    fn legacy_theme_migrates_to_active_theme() {
+        let mut cfg = Config::default();
+        cfg.theme = "dark".into();
+        cfg.active_theme = String::new();
+        save(&cfg);
+        assert_eq!(load().active_theme, "night");
+
+        cfg.theme = "light".into();
+        cfg.active_theme = String::new();
+        save(&cfg);
+        assert_eq!(load().active_theme, "day");
+    }
+
+    #[test]
+    fn active_theme_round_trips() {
+        save_active_theme("midnight-ocean");
+        assert_eq!(load_active_theme(), "midnight-ocean");
+    }
+
     /// When the atomic rename fails (on Windows a scanner or a second instance
     /// can hold `config.toml` open), the save falls back to writing the file in
     /// place: never silently lost, and no stray temp file is left behind.
@@ -1544,6 +1588,7 @@ mod tests {
             remotes: vec!["http://server-a".into(), "http://server-b".into()],
             remotes_disabled: vec!["http://server-b".into()],
             theme: "dark".into(),
+            active_theme: "night".into(),
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             ui_zoom: 1.3,

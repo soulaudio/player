@@ -285,32 +285,6 @@ pub(crate) enum SettingsTab {
     About,
 }
 
-/// Light/dark preference: follow the OS, or force one. Persisted; the Appearance
-/// settings section sets it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum ThemePref {
-    System,
-    Light,
-    Dark,
-}
-
-impl ThemePref {
-    fn from_config(s: &str) -> Self {
-        match s {
-            "light" => ThemePref::Light,
-            "dark" => ThemePref::Dark,
-            _ => ThemePref::System,
-        }
-    }
-    fn as_config(self) -> &'static str {
-        match self {
-            ThemePref::System => "system",
-            ThemePref::Light => "light",
-            ThemePref::Dark => "dark",
-        }
-    }
-}
-
 /// The managed-library "Add music → organize" flow as an explicit phase machine,
 /// driven entirely by direct state transitions (the pure `organize_*` helpers
 /// below) so it is fully headless-testable. `State::organize` holds the current
@@ -657,8 +631,10 @@ struct State {
     /// Which Settings category the content pane shows (ephemeral; defaults to
     /// `Appearance`). Switched by the settings page's own category rail.
     settings_tab: SettingsTab,
-    /// Light/dark preference (persisted); `System` follows the OS.
-    theme_pref: ThemePref,
+    /// Selected theme (persisted): `system` | `day` | `night` | a custom id.
+    active_theme: String,
+    /// User-created themes, loaded from `<config>/soul-player/themes/*.json`.
+    custom_themes: Vec<theme::ThemeSpec>,
     /// Which date an album's "year" is read from (persisted): the original
     /// first-release date, or this particular release's own date. Consumed by
     /// the library/discography display and sort.
@@ -1131,9 +1107,8 @@ impl State {
             artist_search: rune::TextEdit::new(""),
             artist_top_expanded: false,
             settings_tab: SettingsTab::Appearance,
-            theme_pref: config::load_theme_pref()
-                .map(|s| ThemePref::from_config(&s))
-                .unwrap_or(ThemePref::System),
+            active_theme: config::load_active_theme(),
+            custom_themes: Vec::new(),
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
             sort_axis: BrowseAxis::ArtistAlbumTrack,
@@ -2067,19 +2042,15 @@ pub(crate) fn startup_scan_failed(s: &mut State, e: anyhow::Error) {
     }
 }
 
-/// Resolve the effective dark/light mode from the user's preference.
-pub(crate) fn is_dark(pref: ThemePref, system_dark: bool) -> bool {
-    match pref {
-        ThemePref::System => system_dark,
-        ThemePref::Light => false,
-        ThemePref::Dark => true,
-    }
+/// The palette for the currently selected theme.
+pub(crate) fn current_palette(s: &State, system_dark: bool) -> theme::Palette {
+    theme::resolve_palette(&s.active_theme, &s.custom_themes, system_dark)
 }
 
-/// Set + persist the theme preference (used by the Appearance settings buttons).
-pub(crate) fn set_theme_pref(s: &mut State, pref: ThemePref) {
-    s.theme_pref = pref;
-    config::save_theme_pref(pref.as_config());
+/// Set + persist the selected theme (used by the Appearance theme picker).
+pub(crate) fn set_active_theme(s: &mut State, id: String) {
+    s.active_theme = id.clone();
+    config::save_active_theme(&id);
 }
 
 /// Set + persist the album-year source (used by the Appearance settings buttons).
@@ -3876,7 +3847,7 @@ fn settle_scrub(scrub: Option<f64>, still_dragging: bool, position: f64) -> Opti
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = theme::palette(is_dark(s.theme_pref, cx.system_dark()));
+    let p = current_palette(s, cx.system_dark());
     let scale = cx.env().scale;
     // Keyboard focus ring in the theme's own colour (the old app's
     // `focus-visible:ring-1 ring-ring`, where `ring` == `primary`), in place of
@@ -5245,13 +5216,13 @@ fn scene_settings_lang_open(s: &mut State) {
 }
 /// Same, forced to the light (Day) palette, for a theme-robustness snapshot.
 fn scene_settings_lang_open_light(s: &mut State) {
-    s.theme_pref = ThemePref::Light;
+    s.active_theme = "day".to_string();
     scene_settings_lang_open(s);
 }
 /// Same, in German: confirms the panel's localized "System" + native names.
 fn scene_settings_lang_open_de(s: &mut State) {
     apply_locale("de");
-    s.theme_pref = ThemePref::Dark;
+    s.active_theme = "night".to_string();
     scene_settings_lang_open(s);
 }
 fn scene_albums(s: &mut State) {
@@ -15429,14 +15400,6 @@ mod tests {
     }
 
     #[test]
-    fn is_dark_respects_the_theme_preference() {
-        assert!(is_dark(ThemePref::Dark, false));
-        assert!(!is_dark(ThemePref::Light, true));
-        assert!(is_dark(ThemePref::System, true));
-        assert!(!is_dark(ThemePref::System, false));
-    }
-
-    #[test]
     fn settings_shows_appearance_theme_options() {
         let env = Env {
             system_dark: true,
@@ -17413,14 +17376,14 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        // Appearance (the default tab): clicking a theme updates the preference.
+        // Appearance (the default tab): clicking a theme updates the selection.
         let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
         rt.frame(0.0);
         assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
         click_key(&mut rt, "theme-dark");
-        assert_eq!(rt.state.theme_pref, ThemePref::Dark);
+        assert_eq!(rt.state.active_theme, "night");
         click_key(&mut rt, "theme-light");
-        assert_eq!(rt.state.theme_pref, ThemePref::Light);
+        assert_eq!(rt.state.active_theme, "day");
         // Assert only the click-driven transition, like the theme buttons above.
         click_key(&mut rt, "album-year-release");
         assert_eq!(rt.state.album_year, config::AlbumYearSource::Release);

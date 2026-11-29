@@ -37,19 +37,19 @@ use crate::views::scrollbar;
 use crate::views::sidebar::{NAV_DEFS, nav_label};
 use crate::views::slider::slider;
 use crate::{
-    NumField, OrganizePhase, SettingsTab, State, ThemePref, add_dsp_unit, add_eq_band,
-    apply_and_save, apply_watch, close_dropdown, close_remote_form, commit_dsp_rename,
-    commit_eq_edit, commit_profile_rename, connect_remote_source, cycle_eq_band_kind,
-    delete_profile, disconnect_remote_source, duplicate_profile, eq_edit_start, eq_num_drag_end,
-    eq_num_drag_move, eq_num_drag_start, eq_num_scroll, export_eq, export_profile, import_eq,
-    import_profile, log_scan_error, new_profile, open_remote_form, organize_begin,
-    organize_confirm, organize_dismiss, organize_ready, reconnect_remote_now, remove_dsp_unit,
-    remove_eq_band, reorder_dsp_units, scan_in_background, set_album_year, set_dsp_unit_enabled,
+    NumField, OrganizePhase, SettingsTab, State, add_dsp_unit, add_eq_band, apply_and_save,
+    apply_watch, close_dropdown, close_remote_form, commit_dsp_rename, commit_eq_edit,
+    commit_profile_rename, connect_remote_source, cycle_eq_band_kind, delete_profile,
+    disconnect_remote_source, duplicate_profile, eq_edit_start, eq_num_drag_end, eq_num_drag_move,
+    eq_num_drag_start, eq_num_scroll, export_eq, export_profile, import_eq, import_profile,
+    log_scan_error, new_profile, open_remote_form, organize_begin, organize_confirm,
+    organize_dismiss, organize_ready, reconnect_remote_now, remove_dsp_unit, remove_eq_band,
+    reorder_dsp_units, scan_in_background, set_active_theme, set_album_year, set_dsp_unit_enabled,
     set_eq_band_enabled, set_eq_preamp, set_exclusive, set_exclusive_strict, set_indexing_mode,
     set_locale_pref, set_loudness_analysis_mode, set_managed_dest, set_managed_disc_folders,
     set_managed_layout, set_managed_strategy, set_nav_visible, set_output_device,
     set_replaygain_mode, set_replaygain_preamp, set_settings_tab, set_show_loudness_columns,
-    set_theme_pref, start_dsp_rename, start_profile_rename, switch_profile, toggle_dsp_expanded,
+    start_dsp_rename, start_profile_rename, switch_profile, toggle_dsp_expanded,
     toggle_eq_bands_expanded, toggle_remote_enabled, unit_bands, unit_enabled, unit_preamp,
 };
 use soul_player_host::{IndexingMode, LoudnessAnalysisMode};
@@ -1349,8 +1349,8 @@ fn remote_relogin_button(index: usize, url: &str, reconnecting: bool, p: &Palett
     }
 }
 
-/// One theme choice; the active preference is filled with the primary color.
-fn theme_button(label: String, key: &str, pref: ThemePref, active: bool, p: &Palette) -> El {
+/// One theme choice; the active theme is filled with the primary color.
+fn theme_button(label: String, key: &str, id: &'static str, active: bool, p: &Palette) -> El {
     el().key(key.to_string())
         .role("button")
         .label(label.clone())
@@ -1360,7 +1360,7 @@ fn theme_button(label: String, key: &str, pref: ThemePref, active: bool, p: &Pal
         .cursor(Cursor::Pointer)
         .fill(if active { p.primary } else { p.muted })
         .child(text(label).color(if active { p.bg } else { p.fg }))
-        .on_press(move |s: &mut State| set_theme_pref(s, pref))
+        .on_press(move |s: &mut State| set_active_theme(s, id.to_string()))
 }
 
 /// One album-year source choice; the active source is filled with the primary
@@ -1709,22 +1709,22 @@ fn appearance_card(s: &State, p: &Palette) -> El {
                 .child(theme_button(
                     t!("settings.themeSystem").to_string(),
                     "theme-system",
-                    ThemePref::System,
-                    s.theme_pref == ThemePref::System,
+                    "system",
+                    s.active_theme == "system",
                     p,
                 ))
                 .child(theme_button(
                     t!("settings.themeLight").to_string(),
                     "theme-light",
-                    ThemePref::Light,
-                    s.theme_pref == ThemePref::Light,
+                    "day",
+                    s.active_theme == "day",
                     p,
                 ))
                 .child(theme_button(
                     t!("settings.themeDark").to_string(),
                     "theme-dark",
-                    ThemePref::Dark,
-                    s.theme_pref == ThemePref::Dark,
+                    "night",
+                    s.active_theme == "night",
                     p,
                 )),
         )
@@ -5142,7 +5142,7 @@ mod tests {
         );
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             output_card(s, &p)
         }
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
@@ -5192,7 +5192,7 @@ mod tests {
         let _locale = crate::config::use_test_locale("en");
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             output_card(s, &p)
         }
 

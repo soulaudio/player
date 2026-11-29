@@ -45,11 +45,15 @@ const VIZ_FS: f32 = 48_000.0;
 const NODE_D: f32 = 15.0;
 /// How near (points) a press must land to a node to count as grabbing/cycling it.
 const GRAB_PX: f32 = 20.0;
-/// Curve resolution (polyline points across the frequency range). Higher than a
-/// hand-drawn plot needs, so sharp high-Q bells and the shelf knees stay smooth; the
-/// curve is memoized (see `memoized_curves`) so the extra points cost nothing per
-/// frame while the spectrum animates.
+/// Curve resolution (polyline points across the frequency range). Dense enough to
+/// catch sharp high-Q bell peaks; the memoized (see `memoized_curves`) samples are
+/// then Catmull-Rom smoothed into a continuous line, so the plot never shows facets.
 const CURVE_N: usize = 256;
+/// Catmull-Rom sub-points per segment for the EQ curve and the spectrum outline. The
+/// base samples are straight-segment facets a few device pixels apart at 2x scale,
+/// visible as "steps"; spline-densifying removes them for pennies of arithmetic.
+const CURVE_SUB: usize = 5;
+const SPEC_SUB: usize = 6;
 /// Spectrum-analyzer display range (dBFS): the top and bottom of the plot.
 const SPEC_TOP_DB: f32 = -8.0;
 const SPEC_BOT_DB: f32 = -72.0;
@@ -209,11 +213,16 @@ fn draw_spectrum(mut sh: Shape, spectrum: &[f32], col_off: &[f32], p: &Palette) 
         return sh;
     }
     let span = (spectrum.len() - 1) as f32;
-    let input: Vec<[f32; 2]> = spectrum
-        .iter()
-        .enumerate()
-        .map(|(i, &db)| [i as f32 / span, spec_yf(db)])
-        .collect();
+    // The analyzer only publishes ~96 columns; drawn as raw segments they read as blocky
+    // steps, so smooth both outlines into continuous mountains.
+    let input = smooth(
+        &spectrum
+            .iter()
+            .enumerate()
+            .map(|(i, &db)| [i as f32 / span, spec_yf(db)])
+            .collect::<Vec<_>>(),
+        SPEC_SUB,
+    );
     // Input spectrum: filled grey mountains (the track's own content) down to the
     // baseline, with a defining outline.
     let mut area = input.clone();
@@ -225,16 +234,19 @@ fn draw_spectrum(mut sh: Shape, spectrum: &[f32], col_off: &[f32], p: &Palette) 
     // and the input fill is the EQ's effect. The per-column EQ offset is precomputed
     // and memoized (it only moves when the bands do), so an animating spectrum just
     // adds a cached offset instead of redesigning every band's biquad each frame.
-    let output: Vec<[f32; 2]> = spectrum
-        .iter()
-        .enumerate()
-        .map(|(i, &db)| {
-            [
-                i as f32 / span,
-                spec_yf(db + col_off.get(i).copied().unwrap_or(0.0)),
-            ]
-        })
-        .collect();
+    let output = smooth(
+        &spectrum
+            .iter()
+            .enumerate()
+            .map(|(i, &db)| {
+                [
+                    i as f32 / span,
+                    spec_yf(db + col_off.get(i).copied().unwrap_or(0.0)),
+                ]
+            })
+            .collect::<Vec<_>>(),
+        SPEC_SUB,
+    );
     sh.stroke(output, 1.5, p.fg.alpha(0.5))
 }
 
@@ -248,6 +260,39 @@ fn curve_points(mag_db: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
             [t, y_frac(mag_db(f))]
         })
         .collect()
+}
+
+/// Catmull-Rom-smooth a polyline into a denser one (`sub` points per input segment), so
+/// the drawn line reads as a continuous curve instead of the visible straight facets
+/// between samples (the "stepped" look at high display scale). Pure arithmetic, no
+/// filter redesign, so it is cheap to run per frame. Endpoints are clamped, the curve
+/// never extrapolates past its range.
+fn smooth(pts: &[[f32; 2]], sub: usize) -> Vec<[f32; 2]> {
+    if pts.len() < 3 || sub < 2 {
+        return pts.to_vec();
+    }
+    let n = pts.len() as isize;
+    let get = |i: isize| pts[i.clamp(0, n - 1) as usize];
+    let mut out = Vec::with_capacity(pts.len() * sub);
+    out.push(pts[0]);
+    for i in 0..pts.len() - 1 {
+        let (p0, p1, p2, p3) = (get(i as isize - 1), pts[i], pts[i + 1], get(i as isize + 2));
+        for s in 1..=sub {
+            let t = s as f32 / sub as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            let cr = |a: f32, b: f32, c: f32, d: f32| {
+                0.5 * (2.0 * b
+                    + (-a + c) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (-a + 3.0 * b - 3.0 * c + d) * t3)
+            };
+            out.push([
+                cr(p0[0], p1[0], p2[0], p3[0]),
+                cr(p0[1], p1[1], p2[1], p3[1]),
+            ]);
+        }
+    }
+    out
 }
 
 /// A per-unit memo of the expensive EQ-curve computation. The overall curve, the
@@ -351,6 +396,9 @@ fn graph_shape(
     spectrum: &[f32],
     p: &Palette,
 ) -> Shape {
+    // Spline-smooth the sampled curves so the plot is a continuous line, not facets.
+    let curve = smooth(&curve, CURVE_SUB);
+    let sel_curve = smooth(&sel_curve, CURVE_SUB);
     let minor = p.border.alpha(0.22);
     let major = p.border.alpha(0.5);
     let base = y_frac(0.0);

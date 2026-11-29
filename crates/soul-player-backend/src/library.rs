@@ -33,6 +33,7 @@ use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{
     CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, resolve_locator_ids,
 };
+use soul_audio_repository::CachedSource;
 
 use crate::types::{AlbumUidRef, TrackLocator, TrackLoudness, TrackView};
 
@@ -496,15 +497,19 @@ pub type IndexBlob = Arc<[u8]>;
 /// A `.soulidx` reader over an **owning** in-memory source: `Cursor` owns a shared
 /// [`IndexBlob`] handle, so the reader is `'static` with no leak and no on-disk
 /// cache, and drops cleanly (releasing its share of the blob) when the `Library` is
-/// swapped out on rescan.
-type MemReader = IndexReader<FromStd<Cursor<IndexBlob>>>;
+/// swapped out on rescan. Routed through the sanctioned [`CachedSource`] at
+/// `N = 0`: a zero-cost passthrough (no block-cache frames), so this stays
+/// behavior-preserving while using the same cache-capable reader seam the DAP
+/// does.
+type MemReader = IndexReader<CachedSource<FromStd<Cursor<IndexBlob>>, 0>>;
 
 /// Whether `blob` is a `.soulidx` of the reader's current format version. A blob
 /// of another version (e.g. from an older or newer remote server) reads as an
 /// empty catalog; this tells that apart from a genuinely empty library.
 #[must_use]
 pub fn index_is_current(blob: &IndexBlob) -> bool {
-    let reader: MemReader = IndexReader::new(FromStd::new(Cursor::new(blob.clone())));
+    let reader: MemReader =
+        IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob.clone()))));
     reader.is_current()
 }
 
@@ -515,7 +520,8 @@ pub const INDEX_FORMAT_VERSION: u16 = soul_audio_index::FORMAT_VERSION;
 /// an empty catalog), `None` when it has no readable header at all.
 #[must_use]
 pub fn index_format_version(blob: &IndexBlob) -> Option<u16> {
-    let reader: MemReader = IndexReader::new(FromStd::new(Cursor::new(blob.clone())));
+    let reader: MemReader =
+        IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob.clone()))));
     reader.format_version()
 }
 
@@ -561,7 +567,8 @@ impl Library {
         let mut source_uids = Vec::with_capacity(roots.len());
         for root in roots {
             let bytes: IndexBlob = soul_audio_import::bake(root)?.into();
-            let reader: MemReader = IndexReader::new(FromStd::new(Cursor::new(bytes)));
+            let reader: MemReader =
+                IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(bytes))));
             counts.push(reader.track_count() as usize);
             source_uids.push(reader.source_uid());
             members.push(Box::new(reader));
@@ -636,7 +643,8 @@ impl Library {
             // Keep the baked bytes so an unaffected root can be reused verbatim on a
             // scoped rescan; the reader and the carried-back copy SHARE one allocation
             // (cloning the `IndexBlob` is a refcount bump, not a copy of the index).
-            let reader: MemReader = IndexReader::new(FromStd::new(Cursor::new(bytes.clone())));
+            let reader: MemReader =
+                IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(bytes.clone()))));
             // Per-member source_uid: `MultiCatalog::source_uid()` is 0 for k != 1, so
             // read it off the member before it is boxed into the aggregate.
             let source_uid = reader.source_uid();
@@ -703,7 +711,8 @@ impl Library {
         let mut counts = Vec::with_capacity(bytes.len());
         let mut source_uids = Vec::with_capacity(bytes.len());
         for b in bytes {
-            let reader: MemReader = IndexReader::new(FromStd::new(Cursor::new(b)));
+            let reader: MemReader =
+                IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(b))));
             counts.push(reader.track_count() as usize);
             source_uids.push(reader.source_uid());
             members.push(Box::new(reader));

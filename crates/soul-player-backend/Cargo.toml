@@ -28,6 +28,11 @@ soul-audio-loudness = { git = "https://github.com/soulaudio/soul-audio-core", br
 # that the desktop and the DAP read the one catalog/index built in core.
 soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 soul-audio-index = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["build"] }
+# The sanctioned caching reader decorator (`CachedSource`); desktop runs it at
+# `N = 0` (zero-cost passthrough) so catalog readers go through the same
+# cache-capable seam the DAP uses, behavior-preserving for now. Path dep: not
+# yet on the core crate's git main.
+soul-audio-repository = { path = "D:/dev/soulaudio/core-soulidx-cache/crates/soul-audio-repository" }
 soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
 # Portable no_std playlist model (durable locators + snapshots, editable
 # playlists, cover selection), shared with the DAP firmware; `types.rs`

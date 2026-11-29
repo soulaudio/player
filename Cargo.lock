@@ -1458,6 +1458,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "soul-audio-repository"
+version = "0.1.0"
+dependencies = [
+ "embedded-io 0.6.1",
+ "soul-audio-catalog",
+ "soul-audio-core",
+ "soul-audio-index",
+]
+
+[[package]]
 name = "soul-audio-tags"
 version = "0.1.0"
 dependencies = [
@@ -1488,6 +1498,7 @@ dependencies = [
  "soul-audio-multicatalog",
  "soul-audio-playlist",
  "soul-audio-queue",
+ "soul-audio-repository",
  "soul-audio-tags",
  "tracing",
 ]

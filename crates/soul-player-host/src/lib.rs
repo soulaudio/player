@@ -2958,6 +2958,34 @@ impl PlayerHandle {
         })
     }
 
+    /// A server-rendered JPEG thumbnail of REMOTE `album`'s chosen COVER, at about `px`
+    /// pixels (snapped server-side to `{128,256,512,1024}`), for the album grid's Thumb
+    /// tier: the server renders the cover far cheaper than downloading a track to extract
+    /// its embedded picture, and it is already a built-in format Rune's pool decodes.
+    /// Remote-only: a LOCAL album's cover comes from [`art`](Self::art) / a folder image,
+    /// not a server, so this is an `Err` (the album card then falls back to the embedded /
+    /// generated cover). Same one-shot index-skew refetch+retry as [`side_thumb`](Self::side_thumb).
+    pub fn cover_thumb(&self, album: AlbumUidRef, px: u32) -> anyhow::Result<SideBytes> {
+        let server = self
+            .remote_server_for(album)?
+            .ok_or_else(|| anyhow::anyhow!("cover_thumb is remote-only"))?;
+        let bytes = self.with_index_skew_retry(&server, || {
+            remote::fetch_thumb(
+                &server,
+                album.source_uid,
+                album.album_uid,
+                remote::ThumbSlot::Cover,
+                px,
+            )
+        })?;
+        Ok(SideBytes {
+            mime: "image/jpeg".into(),
+            bytes,
+            content_key: 0,
+            index_version: 0,
+        })
+    }
+
     /// A durable [`TrackLocator`] for track `id`, or `None` if no library is
     /// open yet or the id doesn't resolve. Delegates to
     /// [`Library::locator_of`]; playlists store this instead of the volatile
@@ -4885,6 +4913,21 @@ mod tests {
         );
         // The local byte reader still works for the same side (no regression).
         assert!(host.side_bytes(album, front.index).is_ok());
+    }
+
+    #[test]
+    fn cover_thumb_is_remote_only_for_a_local_album() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        // A local album's cover is read from the file / a folder image, not a server:
+        // cover_thumb is a clean Err, so the album card falls back to the embedded /
+        // generated cover path.
+        let err = host
+            .cover_thumb(album, 256)
+            .expect_err("cover_thumb has no local source");
+        assert!(
+            format!("{err:#}").contains("remote-only"),
+            "rejected as remote-only, got: {err:#}"
+        );
     }
 
     #[test]

@@ -365,6 +365,9 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             title: a.name.clone(),
             subtitle: album_subtitle(a, s.album_year),
             cover_id: a.cover_id,
+            // A remote album draws the server's cover thumbnail (via `MediaKey::AlbumCover`);
+            // a local album with no durable ref keeps the `cover_id`-embedded path.
+            album: a.album_ref,
             cover_override: s.covers.album_cover_path(&a.identity),
             circular: false,
             play_ids: a.ids.clone(),

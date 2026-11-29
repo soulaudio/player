@@ -65,16 +65,15 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         self.order.push_back(k.clone());
     }
 
+    /// Drop every entry (used by the test-only `MediaCache::evict_mem_for_test`, which emulates
+    /// LRU eviction so a cached placeholder can be observed without its full thumb).
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
         self.bytes = 0;
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
-    }
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes

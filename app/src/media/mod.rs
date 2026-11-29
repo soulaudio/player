@@ -3,7 +3,6 @@
 //! display tier, cached to byte-budgeted memory + a disk thumb cache, with a ThumbHash
 //! placeholder and a blur-up crossfade. Enforced by `crate::arch_tests` (Task 4).
 #![forbid(unsafe_code)]
-#![allow(dead_code)] // the remaining variants/consumers (now-playing, remote AlbumCover) land in Task 7.
 
 pub(crate) mod cache;
 pub(crate) mod decode;
@@ -70,22 +69,17 @@ fn cache_bucket(tier: Tier, want: DisplaySize) -> u32 {
 type Completion = (CacheKey, Produced, Option<Vec<u8>>, Option<u64>);
 
 pub(crate) struct MediaFrame {
+    /// The ThumbHash placeholder texture (a disk entry's sidecar), shown instantly while the
+    /// real tier decodes; `None` when no placeholder is cached yet.
     pub placeholder: Option<Image>,
+    /// The best ready tier (a disk- or memory-served Thumb, or a Full), or `None` while it
+    /// decodes (the view draws its neutral skeleton).
     pub full: Option<Image>,
-    pub tier: Tier,
-    pub alpha: f32,
 }
 
 impl MediaFrame {
-    /// All three builds share `alpha: 1.0`; the blur-up crossfade (a non-1.0 alpha) lands in
-    /// Task 6.
-    fn new(full: Option<Image>, placeholder: Option<Image>, tier: Tier) -> Self {
-        Self {
-            placeholder,
-            full,
-            tier,
-            alpha: 1.0,
-        }
+    fn new(full: Option<Image>, placeholder: Option<Image>) -> Self {
+        Self { placeholder, full }
     }
 }
 
@@ -208,17 +202,6 @@ impl MediaCache {
         }
     }
 
-    pub(crate) fn clear(&self) {
-        self.mem.borrow_mut().clear();
-        *self.placeholders.borrow_mut() = BoundedCache::new(PLACEHOLDER_CAP);
-        *self.stamps.borrow_mut() = BoundedCache::new(STAMP_CAP);
-        *self.scan_formats.borrow_mut() = BoundedCache::new(SCAN_FORMAT_CAP);
-        *lock_art(&self.art_present) = BoundedCache::new(ART_PRESENT_CAP);
-        self.inflight.borrow_mut().clear();
-        *self.failed.borrow_mut() = BoundedCache::new(FAILED_CAP);
-        lock_mailbox(&self.done).clear();
-    }
-
     /// The CONFIRMED embedded-art presence for a track / cover id, or `None` until that id's cover
     /// has decoded once. A pure, NON-BLOCKING cache read on the UI thread (a mutex lock over a tiny
     /// map, no file or tag I/O). The worker records it during the cover decode (`produce` already
@@ -302,7 +285,7 @@ impl MediaCache {
         let bucket = cache_bucket(tier, want);
         let ck = (key.clone(), tier, bucket);
         if let Some(img) = self.mem.borrow_mut().get(&ck) {
-            return MediaFrame::new(Some(img), self.cached_placeholder(&ck), tier);
+            return MediaFrame::new(Some(img), self.cached_placeholder(&ck));
         }
         // The content stamp (size-INDEPENDENT, memoized) does double duty: the disk key folds it
         // with the thumb-size bucket (so the disk entry is size-aware), and `finish` compares it
@@ -349,14 +332,14 @@ impl MediaCache {
         // A remembered permanent failure (unsupported format / bomb / decode error) is neither
         // re-gated nor re-fetched every frame; show any cached placeholder.
         if self.failed.borrow().get(&ck).is_some() {
-            return MediaFrame::new(None, self.cached_placeholder(&ck), tier);
+            return MediaFrame::new(None, self.cached_placeholder(&ck));
         }
         // An un-decodable side is routed to the broken placeholder WITHOUT a byte fetch (the
         // pre-fetch decodability gate): no server round trip or local read for an AVIF/HEIC side or
         // a header-declared decompression bomb.
         if !decode::is_decodable(item.format, item.dims) {
             self.failed.borrow_mut().insert(ck, ());
-            return MediaFrame::new(None, None, tier);
+            return MediaFrame::new(None, None);
         }
         // Remember the side's format for the off-thread producer, then resolve through the shared
         // path (memory hit -> disk hit -> schedule a decode); `schedule` reads the format back.
@@ -386,7 +369,7 @@ impl MediaCache {
         // Already scheduled: the disk was checked the frame it was first scheduled; don't
         // re-read it every frame while the decode runs. Just show the placeholder.
         if self.inflight.borrow().contains(&ck) {
-            return MediaFrame::new(None, self.cached_placeholder(&ck), tier);
+            return MediaFrame::new(None, self.cached_placeholder(&ck));
         }
         if tier == Tier::Thumb
             && let Some(disk_key) = disk_key
@@ -398,7 +381,7 @@ impl MediaCache {
         {
             self.schedule(ck.clone(), host, app_handle, want, content, disk_key);
         }
-        MediaFrame::new(None, self.cached_placeholder(&ck), tier)
+        MediaFrame::new(None, self.cached_placeholder(&ck))
     }
 
     /// A disk hit (Thumb only): upload the stored thumb and decode its ThumbHash sidecar to a
@@ -416,7 +399,7 @@ impl MediaCache {
             .borrow_mut()
             .insert(ck.clone(), img.clone(), size_bytes.max(4));
         let placeholder = self.build_placeholder(ck, cache, &hash);
-        Some(MediaFrame::new(Some(img), placeholder, ck.1))
+        Some(MediaFrame::new(Some(img), placeholder))
     }
 
     /// Return the cached placeholder texture for a slot, building and caching it from `hash` on
@@ -476,6 +459,8 @@ impl MediaCache {
             }
             MediaKey::TrackEmbedded { id, .. } => Some(u64::from(*id)),
             MediaKey::Artist { cover_id, .. } => Some(u64::from(*cover_id)),
+            // A generated cover decodes to an encoded PNG and is not disk-cached (test-only key).
+            #[cfg(test)]
             MediaKey::Generated(_) => None,
         }
     }
@@ -854,6 +839,7 @@ fn produce(
             };
             (p, None)
         }
+        #[cfg(test)]
         MediaKey::Generated(seed) => (encoded(*seed), None),
         MediaKey::Scan { .. } | MediaKey::AlbumCover { .. } => {
             (produce_remote(host, key, max_px, want, format), None)
@@ -861,8 +847,8 @@ fn produce(
     }
 }
 
-/// The byte-fetch producers for the two host-backed sources. The scan path is wired here (Task
-/// 5); the remote `AlbumCover` thumbnail lands in Task 7.
+/// The byte-fetch producers for the two host-backed sources: a scan side's bytes, and a
+/// remote album's server-rendered cover thumbnail.
 fn produce_remote(
     host: &PlayerHandle,
     key: &MediaKey,
@@ -887,8 +873,42 @@ fn produce_remote(
             max_px,
             want,
         ),
-        // Remote album-grid covers (the server `ThumbSlot::Cover` thumbnail) land in Task 7.
-        MediaKey::AlbumCover { .. } => Produced::Failed,
+        MediaKey::AlbumCover {
+            source_uid,
+            album_uid,
+            ..
+        } => produce_album_cover(
+            host,
+            AlbumUidRef {
+                source_uid: *source_uid,
+                album_uid: *album_uid,
+            },
+            max_px,
+            want,
+        ),
+        _ => Produced::Failed,
+    }
+}
+
+/// Fetch a REMOTE album's server-rendered COVER thumbnail (`host.cover_thumb` ->
+/// `remote::fetch_thumb(ThumbSlot::Cover)`), handed to Rune's pool as encoded JPEG bytes
+/// exactly like a remote scan thumbnail (far less bandwidth than downloading a track to
+/// extract its embedded picture, and already a built-in format). A LOCAL album has no server
+/// (`cover_thumb` is an `Err`), so this `Failed`s; the album card only requests this key for a
+/// remote album, and a local album keeps the embedded / generated `TrackEmbedded` cover path.
+fn produce_album_cover(
+    host: &PlayerHandle,
+    album: AlbumUidRef,
+    max_px: u32,
+    want: DisplaySize,
+) -> Produced {
+    match host.cover_thumb(album, max_px) {
+        Ok(side) if (side.bytes.len() as u64) <= decode::MAX_DECODE_BYTES => Produced::Encoded {
+            bytes: side.bytes,
+            mime: side.mime,
+            px: want.px,
+            scale: want.scale,
+        },
         _ => Produced::Failed,
     }
 }

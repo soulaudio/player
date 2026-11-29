@@ -13,7 +13,7 @@ use std::path::Path;
 use rune::tok::motion;
 use rune::{Align, Cursor, Cx, El, Icon, Image, SurfaceFit, WheelEvent, col, el, icon, row, text};
 use soul_player_host::generated_cover;
-use soul_player_host::{Command, RepeatMode, SignalPath, SourceFormat, TrackView};
+use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
 
 use crate::media::{DisplaySize, MediaKey};
 use crate::theme::Palette;
@@ -305,6 +305,36 @@ pub fn cover_from_path(
 ) -> El {
     let frame = s.media.image(
         MediaKey::CustomCover(path.to_path_buf()),
+        &s.host,
+        s.app_handle.clone(),
+        DisplaySize { px: size, scale },
+    );
+    image_el(frame, size, corner, p)
+}
+
+/// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
+/// cover thumbnail (`MediaKey::AlbumCover` -> `host.cover_thumb`), resolved off the UI thread
+/// like every other tile (the module returns the best tier instantly and fetches the rest on
+/// the worker). Used only for a remote album card (`media_card`), where `host.art` has no local
+/// file to read; a LOCAL album keeps the embedded / generated [`cover`] path. A failed fetch
+/// (no server cover, offline) resolves to the neutral placeholder, never a wrong image.
+pub fn remote_album_cover(
+    s: &State,
+    album: AlbumUidRef,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    let frame = s.media.image(
+        MediaKey::AlbumCover {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            // A remote cover carries no cheap content version to stamp; its (source_uid,
+            // album_uid) identity keys the tile, and the server thumbnail is treated as
+            // stable for the session (it is re-fetched on a fresh run, never disk-persisted).
+            stamp: 0,
+        },
         &s.host,
         s.app_handle.clone(),
         DisplaySize { px: size, scale },

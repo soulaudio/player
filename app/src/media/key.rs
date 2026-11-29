@@ -1,4 +1,6 @@
+#[cfg(test)]
 use std::collections::hash_map::DefaultHasher;
+#[cfg(test)]
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +18,11 @@ pub(crate) enum MediaKey {
         seed: Option<u64>,
     },
     CustomCover(std::path::PathBuf),
+    /// A seed-only generated cover with no backing track. Test-only: production always
+    /// requests the generated fallback through `TrackEmbedded`/`Artist` (whose producer folds
+    /// the `host.art`-else-generated decision), so the only direct `Generated` requests are the
+    /// module tests that exercise the generated-cover decode path in isolation.
+    #[cfg(test)]
     Generated(u64),
     Scan {
         source_uid: u64,
@@ -63,7 +70,11 @@ pub(crate) fn mix_stamp(content_key: u64, size: u64, mtime_s: u32) -> u64 {
     }
 }
 
-/// Stamp for sources with no content_key (covers from `host.art`): hash the encoded bytes.
+/// Hash arbitrary encoded bytes to a stamp. Test-only: production sources all stamp from an
+/// in-memory id / content hash / stat (see `MediaCache::stamp_for`) rather than hashing bytes
+/// on the UI thread (the nav-instant change), so this only backs the cache tests that need a
+/// distinct, repeatable stamp from a byte seed.
+#[cfg(test)]
 pub(crate) fn bytes_stamp(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     bytes.hash(&mut h);

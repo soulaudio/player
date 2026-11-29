@@ -6,13 +6,11 @@ type DecodeJob = Box<dyn FnOnce() + Send + 'static>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
     Visible,
-    Prefetch,
     Idle,
 }
 
 struct Queue {
     visible: VecDeque<(u64, DecodeJob)>,
-    prefetch: VecDeque<(u64, DecodeJob)>,
     idle: VecDeque<(u64, DecodeJob)>,
     cancelled: HashSet<u64>,
     shutdown: bool,
@@ -20,7 +18,7 @@ struct Queue {
 
 impl Queue {
     fn pop(&mut self) -> Option<(u64, DecodeJob)> {
-        for q in [&mut self.visible, &mut self.prefetch, &mut self.idle] {
+        for q in [&mut self.visible, &mut self.idle] {
             while let Some((token, job)) = q.pop_front() {
                 if self.cancelled.remove(&token) {
                     continue; // scrolled away before it ran
@@ -32,9 +30,10 @@ impl Queue {
     }
 }
 
-/// Bounded priority decode pool: Visible > Prefetch > Idle, with cancellation of
-/// scrolled-away work. Size = clamp(available_parallelism - 1, 2..=6), leaving a core
-/// for UI + audio (rune runs its own pool for its built-in formats).
+/// Bounded priority decode pool: Visible (grid/now-playing tiles) ahead of Idle (background
+/// upkeep, e.g. the startup disk-cache prune), with cancellation of scrolled-away work. Size =
+/// clamp(available_parallelism - 1, 2..=6), leaving a core for UI + audio (rune runs its own
+/// pool for its built-in formats).
 pub(crate) struct PoolHandle {
     shared: Arc<(Mutex<Queue>, Condvar)>,
 }
@@ -51,7 +50,6 @@ impl PoolHandle {
         let shared = Arc::new((
             Mutex::new(Queue {
                 visible: VecDeque::new(),
-                prefetch: VecDeque::new(),
                 idle: VecDeque::new(),
                 cancelled: HashSet::new(),
                 shutdown: false,
@@ -95,7 +93,6 @@ impl PoolHandle {
         q.cancelled.remove(&token);
         match prio {
             Priority::Visible => q.visible.push_back((token, job)),
-            Priority::Prefetch => q.prefetch.push_back((token, job)),
             Priority::Idle => q.idle.push_back((token, job)),
         }
         cv.notify_one();
@@ -111,7 +108,6 @@ impl PoolHandle {
         let still_queued = q
             .visible
             .iter()
-            .chain(q.prefetch.iter())
             .chain(q.idle.iter())
             .any(|(t, _)| *t == token);
         if still_queued {

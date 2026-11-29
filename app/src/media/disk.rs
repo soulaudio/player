@@ -66,6 +66,9 @@ impl DiskThumbCache {
     }
 
     /// Production root: the app's own cache dir (never the shared freedesktop thumbnail dir).
+    /// Only the production `MediaCache::wire` opens the disk cache here (tests inject a tempdir
+    /// via `set_disk_root_for_test`), so this is compiled out of test builds.
+    #[cfg(not(test))]
     pub(crate) fn default_root() -> PathBuf {
         dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -91,14 +94,6 @@ impl DiskThumbCache {
             return None;
         }
         Some((w, h, rgba, hash))
-    }
-
-    /// Decode just the stored ThumbHash to a tiny placeholder RGBA, without decoding the JPEG
-    /// thumb. Used to answer the Placeholder tier.
-    pub(crate) fn placeholder(&self, stamp: u64) -> Option<(u32, u32, Vec<u8>)> {
-        let bytes = std::fs::read(self.path_for(stamp)).ok()?;
-        let (_, _, hash, _) = parse_entry(&bytes)?;
-        placeholder_rgba(&hash)
     }
 
     pub(crate) fn put(&self, stamp: u64, w: u32, h: u32, rgba: &[u8], hash: &[u8]) {

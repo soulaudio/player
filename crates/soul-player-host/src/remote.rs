@@ -1910,6 +1910,21 @@ mod tests {
     }
 
     #[test]
+    fn cover_thumb_fetches_a_server_rendered_cover_jpeg_for_a_remote_album() {
+        let (_root, _server, host, album, _index) = remote_album_host();
+
+        let thumb = host
+            .cover_thumb(album, 256)
+            .expect("remote album cover thumbnail");
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(
+            &thumb.bytes[..2],
+            &[0xFF, 0xD8],
+            "the server renders a JPEG cover thumbnail for the album's chosen cover"
+        );
+    }
+
+    #[test]
     fn side_bytes_of_an_out_of_range_remote_side_errs_without_looping() {
         let (_root, _server, host, album, _index) = remote_album_host();
 

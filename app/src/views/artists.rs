@@ -132,6 +132,7 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
                 crate::views::library::tracks_label(a.ids.len())
             )),
             cover_id: a.cover_id,
+            album: None, // an artist avatar is seeded, not a per-album server cover
             cover_override: s.covers.artist_cover_path(&a.name),
             circular: true,
             play_ids: a.ids.clone(),
@@ -437,6 +438,9 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         title: alb.name.clone(),
                         subtitle: None,
                         cover_id: alb.cover_id,
+                        // A remote album in the discography grid draws the server cover
+                        // thumbnail, same as the main album grid.
+                        album: alb.album_ref,
                         cover_override: s.covers.album_cover_path(&alb.identity),
                         circular: false,
                         play_ids: alb.ids.clone(),

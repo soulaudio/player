@@ -63,6 +63,26 @@ pub(crate) fn bytes_stamp(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// Fold a Thumb-tier target (a continuous 64..512) to one of a few canonical buckets, so the
+/// disk key is size-aware without storing a distinct file per pixel size: a 128px tile and a
+/// 480px tile get separate entries, and a bigger stored thumb is never served for a tiny
+/// request (or vice versa).
+pub(crate) fn size_bucket(target_px: u32) -> u32 {
+    match target_px {
+        0..=128 => 128,
+        129..=256 => 256,
+        _ => 512,
+    }
+}
+
+/// The disk-cache key: fold the content stamp together with the thumb-size bucket, so the same
+/// cover drawn at two display sizes keys to two on-disk entries (`try_disk` can never serve a
+/// stale-resolution thumb). XOR with a per-bucket constant: bijective in the content (different
+/// covers still separate) and distinct per bucket (different sizes separate).
+pub(crate) fn disk_stamp(content_stamp: u64, target_px: u32) -> u64 {
+    content_stamp ^ u64::from(size_bucket(target_px)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// Target longest-side pixels for a tier (device px), clamped like `scan_art`.
 pub(crate) fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     let dev = (want.px * want.scale).round();
@@ -107,6 +127,68 @@ mod tests {
         assert_eq!(mix_stamp(0xABCD, 10, 20), 0xABCD);
         assert_ne!(mix_stamp(0, 10, 20), mix_stamp(0, 11, 20));
         assert_ne!(bytes_stamp(b"a"), bytes_stamp(b"b"));
+    }
+
+    #[test]
+    fn size_bucket_rounds_to_canonical_tiers() {
+        assert_eq!(size_bucket(64), 128);
+        assert_eq!(size_bucket(128), 128);
+        assert_eq!(size_bucket(129), 256);
+        assert_eq!(size_bucket(256), 256);
+        assert_eq!(size_bucket(257), 512);
+        assert_eq!(size_bucket(512), 512);
+    }
+
+    #[test]
+    fn disk_stamp_is_size_aware() {
+        let content = bytes_stamp(b"same-cover");
+        // 40 dev px -> Thumb target 64 -> bucket 128; 320 dev px -> target 320 -> bucket 512.
+        let small = disk_stamp(
+            content,
+            target_px(
+                Tier::Thumb,
+                DisplaySize {
+                    px: 40.0,
+                    scale: 1.0,
+                },
+            ),
+        );
+        let large = disk_stamp(
+            content,
+            target_px(
+                Tier::Thumb,
+                DisplaySize {
+                    px: 160.0,
+                    scale: 2.0,
+                },
+            ),
+        );
+        assert_ne!(
+            small, large,
+            "different thumb sizes key to different entries"
+        );
+        assert_ne!(
+            small, content,
+            "size-folded key never aliases the raw stamp"
+        );
+        assert_ne!(large, content);
+        // Same bucket is stable; different content still separates within a bucket.
+        let small2 = disk_stamp(
+            content,
+            target_px(
+                Tier::Thumb,
+                DisplaySize {
+                    px: 50.0,
+                    scale: 1.0,
+                },
+            ),
+        );
+        assert_eq!(small, small2, "the same size bucket keys identically");
+        assert_ne!(
+            disk_stamp(bytes_stamp(b"other-cover"), 128),
+            small,
+            "different content separates within one bucket"
+        );
     }
 
     #[test]

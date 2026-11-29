@@ -25,14 +25,10 @@ use soul_audio_catalog::{
     StrRef, TrackRef,
 };
 use soul_audio_desktop::{OwnedDecoder, open_track};
-use soul_audio_import::{
-    CoverChoice, Identity, Metadata, Move, ScanCache, ScanProgress, SkippedGroup, journal,
-};
+use soul_audio_import::{Identity, Metadata, ScanCache, ScanProgress, SkippedGroup};
 use soul_audio_index::IndexReader;
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
-use soul_audio_playlist::{
-    CatalogTrack, PlaylistEntry, RefHit, ResolvedPlaylist, resolve_locator_ids,
-};
+use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
 use soul_audio_repository::CachedSource;
 
 use crate::types::{AlbumUidRef, TrackLocator, TrackLoudness, TrackView};
@@ -73,43 +69,12 @@ pub struct IncrementalBuild {
     pub roots: Vec<RootScan>,
 }
 
-/// One watched root's complete incremental-scan result: its baked bytes, the warm
-/// [`ScanCache`] (whose [identity](ScanCache::identity) the host persists durably
-/// **before** publishing the bake), and everything the scan reconciled against the
-/// prior cache (moves, new ghosts, relinks, the move-journal mark to truncate, and
-/// the cover candidates to load). The `source_uid` is the root's random library id
-/// (`0` only for an ephemeral scan). One per root returned by
-/// [`scan_many_incremental`](Library::scan_many_incremental).
-#[derive(Debug)]
-pub struct RootScan {
-    /// The watched folder this result is for.
-    pub root: PathBuf,
-    /// The root's random library id (`Catalog::source_uid`); `0` only when ephemeral.
-    pub source_uid: u64,
-    /// The updated warm cache: its [identity](ScanCache::identity) is persisted
-    /// durably before the bake is published; the metadata half makes the next scan
-    /// a warm diff.
-    pub cache: ScanCache,
-    /// The freshly baked `.soulidx` bytes for this root (shared [`IndexBlob`]).
-    pub bytes: IndexBlob,
-    /// Files present in the prior cache but gone from disk, sorted.
-    pub removed: Vec<PathBuf>,
-    /// Vanished tracks matched to a new path (uid kept), sorted by new path.
-    pub moves: Vec<Move>,
-    /// Uids of the tracks this scan turned into ghosts (newly missing files).
-    pub ghosts: Vec<u32>,
-    /// Older ghosts matched to a path again: `(uid, new path)`, sorted.
-    pub relinked: Vec<(u32, PathBuf)>,
-    /// Move-journal entries that could not be applied (never fatal).
-    pub journal_ignored: Vec<(PathBuf, PathBuf)>,
-    /// The journal lines this scan read; pass to [`journal::truncate`] only
-    /// **after** persisting `cache.identity()`.
-    pub journal_mark: journal::Mark,
-    /// Audio files the scan walked past without importing, grouped by extension.
-    pub skipped: Vec<SkippedGroup>,
-    /// Each album's cover candidates, best first, aligned to the baked albums.
-    pub covers: Vec<Vec<CoverChoice>>,
-}
+/// One watched root's complete incremental-scan result (baked bytes, warm
+/// [`ScanCache`], moves/ghosts/relinks, the move-journal mark and cover
+/// candidates). Re-exported from the sanctioned data-access crate (the backend
+/// no longer owns this type): see [`soul_audio_library::RootScan`]. One per root
+/// returned by [`scan_many_incremental`](Library::scan_many_incremental).
+pub use soul_audio_library::RootScan;
 
 /// The durable-persistence seam the host writes scan state through, so the host
 /// itself stays free of any config-path knowledge: the app injects a
@@ -525,34 +490,26 @@ pub fn index_format_version(blob: &IndexBlob) -> Option<u16> {
     reader.format_version()
 }
 
-/// The desktop library: the baked catalog (one source per watched folder,
-/// aggregated by [`MultiCatalog`]) plus each source's physical root, needed to
-/// turn a track's `/`-separated folder path + file name back into an absolute
-/// path for the decoder. Track ids are the aggregate's **compound** ids (source
-/// in the high bits); for a single folder they are the plain record ids.
+/// The desktop library: a thin shell over the sanctioned
+/// [`soul_audio_library::Library`]. All catalog reads and rescans route through
+/// that crate's sealed `Repository<MultiCatalog>`; this wrapper adds only the
+/// app's presentation layer (`views`/`views_by`, the side/album projections) and
+/// the [`TrackSource`] impl, each running through `inner.read(|repo| …)`. Track
+/// ids are the aggregate's **compound** ids (source in the high bits); for a
+/// single folder they are the plain record ids.
 pub struct Library {
-    /// Physical root per source, indexed by a compound id's source bits.
-    roots: Vec<PathBuf>,
-    /// Each source's own track count (parallel to `roots`), captured at scan
-    /// time before the per-root reader is boxed into the aggregate.
-    counts: Vec<usize>,
-    /// Each source's random `source_uid` (parallel to `roots`), captured from the
-    /// member's `Catalog::source_uid()` at build time. `MultiCatalog::source_uid()`
-    /// is `0` for k != 1, so the per-member value is kept here instead. `0` for an
-    /// ephemeral source (`Library::scan`), which mints no uids.
-    source_uids: Vec<u64>,
-    /// The aggregate behind a `Mutex`: `MultiCatalog` is `Send` but not `Sync`
-    /// (its readers use single-threaded `RefCell` interior mutability), so the
-    /// shared `Arc<Library>` serializes catalog access here. The lock is held
-    /// only for the duration of one public call.
-    catalog: Mutex<MultiCatalog>,
+    /// The sanctioned std data-access layer: owns the `Repository<MultiCatalog>`,
+    /// the per-source roots/counts/`source_uid`s, and the scan/rescan unit-of-work.
+    inner: soul_audio_library::Library,
 }
 
 impl Library {
     /// Scan + bake a single watched folder, read back through the shared index,
     /// the `N = 1` case of [`scan_many`](Library::scan_many).
     pub fn scan(root: &Path) -> anyhow::Result<Library> {
-        Self::scan_many(&[root.to_owned()])
+        Ok(Library {
+            inner: soul_audio_library::Library::scan(root)?,
+        })
     }
 
     /// Scan + bake each watched folder (folder-isolation, tag reading, every
@@ -562,23 +519,8 @@ impl Library {
     /// symlink cycles terminate, only an unreadable root errors) is the
     /// importer's. Errors if any root fails to scan.
     pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
-        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
-            Vec::with_capacity(roots.len());
-        let mut counts = Vec::with_capacity(roots.len());
-        let mut source_uids = Vec::with_capacity(roots.len());
-        for root in roots {
-            let bytes: IndexBlob = soul_audio_import::bake(root)?.into();
-            let reader: MemReader =
-                IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(bytes))));
-            counts.push(reader.track_count() as usize);
-            source_uids.push(reader.source_uid());
-            members.push(Box::new(reader));
-        }
         Ok(Library {
-            roots: roots.to_vec(),
-            counts,
-            source_uids,
-            catalog: Mutex::new(MultiCatalog::new(members)),
+            inner: soul_audio_library::Library::scan_many(roots)?,
         })
     }
 
@@ -607,96 +549,29 @@ impl Library {
         progress: &mut dyn FnMut(ScanProgress),
         loudness: &HashMap<u64, TrackLoudness>,
     ) -> anyhow::Result<IncrementalBuild> {
-        let max_threads = max_threads.max(1);
-        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
-            Vec::with_capacity(roots.len());
-        let mut counts = Vec::with_capacity(roots.len());
-        let mut source_uids = Vec::with_capacity(roots.len());
-        let mut root_scans: Vec<RootScan> = Vec::with_capacity(roots.len());
-        for (i, root) in roots.iter().enumerate() {
-            let prior = priors.get(i).cloned().unwrap_or_default();
-            let mut outcome = soul_audio_import::scan_incremental_throttled(
-                root,
-                &prior,
-                max_threads,
-                target,
-                progress,
-            )?;
-            // Stamp any known per-track loudness into the record so the baked `.soulidx`
-            // carries it (for the DAP and a rebake-persistent column); the metadata scan
-            // itself never computes loudness (the deferred Tier-2 sweep does). Keyed by the
-            // retag-stable AUDIO KEY (content-derived), so a measured loudness still lands on
-            // a track whose file was moved/renamed or whose tags changed since. A track with
-            // no content key (`audio_key == 0`, an ephemeral build) is never stamped.
-            if !loudness.is_empty() {
-                for t in &mut outcome.input.tracks {
-                    if t.audio_key != 0
-                        && let Some(m) = loudness.get(&t.audio_key)
-                    {
-                        t.loudness = Some((*m).into());
-                    }
-                }
-            }
-            // v9 `write_index` is fallible (`BakeError`). A bake failure for a root is
-            // a scan error for that root, surfaced like an unreadable root (§3.1).
-            let bytes: IndexBlob = soul_audio_index::build::write_index(&outcome.input)
-                .map_err(|e| anyhow::anyhow!("bake failed for {}: {e:?}", root.display()))?
-                .into();
-            // Keep the baked bytes so an unaffected root can be reused verbatim on a
-            // scoped rescan; the reader and the carried-back copy SHARE one allocation
-            // (cloning the `IndexBlob` is a refcount bump, not a copy of the index).
-            let reader: MemReader =
-                IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(bytes.clone()))));
-            // Per-member source_uid: `MultiCatalog::source_uid()` is 0 for k != 1, so
-            // read it off the member before it is boxed into the aggregate.
-            let source_uid = reader.source_uid();
-            counts.push(reader.track_count() as usize);
-            members.push(Box::new(reader));
-            source_uids.push(source_uid);
-            root_scans.push(RootScan {
-                root: root.clone(),
-                source_uid,
-                cache: outcome.cache,
-                bytes,
-                removed: outcome.removed,
-                moves: outcome.moves,
-                ghosts: outcome.ghosts,
-                relinked: outcome.relinked,
-                journal_ignored: outcome.journal_ignored,
-                journal_mark: outcome.journal_mark,
-                skipped: outcome.skipped,
-                covers: outcome.covers,
-            });
-        }
-        // The legacy `caches`/`bytes`/`removed`/`skipped` fields are derived from the
-        // per-root scans so the host's existing destructure keeps working until it is
-        // reworked to publish straight from `roots`. `removed`/`skipped` list only the
-        // roots that had any, keeping "did this scan remove/skip anything?" an
-        // `is_empty()` rather than a search. (`bytes` clone is an `Arc` refcount bump.)
-        let caches = root_scans.iter().map(|r| r.cache.clone()).collect();
-        let all_bytes = root_scans.iter().map(|r| r.bytes.clone()).collect();
-        let removed = root_scans
-            .iter()
-            .filter(|r| !r.removed.is_empty())
-            .map(|r| (r.root.clone(), r.removed.clone()))
-            .collect();
-        let skipped = root_scans
-            .iter()
-            .filter(|r| !r.skipped.is_empty())
-            .map(|r| (r.root.clone(), r.skipped.clone()))
-            .collect();
+        // The app keeps its `TrackLoudness` DTO on the public signature; convert to
+        // the catalog's on-disk `LoudnessRec` the sanctioned layer stamps with (one
+        // entry per measured track, keyed by the retag-stable audio key).
+        let loud: HashMap<u64, soul_audio_catalog::LoudnessRec> =
+            loudness.iter().map(|(k, v)| (*k, (*v).into())).collect();
+        // The scan/bake/aggregate unit-of-work lives in the sealed layer; wrap its
+        // returned crate `Library` back into the app shell, carrying the rest of the
+        // `IncrementalBuild` (caches/removed/skipped/bytes/roots) through verbatim.
+        let b = soul_audio_library::Library::scan_many_incremental(
+            roots,
+            priors,
+            max_threads,
+            target,
+            progress,
+            &loud,
+        )?;
         Ok(IncrementalBuild {
-            library: Library {
-                roots: roots.to_vec(),
-                counts,
-                source_uids,
-                catalog: Mutex::new(MultiCatalog::new(members)),
-            },
-            caches,
-            removed,
-            skipped,
-            bytes: all_bytes,
-            roots: root_scans,
+            library: Library { inner: b.library },
+            caches: b.caches,
+            removed: b.removed,
+            skipped: b.skipped,
+            bytes: b.bytes,
+            roots: b.roots,
         })
     }
 
@@ -708,57 +583,33 @@ impl Library {
     /// changed and reuse the rest. `roots.len()` must equal `bytes.len()`.
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
-        debug_assert_eq!(roots.len(), bytes.len(), "one baked index per root");
-        let mut members: Vec<Box<dyn soul_audio_catalog::CatalogInvalidate + Send>> =
-            Vec::with_capacity(bytes.len());
-        let mut counts = Vec::with_capacity(bytes.len());
-        let mut source_uids = Vec::with_capacity(bytes.len());
-        for b in bytes {
-            let reader: MemReader =
-                IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(b))));
-            counts.push(reader.track_count() as usize);
-            source_uids.push(reader.source_uid());
-            members.push(Box::new(reader));
-        }
         Library {
-            roots: roots.to_vec(),
-            counts,
-            source_uids,
-            catalog: Mutex::new(MultiCatalog::new(members)),
+            inner: soul_audio_library::Library::from_source_bytes(roots, bytes),
         }
-    }
-
-    /// Lock the aggregate for one call.
-    fn cat(&self) -> std::sync::MutexGuard<'_, MultiCatalog> {
-        self.catalog.lock().expect("library catalog mutex poisoned")
     }
 
     /// Number of tracks across all sources.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.cat().track_count() as usize
+        self.inner.len()
     }
 
     /// Whether the scan found no tracks.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cat().track_count() == 0
+        self.inner.is_empty()
     }
 
     /// (root, track_count) per scanned source, in scan (source-bit) order.
     #[must_use]
     pub fn source_counts(&self) -> Vec<(PathBuf, usize)> {
-        self.roots
-            .iter()
-            .cloned()
-            .zip(self.counts.iter().copied())
-            .collect()
+        self.inner.source_counts()
     }
 
     /// The physical root per source, in scan (source-bit) order.
     #[must_use]
     pub fn roots(&self) -> &[PathBuf] {
-        &self.roots
+        self.inner.roots()
     }
 
     /// Each source's random `source_uid`, in scan (source-bit) order (parallel to
@@ -767,7 +618,7 @@ impl Library {
     /// what a head keys durable identity on.
     #[must_use]
     pub fn source_uids(&self) -> &[u64] {
-        &self.source_uids
+        self.inner.source_uids()
     }
 
     /// Every current (compound) track id across all sources, in source/local
@@ -775,9 +626,10 @@ impl Library {
     /// [`persistent_ref`](Self::persistent_ref) to carry user data across a swap.
     #[must_use]
     pub fn all_track_ids(&self) -> Vec<u32> {
-        (0..self.counts.len())
+        let counts = self.inner.source_counts();
+        (0..counts.len())
             .flat_map(|source| {
-                (0..self.counts[source] as u32).map(move |local| pack(source as u32, local))
+                (0..counts[source].1 as u32).map(move |local| pack(source as u32, local))
             })
             .collect()
     }
@@ -788,7 +640,7 @@ impl Library {
     /// `source_uid` is honored. The inverse is [`resolve_persistent`](Self::resolve_persistent).
     #[must_use]
     pub fn persistent_ref(&self, id: u32) -> Option<TrackRef> {
-        self.cat().persistent_ref(id)
+        self.inner.read(|repo| repo.catalog().persistent_ref(id))
     }
 
     /// The current (volatile) track id for a stable [`TrackRef`], or `None` when no
@@ -796,7 +648,7 @@ impl Library {
     /// [`persistent_ref`](Self::persistent_ref).
     #[must_use]
     pub fn resolve_persistent(&self, r: TrackRef) -> Option<u32> {
-        self.cat().resolve_persistent(r)
+        self.inner.read(|repo| repo.catalog().resolve_persistent(r))
     }
 
     /// The retag-stable audio content key for track `id`, or `None` when unknown.
@@ -804,7 +656,8 @@ impl Library {
     /// a `TrackRef` also survives, and a move/rescan it does too).
     #[must_use]
     pub fn audio_key(&self, id: u32) -> Option<u64> {
-        self.cat().audio_key(id).map(|k| k.0)
+        self.inner
+            .read(|repo| repo.catalog().audio_key(id).map(|k| k.0))
     }
 
     /// Track `id`'s MusicBrainz recording id as lower-case hyphenated text, or
@@ -812,11 +665,13 @@ impl Library {
     /// last-resort content match after the ref, locator and audio key.
     #[must_use]
     pub fn mbid(&self, id: u32) -> Option<String> {
-        let m = self.cat().mbid(id)?;
-        let mut buf = [0u8; 36];
-        m.write_text(&mut buf);
-        // `write_text` writes exactly 36 ASCII bytes (hex + hyphens): valid UTF-8.
-        core::str::from_utf8(&buf).ok().map(str::to_owned)
+        self.inner.read(|repo| {
+            let m = repo.catalog().mbid(id)?;
+            let mut buf = [0u8; 36];
+            m.write_text(&mut buf);
+            // `write_text` writes exactly 36 ASCII bytes (hex + hyphens): valid UTF-8.
+            core::str::from_utf8(&buf).ok().map(str::to_owned)
+        })
     }
 
     /// Every album's global identity and location, in source/local order: one
@@ -827,38 +682,40 @@ impl Library {
     /// source, `source_uid == 0`) is skipped: it has no stable address to serve.
     #[must_use]
     pub fn album_entries(&self) -> Vec<AlbumEntry> {
-        let cat = self.cat();
-        let mut out = Vec::with_capacity(cat.album_count() as usize);
-        // Album ids are packed `(source, local)`, dense within each member from
-        // 0; probe each member's local id space until `album` reports the end, so
-        // the `local_album` recorded here aligns with the per-root cover vec a
-        // head keeps (`RootScan::covers`, indexed by local album id).
-        for source in 0..self.source_uids.len() {
-            let source_uid = self.source_uids[source];
-            let mut local = 0u32;
-            loop {
-                let Ok(album_id) = try_pack(source as u32, local) else {
-                    break;
-                };
-                if cat.album(album_id).is_err() {
-                    break;
+        let source_uids = self.inner.source_uids();
+        self.inner.read(|repo| {
+            let cat = repo.catalog();
+            let mut out = Vec::with_capacity(cat.album_count() as usize);
+            // Album ids are packed `(source, local)`, dense within each member from
+            // 0; probe each member's local id space until `album` reports the end, so
+            // the `local_album` recorded here aligns with the per-root cover vec a
+            // head keeps (`RootScan::covers`, indexed by local album id).
+            for (source, &source_uid) in source_uids.iter().enumerate() {
+                let mut local = 0u32;
+                loop {
+                    let Ok(album_id) = try_pack(source as u32, local) else {
+                        break;
+                    };
+                    if cat.album(album_id).is_err() {
+                        break;
+                    }
+                    if source_uid != 0
+                        && let Some(album_uid) = cat.album_uid(album_id)
+                        && album_uid != 0
+                    {
+                        out.push(AlbumEntry {
+                            source_uid,
+                            album_uid,
+                            album_id,
+                            source,
+                            local_album: local as usize,
+                        });
+                    }
+                    local += 1;
                 }
-                if source_uid != 0
-                    && let Some(album_uid) = cat.album_uid(album_id)
-                    && album_uid != 0
-                {
-                    out.push(AlbumEntry {
-                        source_uid,
-                        album_uid,
-                        album_id,
-                        source,
-                        local_album: local as usize,
-                    });
-                }
-                local += 1;
             }
-        }
-        out
+            out
+        })
     }
 
     /// Resolve side file `n` of the album at the packed [`AlbumId`] `album_id`
@@ -873,40 +730,43 @@ impl Library {
     ///   (a hostile/corrupt index): the caller treats it as a 404 and warns.
     #[must_use]
     pub fn side_file_at(&self, album_id: AlbumId, n: u32) -> SideLookup {
-        let cat = self.cat();
-        if n >= cat.side_file_count(album_id) {
-            return SideLookup::Unknown;
-        }
-        let Ok(rec) = cat.side_file(album_id, n) else {
-            return SideLookup::Unknown;
-        };
-        let Ok(album) = cat.album(album_id) else {
-            return SideLookup::Unknown;
-        };
-        let (Some(name), Some(folder_rel)) = (
-            read_string(|b| cat.resolve_str(rec.name, b)),
-            read_string(|b| cat.folder_path(album.folder, b)),
-        ) else {
-            return SideLookup::Unknown;
-        };
-        let (source, _) = unpack(album_id);
-        let Some(root) = self.roots.get(source as usize) else {
-            return SideLookup::Unknown;
-        };
-        let canon = match resolve_under_root(root, &folder_rel, &name) {
-            Ok(path) => path,
-            // A file that vanished since the scan (or an unresolvable name) → 404.
-            Err(PathGuard::Gone) => return SideLookup::Unknown,
-            // A path that escapes the source root (hostile/corrupt index) → 404 + warn.
-            Err(PathGuard::Escape) => return SideLookup::Escape,
-        };
-        SideLookup::Found(SideFileLocation {
-            path: canon,
-            content_type: side_content_type(rec.kind, &rec.detail, &name),
-            size: rec.size,
-            mtime_s: rec.mtime_s,
-            content_key: rec.content_key,
-            image: side_image(rec.kind, &rec.detail),
+        let roots = self.inner.roots();
+        self.inner.read(|repo| {
+            let cat = repo.catalog();
+            if n >= cat.side_file_count(album_id) {
+                return SideLookup::Unknown;
+            }
+            let Ok(rec) = cat.side_file(album_id, n) else {
+                return SideLookup::Unknown;
+            };
+            let Ok(album) = cat.album(album_id) else {
+                return SideLookup::Unknown;
+            };
+            let (Some(name), Some(folder_rel)) = (
+                read_string(|b| cat.resolve_str(rec.name, b)),
+                read_string(|b| cat.folder_path(album.folder, b)),
+            ) else {
+                return SideLookup::Unknown;
+            };
+            let (source, _) = unpack(album_id);
+            let Some(root) = roots.get(source as usize) else {
+                return SideLookup::Unknown;
+            };
+            let canon = match resolve_under_root(root, &folder_rel, &name) {
+                Ok(path) => path,
+                // A file that vanished since the scan (or an unresolvable name) → 404.
+                Err(PathGuard::Gone) => return SideLookup::Unknown,
+                // A path that escapes the source root (hostile/corrupt index) → 404 + warn.
+                Err(PathGuard::Escape) => return SideLookup::Escape,
+            };
+            SideLookup::Found(SideFileLocation {
+                path: canon,
+                content_type: side_content_type(rec.kind, &rec.detail, &name),
+                size: rec.size,
+                mtime_s: rec.mtime_s,
+                content_key: rec.content_key,
+                image: side_image(rec.kind, &rec.detail),
+            })
         })
     }
 
@@ -916,35 +776,37 @@ impl Library {
     /// so a head can list an album's scans without touching the catalog or its lock.
     #[must_use]
     pub fn album_side_views(&self, album: AlbumId) -> Vec<SideView> {
-        let cat = self.cat();
-        let n = cat.side_file_count(album);
-        (0..n)
-            .filter_map(|i| {
-                let rec = cat.side_file(album, i).ok()?;
-                let name = read_string(|b| cat.resolve_str(rec.name, b))?;
-                let (format, width, height) = match rec.detail {
-                    SideDetail::Image {
+        self.inner.read(|repo| {
+            let cat = repo.catalog();
+            let n = cat.side_file_count(album);
+            (0..n)
+                .filter_map(|i| {
+                    let rec = cat.side_file(album, i).ok()?;
+                    let name = read_string(|b| cat.resolve_str(rec.name, b))?;
+                    let (format, width, height) = match rec.detail {
+                        SideDetail::Image {
+                            format,
+                            width,
+                            height,
+                        } => (format, width, height),
+                        _ => (None, 0, 0),
+                    };
+                    Some(SideView {
+                        index: i,
+                        kind: rec.kind,
+                        role: rec.role,
+                        disc: rec.disc,
                         format,
                         width,
                         height,
-                    } => (format, width, height),
-                    _ => (None, 0, 0),
-                };
-                Some(SideView {
-                    index: i,
-                    kind: rec.kind,
-                    role: rec.role,
-                    disc: rec.disc,
-                    format,
-                    width,
-                    height,
-                    name,
-                    content_key: rec.content_key,
-                    size: rec.size,
-                    mtime_s: rec.mtime_s,
+                        name,
+                        content_key: rec.content_key,
+                        size: rec.size,
+                        mtime_s: rec.mtime_s,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     /// The side-file INDEX whose on-disk file is this album's DISPLAYED cover, when
@@ -959,15 +821,16 @@ impl Library {
     /// cover and side files come from its server, never this path).
     #[must_use]
     pub fn album_cover_side_index(&self, album_id: AlbumId) -> Option<u32> {
-        // The representative track + the side-file count, under one lock; release it
-        // before `path_of` / `side_file_at` below re-lock the catalog.
-        let (track_id, n) = {
-            let cat = self.cat();
+        // The representative track + the side-file count, under one read; release it
+        // before `path_of` / `side_file_at` below take the read lock again.
+        let (track_id, n) = self.inner.read(|repo| {
+            let cat = repo.catalog();
             (
-                cat.album_track(album_id, 0).ok()?,
+                cat.album_track(album_id, 0).ok(),
                 cat.side_file_count(album_id),
             )
-        };
+        });
+        let track_id = track_id?;
         let track_path = self.path_of(track_id)?;
         let cover = crate::art::displayed_external_cover(&track_path)?;
         let cover_canon = std::fs::canonicalize(&cover).ok()?;
@@ -987,9 +850,7 @@ impl Library {
     /// components.
     #[must_use]
     pub fn path_of(&self, id: u32) -> Option<PathBuf> {
-        let located = self.locate(id)?;
-        let root = self.roots.get(located.source)?;
-        Some(root.join(located.rel))
+        self.inner.path_of(id)
     }
 
     /// The source index + root-relative path for track `id`, without joining
@@ -1001,7 +862,7 @@ impl Library {
     /// file name.
     #[must_use]
     pub fn locate(&self, id: u32) -> Option<Located> {
-        self.locate_in(&self.cat(), id)
+        self.inner.read(|repo| self.locate_in(repo.catalog(), id))
     }
 
     /// [`locate`](Self::locate) against an already-locked catalog, so a batch
@@ -1012,7 +873,7 @@ impl Library {
         // Bounds-check the source even though nothing here indexes `roots`,
         // `path_of` relies on this to reject an out-of-range id the same way
         // it always has.
-        if source >= self.roots.len() {
+        if source >= self.inner.roots().len() {
             return None;
         }
         let t = cat.track(id).ok()?;
@@ -1038,10 +899,7 @@ impl Library {
     /// locator is built by its own layer (`soul_player_host::remote`).
     #[must_use]
     pub fn locator_of(&self, id: u32) -> Option<TrackLocator> {
-        let path = self.path_of(id)?;
-        Some(TrackLocator::Local {
-            path: path.to_string_lossy().replace('\\', "/"),
-        })
+        self.inner.locator_of(id)
     }
 
     /// For each `(id, album title)` pair, track `id`'s [`locator_of`](Self::locator_of)
@@ -1051,27 +909,30 @@ impl Library {
     /// one catalog lock and compares titles as `&str` in one reused buffer.
     #[must_use]
     pub fn album_locators(&self, reps: &[(u32, &str)]) -> Vec<Option<TrackLocator>> {
-        let cat = self.cat();
-        let mut buf = Vec::new();
-        reps.iter()
-            .map(|&(id, title)| {
-                let t = cat.track(id).ok()?;
-                let name = cat
-                    .album(t.album)
-                    .ok()
-                    .and_then(|a| decode_into(&cat, a.title, &mut buf))
-                    .unwrap_or("");
-                let name = if name == UNKNOWN_ALBUM { "" } else { name };
-                if name != title {
-                    return None;
-                }
-                let located = self.locate_in(&cat, id)?;
-                let path = self.roots.get(located.source)?.join(located.rel);
-                Some(TrackLocator::Local {
-                    path: path.to_string_lossy().replace('\\', "/"),
+        let roots = self.inner.roots();
+        self.inner.read(|repo| {
+            let cat = repo.catalog();
+            let mut buf = Vec::new();
+            reps.iter()
+                .map(|&(id, title)| {
+                    let t = cat.track(id).ok()?;
+                    let name = cat
+                        .album(t.album)
+                        .ok()
+                        .and_then(|a| decode_into(cat, a.title, &mut buf))
+                        .unwrap_or("");
+                    let name = if name == UNKNOWN_ALBUM { "" } else { name };
+                    if name != title {
+                        return None;
+                    }
+                    let located = self.locate_in(cat, id)?;
+                    let path = roots.get(located.source)?.join(located.rel);
+                    Some(TrackLocator::Local {
+                        path: path.to_string_lossy().replace('\\', "/"),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     /// Resolve durable locators back to **current** track ids, surviving a
@@ -1080,21 +941,12 @@ impl Library {
     /// file, or a `Remote` locator, which this local-only `Library` can never
     /// produce or match), matched by [`TrackLocator::key`] so separator/case
     /// differences don't matter. STREAMS the catalog through the no_std
-    /// [`resolve_locator_ids`], holding only the INPUT locators' keys (O(locators)
+    /// [`resolve_locator_ids`](soul_audio_playlist::resolve_locator_ids), holding only the INPUT locators' keys (O(locators)
     /// memory, not O(catalog)), the same lean path a playlist's covers and the DAP
     /// resolve through.
     #[must_use]
     pub fn resolve_locators(&self, locs: &[TrackLocator]) -> Vec<Option<u32>> {
-        resolve_locator_ids(
-            locs,
-            (0..self.counts.len()).flat_map(move |source| {
-                (0..self.counts[source] as u32).filter_map(move |local| {
-                    let id = pack(source as u32, local);
-                    let loc = self.locator_of(id)?;
-                    Some((loc.key(), id))
-                })
-            }),
-        )
+        self.inner.resolve_locators(locs)
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
@@ -1102,79 +954,19 @@ impl Library {
     /// duration) by resolving each entry's stable [`TrackRef`] first and only then
     /// STREAMING this library's catalog for the locator / audio-key / MBID fallbacks
     /// (.soulidx v9 order). Memory is O(playlist), not O(catalog): only the playlist's
-    /// own keys are held, and the per-track [`CatalogTrack`]s flow straight through
+    /// own keys are held, and the per-track [`CatalogTrack`](soul_audio_playlist::CatalogTrack)s flow straight through
     /// without being collected, exactly as the DAP streams its SD-card `.soulidx`.
     ///
     /// The `by_ref` closure routes a ref through [`MultiCatalog::resolve_persistent`]:
-    /// a live track is [`RefHit::Live`]; a uid that a **loaded** source knows only as
-    /// a ghost (the file is missing) is [`RefHit::Missing`] (rendered distinctly, with
+    /// a live track is [`RefHit::Live`](soul_audio_playlist::RefHit::Live); a uid that a
+    /// **loaded** source knows only as a ghost (the file is missing) is
+    /// [`RefHit::Missing`](soul_audio_playlist::RefHit::Missing) (rendered distinctly, with
     /// NO fallback, so a deleted track never silently heals onto a same-audio copy);
     /// anything else (source not loaded, stale `source_uid`, unknown uid) is
-    /// [`RefHit::Unknown`] and falls through to the fallbacks.
+    /// [`RefHit::Unknown`](soul_audio_playlist::RefHit::Unknown) and falls through to the fallbacks.
     #[must_use]
     pub fn resolve_playlist(&self, entries: &[PlaylistEntry]) -> ResolvedPlaylist {
-        let cat = self.cat();
-        let cat: &MultiCatalog = &cat;
-        // The `source_uid`s this library has loaded: a ref to any other source is
-        // Unknown (offline), never Missing.
-        let loaded: std::collections::HashSet<u64> = self
-            .source_uids
-            .iter()
-            .copied()
-            .filter(|&u| u != 0)
-            .collect();
-        // Built once, and only when a leftover ref actually needs the distinction
-        // (a fully-live or fully-offline playlist never reads the ghost table).
-        let mut ghosts: Option<std::collections::HashSet<TrackRef>> = None;
-        let by_ref = |r: TrackRef| -> RefHit {
-            if let Some(id) = cat.resolve_persistent(r) {
-                return RefHit::Live(id, duration_in(cat, id));
-            }
-            if !loaded.contains(&r.source_uid) {
-                return RefHit::Unknown;
-            }
-            let table = ghosts.get_or_insert_with(|| {
-                (0..cat.ghost_count())
-                    .filter_map(|i| cat.ghost_ref(i))
-                    .collect()
-            });
-            if table.contains(&r) {
-                RefHit::Missing
-            } else {
-                RefHit::Unknown
-            }
-        };
-        let tracks = (0..self.counts.len()).flat_map(move |source| {
-            (0..self.counts[source] as u32)
-                .filter_map(move |local| self.catalog_track(cat, pack(source as u32, local)))
-        });
-        ResolvedPlaylist::resolve_with(entries, by_ref, tracks)
-    }
-
-    /// One live track as the [`resolve_playlist`](Self::resolve_playlist) fallback
-    /// stream sees it: its locator key, current id, tag duration, audio key and MBID.
-    /// Built under the caller's catalog lock (takes `&cat`, never re-locks).
-    fn catalog_track(&self, cat: &MultiCatalog, id: u32) -> Option<CatalogTrack<String>> {
-        let located = self.locate_in(cat, id)?;
-        let root = self.roots.get(located.source)?;
-        let path = root.join(located.rel);
-        let locator_key = TrackLocator::Local {
-            path: path.to_string_lossy().replace('\\', "/"),
-        }
-        .key();
-        let audio_key = cat.audio_key(id).map(|k| k.0).filter(|&k| k != 0);
-        let mbid = cat.mbid(id).map(|m| {
-            let mut buf = [0u8; 36];
-            m.write_text(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        Some(CatalogTrack {
-            locator_key,
-            id,
-            duration_secs: duration_in(cat, id),
-            audio_key,
-            mbid,
-        })
+        self.inner.resolve_playlist(entries)
     }
 
     /// The tag-derived duration (seconds) for `id`, if known (> 0). Used to fill
@@ -1182,7 +974,7 @@ impl Library {
     /// consistent with the track list.
     #[must_use]
     pub fn duration_of(&self, id: u32) -> Option<f64> {
-        duration_in(&self.cat(), id)
+        self.inner.duration_of(id)
     }
 
     /// The UI-facing view of every track, in **Album-Artist → Album → disc/track**
@@ -1200,115 +992,117 @@ impl Library {
     #[must_use]
     pub fn views_by(&self, axis: BrowseAxis) -> Vec<TrackView> {
         use std::collections::HashMap;
-        let cat = self.cat();
-        let n = cat.order_len(axis);
-        // Intern the low-cardinality fields by their interned id across the WHOLE
-        // library, as shared `Arc<str>`: a million tracks share a few thousand
-        // artists/albums (and a handful of genres/formats), so each distinct value
-        // is decoded AND allocated ONCE here, then cloned per track as a cheap Arc
-        // refcount bump, not one fresh `String` per track. On a big library's load
-        // that's millions of fewer catalog decodes AND heap allocations, and the
-        // resident `Vec<TrackView>` shares those strings instead of duplicating them.
-        let mut artists: HashMap<u32, Option<Arc<str>>> = HashMap::new();
-        let mut albums: HashMap<u32, Option<Arc<str>>> = HashMap::new();
-        let mut genres: HashMap<u32, Option<Arc<str>>> = HashMap::new();
-        let mut metas: HashMap<u32, AlbumMeta> = HashMap::new();
-        let mut subtitles: HashMap<u32, Option<Arc<str>>> = HashMap::new();
-        // The album's stable uid, memoized per (compound) album id like the other
-        // album-level fields: `None` on an ephemeral source that mints no uids.
-        let mut album_uids: HashMap<u32, Option<u32>> = HashMap::new();
-        // The handful of distinct FORMAT labels ("FLAC", "MP3", …), interned so a
-        // million tracks share ~10 `Arc<str>` instead of allocating a label each.
-        let mut formats: HashMap<Box<str>, Arc<str>> = HashMap::new();
-        // Reused across tracks: each file name is decoded into THIS buffer to read
-        // its extension, not a fresh per-track heap `String` that's thrown away.
-        let mut name_buf: Vec<u8> = Vec::new();
-        let mut out = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            let Ok(id) = cat.order(axis, i) else { continue };
-            let Ok(t) = cat.track(id) else { continue };
-            let meta = match metas.get(&t.album) {
-                Some(m) => m.clone(),
-                None => {
-                    let m = album_meta(&cat, t.album, &mut artists);
-                    metas.insert(t.album, m.clone());
-                    m
-                }
-            };
-            // v9 moved the disc subtitle from the track record to the disc record
-            // (`Catalog::disc`); its StrRef heap offset is still a stable intern key,
-            // and disc subtitles are interned in the index heap (one string per disc).
-            let disc_subtitle = match cat.disc(t.album, t.disc_no.max(1)) {
-                Ok(d) if d.subtitle.len != 0 => subtitles
-                    .entry(d.subtitle.off)
-                    .or_insert_with(|| {
-                        resolve(&cat, d.subtitle)
-                            .filter(|s| !s.is_empty())
-                            .map(Arc::from)
-                    })
-                    .clone(),
-                _ => None,
-            };
-            let artist = artists
-                .entry(t.artist)
-                .or_insert_with(|| real_name(artist_name(&cat, t.artist)).map(Arc::from))
-                .clone();
-            let album = albums
-                .entry(t.album)
-                .or_insert_with(|| real_name(album_title(&cat, t.album)).map(Arc::from))
-                .clone();
-            // Genre keeps its raw value, "Unknown Genre" is a real bucket, NOT
-            // filtered through `real_name` like artist/album sentinels.
-            let genre = genres
-                .entry(t.genre)
-                .or_insert_with(|| genre_name(&cat, t.genre).map(Arc::from))
-                .clone();
-            // v9 moved the file name to a buffer-writing accessor; decode it into the
-            // reused buffer just to read the extension for the FORMAT badge.
-            let format = decode_name_into(&mut name_buf, |b| cat.file_name(id, b))
-                .and_then(format_label)
-                .map(|label| intern_format(&mut formats, label));
-            // Stable identity (.soulidx v9): the track's persistent ref, and its album
-            // as a durable (source_uid, album_uid). `None` on an ephemeral source.
-            let uid = cat.persistent_ref(id);
-            let album_uid = *album_uids
-                .entry(t.album)
-                .or_insert_with(|| cat.album_uid(t.album));
-            let album_ref = match (uid, album_uid) {
-                (Some(r), Some(au)) => Some(AlbumUidRef {
-                    source_uid: r.source_uid,
-                    album_uid: au,
-                }),
-                _ => None,
-            };
-            out.push(TrackView {
-                id,
-                title: resolve(&cat, t.title),
-                artist,
-                album,
-                genre,
-                duration_secs: f64::from(t.duration_ms) / 1000.0,
-                // The backend/local catalog is always local, the host aggregate sets
-                // `Some(host)` for a remote source's tracks.
-                remote_source: None,
-                original_date: meta.original_date,
-                release_date: meta.release_date,
-                // The baked loudness (present once a scan has stamped it); the host
-                // overrides with fresher live analysis via `mark_loudness`. v9 reads it
-                // via the `Catalog::loudness` accessor (no longer a track-record field).
-                loudness: cat.loudness(id).map(Into::into),
-                format,
-                album_key: t.album,
-                album_artist: meta.album_artist,
-                track_no: t.track_no,
-                disc_no: t.disc_no.max(1),
-                disc_count: meta.disc_count,
-                disc_subtitle,
-                uid,
-                album_ref,
-            });
-        }
-        out
+        self.inner.read(|repo| {
+            let cat = repo.catalog();
+            let n = cat.order_len(axis);
+            // Intern the low-cardinality fields by their interned id across the WHOLE
+            // library, as shared `Arc<str>`: a million tracks share a few thousand
+            // artists/albums (and a handful of genres/formats), so each distinct value
+            // is decoded AND allocated ONCE here, then cloned per track as a cheap Arc
+            // refcount bump, not one fresh `String` per track. On a big library's load
+            // that's millions of fewer catalog decodes AND heap allocations, and the
+            // resident `Vec<TrackView>` shares those strings instead of duplicating them.
+            let mut artists: HashMap<u32, Option<Arc<str>>> = HashMap::new();
+            let mut albums: HashMap<u32, Option<Arc<str>>> = HashMap::new();
+            let mut genres: HashMap<u32, Option<Arc<str>>> = HashMap::new();
+            let mut metas: HashMap<u32, AlbumMeta> = HashMap::new();
+            let mut subtitles: HashMap<u32, Option<Arc<str>>> = HashMap::new();
+            // The album's stable uid, memoized per (compound) album id like the other
+            // album-level fields: `None` on an ephemeral source that mints no uids.
+            let mut album_uids: HashMap<u32, Option<u32>> = HashMap::new();
+            // The handful of distinct FORMAT labels ("FLAC", "MP3", …), interned so a
+            // million tracks share ~10 `Arc<str>` instead of allocating a label each.
+            let mut formats: HashMap<Box<str>, Arc<str>> = HashMap::new();
+            // Reused across tracks: each file name is decoded into THIS buffer to read
+            // its extension, not a fresh per-track heap `String` that's thrown away.
+            let mut name_buf: Vec<u8> = Vec::new();
+            let mut out = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let Ok(id) = cat.order(axis, i) else { continue };
+                let Ok(t) = cat.track(id) else { continue };
+                let meta = match metas.get(&t.album) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let m = album_meta(cat, t.album, &mut artists);
+                        metas.insert(t.album, m.clone());
+                        m
+                    }
+                };
+                // v9 moved the disc subtitle from the track record to the disc record
+                // (`Catalog::disc`); its StrRef heap offset is still a stable intern key,
+                // and disc subtitles are interned in the index heap (one string per disc).
+                let disc_subtitle = match cat.disc(t.album, t.disc_no.max(1)) {
+                    Ok(d) if d.subtitle.len != 0 => subtitles
+                        .entry(d.subtitle.off)
+                        .or_insert_with(|| {
+                            resolve(cat, d.subtitle)
+                                .filter(|s| !s.is_empty())
+                                .map(Arc::from)
+                        })
+                        .clone(),
+                    _ => None,
+                };
+                let artist = artists
+                    .entry(t.artist)
+                    .or_insert_with(|| real_name(artist_name(cat, t.artist)).map(Arc::from))
+                    .clone();
+                let album = albums
+                    .entry(t.album)
+                    .or_insert_with(|| real_name(album_title(cat, t.album)).map(Arc::from))
+                    .clone();
+                // Genre keeps its raw value, "Unknown Genre" is a real bucket, NOT
+                // filtered through `real_name` like artist/album sentinels.
+                let genre = genres
+                    .entry(t.genre)
+                    .or_insert_with(|| genre_name(cat, t.genre).map(Arc::from))
+                    .clone();
+                // v9 moved the file name to a buffer-writing accessor; decode it into the
+                // reused buffer just to read the extension for the FORMAT badge.
+                let format = decode_name_into(&mut name_buf, |b| cat.file_name(id, b))
+                    .and_then(format_label)
+                    .map(|label| intern_format(&mut formats, label));
+                // Stable identity (.soulidx v9): the track's persistent ref, and its album
+                // as a durable (source_uid, album_uid). `None` on an ephemeral source.
+                let uid = cat.persistent_ref(id);
+                let album_uid = *album_uids
+                    .entry(t.album)
+                    .or_insert_with(|| cat.album_uid(t.album));
+                let album_ref = match (uid, album_uid) {
+                    (Some(r), Some(au)) => Some(AlbumUidRef {
+                        source_uid: r.source_uid,
+                        album_uid: au,
+                    }),
+                    _ => None,
+                };
+                out.push(TrackView {
+                    id,
+                    title: resolve(cat, t.title),
+                    artist,
+                    album,
+                    genre,
+                    duration_secs: f64::from(t.duration_ms) / 1000.0,
+                    // The backend/local catalog is always local, the host aggregate sets
+                    // `Some(host)` for a remote source's tracks.
+                    remote_source: None,
+                    original_date: meta.original_date,
+                    release_date: meta.release_date,
+                    // The baked loudness (present once a scan has stamped it); the host
+                    // overrides with fresher live analysis via `mark_loudness`. v9 reads it
+                    // via the `Catalog::loudness` accessor (no longer a track-record field).
+                    loudness: cat.loudness(id).map(Into::into),
+                    format,
+                    album_key: t.album,
+                    album_artist: meta.album_artist,
+                    track_no: t.track_no,
+                    disc_no: t.disc_no.max(1),
+                    disc_count: meta.disc_count,
+                    disc_subtitle,
+                    uid,
+                    album_ref,
+                });
+            }
+            out
+        })
     }
 }
 
@@ -1370,14 +1164,6 @@ fn resolve(cat: &MultiCatalog, s: StrRef) -> Option<String> {
     let n = cat.resolve_str(s, &mut buf).ok()?;
     buf.truncate(n);
     String::from_utf8(buf).ok()
-}
-
-/// Track `id`'s tag-derived duration (seconds) when known (`> 0`), reading `cat`
-/// directly so a caller already holding the catalog lock does not re-lock. The
-/// shared body of [`Library::duration_of`] and the playlist resolver.
-fn duration_in(cat: &MultiCatalog, id: u32) -> Option<f64> {
-    let t = cat.track(id).ok()?;
-    (t.duration_ms > 0).then(|| f64::from(t.duration_ms) / 1000.0)
 }
 
 /// Like [`resolve`], but decodes into a caller-owned REUSED buffer and hands back a

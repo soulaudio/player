@@ -192,8 +192,10 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
         .key("genres")
         .grow(1.0)
         .min_h(0.0)
+        // `min_w(0)`: reflow the grid on resize-down instead of overflowing (see `albums_page`).
+        .min_w(0.0)
         .child(search_bar)
-        .child(
+        .child(crate::views::scrollbar::attach_managed(
             col()
                 .key("genres-scroll")
                 .scroll(ScrollSpec {
@@ -202,8 +204,12 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)
+                .min_w(0.0)
                 .child(grid),
-        )
+            "genres-scroll",
+            "genres-scrollbar",
+            p,
+        ))
 }
 
 /// A genre's detail page: a back link, the shared hero using a muted music-note

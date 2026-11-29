@@ -349,10 +349,12 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .key("playlists")
         .grow(1.0)
         .min_h(0.0)
+        // `min_w(0)`: reflow the grid on resize-down instead of overflowing (see `albums_page`).
+        .min_w(0.0)
         .child(search_bar);
     // The New-playlist field now lives in a centered modal ([`new_playlist_overlay`],
     // mounted in `main.rs`'s overlay layer) rather than dropping in under the bar.
-    page.child(
+    page.child(crate::views::scrollbar::attach_managed(
         // Scroll on the growing wrapper, not the grid, see `albums_page`.
         col()
             .key("playlists-scroll")
@@ -362,8 +364,12 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .scroll_edge_fade(24.0)
             .grow(1.0)
             .min_h(0.0)
+            .min_w(0.0)
             .child(body),
-    )
+        "playlists-scroll",
+        "playlists-scrollbar",
+        p,
+    ))
 }
 
 #[cfg(test)]

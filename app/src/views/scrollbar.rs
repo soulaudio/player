@@ -213,6 +213,29 @@ pub(crate) fn attach(
         }))
 }
 
+thread_local! {
+    /// Thumb-geometry `Live`s for callers that don't keep their own (the browse
+    /// grids), keyed by scrollbar key like [`SCROLL_GEOM`]/[`VIS`]. A `Live` must
+    /// persist across view runs for the thumb to track, so it is held here, not
+    /// rebuilt each frame.
+    static THUMBS: RefCell<HashMap<String, Live<[f32; 4]>>> = RefCell::new(HashMap::new());
+}
+
+/// [`attach`] a themed scrollbar to `viewport`, managing the thumb `Live` internally
+/// (keyed by `key`) so a caller that has no reason to hold its own thumb state adds a
+/// bar in one line. Use it for any vertical `.scroll()` viewport whose content can
+/// overflow (the browse grids); [`attach`] is the lower-level form for callers (like
+/// the Tracks list) that already own a thumb `Live`.
+pub(crate) fn attach_managed(viewport: El, viewport_key: &str, key: &str, p: &Palette) -> El {
+    let thumb = THUMBS.with(|m| {
+        m.borrow_mut()
+            .entry(key.to_string())
+            .or_insert_with(|| Live::new([0.0; 4]))
+            .clone()
+    });
+    attach(viewport, viewport_key, &thumb, key, p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

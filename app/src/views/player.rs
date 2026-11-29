@@ -39,9 +39,11 @@ const VOL_WHEEL_PRECISE_FINE_GAIN: f32 = 0.001;
 /// practice. A notched wheel steps a fixed amount per notch (5%, or 1% with
 /// `Shift`); a trackpad's `precise` deltas move proportionally but are capped to
 /// one coarse step so a fling can't jump far; coasting `momentum` is ignored so a
-/// swipe nudges a few steps rather than flinging. `dy` follows rune's convention
-/// (positive = content moves down = scrolling down), so scrolling UP (`dy < 0`)
-/// raises the volume. Pure, so the mapping is unit-tested without a Runtime.
+/// swipe nudges a few steps rather than flinging. `dy` follows rune's convention:
+/// positive pans the content DOWN, which reveals the top of a list (a scroll UP,
+/// the same delta every scroll view in the app takes), so `dy > 0` (scrolling up)
+/// RAISES the volume and `dy < 0` lowers it, matching the Up/Down keys and the OS
+/// scroll direction. Pure, so the mapping is unit-tested without a Runtime.
 fn wheel_volume_delta(e: &WheelEvent) -> f32 {
     if e.momentum || e.dy == 0.0 {
         return 0.0;
@@ -52,14 +54,14 @@ fn wheel_volume_delta(e: &WheelEvent) -> f32 {
         } else {
             VOL_WHEEL_PRECISE_GAIN
         };
-        (-e.dy * gain).clamp(-VOL_WHEEL_STEP, VOL_WHEEL_STEP)
+        (e.dy * gain).clamp(-VOL_WHEEL_STEP, VOL_WHEEL_STEP)
     } else {
         let step = if e.mods.shift {
             VOL_WHEEL_STEP_FINE
         } else {
             VOL_WHEEL_STEP
         };
-        if e.dy < 0.0 { step } else { -step }
+        if e.dy > 0.0 { step } else { -step }
     }
 }
 
@@ -1032,19 +1034,19 @@ mod tests {
     }
 
     /// A notched mouse wheel steps the researched 5% per notch, up on scroll-up
-    /// (dy < 0) and down on scroll-down, regardless of the notch's magnitude.
+    /// (dy > 0) and down on scroll-down, regardless of the notch's magnitude.
     #[test]
     fn wheel_notched_steps_five_percent_by_direction() {
-        assert_eq!(wheel_volume_delta(&WheelEvent::new(0.0, -10.0)), 0.05);
-        assert_eq!(wheel_volume_delta(&WheelEvent::new(0.0, 10.0)), -0.05);
+        assert_eq!(wheel_volume_delta(&WheelEvent::new(0.0, 10.0)), 0.05); // scroll up -> +5%
+        assert_eq!(wheel_volume_delta(&WheelEvent::new(0.0, -10.0)), -0.05); // scroll down -> -5%
         // One step per notch, a bigger line-delta is still one 5% step.
-        assert_eq!(wheel_volume_delta(&WheelEvent::new(0.0, -120.0)), 0.05);
+        assert_eq!(wheel_volume_delta(&WheelEvent::new(0.0, 120.0)), 0.05);
     }
 
     /// Shift is fine control: 1% per notch.
     #[test]
     fn wheel_shift_is_fine_one_percent() {
-        let fine = WheelEvent::new(0.0, -10.0).mods(Mods {
+        let fine = WheelEvent::new(0.0, 10.0).mods(Mods {
             shift: true,
             ..Default::default()
         });
@@ -1125,15 +1127,15 @@ mod tests {
     /// capped to one coarse step so it can't lurch the volume 0→100.
     #[test]
     fn wheel_precise_is_proportional_and_capped() {
-        let small = WheelEvent::new(0.0, -4.0).precise(true);
+        let small = WheelEvent::new(0.0, 4.0).precise(true); // scroll up
         assert!((wheel_volume_delta(&small) - 0.02).abs() < 1e-6); // 4 * 0.005
         assert_eq!(
-            wheel_volume_delta(&WheelEvent::new(0.0, -400.0).precise(true)),
-            0.05
+            wheel_volume_delta(&WheelEvent::new(0.0, 400.0).precise(true)),
+            0.05 // scroll up, capped to one coarse step
         );
         assert_eq!(
-            wheel_volume_delta(&WheelEvent::new(0.0, 400.0).precise(true)),
-            -0.05
+            wheel_volume_delta(&WheelEvent::new(0.0, -400.0).precise(true)),
+            -0.05 // scroll down, capped
         );
     }
 

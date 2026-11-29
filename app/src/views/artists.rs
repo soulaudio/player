@@ -233,8 +233,13 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .key("artists")
         .grow(1.0)
         .min_h(0.0)
+        // `min_w(0)`: track the parent width, not the grid's min-content, so the grid
+        // reflows on resize-down instead of overflowing (see `albums_page`). Without it
+        // the measured width feeds back on itself and the grid never settles, the live
+        // symptom was the Artists grid "constantly moving".
+        .min_w(0.0)
         .child(search_bar)
-        .child(
+        .child(crate::views::scrollbar::attach_managed(
             // Scroll on the growing wrapper, not the grid, see `albums_page`: a flex-wrap
             // grid that is itself the growing scroll element stretches its wrapped rows
             // down the viewport when they don't fill it. Natural-height grid, growing
@@ -247,8 +252,12 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)
+                .min_w(0.0)
                 .child(grid),
-        )
+            "artists-scroll",
+            "artists-scrollbar",
+            p,
+        ))
 }
 
 /// An artist's detail page (the original's ArtistPage): a back link, a circular
@@ -462,7 +471,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
     }
 
-    col().key("artist-detail").grow(1.0).min_h(0.0).child(
+    col().key("artist-detail").grow(1.0).min_h(0.0).min_w(0.0).child(
         col()
             .key("artist-detail-content")
             .padding(space::PANE)
@@ -474,7 +483,9 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             })
             .scroll_edge_fade(24.0)
             .grow(1.0)
-            .min_h(0.0),
+            .min_h(0.0)
+            // `min_w(0)`: the discography grid must reflow on resize-down, not overflow.
+            .min_w(0.0),
     )
 }
 

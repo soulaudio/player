@@ -1589,6 +1589,65 @@ mod tests {
         );
     }
 
+    /// `finish`'s `Produced::Encoded` and `Produced::Rgba` arms each call
+    /// `self.generation.set(...)` when a decode lands, so a memoized cover-painting row
+    /// (folding `art_generation` into its `memo` version) rebuilds once a cover streams in. The
+    /// suite's other coverage of that (the queue-rail memo test in `main.rs`) drives the bump via
+    /// `bump_generation_for_test`, a shortcut that BYPASSES `finish` entirely, so a regression that
+    /// dropped either real `generation.set` call in `finish` would still pass it. This test instead
+    /// drives a REAL decode through the ordinary schedule -> pool -> mailbox -> `pump` -> `finish`
+    /// path (the same `set_decode_hook` + `settle` pattern as
+    /// `concurrent_requests_dedup_to_one_decode_on_the_pool` above), landing one of each `Produced`
+    /// variant, and asserts the concrete generation value after each (not merely that it changed).
+    #[test]
+    fn a_real_decode_landing_through_finish_bumps_art_generation() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let host = PlayerHandle::offline();
+        assert_eq!(
+            media.art_generation(),
+            0,
+            "a fresh cache starts at generation 0"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+
+        // The Encoded arm: hook the decode to hand back real, decodable JPEG bytes (as a remote
+        // thumbnail or an original-format source would), so `finish` actually runs
+        // `cache.load_mime` rather than a synthetic value.
+        media.set_decode_hook(Arc::new(|| Produced::Encoded {
+            bytes: jpeg_fixture(8),
+            mime: "image/jpeg".into(),
+            px: want().px,
+            scale: want().scale,
+        }));
+        let cover_a = tmp.path().join("encoded-source.bin");
+        std::fs::write(&cover_a, b"encoded-source").unwrap();
+        let _ = media.image(MediaKey::CustomCover(cover_a), &host, None, want());
+        media.settle();
+        assert_eq!(
+            media.art_generation(),
+            1,
+            "the real Encoded arm of `finish` bumped the generation exactly once"
+        );
+
+        // The Rgba arm: a different source key, so this schedules a fresh decode rather than
+        // serving the first key's cached result.
+        media.set_decode_hook(Arc::new(|| Produced::Rgba {
+            w: 4,
+            h: 4,
+            rgba: vec![9u8; 4 * 4 * 4],
+        }));
+        let cover_b = tmp.path().join("rgba-source.bin");
+        std::fs::write(&cover_b, b"rgba-source").unwrap();
+        let _ = media.image(MediaKey::CustomCover(cover_b), &host, None, want());
+        media.settle();
+        assert_eq!(
+            media.art_generation(),
+            2,
+            "the real Rgba arm of `finish` bumped the generation exactly once more"
+        );
+    }
+
     // ---- Scans (Task 5): scan_image keys, dedups, and gates undecodable sides ---------------
 
     fn scan_item(index: u32, format: ImageFormat, content_key: u64) -> ScanItem {

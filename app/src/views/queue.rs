@@ -168,10 +168,12 @@ fn theme_token(p: &Palette) -> (u32, u32, u32) {
 
 /// Build one model row into its `El`. The two heavy rows (context/manual, each a cover + two
 /// shaped texts) are wrapped in `memo` keyed by their stable key and versioned by everything the
-/// build reads that can change: the track `id` at that slot, the drag state, the theme, and the
+/// build reads that can change: the track `id` at that slot, the drag state, the theme, the
 /// media `generation` (so a cover that decodes AFTER the row was built still streams in, since a
-/// `MediaFrame` is a snapshot). A steady tick leaves all of these unchanged, so every mounted row
-/// is reused with no rebuild.
+/// `MediaFrame` is a snapshot), and the display `scale` (folded in as `to_bits()`, since `cover()`
+/// requests its texture at `DisplaySize { px, scale }` and a row dragged to a different-DPI
+/// monitor must re-request at the new tier rather than stay pinned to the old one). A steady tick
+/// leaves all of these unchanged, so every mounted row is reused with no rebuild.
 fn build_row(
     s: &State,
     row: &Row,
@@ -190,7 +192,7 @@ fn build_row(
             let pal = *p;
             memo(
                 format!("queue-context-{k}"),
-                (id, theme, media_gen),
+                (id, theme, media_gen, scale.to_bits()),
                 move || {
                     note_row_build();
                     context_row(s, &pal, scale, id, k)
@@ -213,7 +215,7 @@ fn build_row(
             let pal = *p;
             memo(
                 format!("queue-manual-{i}"),
-                (id, dragged, theme, media_gen),
+                (id, dragged, theme, media_gen, scale.to_bits()),
                 move || {
                     note_row_build();
                     manual_row(s, &pal, scale, i, id, k, dragged)
@@ -605,7 +607,18 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
                 .min_h(0.0)
                 .pt(space::SM)
                 .pb(space::SM)
-                .child(el().key("queue-top-spacer").grow(1.0).min_h(0.0))
+                // Restores the old banded rail's `gap MD` separation between this spacer and the
+                // first band header below it (visible once the queue is short enough for the
+                // spacer to show). Put on the spacer's own bottom margin, not a `queue-content`
+                // col `.gap()`, so only this one boundary widens; the inter-band gap is already
+                // owned by `rows`' own `gap XXS` plus `ManualHeader.mt(space::SM)` and must stay
+                // untouched here.
+                .child(
+                    el().key("queue-top-spacer")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .mb(space::MD),
+                )
                 .child(rows),
             "queue-content",
             &QUEUE_SCROLL_THUMB.with(|t| t.clone()),

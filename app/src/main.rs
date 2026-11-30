@@ -13845,6 +13845,62 @@ mod tests {
         );
     }
 
+    /// Architecture: `views::track_row` is the ONE track-row component. Every track list
+    /// (Tracks, Genre, Album, Artist, Playlist) builds its rows + header with it, so they
+    /// look and behave identically and the Spotify-style ⋯ menu lives in one place. This
+    /// scans every other view for drift: a second row/header BUILDER function, the retired
+    /// `detail_track_row`/`detail_track_header`, or a hand-built `album-track-` row key (the
+    /// shared row owns its own keys). Callers that want position-stable keys (the playlist's
+    /// duplicate-track entries) re-`.key(..)` the shared row's output instead.
+    #[test]
+    fn track_rows_only_use_the_shared_component() {
+        let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // The shared component itself is the ONE place these live.
+            if name == "track_row.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read view source");
+            for (i, line) in src.lines().enumerate() {
+                // Only code, not doc/comments that may legitimately name the retired API.
+                let code = line.split("//").next().unwrap_or("");
+                let mut flag =
+                    |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+                // A second row/header BUILDER function (the shared ones live in track_row.rs).
+                // Match the DEFINITION name after `fn `, not a `track_row(..)`/
+                // `track_header_row(..)` call (which has no `fn ` before it).
+                if let Some(rest) = code.split("fn ").nth(1) {
+                    let fn_name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if fn_name.contains("track_row") || fn_name.contains("track_header") {
+                        flag("defines a bespoke track-row builder; reuse views::track_row");
+                    }
+                }
+                // The retired row's dead names must never reappear.
+                if code.contains("detail_track_row") || code.contains("detail_track_header") {
+                    flag("names the retired detail_track_row/header; reuse views::track_row");
+                }
+                // The old hand-built album-detail row key; the shared row owns its keys now.
+                if code.contains("album-track-") {
+                    flag("hand-keys an album-track- row; reuse views::track_row");
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "every track list must build rows with views::track_row (one shared component):\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// A slider shows the horizontal-drag cursor only while it is actually being
     /// dragged, hovering keeps the plain cursor, so the change reads as "you are
     /// dragging" rather than a persistent hint.

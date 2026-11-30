@@ -23,7 +23,9 @@ use crate::views::grid;
 use crate::views::icons;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::{cover, cover_from_path, group_remote_source};
-use crate::views::track_row::{TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_row};
+use crate::views::track_row::{
+    TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_row,
+};
 
 /// One grouped artist: display name, a track id to draw a cover from, every
 /// track id (in library order) for Play All / the detail list, and whether

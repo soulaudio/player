@@ -193,7 +193,7 @@ impl Viewport {
 
 #[cfg(test)]
 mod tests {
-    use super::{breakpoint, LayoutMode, Viewport};
+    use super::{LayoutMode, Viewport, breakpoint};
 
     #[test]
     fn width_below_breakpoint_is_mobile() {
@@ -206,7 +206,10 @@ mod tests {
     #[test]
     fn width_at_or_above_breakpoint_is_desktop() {
         // Strict less-than: exactly the breakpoint is already desktop.
-        assert_eq!(Viewport::from_width(breakpoint::MOBILE).mode, LayoutMode::Desktop);
+        assert_eq!(
+            Viewport::from_width(breakpoint::MOBILE).mode,
+            LayoutMode::Desktop
+        );
         assert_eq!(Viewport::from_width(641.0).mode, LayoutMode::Desktop);
         assert!(!Viewport::from_width(641.0).is_mobile());
     }

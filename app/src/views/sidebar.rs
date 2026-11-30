@@ -185,7 +185,11 @@ fn nav_item(
     let mut row_el = row().w_full().center_y().child(
         text(label.clone())
             .font(type_::NAV)
-            .color(if selected { p.primary } else { p.text_secondary })
+            .color(if selected {
+                p.primary
+            } else {
+                p.text_secondary
+            })
             .grow(1.0),
     );
     if let Some(dot) = dot {

@@ -3763,9 +3763,14 @@ fn readout_card(
             // The value sits on its own line below the header at the card's full
             // width (no indent under the icon), so a long readout keeps its room on
             // a narrow card.
-            row()
-                .w_full()
-                .child(text(value).font(type_::BODY).color(p.fg).grow(1.0).min_w(0.0).wrap()),
+            row().w_full().child(
+                text(value)
+                    .font(type_::BODY)
+                    .color(p.fg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
         )
 }
 

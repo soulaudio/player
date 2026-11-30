@@ -4293,7 +4293,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 // swap. The handle itself renders the visible rail.
                 col().key("sidebar-slot").w(0.0).h_full()
             } else {
-                views::sidebar::sidebar(s, &p, cx, scale, views::sidebar::SidebarMode::Rail, sidebar_top)
+                views::sidebar::sidebar(
+                    s,
+                    &p,
+                    cx,
+                    scale,
+                    views::sidebar::SidebarMode::Rail,
+                    sidebar_top,
+                )
             })
             .child(views::sidebar::resize_handle(s.sidebar_collapsed, &p))
             .child(
@@ -4415,7 +4422,13 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
     )
 }
 
-fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32, vp: ui::Viewport) -> El {
+fn content_pane(
+    s: &State,
+    p: &theme::Palette,
+    cx: &mut Cx<State>,
+    scale: f32,
+    vp: ui::Viewport,
+) -> El {
     // `vp` is the WINDOW viewport (derived in `view`): mobile means the shell is
     // single-pane. Settings keys its rail-vs-tab-strip switch on it so a desktop
     // window keeps the rail even when its content pane is moderately narrow. Detail
@@ -19607,11 +19620,15 @@ mod tests {
                     let here = |msg: &str| format!("{rel}:{} {} // {}", i + 1, line.trim(), msg);
                     // (a) the breakpoint symbol may be read only inside ui.rs.
                     if !is_ui && code.contains("breakpoint::MOBILE") {
-                        offenders.push(here("reads the breakpoint symbol outside ui.rs; use ui::Viewport"));
+                        offenders.push(here(
+                            "reads the breakpoint symbol outside ui.rs; use ui::Viewport",
+                        ));
                     }
                     // (b) nobody may re-introduce a bespoke breakpoint constant.
                     if code.contains("MOBILE_BREAKPOINT") {
-                        offenders.push(here("declares a bespoke breakpoint const; use ui::Viewport"));
+                        offenders.push(here(
+                            "declares a bespoke breakpoint const; use ui::Viewport",
+                        ));
                     }
                     // (c) no hand-rolled width/breakpoint comparison outside ui.rs.
                     if !is_ui
@@ -19628,7 +19645,9 @@ mod tests {
                             || code.contains("640<")
                             || code.contains("640>"))
                     {
-                        offenders.push(here("hand-rolls a width/breakpoint comparison; use ui::Viewport"));
+                        offenders.push(here(
+                            "hand-rolls a width/breakpoint comparison; use ui::Viewport",
+                        ));
                     }
                 }
             }
@@ -19740,8 +19759,14 @@ mod tests {
                 });
                 s.sources.push(online_remote_status("http://cloud.test"));
             });
-            assert!(rt.find("mobile-back").is_some(), "@{w}: back lives in the band");
-            assert!(rt.find("titlebar-scan").is_some(), "@{w}: the scan widget shows");
+            assert!(
+                rt.find("mobile-back").is_some(),
+                "@{w}: back lives in the band"
+            );
+            assert!(
+                rt.find("titlebar-scan").is_some(),
+                "@{w}: the scan widget shows"
+            );
             assert!(
                 rt.find("remote-health-indicator").is_some(),
                 "@{w}: the cloud indicator shows"

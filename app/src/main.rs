@@ -23170,8 +23170,9 @@ mod tests {
 
     /// The scans grid REFLOWS: rendered at a narrow (but still desktop) window it packs
     /// FEWER cells per row than at a wide one. Both widths render the SAME grid on the SAME
-    /// album page (not two different pages), so the column delta is the flow's own flex-wrap,
-    /// counted from the cells that share the top row's y.
+    /// album page (not two different pages), so the column delta is the virtualized grid's
+    /// own column chunking (`grid::columns` -> `flatten_rows`), counted from the cells that
+    /// share the top row's y.
     #[test]
     fn scans_grid_reflows_to_fewer_columns_at_a_narrower_width() {
         use rune::{Env, Runtime};
@@ -23209,7 +23210,7 @@ mod tests {
             test_fixtures::put(
                 &root,
                 &format!("Album/booklet ({i}).png"),
-                &scan_fixture_raster(40, 56 + i, [60, 200, 60], image::ImageFormat::Png),
+                &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
             );
         }
         host.set_sources(&[(root.clone(), true)]).expect("scan");
@@ -23275,6 +23276,227 @@ mod tests {
         assert!(
             narrow < wide,
             "the grid reflows to FEWER columns as it narrows (wide={wide}, narrow={narrow})"
+        );
+    }
+
+    /// A tall scan set (28 scans, more than any one screenful) at a SHORT window for the
+    /// album detail page. Resp-E's TDD proof: the Scans grid is now ONE virtualized
+    /// `El::virtual_rows` list (`views::scans::section`), so the FIRST paint builds only the
+    /// on-screen window of cells -- and so schedules a decode (`State::media::scan_image`,
+    /// called once per built [`crate::views::scans::cell`]) for only those -- not every one
+    /// of the 28 scans unconditionally. Scrolling down then builds cells that were not
+    /// mounted a moment ago (the hard "scrolling reveals the rest" constraint); the media
+    /// pool itself is untouched (that is a separate task), only WHICH cells ask it to decode.
+    #[test]
+    fn scans_grid_virtualizes_builds_only_the_visible_window_and_more_on_scroll() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_virtualize");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        // 28 single-disc scans, each a DISTINCT height so the content-dedup (keyed on
+        // `(size, dims)` for a local scan with no content hash) keeps every one: more than
+        // any single screenful can show at once.
+        const N: u32 = 28;
+        for i in 1..=N {
+            test_fixtures::put(
+                &root,
+                &format!("Album/booklet ({i}).png"),
+                &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+            );
+        }
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        let model = s.scan_model(&album).expect("the album has image scans");
+        assert_eq!(
+            model.items.len(),
+            N as usize,
+            "every distinct-height scan survives the content dedup"
+        );
+        assert!(!model.multi_disc, "a single folder of scans is single-disc");
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+
+        fn scan_cells(rt: &Runtime<State>) -> std::collections::HashSet<u32> {
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+                .collect()
+        }
+
+        // A SHORT window: the hero + one track + the grid overflow it, so the grid's own
+        // virtualized viewport only covers a few rows.
+        let mut rt = Runtime::new(s, view, (900.0, 220.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0); // the second frame reads back the measured content-pane width
+
+        let built_first_paint = scan_cells(&rt);
+        assert!(
+            !built_first_paint.is_empty(),
+            "at least the first row builds (non-vacuous)"
+        );
+        assert!(
+            built_first_paint.len() < N as usize,
+            "first paint builds only the on-screen window, not every one of the {N} scans \
+             (built {})",
+            built_first_paint.len()
+        );
+        assert!(
+            built_first_paint.len() <= 12,
+            "the window is a handful of rows, not a large fraction of the 28-scan grid \
+             (built {})",
+            built_first_paint.len()
+        );
+
+        // Scrolling down builds cells that were not there a moment ago.
+        rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 4000.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let built_after_scroll = scan_cells(&rt);
+        assert!(
+            built_after_scroll
+                .iter()
+                .any(|idx| !built_first_paint.contains(idx)),
+            "scrolling down builds scans that were off-screen a moment ago (first paint \
+             {built_first_paint:?}, after scroll {built_after_scroll:?})"
+        );
+    }
+
+    /// Resp-E's second TDD proof: a cell the virtualized grid only built AFTER scrolling to
+    /// it still opens the fullscreen viewer at its correct ABSOLUTE position in the
+    /// role-ordered `ScanModel::items` (the viewer's own index space), not a row-local or
+    /// chunk-relative index. Guards the exact bug a naive `positions.chunks(cols)` rewrite
+    /// could introduce: handing [`crate::views::scans::cell`] an index relative to its row or
+    /// chunk instead of the scan's true position in the model.
+    #[test]
+    fn scans_grid_virtualized_cell_opens_the_viewer_at_its_absolute_model_position() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_virtualize_viewer_index");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        const N: u32 = 28;
+        for i in 1..=N {
+            test_fixtures::put(
+                &root,
+                &format!("Album/booklet ({i}).png"),
+                &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+            );
+        }
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        let model = s.scan_model(&album).expect("the album has image scans");
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (900.0, 500.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        fn mounted_scan_indices(rt: &Runtime<State>) -> std::collections::HashSet<u32> {
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+                .collect()
+        }
+        let before = mounted_scan_indices(&rt);
+
+        rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 4000.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Among the scans newly built by the scroll, click the one that is FULLY on-screen
+        // (its clipped `visible` rect, not the raw layout rect, which can extend past the
+        // viewport for a row only PARTIALLY revealed at the overscan edge -- clicking that
+        // row's unclipped center would miss the actual hit area and is not what a real
+        // pointer click could ever do).
+        let target = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+                (!before.contains(&idx) && (e.visible[3] - e.rect[3]).abs() < 0.5)
+                    .then_some((idx, e.visible))
+            })
+            .next()
+            .expect(
+                "scrolling revealed at least one FULLY on-screen scan that was not built before",
+            );
+        let (newly_visible, visible_rect) = target;
+
+        let expected_cur = model
+            .items
+            .iter()
+            .position(|it| it.index == newly_visible)
+            .expect("the clicked scan is one of the model's items");
+
+        let (x, y) = (
+            visible_rect[0] + visible_rect[2] * 0.5,
+            visible_rect[1] + visible_rect[3] * 0.5,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(expected_cur),
+            "a virtualized cell (built only after scrolling to it) still opens the viewer at \
+             its ABSOLUTE position in the role-ordered model ({expected_cur} for scan index \
+             {newly_visible}), not a row-local or chunk-relative index"
         );
     }
 

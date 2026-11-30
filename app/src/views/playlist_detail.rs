@@ -326,7 +326,7 @@ fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> E
             r = r.child(remove_cover_control(p, id));
         }
         r = r
-            .child(el().w(1.0).h(16.0).radius(0.5).fill(p.border))
+            .child(el().w(1.0).h(16.0).radius(radius::FULL).fill(p.border))
             .child(icon_ctrl(
                 "playlist-rename".to_string(),
                 &icons::PENCIL,

@@ -263,7 +263,7 @@ fn open_add_source_menu(s: &mut State) {
 fn source_option_text(label: String, desc: String, label_color: Color, p: &Palette) -> El {
     col()
         .grow(1.0)
-        .gap(2.0)
+        .gap(space::XXS)
         .child(text(label).color(label_color))
         .child(text(desc).font(type_::LABEL).color(p.text_secondary))
 }
@@ -2249,15 +2249,12 @@ fn theme_dark_toggle_row(on: bool, p: &Palette) -> El {
 /// of the 13 colour tokens, a live preview, a validation summary (including a
 /// duplicate-name error), and Cancel / Save. `None` when closed. Width follows
 /// the window so it stays usable on a narrow one.
-pub fn theme_editor_overlay(s: &State, _p: &Palette, cx: &Cx<State>) -> Option<El> {
+pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
     let ed = s.theme_editor.as_ref()?;
     let draft = crate::theme_editor_draft(s).unwrap_or_else(|| ed.draft.clone());
-    // The modal keeps the committed theme's palette for its own chrome, so it
-    // stays legible while the live draft recolours everything behind it (hot
-    // reload). The passed-in palette is the draft mid-edit, which we don't want
-    // for the editor's own surfaces.
-    let chrome = crate::committed_palette(s, cx.system_dark());
-    let p = &chrome;
+    // `p` is the active theme's palette (the app's one consistent theme); the
+    // editor chrome uses it so the dialog always matches the app around it. The
+    // theme being edited is shown in the preview pane + picker, below.
     let title = if ed.editing_existing.is_some() {
         t!("settings.themeEditTitle").to_string()
     } else {
@@ -3591,7 +3588,7 @@ fn stage_header(
         .w_full()
         .center_y()
         .gap(space::SM)
-        .child(el().w(8.0).h(8.0).radius(4.0).fill(dot_c))
+        .child(el().w(8.0).h(8.0).radius(radius::FULL).fill(dot_c))
         .child(icon(glyph, 18.0).color(icon_c))
         .child(titles);
     if let Some(t) = trailing {
@@ -3656,7 +3653,7 @@ fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>) -> El {
     // bridges one card into the next.
     let pipeline = col()
         .w_full()
-        .gap(0.0)
+        .gap(space::NONE)
         .child(readout_card(
             "sp-stage-source",
             &icons::MUSIC,
@@ -3859,7 +3856,7 @@ fn profile_bar(s: &State, p: &Palette) -> El {
             delete_profile,
         ))
         // A hairline divider between manage and import/export.
-        .child(el().w(1.0).h(16.0).radius(0.5).fill(p.border))
+        .child(el().w(1.0).h(16.0).radius(radius::FULL).fill(p.border))
         .child(profile_icon_btn_tx(
             "profile-import",
             &icons::DOWNLOAD,
@@ -3936,7 +3933,7 @@ fn eq_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
         el().key("dsp-drop")
             .w_full()
             .h(2.0)
-            .radius(1.0)
+            .radius(radius::FULL)
             .fill(p.accent)
     };
     for i in 0..s.dsp_units.len() {

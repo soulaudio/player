@@ -2105,24 +2105,12 @@ pub(crate) fn startup_scan_failed(s: &mut State, e: anyhow::Error) {
 
 /// The palette for the currently selected theme.
 pub(crate) fn current_palette(s: &State, system_dark: bool) -> theme::Palette {
-    // Hot reload: while the theme editor is open, the whole app previews the
-    // draft live, so every colour change is seen in context (not just the
-    // editor's mini-preview). A draft mid-edit with an unparseable hex falls
-    // back to the active theme rather than flashing. The editor modal itself
-    // keeps a stable palette (see `theme_editor_overlay`) so it stays legible
-    // even while the draft is being pushed to extremes.
-    if s.theme_editor.is_some()
-        && let Some(pal) = theme_editor_draft(s).and_then(|d| d.try_palette())
-    {
-        return pal;
-    }
-    theme::resolve_palette(&s.active_theme, &s.custom_themes, system_dark)
-}
-
-/// The committed palette (the active theme), ignoring any in-progress editor
-/// draft. The editor modal's own chrome uses this so it stays readable while the
-/// draft recolours everything behind it.
-pub(crate) fn committed_palette(s: &State, system_dark: bool) -> theme::Palette {
+    // Always the active theme, so the app chrome (and the editor modal, which
+    // renders inside it) stays on one consistent theme. The theme being edited
+    // is previewed in the editor's own preview pane + colour picker, not by
+    // recolouring everything behind the modal (which read as "wrong theme" when
+    // editing a theme other than the active one). On save the new theme becomes
+    // active and applies everywhere at once.
     theme::resolve_palette(&s.active_theme, &s.custom_themes, system_dark)
 }
 
@@ -14281,6 +14269,73 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "every track list must build rows with views::track_row (one shared component):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Architecture: the view layer must express spacing, corner radius, and type
+    /// through the `ui::{space, radius, type_}` design tokens, never bare pixel or
+    /// `TextStyle` literals, so the 4pt grid and the type scale stay consistent app
+    /// wide (and a density mode could rescale them from one place). This scans every
+    /// view for `.gap/.padding/.px../.radius(<number>)` and `.font(<not type_>)`. A
+    /// spacing/radius argument that *references* a token is allowed, so a deliberate
+    /// composed value like `.pl(space::SM + ICON + space::SM)` (aligning under an
+    /// icon) still passes, it is token-anchored, not a magic number.
+    #[test]
+    fn views_use_design_tokens_for_spacing_radius_and_type() {
+        let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        const SPACING: &[&str] = &["gap", "padding", "px", "py", "pt", "pb", "pl", "pr"];
+        // The argument text of the first `.method(` on `code` at/after `from`, read
+        // up to the first `)` (these builder calls take a single simple argument).
+        fn first_arg<'a>(code: &'a str, needle: &str) -> Option<&'a str> {
+            let at = code.find(needle)? + needle.len();
+            Some(code[at..].split(')').next().unwrap_or("").trim())
+        }
+        fn starts_with_digit(arg: &str) -> bool {
+            arg.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let src = std::fs::read_to_string(&path).expect("read view source");
+            for (i, line) in src.lines().enumerate() {
+                // Code only, so a doc comment naming a method is never flagged.
+                let code = line.split("//").next().unwrap_or("");
+                let mut flag =
+                    |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+                // Spacing + radius: a bare numeric literal with no token reference.
+                for m in SPACING {
+                    if let Some(arg) = first_arg(code, &format!(".{m}("))
+                        && starts_with_digit(arg)
+                        && !arg.contains("space::")
+                    {
+                        flag("spacing is a pixel literal; use a ui::space token");
+                    }
+                }
+                if let Some(arg) = first_arg(code, ".radius(")
+                    && starts_with_digit(arg)
+                    && !arg.contains("radius::")
+                {
+                    flag("radius is a pixel literal; use a ui::radius token");
+                }
+                // Type: `.font(..)` must reference a `type_` token, not a raw size
+                // or a bare `TextStyle`. `.contains` (not `.starts_with`) so a
+                // conditional like `if .. { type_::A } else { type_::B }` passes.
+                if let Some(arg) = first_arg(code, ".font(")
+                    && !arg.contains("type_::")
+                {
+                    flag("font is not a ui::type_ token");
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "views must use ui::{{space, radius, type_}} design tokens, not pixel/TextStyle \
+             literals (keeps the 4pt grid + type scale consistent):\n{}",
             offenders.join("\n")
         );
     }

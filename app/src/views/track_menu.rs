@@ -178,7 +178,7 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         .radius(radius::MD)
         .border_sides([1.0, 1.0, 1.0, 1.0], p.border)
         .padding(space::XXS)
-        .gap(2.0)
+        .gap(space::XXS)
         .min_w(220.0)
         .min_h(0.0);
 

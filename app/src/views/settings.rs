@@ -1349,18 +1349,93 @@ fn remote_relogin_button(index: usize, url: &str, reconnecting: bool, p: &Palett
     }
 }
 
-/// One theme choice; the active theme is filled with the primary color.
-fn theme_button(label: String, key: &str, id: &'static str, active: bool, p: &Palette) -> El {
-    el().key(key.to_string())
-        .role("button")
-        .label(label.clone())
+/// A 16px palette swatch with a hairline border.
+fn swatch(c: Color, border: Color) -> El {
+    el().w(16.0)
+        .h(16.0)
+        .radius(radius::XS)
+        .fill(c)
+        .border(1.0, border)
+}
+
+/// Six representative swatches for a palette: bg, card, primary, accent, fg, danger.
+fn theme_swatches(pal: &Palette) -> El {
+    row()
+        .gap(space::XXS)
+        .child(swatch(pal.bg, pal.border))
+        .child(swatch(pal.card, pal.border))
+        .child(swatch(pal.primary, pal.border))
+        .child(swatch(pal.accent, pal.border))
+        .child(swatch(pal.fg, pal.border))
+        .child(swatch(pal.danger, pal.border))
+}
+
+/// One selectable theme tile: name over a swatch preview, a primary ring when
+/// active. Clicking applies (and persists) the theme immediately.
+fn theme_card(id: &str, name: String, preview: El, active: bool, p: &Palette) -> El {
+    let id = id.to_string();
+    col()
+        .key(format!("theme-card-{id}"))
+        .role("option")
+        .label(name.clone())
         .focusable(true)
+        .gap(space::XS)
         .padding(space::SM)
-        .radius(radius::SM)
+        .radius(radius::MD)
         .cursor(Cursor::Pointer)
-        .fill(if active { p.primary } else { p.muted })
-        .child(text(label).color(if active { p.bg } else { p.fg }))
-        .on_press(move |s: &mut State| set_active_theme(s, id.to_string()))
+        .fill(p.muted)
+        .border(2.0, if active { p.primary } else { p.border })
+        .child(text(name).font(type_::ITEM).color(p.fg))
+        .child(preview)
+        .on_press(move |s: &mut State| set_active_theme(s, id.clone()))
+}
+
+/// The Appearance theme picker: System (follows the OS), the built-in Day and
+/// Night, then any custom themes. Selecting one applies it live.
+fn theme_grid(s: &State, p: &Palette) -> El {
+    let day = crate::theme::day();
+    let night = crate::theme::night();
+    // System previews both the Day and Night it switches between.
+    let system_preview = row()
+        .gap(space::XXS)
+        .child(swatch(day.bg, day.border))
+        .child(swatch(day.primary, day.border))
+        .child(swatch(night.bg, night.border))
+        .child(swatch(night.primary, night.border));
+    let mut grid = row().gap(space::SM).flex_wrap();
+    grid = grid.child(theme_card(
+        "system",
+        t!("settings.themeSystem").to_string(),
+        system_preview,
+        s.active_theme == "system",
+        p,
+    ));
+    for spec in crate::theme::builtin_specs() {
+        let pal = Palette::from(&spec);
+        let name = match spec.id.as_str() {
+            "day" => t!("settings.themeDay").to_string(),
+            "night" => t!("settings.themeNight").to_string(),
+            _ => spec.name.clone(),
+        };
+        grid = grid.child(theme_card(
+            &spec.id,
+            name,
+            theme_swatches(&pal),
+            s.active_theme == spec.id,
+            p,
+        ));
+    }
+    for spec in &s.custom_themes {
+        let pal = Palette::from(spec);
+        grid = grid.child(theme_card(
+            &spec.id,
+            spec.name.clone(),
+            theme_swatches(&pal),
+            s.active_theme == spec.id,
+            p,
+        ));
+    }
+    grid
 }
 
 /// One album-year source choice; the active source is filled with the primary
@@ -1702,32 +1777,7 @@ fn appearance_card(s: &State, p: &Palette) -> El {
             t!("settings.appearanceDesc").to_string(),
             p,
         ))
-        .child(
-            row()
-                .gap(space::SM)
-                .flex_wrap()
-                .child(theme_button(
-                    t!("settings.themeSystem").to_string(),
-                    "theme-system",
-                    "system",
-                    s.active_theme == "system",
-                    p,
-                ))
-                .child(theme_button(
-                    t!("settings.themeLight").to_string(),
-                    "theme-light",
-                    "day",
-                    s.active_theme == "day",
-                    p,
-                ))
-                .child(theme_button(
-                    t!("settings.themeDark").to_string(),
-                    "theme-dark",
-                    "night",
-                    s.active_theme == "night",
-                    p,
-                )),
-        )
+        .child(theme_grid(s, p))
         .child(
             row()
                 .key("album-year-row")

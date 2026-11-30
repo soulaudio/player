@@ -1431,6 +1431,20 @@ settings.themeDark:
   zh: '深色'
   cs: 'Tmavý'
   ja: 'ダーク'
+settings.themeDay:
+  en: 'Day'
+  de: 'Tag'
+  es: 'Día'
+  zh: '日间'
+  cs: 'Denní'
+  ja: 'デイ'
+settings.themeNight:
+  en: 'Night'
+  de: 'Nacht'
+  es: 'Noche'
+  zh: '夜间'
+  cs: 'Noční'
+  ja: 'ナイト'
 settings.albumYear:
   en: 'Album year'
   de: 'Albumjahr'

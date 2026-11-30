@@ -12610,6 +12610,10 @@ mod tests {
             rt.find("lang-picker-menu").is_none(),
             "the panel is closed initially"
         );
+        // The language card is the last card; the theme preview grid above it is
+        // tall, so bring the picker into view before clicking it.
+        rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+        rt.frame(0.0);
         // Open it, then settle the panel's enter transition (it fades/scales in
         // from opacity 0, so it isn't hit-testable until the animation finishes).
         click_key(&mut rt, "lang-picker");
@@ -12640,6 +12644,10 @@ mod tests {
             scale: 2.0,
         };
         let open = |rt: &mut Runtime<State>| {
+            // The language card is the last card; the theme preview grid above it
+            // is tall, so bring the picker into view before clicking it.
+            rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+            rt.frame(0.0);
             click_key(rt, "lang-picker");
             rt.settle_all();
             rt.frame(0.0);
@@ -15411,9 +15419,9 @@ mod tests {
             rt.find("appearance").is_some(),
             "Settings has an Appearance section"
         );
-        assert!(rt.find("theme-system").is_some());
-        assert!(rt.find("theme-light").is_some());
-        assert!(rt.find("theme-dark").is_some());
+        assert!(rt.find("theme-card-system").is_some());
+        assert!(rt.find("theme-card-day").is_some());
+        assert!(rt.find("theme-card-night").is_some());
         assert!(rt.find("album-year-original").is_some());
         assert!(rt.find("album-year-release").is_some());
     }
@@ -15439,7 +15447,8 @@ mod tests {
 
     /// Settings toggle buttons match the old app's control metrics: ~36 pt tall
     /// (py 8 + a 14 pt label), the same button height the original's settings
-    /// controls use.
+    /// controls use. Measured on the album-year toggle (the theme picker is now
+    /// a grid of taller preview cards, not a toggle row).
     #[test]
     fn settings_toggle_buttons_are_36pt_tall() {
         let env = Env {
@@ -15449,8 +15458,8 @@ mod tests {
         let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
         rt.frame(0.0);
         let ([_, _, _, h], _) = rt
-            .presented("theme-system")
-            .expect("the Appearance section renders a theme toggle");
+            .presented("album-year-original")
+            .expect("the Appearance section renders a toggle button");
         assert!(
             (h - 36.0).abs() <= 4.0,
             "a settings toggle is ~36 pt tall (old app's control height), got {h}"
@@ -17367,6 +17376,28 @@ mod tests {
         assert!(rt.find("appearance").is_some(), "back to Appearance");
     }
 
+    /// The Appearance theme grid lists System, the built-ins, and every custom
+    /// theme, and clicking a card selects it.
+    #[test]
+    fn theme_grid_lists_builtins_and_customs_and_selects() {
+        let _guard = config::use_test_config_dir();
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("theme-card-system").is_some(), "System card");
+        assert!(rt.find("theme-card-day").is_some(), "Day card");
+        assert!(rt.find("theme-card-night").is_some(), "Night card");
+        assert!(rt.find("theme-card-ocean").is_some(), "custom card");
+        click_key(&mut rt, "theme-card-ocean");
+        assert_eq!(rt.state.active_theme, "ocean");
+    }
+
     #[test]
     fn settings_controls_apply_their_effect_on_click() {
         // These clicks persist (theme/ReplayGain `save_*`), isolate config to a
@@ -17380,9 +17411,9 @@ mod tests {
         let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
         rt.frame(0.0);
         assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
-        click_key(&mut rt, "theme-dark");
+        click_key(&mut rt, "theme-card-night");
         assert_eq!(rt.state.active_theme, "night");
-        click_key(&mut rt, "theme-light");
+        click_key(&mut rt, "theme-card-day");
         assert_eq!(rt.state.active_theme, "day");
         // Assert only the click-driven transition, like the theme buttons above.
         click_key(&mut rt, "album-year-release");

@@ -248,6 +248,17 @@ pub fn palette(dark: bool) -> Palette {
     if dark { night() } else { day() }
 }
 
+/// A sample custom spec for tests across this crate (starts from a built-in,
+/// then overrides identity).
+#[cfg(test)]
+pub(crate) fn test_spec(id: &str, name: &str, dark: bool) -> ThemeSpec {
+    let mut s = if dark { night_spec() } else { day_spec() };
+    s.id = id.to_string();
+    s.name = name.to_string();
+    s.dark = dark;
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

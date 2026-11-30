@@ -225,6 +225,17 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --release bench_scan_grid_dedup -- --ignored --nocapture
 
+      # Decoder performance gate (decoder-perf Resp-F): a RELEASE run of the #[ignore]
+      # `bench_decoder_perf`, whose synthetic layer asserts the rayon-parallel viewer JXL decoder is
+      # byte-identical to the single-threaded grid decoder (threading never changes pixels; Win 2)
+      # and that the decode-pool width formula stays in 2..=12 (Win 1), so a regression that corrupted
+      # the parallel decode or broke the pool sizing fails here. Release-only + deterministic (the
+      # synthetic layer needs no real library; the real-library layer self-skips and only prints the
+      # before/after decode + grid-fill wall-clocks when SOUL_MEDIA_BENCH_LIB is set).
+      - name: Decoder performance gate (release)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --release bench_decoder_perf -- --ignored --nocapture
+
       # macOS e2e against the system Now Playing service (what Control Center, the lock
       # screen, media keys and AirPods read/drive): the real app autoplays silent tagged
       # tracks into a BlackHole output; `media-control` asserts metadata + artwork and

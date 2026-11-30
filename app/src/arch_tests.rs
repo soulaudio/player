@@ -1,8 +1,8 @@
 //! Architecture test: image DECODE is meant to flow through `app/src/media`. This source-walking
 //! `#[test]` catches the direct and accidental ways a second decoder creeps back in: an `image::`
-//! decode entry point, a `jxl_oxide` use, a `rune::ImageCache` construction, or an aliased / glob
-//! `use image` / `use jxl_oxide` import (which would let a renamed `img::open` dodge the literal
-//! `image::` check) anywhere OUTSIDE `app/src/media`. It is a textual guard, not a full
+//! decode entry point, a `jxl` / `jxl_image_rs_integration` use, a `rune::ImageCache` construction,
+//! or an aliased / glob `use image` / `use jxl` import (which would let a renamed `img::open` dodge
+//! the literal `image::` check) anywhere OUTSIDE `app/src/media`. It is a textual guard, not a full
 //! symbol-resolution pass: a determined author could still reach a decoder through fully dynamic
 //! dispatch, so the human review gate remains the backstop. In practice it makes the single-
 //! implementation rule hard to break by accident and loud to break on purpose.
@@ -29,12 +29,18 @@ const FORBIDDEN: &[&str] = &[
     "ImageReader",
     "RgbaImage::from_raw",
     "imageops::thumbnail",
-    "jxl_oxide",
+    // The JPEG XL decoder (`jxl` crate, driven via `jxl::api::...`) and its `image`-crate shim
+    // (`jxl_image_rs_integration`). `jxl::` is specific enough not to touch the host's own
+    // `ImageFormat::Jxl` (capital `J`) or `*.jxl` path literals in tests elsewhere.
+    "jxl::",
+    "jxl_image_rs_integration",
     "ImageCache",
     // Aliasable crate imports: catch `use image as img;` / `use image::{..}` / `use image::X as Y`
     // so a renamed decoder (`img::open(..)`) cannot slip past the literal `image::` checks above.
     "use image as",
     "use image::",
+    // The same evasion for the jxl crate: `use jxl as j;` has no `jxl::` literal at the call site.
+    "use jxl as",
 ];
 
 /// The first forbidden token appearing in `code` (a source line with any trailing `//` comment
@@ -111,10 +117,23 @@ fn the_walker_flags_aliased_and_glob_image_imports() {
     );
     assert!(offending_token("use image::{open, load_from_memory};").is_some());
     assert!(offending_token("use image::open as decode_it;").is_some());
-    assert!(offending_token("use jxl_oxide::JxlImage;").is_some());
+    assert!(offending_token("use jxl::api::JxlDecoder;").is_some());
+    assert!(
+        offending_token("use jxl as j;").is_some(),
+        "an aliased jxl import (`use jxl as j;`) lets `j::api::...` dodge the literal `jxl::` check"
+    );
+    assert!(offending_token("let d = jxl_image_rs_integration::JxlDecoder::new(r);").is_some());
     // No false positives.
     assert!(offending_token("let n = images.len();").is_none());
     assert!(offending_token("use soul_player_host::ImageFormat;").is_none());
+    assert!(
+        offending_token("let f = Some(ImageFormat::Jxl);").is_none(),
+        "the host's own ImageFormat::Jxl enum variant (capital J) is not a decoder use"
+    );
+    assert!(
+        offending_token(r#"put(&root, "Album/obi.jxl", bytes);"#).is_none(),
+        "a *.jxl path literal in a test fixture is not a decoder use"
+    );
 }
 
 // ============================================================================================

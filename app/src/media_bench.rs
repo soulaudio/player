@@ -1039,3 +1039,238 @@ fn bench_scan_grid_virtualize_first_paint() {
         built.len()
     );
 }
+
+/// Decoder performance overhaul (decoder-perf Resp-F): "benchmark it all". Measured two ways, like
+/// the other benches:
+///   * a SYNTHETIC layer that ALWAYS runs and GATES (release-only, a debug build just prints) the
+///     stable invariants - the rayon-parallel viewer decoder is byte-identical to the single-
+///     threaded grid decoder (pixels never depend on threading; Win 2), and the pool-width formula
+///     stays in 2..=12 (Win 1) - plus a per-format cold-decode cost table on a large synthetic
+///     image (PNG, JPEG full-res via the image crate's zune-jpeg vs JPEG decoded-at-scale via
+///     jpeg-decoder; Win 3), printed as machine-variable baselines; and
+///   * a REAL-library layer (self-skips when SOUL_MEDIA_BENCH_LIB is absent) that measures the
+///     headline on the ACTUAL pain: a full-res JXL scan decoded single-threaded (the grid path)
+///     vs with the rayon runner (the viewer path), the ~5-6x the decoder swap buys; the largest
+///     JPEG cover full-res vs decoded-at-scale; and the cold scan-grid fill at pool=6 vs pool=12
+///     (Win 1 pool-size sensitivity).
+///
+/// The per-scan JXL baseline BEFORE this task (jxl-oxide 0.12.6, single global-rayon decode) was
+/// ~480-600 ms on a 4072x2716 scan; AFTER, the single-threaded grid decode is ~a wash with that and
+/// the rayon viewer decode is ~90-110 ms (research `.superpowers/sdd/decoder-perf-research.md`).
+/// jxl-oxide is removed, so the "before" is that documented baseline, not a live reference; the
+/// numbers printed here are the AFTER measurements on this machine.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_decoder_perf() {
+    use crate::media::decode::{
+        Produced, decode_any_rgba, decode_jxl_rgba, decode_jxl_rgba_parallel,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // ---- Synthetic invariants (always run) --------------------------------------------------
+    let tiny = fixture_jxl();
+    let single = decode_jxl_rgba(&tiny).expect("tiny fixture decodes single-threaded");
+    let parallel = decode_jxl_rgba_parallel(&tiny).expect("tiny fixture decodes parallel");
+    let cores = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4);
+    let pool = crate::media::pool::pool_size();
+    println!(
+        "[bench] decoder parity (tiny 2x2 fixture): single {} B, parallel {} B, equal {}",
+        single.2.len(),
+        parallel.2.len(),
+        single == parallel
+    );
+    println!("[bench] pool width (Win 1): {pool} workers on {cores} cores");
+    if cfg!(debug_assertions) {
+        if single != parallel {
+            println!("    (debug build: parity mismatch; run --release to gate)");
+        }
+    } else {
+        assert_eq!(
+            single, parallel,
+            "the rayon runner must not change the decoded pixels"
+        );
+        assert!(
+            (2..=12).contains(&pool),
+            "the pool width stays in 2..=12 (Win 1 formula)"
+        );
+    }
+
+    // ---- Synthetic per-format cold decode cost (always available) ---------------------------
+    const SYN: u32 = 2048;
+    let jpeg = fixture_jpeg(SYN);
+    time_ms("JPEG 2048 full-res decode (image/zune-jpeg)", 10, || {
+        let _ = std::hint::black_box(image::load_from_memory(&jpeg).map(|i| i.to_rgba8()));
+    });
+    time_ms(
+        "JPEG 2048 -> 256 decoded-at-scale (jpeg-decoder, Win 3)",
+        10,
+        || {
+            let _ = std::hint::black_box(decode_any_rgba(&jpeg, "image/jpeg", 256));
+        },
+    );
+    let mut png_img = image::RgbImage::new(SYN, SYN);
+    for (x, y, p) in png_img.enumerate_pixels_mut() {
+        *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, 70]);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(png_img)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode synthetic png");
+    let png = png.into_inner();
+    time_ms(
+        "PNG 2048 full-res decode (image, no reduced-res path)",
+        10,
+        || {
+            let _ = std::hint::black_box(image::load_from_memory(&png).map(|i| i.to_rgba8()));
+        },
+    );
+
+    // The median-ms of `runs` cold decodes of `f` (house min/median style), for an explicit speedup.
+    let median_ms = |runs: u32, f: &mut dyn FnMut()| -> f64 {
+        let mut times = Vec::with_capacity(runs as usize);
+        for _ in 0..runs {
+            let t = Instant::now();
+            f();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        min_median(&times).1
+    };
+
+    // ---- Real-library layer (self-skips) ----------------------------------------------------
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let images = walk_images(&root);
+    println!(
+        "[bench] library {} -- {} image files",
+        root.display(),
+        images.len()
+    );
+
+    // The headline: a full-res JXL scan decoded single-threaded (grid) vs with the rayon runner
+    // (viewer). This is the ~5-6x the jxl-oxide -> jxl swap + runner buys on one image.
+    if let Some(jxl) = images
+        .iter()
+        .filter(|p| is_jxl(p))
+        .max_by_key(|p| file_len(p))
+    {
+        let bytes = std::fs::read(jxl).unwrap_or_default();
+        match decode_jxl_rgba(&bytes) {
+            Ok((w, h, _)) => {
+                println!(
+                    "[bench] PAIN JXL scan: {} -- {w}x{h} source, {:.1} MB on disk",
+                    jxl.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                    bytes.len() as f64 / 1e6
+                );
+                bench_cold("JXL scan single-threaded (grid path)", 5, || {
+                    decode_jxl_rgba(&bytes)
+                        .ok()
+                        .map(|(w, h, r)| (w, h, r.len()))
+                });
+                bench_cold("JXL scan rayon runner (viewer path)", 5, || {
+                    decode_jxl_rgba_parallel(&bytes)
+                        .ok()
+                        .map(|(w, h, r)| (w, h, r.len()))
+                });
+                let st = median_ms(5, &mut || {
+                    let _ = std::hint::black_box(decode_jxl_rgba(&bytes));
+                });
+                let par = median_ms(5, &mut || {
+                    let _ = std::hint::black_box(decode_jxl_rgba_parallel(&bytes));
+                });
+                println!(
+                    "[bench] JXL HEADLINE ({cores} cores): single-threaded {st:.1} ms (grid) -> rayon runner {par:.1} ms (viewer), {:.2}x faster per-image",
+                    st / par.max(f64::MIN_POSITIVE)
+                );
+            }
+            Err(e) => println!("[bench] largest JXL failed to decode: {e}"),
+        }
+    } else {
+        println!("[bench] no JXL scan found; skipping the JXL headline");
+    }
+
+    // JPEG cover: full-res (image/zune-jpeg) vs decoded-at-scale to a 256px tile (Win 3).
+    if let Some(cover) = images
+        .iter()
+        .filter(|p| is_cover(p) && ext_lower(p).starts_with("jp"))
+        .max_by_key(|p| file_len(p))
+    {
+        let bytes = std::fs::read(cover).unwrap_or_default();
+        println!(
+            "[bench] JPEG cover: {} ({:.1} MB on disk)",
+            cover.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+            bytes.len() as f64 / 1e6
+        );
+        bench_cold("JPEG cover full-res (image/zune-jpeg)", 5, || {
+            decode_image_rgba(&bytes).map(|(w, h, r)| (w, h, r.len()))
+        });
+        bench_cold(
+            "JPEG cover -> 256 decoded-at-scale (jpeg-decoder)",
+            5,
+            || match decode_any_rgba(&bytes, "image/jpeg", 256) {
+                Produced::Rgba { w, h, rgba } => Some((w, h, rgba.len())),
+                _ => None,
+            },
+        );
+        let full = median_ms(5, &mut || {
+            let _ = std::hint::black_box(decode_image_rgba(&bytes));
+        });
+        let scaled = median_ms(5, &mut || {
+            let _ = std::hint::black_box(decode_any_rgba(&bytes, "image/jpeg", 256));
+        });
+        println!(
+            "[bench] JPEG cover (Win 3): full-res {full:.1} ms -> decoded-at-scale {scaled:.1} ms, {:.2}x faster",
+            full / scaled.max(f64::MIN_POSITIVE)
+        );
+    } else {
+        println!("[bench] no JPEG cover found; skipping the JPEG decode-at-scale comparison");
+    }
+
+    // Pool-size sensitivity (Win 1): the richest JXL batch cold-filled single-threaded per worker,
+    // at the OLD flat ceiling (pool=6) vs the NEW one (pool=12). Each decode is single-threaded, so
+    // this isolates the throughput the extra pool workers buy on a grid of different scans.
+    let mut jxls: Vec<PathBuf> = images.iter().filter(|p| is_jxl(p)).cloned().collect();
+    jxls.sort_by_key(|b| std::cmp::Reverse(file_len(b)));
+    jxls.truncate(24);
+    if jxls.is_empty() {
+        println!("[bench] no JXL batch for the pool-size sensitivity sweep");
+        return;
+    }
+    let batch: Vec<Arc<[u8]>> = jxls
+        .iter()
+        .filter_map(|p| {
+            std::fs::read(p)
+                .ok()
+                .map(|b| Arc::from(b.into_boxed_slice()))
+        })
+        .collect();
+    let fill = |workers: usize| -> std::time::Duration {
+        let next = AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let batch = &batch;
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= batch.len() {
+                            break;
+                        }
+                        let _ = std::hint::black_box(decode_jxl_rgba(&batch[i]));
+                    }
+                });
+            }
+        });
+        t.elapsed()
+    };
+    let at6 = fill(6);
+    let at12 = fill(12);
+    println!(
+        "[bench] pool-size sensitivity (Win 1): {} scans cold-fill, pool=6 {at6:?} -> pool=12 {at12:?}, {:.2}x faster grid throughput on this {cores}-core box",
+        batch.len(),
+        at6.as_secs_f64() / at12.as_secs_f64().max(f64::MIN_POSITIVE)
+    );
+}

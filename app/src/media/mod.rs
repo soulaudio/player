@@ -1,5 +1,5 @@
 //! The unified media-loading slice: every image the app shows flows through `MediaCache`.
-//! Decoding happens in-app (image crate + jxl-oxide) on a priority pool, sized to the
+//! Decoding happens in-app (image crate + the `jxl` crate) on a priority pool, sized to the
 //! display tier, cached to byte-budgeted memory + a disk thumb cache, with a ThumbHash
 //! placeholder and a blur-up crossfade. Enforced by `crate::arch_tests` (Task 4).
 #![forbid(unsafe_code)]
@@ -102,7 +102,7 @@ pub(crate) struct MediaCache {
     /// cover is pending (`None` is cached too) and is the staleness reference `finish` compares to.
     stamps: RefCell<BoundedCache<MediaKey, Option<u64>>>,
     /// The catalog `ImageFormat` of each scan side, remembered by `scan_image` so the off-thread
-    /// `produce_scan` can route a LOCAL original to the right decoder (jxl-oxide vs the image
+    /// `produce_scan` can route a LOCAL original to the right decoder (the `jxl` crate vs the image
     /// crate) without threading the format into the hashed `MediaKey::Scan`. Keyed by the scan's
     /// identity `(source_uid, album_uid, index)`. Bounded like its sibling caches: `schedule` reads
     /// the format synchronously and captures it BY VALUE into the decode closure BEFORE the job
@@ -324,8 +324,8 @@ impl MediaCache {
     /// pipeline as every other image (the big JPEG XL win: a scan thumb decodes once, then is a
     /// disk read on every later view and across restart). Builds the `MediaKey::Scan` (stamped by
     /// the side's content hash / size+mtime), remembers the side's catalog format so the off-thread
-    /// producer can pick the decoder (jxl-oxide vs the image crate) without threading the format
-    /// into the hashed key, and delegates to `image`. The tier follows the display size (`want`): a
+    /// producer can pick the decoder (the `jxl` crate vs the image crate) without threading the
+    /// format into the hashed key, and delegates to `image`. The tier follows the display size: a
     /// 176pt grid cell draws a Thumb, the 2048pt viewer a Full. An undecodable side (AVIF/HEIC, or a
     /// known decompression bomb) is negatively cached WITHOUT any byte fetch, and the view draws the
     /// broken-image icon for it (its `MediaFrame.full` is `None`). This is the scans gallery's one
@@ -493,7 +493,7 @@ impl MediaCache {
     ) {
         let tier = ck.1;
         let max_px = target_px(tier, want);
-        // A scan routes a LOCAL original to jxl-oxide or the image crate by its catalog format,
+        // A scan routes a LOCAL original to the `jxl` crate or the image crate by its catalog format,
         // which `scan_image` stashed by scan identity (the hashed `MediaKey::Scan` can't carry it).
         let scan_format = match &ck.0 {
             MediaKey::Scan {
@@ -939,7 +939,7 @@ fn produce_album_cover(
 }
 
 /// Fetch one album scan side's bytes and hand back either the server/built-in encoded bytes
-/// (Rune's pool decodes those, with its own mips) or a jxl-oxide-decoded + downscaled RGBA. A
+/// (Rune's pool decodes those, with its own mips) or a `jxl`-decoded + downscaled RGBA. A
 /// REMOTE source exposes a server-rendered JPEG thumbnail for the grid's Thumb tier (far less
 /// bandwidth, already a built-in format); fall back to the original bytes for a LOCAL source or a
 /// format the server refuses to thumbnail (JXL/AVIF -> 415), which then decode by catalog format.
@@ -986,13 +986,23 @@ fn produce_scan(
             px: want.px,
             scale: want.scale,
         },
-        decode::Decode::Jxl => match decode::decode_jxl_rgba(&side.bytes) {
-            Ok((w, h, rgba)) => {
-                let (w, h, rgba) = decode::downscale_rgba(w, h, rgba, max_px);
-                Produced::Rgba { w, h, rgba }
+        // The viewer's full-size page (Full tier, px=2048, usually alone) is latency-critical, so
+        // it gets the rayon parallel runner (~5-6x); a grid thumb (Thumb tier) decodes single-
+        // threaded so the pool's width provides throughput without oversubscribing the cores.
+        decode::Decode::Jxl => {
+            let decoded = if tier == Tier::Full {
+                decode::decode_jxl_rgba_parallel(&side.bytes)
+            } else {
+                decode::decode_jxl_rgba(&side.bytes)
+            };
+            match decoded {
+                Ok((w, h, rgba)) => {
+                    let (w, h, rgba) = decode::downscale_rgba(w, h, rgba, max_px);
+                    Produced::Rgba { w, h, rgba }
+                }
+                Err(_) => Produced::Failed,
             }
-            Err(_) => Produced::Failed,
-        },
+        }
         decode::Decode::Broken => Produced::Failed,
     }
 }

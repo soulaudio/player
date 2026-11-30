@@ -169,6 +169,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "alsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c88dbbce13b232b26250e1e2e6ac18b6a891a646b8148285036ebce260ac5c3"
+dependencies = [
+ "alsa-sys",
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "alsa-sys"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -243,7 +255,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -976,7 +988,7 @@ version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
 dependencies = [
- "alsa",
+ "alsa 0.9.1",
  "core-foundation-sys",
  "coreaudio-rs",
  "dasp_sample",
@@ -1190,7 +1202,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1359,7 +1371,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1770,7 +1782,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -2908,7 +2920,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3661,7 +3673,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -4095,7 +4107,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4840,7 +4852,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5309,13 +5321,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
 name = "soul-audio-artbake"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
  "image",
@@ -5326,7 +5338,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-catalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
  "serde",
@@ -5336,7 +5348,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-control"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "soul-audio-core",
  "soul-audio-engine",
@@ -5346,7 +5358,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-core"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
 ]
@@ -5354,9 +5366,9 @@ dependencies = [
 [[package]]
 name = "soul-audio-desktop"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
- "alsa",
+ "alsa 0.10.0",
  "anyhow",
  "coreaudio-rs",
  "cpal",
@@ -5371,7 +5383,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-dsp"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "serde",
  "soul-audio-eq",
@@ -5380,7 +5392,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-engine"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "soul-audio-core",
 ]
@@ -5388,7 +5400,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-eq"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "libm",
  "soul-audio-core",
@@ -5397,20 +5409,23 @@ dependencies = [
 [[package]]
 name = "soul-audio-import"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
+ "embedded-io 0.6.1",
  "embedded-io-adapters",
  "serde",
  "soul-audio-catalog",
  "soul-audio-core",
  "soul-audio-index",
+ "soul-audio-playlist",
  "soul-audio-tags",
+ "twox-hash",
 ]
 
 [[package]]
 name = "soul-audio-index"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-artbake",
@@ -5421,12 +5436,12 @@ dependencies = [
 [[package]]
 name = "soul-audio-loudness"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 
 [[package]]
 name = "soul-audio-multicatalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "soul-audio-catalog",
  "soul-audio-index",
@@ -5435,24 +5450,26 @@ dependencies = [
 [[package]]
 name = "soul-audio-organize"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io-adapters",
+ "soul-audio-index",
  "soul-audio-tags",
 ]
 
 [[package]]
 name = "soul-audio-playlist"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "serde",
+ "soul-audio-catalog",
 ]
 
 [[package]]
 name = "soul-audio-queue"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "heapless 0.8.0",
  "soul-audio-engine",
@@ -5461,9 +5478,10 @@ dependencies = [
 [[package]]
 name = "soul-audio-tags"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
+ "soul-audio-catalog",
  "soul-audio-core",
 ]
 
@@ -5592,8 +5610,8 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
 dependencies = [
- "foldhash 0.2.0",
- "hashbrown 0.17.1",
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -5630,7 +5648,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5890,7 +5908,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6361,6 +6379,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6374,7 +6398,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6968,7 +6992,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

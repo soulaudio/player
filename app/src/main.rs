@@ -635,6 +635,12 @@ struct State {
     active_theme: String,
     /// User-created themes, loaded from `<config>/soul-player/themes/*.json`.
     custom_themes: Vec<theme::ThemeSpec>,
+    /// Feedback from the last theme import (errors or low-contrast warnings),
+    /// shown as a banner under the theme grid. Cleared on the next selection.
+    theme_feedback: Option<theme::ValidationResult>,
+    /// The custom theme id whose Delete is awaiting confirmation (its card shows
+    /// Confirm/Cancel instead of the normal actions).
+    theme_delete_confirm: Option<String>,
     /// Which date an album's "year" is read from (persisted): the original
     /// first-release date, or this particular release's own date. Consumed by
     /// the library/discography display and sort.
@@ -1108,7 +1114,9 @@ impl State {
             artist_top_expanded: false,
             settings_tab: SettingsTab::Appearance,
             active_theme: config::load_active_theme(),
-            custom_themes: Vec::new(),
+            custom_themes: config::load_custom_themes(),
+            theme_feedback: None,
+            theme_delete_confirm: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
             sort_axis: BrowseAxis::ArtistAlbumTrack,
@@ -2050,7 +2058,80 @@ pub(crate) fn current_palette(s: &State, system_dark: bool) -> theme::Palette {
 /// Set + persist the selected theme (used by the Appearance theme picker).
 pub(crate) fn set_active_theme(s: &mut State, id: String) {
     s.active_theme = id.clone();
+    s.theme_feedback = None;
     config::save_active_theme(&id);
+}
+
+/// Parse + validate + add/replace a custom theme from JSON text, then select it.
+/// Returns the validation result (errors or warnings) for the UI banner. On a
+/// hard error nothing is added. The pure core, so it is unit-testable without a
+/// file dialog.
+pub(crate) fn import_theme_json(s: &mut State, json: &str) -> theme::ValidationResult {
+    let spec: theme::ThemeSpec = match serde_json::from_str(json) {
+        Ok(spec) => spec,
+        Err(e) => {
+            return theme::ValidationResult {
+                errors: vec![format!("not valid JSON: {e}")],
+                warnings: Vec::new(),
+            };
+        }
+    };
+    let result = theme::validate_spec(&spec);
+    if !result.errors.is_empty() {
+        return result;
+    }
+    let _ = config::save_custom_theme(&spec);
+    s.custom_themes.retain(|t| t.id != spec.id);
+    s.custom_themes.push(spec.clone());
+    s.custom_themes
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    set_active_theme(s, spec.id);
+    result
+}
+
+/// Import a theme from a file the user picked, surfacing the outcome as the
+/// theme banner.
+pub(crate) fn import_theme_file(s: &mut State, path: &std::path::Path) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let result = import_theme_json(s, &text);
+            s.theme_feedback = Some(result);
+        }
+        Err(e) => {
+            s.theme_feedback = Some(theme::ValidationResult {
+                errors: vec![format!("could not read the file: {e}")],
+                warnings: Vec::new(),
+            });
+        }
+    }
+}
+
+/// Write a custom theme to the path the user chose (pretty-printed JSON).
+pub(crate) fn export_theme_file(spec: &theme::ThemeSpec, path: &std::path::Path) {
+    if let Ok(json) = serde_json::to_string_pretty(spec) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Arm the in-card delete confirmation for a custom theme.
+pub(crate) fn ask_delete_theme(s: &mut State, id: String) {
+    s.theme_delete_confirm = Some(id);
+}
+
+/// Dismiss the delete confirmation without deleting.
+pub(crate) fn cancel_delete_theme(s: &mut State) {
+    s.theme_delete_confirm = None;
+}
+
+/// Delete a custom theme: remove its file and its entry, and if it was active,
+/// fall back to following the system theme.
+pub(crate) fn delete_custom_theme(s: &mut State, id: &str) {
+    config::delete_custom_theme(id);
+    s.custom_themes.retain(|t| t.id != id);
+    s.theme_delete_confirm = None;
+    if s.active_theme == id {
+        set_active_theme(s, "system".to_string());
+    }
 }
 
 /// Set + persist the album-year source (used by the Appearance settings buttons).
@@ -17396,6 +17477,117 @@ mod tests {
         assert!(rt.find("theme-card-ocean").is_some(), "custom card");
         click_key(&mut rt, "theme-card-ocean");
         assert_eq!(rt.state.active_theme, "ocean");
+    }
+
+    /// Pure import core: valid JSON is added and selected; invalid input is
+    /// rejected with errors and changes nothing.
+    #[test]
+    fn import_theme_json_adds_valid_and_rejects_invalid() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        let r = import_theme_json(&mut s, &serde_json::to_string(&spec).unwrap());
+        assert!(r.errors.is_empty());
+        assert!(s.custom_themes.iter().any(|t| t.id == "ocean"));
+        assert_eq!(s.active_theme, "ocean");
+
+        let before = s.custom_themes.len();
+        let r = import_theme_json(&mut s, "{ not json");
+        assert!(!r.errors.is_empty());
+        assert_eq!(s.custom_themes.len(), before, "nothing added on bad JSON");
+
+        let reserved = crate::theme::test_spec("night", "X", true);
+        let r = import_theme_json(&mut s, &serde_json::to_string(&reserved).unwrap());
+        assert!(r.errors.iter().any(|e| e.contains("reserved")));
+    }
+
+    /// End-to-end: Import opens an open-file dialog; answering it with a valid
+    /// theme adds and selects it.
+    #[test]
+    fn importing_a_theme_file_through_the_button() {
+        let _guard = config::use_test_config_dir();
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        let path = std::env::temp_dir().join(format!("soul-theme-in-{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-import");
+        rt.frame(0.0);
+        let (kind, _opts) = rt.file_dialog().expect("Import opens a file dialog");
+        assert_eq!(kind, FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        assert!(rt.state.custom_themes.iter().any(|t| t.id == "ocean"));
+        assert_eq!(rt.state.active_theme, "ocean");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// End-to-end: Export opens a save dialog; answering it writes the theme JSON.
+    #[test]
+    fn exporting_a_custom_theme_through_the_button() {
+        let _guard = config::use_test_config_dir();
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-export-ocean");
+        rt.frame(0.0);
+        let (kind, _opts) = rt.file_dialog().expect("Export opens a save dialog");
+        assert_eq!(kind, FileDialogKind::Save);
+        let out = std::env::temp_dir().join(format!("soul-theme-out-{}.json", std::process::id()));
+        rt.resolve_file_dialog(Some(out.clone())).unwrap();
+        rt.frame(0.0);
+        let txt = std::fs::read_to_string(&out).expect("export wrote the file");
+        assert!(txt.contains("\"id\": \"ocean\""), "wrote the theme: {txt}");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Delete asks for confirmation first, then removes the theme and its file,
+    /// falling back to the system theme when the deleted one was active.
+    #[test]
+    fn deleting_a_custom_theme_confirms_then_removes() {
+        let _guard = config::use_test_config_dir();
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        config::save_custom_theme(&spec).unwrap();
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes.push(spec);
+        st.active_theme = "ocean".to_string();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        // Clicking Delete arms the in-card confirmation (Confirm/Cancel appear).
+        click_key(&mut rt, "theme-delete-ocean");
+        rt.frame(0.0);
+        assert_eq!(rt.state.theme_delete_confirm.as_deref(), Some("ocean"));
+        assert!(
+            rt.find("theme-delete-confirm-ocean").is_some(),
+            "confirm chip shows"
+        );
+        assert!(
+            rt.find("theme-delete-cancel-ocean").is_some(),
+            "cancel chip shows"
+        );
+        // Confirming (the chip's action) deletes the theme, removes its file, and
+        // falls back to the system theme. The action is exercised directly: the
+        // Confirm/Cancel chips are adjacent and small, which `click_key` cannot
+        // target reliably (see the keyboard-shortcuts note).
+        delete_custom_theme(&mut rt.state, "ocean");
+        assert!(rt.state.custom_themes.is_empty(), "removed from state");
+        assert_eq!(rt.state.active_theme, "system", "fell back to system");
+        assert!(config::load_custom_themes().is_empty(), "file removed");
     }
 
     #[test]

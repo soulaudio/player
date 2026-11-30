@@ -196,8 +196,7 @@ pub fn builtin_specs() -> [ThemeSpec; 2] {
 }
 
 // Which theme an `active` string resolves to, given the custom list and the OS
-// dark flag. One decision point behind both `resolve_palette` (hot, no clone)
-// and `resolve_spec` (cold, for the picker/editor).
+// dark flag. The one decision point behind `resolve_palette`.
 enum Resolved<'a> {
     Day,
     Night,
@@ -226,6 +225,139 @@ pub fn resolve_palette(active: &str, customs: &[ThemeSpec], system_dark: bool) -
         Resolved::Night => night(),
         Resolved::Custom(s) => Palette::from(s),
     }
+}
+
+/// Ids reserved for the built-in selections; a custom theme cannot take one.
+pub const RESERVED_IDS: [&str; 3] = ["system", "day", "night"];
+
+/// The outcome of validating a theme spec: hard `errors` block import/save,
+/// `warnings` are advisory (low-contrast but still usable pairs).
+#[derive(Clone, Debug, Default)]
+pub struct ValidationResult {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Parse a `#rrggbb` string to 8-bit sRGB. `None` if it is not exactly that.
+pub fn parse_hex6(s: &str) -> Option<[u8; 3]> {
+    let s = s.strip_prefix('#')?;
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&s[0..2], 16).ok()?,
+        u8::from_str_radix(&s[2..4], 16).ok()?,
+        u8::from_str_radix(&s[4..6], 16).ok()?,
+    ])
+}
+
+fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    fn lin(c: u8) -> f32 {
+        let c = c as f32 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// The WCAG 2.1 contrast ratio between two `#rrggbb` colours (1.0 to 21.0).
+/// Returns 1.0 (worst) if either is unparseable, so a malformed pair never
+/// reads as passing.
+pub fn contrast(a: &str, b: &str) -> f32 {
+    match (parse_hex6(a), parse_hex6(b)) {
+        (Some(x), Some(y)) => {
+            let (la, lb) = (relative_luminance(x), relative_luminance(y));
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        _ => 1.0,
+    }
+}
+
+/// Validate a spec for import or editor-save: structure (version, id, name,
+/// 13 parseable hex colours) then WCAG contrast. Critical text/background pairs
+/// below AA (4.5) are hard errors; softer pairs below AA are warnings only.
+pub fn validate_spec(spec: &ThemeSpec) -> ValidationResult {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    if spec.version > CURRENT_THEME_VERSION {
+        errors.push(format!(
+            "theme format version {} is newer than this app supports ({CURRENT_THEME_VERSION})",
+            spec.version
+        ));
+    }
+    if RESERVED_IDS.contains(&spec.id.as_str()) {
+        errors.push(format!("id '{}' is reserved for a built-in theme", spec.id));
+    } else if spec.id.is_empty()
+        || !spec
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        errors.push("id must be lowercase letters, digits, or hyphens".into());
+    }
+    if spec.name.trim().is_empty() {
+        errors.push("name must not be empty".into());
+    }
+
+    let c = &spec.colors;
+    let tokens = [
+        ("bg", &c.bg),
+        ("fg", &c.fg),
+        ("card", &c.card),
+        ("primary", &c.primary),
+        ("accent", &c.accent),
+        ("muted", &c.muted),
+        ("border", &c.border),
+        ("text_secondary", &c.text_secondary),
+        ("online", &c.online),
+        ("warning", &c.warning),
+        ("danger", &c.danger),
+        ("format_lossless", &c.format_lossless),
+        ("format_dsd", &c.format_dsd),
+    ];
+    for (k, v) in tokens {
+        if parse_hex6(v).is_none() {
+            errors.push(format!("{k} is not a #rrggbb colour: {v:?}"));
+        }
+    }
+    // Contrast only makes sense once every colour parsed.
+    if !errors.is_empty() {
+        return ValidationResult { errors, warnings };
+    }
+
+    const AA: f32 = 4.5;
+    // Critical: text on its background must be readable, or the theme is broken.
+    // `bg/primary`: a primary button renders its label in `bg`.
+    for (label, fg, bg) in [
+        ("fg/bg", &c.fg, &c.bg),
+        ("fg/card", &c.fg, &c.card),
+        ("bg/primary", &c.bg, &c.primary),
+    ] {
+        let r = contrast(fg, bg);
+        if r < AA {
+            errors.push(format!("{label} contrast {r:.1} is below AA (4.5)"));
+        }
+    }
+    // Advisory: secondary/accent/status text, lower contrast by design.
+    for (label, fg, bg) in [
+        ("text_secondary/bg", &c.text_secondary, &c.bg),
+        ("text_secondary/card", &c.text_secondary, &c.card),
+        ("accent/bg", &c.accent, &c.bg),
+        ("online/bg", &c.online, &c.bg),
+        ("warning/bg", &c.warning, &c.bg),
+        ("danger/bg", &c.danger, &c.bg),
+    ] {
+        let r = contrast(fg, bg);
+        if r < AA {
+            warnings.push(format!("{label} contrast {r:.1} is below AA"));
+        }
+    }
+    ValidationResult { errors, warnings }
 }
 
 /// A sample custom spec for tests across this crate (starts from a built-in,
@@ -266,6 +398,70 @@ mod tests {
         assert_eq!(back.id, "night");
         assert!(back.dark);
         assert_eq!(back.colors.format_dsd, "#c678dd");
+    }
+
+    #[test]
+    fn contrast_known_ratios() {
+        // Black on white is the maximum 21:1; a colour on itself is 1:1.
+        assert!((contrast("#000000", "#ffffff") - 21.0).abs() < 0.1);
+        assert!((contrast("#777777", "#777777") - 1.0).abs() < 0.01);
+        // Order independent.
+        assert!((contrast("#ffffff", "#000000") - 21.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn builtin_palettes_pass_validation() {
+        // Built-ins use reserved ids, so validate a non-reserved copy: this
+        // asserts the Day/Night colours themselves are WCAG-clean (a user can
+        // duplicate them without a contrast error).
+        for mut spec in builtin_specs() {
+            spec.id = format!("copy-{}", spec.id);
+            let r = validate_spec(&spec);
+            assert!(
+                r.errors.is_empty(),
+                "{} has errors: {:?}",
+                spec.id,
+                r.errors
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_hex_reserved_id_and_low_contrast() {
+        // Bad hex.
+        let mut bad = test_spec("x", "X", true);
+        bad.colors.fg = "nothex".into();
+        assert!(validate_spec(&bad).errors.iter().any(|e| e.contains("fg")));
+
+        // Reserved id.
+        let reserved = test_spec("night", "Mine", true);
+        assert!(
+            validate_spec(&reserved)
+                .errors
+                .iter()
+                .any(|e| e.contains("reserved"))
+        );
+
+        // Unreadable fg on bg: a critical-pair hard error.
+        let mut low = test_spec("y", "Y", true);
+        low.colors.bg = "#111111".into();
+        low.colors.fg = "#131313".into();
+        assert!(
+            validate_spec(&low)
+                .errors
+                .iter()
+                .any(|e| e.contains("fg/bg"))
+        );
+    }
+
+    #[test]
+    fn validate_warns_but_accepts_low_accent_contrast() {
+        let mut s = test_spec("z", "Z", true);
+        // Accent nearly matching bg: a warning, not an error.
+        s.colors.accent = s.colors.bg.clone();
+        let r = validate_spec(&s);
+        assert!(r.errors.is_empty(), "accent contrast should not block");
+        assert!(r.warnings.iter().any(|w| w.contains("accent/bg")));
     }
 
     #[test]

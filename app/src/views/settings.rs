@@ -1390,8 +1390,130 @@ fn theme_card(id: &str, name: String, preview: El, active: bool, p: &Palette) ->
         .on_press(move |s: &mut State| set_active_theme(s, id.clone()))
 }
 
+/// A small text-chip button that mutates state (the card actions below are not
+/// `Tx`-based, unlike import/export which open a file dialog).
+fn theme_chip(key: String, label: String, p: &Palette, on: impl Fn(&mut State) + 'static) -> El {
+    text(label)
+        .font(type_::LABEL)
+        .px(space::SNUG)
+        .py(space::XXS)
+        .radius(radius::SM)
+        .key(key)
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .fill(p.muted)
+        .color(p.text_secondary)
+        .on_press(move |st: &mut State| on(st))
+}
+
+/// A custom theme: the selectable card, with Export and Delete (or a delete
+/// confirmation) beneath it. The actions sit outside the clickable card so they
+/// do not fight its select-on-press.
+fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> El {
+    let pal = Palette::from(spec);
+    let card = theme_card(
+        &spec.id,
+        spec.name.clone(),
+        theme_swatches(&pal),
+        s.active_theme == spec.id,
+        p,
+    );
+    let confirming = s.theme_delete_confirm.as_deref() == Some(spec.id.as_str());
+    let actions = if confirming {
+        let id = spec.id.clone();
+        row()
+            .gap(space::XXS)
+            .child(theme_chip(
+                format!("theme-delete-confirm-{}", spec.id),
+                t!("settings.themeDeleteConfirm").to_string(),
+                p,
+                move |st| crate::delete_custom_theme(st, &id),
+            ))
+            .child(theme_chip(
+                format!("theme-delete-cancel-{}", spec.id),
+                t!("settings.cancel").to_string(),
+                p,
+                crate::cancel_delete_theme,
+            ))
+    } else {
+        let spec_for_export = spec.clone();
+        let export = chip_btn_tx(
+            format!("theme-export-{}", spec.id),
+            t!("settings.themeExport").to_string(),
+            p,
+            move |_s, tx| {
+                let spec = spec_for_export.clone();
+                let file_name = format!("{}.json", spec.id);
+                tx.save_file(
+                    FileDialogOptions {
+                        title: t!("settings.themeExport").to_string(),
+                        file_name: Some(file_name),
+                        ..Default::default()
+                    }
+                    .filter("Theme (*.json)", &["json"]),
+                    move |_s: &mut State, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            crate::export_theme_file(&spec, &path);
+                        }
+                    },
+                );
+            },
+        );
+        let id = spec.id.clone();
+        row().gap(space::XXS).child(export).child(theme_chip(
+            format!("theme-delete-{}", spec.id),
+            t!("settings.themeDelete").to_string(),
+            p,
+            move |st| crate::ask_delete_theme(st, id.clone()),
+        ))
+    };
+    col().gap(space::XXS).child(card).child(actions)
+}
+
+/// The theme-import button: opens a file picker, then validates and applies the
+/// chosen JSON theme (surfacing any error or warning in the banner below).
+fn theme_import_button(p: &Palette) -> El {
+    chip_btn_tx(
+        "theme-import".into(),
+        t!("settings.themeImport").to_string(),
+        p,
+        move |_s, tx| {
+            tx.open_file(
+                FileDialogOptions {
+                    title: t!("settings.themeImport").to_string(),
+                    ..Default::default()
+                }
+                .filter("Theme (*.json)", &["json"]),
+                move |s: &mut State, result, _tx| {
+                    if let Ok(Some(path)) = result {
+                        crate::import_theme_file(s, &path);
+                    }
+                },
+            );
+        },
+    )
+}
+
+/// The import outcome banner: errors in danger, warnings in the warning hue.
+fn theme_feedback_banner(s: &State, p: &Palette) -> Option<El> {
+    let fb = s.theme_feedback.as_ref()?;
+    if fb.errors.is_empty() && fb.warnings.is_empty() {
+        return None;
+    }
+    let mut col = col().key("theme-feedback").gap(space::XXS);
+    for e in &fb.errors {
+        col = col.child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap());
+    }
+    for w in &fb.warnings {
+        col = col.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
+    }
+    Some(col)
+}
+
 /// The Appearance theme picker: System (follows the OS), the built-in Day and
-/// Night, then any custom themes. Selecting one applies it live.
+/// Night, then any custom themes, plus an Import button. Selecting one applies
+/// it live; a custom theme can be exported or deleted.
 fn theme_grid(s: &State, p: &Palette) -> El {
     let day = crate::theme::day();
     let night = crate::theme::night();
@@ -1426,16 +1548,16 @@ fn theme_grid(s: &State, p: &Palette) -> El {
         ));
     }
     for spec in &s.custom_themes {
-        let pal = Palette::from(spec);
-        grid = grid.child(theme_card(
-            &spec.id,
-            spec.name.clone(),
-            theme_swatches(&pal),
-            s.active_theme == spec.id,
-            p,
-        ));
+        grid = grid.child(custom_theme_card(spec, s, p));
     }
-    grid
+    let mut out = col()
+        .gap(space::SM)
+        .child(grid)
+        .child(row().child(theme_import_button(p)));
+    if let Some(banner) = theme_feedback_banner(s, p) {
+        out = out.child(banner);
+    }
+    out
 }
 
 /// One album-year source choice; the active source is filled with the primary

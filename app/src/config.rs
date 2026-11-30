@@ -693,6 +693,53 @@ pub fn save_active_theme(id: &str) {
     save(&cfg);
 }
 
+/// `<config>/soul-player/themes`: one JSON file per custom theme.
+pub fn themes_dir() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("themes"))
+}
+
+/// Every valid custom theme on disk, sorted by name. A file that fails to parse
+/// or validate is skipped with a warning, never fatal.
+pub fn load_custom_themes() -> Vec<crate::theme::ThemeSpec> {
+    let Some(dir) = themes_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let parsed = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<crate::theme::ThemeSpec>(&t).ok());
+        match parsed {
+            Some(spec) if crate::theme::validate_spec(&spec).errors.is_empty() => out.push(spec),
+            _ => tracing::warn!(path = %path.display(), "skipping invalid theme file"),
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Write a custom theme to `themes/<id>.json` (pretty-printed).
+pub fn save_custom_theme(spec: &crate::theme::ThemeSpec) -> std::io::Result<()> {
+    let dir = themes_dir().ok_or_else(|| std::io::Error::other("no config dir"))?;
+    std::fs::create_dir_all(&dir)?;
+    let json = serde_json::to_string_pretty(spec).map_err(std::io::Error::other)?;
+    atomic_write(&dir.join(format!("{}.json", spec.id)), json)
+}
+
+/// Remove a custom theme's file. A missing file is not an error.
+pub fn delete_custom_theme(id: &str) {
+    if let Some(dir) = themes_dir() {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    }
+}
+
 /// The saved album-year source (which date the UI shows/sorts by). Default Original.
 pub fn load_album_year() -> AlbumYearSource {
     load().album_year_source
@@ -1507,6 +1554,35 @@ mod tests {
     fn active_theme_round_trips() {
         save_active_theme("midnight-ocean");
         assert_eq!(load_active_theme(), "midnight-ocean");
+    }
+
+    #[test]
+    fn custom_themes_round_trip_on_disk() {
+        assert!(load_custom_themes().is_empty(), "starts empty");
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        save_custom_theme(&spec).unwrap();
+        let loaded = load_custom_themes();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "ocean");
+        assert_eq!(loaded[0].name, "Ocean");
+        delete_custom_theme("ocean");
+        assert!(load_custom_themes().is_empty(), "deleted");
+    }
+
+    #[test]
+    fn load_skips_an_invalid_theme_file() {
+        let dir = themes_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{ not valid theme }").unwrap();
+        let good = crate::theme::test_spec("good", "Good", false);
+        save_custom_theme(&good).unwrap();
+        let loaded = load_custom_themes();
+        assert_eq!(
+            loaded.len(),
+            1,
+            "the broken file is skipped, the good one loads"
+        );
+        assert_eq!(loaded[0].id, "good");
     }
 
     /// When the atomic rename fails (on Windows a scanner or a second instance

@@ -11,6 +11,8 @@ use soul_player_host::{Command, PlayerHandle};
 use crate::State;
 
 // Menu item ids (stable; returned in `TrayEvent::Menu`).
+/// A disabled header showing the now-playing title; never acted on.
+const HEADER: &str = "tray-now-playing";
 const PLAY_PAUSE: &str = "tray-play-pause";
 const NEXT: &str = "tray-next";
 const PREV: &str = "tray-prev";
@@ -54,10 +56,20 @@ fn icon(dark: bool) -> Option<TrayIcon> {
     Some(TrayIcon::rgba(w, h, img.into_raw()))
 }
 
-/// The tray menu: transport controls, then show / quit.
-fn menu() -> Vec<TrayItem> {
+/// The tray menu: a disabled now-playing header, then transport controls (the Play/Pause
+/// label tracks the state), then show / quit. Pure so it is unit-testable; the live menu
+/// is refreshed via [`refresh`] when the track or play state changes.
+pub(crate) fn menu_items(now_playing: Option<&str>, playing: bool) -> Vec<TrayItem> {
+    let header = now_playing.map_or_else(|| t!("tray.nothingPlaying").to_string(), str::to_string);
+    let play_pause = if playing {
+        t!("tray.pause")
+    } else {
+        t!("tray.play")
+    };
     vec![
-        TrayItem::action(PLAY_PAUSE, t!("tray.playPause").to_string()),
+        TrayItem::action(HEADER, header).enabled(false),
+        TrayItem::Separator,
+        TrayItem::action(PLAY_PAUSE, play_pause.to_string()),
         TrayItem::action(NEXT, t!("tray.next").to_string()),
         TrayItem::action(PREV, t!("tray.prev").to_string()),
         TrayItem::Separator,
@@ -67,13 +79,20 @@ fn menu() -> Vec<TrayItem> {
     ]
 }
 
+/// Refresh the live tray menu (the now-playing header + the Play/Pause label) when the
+/// track or play state changes. Cheap and idempotent; call it whenever now-playing moves.
+pub(crate) fn refresh(tray: &Tray, now_playing: Option<&str>, playing: bool) {
+    tray.set_menu(menu_items(now_playing, playing));
+}
+
 /// Create the tray icon and wire its events. The returned [`Tray`] must stay alive
 /// for the app's lifetime (dropping it removes the icon), so the caller leaks it.
-/// `None` where the platform has no tray / creation failed.
+/// `None` where the platform has no tray / creation failed. The menu starts idle and is
+/// kept current by [`refresh`].
 pub(crate) fn create(host: PlayerHandle, ah: AppHandle<State>, dark: bool) -> Option<Tray> {
     let spec = TraySpec::new("soul-player", "Soul Player", icon(dark)?)
         .tooltip("Soul Player")
-        .menu(menu());
+        .menu(menu_items(None, false));
     match Tray::new(spec, move |event| handle(&host, &ah, event)) {
         Ok(tray) => {
             tracing::info!("system tray active");
@@ -121,5 +140,43 @@ mod tests {
         assert_eq!(menu_action(SHOW), Some(TrayAction::Show));
         assert_eq!(menu_action(QUIT), Some(TrayAction::Quit));
         assert_eq!(menu_action("nope"), None);
+        // The header is a label, not an action.
+        assert_eq!(menu_action(HEADER), None);
+    }
+
+    /// Find a menu item's label by id (ignoring separators / future variants).
+    fn label_of<'a>(items: &'a [TrayItem], want: &str) -> Option<&'a str> {
+        items.iter().find_map(|it| match it {
+            TrayItem::Action { id, label, .. } if id == want => Some(label.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn menu_items_header_and_play_pause_reflect_state() {
+        // Idle: the header reads "Nothing playing" (and is disabled), Play/Pause reads "Play".
+        let idle = menu_items(None, false);
+        match &idle[0] {
+            TrayItem::Action { id, enabled, .. } => {
+                assert_eq!(id, HEADER);
+                assert!(!enabled, "the now-playing header is a disabled label");
+            }
+            _ => panic!("the first item is the now-playing header"),
+        }
+        assert_eq!(label_of(&idle, HEADER), Some(t!("tray.nothingPlaying").as_ref()));
+        assert_eq!(
+            label_of(&idle, PLAY_PAUSE),
+            Some(t!("tray.play").as_ref()),
+            "paused shows Play"
+        );
+
+        // Playing a track: the header is the title, Play/Pause reads "Pause".
+        let live = menu_items(Some("Aria"), true);
+        assert_eq!(label_of(&live, HEADER), Some("Aria"));
+        assert_eq!(
+            label_of(&live, PLAY_PAUSE),
+            Some(t!("tray.pause").as_ref()),
+            "playing shows Pause"
+        );
     }
 }

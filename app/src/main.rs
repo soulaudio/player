@@ -959,6 +959,13 @@ struct State {
     media_last_playing: bool,
     media_last_stopped: bool,
     media_last_push: Option<std::time::Instant>,
+    /// Last now-playing id / play-state reflected in the system-tray menu (its header +
+    /// Play/Pause label), so a tray refresh only rebuilds the native menu on a real change.
+    /// No tray on macOS, so these do not exist there (the refresh is `cfg`-gated to match).
+    #[cfg(not(target_os = "macos"))]
+    tray_last_id: Option<u32>,
+    #[cfg(not(target_os = "macos"))]
+    tray_last_playing: bool,
     /// Whether the window currently has OS focus (`App::on_focus`). Gates
     /// now-playing toasts: foreground users already see the UI. Starts `true`.
     focused: bool,
@@ -1239,6 +1246,10 @@ impl State {
             media_last_playing: false,
             media_last_stopped: true,
             media_last_push: None,
+            #[cfg(not(target_os = "macos"))]
+            tray_last_id: None,
+            #[cfg(not(target_os = "macos"))]
+            tray_last_playing: false,
             focused: true,
             notify_last_id: None,
             art: ArtCache::new(),
@@ -4482,6 +4493,44 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
     )
 }
 
+/// The one-time "still running in the tray" hint banner, shown the first time the window
+/// is reopened after it hid to the tray (`tray_hint_pending`), then dismissed for good. It
+/// reassures the user that closing the window kept Soul Player playing, and points at the
+/// setting to turn it off. Mirrors [`playback_notice_banner`] (top-of-content, ✕ to close).
+fn tray_hint_banner(s: &State, p: &theme::Palette) -> Option<El> {
+    use crate::ui::{radius, space};
+    if !s.tray_hint_pending {
+        return None;
+    }
+    let dismiss = el()
+        .key("tray-hint-dismiss")
+        .role("button")
+        .label(t!("playback.dismiss").to_string())
+        .focusable(true)
+        .padding(space::XS)
+        .radius(radius::SM)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(dismiss_tray_hint)
+        .child(rune::text("\u{2715}".to_string()).color(p.text_secondary));
+    Some(
+        row()
+            .key("tray-hint")
+            .w_full()
+            .gap(space::SM)
+            .padding(space::MD)
+            .fill(p.card)
+            .border(1.0, p.border)
+            .child(
+                rune::text(t!("tray.stillRunning").to_string())
+                    .key("tray-hint-text")
+                    .color(p.text_secondary)
+                    .wrap()
+                    .grow(1.0),
+            )
+            .child(dismiss),
+    )
+}
+
 fn content_pane(
     s: &State,
     p: &theme::Palette,
@@ -4533,6 +4582,11 @@ fn content_pane(
     // A standing "couldn't play that track" banner sits above whatever page is showing, so the
     // reason a play attempt produced silence is visible everywhere, not buried in one page.
     if let Some(banner) = playback_notice_banner(s, p) {
+        content = content.child(banner);
+    }
+    // The one-time "it kept running in the tray" hint, shown on the first reopen after a
+    // hide-to-tray, likewise standing above the page.
+    if let Some(banner) = tray_hint_banner(s, p) {
         content = content.child(banner);
     }
     content.child(inner)
@@ -5133,6 +5187,25 @@ fn feed_media_session(s: &mut State) {
             let title = track.title.clone().unwrap_or_default();
             let artist = track.artist.clone().unwrap_or_default();
             notify::now_playing(s.focused, &title, &artist);
+        }
+    }
+
+    // Keep the tray menu's now-playing header + Play/Pause label current, gated on an actual
+    // (track, playing) change so the native menu is not rebuilt every tick. A no-op where
+    // there is no tray (macOS, or creation failed). Done before the media-session gate below
+    // so it tracks playback even if the OS session never came up.
+    #[cfg(not(target_os = "macos"))]
+    if s.now_playing_id != s.tray_last_id || s.playing != s.tray_last_playing {
+        s.tray_last_id = s.now_playing_id;
+        s.tray_last_playing = s.playing;
+        let title = s
+            .now_playing_id
+            .and_then(|id| s.track(id))
+            .and_then(|t| t.title.clone());
+        if let Ok(guard) = TRAY.lock()
+            && let Some(tray) = guard.as_ref()
+        {
+            systray::refresh(tray, title.as_deref(), s.playing);
         }
     }
 
@@ -8418,6 +8491,49 @@ mod tests {
         dismiss_tray_hint(&mut s);
         note_first_hide_to_tray(&mut s);
         assert!(!s.tray_hint_pending, "the hint shows at most once, ever");
+    }
+
+    /// The hint banner renders through the real `view` when pending, and its ✕ clears it,
+    /// end to end (so reopening the window after a hide shows the reassurance, once).
+    #[test]
+    fn the_tray_hint_banner_renders_and_dismisses() {
+        let _g = config::use_test_config_dir();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = populated_state();
+        s.tray_hint_pending = true;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.find("tray-hint").is_some(), "the hint banner shows while pending");
+        click_key(&mut rt, "tray-hint-dismiss");
+        rt.frame(0.0);
+        assert!(!rt.state.tray_hint_pending, "the ✕ clears the pending hint");
+        assert!(rt.find("tray-hint").is_none(), "and the banner is gone");
+    }
+
+    /// The Behavior settings toggle flips + persists the minimize-to-tray preference,
+    /// driven end to end through the real Settings view.
+    #[test]
+    fn the_behavior_toggle_flips_minimize_to_tray() {
+        let _g = config::use_test_config_dir();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = populated_state();
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Appearance;
+        assert!(!s.minimize_to_tray, "off by default");
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        click_key(&mut rt, "minimize-to-tray-toggle");
+        rt.frame(0.0);
+        assert!(rt.state.minimize_to_tray, "clicking the toggle turns it on");
+        assert!(config::load_minimize_to_tray(), "and persists");
     }
 
     /// Full heart -> dialogue -> toggle membership flow, driven end-to-end

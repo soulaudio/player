@@ -1543,6 +1543,13 @@ settings.themeNewName:
   zh: '我的主题'
   cs: 'Můj motiv'
   ja: 'マイテーマ'
+settings.themeCopyName:
+  en: '%{name} copy'
+  de: '%{name} Kopie'
+  es: '%{name} copia'
+  zh: '%{name} 副本'
+  cs: '%{name} kopie'
+  ja: '%{name} のコピー'
 settings.themeName:
   en: 'Name'
   de: 'Name'

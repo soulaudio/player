@@ -2201,6 +2201,25 @@ pub(crate) fn open_theme_editor_new(s: &mut State, system_dark: bool) {
     s.theme_feedback = None;
 }
 
+/// Fork a theme (built-in or custom) into a new, editable custom theme seeded
+/// from its colours. This is how a built-in is "edited": you cannot change the
+/// built-in itself, so Edit on it opens a copy.
+pub(crate) fn open_theme_editor_fork(s: &mut State, source_id: &str, system_dark: bool) {
+    s.theme_delete_confirm = None;
+    let mut draft = theme::resolve_spec(source_id, &s.custom_themes, system_dark);
+    let base = draft.name.clone();
+    draft.author = None;
+    draft.id = String::new();
+    draft.name = t!("settings.themeCopyName", name => base).to_string();
+    s.theme_name_buf = rune::TextEdit::new(&draft.name);
+    s.theme_editor = Some(ThemeEditState {
+        draft,
+        editing_existing: None,
+    });
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+}
+
 /// Open the editor on an existing custom theme.
 pub(crate) fn open_theme_editor_edit(s: &mut State, id: &str) {
     s.theme_delete_confirm = None;
@@ -18095,6 +18114,50 @@ mod tests {
         assert_eq!(s.active_theme, "spruce");
         let p = current_palette(&s, false);
         assert_eq!(p.bg, crate::theme::resolve_palette("spruce", &[], false).bg);
+    }
+
+    /// Editing a built-in forks it into a NEW custom seeded from its colours
+    /// (built-ins cannot be changed in place), which then saves as a custom.
+    #[test]
+    fn editing_a_builtin_forks_it_to_a_new_custom() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_fork(&mut s, "spruce", false);
+        let ed = s.theme_editor.as_ref().expect("editor open");
+        assert!(ed.editing_existing.is_none(), "a fork is a new theme");
+        let spruce_bg = crate::theme::resolve_spec("spruce", &[], false).colors.bg;
+        assert_eq!(ed.draft.colors.bg, spruce_bg, "seeded from Spruce");
+        assert!(!s.theme_name_buf.text.is_empty(), "has a copy name");
+        save_theme_editor(&mut s);
+        assert!(
+            s.custom_themes.iter().any(|t| t.colors.bg == spruce_bg),
+            "the fork saved as a custom theme"
+        );
+    }
+
+    /// Every concrete theme card (built-in and custom) offers Edit + Export;
+    /// only customs offer Delete; System (a meta-selection) offers none.
+    #[test]
+    fn builtin_cards_offer_edit_and_export() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        let mut rt = Runtime::new(st, view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("theme-edit-day").is_some(), "Day has Edit");
+        assert!(rt.find("theme-export-night").is_some(), "Night has Export");
+        assert!(rt.find("theme-edit-spruce").is_some(), "Spruce has Edit");
+        assert!(rt.find("theme-edit-ocean").is_some(), "custom has Edit");
+        assert!(rt.find("theme-delete-ocean").is_some(), "custom has Delete");
+        assert!(rt.find("theme-edit-system").is_none(), "System has no Edit");
+        assert!(
+            rt.find("theme-delete-day").is_none(),
+            "a built-in has no Delete"
+        );
     }
 
     /// End-to-end: the New theme button opens the editor modal with its controls.

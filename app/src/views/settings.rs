@@ -1498,16 +1498,56 @@ fn token_label(i: usize) -> String {
 /// A custom theme: the selectable card, with Export and Delete (or a delete
 /// confirmation) beneath it. The actions sit outside the clickable card so they
 /// do not fight its select-on-press.
-fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> El {
+/// The per-theme Export chip: writes the spec's JSON to a chosen file.
+fn theme_export_chip(spec: &crate::theme::ThemeSpec, p: &Palette) -> El {
+    let spec_for_export = spec.clone();
+    theme_icon_chip_tx(
+        format!("theme-export-{}", spec.id),
+        &icons::DOWNLOAD,
+        t!("settings.themeExport").to_string(),
+        p,
+        move |_s, tx| {
+            let spec = spec_for_export.clone();
+            let file_name = format!("{}.json", spec.id);
+            tx.save_file(
+                FileDialogOptions {
+                    title: t!("settings.themeExport").to_string(),
+                    file_name: Some(file_name),
+                    ..Default::default()
+                }
+                .filter("Theme (*.json)", &["json"]),
+                move |_s: &mut State, result, _tx| {
+                    if let Ok(Some(path)) = result {
+                        crate::export_theme_file(&spec, &path);
+                    }
+                },
+            );
+        },
+    )
+}
+
+/// A selectable theme card with its actions beneath it. Every concrete theme
+/// (built-in or custom) can be edited and exported; a built-in's Edit forks it
+/// into a new custom (it can't be changed in place). Only a custom can be
+/// deleted. The actions sit outside the clickable card so they don't fight its
+/// select-on-press. `system_dark` seeds a built-in fork's resolved colours.
+fn theme_card_with_actions(
+    spec: &crate::theme::ThemeSpec,
+    display_name: String,
+    is_custom: bool,
+    s: &State,
+    p: &Palette,
+    system_dark: bool,
+) -> El {
     let pal = Palette::from(spec);
     let card = theme_card(
         &spec.id,
-        spec.name.clone(),
+        display_name,
         theme_swatches(&pal),
         s.active_theme == spec.id,
         p,
     );
-    let confirming = s.theme_delete_confirm.as_deref() == Some(spec.id.as_str());
+    let confirming = is_custom && s.theme_delete_confirm.as_deref() == Some(spec.id.as_str());
     let actions = if confirming {
         let id = spec.id.clone();
         row()
@@ -1525,50 +1565,37 @@ fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> 
                 crate::cancel_delete_theme,
             ))
     } else {
-        let spec_for_export = spec.clone();
-        let export = theme_icon_chip_tx(
-            format!("theme-export-{}", spec.id),
-            &icons::DOWNLOAD,
-            t!("settings.themeExport").to_string(),
+        let edit_id = spec.id.clone();
+        // A custom edits in place; a built-in forks into a new custom.
+        let edit = theme_icon_chip(
+            format!("theme-edit-{}", spec.id),
+            &icons::PENCIL,
+            t!("settings.themeEdit").to_string(),
             p,
-            move |_s, tx| {
-                let spec = spec_for_export.clone();
-                let file_name = format!("{}.json", spec.id);
-                tx.save_file(
-                    FileDialogOptions {
-                        title: t!("settings.themeExport").to_string(),
-                        file_name: Some(file_name),
-                        ..Default::default()
-                    }
-                    .filter("Theme (*.json)", &["json"]),
-                    move |_s: &mut State, result, _tx| {
-                        if let Ok(Some(path)) = result {
-                            crate::export_theme_file(&spec, &path);
-                        }
-                    },
-                );
+            move |st| {
+                if is_custom {
+                    crate::open_theme_editor_edit(st, &edit_id);
+                } else {
+                    crate::open_theme_editor_fork(st, &edit_id, system_dark);
+                }
             },
         );
-        let edit_id = spec.id.clone();
-        let del_id = spec.id.clone();
-        row()
+        let mut r = row()
             .gap(space::XXS)
             .flex_wrap()
-            .child(theme_icon_chip(
-                format!("theme-edit-{}", spec.id),
-                &icons::PENCIL,
-                t!("settings.themeEdit").to_string(),
-                p,
-                move |st| crate::open_theme_editor_edit(st, &edit_id),
-            ))
-            .child(export)
-            .child(theme_icon_chip(
+            .child(edit)
+            .child(theme_export_chip(spec, p));
+        if is_custom {
+            let del_id = spec.id.clone();
+            r = r.child(theme_icon_chip(
                 format!("theme-delete-{}", spec.id),
                 &icons::TRASH,
                 t!("settings.themeDelete").to_string(),
                 p,
                 move |st| crate::ask_delete_theme(st, del_id.clone()),
-            ))
+            ));
+        }
+        r
     };
     col().gap(space::XXS).child(card).child(actions)
 }
@@ -1636,23 +1663,30 @@ fn theme_grid(s: &State, p: &Palette, system_dark: bool) -> El {
         p,
     ));
     for spec in crate::theme::builtin_specs() {
-        let pal = Palette::from(&spec);
         let name = match spec.id.as_str() {
             "day" => t!("settings.themeDay").to_string(),
             "night" => t!("settings.themeNight").to_string(),
             "spruce" => t!("settings.themeSpruce").to_string(),
             _ => spec.name.clone(),
         };
-        grid = grid.child(theme_card(
-            &spec.id,
+        grid = grid.child(theme_card_with_actions(
+            &spec,
             name,
-            theme_swatches(&pal),
-            s.active_theme == spec.id,
+            false,
+            s,
             p,
+            system_dark,
         ));
     }
     for spec in &s.custom_themes {
-        grid = grid.child(custom_theme_card(spec, s, p));
+        grid = grid.child(theme_card_with_actions(
+            spec,
+            spec.name.clone(),
+            true,
+            s,
+            p,
+            system_dark,
+        ));
     }
     let new_button = theme_icon_btn_tx(
         "theme-new".into(),
@@ -1785,6 +1819,65 @@ fn editor_section_label(text_s: String, p: &Palette) -> El {
     text(text_s).font(type_::LABEL).color(p.text_secondary)
 }
 
+/// The editor's name field: a label over a full-width, comfortably padded text
+/// input (a dedicated field rather than the thinner remote-connect one).
+fn theme_name_field(s: &State, p: &Palette) -> El {
+    col()
+        .gap(space::XS)
+        .child(
+            text(t!("settings.themeName").to_string())
+                .font(type_::LABEL)
+                .color(p.text_secondary),
+        )
+        .child(
+            text_input(&s.theme_name_buf, type_::BODY)
+                .key("theme-editor-name")
+                .label(t!("settings.themeName").to_string())
+                .single_line()
+                .w_full()
+                .px(space::SM)
+                .py(space::SM)
+                .radius(radius::SM)
+                .fill(p.muted)
+                .color(p.fg)
+                .border(1.0, p.border)
+                .on_edit(|st: &mut State| &mut st.theme_name_buf),
+        )
+}
+
+/// The editor's Dark-theme control: a labelled row with a compact On/Off toggle
+/// (matching the Loudness-columns toggle), not a full-width filled bar.
+fn theme_dark_toggle_row(on: bool, p: &Palette) -> El {
+    row()
+        .center_y()
+        .gap(space::SM)
+        .child(
+            text(t!("settings.themeDarkToggle").to_string())
+                .font(type_::ITEM)
+                .color(p.fg)
+                .grow(1.0),
+        )
+        .child(
+            el().key("theme-editor-dark")
+                .role("button")
+                .label(t!("settings.themeDarkToggle").to_string())
+                .focusable(true)
+                .padding(space::SM)
+                .radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .fill(if on { p.primary } else { p.muted })
+                .child(
+                    text(if on {
+                        t!("settings.on").to_string()
+                    } else {
+                        t!("settings.off").to_string()
+                    })
+                    .color(if on { p.bg } else { p.fg }),
+                )
+                .on_press(crate::theme_editor_toggle_dark),
+        )
+}
+
 /// The theme editor modal: an Identity section (name + dark), a responsive grid
 /// of the 13 colour tokens, a live preview, a validation summary (including a
 /// duplicate-name error), and Cancel / Save. `None` when closed. Width follows
@@ -1805,21 +1898,9 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
 
     // Identity: name + dark toggle.
     let identity = col()
-        .gap(space::SM)
-        .child(remote_field(
-            "theme-editor-name",
-            t!("settings.themeName").to_string(),
-            &s.theme_name_buf,
-            |s: &mut State| &mut s.theme_name_buf,
-            p,
-        ))
-        .child(organize_button(
-            "theme-editor-dark",
-            t!("settings.themeDarkToggle").to_string(),
-            draft.dark,
-            p,
-            crate::theme_editor_toggle_dark,
-        ));
+        .gap(space::MD)
+        .child(theme_name_field(s, p))
+        .child(theme_dark_toggle_row(draft.dark, p));
 
     // Colours: a flex-wrapped grid of token rows (3 columns when wide, 1 narrow).
     let mut grid = row().gap(space::SM).flex_wrap();

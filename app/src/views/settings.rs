@@ -1464,18 +1464,22 @@ fn device_button(
     p: &Palette,
 ) -> El {
     let fg = if active { p.bg } else { p.fg };
+    // `min_w(0)` + `truncate` so a long device name (e.g. "Speakers (Realtek(R)
+    // Audio)") shortens with an ellipsis instead of spilling outside the card.
     let mut body = col()
         .gap(space::XS)
         .grow(1.0)
-        .child(text(label.clone()).color(fg));
+        .min_w(0.0)
+        .child(text(label.clone()).color(fg).truncate());
     let mut a11y = label;
     if let Some(c) = caption {
         a11y = format!("{a11y}, {c}");
-        body = body.child(text(c).font(type_::CAPTION).color(if active {
-            p.bg
-        } else {
-            p.text_secondary
-        }));
+        body = body.child(
+            text(c)
+                .font(type_::CAPTION)
+                .color(if active { p.bg } else { p.text_secondary })
+                .truncate(),
+        );
     }
     el().key(key.to_string())
         .role("button")
@@ -2459,7 +2463,9 @@ fn exclusive_card(s: &State, p: &Palette) -> El {
         StatusKind::Neutral => (p.primary, p.muted, p.text_secondary),
         StatusKind::Attention => (p.accent, p.accent.alpha(0.16), p.accent),
     };
-    let indent = 8.0 + space::SM + 18.0 + space::SM;
+    // The status box and strict toggle sit at the card's full width below the header
+    // (no indent under the icon), so a long status keeps its room on a narrow card.
+    let indent = space::NONE;
     let mut el = card("sp-stage-exclusive", p)
         .child(stage_header(
             dot,
@@ -2634,17 +2640,18 @@ fn readout_card(
     card(key, p)
         .child(stage_header(dot, glyph, title, None, None, false, p))
         .child(
-            // Indent the value under the dot+icon so it lines up with the title.
+            // The value sits on its own line below the header at the card's full
+            // width (no indent under the icon), so a long readout keeps its room on
+            // a narrow card.
             row()
                 .w_full()
-                .pl(8.0 + space::SM + 18.0 + space::SM)
-                .child(text(value).font(type_::BODY).color(p.fg).grow(1.0).wrap()),
+                .child(text(value).font(type_::BODY).color(p.fg).grow(1.0).min_w(0.0).wrap()),
         )
 }
 
 /// The Settings → Audio page, laid out as the signal-path pipeline: a stage card
 /// per step, connected by flow arrows, from the source to the output device.
-fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>) -> El {
+fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> El {
     use crate::views::signal_path::{decode_value, resample_value, source_value};
     let nothing = || t!("player.nothingPlaying").to_string();
     let source_v = s
@@ -2685,7 +2692,7 @@ fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>) -> El {
             p,
         ))
         .child(pipeline_arrow(p))
-        .child(eq_card(s, p, cx))
+        .child(eq_card(s, p, cx, mobile))
         .child(pipeline_arrow(p))
         .child(output_card(s, p))
         .child(pipeline_arrow(p))
@@ -2918,7 +2925,7 @@ fn profile_bar(s: &State, p: &Palette) -> El {
 /// the only kind today), each flowing into the next, plus an "+ Add DSP" control.
 /// There is no master toggle, every unit card owns its own enable. The stage dot
 /// goes accent when ANY enabled unit is actively shaping the signal.
-fn eq_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
+fn eq_card(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> El {
     let shaping = (0..s.dsp_units.len()).any(|i| {
         unit_enabled(s, i)
             && (unit_preamp(s, i).abs() > 0.05 || unit_bands(s, i).iter().any(|b| b.affects()))
@@ -2954,7 +2961,7 @@ fn eq_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
         if line_slot == Some(i) {
             card = card.child(drop_line(p));
         }
-        card = card.child(dsp_card(i, s, p, cx));
+        card = card.child(dsp_card(i, s, p, cx, mobile));
     }
     if line_slot == Some(s.dsp_units.len()) {
         card = card.child(drop_line(p));
@@ -2999,7 +3006,7 @@ fn expand_chevron(
 /// header, reorder grip · expand chevron · type label · enable · remove, and,
 /// when expanded, the unit's body (preamp + response graph + band table). The body
 /// dims when the unit is disabled.
-fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
+fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> El {
     let enabled = unit_enabled(s, i);
     let expanded = s.dsp_expanded.get(i).copied().unwrap_or(false);
     let dragged = s.dsp_drag.map(|(from, _)| from) == Some(i);
@@ -3199,7 +3206,7 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
             .gap(space::MD)
             .child(preamp_row)
             .child(crate::views::eq_graph::eq_graph(i, s, p, cx))
-            .child(eq_band_editor(i, s, p));
+            .child(eq_band_editor(i, s, p, mobile));
         let body = if enabled {
             body
         } else {
@@ -3332,7 +3339,7 @@ fn chip_btn_tx(
 /// Add buttons, then a row per band to retype / nudge gain & Q / bypass / remove
 /// it. The table shows directly (the card's own expand is the one level of
 /// collapse, there is no inner "Bands" toggle).
-fn eq_band_editor(unit: usize, s: &State, p: &Palette) -> El {
+fn eq_band_editor(unit: usize, s: &State, p: &Palette, mobile: bool) -> El {
     let n = unit_bands(s, unit).len();
     let bands_open = s.eq_bands_expanded.get(unit).copied().unwrap_or(true);
     let count = row()
@@ -3419,7 +3426,7 @@ fn eq_band_editor(unit: usize, s: &State, p: &Palette) -> El {
     if bands_open {
         let mut list = col().w_full().gap(space::XS);
         for i in 0..n {
-            list = list.child(eq_band_row(unit, i, s, p));
+            list = list.child(eq_band_row(unit, i, s, p, mobile));
         }
         editor = editor.child(list);
     }
@@ -3543,7 +3550,7 @@ fn num_field(
 /// One editor row: type chip · frequency · gain · Q · bypass · remove. The three
 /// numbers are Ableton-style boxes (drag / scroll / double-click to type), mono and
 /// right-aligned so each column's decimals line up.
-fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette) -> El {
+fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile: bool) -> El {
     let band = unit_bands(s, unit)[i];
     let gains = band.kind.uses_gain();
     // Frequency: whole Hz under 1 kHz, one-decimal kHz above.
@@ -3609,41 +3616,72 @@ fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette) -> El {
         (p.muted, p.text_secondary)
     };
     let enabled = band.enabled;
-    row()
-        .key(format!("eq-band-row-{unit}-{i}"))
-        .w_full()
-        .center_y()
-        .gap(space::SM)
-        // Wrap the trailing controls onto a second line when the card is too narrow
-        // for the whole row (e.g. a narrow window) rather than overflowing it.
-        .flex_wrap()
-        // Fixed-width type column so the row doesn't reshuffle when the shape
-        // label changes width (e.g. "Bell" → "Hi shelf").
-        .child(row().w(84.0).center_y().child(chip_btn(
-            format!("eq-band-type-{unit}-{i}"),
-            kind_chip_label(band.kind).to_string(),
-            p.muted,
-            p.fg,
-            move |st| cycle_eq_band_kind(st, unit, i),
-        )))
-        .child(freq)
-        .child(gain)
-        .child(q)
-        .child(el().grow(1.0))
-        .child(chip_btn(
-            format!("eq-band-en-{unit}-{i}"),
-            if enabled { "On" } else { "Off" }.into(),
-            en_fill,
-            en_fg,
-            move |st| set_eq_band_enabled(st, unit, i, !enabled),
-        ))
-        .child(chip_btn(
-            format!("eq-band-rm-{unit}-{i}"),
-            "✕".into(),
-            p.muted,
-            p.text_secondary,
-            move |st| remove_eq_band(st, unit, i),
-        ))
+    let type_chip = chip_btn(
+        format!("eq-band-type-{unit}-{i}"),
+        kind_chip_label(band.kind).to_string(),
+        p.muted,
+        p.fg,
+        move |st| cycle_eq_band_kind(st, unit, i),
+    );
+    let enable = chip_btn(
+        format!("eq-band-en-{unit}-{i}"),
+        if enabled { "On" } else { "Off" }.into(),
+        en_fill,
+        en_fg,
+        move |st| set_eq_band_enabled(st, unit, i, !enabled),
+    );
+    let remove = chip_btn(
+        format!("eq-band-rm-{unit}-{i}"),
+        "✕".into(),
+        p.muted,
+        p.text_secondary,
+        move |st| remove_eq_band(st, unit, i),
+    );
+    if mobile {
+        // Narrow: the type chip + On/remove controls sit on the first line, the three
+        // number fields on a second line, so the row never wraps mid-control (the
+        // old flex_wrap orphaned On/✕ onto their own line).
+        col()
+            .key(format!("eq-band-row-{unit}-{i}"))
+            .w_full()
+            .gap(space::XS)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(space::SM)
+                    .child(row().grow(1.0).min_w(0.0).child(type_chip))
+                    .child(enable)
+                    .child(remove),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(space::SM)
+                    .child(freq)
+                    .child(gain)
+                    .child(q),
+            )
+    } else {
+        row()
+            .key(format!("eq-band-row-{unit}-{i}"))
+            .w_full()
+            .center_y()
+            .gap(space::SM)
+            // Wrap the trailing controls onto a second line when the card is too narrow
+            // for the whole row rather than overflowing it.
+            .flex_wrap()
+            // Fixed-width type column so the row doesn't reshuffle when the shape
+            // label changes width (e.g. "Bell" → "Hi shelf").
+            .child(row().w(84.0).center_y().child(type_chip))
+            .child(freq)
+            .child(gain)
+            .child(q)
+            .child(el().grow(1.0))
+            .child(enable)
+            .child(remove)
+    }
 }
 
 /// ReplayGain: an Off / Track / Album mode row plus a preamp slider (−15..+15
@@ -4364,7 +4402,7 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>, vp: crate::ui::View
             .gap(space::LG)
             .child(music_data_card(s, p))
             .child(managed_library_card(s, p)),
-        SettingsTab::Audio => audio_pipeline(s, p, cx),
+        SettingsTab::Audio => audio_pipeline(s, p, cx, mobile),
         SettingsTab::Keyboard => keyboard_settings(s, p),
         SettingsTab::Updates => col()
             .key("settings-content")

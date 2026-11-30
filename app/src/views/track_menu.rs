@@ -221,8 +221,12 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         });
     }
 
-    // Light-dismiss: a transparent full-window catcher behind the panel (an outside press or
-    // any scroll closes it); Escape is handled by the app key handler. Mirrors `dropdown`.
+    // Universal light-dismiss: a transparent full-window catcher behind the panel. ANY
+    // press (left or right) or scroll anywhere outside the panel closes the menu, so it is
+    // never left hanging over the app (clicking the sidebar, empty space, another row, all
+    // dismiss it); Escape is handled by the app key handler. rune routes a press to a
+    // single target, so this catcher consumes the dismissing click, the standard context
+    // menu behavior. Mirrors `views::dropdown`.
     let mut root = el()
         .key("track-menu-overlay")
         .absolute(0.0, 0.0)
@@ -235,9 +239,6 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .h_full()
                 .fill(p.card.alpha(0.0))
                 .on_press(close_track_menu)
-                // Right-clicking away dismisses too, not just a left-click: the full-window
-                // backdrop catches the press (so it never lands a second menu on top of this
-                // one), matching how every desktop context menu closes on an outside click.
                 .on_secondary_press(|s: &mut State, _press: PointerPress, _tx: &mut Tx| {
                     close_track_menu(s);
                 })

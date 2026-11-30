@@ -18312,14 +18312,28 @@ mod tests {
         );
     }
 
-    /// A RIGHT-click away from the panel dismisses the menu too (not only a left-click): the
-    /// full-window backdrop catches the secondary press.
+    /// Universal light-dismiss: a LEFT-click anywhere outside the panel closes the menu (the
+    /// full-window backdrop catches it), so the menu is never left hanging over the app.
+    #[test]
+    fn the_track_menu_closes_on_left_click_away() {
+        let mut rt = track_menu_open(false);
+        assert!(rt.find("track-menu").is_some());
+        // Top-left corner is well outside the panel (anchored near 100,100).
+        rt.pointer_move(10.0, 10.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-menu").is_none(),
+            "a left-click away dismisses the menu"
+        );
+    }
+
+    /// A RIGHT-click away from the panel dismisses it too (not just a left-click).
     #[test]
     fn the_track_menu_closes_on_right_click_away() {
         let mut rt = track_menu_open(false);
         assert!(rt.find("track-menu").is_some());
-        // Top-left corner is well outside the panel (anchored near 100,100), so it lands on
-        // the backdrop.
         rt.pointer_move(10.0, 10.0);
         rt.secondary_down(10.0, 10.0);
         rt.secondary_up(10.0, 10.0);

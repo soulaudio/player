@@ -1720,9 +1720,10 @@ fn theme_section_card(s: &State, p: &Palette, system_dark: bool) -> El {
         .child(theme_grid(s, p, system_dark))
 }
 
-/// One editable token row in the theme editor: localized label, swatch, and a
-/// hex value that opens an inline input on press. The element key keeps the raw
-/// token name (`theme-editor-color-bg`), stable across locales.
+/// One editable token row in the theme editor: a prominent swatch that is itself
+/// the click target, the localized label, and the hex value (an inline input
+/// when editing). The element keys keep the raw token name (stable across
+/// locales): `theme-editor-swatch-bg`, `theme-editor-color-bg`.
 fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> El {
     let raw = crate::theme::TOKEN_NAMES[i];
     let label = token_label(i);
@@ -1730,12 +1731,28 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
     let valid = crate::theme::parse_hex6(hex).is_some();
     let sw_color = rune::color::hex(hex).unwrap_or(p.muted);
     let editing = s.theme_edit_token == Some(i);
+
+    // The swatch is a large, rounded chip that reads as the colour and is the
+    // primary click target to edit it.
+    let swatch_btn = el()
+        .key(format!("theme-editor-swatch-{raw}"))
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .w(26.0)
+        .h(26.0)
+        .radius(radius::SM)
+        .fill(sw_color)
+        .border(1.0, p.border)
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i));
+
     let value: El = if editing {
-        text_input(&s.theme_edit_buf, type_::BODY.mono())
+        text_input(&s.theme_edit_buf, type_::CAPTION.mono())
             .key(format!("theme-editor-color-{raw}"))
             .label(label.clone())
             .single_line()
-            .grow(1.0)
+            .w_full()
             .px(space::XS)
             .py(space::XXS)
             .radius(radius::SM)
@@ -1745,78 +1762,201 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
             .on_submit(|st: &mut State, _tx| crate::commit_theme_token(st))
     } else {
         text(hex.to_string())
-            .font(type_::BODY.mono())
-            .color(if valid { p.fg } else { p.danger })
+            .font(type_::CAPTION.mono())
+            .color(if valid { p.text_secondary } else { p.danger })
             .key(format!("theme-editor-color-{raw}"))
             .label(label.clone())
             .role("button")
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .grow(1.0)
+            .w_full()
             .px(space::XS)
             .py(space::XXS)
             .radius(radius::SM)
             .fill(p.muted)
             .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i))
     };
+    // Fixed label width + a growing hex field so the swatch / label / value
+    // columns line up across the rows of a group.
     row()
         .key(format!("theme-editor-row-{raw}"))
         .w_full()
         .center_y()
         .gap(space::SM)
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(p.text_secondary)
-                .grow(1.0),
-        )
-        .child(swatch(sw_color, p.border))
-        .child(el().w(96.0).child(value))
+        .child(swatch_btn)
+        .child(text(label).font(type_::BODY).color(p.fg).w(92.0).truncate())
+        .child(el().w(108.0).child(value))
+        .child(el().grow(1.0).min_w(0.0))
 }
 
 /// A small live preview of the draft palette: a card with the theme name, a
 /// secondary line, a primary button, and the status dots.
+/// A subtle format-badge pill, matching the Tracks table's style: the format
+/// colour as text on a faint wash of itself.
+fn theme_pill(label: &str, color: rune::Color, _pal: &Palette) -> El {
+    text(label.to_string())
+        .font(type_::CAPTION)
+        .px(space::XS)
+        .py(space::XXS)
+        .radius(radius::XS)
+        .fill(color.alpha(0.18))
+        .color(color)
+}
+
+/// A status legend item: a coloured dot and its label, so each status colour is
+/// read in context (and `warning` is clearly visible, not just a bare dot).
+fn theme_status_item(dot: rune::Color, label: String, pal: &Palette) -> El {
+    row()
+        .center_y()
+        .gap(space::XS)
+        .child(el().w(9.0).h(9.0).radius(radius::FULL).fill(dot))
+        .child(text(label).font(type_::CAPTION).color(pal.fg))
+}
+
+/// A mock track row for the preview: a small cover, title over artist, and a
+/// format badge, so the card surface, text hierarchy and badge all read in list
+/// context.
+fn theme_preview_entry(
+    title: &str,
+    artist: &str,
+    badge: &str,
+    badge_color: rune::Color,
+    pal: &Palette,
+) -> El {
+    row()
+        .center_y()
+        .gap(space::SM)
+        .px(space::XS)
+        .py(space::XS)
+        .radius(radius::SM)
+        .fill(pal.card)
+        .child(el().w(28.0).h(28.0).radius(radius::XS).fill(pal.muted))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(title.to_string())
+                        .font(type_::CAPTION)
+                        .color(pal.fg)
+                        .truncate(),
+                )
+                .child(
+                    text(artist.to_string())
+                        .font(type_::CAPTION)
+                        .color(pal.text_secondary)
+                        .truncate(),
+                ),
+        )
+        .child(theme_pill(badge, badge_color, pal))
+}
+
+/// A realistic, validated live preview: the theme applied to a now-playing card
+/// and a short track list (surfaces, text hierarchy, the primary action, format
+/// badges) with a status legend. Every token appears in a real context, so a bad
+/// choice shows immediately. Demo titles are placeholders, not translated.
 fn theme_preview_block(name: &str, pal: &Palette) -> El {
+    let flac = "FLAC";
+    let dsd = "DSD";
+    let (t1, a1) = ("Nightfall", "Aurora Fields");
+    let (t2, a2) = ("Open Skies", "Beacon");
+
+    // The now-playing card: cover, title over artist, and a Play action.
+    let now = row()
+        .center_y()
+        .gap(space::SM)
+        .fill(pal.card)
+        .padding(space::SM)
+        .radius(radius::SM)
+        .border(1.0, pal.border)
+        .child(
+            el().w(40.0)
+                .h(40.0)
+                .radius(radius::XS)
+                .fill(pal.primary.alpha(0.28))
+                .border(1.0, pal.border),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(name.to_string())
+                        .font(type_::ITEM_STRONG)
+                        .color(pal.fg)
+                        .truncate(),
+                )
+                .child(
+                    text(a1.to_string())
+                        .font(type_::CAPTION)
+                        .color(pal.text_secondary)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(t!("settings.themePreviewPlay").to_string())
+                .font(type_::LABEL)
+                .px(space::SM)
+                .py(space::XXS)
+                .radius(radius::SM)
+                .fill(pal.primary)
+                .color(pal.bg),
+        );
+
     col()
         .key("theme-preview")
-        .gap(space::XS)
+        .gap(space::SM)
         .padding(space::MD)
         .radius(radius::MD)
         .fill(pal.bg)
         .border(1.0, pal.border)
         .child(
-            text(name.to_string())
-                .font(type_::ITEM_STRONG)
-                .color(pal.fg),
-        )
-        .child(
-            text(t!("settings.themePreview").to_string())
-                .font(type_::CAPTION)
+            text(t!("settings.themePreviewNowPlaying").to_string())
+                .font(type_::LABEL)
                 .color(pal.text_secondary),
+        )
+        .child(now)
+        .child(
+            col()
+                .gap(space::XXS)
+                .child(theme_preview_entry(t1, a1, flac, pal.format_lossless, pal))
+                .child(theme_preview_entry(t2, a2, dsd, pal.format_dsd, pal)),
         )
         .child(
             row()
-                .center_y()
-                .gap(space::SM)
-                .child(
-                    text(t!("settings.themeSave").to_string())
-                        .font(type_::LABEL)
-                        .px(space::SM)
-                        .py(space::XXS)
-                        .radius(radius::SM)
-                        .fill(pal.primary)
-                        .color(pal.bg),
-                )
-                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.online))
-                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.warning))
-                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.danger))
-                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.accent)),
+                .gap(space::MD)
+                .flex_wrap()
+                .child(theme_status_item(pal.online, token_label(8), pal))
+                .child(theme_status_item(pal.warning, token_label(9), pal))
+                .child(theme_status_item(pal.danger, token_label(10), pal)),
         )
 }
 
 /// A small section label inside the editor (web-form convention).
 fn editor_section_label(text_s: String, p: &Palette) -> El {
     text(text_s).font(type_::LABEL).color(p.text_secondary)
+}
+
+/// The colour tokens grouped by role, so the editor reads as a few short lists
+/// instead of one flat wall of thirteen. Indices are into `theme::TOKEN_NAMES`.
+const TOKEN_GROUPS: [&[usize]; 5] = [
+    &[0, 2, 5, 6], // Surfaces: bg, card, muted, border
+    &[1, 7],       // Text: fg, text_secondary
+    &[3, 4],       // Brand: primary, accent
+    &[8, 9, 10],   // Status: online, warning, danger
+    &[11, 12],     // Format badges: lossless, dsd
+];
+
+/// The localized heading for colour group `gi` (0..5).
+fn group_label(gi: usize) -> String {
+    match gi {
+        0 => t!("settings.themeGroupSurfaces"),
+        1 => t!("settings.themeGroupText"),
+        2 => t!("settings.themeGroupBrand"),
+        3 => t!("settings.themeGroupStatus"),
+        _ => t!("settings.themeGroupBadges"),
+    }
+    .to_string()
 }
 
 /// The editor's name field: a label over a full-width, comfortably padded text
@@ -1902,25 +2042,37 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
         .child(theme_name_field(s, p))
         .child(theme_dark_toggle_row(draft.dark, p));
 
-    // Colours: a flex-wrapped grid of token rows (3 columns when wide, 1 narrow).
-    let mut grid = row().gap(space::SM).flex_wrap();
-    for i in 0..crate::theme::TOKEN_NAMES.len() {
-        grid = grid.child(
-            col()
-                .min_w(248.0)
-                .grow(1.0)
-                .child(theme_token_row(i, &draft, s, p)),
-        );
-    }
-    let colours = col()
-        .gap(space::SM)
+    // The form: identity, then the colour tokens in short role-grouped lists.
+    let mut form = col()
+        .gap(space::LG)
+        .child(identity)
         .child(editor_section_label(
             t!("settings.themeColors").to_string(),
             p,
-        ))
-        .child(grid);
+        ));
+    for (gi, indices) in TOKEN_GROUPS.iter().enumerate() {
+        let mut rows = row().gap(space::MD).flex_wrap();
+        for &i in indices.iter() {
+            rows = rows.child(
+                col()
+                    .min_w(240.0)
+                    .grow(1.0)
+                    .child(theme_token_row(i, &draft, s, p)),
+            );
+        }
+        form = form.child(
+            col()
+                .gap(space::XS)
+                .child(
+                    text(group_label(gi))
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary),
+                )
+                .child(rows),
+        );
+    }
 
-    // Live preview (only when every colour parses) + validation messages.
+    // The validated live preview (only when every colour parses) + messages.
     let preview = match draft.try_palette() {
         Some(pal) => theme_preview_block(&draft.name, &pal),
         None => text(t!("settings.themePreview").to_string())
@@ -1946,13 +2098,30 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
     for w in &result.warnings {
         messages = messages.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
     }
-
-    let scroll_body = col()
-        .gap(space::LG)
-        .child(identity)
-        .child(colours)
+    let preview_col = col()
+        .key("theme-editor-preview-col")
+        .w(280.0)
+        .gap(space::SM)
         .child(preview)
         .child(messages);
+
+    // Two panes: the form scrolls on the left, the preview stays beside it on a
+    // wide window and wraps underneath on a narrow one.
+    let body = row()
+        .gap(space::LG)
+        .flex_wrap()
+        .child(
+            col()
+                .key("theme-editor-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .max_h(460.0)
+                .grow(1.0)
+                .min_w(300.0)
+                .child(form),
+        )
+        .child(preview_col);
 
     let buttons = row()
         .gap(space::SM)
@@ -1977,22 +2146,14 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
         .key("theme-editor")
         .focus_group()
         .w(dialog_w)
-        .max_h(660.0)
+        .max_h(680.0)
         .fill(p.card)
         .radius(radius::MD)
         .border_sides([1.0; 4], p.border)
         .padding(space::LG)
         .gap(space::MD)
         .child(text(title).font(type_::TITLE).color(p.fg).wrap())
-        .child(
-            col()
-                .key("theme-editor-scroll")
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .max_h(500.0)
-                .child(scroll_body),
-        )
+        .child(body)
         .child(buttons)
         .modal(true, crate::close_theme_editor);
 

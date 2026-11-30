@@ -1460,13 +1460,24 @@ fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> 
                 );
             },
         );
-        let id = spec.id.clone();
-        row().gap(space::XXS).child(export).child(theme_chip(
-            format!("theme-delete-{}", spec.id),
-            t!("settings.themeDelete").to_string(),
-            p,
-            move |st| crate::ask_delete_theme(st, id.clone()),
-        ))
+        let edit_id = spec.id.clone();
+        let del_id = spec.id.clone();
+        row()
+            .gap(space::XXS)
+            .flex_wrap()
+            .child(theme_chip(
+                format!("theme-edit-{}", spec.id),
+                t!("settings.themeEdit").to_string(),
+                p,
+                move |st| crate::open_theme_editor_edit(st, &edit_id),
+            ))
+            .child(export)
+            .child(theme_chip(
+                format!("theme-delete-{}", spec.id),
+                t!("settings.themeDelete").to_string(),
+                p,
+                move |st| crate::ask_delete_theme(st, del_id.clone()),
+            ))
     };
     col().gap(space::XXS).child(card).child(actions)
 }
@@ -1514,7 +1525,7 @@ fn theme_feedback_banner(s: &State, p: &Palette) -> Option<El> {
 /// The Appearance theme picker: System (follows the OS), the built-in Day and
 /// Night, then any custom themes, plus an Import button. Selecting one applies
 /// it live; a custom theme can be exported or deleted.
-fn theme_grid(s: &State, p: &Palette) -> El {
+fn theme_grid(s: &State, p: &Palette, system_dark: bool) -> El {
     let day = crate::theme::day();
     let night = crate::theme::night();
     // System previews both the Day and Night it switches between.
@@ -1550,14 +1561,222 @@ fn theme_grid(s: &State, p: &Palette) -> El {
     for spec in &s.custom_themes {
         grid = grid.child(custom_theme_card(spec, s, p));
     }
-    let mut out = col()
-        .gap(space::SM)
-        .child(grid)
-        .child(row().child(theme_import_button(p)));
+    let new_button = chip_btn_tx(
+        "theme-new".into(),
+        t!("settings.themeNew").to_string(),
+        p,
+        move |s: &mut State, _tx| crate::open_theme_editor_new(s, system_dark),
+    );
+    let mut out = col().gap(space::SM).child(grid).child(
+        row()
+            .gap(space::SM)
+            .flex_wrap()
+            .child(new_button)
+            .child(theme_import_button(p)),
+    );
     if let Some(banner) = theme_feedback_banner(s, p) {
         out = out.child(banner);
     }
     out
+}
+
+/// One editable token row in the theme editor: name, swatch, and a hex value
+/// that opens an inline input on press.
+fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> El {
+    let name = crate::theme::TOKEN_NAMES[i];
+    let hex = draft.colors.get(i);
+    let valid = crate::theme::parse_hex6(hex).is_some();
+    let sw_color = rune::color::hex(hex).unwrap_or(p.muted);
+    let editing = s.theme_edit_token == Some(i);
+    let value: El = if editing {
+        text_input(&s.theme_edit_buf, type_::BODY.mono())
+            .key(format!("theme-editor-color-{name}"))
+            .label(name.to_string())
+            .single_line()
+            .w(96.0)
+            .px(space::XS)
+            .py(space::XXS)
+            .radius(radius::SM)
+            .fill(p.primary.alpha(fx::SELECTED))
+            .color(p.fg)
+            .on_edit(|st: &mut State| &mut st.theme_edit_buf)
+            .on_submit(|st: &mut State, _tx| crate::commit_theme_token(st))
+    } else {
+        text(hex.to_string())
+            .font(type_::BODY.mono())
+            .color(if valid { p.fg } else { p.danger })
+            .key(format!("theme-editor-color-{name}"))
+            .label(name.to_string())
+            .role("button")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w(96.0)
+            .px(space::XS)
+            .py(space::XXS)
+            .radius(radius::SM)
+            .fill(p.muted)
+            .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i))
+    };
+    row()
+        .center_y()
+        .gap(space::SM)
+        .child(
+            text(name.to_string())
+                .font(type_::LABEL)
+                .color(p.text_secondary)
+                .w(120.0),
+        )
+        .child(swatch(sw_color, p.border))
+        .child(value)
+}
+
+/// A small live preview of the draft palette: a card with the theme name, a
+/// secondary line, a primary button, and the status dots.
+fn theme_preview_block(name: &str, pal: &Palette) -> El {
+    col()
+        .key("theme-preview")
+        .gap(space::XS)
+        .padding(space::MD)
+        .radius(radius::MD)
+        .fill(pal.bg)
+        .border(1.0, pal.border)
+        .child(
+            text(name.to_string())
+                .font(type_::ITEM_STRONG)
+                .color(pal.fg),
+        )
+        .child(
+            text(t!("settings.themePreview").to_string())
+                .font(type_::CAPTION)
+                .color(pal.text_secondary),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(space::SM)
+                .child(
+                    text(t!("settings.themeSave").to_string())
+                        .font(type_::LABEL)
+                        .px(space::SM)
+                        .py(space::XXS)
+                        .radius(radius::SM)
+                        .fill(pal.primary)
+                        .color(pal.bg),
+                )
+                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.online))
+                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.warning))
+                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.danger))
+                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(pal.accent)),
+        )
+}
+
+/// The theme editor modal: a name field, the 13 token rows, a dark toggle, a
+/// live preview, a validation summary, and Cancel / Save. `None` when closed.
+pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
+    let ed = s.theme_editor.as_ref()?;
+    let draft = crate::theme_editor_draft(s).unwrap_or_else(|| ed.draft.clone());
+    let title = if ed.editing_existing.is_some() {
+        t!("settings.themeEditTitle").to_string()
+    } else {
+        t!("settings.themeNew").to_string()
+    };
+
+    // Left column: name, dark toggle, token rows.
+    let mut rows = col()
+        .gap(space::XS)
+        .child(remote_field(
+            "theme-editor-name",
+            t!("settings.themeName").to_string(),
+            &s.theme_name_buf,
+            |s: &mut State| &mut s.theme_name_buf,
+            p,
+        ))
+        .child(organize_button(
+            "theme-editor-dark",
+            t!("settings.themeDarkToggle").to_string(),
+            draft.dark,
+            p,
+            crate::theme_editor_toggle_dark,
+        ));
+    for i in 0..crate::theme::TOKEN_NAMES.len() {
+        rows = rows.child(theme_token_row(i, &draft, s, p));
+    }
+
+    // Right column: live preview (only when every colour parses) + validation.
+    let preview = match draft.try_palette() {
+        Some(pal) => theme_preview_block(&draft.name, &pal),
+        None => text(t!("settings.themePreview").to_string())
+            .font(type_::CAPTION)
+            .color(p.text_secondary),
+    };
+    let result = crate::theme::validate_spec(&draft);
+    let mut right = col().gap(space::SM).min_w(180.0).child(preview);
+    for e in &result.errors {
+        right = right.child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap());
+    }
+    for w in &result.warnings {
+        right = right.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
+    }
+
+    let body = row()
+        .gap(space::LG)
+        .flex_wrap()
+        .child(rows.grow(1.0))
+        .child(right);
+
+    let buttons = row()
+        .gap(space::SM)
+        .flex_wrap()
+        .child(organize_button(
+            "theme-editor-cancel",
+            t!("settings.cancel").to_string(),
+            false,
+            p,
+            crate::close_theme_editor,
+        ))
+        .child(organize_button(
+            "theme-editor-save",
+            t!("settings.themeSave").to_string(),
+            result.errors.is_empty(),
+            p,
+            crate::save_theme_editor,
+        ));
+
+    let dialog = col()
+        .key("theme-editor")
+        .focus_group()
+        .min_w(360.0)
+        .max_w(720.0)
+        .max_h(620.0)
+        .fill(p.card)
+        .radius(radius::MD)
+        .border_sides([1.0; 4], p.border)
+        .padding(space::LG)
+        .gap(space::MD)
+        .child(text(title).font(type_::ITEM_STRONG).color(p.fg).wrap())
+        .child(
+            col()
+                .key("theme-editor-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .max_h(460.0)
+                .child(body),
+        )
+        .child(buttons)
+        .modal(true, crate::close_theme_editor);
+
+    Some(
+        col()
+            .key("theme-editor-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.45))
+            .instant_changes()
+            .child(dialog),
+    )
 }
 
 /// One album-year source choice; the active source is filled with the primary
@@ -1892,14 +2111,14 @@ fn navigation_card(s: &State, p: &Palette) -> El {
     c
 }
 
-fn appearance_card(s: &State, p: &Palette) -> El {
+fn appearance_card(s: &State, p: &Palette, system_dark: bool) -> El {
     card("appearance", p)
         .child(heading(
             t!("settings.appearance").to_string(),
             t!("settings.appearanceDesc").to_string(),
             p,
         ))
-        .child(theme_grid(s, p))
+        .child(theme_grid(s, p, system_dark))
         .child(
             row()
                 .key("album-year-row")
@@ -4491,7 +4710,7 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
         SettingsTab::Appearance => col()
             .key("settings-content")
             .gap(space::LG)
-            .child(appearance_card(s, p))
+            .child(appearance_card(s, p, cx.system_dark()))
             .child(navigation_card(s, p))
             .child(language_card(s, p)),
         SettingsTab::MusicData => col()
@@ -4930,6 +5149,9 @@ pub fn settings_overlays(s: &State, p: &Palette, cx: &Cx<State>) -> Vec<El> {
     // the menu), so it's gated on its own flag rather than `dropdown::is_open`.
     if let Some(form) = remote_form_overlay(s, p) {
         overlays.push(form);
+    }
+    if let Some(editor) = theme_editor_overlay(s, p) {
+        overlays.push(editor);
     }
     if dropdown::is_open(s, ADD_DSP_MENU) {
         overlays.push(add_dsp_menu(p));

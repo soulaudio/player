@@ -641,6 +641,14 @@ struct State {
     /// The custom theme id whose Delete is awaiting confirmation (its card shows
     /// Confirm/Cancel instead of the normal actions).
     theme_delete_confirm: Option<String>,
+    /// The open theme editor (New or Edit), if any.
+    theme_editor: Option<ThemeEditState>,
+    /// The editor's name input buffer.
+    theme_name_buf: rune::TextEdit,
+    /// The shared hex input buffer for whichever token row is being edited.
+    theme_edit_buf: rune::TextEdit,
+    /// Which token (0..13, in `theme::TOKEN_NAMES` order) is being edited inline.
+    theme_edit_token: Option<usize>,
     /// Which date an album's "year" is read from (persisted): the original
     /// first-release date, or this particular release's own date. Consumed by
     /// the library/discography display and sort.
@@ -1117,6 +1125,10 @@ impl State {
             custom_themes: config::load_custom_themes(),
             theme_feedback: None,
             theme_delete_confirm: None,
+            theme_editor: None,
+            theme_name_buf: rune::TextEdit::new(""),
+            theme_edit_buf: rune::TextEdit::new(""),
+            theme_edit_token: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
             sort_axis: BrowseAxis::ArtistAlbumTrack,
@@ -2132,6 +2144,135 @@ pub(crate) fn delete_custom_theme(s: &mut State, id: &str) {
     if s.active_theme == id {
         set_active_theme(s, "system".to_string());
     }
+}
+
+/// The in-progress theme the editor modal is building.
+pub(crate) struct ThemeEditState {
+    pub draft: theme::ThemeSpec,
+    /// `Some(old_id)` when editing an existing custom theme (its id is kept).
+    pub editing_existing: Option<String>,
+}
+
+/// Open the editor on a new theme, seeded from the current theme's colours.
+pub(crate) fn open_theme_editor_new(s: &mut State, system_dark: bool) {
+    let mut draft = theme::resolve_spec(&s.active_theme, &s.custom_themes, system_dark);
+    draft.author = None;
+    draft.id = String::new(); // assigned (slugified) on save
+    draft.name = t!("settings.themeNewName").to_string();
+    s.theme_name_buf = rune::TextEdit::new(&draft.name);
+    s.theme_editor = Some(ThemeEditState {
+        draft,
+        editing_existing: None,
+    });
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+}
+
+/// Open the editor on an existing custom theme.
+pub(crate) fn open_theme_editor_edit(s: &mut State, id: &str) {
+    s.theme_delete_confirm = None;
+    let Some(spec) = s.custom_themes.iter().find(|t| t.id == id).cloned() else {
+        return;
+    };
+    s.theme_name_buf = rune::TextEdit::new(&spec.name);
+    s.theme_editor = Some(ThemeEditState {
+        draft: spec,
+        editing_existing: Some(id.to_string()),
+    });
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+}
+
+/// Begin inline editing of token `i`: seed the shared buffer with its current
+/// value and focus it. Commits any token already being edited first.
+pub(crate) fn theme_edit_token_start(s: &mut State, i: usize) {
+    commit_theme_token(s);
+    let Some(ed) = s.theme_editor.as_ref() else {
+        return;
+    };
+    s.theme_edit_buf = rune::TextEdit::new(ed.draft.colors.get(i));
+    s.theme_edit_buf.focused = true;
+    s.theme_edit_buf.anchor = 0; // select-all so typing replaces
+    s.theme_edit_token = Some(i);
+}
+
+/// Commit the open inline token edit into the draft (normalizing a missing `#`).
+/// Keeps the raw text even if it is not valid hex, so the editor can flag it.
+pub(crate) fn commit_theme_token(s: &mut State) {
+    let Some(i) = s.theme_edit_token.take() else {
+        return;
+    };
+    let mut v = s.theme_edit_buf.text.trim().to_string();
+    if !v.is_empty() && !v.starts_with('#') {
+        v = format!("#{v}");
+    }
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.draft.colors.set(i, v);
+    }
+}
+
+/// Toggle the draft's dark flag (affects the preview background and grouping).
+pub(crate) fn theme_editor_toggle_dark(s: &mut State) {
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.draft.dark = !ed.draft.dark;
+    }
+}
+
+/// The draft as it currently stands (name from the live buffer, id resolved),
+/// for validation and the live preview. Does not mutate state.
+pub(crate) fn theme_editor_draft(s: &State) -> Option<theme::ThemeSpec> {
+    let ed = s.theme_editor.as_ref()?;
+    let mut draft = ed.draft.clone();
+    let name = s.theme_name_buf.text.trim();
+    if !name.is_empty() {
+        draft.name = name.to_string();
+    }
+    draft.id = match &ed.editing_existing {
+        Some(old) => old.clone(),
+        None => unique_theme_id(&theme::slug(&draft.name), &s.custom_themes),
+    };
+    Some(draft)
+}
+
+/// A custom id not reserved and not already taken, from `base` plus a suffix.
+fn unique_theme_id(base: &str, customs: &[theme::ThemeSpec]) -> String {
+    let mut id = base.to_string();
+    let mut n = 2;
+    while theme::RESERVED_IDS.contains(&id.as_str()) || customs.iter().any(|t| t.id == id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+/// Save the editor's draft. On a validation error (bad hex or a failing critical
+/// contrast pair) the editor stays open and the errors show; otherwise the theme
+/// is written, added/updated, selected, and the editor closes.
+pub(crate) fn save_theme_editor(s: &mut State) {
+    commit_theme_token(s);
+    let Some(draft) = theme_editor_draft(s) else {
+        return;
+    };
+    let result = theme::validate_spec(&draft);
+    if !result.errors.is_empty() {
+        s.theme_feedback = Some(result);
+        return;
+    }
+    let _ = config::save_custom_theme(&draft);
+    s.custom_themes.retain(|t| t.id != draft.id);
+    s.custom_themes.push(draft.clone());
+    s.custom_themes
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    s.theme_editor = None;
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+    set_active_theme(s, draft.id);
+}
+
+/// Close the editor without saving.
+pub(crate) fn close_theme_editor(s: &mut State) {
+    s.theme_editor = None;
+    s.theme_edit_token = None;
 }
 
 /// Set + persist the album-year source (used by the Appearance settings buttons).
@@ -5208,6 +5349,13 @@ fn scene_settings_appearance(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::Appearance;
 }
+/// Settings → Appearance with the theme editor open on a fresh draft, for
+/// snapshotting and the a11y sweep of the editor's controls.
+fn scene_settings_theme_editor(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    open_theme_editor_new(s, true);
+}
 /// Settings → Music Data with the add-source menu open (its scrim makes the page
 /// inert), for sweeping the modal's option buttons.
 fn scene_add_source_open(s: &mut State) {
@@ -5288,6 +5436,13 @@ fn scene_settings_appearance_de(s: &mut State) {
     apply_locale("de");
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::Appearance;
+}
+/// The theme editor in German, for checking the longer labels do not overflow.
+fn scene_settings_theme_editor_de(s: &mut State) {
+    apply_locale("de");
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    open_theme_editor_new(s, true);
 }
 /// Appearance with the language dropdown open, for snapshotting the themed panel.
 fn scene_settings_lang_open(s: &mut State) {
@@ -5971,6 +6126,8 @@ fn main() -> anyhow::Result<()> {
             ("settings-updates-failed", scene_settings_updates_failed),
             ("settings-updates-off", scene_settings_updates_off),
             ("settings-appearance", scene_settings_appearance),
+            ("settings-theme-editor", scene_settings_theme_editor),
+            ("settings-theme-editor-de", scene_settings_theme_editor_de),
             ("add-source-open", scene_add_source_open),
             ("crash-dialog", scene_crash_dialog),
             ("move-dialog", scene_move_dialog),
@@ -17590,6 +17747,99 @@ mod tests {
         assert!(config::load_custom_themes().is_empty(), "file removed");
     }
 
+    /// The editor: open New, edit a token, Save. The theme is added, persisted,
+    /// and selected, and the editor closes.
+    #[test]
+    fn theme_editor_new_edit_and_save() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_new(&mut s, true);
+        assert!(s.theme_editor.is_some(), "editor open");
+        s.theme_name_buf = rune::TextEdit::new("My Theme");
+        // Edit bg (token 0).
+        theme_edit_token_start(&mut s, 0);
+        s.theme_edit_buf = rune::TextEdit::new("#102030");
+        commit_theme_token(&mut s);
+        assert_eq!(s.theme_editor.as_ref().unwrap().draft.colors.bg, "#102030");
+        save_theme_editor(&mut s);
+        assert!(s.theme_editor.is_none(), "closed on save");
+        let saved = s
+            .custom_themes
+            .iter()
+            .find(|t| t.name == "My Theme")
+            .expect("theme saved");
+        assert_eq!(saved.colors.bg, "#102030");
+        assert_eq!(s.active_theme, saved.id, "the new theme is selected");
+        assert!(
+            !config::load_custom_themes().is_empty(),
+            "persisted to disk"
+        );
+    }
+
+    /// Save is refused while a critical contrast pair fails; the editor stays
+    /// open and the error is surfaced.
+    #[test]
+    fn theme_editor_save_blocks_on_failing_contrast() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_new(&mut s, true);
+        s.theme_name_buf = rune::TextEdit::new("Bad");
+        theme_edit_token_start(&mut s, 0); // bg
+        s.theme_edit_buf = rune::TextEdit::new("#111111");
+        commit_theme_token(&mut s);
+        theme_edit_token_start(&mut s, 1); // fg, nearly equal to bg
+        s.theme_edit_buf = rune::TextEdit::new("#131313");
+        commit_theme_token(&mut s);
+        save_theme_editor(&mut s);
+        assert!(s.theme_editor.is_some(), "stays open on bad contrast");
+        assert!(
+            s.theme_feedback
+                .as_ref()
+                .unwrap()
+                .errors
+                .iter()
+                .any(|e| e.contains("fg/bg"))
+        );
+    }
+
+    /// Edit opens the editor on the existing theme and keeps its id on save.
+    #[test]
+    fn theme_editor_edit_keeps_the_id() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        s.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        open_theme_editor_edit(&mut s, "ocean");
+        let ed = s.theme_editor.as_ref().expect("editor open");
+        assert_eq!(ed.editing_existing.as_deref(), Some("ocean"));
+        assert_eq!(s.theme_name_buf.text, "Ocean");
+        save_theme_editor(&mut s);
+        assert_eq!(
+            s.custom_themes.iter().filter(|t| t.id == "ocean").count(),
+            1,
+            "no duplicate on edit-save"
+        );
+    }
+
+    /// End-to-end: the New theme button opens the editor modal with its controls.
+    #[test]
+    fn new_theme_button_opens_the_editor() {
+        let _guard = config::use_test_config_dir();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 1400.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-new");
+        rt.frame(0.0);
+        assert!(rt.state.theme_editor.is_some(), "editor opened");
+        assert!(rt.find("theme-editor").is_some(), "modal renders");
+        assert!(rt.find("theme-editor-name").is_some(), "name field");
+        assert!(rt.find("theme-editor-color-bg").is_some(), "bg token row");
+        assert!(rt.find("theme-editor-save").is_some(), "save button");
+    }
+
     #[test]
     fn settings_controls_apply_their_effect_on_click() {
         // These clicks persist (theme/ReplayGain `save_*`), isolate config to a
@@ -19534,6 +19784,7 @@ mod tests {
         ("settings-audio", scene_settings_audio),
         ("settings-audio-eq", scene_settings_audio_eq),
         ("settings-appearance", scene_settings_appearance),
+        ("settings-theme-editor", scene_settings_theme_editor),
         ("settings-about", scene_settings_about),
         ("settings-lang-open", scene_settings_lang_open),
         ("add-source-open", scene_add_source_open),

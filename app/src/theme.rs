@@ -50,6 +50,24 @@ pub(crate) fn hex(s: &str) -> Color {
     rune::color::hex(s).unwrap_or_else(|| panic!("invalid palette hex literal {s:?}"))
 }
 
+/// The 13 token field names, in `ColorsSpec` field order. The editor iterates
+/// these for its per-token rows.
+pub const TOKEN_NAMES: [&str; 13] = [
+    "bg",
+    "fg",
+    "card",
+    "primary",
+    "accent",
+    "muted",
+    "border",
+    "text_secondary",
+    "online",
+    "warning",
+    "danger",
+    "format_lossless",
+    "format_dsd",
+];
+
 pub const CURRENT_THEME_VERSION: u32 = 1;
 
 /// A theme as stored on disk and exchanged by import/export. Hex is the source
@@ -106,6 +124,70 @@ impl From<&ThemeSpec> for Palette {
             format_lossless: hex(&c.format_lossless),
             format_dsd: hex(&c.format_dsd),
         }
+    }
+}
+
+impl ColorsSpec {
+    /// The hex string for token `i` (0..13, in `TOKEN_NAMES` order).
+    pub fn get(&self, i: usize) -> &str {
+        match i {
+            0 => &self.bg,
+            1 => &self.fg,
+            2 => &self.card,
+            3 => &self.primary,
+            4 => &self.accent,
+            5 => &self.muted,
+            6 => &self.border,
+            7 => &self.text_secondary,
+            8 => &self.online,
+            9 => &self.warning,
+            10 => &self.danger,
+            11 => &self.format_lossless,
+            _ => &self.format_dsd,
+        }
+    }
+
+    /// Overwrite token `i` (0..13, in `TOKEN_NAMES` order).
+    pub fn set(&mut self, i: usize, v: String) {
+        match i {
+            0 => self.bg = v,
+            1 => self.fg = v,
+            2 => self.card = v,
+            3 => self.primary = v,
+            4 => self.accent = v,
+            5 => self.muted = v,
+            6 => self.border = v,
+            7 => self.text_secondary = v,
+            8 => self.online = v,
+            9 => self.warning = v,
+            10 => self.danger = v,
+            11 => self.format_lossless = v,
+            _ => self.format_dsd = v,
+        }
+    }
+}
+
+impl ThemeSpec {
+    /// Build a `Palette` only if every colour parses. Unlike `From`, this never
+    /// panics, so the editor can preview a draft whose fields are mid-edit.
+    pub fn try_palette(&self) -> Option<Palette> {
+        let c = &self.colors;
+        let h = |s: &str| rune::color::hex(s);
+        Some(Palette {
+            bg: h(&c.bg)?,
+            fg: h(&c.fg)?,
+            card: h(&c.card)?,
+            primary: h(&c.primary)?,
+            accent: h(&c.accent)?,
+            muted: h(&c.muted)?,
+            border: h(&c.border)?,
+            text_secondary: h(&c.text_secondary)?,
+            online: h(&c.online)?,
+            warning: h(&c.warning)?,
+            danger: h(&c.danger)?,
+            format_lossless: h(&c.format_lossless)?,
+            format_dsd: h(&c.format_dsd)?,
+        })
     }
 }
 
@@ -225,6 +307,34 @@ pub fn resolve_palette(active: &str, customs: &[ThemeSpec], system_dark: bool) -
         Resolved::Night => night(),
         Resolved::Custom(s) => Palette::from(s),
     }
+}
+
+/// The resolved theme spec (its name/dark/colours), for the editor to duplicate
+/// as the starting point of a new theme.
+pub fn resolve_spec(active: &str, customs: &[ThemeSpec], system_dark: bool) -> ThemeSpec {
+    match resolve(active, customs, system_dark) {
+        Resolved::Day => day_spec(),
+        Resolved::Night => night_spec(),
+        Resolved::Custom(s) => s.clone(),
+    }
+}
+
+/// Make a theme id from a display name: lowercase, non-alphanumerics to hyphens,
+/// collapsed and trimmed. Empty or all-symbol names yield `"custom"`.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let s = out.trim_matches('-').to_string();
+    if s.is_empty() { "custom".into() } else { s }
 }
 
 /// Ids reserved for the built-in selections; a custom theme cannot take one.
@@ -462,6 +572,51 @@ mod tests {
         let r = validate_spec(&s);
         assert!(r.errors.is_empty(), "accent contrast should not block");
         assert!(r.warnings.iter().any(|w| w.contains("accent/bg")));
+    }
+
+    #[test]
+    fn colors_get_set_round_trip_by_index() {
+        let mut c = night_spec().colors;
+        for (i, name) in TOKEN_NAMES.iter().enumerate() {
+            let v = format!("#0000{:02x}", i);
+            c.set(i, v.clone());
+            assert_eq!(c.get(i), v, "token {name}");
+        }
+    }
+
+    #[test]
+    fn try_palette_is_none_on_bad_hex() {
+        let good = night_spec();
+        assert!(good.try_palette().is_some());
+        let mut bad = night_spec();
+        bad.colors.primary = "#nothex".into();
+        assert!(bad.try_palette().is_none());
+    }
+
+    #[test]
+    fn slug_makes_safe_ids() {
+        assert_eq!(slug("Midnight Ocean"), "midnight-ocean");
+        assert_eq!(slug("  Sunset  2000!! "), "sunset-2000");
+        assert_eq!(slug("A/B\\C"), "a-b-c");
+        assert_eq!(slug("!!!"), "custom");
+        assert_eq!(slug(""), "custom");
+        // Every slug is a legal custom id.
+        for name in ["Midnight Ocean", "A/B\\C", "!!!", ""] {
+            let s = slug(name);
+            assert!(!RESERVED_IDS.contains(&s.as_str()));
+            assert!(
+                s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_spec_returns_the_selected_spec() {
+        let customs = vec![test_spec("ocean", "Ocean", true)];
+        assert_eq!(resolve_spec("day", &customs, true).id, "day");
+        assert_eq!(resolve_spec("system", &customs, true).id, "night");
+        assert_eq!(resolve_spec("ocean", &customs, false).name, "Ocean");
     }
 
     #[test]

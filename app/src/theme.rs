@@ -195,11 +195,6 @@ pub fn builtin_specs() -> [ThemeSpec; 2] {
     [day_spec(), night_spec()]
 }
 
-/// The built-in spec for `"day"`/`"night"`, if `id` names one.
-pub fn spec_for_builtin(id: &str) -> Option<ThemeSpec> {
-    builtin_specs().into_iter().find(|s| s.id == id)
-}
-
 // Which theme an `active` string resolves to, given the custom list and the OS
 // dark flag. One decision point behind both `resolve_palette` (hot, no clone)
 // and `resolve_spec` (cold, for the picker/editor).
@@ -231,21 +226,6 @@ pub fn resolve_palette(active: &str, customs: &[ThemeSpec], system_dark: bool) -
         Resolved::Night => night(),
         Resolved::Custom(s) => Palette::from(s),
     }
-}
-
-/// The resolved theme spec (its name/dark/colors), for the picker and editor.
-pub fn resolve_spec(active: &str, customs: &[ThemeSpec], system_dark: bool) -> ThemeSpec {
-    match resolve(active, customs, system_dark) {
-        Resolved::Day => day_spec(),
-        Resolved::Night => night_spec(),
-        Resolved::Custom(s) => s.clone(),
-    }
-}
-
-/// The light/dark built-in by a boolean, for the two deliberate fixed-palette
-/// render paths (`library` tag chips, `signal_path`).
-pub fn palette(dark: bool) -> Palette {
-    if dark { night() } else { day() }
 }
 
 /// A sample custom spec for tests across this crate (starts from a built-in,
@@ -289,14 +269,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_spec_selects_system_builtin_and_custom() {
-        let customs = vec![custom("ocean")];
-        assert_eq!(resolve_spec("system", &customs, true).id, "night");
-        assert_eq!(resolve_spec("system", &customs, false).id, "day");
-        assert_eq!(resolve_spec("day", &customs, true).id, "day");
-        assert_eq!(resolve_spec("night", &customs, false).id, "night");
-        assert_eq!(resolve_spec("ocean", &customs, false).id, "ocean");
+    fn resolve_palette_selects_system_builtin_and_custom() {
+        // A custom whose bg differs from both built-ins, so a match is unambiguous.
+        let mut ocean = custom("ocean");
+        ocean.colors.bg = "#010203".into();
+        let customs = vec![ocean];
+        let ocean_bg = Palette::from(&customs[0]).bg;
+        assert_eq!(resolve_palette("system", &customs, true).bg, night().bg);
+        assert_eq!(resolve_palette("system", &customs, false).bg, day().bg);
+        assert_eq!(resolve_palette("day", &customs, true).bg, day().bg);
+        assert_eq!(resolve_palette("night", &customs, false).bg, night().bg);
+        assert_eq!(resolve_palette("ocean", &customs, false).bg, ocean_bg);
         // Unknown id falls back to the system pair.
-        assert_eq!(resolve_spec("gone", &customs, true).id, "night");
+        assert_eq!(resolve_palette("gone", &customs, true).bg, night().bg);
     }
 }

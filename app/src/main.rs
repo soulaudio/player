@@ -7298,7 +7298,7 @@ mod tests {
             rt.find("remote-health-indicator").is_some(),
             "the indicator shows with enabled remotes present"
         );
-        let p = theme::palette(true);
+        let p = theme::night();
         assert_eq!(
             el_info(&rt, "remote-health-dot").fill,
             p.online,
@@ -7320,7 +7320,7 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let p = theme::palette(true);
+        let p = theme::night();
         assert_eq!(
             el_info(&rt, "remote-health-dot").fill,
             p.warning,
@@ -7341,7 +7341,7 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let p = theme::palette(true);
+        let p = theme::night();
         assert_eq!(
             el_info(&rt, "remote-health-dot").fill,
             p.danger,
@@ -15472,7 +15472,7 @@ mod tests {
     #[test]
     fn slider_thumb_is_hidden_until_hover() {
         fn solo_slider(_s: &State, cx: &mut Cx<State>) -> El {
-            let p = theme::palette(false);
+            let p = theme::day();
             col().padding(40.0).child(crate::views::slider::slider(
                 "solo",
                 0.5,

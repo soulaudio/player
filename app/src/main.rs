@@ -5985,6 +5985,7 @@ fn main() -> anyhow::Result<()> {
             ("settings-updates-off", scene_settings_updates_off),
             ("settings-appearance", scene_settings_appearance),
             ("add-source-open", scene_add_source_open),
+            ("track-menu", scene_track_menu),
             ("crash-dialog", scene_crash_dialog),
             ("move-dialog", scene_move_dialog),
             ("rosetta-dialog", scene_rosetta_dialog),

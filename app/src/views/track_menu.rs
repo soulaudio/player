@@ -157,9 +157,9 @@ pub(crate) fn close_track_menu(s: &mut State) {
 /// `.anchored_fit` path positions and clamps both anchor kinds.
 const POINT_ANCHOR: &str = "track-menu-point";
 
-/// The root-mounted overlay: `None` when closed. A transparent light-dismiss backdrop plus
-/// the themed panel, anchored under the ⋯ button or at the right-click point (via a 0-size
-/// point element, so rune's `anchored_fit` flips/clamps it to the window either way).
+/// The root-mounted overlay: `None` when closed. Just the themed panel (dismissal is the panel's
+/// own `on_any_press`, no backdrop), anchored under the ⋯ button or at the right-click point (via
+/// a 0-size point element, so rune's `anchored_fit` flips/clamps it to the window either way).
 pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let menu = s.track_menu.as_ref()?;
     let (anchor_key, point): (String, Option<El>) = match &menu.anchor {
@@ -173,6 +173,22 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let mut panel = col()
         .key("track-menu")
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 4.0)
+        // Dismiss-AND-propagate: `on_any_press` observes any button going down (before normal
+        // dispatch) WITHOUT consuming it or taking the hit, so a press OUTSIDE the panel closes
+        // the menu AND still reaches whatever is under it (sidebar Play, another row, a transport
+        // button) in one click. A press INSIDE is left alone: items handle their own clicks and a
+        // gap press is a no-op. This is the hook rune added as `El::on_any_press`
+        // (anomalyco/rune#2090; we requested it as #2947), the reason for the rune pin bump.
+        .on_any_press(
+            |st: &mut State,
+             _btn: rune::PointerButton,
+             p: rune::PointerEvent,
+             _tx: &mut rune::Tx| {
+                if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+                    close_track_menu(st);
+                }
+            },
+        )
         .focus_group()
         .fill(p.card)
         .radius(radius::MD)

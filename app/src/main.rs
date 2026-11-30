@@ -4351,22 +4351,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = uninstall_overlay(s, &p) {
         overlays.push(dialog);
     }
-    let mut root = el().key("overlay-root").w_full().h_full();
-    // While a track context menu is open, a press that nothing closer handles (dead space, a
-    // label, a plain container) dismisses it, so it closes universally without a blocking
-    // scrim. A press that DOES land on a handler (a row, the sidebar, a button) runs that
-    // handler, which closes the menu itself; the press reaches it because there is no scrim.
-    // Attached ONLY while open so it never re-routes presses (e.g. text selection) otherwise.
-    if s.track_menu.is_some() {
-        root = root
-            .on_press(views::track_menu::close_track_menu)
-            .on_secondary_press(|s: &mut State, _p: rune::PointerPress, _tx: &mut Tx| {
-                views::track_menu::close_track_menu(s)
-            })
-            // `on_press` would promote this to a nameless "button" in the a11y tree; it is
-            // just a dismiss catcher (keyboard users dismiss with Escape), so keep it a group.
-            .role("group");
-    }
+    let root = el().key("overlay-root").w_full().h_full();
     root.child(shell).children(overlays)
 }
 
@@ -19287,8 +19272,9 @@ mod tests {
         (rt, id1, id2)
     }
 
-    /// Click-through dismiss: left-clicking a track plays it AND closes the open menu in one
-    /// click (there is no blocking scrim, so the press reaches the row).
+    /// Close-AND-propagate: left-clicking a track closes the open menu (the panel's `on_any_press`
+    /// observes the outside press) AND plays the row in the one click, because `on_any_press` does
+    /// not consume the press, so it still reaches the row. This is the whole point of the feature.
     #[test]
     fn left_click_a_track_plays_and_closes_the_open_menu() {
         let (mut rt, _id1, id2) = tracks_with_menu_on_first_row();
@@ -19321,8 +19307,25 @@ mod tests {
         );
     }
 
-    /// A press on empty content (below the rows, where nothing else handles it) dismisses the
-    /// menu universally, via the root-level catch `view` mounts only while a menu is open.
+    /// Clicking a control in the sidebar (the play/pause button) while the menu is open must
+    /// dismiss it too: `on_any_press` observes the outside press wherever it lands.
+    #[test]
+    fn clicking_the_sidebar_play_button_closes_the_menu() {
+        let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();
+        assert!(rt.find("track-menu").is_some(), "menu open");
+        let (px, py) = rt.find("play-pause").expect("sidebar play button renders");
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(
+            rt.state.track_menu.is_none(),
+            "clicking the sidebar play button dismisses the open menu"
+        );
+    }
+
+    /// A press on empty content (below the rows) dismisses the menu: the panel's `on_any_press`
+    /// sees the outside press and closes, without consuming it.
     #[test]
     fn a_press_in_empty_content_closes_the_menu() {
         let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();

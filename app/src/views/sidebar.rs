@@ -223,7 +223,6 @@ fn nav_item(
                 s.albums_filters_open = false;
                 s.album_genre_filter.clear();
                 s.playlist_new_buf = rune::TextEdit::new("");
-                s.track_menu = None;
                 s.route = route;
                 s.mobile_show_content = true;
             });
@@ -325,7 +324,6 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                 .radius(radius::MD)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
-                    s.track_menu = None;
                     s.route = Route::Settings;
                     s.mobile_show_content = true;
                 })

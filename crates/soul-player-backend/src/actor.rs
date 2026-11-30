@@ -1538,7 +1538,7 @@ mod tests {
         }
     }
 
-    /// Guards the folder-switch / loader race the retired Tauri e2e test
+    /// Guards the folder-switch / loader race the retired e2e test
     /// (`folder_switch_loads_the_new_library`, #2) covered flakily: after the library
     /// is swapped mid-playback, a play against the NEW library's ids must resolve and
     /// play the NEW track. The loader reads the shared library fresh on every request

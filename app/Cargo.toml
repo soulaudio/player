@@ -191,7 +191,7 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "07c369b13e8bd8
 windows = { version = "0.62", features = ["UI_Notifications", "Data_Xml_Dom", "Foundation"] }
 windows-registry = "0.6"
 
-# cargo-packager (the "Tauri bundler without the webview"), produces an UNSIGNED
+# cargo-packager (a standalone installer bundler, no webview), produces an UNSIGNED
 # installer today (SmartScreen nags); the signed updater + OS code-signing +
 # release CI are the deferred half of Phase 3. Build:  cargo packager --release
 # (from app). name/version/authors come from [package] above.

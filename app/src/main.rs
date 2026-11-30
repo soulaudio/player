@@ -4510,37 +4510,6 @@ fn crash_dialog(p: &theme::Palette) -> El {
         )
 }
 
-/// The current page's title, shown in the mobile back bar.
-pub(crate) fn mobile_title(s: &State) -> String {
-    match s.route {
-        Route::Home => t!("nav.home").to_string(),
-        Route::Library => t!("nav.tracks").to_string(),
-        Route::Albums => t!("nav.albums").to_string(),
-        Route::Album => s
-            .open_album
-            .as_ref()
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| t!("nav.albums").to_string()),
-        Route::Artists => t!("nav.artists").to_string(),
-        Route::Artist => s
-            .open_artist
-            .clone()
-            .unwrap_or_else(|| t!("nav.artists").to_string()),
-        Route::Genres => t!("nav.genres").to_string(),
-        Route::Genre => s
-            .open_genre
-            .clone()
-            .unwrap_or_else(|| t!("nav.genres").to_string()),
-        Route::Playlists => t!("nav.playlists").to_string(),
-        Route::Playlist => s
-            .open_playlist
-            .and_then(|id| s.playlists.get(id))
-            .map(|pl| pl.name.clone())
-            .unwrap_or_else(|| t!("nav.playlists").to_string()),
-        Route::Settings => t!("settings.title").to_string(),
-    }
-}
-
 /// Show or hide a primary nav item (Settings → Navigation), persisting the
 /// change. Hiding only removes the sidebar entry; the Settings gear is always
 /// reachable, so the nav can never strand the user.
@@ -18657,12 +18626,12 @@ mod tests {
         );
     }
 
-    /// On the mobile CONTENT screen the back arrow + page title live IN the title
-    /// bar, and still coexist with the trailing scan-activity and remote (cloud)
-    /// indicators without overflowing: the title truncates and the scan widget
-    /// picks its narrow variant from the band width. Swept across phone widths.
+    /// On the mobile CONTENT screen the back arrow lives IN the title bar and still
+    /// coexists with the trailing scan-activity and remote (cloud) indicators
+    /// without overflowing: the scan widget picks its narrow variant from the band
+    /// width. Swept across phone widths.
     #[test]
-    fn the_mobile_title_bar_fits_back_title_scan_and_cloud() {
+    fn the_mobile_title_bar_fits_back_scan_and_cloud() {
         for w in [360.0_f32, 420.0, 540.0] {
             let rt = booted(w, 760.0, |s| {
                 s.route = Route::Albums;
@@ -18675,7 +18644,6 @@ mod tests {
                 s.sources.push(online_remote_status("http://cloud.test"));
             });
             assert!(rt.find("mobile-back").is_some(), "@{w}: back lives in the band");
-            assert!(rt.find("mobile-title").is_some(), "@{w}: title lives in the band");
             assert!(rt.find("titlebar-scan").is_some(), "@{w}: the scan widget shows");
             assert!(
                 rt.find("remote-health-indicator").is_some(),
@@ -20011,8 +19979,8 @@ mod tests {
             "with the resize handle"
         );
         assert!(
-            rt.find("mobile-title").is_none(),
-            "and no mobile back/title in the band on desktop"
+            rt.find("mobile-back").is_none(),
+            "and no mobile back control in the band on desktop"
         );
     }
 

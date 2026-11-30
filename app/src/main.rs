@@ -681,8 +681,12 @@ struct State {
     /// so it never repeats across sessions.
     tray_hint_seen: bool,
     /// Runtime-only: set when the window hides to the tray for the first time, so the
-    /// one-time hint banner renders the next time the window is visible. Not persisted.
+    /// one-time "minimized to tray" toast (`views::toast`) shows the next time the window is
+    /// visible. Not persisted (the persisted `tray_hint_seen` gates re-arming).
     tray_hint_pending: bool,
+    /// The update version whose "update available" toast the user dismissed, so it is not
+    /// re-raised for the SAME version (a newer one re-raises it). Runtime-only.
+    update_toast_dismissed: Option<String>,
     /// Which baked axis the library list is ordered by.
     sort_axis: BrowseAxis,
     /// An optional client-side loudness sort layered over `sort_axis` (DR or Integrated
@@ -1170,6 +1174,7 @@ impl State {
             minimize_to_tray: config::load_minimize_to_tray(),
             tray_hint_seen: config::load_tray_hint_seen(),
             tray_hint_pending: false,
+            update_toast_dismissed: None,
             sort_axis: BrowseAxis::ArtistAlbumTrack,
             loudness_sort: None,
             loudness_dirty: false,
@@ -2524,9 +2529,9 @@ fn note_first_hide_to_tray(s: &mut State) {
     }
 }
 
-/// Dismiss the one-time tray hint banner and record, persistently, that it has now been
-/// shown, so it never appears again.
-fn dismiss_tray_hint(s: &mut State) {
+/// Dismiss the one-time tray hint and record, persistently, that it has now been shown, so
+/// it never appears again. Called from the toast's ✕ / "Turn off" (see `views::toast`).
+pub(crate) fn dismiss_tray_hint(s: &mut State) {
     s.tray_hint_pending = false;
     if !s.tray_hint_seen {
         s.tray_hint_seen = true;
@@ -4433,6 +4438,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
     overlays.extend(views::playlists::new_playlist_overlay(s, &p));
+    // The bottom-right notification stack (minimized-to-tray, update available, ...). Pinned
+    // to the corner and sized to its content, so it never blocks the UI; added before the
+    // modals so a modal dialog still draws above it.
+    overlays.extend(views::toast::overlay(s, &p, vp));
     // The crash-report modal draws over everything, on any route, last, so it
     // stacks above any panel still mounted beneath it.
     if let Some(dialog) = crash_overlay(s, &p) {
@@ -4517,44 +4526,6 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
     )
 }
 
-/// The one-time "still running in the tray" hint banner, shown the first time the window
-/// is reopened after it hid to the tray (`tray_hint_pending`), then dismissed for good. It
-/// reassures the user that closing the window kept Soul Player playing, and points at the
-/// setting to turn it off. Mirrors [`playback_notice_banner`] (top-of-content, ✕ to close).
-fn tray_hint_banner(s: &State, p: &theme::Palette) -> Option<El> {
-    use crate::ui::{radius, space};
-    if !s.tray_hint_pending {
-        return None;
-    }
-    let dismiss = el()
-        .key("tray-hint-dismiss")
-        .role("button")
-        .label(t!("playback.dismiss").to_string())
-        .focusable(true)
-        .padding(space::XS)
-        .radius(radius::SM)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(dismiss_tray_hint)
-        .child(rune::text("\u{2715}".to_string()).color(p.text_secondary));
-    Some(
-        row()
-            .key("tray-hint")
-            .w_full()
-            .gap(space::SM)
-            .padding(space::MD)
-            .fill(p.card)
-            .border(1.0, p.border)
-            .child(
-                rune::text(t!("tray.stillRunning").to_string())
-                    .key("tray-hint-text")
-                    .color(p.text_secondary)
-                    .wrap()
-                    .grow(1.0),
-            )
-            .child(dismiss),
-    )
-}
-
 fn content_pane(
     s: &State,
     p: &theme::Palette,
@@ -4606,11 +4577,6 @@ fn content_pane(
     // A standing "couldn't play that track" banner sits above whatever page is showing, so the
     // reason a play attempt produced silence is visible everywhere, not buried in one page.
     if let Some(banner) = playback_notice_banner(s, p) {
-        content = content.child(banner);
-    }
-    // The one-time "it kept running in the tray" hint, shown on the first reopen after a
-    // hide-to-tray, likewise standing above the page.
-    if let Some(banner) = tray_hint_banner(s, p) {
         content = content.child(banner);
     }
     content.child(inner)
@@ -5772,6 +5738,13 @@ fn scene_uninstall_dialog(s: &mut State) {
 fn scene_crash_dialog(s: &mut State) {
     s.crashed_last_session = true;
 }
+/// Both notification toasts at once (minimized-to-tray + an available update), so `--snap`
+/// captures the bottom-right `views::toast` stack and the a11y sweep checks its controls.
+fn scene_toasts(s: &mut State) {
+    s.tray_hint_pending = true;
+    s.update.supported = true;
+    s.update.status = updater::UpdateStatus::Available(scene_update_found());
+}
 /// German settings scenes: the longest-label locale we ship, for catching text
 /// overflow in `--snap`. `apply_locale` (not `set_locale_pref`) so the snapshot
 /// never writes the user's persisted language.
@@ -6584,6 +6557,7 @@ fn main() -> anyhow::Result<()> {
             ("add-source-open", scene_add_source_open),
             ("track-menu", scene_track_menu),
             ("crash-dialog", scene_crash_dialog),
+            ("toasts", scene_toasts),
             ("move-dialog", scene_move_dialog),
             ("rosetta-dialog", scene_rosetta_dialog),
             ("uninstall-dialog", scene_uninstall_dialog),
@@ -8554,10 +8528,10 @@ mod tests {
         assert!(!s.tray_hint_pending, "the hint shows at most once, ever");
     }
 
-    /// The hint banner renders through the real `view` when pending, and its ✕ clears it,
-    /// end to end (so reopening the window after a hide shows the reassurance, once).
+    /// The minimized-to-tray TOAST renders through the real `view` when pending, and its ✕
+    /// clears it + persists "seen", end to end (so reopening after a hide reassures once).
     #[test]
-    fn the_tray_hint_banner_renders_and_dismisses() {
+    fn the_tray_toast_renders_and_dismisses() {
         let _g = config::use_test_config_dir();
         let env = Env {
             system_dark: true,
@@ -8569,16 +8543,43 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.0);
         assert!(
-            rt.find("tray-hint").is_some(),
-            "the hint banner shows while pending"
+            rt.find("toast-tray").is_some(),
+            "the minimized-to-tray toast shows while pending"
         );
-        click_key(&mut rt, "tray-hint-dismiss");
+        click_key(&mut rt, "toast-tray-dismiss");
         rt.frame(0.0);
         assert!(!rt.state.tray_hint_pending, "the ✕ clears the pending hint");
-        assert!(rt.find("tray-hint").is_none(), "and the banner is gone");
+        assert!(rt.find("toast-tray").is_none(), "and the toast is gone");
         assert!(
             rt.state.tray_hint_seen && config::load_tray_hint_seen(),
             "dismissing records the hint as seen, so it never shows again"
+        );
+    }
+
+    /// The "Turn off" action on the tray toast disables the preference AND dismisses it,
+    /// through the real `view`.
+    #[test]
+    fn the_tray_toast_turn_off_disables_the_preference() {
+        let _g = config::use_test_config_dir();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = populated_state();
+        set_minimize_to_tray(&mut s, true);
+        s.tray_hint_pending = true;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        click_key(&mut rt, "toast-tray-off");
+        rt.frame(0.0);
+        assert!(
+            !rt.state.minimize_to_tray && !config::load_minimize_to_tray(),
+            "Turn off disables + persists the preference"
+        );
+        assert!(
+            !rt.state.tray_hint_pending && rt.find("toast-tray").is_none(),
+            "and dismisses the toast"
         );
     }
 
@@ -21235,6 +21236,7 @@ mod tests {
         ("organize-confirm", scene_organize_confirm),
         ("signal-path-open", scene_signal_path_open),
         ("crash-dialog", scene_crash_dialog),
+        ("toasts", scene_toasts),
         ("move-dialog", scene_move_dialog),
         ("rosetta-dialog", scene_rosetta_dialog),
         ("uninstall-dialog", scene_uninstall_dialog),

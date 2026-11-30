@@ -131,6 +131,13 @@ pub static KEYBOARD: Icon = stroke_icon!(
 
 pub static PLUS: Icon = stroke_icon!("plus", r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#);
 
+/// Lucide "more-horizontal": three dots, the Spotify-style "more options" (⋯)
+/// affordance on a track row (revealed on hover). Source: lucide.dev/icons/more-horizontal.
+pub static MORE_HORIZONTAL: Icon = stroke_icon!(
+    "more-horizontal",
+    r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#
+);
+
 /// lucide `minus`: the artwork-crop zoom-out button. Source: lucide.dev/icons/minus.
 pub static MINUS: Icon = stroke_icon!("minus", r#"<path d="M5 12h14"/>"#);
 

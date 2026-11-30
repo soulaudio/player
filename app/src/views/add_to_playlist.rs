@@ -451,7 +451,7 @@ mod tests {
     /// view tests use), falling back to an empty placeholder when it's
     /// closed so the view fn always returns an `El`.
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-        let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+        let p = crate::current_palette(s, cx.system_dark());
         overlay(s, &p).unwrap_or_else(|| el().key("add-to-playlist-none"))
     }
 

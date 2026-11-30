@@ -1270,7 +1270,7 @@ mod tests {
     /// pattern other view tests use), reading the active theme/scale off
     /// `cx` the same way `main.rs`'s own `view` does.
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-        let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+        let p = crate::current_palette(s, cx.system_dark());
         let scale = cx.env().scale;
         player_panel(s, &p, cx, scale)
     }

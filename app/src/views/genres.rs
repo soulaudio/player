@@ -470,7 +470,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             genres_page(s, &p, cx)
         }
 
@@ -532,7 +532,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             genres_page(s, &p, cx)
         }
 

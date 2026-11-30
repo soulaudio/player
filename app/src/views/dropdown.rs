@@ -96,7 +96,7 @@ where
         // light there), so there's no shadow.
         .border_sides([1.0, 1.0, 1.0, 1.0], p.border)
         .padding(space::XXS)
-        .gap(2.0)
+        .gap(space::XXS)
         .min_h(0.0);
     menu = match width {
         Some(w) => menu.w(w.max(140.0)),

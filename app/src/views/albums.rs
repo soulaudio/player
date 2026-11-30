@@ -1040,7 +1040,7 @@ mod tests {
     fn albums_grid_virtualizes_a_huge_library() {
         use rune::{Env, Runtime};
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
@@ -1241,7 +1241,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1287,7 +1287,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1350,7 +1350,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1401,7 +1401,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1454,7 +1454,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }
@@ -1514,7 +1514,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }
@@ -1559,7 +1559,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }
@@ -1590,7 +1590,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }
@@ -1695,7 +1695,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1772,7 +1772,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
 
@@ -1845,7 +1845,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
 
@@ -1923,7 +1923,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }
@@ -1984,7 +1984,7 @@ mod tests {
 
     fn render_album_page(s: State) -> rune::Runtime<State> {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }
@@ -2125,7 +2125,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             album_detail(s, &p, cx, scale)
         }

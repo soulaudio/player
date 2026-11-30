@@ -385,7 +385,7 @@ mod tests {
     /// `albums.rs`'s own render tests use), so a route change elsewhere in
     /// `State` can't affect what's asserted here.
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-        let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+        let p = crate::current_palette(s, cx.system_dark());
         let scale = cx.env().scale;
         // Mirror `main.rs`'s view: the page plus the New-playlist modal overlay,
         // so a test can reach the modal's field once "New playlist" opens it.

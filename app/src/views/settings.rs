@@ -1370,22 +1370,82 @@ fn theme_swatches(pal: &Palette) -> El {
         .child(swatch(pal.danger, pal.border))
 }
 
-/// One selectable theme tile: name over a swatch preview, a primary ring when
-/// active. Clicking applies (and persists) the theme immediately.
-fn theme_card(id: &str, name: String, preview: El, active: bool, p: &Palette) -> El {
+/// A subtle ghost icon button for a theme card's actions (no fill; a hover wash).
+/// Lives inside the clickable card, so its own press handles the action while the
+/// card keeps select-on-press elsewhere.
+fn theme_card_icon(
+    key: String,
+    glyph: &'static Icon,
+    a11y: String,
+    p: &Palette,
+    on: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .padding(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .child(icon(glyph, 15.0).color(p.text_secondary))
+        .on_press(move |st: &mut State| on(st))
+}
+
+/// Ghost icon button that opens a file dialog (a card's Export).
+fn theme_card_icon_tx(
+    key: String,
+    glyph: &'static Icon,
+    a11y: String,
+    p: &Palette,
+    on: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .padding(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .child(icon(glyph, 15.0).color(p.text_secondary))
+        .on_press_tx(move |st: &mut State, tx: &mut Tx| on(st, tx))
+}
+
+/// One selectable theme tile: a header row (name + optional action icons) over a
+/// swatch preview, a primary ring when active. Clicking the tile applies the
+/// theme; the action icons handle their own press.
+fn theme_card(
+    id: &str,
+    name: String,
+    preview: El,
+    active: bool,
+    actions: Option<El>,
+    p: &Palette,
+) -> El {
     let id = id.to_string();
+    let mut header = row().center_y().gap(space::XS).child(
+        text(name.clone())
+            .font(type_::ITEM)
+            .color(p.fg)
+            .grow(1.0)
+            .truncate(),
+    );
+    if let Some(a) = actions {
+        header = header.child(a);
+    }
     col()
         .key(format!("theme-card-{id}"))
         .role("option")
-        .label(name.clone())
+        .label(name)
         .focusable(true)
-        .gap(space::XS)
-        .padding(space::SM)
+        .gap(space::SM)
+        .padding(space::MD)
         .radius(radius::MD)
         .cursor(Cursor::Pointer)
         .fill(p.muted)
         .border(2.0, if active { p.primary } else { p.border })
-        .child(text(name).font(type_::ITEM).color(p.fg))
+        .child(header)
         .child(preview)
         .on_press(move |s: &mut State| set_active_theme(s, id.clone()))
 }
@@ -1432,49 +1492,6 @@ fn theme_icon_btn_tx(
         .on_press_tx(move |s: &mut State, tx: &mut Tx| on(s, tx))
 }
 
-/// An icon-only chip button that mutates state (Edit, Delete). The accessible
-/// name comes from `a11y` since there is no visible text.
-fn theme_icon_chip(
-    key: String,
-    glyph: &'static Icon,
-    a11y: String,
-    p: &Palette,
-    on: impl Fn(&mut State) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(a11y)
-        .focusable(true)
-        .px(space::XS)
-        .py(space::XXS)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .fill(p.muted)
-        .child(icon(glyph, 15.0).color(p.text_secondary))
-        .on_press(move |st: &mut State| on(st))
-}
-
-/// An icon-only chip button that opens a file dialog (per-theme Export).
-fn theme_icon_chip_tx(
-    key: String,
-    glyph: &'static Icon,
-    a11y: String,
-    p: &Palette,
-    on: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(a11y)
-        .focusable(true)
-        .px(space::XS)
-        .py(space::XXS)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .fill(p.muted)
-        .child(icon(glyph, 15.0).color(p.text_secondary))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| on(s, tx))
-}
-
 /// The localized label for colour token `i` (0..13, in `theme::TOKEN_NAMES` order).
 fn token_label(i: usize) -> String {
     match i {
@@ -1495,38 +1512,7 @@ fn token_label(i: usize) -> String {
     .to_string()
 }
 
-/// A custom theme: the selectable card, with Export and Delete (or a delete
-/// confirmation) beneath it. The actions sit outside the clickable card so they
-/// do not fight its select-on-press.
-/// The per-theme Export chip: writes the spec's JSON to a chosen file.
-fn theme_export_chip(spec: &crate::theme::ThemeSpec, p: &Palette) -> El {
-    let spec_for_export = spec.clone();
-    theme_icon_chip_tx(
-        format!("theme-export-{}", spec.id),
-        &icons::DOWNLOAD,
-        t!("settings.themeExport").to_string(),
-        p,
-        move |_s, tx| {
-            let spec = spec_for_export.clone();
-            let file_name = format!("{}.json", spec.id);
-            tx.save_file(
-                FileDialogOptions {
-                    title: t!("settings.themeExport").to_string(),
-                    file_name: Some(file_name),
-                    ..Default::default()
-                }
-                .filter("Theme (*.json)", &["json"]),
-                move |_s: &mut State, result, _tx| {
-                    if let Ok(Some(path)) = result {
-                        crate::export_theme_file(&spec, &path);
-                    }
-                },
-            );
-        },
-    )
-}
-
-/// A selectable theme card with its actions beneath it. Every concrete theme
+/// A selectable theme card with its actions in the header. Every concrete theme
 /// (built-in or custom) can be edited and exported; a built-in's Edit forks it
 /// into a new custom (it can't be changed in place). Only a custom can be
 /// deleted. The actions sit outside the clickable card so they don't fight its
@@ -1540,18 +1526,11 @@ fn theme_card_with_actions(
     system_dark: bool,
 ) -> El {
     let pal = Palette::from(spec);
-    let card = theme_card(
-        &spec.id,
-        display_name,
-        theme_swatches(&pal),
-        s.active_theme == spec.id,
-        p,
-    );
     let confirming = is_custom && s.theme_delete_confirm.as_deref() == Some(spec.id.as_str());
     let actions = if confirming {
         let id = spec.id.clone();
         row()
-            .gap(space::XXS)
+            .gap(space::XS)
             .child(theme_chip(
                 format!("theme-delete-confirm-{}", spec.id),
                 t!("settings.themeDeleteConfirm").to_string(),
@@ -1567,7 +1546,7 @@ fn theme_card_with_actions(
     } else {
         let edit_id = spec.id.clone();
         // A custom edits in place; a built-in forks into a new custom.
-        let edit = theme_icon_chip(
+        let edit = theme_card_icon(
             format!("theme-edit-{}", spec.id),
             &icons::PENCIL,
             t!("settings.themeEdit").to_string(),
@@ -1580,14 +1559,34 @@ fn theme_card_with_actions(
                 }
             },
         );
-        let mut r = row()
-            .gap(space::XXS)
-            .flex_wrap()
-            .child(edit)
-            .child(theme_export_chip(spec, p));
+        let spec_for_export = spec.clone();
+        let export = theme_card_icon_tx(
+            format!("theme-export-{}", spec.id),
+            &icons::DOWNLOAD,
+            t!("settings.themeExport").to_string(),
+            p,
+            move |_s, tx| {
+                let spec = spec_for_export.clone();
+                let file_name = format!("{}.json", spec.id);
+                tx.save_file(
+                    FileDialogOptions {
+                        title: t!("settings.themeExport").to_string(),
+                        file_name: Some(file_name),
+                        ..Default::default()
+                    }
+                    .filter("Theme (*.json)", &["json"]),
+                    move |_s: &mut State, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            crate::export_theme_file(&spec, &path);
+                        }
+                    },
+                );
+            },
+        );
+        let mut r = row().gap(space::NONE).child(edit).child(export);
         if is_custom {
             let del_id = spec.id.clone();
-            r = r.child(theme_icon_chip(
+            r = r.child(theme_card_icon(
                 format!("theme-delete-{}", spec.id),
                 &icons::TRASH,
                 t!("settings.themeDelete").to_string(),
@@ -1597,7 +1596,14 @@ fn theme_card_with_actions(
         }
         r
     };
-    col().gap(space::XXS).child(card).child(actions)
+    theme_card(
+        &spec.id,
+        display_name,
+        theme_swatches(&pal),
+        s.active_theme == spec.id,
+        Some(actions),
+        p,
+    )
 }
 
 /// The theme-import button (icon + label): opens a file picker, then validates
@@ -1660,6 +1666,7 @@ fn theme_grid(s: &State, p: &Palette, system_dark: bool) -> El {
         t!("settings.themeSystem").to_string(),
         system_preview,
         s.active_theme == "system",
+        None,
         p,
     ));
     for spec in crate::theme::builtin_specs() {
@@ -1753,8 +1760,8 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
             .label(label.clone())
             .single_line()
             .w_full()
-            .px(space::XS)
-            .py(space::XXS)
+            .px(space::SM)
+            .py(space::XS)
             .radius(radius::SM)
             .fill(p.primary.alpha(fx::SELECTED))
             .color(p.fg)
@@ -1770,8 +1777,8 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .px(space::XS)
-            .py(space::XXS)
+            .px(space::SM)
+            .py(space::XS)
             .radius(radius::SM)
             .fill(p.muted)
             .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i))
@@ -2062,10 +2069,10 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
         }
         form = form.child(
             col()
-                .gap(space::XS)
+                .gap(space::SM)
                 .child(
                     text(group_label(gi))
-                        .font(type_::CAPTION)
+                        .font(type_::LABEL)
                         .color(p.text_secondary),
                 )
                 .child(rows),
@@ -2146,13 +2153,13 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
         .key("theme-editor")
         .focus_group()
         .w(dialog_w)
-        .max_h(680.0)
+        .max_h(700.0)
         .fill(p.card)
-        .radius(radius::MD)
+        .radius(radius::LG)
         .border_sides([1.0; 4], p.border)
-        .padding(space::LG)
-        .gap(space::MD)
-        .child(text(title).font(type_::TITLE).color(p.fg).wrap())
+        .padding(space::XL)
+        .gap(space::LG)
+        .child(text(title).font(type_::HEADING).color(p.fg).wrap())
         .child(body)
         .child(buttons)
         .modal(true, crate::close_theme_editor);

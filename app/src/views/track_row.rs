@@ -369,6 +369,9 @@ pub(crate) fn track_row(
             );
         })
         .on_press(move |st: &mut State| {
+            // A left-click dismisses any open track menu AND plays the row in the one click
+            // (the menu has no blocking scrim, so the press reaches the row).
+            crate::views::track_menu::close_track_menu(st);
             // Clicking the row plays that track, or toggles pause/resume when it is
             // already the one playing, so re-clicking the current row pauses rather
             // than restarting it.

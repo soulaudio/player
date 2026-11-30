@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use rune::{Align, Cursor, El, Icon, Side, WheelEvent, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, PointerPress, Side, Tx, WheelEvent, col, el, icon, row, text};
 use soul_player_host::{Command, TrackLocator};
 
 use crate::State;
@@ -235,6 +235,12 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
                 .h_full()
                 .fill(p.card.alpha(0.0))
                 .on_press(close_track_menu)
+                // Right-clicking away dismisses too, not just a left-click: the full-window
+                // backdrop catches the press (so it never lands a second menu on top of this
+                // one), matching how every desktop context menu closes on an outside click.
+                .on_secondary_press(|s: &mut State, _press: PointerPress, _tx: &mut Tx| {
+                    close_track_menu(s);
+                })
                 .on_wheel(|s: &mut State, _ev: WheelEvent, _tx| {
                     close_track_menu(s);
                     true

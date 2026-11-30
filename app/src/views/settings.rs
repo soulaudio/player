@@ -3034,6 +3034,9 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
             .role("button")
             .focusable(true)
             .cursor(Cursor::Pointer)
+            // Truncate a long user-renamed unit so it never pushes the trailing
+            // pencil/On/remove chips off a narrow card.
+            .truncate()
             .on_double_press(move |st: &mut State| start_dsp_rename(st, i))
     };
     // Drag-reorder grip. Cards vary wildly in height (an expanded card is many times
@@ -3136,8 +3139,10 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>) -> El {
         .gap(space::SM)
         .child(grip)
         .child(chevron)
-        .child(label)
-        .child(el().grow(1.0))
+        // The label grows and absorbs the slack (so it is also the spacer that
+        // pushes the trailing chips to the right edge); `min_w(0)` lets it truncate
+        // rather than overflow when the card is narrow.
+        .child(label.grow(1.0).min_w(0.0))
         .child(pencil)
         .child(enable)
         .child(remove);

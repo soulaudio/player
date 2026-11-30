@@ -5511,6 +5511,14 @@ fn scene_m_settings_audio(s: &mut State) {
     scene_settings_audio(s);
     s.mobile_show_content = true;
 }
+fn scene_m_settings_data(s: &mut State) {
+    scene_settings_music(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_eq(s: &mut State) {
+    scene_settings_audio_eq(s);
+    s.mobile_show_content = true;
+}
 fn scene_m_playlist(s: &mut State) {
     scene_playlist_detail(s);
     s.mobile_show_content = true;
@@ -6058,6 +6066,8 @@ fn main() -> anyhow::Result<()> {
             ("m-artist", scene_m_artist),
             ("m-settings", scene_m_settings),
             ("m-settings-audio", scene_m_settings_audio),
+            ("m-settings-data", scene_m_settings_data),
+            ("m-settings-eq", scene_m_settings_eq),
             ("m-playlist", scene_m_playlist),
             ("m-scan", scene_m_scan),
             ("queue", scene_queue),

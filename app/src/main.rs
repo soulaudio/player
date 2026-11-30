@@ -2095,8 +2095,7 @@ pub(crate) fn import_theme_json(s: &mut State, json: &str) -> theme::ValidationR
     let _ = config::save_custom_theme(&spec);
     s.custom_themes.retain(|t| t.id != spec.id);
     s.custom_themes.push(spec.clone());
-    s.custom_themes
-        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    s.custom_themes.sort_by_key(|t| t.name.to_lowercase());
     set_active_theme(s, spec.id);
     result
 }
@@ -2261,8 +2260,7 @@ pub(crate) fn save_theme_editor(s: &mut State) {
     let _ = config::save_custom_theme(&draft);
     s.custom_themes.retain(|t| t.id != draft.id);
     s.custom_themes.push(draft.clone());
-    s.custom_themes
-        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    s.custom_themes.sort_by_key(|t| t.name.to_lowercase());
     s.theme_editor = None;
     s.theme_edit_token = None;
     s.theme_feedback = None;

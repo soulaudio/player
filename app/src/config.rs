@@ -721,7 +721,7 @@ pub fn load_custom_themes() -> Vec<crate::theme::ThemeSpec> {
             _ => tracing::warn!(path = %path.display(), "skipping invalid theme file"),
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|t| t.name.to_lowercase());
     out
 }
 
@@ -1538,14 +1538,19 @@ mod tests {
     /// `active_theme` ("day"/"night"/"system") when the new key is absent.
     #[test]
     fn legacy_theme_migrates_to_active_theme() {
-        let mut cfg = Config::default();
-        cfg.theme = "dark".into();
-        cfg.active_theme = String::new();
+        let cfg = Config {
+            theme: "dark".into(),
+            active_theme: String::new(),
+            ..Default::default()
+        };
         save(&cfg);
         assert_eq!(load().active_theme, "night");
 
-        cfg.theme = "light".into();
-        cfg.active_theme = String::new();
+        let cfg = Config {
+            theme: "light".into(),
+            active_theme: String::new(),
+            ..Default::default()
+        };
         save(&cfg);
         assert_eq!(load().active_theme, "day");
     }

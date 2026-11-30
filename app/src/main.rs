@@ -4504,39 +4504,17 @@ fn move_to_applications(s: &mut State, tx: &mut Tx) {
 /// the two choices. Escape / an outside press is "Keep Here" for this session
 /// only, so a dismissal never silences the prompt for good.
 fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
-    use crate::ui::{radius, space, type_};
     let o = s.move_offer.as_ref()?;
     let (body_key, body) = match o.place {
         app_location::Place::DiskImage { .. } => ("move-body-dmg", t!("move.bodyDiskImage")),
         _ => ("move-body", t!("move.body")),
     };
-    let button = |key: &'static str, label: String, primary: bool| {
-        el().key(key)
-            .role("button")
-            .label(label.clone())
-            .focusable(true)
-            .padding(space::MD)
-            .radius(radius::MD)
-            .fill(if primary { p.primary } else { p.bg })
-            .border(1.0, if primary { p.primary } else { p.border })
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .child(rune::text(label).color(if primary { p.bg } else { p.fg }))
-    };
-    let mut card = col()
-        .key("move-dialog")
-        .w_full()
-        .max_w(400.0)
-        .fill(p.card)
-        .radius(radius::LG)
-        .border(1.0, p.border)
-        .padding(space::LG)
-        .gap(space::MD)
-        .child(
-            rune::text(t!("move.title").to_string())
-                .font(type_::TITLE)
-                .color(p.fg),
-        )
+    let mut panel = views::dialog::card("move-dialog", views::dialog::W_MD, p)
+        .child(views::dialog::heading(
+            t!("move.title").to_string(),
+            None,
+            p,
+        ))
         .child(
             rune::text(body.to_string())
                 .key(body_key)
@@ -4544,108 +4522,81 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
                 .wrap(),
         );
     if let Some(e) = &o.error {
-        card = card.child(
+        panel = panel.child(
             rune::text(t!("move.failed", error => e).to_string())
                 .key("move-error")
                 .color(p.danger)
                 .wrap(),
         );
     }
-    let card = card.child(
-        row()
-            .gap(space::SM)
-            .justify_end()
-            .child(button("move-keep", t!("move.keep").to_string(), false).on_press(keep_here))
-            .child(
-                button("move-accept", t!("move.accept").to_string(), true)
-                    .on_press_tx(move_to_applications),
-            ),
-    );
-    Some(
-        col()
-            .key("move-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .px(crate::ui::space::LG)
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .child(card.modal(true, |s: &mut State| s.move_offer = None)),
-    )
+    panel = panel.child(views::dialog::footer(vec![
+        views::dialog::button(
+            "move-keep",
+            t!("move.keep").to_string(),
+            false,
+            true,
+            p,
+            keep_here,
+        ),
+        views::dialog::button_tx(
+            "move-accept",
+            t!("move.accept").to_string(),
+            true,
+            p,
+            move_to_applications,
+        ),
+    ]));
+    Some(views::dialog::scrim("move", panel, |s: &mut State| {
+        s.move_offer = None
+    }))
 }
 
 /// The "Switch to the Apple silicon version?" modal for an Intel build running
 /// under Rosetta. "Not Now" (or Escape) asks again next launch; the Updates
 /// page keeps offering the switch meanwhile.
 fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
-    use crate::ui::{radius, space, type_};
     if !s.rosetta_offer {
         return None;
     }
-    let button = |key: &'static str, label: String, primary: bool| {
-        el().key(key)
-            .role("button")
-            .label(label.clone())
-            .focusable(true)
-            .padding(space::MD)
-            .radius(radius::MD)
-            .fill(if primary { p.primary } else { p.bg })
-            .border(1.0, if primary { p.primary } else { p.border })
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .child(rune::text(label).color(if primary { p.bg } else { p.fg }))
-    };
-    let card = col()
-        .key("rosetta-dialog")
-        .w_full()
-        .max_w(400.0)
-        .fill(p.card)
-        .radius(radius::LG)
-        .border(1.0, p.border)
-        .padding(space::LG)
-        .gap(space::MD)
-        .child(
-            rune::text(t!("rosetta.title").to_string())
-                .font(type_::TITLE)
-                .color(p.fg)
-                .wrap(),
-        )
+    let panel = views::dialog::card("rosetta-dialog", views::dialog::W_MD, p)
+        .child(views::dialog::heading(
+            t!("rosetta.title").to_string(),
+            None,
+            p,
+        ))
         .child(
             rune::text(t!("rosetta.body").to_string())
                 .color(p.text_secondary)
                 .wrap(),
         )
-        .child(
-            row()
-                .gap(space::SM)
-                .justify_end()
-                .child(
-                    button("rosetta-later", t!("rosetta.later").to_string(), false)
-                        .on_press(|s: &mut State| s.rosetta_offer = false),
-                )
-                .child(
-                    button("rosetta-switch", t!("rosetta.switch").to_string(), true)
-                        .on_press(updater::switch_to_native),
-                ),
-        );
-    Some(
-        col()
-            .key("rosetta-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .px(crate::ui::space::LG)
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .child(card.modal(true, |s: &mut State| s.rosetta_offer = false)),
-    )
+        .child(views::dialog::footer(vec![
+            views::dialog::button(
+                "rosetta-later",
+                t!("rosetta.later").to_string(),
+                false,
+                true,
+                p,
+                |s: &mut State| s.rosetta_offer = false,
+            ),
+            views::dialog::button(
+                "rosetta-switch",
+                t!("rosetta.switch").to_string(),
+                true,
+                true,
+                p,
+                updater::switch_to_native,
+            ),
+        ]));
+    Some(views::dialog::scrim("rosetta", panel, |s: &mut State| {
+        s.rosetta_offer = false
+    }))
 }
 
 /// The uninstall confirmation: exactly what goes (and that music stays), the
 /// package-manager command where the package isn't ours to remove, then Cancel
 /// or a red Uninstall that quits the app and removes everything as it closes.
 fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
-    use crate::ui::{radius, space, type_};
+    use crate::ui::space;
     if !s.uninstall_confirm {
         return None;
     }
@@ -4662,34 +4613,12 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
         }
         _ => {}
     }
-    let button = |key: &'static str, label: String, danger: bool| {
-        el().key(key)
-            .role("button")
-            .label(label.clone())
-            .focusable(true)
-            .padding(space::MD)
-            .radius(radius::MD)
-            .fill(if danger { p.danger } else { p.bg })
-            .border(1.0, if danger { p.danger } else { p.border })
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .child(rune::text(label).color(if danger { rune::Color::WHITE } else { p.fg }))
-    };
-    let mut card = col()
-        .key("uninstall-dialog")
-        .w_full()
-        .max_w(420.0)
-        .fill(p.card)
-        .radius(radius::LG)
-        .border(1.0, p.border)
-        .padding(space::LG)
-        .gap(space::MD)
-        .child(
-            rune::text(t!("uninstall.confirmTitle").to_string())
-                .font(type_::TITLE)
-                .color(p.fg)
-                .wrap(),
-        )
+    let mut panel = views::dialog::card("uninstall-dialog", views::dialog::W_MD, p)
+        .child(views::dialog::heading(
+            t!("uninstall.confirmTitle").to_string(),
+            None,
+            p,
+        ))
         .child(
             col().gap(space::XS).children(
                 items
@@ -4703,45 +4632,32 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
                 .wrap(),
         );
     if let uninstall::AppRemoval::PackageManager(cmd) = &plan_app {
-        card = card.child(
+        panel = panel.child(
             rune::text(t!("uninstall.packageManager", command => cmd).to_string())
                 .key("uninstall-package-hint")
                 .color(p.text_secondary)
                 .wrap(),
         );
     }
-    let card = card.child(
-        row()
-            .gap(space::SM)
-            .justify_end()
-            .child(
-                button(
-                    "uninstall-cancel",
-                    t!("uninstall.cancel").to_string(),
-                    false,
-                )
-                .on_press(|s: &mut State| s.uninstall_confirm = false),
-            )
-            .child(
-                button(
-                    "uninstall-confirm",
-                    t!("uninstall.confirm").to_string(),
-                    true,
-                )
-                .on_press_tx(confirm_uninstall),
-            ),
-    );
-    Some(
-        col()
-            .key("uninstall-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .px(crate::ui::space::LG)
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .child(card.modal(true, |s: &mut State| s.uninstall_confirm = false)),
-    )
+    panel = panel.child(views::dialog::footer(vec![
+        views::dialog::button(
+            "uninstall-cancel",
+            t!("uninstall.cancel").to_string(),
+            false,
+            true,
+            p,
+            |s: &mut State| s.uninstall_confirm = false,
+        ),
+        views::dialog::button_danger_tx(
+            "uninstall-confirm",
+            t!("uninstall.confirm").to_string(),
+            p,
+            confirm_uninstall,
+        ),
+    ]));
+    Some(views::dialog::scrim("uninstall", panel, |s: &mut State| {
+        s.uninstall_confirm = false
+    }))
 }
 
 /// Confirmed: stage the uninstall and quit; the quit hook removes everything.
@@ -4766,80 +4682,61 @@ fn crash_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     if !s.crashed_last_session {
         return None;
     }
-    Some(
-        col()
-            .key("crash-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            // Keep a margin so the card never touches the window edges on a phone-width
-            // window; `center()` then centers the max_w-capped dialog within it.
-            .px(crate::ui::space::LG)
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .child(crash_dialog(p).modal(true, dismiss_crash)),
-    )
+    Some(views::dialog::scrim(
+        "crash",
+        crash_dialog(p),
+        dismiss_crash,
+    ))
 }
 
-/// The centered crash-report dialog card: title, a short message, and Dismiss /
-/// Report actions. Report opens the same pre-filled GitHub issue as Settings →
-/// About and closes the dialog.
+/// The centered crash-report dialog card: a short message and Dismiss / Report
+/// actions. Report opens the same pre-filled GitHub issue as Settings → About and
+/// closes the dialog.
 fn crash_dialog(p: &theme::Palette) -> El {
-    use crate::ui::{radius, space};
-    col()
-        .key("crash-dialog")
-        // Caps at 380 on a roomy window but shrinks to the available width on a phone, so
-        // the card never overflows a 320px window.
-        .w_full()
-        .max_w(380.0)
-        .fill(p.card)
-        .radius(radius::LG)
-        .border(1.0, p.border)
-        .padding(space::LG)
-        .gap(space::MD)
-        .child(rune::text(t!("crash.body").to_string()).color(p.fg).wrap())
+    use crate::ui::{fx, radius, space, type_};
+    // Report carries a GitHub glyph, so it is built here rather than via the plain
+    // `dialog::button`; it keeps the shared button's inset, radius, and feedback.
+    let report = el()
+        .key("crash-report")
+        .role("button")
+        .label(t!("crash.report").to_string())
+        .focusable(true)
+        .px(space::LG)
+        .py(space::SM)
+        .radius(radius::SM)
+        .fill(p.primary)
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.bg.alpha(fx::HOVER_FILL))
+        .press(p.bg.alpha(fx::PRESS_FILL))
         .child(
             row()
                 .gap(space::SM)
-                .justify_end()
+                .center_y()
+                .child(rune::icon(&views::icons::GITHUB, 16.0).color(p.bg))
                 .child(
-                    el().key("crash-dismiss")
-                        .role("button")
-                        .label(t!("crash.dismiss").to_string())
-                        .focusable(true)
-                        .padding(space::MD)
-                        .radius(radius::MD)
-                        .fill(p.bg)
-                        .border(1.0, p.border)
-                        .center()
-                        .cursor(rune::Cursor::Pointer)
-                        .child(rune::text(t!("crash.dismiss").to_string()).color(p.fg))
-                        .on_press(dismiss_crash),
-                )
-                .child(
-                    el().key("crash-report")
-                        .role("button")
-                        .label(t!("crash.report").to_string())
-                        .focusable(true)
-                        .padding(space::MD)
-                        .radius(radius::MD)
-                        .fill(p.primary)
-                        .center()
-                        .cursor(rune::Cursor::Pointer)
-                        .child(
-                            row()
-                                .gap(space::SM)
-                                .center_y()
-                                .child(rune::icon(&views::icons::GITHUB, 16.0).color(p.bg))
-                                .child(rune::text(t!("crash.report").to_string()).color(p.bg)),
-                        )
-                        .on_press(|s: &mut State| {
-                            let device = s.output_device.clone();
-                            dismiss_crash(s);
-                            std::thread::spawn(move || crate::report::open_issue(device));
-                        }),
+                    rune::text(t!("crash.report").to_string())
+                        .font(type_::LABEL)
+                        .color(p.bg),
                 ),
         )
+        .on_press(|s: &mut State| {
+            let device = s.output_device.clone();
+            dismiss_crash(s);
+            std::thread::spawn(move || crate::report::open_issue(device));
+        });
+    views::dialog::card("crash-dialog", views::dialog::W_SM, p)
+        .child(rune::text(t!("crash.body").to_string()).color(p.fg).wrap())
+        .child(views::dialog::footer(vec![
+            views::dialog::button(
+                "crash-dismiss",
+                t!("crash.dismiss").to_string(),
+                false,
+                true,
+                p,
+                dismiss_crash,
+            ),
+            report,
+        ]))
 }
 
 /// Show or hide a primary nav item (Settings → Navigation), persisting the
@@ -6082,6 +5979,13 @@ fn scene_playlists(s: &mut State) {
     a11y_seed_playlists(s);
     s.route = Route::Playlists;
 }
+/// The New-playlist dialog open over the Playlists page, for `--snap` + the a11y
+/// sweep of its field and buttons.
+fn scene_new_playlist(s: &mut State) {
+    a11y_seed_playlists(s);
+    s.route = Route::Playlists;
+    s.playlists_adding = true;
+}
 
 /// A playlist's detail page: hero, track rows, reorder grips, and the
 /// cover/rename/delete controls.
@@ -6440,6 +6344,7 @@ fn main() -> anyhow::Result<()> {
             ("signal-path-open", scene_signal_path_open),
             ("organize-confirm", scene_organize_confirm),
             ("playlists", scene_playlists),
+            ("new-playlist", scene_new_playlist),
             ("playlist-detail", scene_playlist_detail),
             ("add-to-playlist-open", scene_add_to_playlist_open),
             ("artwork-crop", scene_artwork_crop),
@@ -20927,6 +20832,7 @@ mod tests {
         ("rosetta-dialog", scene_rosetta_dialog),
         ("uninstall-dialog", scene_uninstall_dialog),
         ("playlists", scene_playlists),
+        ("new-playlist", scene_new_playlist),
         ("playlist-detail", scene_playlist_detail),
         ("add-to-playlist-open", scene_add_to_playlist_open),
         ("artwork-crop", scene_artwork_crop),

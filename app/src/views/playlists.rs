@@ -14,6 +14,7 @@ use crate::playlists::cover::choose_playlist_cover;
 use crate::playlists::{PlaylistCover, PlaylistSummary};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
+use crate::views::dialog;
 use crate::views::grid;
 use crate::views::player::{cover, cover_from_path};
 
@@ -170,9 +171,6 @@ fn confirm_new_playlist(s: &mut State) {
     crate::navigate_to(s, crate::Route::Playlist, None, None, None, Some(id));
 }
 
-/// The New-playlist dialogue's fixed width, in points.
-const NEW_PLAYLIST_W: f32 = 340.0;
-
 /// The "New playlist" dialogue (the old app's create flow): a centered modal with
 /// a name field + Create/Cancel, opened by the Playlists top bar's New button
 /// (`State::playlists_adding`) and mounted in `main.rs`'s overlay layer. `None`
@@ -183,82 +181,41 @@ pub fn new_playlist_overlay(s: &State, p: &Palette) -> Option<El> {
     if !s.playlists_adding {
         return None;
     }
-    let field = text_input(&s.playlist_new_buf, type_::ITEM)
-        .key("playlist-new-input")
-        .label(t!("playlists.new").to_string())
-        .placeholder(t!("playlists.newPlaceholder").to_string(), p.text_secondary)
-        .single_line()
-        .w_full()
-        .px(space::MD)
-        .py(space::SM)
-        .radius(radius::SM)
-        .fill(p.muted)
-        .color(p.fg)
-        .on_edit(|st: &mut State| &mut st.playlist_new_buf)
-        .on_submit(|st: &mut State, _tx| confirm_new_playlist(st));
-    let footer = row()
-        .key("new-playlist-footer")
-        .w_full()
-        .center_y()
-        .justify_end()
-        .gap(space::SM)
-        .child(
-            el().key("new-playlist-cancel")
-                .role("button")
-                .label(t!("common.cancel").to_string())
-                .focusable(true)
-                .px(space::MD)
-                .py(space::XS)
-                .radius(radius::SM)
-                .fill(p.muted)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .child(text(t!("common.cancel").to_string()).color(p.fg))
-                .on_press(|st: &mut State| st.playlists_adding = false),
-        )
-        .child(
-            el().key("playlist-new-confirm")
-                .role("button")
-                .label(t!("playlists.new").to_string())
-                .focusable(true)
-                .px(space::MD)
-                .py(space::XS)
-                .radius(radius::SM)
-                .fill(p.primary)
-                .cursor(Cursor::Pointer)
-                .hover(p.bg.alpha(fx::HOVER_FILL))
-                .press(p.bg.alpha(fx::PRESS_FILL))
-                .child(text(t!("playlists.new").to_string()).color(p.bg))
-                .on_press(confirm_new_playlist),
-        );
-    Some(
-        col()
-            .key("new-playlist-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .fill(Color::BLACK.alpha(0.45))
-            .child(
-                col()
-                    .key("new-playlist-dialog")
-                    .w(NEW_PLAYLIST_W)
-                    .fill(p.card)
-                    .radius(radius::LG)
-                    .border(1.0, p.border)
-                    .padding(space::LG)
-                    .gap(space::MD)
-                    .modal(true, |st: &mut State| st.playlists_adding = false)
-                    .child(
-                        text(t!("playlists.new").to_string())
-                            .font(type_::TITLE)
-                            .color(p.fg),
-                    )
-                    .child(field)
-                    .child(footer),
+    let field = dialog::field(
+        text_input(&s.playlist_new_buf, type_::ITEM)
+            .key("playlist-new-input")
+            .label(t!("playlists.new").to_string())
+            .placeholder(t!("playlists.newPlaceholder").to_string(), p.text_secondary)
+            .single_line()
+            .on_edit(|st: &mut State| &mut st.playlist_new_buf)
+            .on_submit(|st: &mut State, _tx| confirm_new_playlist(st)),
+        p,
+    );
+    let named = !s.playlist_new_buf.text.trim().is_empty();
+    let panel = dialog::card("new-playlist-dialog", dialog::W_SM, p)
+        .child(dialog::heading(t!("playlists.new").to_string(), None, p))
+        .child(field)
+        .child(dialog::footer(vec![
+            dialog::button(
+                "new-playlist-cancel",
+                t!("common.cancel").to_string(),
+                false,
+                true,
+                p,
+                |st: &mut State| st.playlists_adding = false,
             ),
-    )
+            dialog::button(
+                "playlist-new-confirm",
+                t!("playlists.new").to_string(),
+                true,
+                named,
+                p,
+                confirm_new_playlist,
+            ),
+        ]));
+    Some(dialog::scrim("new-playlist", panel, |st: &mut State| {
+        st.playlists_adding = false
+    }))
 }
 
 /// The Playlists page: the shared browse-page top bar (a bounded search that

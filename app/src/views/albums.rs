@@ -10,8 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
-    Align, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row,
-    text,
+    Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
 };
 use soul_player_host::{Command, TrackView};
 
@@ -20,9 +19,8 @@ use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
 use crate::views::grid;
-use crate::views::library::fmt_dur;
 use crate::views::media_card::{CardSpec, media_card};
-use crate::views::player::{group_remote_source, remote_badge};
+use crate::views::player::group_remote_source;
 use crate::views::track_row::{
     TrackNumber, TrackRow, detail_row_width, track_header_row, track_row,
 };
@@ -653,167 +651,6 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         "albums-scrollbar",
         p,
     ))
-}
-
-/// One row on the album detail page: the track number (or a ⏸/▶ state glyph when
-/// it's the current track), title and duration. Clicking plays the album from
-/// that track, or toggles pause/resume when it is already the one playing.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn detail_track_row(
-    now_playing: Option<u32>,
-    is_playing: bool,
-    p: &Palette,
-    ids: &std::rc::Rc<[u32]>,
-    i: usize,
-    // The row number to show; `None` numbers by position `i + 1`.
-    number: Option<u16>,
-    t: &TrackView,
-    // Which of the ARTIST / ALBUM columns to show. The old app always shows both;
-    // we show them only where they add information: genre and playlist detail
-    // (tracks span many artists/albums) show both, artist detail shows ALBUM
-    // (one artist, many albums), album detail shows neither (both are constant).
-    show_artist: bool,
-    show_album: bool,
-) -> El {
-    let playing = now_playing == Some(t.id);
-    // One shared list for every row; a click copies it once into the command.
-    let ids = std::rc::Rc::clone(ids);
-    let start = i as u32;
-    let tid = t.id;
-    let mut r = row()
-        .key(format!("album-track-{i}"))
-        .role("button")
-        .label(
-            t.title
-                .clone()
-                .unwrap_or_else(|| t!("library.unknown").to_string()),
-        )
-        .focusable(true)
-        .gap(space::MD)
-        .center_y()
-        .px(space::MD)
-        .py(space::SM)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS));
-    if playing {
-        // The now-playing row keeps an accent wash (old app's `bg-accent/20`).
-        r = r.fill(p.accent.alpha(0.2));
-    }
-    r = r
-        .child(
-            text(if playing {
-                (if is_playing { "⏸" } else { "▶" }).to_string()
-            } else {
-                number.map_or_else(|| format!("{}", i + 1), |n| n.to_string())
-            })
-            .key(format!("album-track-{i}-no"))
-            .font(type_::ITEM)
-            .color(if playing { p.accent } else { p.text_secondary })
-            .align(Align::Center)
-            .w(28.0),
-        )
-        .child(
-            text(
-                t.title
-                    .clone()
-                    .unwrap_or_else(|| t!("library.unknown").to_string()),
-            )
-            .font(type_::ITEM)
-            .color(if playing { p.accent } else { p.fg })
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-        );
-    // ARTIST / ALBUM columns (the old app's TrackList), each a flexible column
-    // sharing the row with the title, shown only where it adds information.
-    if show_artist {
-        r = r.child(
-            text(t.artist.as_deref().unwrap_or_default())
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    }
-    if show_album {
-        r = r.child(
-            text(t.album.as_deref().unwrap_or_default())
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    }
-    // A subtle cloud badge for a track streaming from a remote source;
-    // nothing renders for a local track, the unremarked default.
-    if let Some(host) = &t.remote_source {
-        r = r.child(remote_badge(t.id, host, p));
-    }
-    // Codec format badge (FLAC / MP3 / DSF ...), the same color-coded pill the
-    // Tracks table uses, matching the old app's FORMAT column. Nothing renders
-    // when the format is unknown.
-    if let Some(fmt) = &t.format {
-        r = r.child(crate::views::library::format_badge(fmt, p));
-    }
-    // Right-click opens the same track actions as a library row (the add-to-
-    // playlist item opens the themed `views::add_to_playlist` overlay), so a
-    // track is reachable from every detail page (album/artist/genre/playlist),
-    // not just the library. `menu_ids` shares the play context for the menu's
-    // "Play" action; the row's own `on_press` still owns `ids`.
-    let menu_ids = std::rc::Rc::clone(&ids);
-    r.child(
-        text(fmt_dur(t.duration_secs))
-            .font(type_::ITEM)
-            .color(p.text_secondary)
-            .w(56.0),
-    )
-    .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-        // Clone per invocation so this outer handler stays `Fn` (the inner
-        // `move` callback would otherwise move `menu_ids` out of it).
-        let play_ids = menu_ids.clone();
-        tx.popup_menu(
-            PopupMenu::new()
-                .item(PopupItem::new("play", t!("player.play").to_string()))
-                .item(PopupItem::new(
-                    "play-next",
-                    t!("library.playNext").to_string(),
-                ))
-                .item(PopupItem::new(
-                    "enqueue",
-                    t!("library.addToQueue").to_string(),
-                ))
-                .item(PopupItem::new(
-                    "add-to-playlist",
-                    t!("playlists.addTo").to_string(),
-                )),
-            press,
-            move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids.to_vec(),
-                    start,
-                }),
-                Some("play-next") => st.host.send(Command::PlayNext(tid)),
-                Some("enqueue") => st.host.send(Command::Enqueue(tid)),
-                Some("add-to-playlist") => crate::open_add_to_playlist(st, tid),
-                _ => {}
-            },
-        );
-    })
-    .on_press(move |st: &mut State| {
-        let cmd = if st.now_playing_id == Some(tid) {
-            Command::TogglePlay
-        } else {
-            Command::PlayContext {
-                ids: ids.to_vec(),
-                start,
-            }
-        };
-        st.host.send(cmd);
-    })
 }
 
 /// A multi-disc album's disc header row: "Disc 2 · Liyue" (subtitle when present)

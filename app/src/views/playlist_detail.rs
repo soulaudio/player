@@ -1,7 +1,7 @@
 //! A playlist's detail page: the shared detail hero (cover/icon, name, "{n}
 //! tracks · {duration}", Play All, rename, delete) over its track list.
-//! Reuses `detail_hero`/`play_all_pill` (see `views::detail_page`) and the
-//! album/genre track row `detail_track_row` for every entry whose durable
+//! Reuses `detail_hero`/`play_all_pill` (see `views::detail_page`) and the one
+//! shared `views::track_row` (re-keyed per entry) for every entry whose durable
 //! locator still resolves against the live library; an entry whose track has
 //! moved, been deleted, or whose source went offline renders greyed from the
 //! captured `PlaylistEntry::snapshot` instead, with no play affordance.
@@ -21,9 +21,10 @@ use crate::State;
 use crate::playlists::{Playlist, PlaylistEntry, PlaylistId};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::albums::{detail_track_row, fmt_total_dur};
+use crate::views::albums::fmt_total_dur;
 use crate::views::detail_page::{HeroArt, detail_hero, enqueue_all_button, play_all_pill};
 use crate::views::icons;
+use crate::views::track_row::{RowWidth, TrackNumber, TrackRow, track_row};
 
 /// A row control's square hit box (remove/up/down/rename/delete icons).
 /// Mirrors `views::settings::profile_icon_btn`'s 28 pt box.
@@ -403,23 +404,31 @@ fn entry_row(
     resolved: Option<u32>,
     play_ids: &std::rc::Rc<[u32]>,
     play_index: Option<usize>,
+    scale: f32,
 ) -> El {
     let track_el = resolved
         .and_then(|tid| s.track(tid))
         .map(|t| {
-            detail_track_row(
-                s.now_playing_id,
-                s.playing,
+            // The shared track row, re-keyed to `playlist-row-{i}`: its own `track-{id}`
+            // key would collide for a track added to the playlist twice, so the entry's
+            // position owns the key (the inner cells sit under this unique parent, so
+            // their id-based keys never collide as siblings). Lean config: no cover (the
+            // playlist hero carries art), no artist/album columns (the reorder controls
+            // would overflow them at narrow widths), numbered by position.
+            track_row(
+                s,
                 p,
+                t,
                 play_ids,
                 play_index.unwrap_or(0),
-                None,
-                t,
-                // Lean: the playlist row carries inline reorder controls
-                // (up/down/remove) the old app doesn't have, so artist/album
-                // columns would overflow it at narrow widths.
-                false,
-                false,
+                &TrackRow {
+                    show_cover: false,
+                    number: TrackNumber::RowIndex,
+                    show_artist: false,
+                    show_album: false,
+                    width: RowWidth::Standard,
+                },
+                scale,
             )
             .key(format!("playlist-row-{i}"))
             .grow(1.0)
@@ -636,6 +645,7 @@ pub fn page(s: &State, p: &Palette, scale: f32) -> El {
                         build_resolved.resolved[i],
                         &build_play,
                         build_resolved.play_index_of[i],
+                        scale,
                     )
                 },
             )
@@ -711,7 +721,7 @@ mod tests {
     }
 
     /// Whether the element keyed `key` carries a play affordance (the button
-    /// role `detail_track_row`/row controls attach): false for a plain,
+    /// role the shared `track_row`/row controls attach): false for a plain,
     /// non-interactive row like [`unavailable_row`].
     fn row_is_playable(rt: &Runtime<State>, key: &str) -> bool {
         rt.elements()

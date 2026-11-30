@@ -363,6 +363,11 @@ type TrackIndexMap = std::rc::Rc<std::collections::HashMap<u32, usize>>;
 /// (see [`State::visible_tracks`]).
 type VisibleTracks = (std::rc::Rc<[usize]>, std::rc::Rc<[u32]>);
 
+/// The memoized `visible_genre_tracks` entry: its cache key (library fingerprint,
+/// genre name, lowercased query, active loudness sort) paired with the result (see
+/// [`State::visible_genre_tracks`]).
+type GenreTracksCache = Option<(u64, String, String, Option<LoudnessKey>, VisibleTracks)>;
+
 /// The Albums grid's memoized visible-index cache keyed by
 /// `(library fingerprint, lowercased query, genre filter)` (see
 /// [`State::visible_albums`]).
@@ -459,8 +464,7 @@ struct State {
     /// frame (and, with a search active, ran `track_matches` over every track in the
     /// genre each frame, ~most of the library for a genre like "Rock"). Recomputed
     /// only when the library, the open genre, or the query changes.
-    visible_genre_tracks_cache:
-        std::cell::RefCell<Option<(u64, String, String, Option<LoudnessKey>, VisibleTracks)>>,
+    visible_genre_tracks_cache: std::cell::RefCell<GenreTracksCache>,
     /// The Albums grid's visible album indices, memoized by (library fingerprint,
     /// lowercased query, genre filter). The genre/search filter otherwise rebuilt
     /// its index Vec, allocating a lowercased `String` per album, EVERY frame over
@@ -15754,8 +15758,12 @@ mod tests {
         );
         assert!(rt.find("detail-back").is_some(), "a back link renders");
         assert!(
-            rt.find("album-track-0").is_some(),
-            "the artist's tracks are listed"
+            rt.find("track-1").is_some(),
+            "the artist's tracks are listed (shared track row, keyed by id)"
+        );
+        assert!(
+            rt.find("track-cover-1").is_none(),
+            "artist Top-Songs rows show no cover thumbnail (the artist avatar is the hero)"
         );
         click(&mut rt, "artist-play-all");
         assert_eq!(
@@ -15768,7 +15776,7 @@ mod tests {
         );
     }
 
-    /// The artist detail's Top-Songs rows share `albums::detail_track_row`
+    /// The artist detail's Top-Songs rows share the one `views::track_row`
     /// with the main track list and the album detail page, so a remote
     /// track there shows the same cloud badge + hover tooltip too.
     #[test]
@@ -16149,9 +16157,9 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
-        // Only the first five tracks show; the sixth row is hidden.
-        assert!(rt.find("album-track-4").is_some(), "the fifth track shows");
-        assert!(rt.find("album-track-5").is_none(), "the sixth is collapsed");
+        // Only the first five tracks show (ids 1..=5); the sixth row (id 6) is hidden.
+        assert!(rt.find("track-5").is_some(), "the fifth track shows");
+        assert!(rt.find("track-6").is_none(), "the sixth is collapsed");
         assert!(
             rt.find("artist-top-toggle").is_some(),
             "a Show more toggle renders"
@@ -16159,7 +16167,7 @@ mod tests {
         click(&mut rt, "artist-top-toggle");
         assert!(rt.state.artist_top_expanded, "the toggle expands Top Songs");
         assert!(
-            rt.find("album-track-5").is_some(),
+            rt.find("track-6").is_some(),
             "the sixth track shows once expanded"
         );
     }
@@ -16830,7 +16838,7 @@ mod tests {
         );
     }
 
-    /// The album detail page's track rows share `albums::detail_track_row`
+    /// The album detail page's track rows share the one `views::track_row`
     /// with the main track list, so a track carrying a remote source
     /// (`TrackView::remote_source == Some(host)`) must show the SAME subtle
     /// cloud badge and hover tooltip ([`El::help`]) there too, not just in

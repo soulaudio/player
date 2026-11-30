@@ -247,6 +247,7 @@ fn views_have_no_hardcoded_ui_strings() {
         ("sidebar.rs", include_str!("views/sidebar.rs")),
         ("player.rs", include_str!("views/player.rs")),
         ("library.rs", include_str!("views/library.rs")),
+        ("track_menu.rs", include_str!("views/track_menu.rs")),
         ("track_row.rs", include_str!("views/track_row.rs")),
         ("settings.rs", include_str!("views/settings.rs")),
         ("queue.rs", include_str!("views/queue.rs")),

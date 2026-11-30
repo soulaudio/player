@@ -58,6 +58,7 @@ mod organize_job;
 mod playlists;
 mod plural;
 mod report;
+mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
 // The tray (Rune `Tray`) has Linux/Windows backends only; macOS uses `macos_menu`.
@@ -362,6 +363,11 @@ type TrackIndexMap = std::rc::Rc<std::collections::HashMap<u32, usize>>;
 /// (see [`State::visible_tracks`]).
 type VisibleTracks = (std::rc::Rc<[usize]>, std::rc::Rc<[u32]>);
 
+/// The memoized `visible_genre_tracks` entry: its cache key (library fingerprint,
+/// genre name, lowercased query, active loudness sort) paired with the result (see
+/// [`State::visible_genre_tracks`]).
+type GenreTracksCache = Option<(u64, String, String, Option<LoudnessKey>, VisibleTracks)>;
+
 /// The Albums grid's memoized visible-index cache keyed by
 /// `(library fingerprint, lowercased query, genre filter)` (see
 /// [`State::visible_albums`]).
@@ -458,7 +464,7 @@ struct State {
     /// frame (and, with a search active, ran `track_matches` over every track in the
     /// genre each frame, ~most of the library for a genre like "Rock"). Recomputed
     /// only when the library, the open genre, or the query changes.
-    visible_genre_tracks_cache: std::cell::RefCell<Option<(u64, String, String, VisibleTracks)>>,
+    visible_genre_tracks_cache: std::cell::RefCell<GenreTracksCache>,
     /// The Albums grid's visible album indices, memoized by (library fingerprint,
     /// lowercased query, genre filter). The genre/search filter otherwise rebuilt
     /// its index Vec, allocating a lowercased `String` per album, EVERY frame over
@@ -892,6 +898,15 @@ struct State {
     /// Whether Shift is held (tracked via `Key::Modifier`), so a number drag can
     /// fine-tune, the `Drag` event carries no modifiers, unlike the wheel's.
     shift_held: bool,
+    /// The live, rebindable keyboard-shortcut table (defaults + the user's overrides).
+    /// `handle_key` dispatches through it and Settings → Keyboard edits it.
+    shortcuts: shortcuts::Shortcuts,
+    /// The action whose Settings → Keyboard row is "listening" for a new chord, or `None`.
+    /// While set, the next real key press is captured as that action's binding.
+    kbd_capturing: Option<shortcuts::ShortcutAction>,
+    /// The last rejected rebind, `(the action being bound, the action that already owns the
+    /// key)`, so the pane can note the clash. Cleared on the next successful bind or capture.
+    kbd_conflict: Option<(shortcuts::ShortcutAction, shortcuts::ShortcutAction)>,
     /// The latest spectrum-analyzer columns (smoothed dBFS, 20 Hz…20 kHz log) the
     /// EQ graph draws behind the curve. Empty when not playing / tab hidden. Pulled
     /// from the host by `spectrum_poll` at frame rate.
@@ -1185,6 +1200,9 @@ impl State {
             profile_rename_buf: rune::TextEdit::new(""),
             eq_wheel_accum: 0.0,
             shift_held: false,
+            shortcuts: shortcuts::Shortcuts::from_overrides(&config::load_keybinds()),
+            kbd_capturing: None,
+            kbd_conflict: None,
             spectrum: Vec::new(),
             spectrum_seq: 0,
             managed_dest,
@@ -1493,10 +1511,12 @@ impl State {
     /// lowercased, matching `track_matches`'s contract.
     pub(crate) fn visible_genre_tracks(&self, genre: &str, ids: &[u32], q: &str) -> VisibleTracks {
         let fp = self.library_fingerprint();
-        if let Some((cfp, cg, cq, vt)) = self.visible_genre_tracks_cache.borrow().as_ref()
+        let sort = self.loudness_sort;
+        if let Some((cfp, cg, cq, cs, vt)) = self.visible_genre_tracks_cache.borrow().as_ref()
             && *cfp == fp
             && cg == genre
             && cq == q
+            && *cs == sort
         {
             return vt.clone();
         }
@@ -1518,9 +1538,31 @@ impl State {
                 kept.push(id);
             }
         }
+        // Honor the shared Tracks loudness sort so toggling DR / Loudness reorders the
+        // genre list exactly as it does the Tracks page. The base order (no loudness
+        // sort) is the grouping's library order, which already follows `sort_axis`.
+        // Stable, highest-value-first, un-analyzed last, mirroring `sort_by_loudness`.
+        if let Some(key) = sort {
+            use std::cmp::Ordering;
+            let lib = &self.library;
+            let mut order: Vec<usize> = (0..idxs.len()).collect();
+            order.sort_by(|&a, &b| {
+                match (
+                    loudness_metric(&lib[idxs[a]], key),
+                    loudness_metric(&lib[idxs[b]], key),
+                ) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+            });
+            idxs = order.iter().map(|&i| idxs[i]).collect();
+            kept = order.iter().map(|&i| kept[i]).collect();
+        }
         let vt: VisibleTracks = (idxs.into(), kept.into());
         *self.visible_genre_tracks_cache.borrow_mut() =
-            Some((fp, genre.to_string(), q.to_string(), vt.clone()));
+            Some((fp, genre.to_string(), q.to_string(), sort, vt.clone()));
         vt
     }
 
@@ -4054,11 +4096,11 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
         Route::Albums => views::albums::albums_page(s, p, cx, scale).grow(1.0),
-        Route::Album => views::albums::album_detail(s, p, scale).grow(1.0),
+        Route::Album => views::albums::album_detail(s, p, cx, scale).grow(1.0),
         Route::Artists => views::artists::artists_page(s, p, cx, scale).grow(1.0),
         Route::Artist => views::artists::artist_detail(s, p, cx, scale).grow(1.0),
         Route::Genres => views::genres::genres_page(s, p, cx).grow(1.0),
-        Route::Genre => views::genres::genre_detail(s, p, scale).grow(1.0),
+        Route::Genre => views::genres::genre_detail(s, p, cx, scale).grow(1.0),
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
         Route::Playlist => views::playlist_detail::page(s, p, scale).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx).grow(1.0),
@@ -4881,41 +4923,84 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.key_repeat() {
         return false;
     }
+    // Rebinding: while a Settings → Keyboard row is "listening", capture the next real
+    // chord as that action's new binding (Escape cancels, a taken chord is refused with a
+    // note), and consume the event either way so it never also fires the old binding.
+    if let Some(action) = s.kbd_capturing {
+        // Only honour capture with the Keyboard pane actually open; if the user navigated
+        // away with a row still armed, drop it so the next keypress isn't swallowed.
+        let on_pane = s.route == Route::Settings && s.settings_tab == SettingsTab::Keyboard;
+        if !on_pane {
+            s.kbd_capturing = None;
+        } else {
+            if matches!(ev.key, Key::Escape) {
+                s.kbd_capturing = None;
+            } else if let Some(chord) = shortcuts::event_to_chord(ev) {
+                match s
+                    .shortcuts
+                    .conflict(&chord, action, rune::KeyPlatform::current())
+                {
+                    Some(other) => {
+                        // Keep the old binding; tell the pane which action owns the key.
+                        s.kbd_conflict = Some((action, other));
+                        s.kbd_capturing = None;
+                    }
+                    None => {
+                        s.shortcuts.set(action, chord);
+                        s.kbd_capturing = None;
+                        s.kbd_conflict = None;
+                        config::save_keybinds(&s.shortcuts.overrides());
+                    }
+                }
+            }
+            // A bare modifier (not yet a full chord) keeps listening; all consumed.
+            return true;
+        }
+    }
     // An open dropdown is light-dismiss (no modal): Escape closes it. Its backdrop
     // handles the outside-press + scroll dismissals.
     if s.open_dropdown.is_some() && matches!(ev.key, Key::Escape) {
         close_dropdown(s);
         return true;
     }
-    // The Tracks filter is a focused text input now (`library_search`), which
-    // handles its own typing/Backspace/Escape when focused; a focused field
-    // consumes keys before this handler, so no search-mode branch is needed here.
+    // Focus the Tracks filter with "/" (a focused field then consumes keys itself); not a
+    // rebindable transport action, and route-specific, so it stays a dedicated branch.
+    if let Key::Text(t) = &ev.key
+        && t == "/"
+        && matches!(s.route, Route::Library)
+    {
+        s.library_search.focused = true;
+        return true;
+    }
+    // The rebindable transport shortcuts, dispatched through the live keybinding table so
+    // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
+    if let Some(action) = s.shortcuts.action_for(ev) {
+        dispatch_shortcut(s, action);
+        return true;
+    }
+    // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
+    // 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`. Not rebindable.
     match &ev.key {
-        // Ctrl-chord playback bindings, matching the original soul-player's
-        // Keyboard settings tab (Play/Pause, Next, Prev, Volume Up/Down, Mute).
-        // Guarded on `ev.mods.ctrl` and placed BEFORE the plain arms so a ctrl
-        // chord never falls through to the unmodified handler. Search-input mode
-        // already returned above, so these never fire while typing a filter.
-        Key::Text(t) if t == " " && ev.mods.ctrl => s.host.send(Command::TogglePlay),
-        Key::Right if ev.mods.ctrl => s.host.send(Command::Next),
-        Key::Left if ev.mods.ctrl => s.host.send(Command::Prev),
-        Key::Up if ev.mods.ctrl => set_volume(s, s.volume + 0.05),
-        Key::Down if ev.mods.ctrl => set_volume(s, s.volume - 0.05),
-        Key::Text(t) if ev.mods.ctrl && t.eq_ignore_ascii_case("m") => {
-            s.host.send(Command::ToggleMute)
-        }
-        Key::Text(t) if t == "/" && matches!(s.route, Route::Library) => {
-            s.library_search.focused = true
-        }
-        Key::Text(t) if t == " " => s.host.send(Command::TogglePlay),
-        Key::Right => s.host.send(Command::Next),
-        Key::Left => s.host.send(Command::Prev),
-        Key::Up => set_volume(s, s.volume + 0.05),
-        Key::Down => set_volume(s, s.volume - 0.05),
-        Key::Text(t) if t.eq_ignore_ascii_case("s") => {
-            s.host.send(Command::SetShuffle(!s.shuffle));
-        }
-        Key::Text(t) if t.eq_ignore_ascii_case("r") => {
+        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
+        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
+        Key::Command('0') => set_zoom(s, 1.0),
+        _ => return false,
+    }
+    true
+}
+
+/// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+    use shortcuts::ShortcutAction as A;
+    match action {
+        A::PlayPause => s.host.send(Command::TogglePlay),
+        A::Next => s.host.send(Command::Next),
+        A::Prev => s.host.send(Command::Prev),
+        A::VolumeUp => set_volume(s, s.volume + 0.05),
+        A::VolumeDown => set_volume(s, s.volume - 0.05),
+        A::Mute => s.host.send(Command::ToggleMute),
+        A::Shuffle => s.host.send(Command::SetShuffle(!s.shuffle)),
+        A::RepeatCycle => {
             let next = match s.repeat {
                 RepeatMode::Off => RepeatMode::All,
                 RepeatMode::All => RepeatMode::One,
@@ -4923,14 +5008,34 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             };
             s.host.send(Command::SetRepeat(next));
         }
-        // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out,
-        // "0" resets to 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`.
-        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
-        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
-        Key::Command('0') => set_zoom(s, 1.0),
-        _ => return false,
     }
-    true
+}
+
+/// Settings → Keyboard: start "listening" for `action`'s new chord (the next key press is
+/// captured by `handle_key`). Toggles off if the same row is already listening.
+pub(crate) fn start_kbd_capture(s: &mut State, action: shortcuts::ShortcutAction) {
+    s.kbd_conflict = None;
+    s.kbd_capturing = if s.kbd_capturing == Some(action) {
+        None
+    } else {
+        Some(action)
+    };
+}
+
+/// Restore one action to its default binding and persist.
+pub(crate) fn reset_keybind(s: &mut State, action: shortcuts::ShortcutAction) {
+    s.shortcuts.reset(action);
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
+}
+
+/// Restore every shortcut to its default binding and persist.
+pub(crate) fn reset_all_keybinds(s: &mut State) {
+    s.shortcuts.reset_all();
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
 }
 
 /// Snapshot scenes for headless e2e rendering (`--scene NAME`): each is a named
@@ -9212,6 +9317,219 @@ mod tests {
         assert!(cmds.contains(&Command::Prev), "Ctrl+Left skips to previous");
         assert!(cmds.contains(&Command::ToggleMute), "Ctrl+M toggles mute");
         assert!(rt.state.volume > before, "Ctrl+Up raises the volume");
+    }
+
+    fn plain(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods::default(),
+        }
+    }
+    fn ctrl_ev(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        }
+    }
+
+    /// E2E: rebinding a shortcut in the Keyboard pane actually changes what the key does,
+    /// and it survives a restart. Clicks the Play/Pause pill to start listening, presses a
+    /// plain `P` to capture it, then `P` drives play/pause while the old Ctrl+Space no longer
+    /// does, and a fresh `State` off the same config keeps the override.
+    #[test]
+    fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new()); // clean slate
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Click the Play/Pause pill → that row listens for a new key.
+        click_key(&mut rt, "kbd-edit-play-pause");
+        rt.frame(0.0);
+        assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+        // Press plain P → captured, listening ends, the binding is no longer the default.
+        rt.key(plain(Key::Text("p".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.kbd_capturing, None,
+            "a captured key ends listening"
+        );
+        assert!(
+            !rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+            "Play/Pause was rebound"
+        );
+
+        // P now toggles play; the old Ctrl+Space no longer does.
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(plain(Key::Text("p".to_string())));
+        rt.frame(0.0);
+        let cmds = rt.state.host.recorded_commands();
+        assert_eq!(cmds.len(), base + 1, "P toggles play now");
+        assert_eq!(cmds.last(), Some(&Command::TogglePlay));
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(ctrl_ev(Key::Text(" ".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.host.recorded_commands().len(),
+            base,
+            "the old Ctrl+Space binding is gone"
+        );
+
+        // Persisted: a simulated restart off the same config reads the override back.
+        let s2 = State::new(PlayerHandle::offline());
+        assert!(
+            !s2.shortcuts.is_default(ShortcutAction::PlayPause),
+            "the rebind survives a restart"
+        );
+    }
+
+    /// A rebind to a key another action already owns is refused (the old binding stays) and
+    /// the clash is noted, so two actions never share a chord.
+    #[test]
+    fn a_conflicting_rebind_is_refused_and_noted() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Listen on Next, then press Ctrl+Left, which Prev already owns.
+        click_key(&mut rt, "kbd-edit-next");
+        rt.frame(0.0);
+        rt.key(ctrl_ev(Key::Left));
+        rt.frame(0.0);
+        assert!(
+            rt.state.shortcuts.is_default(ShortcutAction::Next),
+            "a taken key is refused, Next keeps its default"
+        );
+        assert_eq!(
+            rt.state.kbd_conflict.map(|(_, owner)| owner),
+            Some(ShortcutAction::Prev),
+            "the clash names Prev as the owner"
+        );
+        assert_eq!(rt.state.kbd_capturing, None);
+
+        // Ctrl+Left still means Prev (never Next).
+        rt.key(ctrl_ev(Key::Left));
+        rt.frame(0.0);
+        let cmds = rt.state.host.recorded_commands();
+        assert!(cmds.contains(&Command::Prev) && !cmds.contains(&Command::Next));
+    }
+
+    /// Resetting a rebound shortcut restores its default, through the per-row reset button.
+    #[test]
+    fn resetting_a_rebound_shortcut_restores_the_default() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Rebind Mute to plain J through the pane.
+        click_key(&mut rt, "kbd-edit-mute");
+        rt.frame(0.0);
+        rt.key(plain(Key::Text("j".to_string())));
+        rt.frame(0.0);
+        assert!(!rt.state.shortcuts.is_default(ShortcutAction::Mute));
+        // J now mutes, Ctrl+M no longer does.
+        rt.key(plain(Key::Text("j".to_string())));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .host
+                .recorded_commands()
+                .contains(&Command::ToggleMute)
+        );
+
+        // A changed row shows a reset affordance; triggering it (what the button's press
+        // calls) restores the default and persists.
+        assert!(
+            rt.find("kbd-reset-mute").is_some(),
+            "a rebound row shows a reset button"
+        );
+        reset_keybind(&mut rt.state, ShortcutAction::Mute);
+        rt.frame(0.0);
+        assert!(rt.state.shortcuts.is_default(ShortcutAction::Mute));
+        // Ctrl+M mutes again; the reset persisted (a restart reads it as default).
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(ctrl_ev(Key::Text("m".to_string())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.host.recorded_commands().len(), base + 1);
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::ToggleMute)
+        );
+        assert!(
+            State::new(PlayerHandle::offline())
+                .shortcuts
+                .is_default(ShortcutAction::Mute)
+        );
+    }
+
+    /// Navigating away from the Keyboard pane with a row still "listening" drops the
+    /// capture, so a later keypress elsewhere is never swallowed as a rebind.
+    #[test]
+    fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        click_key(&mut rt, "kbd-edit-play-pause");
+        rt.frame(0.0);
+        assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+        // Switch tabs with the row still armed, then press a key.
+        rt.update(|st: &mut State, _tx: &mut rune::Tx| st.settings_tab = SettingsTab::Audio);
+        rt.frame(0.0);
+        rt.key(plain(Key::Text("x".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.kbd_capturing, None,
+            "the stale capture was dropped"
+        );
+        assert!(
+            rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+            "no accidental rebind happened"
+        );
     }
 
     /// Capstone end-to-end: the whole Playlists lifecycle driven through ONE
@@ -13540,6 +13858,62 @@ mod tests {
         );
     }
 
+    /// Architecture: `views::track_row` is the ONE track-row component. Every track list
+    /// (Tracks, Genre, Album, Artist, Playlist) builds its rows + header with it, so they
+    /// look and behave identically and the Spotify-style ⋯ menu lives in one place. This
+    /// scans every other view for drift: a second row/header BUILDER function, the retired
+    /// `detail_track_row`/`detail_track_header`, or a hand-built `album-track-` row key (the
+    /// shared row owns its own keys). Callers that want position-stable keys (the playlist's
+    /// duplicate-track entries) re-`.key(..)` the shared row's output instead.
+    #[test]
+    fn track_rows_only_use_the_shared_component() {
+        let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // The shared component itself is the ONE place these live.
+            if name == "track_row.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read view source");
+            for (i, line) in src.lines().enumerate() {
+                // Only code, not doc/comments that may legitimately name the retired API.
+                let code = line.split("//").next().unwrap_or("");
+                let mut flag =
+                    |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+                // A second row/header BUILDER function (the shared ones live in track_row.rs).
+                // Match the DEFINITION name after `fn `, not a `track_row(..)`/
+                // `track_header_row(..)` call (which has no `fn ` before it).
+                if let Some(rest) = code.split("fn ").nth(1) {
+                    let fn_name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if fn_name.contains("track_row") || fn_name.contains("track_header") {
+                        flag("defines a bespoke track-row builder; reuse views::track_row");
+                    }
+                }
+                // The retired row's dead names must never reappear.
+                if code.contains("detail_track_row") || code.contains("detail_track_header") {
+                    flag("names the retired detail_track_row/header; reuse views::track_row");
+                }
+                // The old hand-built album-detail row key; the shared row owns its keys now.
+                if code.contains("album-track-") {
+                    flag("hand-keys an album-track- row; reuse views::track_row");
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "every track list must build rows with views::track_row (one shared component):\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// A slider shows the horizontal-drag cursor only while it is actually being
     /// dragged, hovering keeps the plain cursor, so the change reads as "you are
     /// dragging" rather than a persistent hint.
@@ -15453,8 +15827,12 @@ mod tests {
         );
         assert!(rt.find("detail-back").is_some(), "a back link renders");
         assert!(
-            rt.find("album-track-0").is_some(),
-            "the artist's tracks are listed"
+            rt.find("track-1").is_some(),
+            "the artist's tracks are listed (shared track row, keyed by id)"
+        );
+        assert!(
+            rt.find("track-cover-1").is_none(),
+            "artist Top-Songs rows show no cover thumbnail (the artist avatar is the hero)"
         );
         click(&mut rt, "artist-play-all");
         assert_eq!(
@@ -15467,7 +15845,7 @@ mod tests {
         );
     }
 
-    /// The artist detail's Top-Songs rows share `albums::detail_track_row`
+    /// The artist detail's Top-Songs rows share the one `views::track_row`
     /// with the main track list and the album detail page, so a remote
     /// track there shows the same cloud badge + hover tooltip too.
     #[test]
@@ -15848,9 +16226,9 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
-        // Only the first five tracks show; the sixth row is hidden.
-        assert!(rt.find("album-track-4").is_some(), "the fifth track shows");
-        assert!(rt.find("album-track-5").is_none(), "the sixth is collapsed");
+        // Only the first five tracks show (ids 1..=5); the sixth row (id 6) is hidden.
+        assert!(rt.find("track-5").is_some(), "the fifth track shows");
+        assert!(rt.find("track-6").is_none(), "the sixth is collapsed");
         assert!(
             rt.find("artist-top-toggle").is_some(),
             "a Show more toggle renders"
@@ -15858,7 +16236,7 @@ mod tests {
         click(&mut rt, "artist-top-toggle");
         assert!(rt.state.artist_top_expanded, "the toggle expands Top Songs");
         assert!(
-            rt.find("album-track-5").is_some(),
+            rt.find("track-6").is_some(),
             "the sixth track shows once expanded"
         );
     }
@@ -15967,8 +16345,12 @@ mod tests {
         );
         assert!(rt.find("detail-back").is_some(), "a back link renders");
         assert!(
-            rt.find("album-track-0").is_some(),
-            "the genre's tracks are listed"
+            rt.find("track-1").is_some(),
+            "the genre's tracks are listed (shared track row, keyed by id)"
+        );
+        assert!(
+            rt.find("track-cover-1").is_some(),
+            "genre rows show the 32px cover thumbnail (full Tracks-table parity)"
         );
         click(&mut rt, "genre-play-all");
         assert_eq!(
@@ -15978,6 +16360,37 @@ mod tests {
                 start: 0
             }],
             "Play All plays only this genre's tracks, from the top"
+        );
+    }
+
+    /// The genre hero shows a generated cover (seeded from the genre name), not the old
+    /// muted music-note icon tile. The generated cover fills the full `DETAIL_COVER`
+    /// square (176); the icon tile was a smaller 120 box, so the drawn width distinguishes
+    /// the two without peeking at pixels.
+    #[test]
+    fn the_genre_hero_shows_a_generated_cover_not_an_icon_tile() {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.library = vec![genre_track(1, "Rock"), genre_track(2, "Rock")];
+        s.route = Route::Genre;
+        s.open_genre = Some("Rock".into());
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        let (rect, _) = rt
+            .presented("genre-cover")
+            .expect("the genre hero renders a cover");
+        assert!(
+            rect[2] > 150.0,
+            "the genre hero shows the full-size generated cover (176), not the 120 icon tile (drawn width {})",
+            rect[2]
         );
     }
 
@@ -16028,16 +16441,94 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("genre-search").is_some(), "the search box renders");
         assert!(
-            rt.find("album-track-0").is_some() && rt.find("album-track-1").is_some(),
+            rt.find("track-1").is_some() && rt.find("track-2").is_some(),
             "both tracks show"
         );
-        // Type a query that matches only "Blue".
+        // Type a query that matches only "Blue" (track 1).
         rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
         rt.frame(0.0);
-        assert!(rt.find("album-track-0").is_some(), "the match stays");
+        assert!(rt.find("track-1").is_some(), "the match stays");
         assert!(
-            rt.find("album-track-1").is_none(),
+            rt.find("track-2").is_none(),
             "the non-match is filtered out"
+        );
+    }
+
+    /// Toggling the shared Tracks loudness sort reorders the genre's track list, the same
+    /// control and state the Tracks page uses. Two tracks whose DR order differs from their
+    /// base (title) order must swap top-to-bottom when DR sort turns on.
+    #[test]
+    fn toggling_the_loudness_sort_reorders_the_genre_list() {
+        fn dr_track(id: u32, title: &str, dr: f32) -> soul_player_host::TrackView {
+            soul_player_host::TrackView {
+                id,
+                title: Some(title.into()),
+                artist: Some("A".into()),
+                album: Some("Alb".into()),
+                genre: Some("Jazz".into()),
+                duration_secs: 1.0,
+                loudness: Some(soul_player_host::TrackLoudness {
+                    integrated_lufs: -14.0,
+                    lra: 5.0,
+                    true_peak_dbtp: -1.0,
+                    plr: 8.0,
+                    dr,
+                }),
+                album_key: crate::views::albums::test_album_key(Some("Alb")),
+                ..Default::default()
+            }
+        }
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.show_loudness_columns = true;
+        // Base (title) order is track 1 ("Aaa") then track 2 ("Bbb"); DR order is the
+        // reverse (track 2 has the higher DR, so it sorts first under DR).
+        s.library = vec![dr_track(1, "Aaa", 6.0), dr_track(2, "Bbb", 14.0)];
+        s.route = Route::Genre;
+        s.open_genre = Some("Jazz".into());
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Row order top-to-bottom, read by each row's vertical position.
+        let order = |rt: &Runtime<State>| -> Vec<u32> {
+            let mut rows: Vec<(f32, u32)> = [1u32, 2]
+                .iter()
+                .filter_map(|&id| rt.find(&format!("track-{id}")).map(|(_, y)| (y, id)))
+                .collect();
+            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            rows.into_iter().map(|(_, id)| id).collect()
+        };
+        assert_eq!(order(&rt), vec![1, 2], "base order follows the title axis");
+
+        // Turn on the DR sort, the way `set_loudness_sort` does: record it AND physically
+        // re-sort the library (its `host.views_by` re-fetch is skipped here since this
+        // headless handle has no scanned library to re-fetch). The genre list then
+        // reorders exactly as the Tracks page does.
+        rt.update(|st: &mut State, _tx: &mut Tx| {
+            st.loudness_sort = Some(LoudnessKey::Dr);
+            sort_by_loudness(&mut st.library, LoudnessKey::Dr);
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let sorted_ids = rt.state.visible_genre_tracks("Jazz", &[2, 1], "").1;
+        assert_eq!(
+            &*sorted_ids,
+            &[2, 1],
+            "visible_genre_tracks returns the genre in DR order (track 2 first)"
+        );
+        assert_eq!(
+            order(&rt),
+            vec![2, 1],
+            "DR sort puts the higher-DR track (2) first"
         );
     }
 
@@ -16393,10 +16884,14 @@ mod tests {
         assert!(rt.find("album-play-all").is_some(), "a Play-all button");
         assert!(rt.find("detail-back").is_some(), "a back link");
         assert!(
-            rt.find("album-track-0").is_some() && rt.find("album-track-1").is_some(),
-            "both album tracks are listed"
+            rt.find("track-1").is_some() && rt.find("track-2").is_some(),
+            "both album tracks are listed (shared track row, keyed by id)"
         );
-        click(&mut rt, "album-track-1");
+        assert!(
+            rt.find("track-cover-1").is_none(),
+            "album-detail rows show no cover thumbnail (the album art is the hero)"
+        );
+        click(&mut rt, "track-2");
         assert_eq!(
             rt.state.host.recorded_commands(),
             vec![Command::PlayContext {
@@ -16412,7 +16907,7 @@ mod tests {
         );
     }
 
-    /// The album detail page's track rows share `albums::detail_track_row`
+    /// The album detail page's track rows share the one `views::track_row`
     /// with the main track list, so a track carrying a remote source
     /// (`TrackView::remote_source == Some(host)`) must show the SAME subtle
     /// cloud badge and hover tooltip ([`El::help`]) there too, not just in
@@ -17591,9 +18086,12 @@ mod tests {
         );
     }
 
-    /// Each track row offers an add-to-queue button (`Command::Enqueue`).
+    /// Each track row carries the Spotify-style ⋯ "more" button (keyed
+    /// `track-more-{id}`, revealed on hover) that opens the shared context menu, and
+    /// no longer the old inline `+` enqueue button. The menu's own actions are
+    /// unit-tested in `views::track_row::tests`.
     #[test]
-    fn track_rows_offer_add_to_queue() {
+    fn track_rows_offer_the_more_menu_button() {
         let host = PlayerHandle::offline();
         host.open_folder(&testdata_dir()).expect("scan testdata");
         let s = State::new(host);
@@ -17605,8 +18103,12 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         assert!(
-            rt.find(&format!("enqueue-{first_id}")).is_some(),
-            "a track row offers an add-to-queue button"
+            rt.find(&format!("track-more-{first_id}")).is_some(),
+            "a track row offers the ⋯ more-options button"
+        );
+        assert!(
+            rt.find(&format!("enqueue-{first_id}")).is_none(),
+            "the old inline + enqueue button is gone"
         );
     }
 
@@ -18272,22 +18774,34 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let labels: Vec<Option<String>> = (0..3)
-            .map(|i| el_info(&rt, &format!("album-track-{i}")).label)
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                Some("Intro".into()),
-                Some("Theme".into()),
-                Some("Reprise".into())
-            ],
-            "disc 1 (tracks 5, 6) then disc 2"
+        // Display order is (disc, track): Intro (d1 t5, id 1), Theme (d1 t6, id 2),
+        // Reprise (d2 t1, id 3). Rows key by track id (the shared row), so look them up
+        // by id; each row's accessible label leads with its title.
+        let label = |id: u32| {
+            el_info(&rt, &format!("track-{id}"))
+                .label
+                .unwrap_or_default()
+        };
+        assert!(
+            label(1).starts_with("Intro"),
+            "id 1 is Intro, got {:?}",
+            label(1)
         );
-        let no = |i: usize| el_info(&rt, &format!("album-track-{i}-no")).text;
+        assert!(
+            label(2).starts_with("Theme"),
+            "id 2 is Theme, got {:?}",
+            label(2)
+        );
+        assert!(
+            label(3).starts_with("Reprise"),
+            "id 3 is Reprise, got {:?}",
+            label(3)
+        );
+        let no = |id: u32| el_info(&rt, &format!("track-num-{id}")).text;
         assert_eq!(
-            (no(0), no(1), no(2)),
-            (Some("5".into()), Some("6".into()), Some("1".into()))
+            (no(1), no(2), no(3)),
+            (Some("5".into()), Some("6".into()), Some("1".into())),
+            "the leading cell shows each track's per-disc NUMBER, not a running index"
         );
         assert_eq!(
             el_info(&rt, "album-disc-1-title").text.as_deref(),
@@ -18302,8 +18816,15 @@ mod tests {
             Some("3 min")
         );
         let y = |k: &str| el_info(&rt, k).rect[1];
-        assert!(y("album-disc-1") < y("album-track-0"));
-        assert!(y("album-track-1") < y("album-disc-2") && y("album-disc-2") < y("album-track-2"));
+        assert!(
+            y("album-disc-1") < y("track-1"),
+            "disc-1 header tops disc 1"
+        );
+        assert!(
+            y("track-1") < y("track-2"),
+            "within disc 1, track 5 (Intro) precedes track 6 (Theme)"
+        );
+        assert!(y("track-2") < y("album-disc-2") && y("album-disc-2") < y("track-3"));
     }
 
     /// A single-disc album draws no disc header.
@@ -18333,7 +18854,7 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
         rt.frame(0.0);
-        assert!(rt.find("album-track-0").is_some());
+        assert!(rt.find("track-1").is_some());
         assert!(rt.find("album-disc-1").is_none());
     }
 

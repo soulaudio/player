@@ -3,18 +3,15 @@
 //! start, since Rune has no text widget yet).
 #![forbid(unsafe_code)]
 
-use rune::{
-    Align, Color, Cursor, Cx, El, GrowthSpec, Live, PointerPress, PopupItem, PopupMenu, ScrollSpec,
-    Tx, col, el, icon, row, text,
-};
-use soul_player_host::{BrowseAxis, Command, TrackLoudness, TrackView};
+use rune::{Color, Cursor, Cx, El, GrowthSpec, Live, ScrollSpec, col, el, icon, row, text};
+use soul_player_host::{BrowseAxis, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
-use crate::views::player::{cover, remote_badge};
 use crate::views::scrollbar;
+use crate::views::track_row::{RowWidth, TrackNumber, TrackRow, track_header_row, track_row};
 
 thread_local! {
     /// Per-render-thread thumb geometry for the track-list scroll viewport.
@@ -117,47 +114,6 @@ pub(crate) fn page_search_bar(page: &str, search: El, trailing: Option<El>) -> E
     bar
 }
 
-/// The Integrated-LUFS cell for a track row: `-14.0`, or `·` until the track is analyzed
-/// (or if it is below the measurement gate / silent).
-fn lufs_cell(t: &TrackView, p: &Palette) -> El {
-    let label = match t.loudness {
-        Some(l) if l.integrated_lufs.is_finite() => format!("{:.1}", l.integrated_lufs),
-        _ => "·".to_string(),
-    };
-    text(label)
-        .key(format!("lufs-{}", t.id))
-        .font(type_::ITEM)
-        .color(p.text_secondary)
-        .w(64.0)
-}
-
-/// The DR value to show for a track row: `Some(dr)` for a finite analyzed reading,
-/// else `None` (un-analyzed, or a non-finite reading, which falls back to the `·`
-/// placeholder like `lufs_cell` and `album_dr`). `f32::round as i32` would otherwise
-/// turn a NaN into `DR0` and an inf into `DR2147483647`, so the finite reading is
-/// filtered here.
-fn displayable_dr(loudness: Option<TrackLoudness>) -> Option<f32> {
-    loudness.and_then(|l| l.dr.is_finite().then_some(l.dr))
-}
-
-/// The DR cell for a track row: `DR12`, color-banded by [`crate::views::signal_path::dr_color`]
-/// (green dynamic, warm compressed), or `·` until analyzed. DR is an indicator, not a precise
-/// quality score (it is crest factor, not true dynamic range).
-fn dr_cell(t: &TrackView, p: &Palette) -> El {
-    let (label, color) = match displayable_dr(t.loudness) {
-        Some(dr) => (
-            format!("DR{}", dr.round() as i32),
-            crate::views::signal_path::dr_color(dr, p),
-        ),
-        None => ("·".to_string(), p.text_secondary),
-    };
-    text(label)
-        .key(format!("dr-{}", t.id))
-        .font(type_::ITEM)
-        .color(color)
-        .w(44.0)
-}
-
 /// The FORMAT badge's codec-family color: lossless containers (FLAC/WAV/AIFF/
 /// ALAC/WV) get the palette's dedicated blue/teal accent, DSD (DSF/DFF) gets
 /// its dedicated purple/magenta accent, and everything else (MP3/AAC/OGG/OPUS/
@@ -201,332 +157,6 @@ pub(crate) fn track_matches(t: &TrackView, q: &str) -> bool {
     hit(t.title.as_deref()) || hit(t.artist.as_deref()) || hit(t.album.as_deref())
 }
 
-/// How much horizontal room the track list has, in three tiers driven by the
-/// content pane's own width (see `track_list`). Each tier reveals one more
-/// column band: `Compact` folds artist under the title; `Standard` breaks out
-/// the artist/album columns; `Wide` additionally shows the loudness/DR columns.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RowWidth {
-    Compact,
-    Standard,
-    Wide,
-}
-
-/// One track row. `ids` is the id list of the *currently visible* (possibly
-/// filtered) tracks, so playing starts a context over exactly what's on screen;
-/// `index` is the row's position within it.
-fn track_row(
-    s: &State,
-    p: &Palette,
-    t: &TrackView,
-    ids: &[u32],
-    index: usize,
-    width: RowWidth,
-    scale: f32,
-) -> El {
-    let compact = width == RowWidth::Compact;
-    let playing = s.now_playing_id == Some(t.id);
-    let ids = ids.to_vec();
-    let start = index as u32;
-    let tid = t.id; // Copy out of the borrow so the button/menu closures can own it.
-    let menu_ids = ids.clone(); // the context menu's "Play" needs its own copy.
-    let artist = t.artist.as_deref().unwrap_or_default().to_string();
-    // Accessible name for the whole row (keyboard focus / screen readers).
-    let row_label = {
-        let ti = t
-            .title
-            .clone()
-            .unwrap_or_else(|| t!("library.unknown").to_string());
-        if artist.is_empty() {
-            ti
-        } else {
-            format!("{ti} — {artist}")
-        }
-    };
-
-    let title = text(
-        t.title
-            .clone()
-            .unwrap_or_else(|| t!("library.unknown").to_string()),
-    )
-    .font(type_::ITEM)
-    .color(if playing { p.accent } else { p.fg })
-    .truncate();
-    // Compact (narrow pane) drops the artist/album columns, the old app's
-    // TrackList hides them below `sm`, so the artist rides under the title as a
-    // subtitle instead of disappearing. Wide keeps the title a single line.
-    let title_block: El = if compact && !artist.is_empty() {
-        col()
-            .key("track-titleblock")
-            .gap(space::XXS)
-            .min_w(0.0)
-            .grow(1.0)
-            .child(title)
-            .child(
-                text(artist.clone())
-                    .font(type_::CAPTION)
-                    .color(p.text_secondary)
-                    .truncate(),
-            )
-    } else {
-        title.grow(1.0).min_w(0.0)
-    };
-    // Cover + title hug each other, mirroring the old app's `flex items-center`
-    // title column with its `w-8 h-8 rounded-lg` (32 px) thumbnail. The pair
-    // grows to fill the title column; `min_w(0)` lets the title truncate.
-    let title_col = row()
-        .key("track-title")
-        .gap(space::SM)
-        .center_y()
-        .grow(1.0)
-        .min_w(0.0)
-        .child(el().key(format!("track-cover-{}", t.id)).child(cover(
-            s,
-            Some(t.id),
-            32.0,
-            radius::MD,
-            p,
-            scale,
-        )))
-        .child(title_block);
-
-    let mut r = row()
-        .key(format!("track-{}", t.id))
-        .role("button")
-        .label(row_label)
-        .focusable(true)
-        .gap(space::MD)
-        .center_y()
-        .px(space::MD)
-        .py(space::SM)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS));
-    if playing {
-        // The now-playing row keeps a persistent accent wash, as the old app's
-        // TrackList `isCurrentTrack ? bg-accent/20`.
-        r = r.fill(p.accent.alpha(0.2));
-    }
-    r = r
-        .child(
-            // The now-playing row shows a play/pause state glyph in the accent
-            // colour (⏸ while playing, click the row to pause; ▶ when paused);
-            // other rows show their track number. The old app's TrackList swaps
-            // the index for a play/pause button on the current/hovered row.
-            if playing {
-                text(if s.playing { "⏸" } else { "▶" }).color(p.accent)
-            } else {
-                text(format!("{}", index + 1)).color(p.text_secondary)
-            }
-            .font(type_::ITEM)
-            .align(Align::Center)
-            .w(28.0),
-        )
-        .child(title_col);
-    // A subtle cloud badge for a track streaming from a remote source;
-    // nothing renders for a local track, the unremarked default.
-    if let Some(host) = &t.remote_source {
-        r = r.child(remote_badge(t.id, host, p));
-    }
-    // The standard layout keeps the artist and album as their own columns; the
-    // compact layout dropped them above (artist moved under the title).
-    if !compact {
-        r = r
-            .child(
-                text(artist)
-                    .font(type_::ITEM)
-                    .color(p.text_secondary)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                text(t.album.as_deref().unwrap_or_default())
-                    .font(type_::ITEM)
-                    .color(p.text_secondary)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-    }
-    // The FORMAT badge, mirroring the old app's column order (artist/album,
-    // then FORMAT, then duration). Like Integrated LUFS, it only joins on a
-    // wide pane: the standard tier's artist/album/duration/DR already fill its
-    // width budget (a narrower sidebar panel, e.g. the Up Next queue, can pinch
-    // a `> 760` content pane back below that threshold).
-    if width == RowWidth::Wide
-        && let Some(fmt) = &t.format
-    {
-        r = r.child(
-            el().key(format!("format-badge-{}", t.id))
-                .w(52.0)
-                .child(format_badge(fmt, p)),
-        );
-    }
-    r = r.child(
-        text(fmt_dur(t.duration_secs))
-            .font(type_::ITEM)
-            .color(p.text_secondary)
-            .w(56.0),
-    );
-    // Audiophile loudness columns, mirroring the duration column (right-aligned, fixed
-    // width). The whole pair is behind the Appearance "loudness columns" preference
-    // (`show_loudness_columns`). When shown: DR is the headline indicator (narrow,
-    // color-banded) at every width; Integrated LUFS is secondary and only joins on a
-    // WIDE pane, where there is room beside artist/album without crowding them. Each
-    // shows "·" until the background sweep analyzes the track.
-    if s.show_loudness_columns {
-        r = r.child(dr_cell(t, p));
-        if width == RowWidth::Wide {
-            r = r.child(lufs_cell(t, p));
-        }
-    }
-    r
-        // Add-to-queue (`+`): appends the track to the override queue, which
-        // shows up in the "Up Next" sidebar. Nested in the clickable row, but
-        // Rune hit-tests to the innermost target, so pressing it enqueues
-        // without also starting playback.
-        .child(
-            el().key(format!("enqueue-{}", t.id))
-                .role("button")
-                .label(t!("library.addToQueue").to_string())
-                .focusable(true)
-                .padding(space::SNUG)
-                .radius(radius::SM)
-                .fill(p.muted)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .child(icon(&icons::PLUS, 14.0).color(p.text_secondary))
-                .on_press(move |st: &mut State| st.host.send(Command::Enqueue(tid))),
-        )
-        // Right-click: a context menu with the fuller per-track actions (Play,
-        // Play next, Add to queue, Add to playlist). Anchored at the click
-        // point. "Add to playlist" is a native menu ITEM opening the themed
-        // `views::add_to_playlist` overlay (not a `PopupMenu::picker`, which the
-        // arch test bans only for selection dropdowns). Where popup menus aren't
-        // supported, the inline + button remains the add-to-queue fallback.
-        .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-            let play_ids = menu_ids.clone();
-            tx.popup_menu(
-                PopupMenu::new()
-                    .item(PopupItem::new("play", t!("player.play").to_string()))
-                    .item(PopupItem::new(
-                        "play-next",
-                        t!("library.playNext").to_string(),
-                    ))
-                    .item(PopupItem::new(
-                        "enqueue",
-                        t!("library.addToQueue").to_string(),
-                    ))
-                    .item(PopupItem::new(
-                        "add-to-playlist",
-                        t!("playlists.addTo").to_string(),
-                    )),
-                press,
-                move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                    Some("play") => st.host.send(Command::PlayContext {
-                        ids: play_ids.clone(),
-                        start,
-                    }),
-                    Some("play-next") => st.host.send(Command::PlayNext(tid)),
-                    Some("enqueue") => st.host.send(Command::Enqueue(tid)),
-                    Some("add-to-playlist") => crate::open_add_to_playlist(st, tid),
-                    _ => {}
-                },
-            );
-        })
-        .on_press(move |st: &mut State| {
-            // Clicking the row plays that track, or toggles pause/resume when it is
-            // already the one playing, so re-clicking the current row pauses rather
-            // than restarting it.
-            let cmd = if st.now_playing_id == Some(tid) {
-                Command::TogglePlay
-            } else {
-                Command::PlayContext {
-                    ids: ids.clone(),
-                    start,
-                }
-            };
-            st.host.send(cmd);
-        })
-}
-
-/// Uppercase column-header labels over the Tracks table (the old app's
-/// TITLE/ARTIST/ALBUM/FORMAT/DURATION row), mirroring [`track_row`]'s own
-/// per-tier column layout *exactly* (same `RowWidth` gating, same per-column
-/// `.w(..)`/`.grow(1.0)`), so each label sits directly over its row's cells at
-/// every pane width. Purely decorative text, so it carries no role/label of
-/// its own; the leading `#`, the cover-thumbnail gap and the trailing
-/// enqueue-button gap are blank spacers sized to match their row counterpart.
-fn track_header_row(p: &Palette, width: RowWidth, show_loudness: bool) -> El {
-    let compact = width == RowWidth::Compact;
-    let label = |s: String| text(s).font(type_::CAPTION).color(p.text_secondary);
-
-    // The title header hugs a blank spacer the width of the row's cover
-    // thumbnail, same gap, so TITLE lands over the row's title text rather
-    // than over its cover.
-    let title_header = row()
-        .key("tracks-header-title")
-        .gap(space::SM)
-        .center_y()
-        .grow(1.0)
-        .min_w(0.0)
-        .child(el().key("tracks-header-cover-spacer").size(32.0, 32.0))
-        .child(
-            label(t!("library.colTitle").to_uppercase())
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
-
-    let mut r = row()
-        .key("tracks-header")
-        .gap(space::MD)
-        .center_y()
-        .px(space::MD)
-        .py(space::XS)
-        .child(el().key("tracks-header-index").w(28.0))
-        .child(title_header);
-    if !compact {
-        r = r
-            .child(
-                label(t!("library.colArtist").to_uppercase())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                label(t!("library.colAlbum").to_uppercase())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-    }
-    if width == RowWidth::Wide {
-        r = r.child(
-            el().key("tracks-header-format")
-                .w(52.0)
-                .child(label(t!("library.colFormat").to_uppercase())),
-        );
-    }
-    r = r.child(label(t!("library.colDuration").to_uppercase()).w(56.0));
-    if show_loudness {
-        r = r.child(label(t!("library.colDr").to_uppercase()).w(44.0));
-        if width == RowWidth::Wide {
-            r = r.child(label(t!("library.colLufs").to_uppercase()).w(64.0));
-        }
-    }
-    // A blank spacer the same size as the row's `+` enqueue button (icon +
-    // its padding), so the header's trailing edge lines up with the rows'.
-    r.child(
-        el().key("tracks-header-enqueue-spacer")
-            .padding(space::SNUG)
-            .child(icon(&icons::PLUS, 14.0).color(p.text_secondary.alpha(0.0))),
-    )
-}
-
 /// The Tracks search bar: the SAME live [`search_box`] the other browse pages use
 /// (a focused text input keyed `tracks-search`), in the shared [`page_search_bar`]
 /// top with the Sort toggle beside it, so the Tracks top reads identically to
@@ -546,7 +176,7 @@ fn search_bar(s: &State, p: &Palette) -> El {
 /// reveals/hides the sort-pill bar, so the pills aren't shown by default. Lit while
 /// open or while a client-side loudness sort is active (so it reads as "a non-default
 /// sort is on" even when collapsed).
-fn sort_toggle(s: &State, p: &Palette) -> El {
+pub(crate) fn sort_toggle(s: &State, p: &Palette) -> El {
     let lit = s.tracks_sort_open || s.loudness_sort.is_some();
     row()
         .key("tracks-sort-toggle")
@@ -604,6 +234,16 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             }
         })
         .unwrap_or(RowWidth::Standard);
+    // The Tracks page shows the full row: cover thumbnail, running position, and the
+    // artist/album columns (width-gated inside `track_row`). Album/Artist/Genre details
+    // build their own `TrackRow` with different flags off the same component.
+    let spec = TrackRow {
+        show_cover: true,
+        number: TrackNumber::RowIndex,
+        show_artist: true,
+        show_album: true,
+        width,
+    };
     if s.library.is_empty() {
         // Cold launch with no SOUL_PLAYER_FOLDER: a usable entry point rather
         // than a blank list.
@@ -684,7 +324,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         &build_lib[build_vis[i]],
                         &build_ids,
                         i,
-                        width,
+                        &spec,
                         scale,
                     )
                 },
@@ -722,7 +362,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     if s.tracks_sort_open {
         page = page.child(sort_bar(s, p));
     }
-    page.child(track_header_row(p, width, s.show_loudness_columns))
+    page.child(track_header_row(p, &spec, s.show_loudness_columns))
         .child(body)
 }
 
@@ -782,7 +422,7 @@ fn loudness_sort_button(
 /// client-side loudness sort (DR / Loudness). When a loudness sort is active the axis pills
 /// dim (the two are mutually exclusive). Wraps on a narrow pane so the extra pills stay
 /// reachable rather than overflowing.
-fn sort_bar(s: &State, p: &Palette) -> El {
+pub(crate) fn sort_bar(s: &State, p: &Palette) -> El {
     let a = s.sort_axis;
     let ls = s.loudness_sort;
     // An axis pill reads active only when no loudness sort is overriding it.
@@ -868,28 +508,6 @@ mod tests {
             album_key: crate::views::albums::test_album_key(Some("Alb")),
             ..Default::default()
         }
-    }
-
-    fn loud(dr: f32) -> TrackLoudness {
-        TrackLoudness {
-            integrated_lufs: -14.0,
-            lra: 5.0,
-            true_peak_dbtp: -1.0,
-            plr: 8.0,
-            dr,
-        }
-    }
-
-    /// The DR cell drops a non-finite reading to the `·` placeholder (matching
-    /// `lufs_cell`), rather than rendering `DR0` (NaN) or `DR2147483647` (inf) that
-    /// `round() as i32` would produce.
-    #[test]
-    fn displayable_dr_drops_a_non_finite_reading() {
-        assert_eq!(displayable_dr(Some(loud(12.3))), Some(12.3));
-        assert_eq!(displayable_dr(Some(loud(f32::NAN))), None);
-        assert_eq!(displayable_dr(Some(loud(f32::INFINITY))), None);
-        assert_eq!(displayable_dr(Some(loud(f32::NEG_INFINITY))), None);
-        assert_eq!(displayable_dr(None), None);
     }
 
     /// Lossless, lossy and DSD each get their own color, and the lossy bucket is

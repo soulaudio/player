@@ -326,7 +326,7 @@ fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> E
             r = r.child(remove_cover_control(p, id));
         }
         r = r
-            .child(el().w(1.0).h(16.0).radius(0.5).fill(p.border))
+            .child(el().w(1.0).h(16.0).radius(radius::FULL).fill(p.border))
             .child(icon_ctrl(
                 "playlist-rename".to_string(),
                 &icons::PENCIL,
@@ -691,7 +691,7 @@ mod tests {
     }
 
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-        let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+        let p = crate::current_palette(s, cx.system_dark());
         let scale = cx.env().scale;
         page(s, &p, scale)
     }

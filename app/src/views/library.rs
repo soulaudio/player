@@ -511,7 +511,7 @@ mod tests {
     /// back to.
     #[test]
     fn format_family_color_groups_lossless_dsd_and_a_neutral_lossy_default() {
-        let p = crate::theme::palette(false);
+        let p = crate::theme::day();
         assert_eq!(format_family_color("FLAC", &p), p.format_lossless);
         assert_eq!(format_family_color("WAV", &p), p.format_lossless);
         assert_eq!(format_family_color("AIFF", &p), p.format_lossless);
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn track_list_renders_a_format_badge_for_every_track_with_a_known_format() {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             track_list(s, &p, cx, scale)
         }
@@ -624,7 +624,7 @@ mod tests {
     fn loudness_columns_follow_the_appearance_preference() {
         let _locale = crate::config::use_test_locale("en");
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             col()
                 .child(sort_bar(s, &p))
@@ -667,7 +667,7 @@ mod tests {
     fn tracks_header_row_shows_the_labels_its_tier_reveals() {
         let _locale = crate::config::use_test_locale("en");
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             track_list(s, &p, cx, scale)
         }
@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn track_list_virtualizes_a_large_library() {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             track_list(s, &p, cx, scale)
         }

@@ -18210,24 +18210,6 @@ mod tests {
         );
     }
 
-    /// Clicking a menu item runs its action and closes the menu: Add to queue enqueues the
-    /// track, then the panel is gone.
-    #[test]
-    fn track_menu_add_to_queue_enqueues_and_closes() {
-        let mut rt = track_menu_open(false);
-        click_key(&mut rt, "track-menu-enqueue");
-        assert_eq!(
-            rt.state.host.recorded_commands().last(),
-            Some(&Command::Enqueue(7)),
-            "Add to queue enqueues the track"
-        );
-        rt.frame(0.0);
-        assert!(
-            rt.find("track-menu").is_none(),
-            "the menu closes after a pick"
-        );
-    }
-
     /// The menu is light-dismiss: Escape closes it (via `handle_key`, which a bare test
     /// `Runtime` does not auto-wire, so the test sets it like the other key-path tests).
     #[test]
@@ -18238,6 +18220,114 @@ mod tests {
         key(&mut rt, Key::Escape);
         rt.frame(0.0);
         assert!(rt.find("track-menu").is_none(), "Escape dismisses the menu");
+    }
+
+    /// Open the menu for the local track (id 7) and click one item; EVERY pick must close
+    /// the menu, so that is asserted here and each per-item test only checks the side effect.
+    fn track_menu_pick(item: &str) -> Runtime<State> {
+        let mut rt = track_menu_open(false);
+        click_key(&mut rt, item);
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-menu").is_none(),
+            "picking {item} closes the menu"
+        );
+        rt
+    }
+
+    /// Play plays the row's context from the clicked track.
+    #[test]
+    fn track_menu_play_plays_the_context() {
+        let rt = track_menu_pick("track-menu-play");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::PlayContext {
+                ids: vec![7],
+                start: 0,
+            }),
+        );
+    }
+
+    /// Play next queues the track to play after the current one.
+    #[test]
+    fn track_menu_play_next_sends_play_next() {
+        let rt = track_menu_pick("track-menu-play-next");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::PlayNext(7)),
+        );
+    }
+
+    /// Add to queue appends the track to the override queue.
+    #[test]
+    fn track_menu_add_to_queue_sends_enqueue() {
+        let rt = track_menu_pick("track-menu-enqueue");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::Enqueue(7)),
+        );
+    }
+
+    /// Add to playlist opens the themed membership overlay for that track.
+    #[test]
+    fn track_menu_add_to_playlist_opens_the_overlay() {
+        let rt = track_menu_pick("track-menu-add-to-playlist");
+        assert_eq!(
+            rt.state.add_to_playlist_for,
+            vec![7],
+            "the add-to-playlist overlay targets the clicked track"
+        );
+    }
+
+    /// Go to artist navigates to that artist's detail page.
+    #[test]
+    fn track_menu_go_to_artist_navigates() {
+        let rt = track_menu_pick("track-menu-go-to-artist");
+        assert!(matches!(rt.state.route, Route::Artist));
+        assert_eq!(rt.state.open_artist.as_deref(), Some("Composer"));
+    }
+
+    /// Go to album navigates to that album's detail page.
+    #[test]
+    fn track_menu_go_to_album_navigates() {
+        let rt = track_menu_pick("track-menu-go-to-album");
+        assert!(matches!(rt.state.route, Route::Album));
+        assert_eq!(
+            rt.state.open_album.as_ref().map(|a| a.name.as_str()),
+            Some("Amp"),
+        );
+    }
+
+    /// Open containing folder is wired and closes the menu. The folder reveal is a
+    /// fire-and-forget `open::that` (not a host command, and this headless handle resolves
+    /// no local path), so there is nothing to record: the item exists, the pick closes, and
+    /// no spurious host command is sent. The path resolution itself is unit-tested in
+    /// `views::track_menu` (`containing_folder_is_the_parent_of_a_local_file`).
+    #[test]
+    fn track_menu_open_folder_is_wired_and_closes() {
+        let rt = track_menu_pick("track-menu-open-folder");
+        assert!(
+            rt.state.host.recorded_commands().is_empty(),
+            "revealing a folder sends no host command"
+        );
+    }
+
+    /// A RIGHT-click away from the panel dismisses the menu too (not only a left-click): the
+    /// full-window backdrop catches the secondary press.
+    #[test]
+    fn the_track_menu_closes_on_right_click_away() {
+        let mut rt = track_menu_open(false);
+        assert!(rt.find("track-menu").is_some());
+        // Top-left corner is well outside the panel (anchored near 100,100), so it lands on
+        // the backdrop.
+        rt.pointer_move(10.0, 10.0);
+        rt.secondary_down(10.0, 10.0);
+        rt.secondary_up(10.0, 10.0);
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-menu").is_none(),
+            "a right-click away dismisses the menu"
+        );
     }
 
     /// Track rows show a 32 pt cover thumbnail hugging the title, the old app's

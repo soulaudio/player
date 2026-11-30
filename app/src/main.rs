@@ -5973,11 +5973,13 @@ fn main() -> anyhow::Result<()> {
         on_key: Some(handle_key),
         // Drives the live EQ spectrum analyzer while the Audio tab is open + playing.
         poll: Some(spectrum_poll),
-        // Smallest the user can resize to. The width keeps the mobile single-pane
-        // floor; the height is tall enough that the left sidebar always shows its nav
-        // menu, a bit of the (scrolling) queue, the now-playing panel, and the WHOLE
-        // footer, rather than the default 420x400 clipping the lower sections.
-        min_size: Some((420.0, 600.0)),
+        // Smallest the user can resize to. 320 is the width of the smallest mainstream
+        // phone (the old iPhone SE), so the mobile single-pane layout is exercised down
+        // to the narrowest target it will ship to; the height is tall enough that the
+        // left sidebar always shows its nav menu, a bit of the (scrolling) queue, the
+        // now-playing panel, and the WHOLE footer, rather than the default 420x400
+        // clipping the lower sections.
+        min_size: Some((320.0, 600.0)),
         scenes: &[
             ("settings", scene_settings),
             ("home", scene_home),
@@ -6784,7 +6786,8 @@ mod tests {
         ];
         // Desktop range (down to just above the mobile breakpoint) and mobile range.
         let desktop = [1920.0_f32, 1440.0, 1100.0, 820.0, 700.0];
-        let mobile = [600.0_f32, 480.0, 360.0];
+        // 320 is the old iPhone SE / smallest mainstream phone (the resize floor).
+        let mobile = [600.0_f32, 480.0, 360.0, 320.0];
         let mut failures = Vec::new();
 
         for (label, setup) in pages {
@@ -17779,12 +17782,15 @@ mod tests {
         );
     }
 
-    /// DR is the headline loudness indicator and renders at every width; Integrated LUFS
-    /// is secondary and joins only on a wide pane (where there is room beside artist/album).
-    /// This matches the design and guards the overflow regression that first appeared when
-    /// BOTH columns were added to every non-compact row.
+    /// The loudness columns, end to end through the real `view`: on a wide pane DR (the
+    /// headline) and Integrated LUFS (secondary) both render; on a phone-width (compact)
+    /// pane BOTH drop so the folded title/artist keep their room. This guards the overflow
+    /// regression that first appeared when both columns were added to every row, and the
+    /// 320px title-crush that appeared when DR alone stayed on a compact pane. (The Standard
+    /// tier, where DR shows but LUFS does not, is pinned precisely in
+    /// `library::tracks_header_row_shows_the_labels_its_tier_reveals`.)
     #[test]
-    fn dr_shows_everywhere_but_lufs_only_on_a_wide_pane() {
+    fn dr_and_lufs_show_on_a_wide_pane_and_both_drop_on_a_compact_one() {
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -17813,9 +17819,8 @@ mod tests {
 
         // Narrow but still a desktop window (>= the 640 mobile breakpoint, so the library
         // renders rather than the mobile menu): the ~440pt pane is the compact tier, where
-        // DR still shows (the headline) but LUFS drops so the folded title/artist keep their
-        // room. A fresh scan, so read its own first id (scan-assigned ids need not match the
-        // wide state's).
+        // the whole loudness pair drops so the folded title/artist keep their room. A fresh
+        // scan, so read its own first id (scan-assigned ids need not match the wide state's).
         let narrow_state = populated();
         let narrow_tid = narrow_state
             .library
@@ -17826,12 +17831,12 @@ mod tests {
         narrow.frame(0.0);
         narrow.frame(0.0);
         assert!(
-            narrow.find(&format!("dr-{narrow_tid}")).is_some(),
-            "the DR column still shows on a narrow pane"
+            narrow.find(&format!("dr-{narrow_tid}")).is_none(),
+            "the DR column drops on a compact pane so the title keeps its room"
         );
         assert!(
             narrow.find(&format!("lufs-{narrow_tid}")).is_none(),
-            "the LUFS column is hidden on a narrow pane"
+            "the LUFS column is hidden on a compact pane"
         );
     }
 

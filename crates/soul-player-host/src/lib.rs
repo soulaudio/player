@@ -3102,6 +3102,14 @@ impl PlayerHandle {
         // the ghost's uid) and broadcast the refresh so the UI reflects it.
         let lib = Arc::new(Library::from_core(out.snapshot.clone()));
         self.set_library(lib);
+        // `set_library` cleared the remote-aware aggregate (its compound ids no
+        // longer match the fresh local snapshot); rebuild it from the fresh local
+        // bytes plus every retained remote, exactly as `rescan_build` does, so a
+        // relink while a remote is connected keeps the remote tracks in the
+        // published library instead of dropping them until the next rescan.
+        if !self.inner.remotes.lock().expect("remotes mutex").is_empty() {
+            self.rebuild_remote_library();
+        }
         self.broadcast_watch(WatchUpdate {
             views: self.views(),
             sources: self.sources(),

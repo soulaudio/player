@@ -772,6 +772,27 @@ track.goToAlbum:
   zh: '转到专辑'
   cs: 'Přejít na album'
   ja: 'アルバムへ移動'
+track.openFolder.windows:
+  en: 'Reveal in File Explorer'
+  de: 'Im Explorer anzeigen'
+  es: 'Mostrar en el Explorador'
+  zh: '在文件资源管理器中显示'
+  cs: 'Zobrazit v Průzkumníku'
+  ja: 'エクスプローラーで表示'
+track.openFolder.macos:
+  en: 'Show in Finder'
+  de: 'Im Finder anzeigen'
+  es: 'Mostrar en el Finder'
+  zh: '在访达中显示'
+  cs: 'Zobrazit ve Finderu'
+  ja: 'Finderで表示'
+track.openFolder.linux:
+  en: 'Open containing folder'
+  de: 'Enthaltenden Ordner öffnen'
+  es: 'Abrir carpeta contenedora'
+  zh: '打开所在文件夹'
+  cs: 'Otevřít složku souboru'
+  ja: 'フォルダーを開く'
 library.colTitle:
   en: 'Title'
   de: 'Titel'

@@ -243,6 +243,27 @@ pub static LIST_PLUS: Icon = stroke_icon!(
     r#"<path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/>"#
 );
 
+/// lucide `list-start`: insert at the front of the queue, for the "Play next" track-menu
+/// item. Source: lucide.dev/icons/list-start.
+pub static LIST_START: Icon = stroke_icon!(
+    "list-start",
+    r#"<path d="M16 12H3"/><path d="M16 18H3"/><path d="M10 6H3"/><path d="M21 18V8a2 2 0 0 0-2-2h-5"/><path d="m16 8-2-2 2-2"/>"#
+);
+
+/// lucide `list-end`: append to the queue, for the "Add to queue" track-menu item.
+/// Source: lucide.dev/icons/list-end.
+pub static LIST_END: Icon = stroke_icon!(
+    "list-end",
+    r#"<path d="M16 12H3"/><path d="M16 6H3"/><path d="M10 18H3"/><path d="M21 6v10a2 2 0 0 1-2 2h-5"/><path d="m16 16-2 2 2 2"/>"#
+);
+
+/// lucide `disc`: a record disc, for the "Go to album" track-menu item.
+/// Source: lucide.dev/icons/disc.
+pub static DISC: Icon = stroke_icon!(
+    "disc",
+    r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2"/>"#
+);
+
 // --- Windows caption glyphs ------------------------------------------------
 // Drawn over the (hidden) native `_ [] X` buttons, so they're tuned to match
 // Windows 11's own symbols: a ~10 px mark with a thin, square-capped stroke

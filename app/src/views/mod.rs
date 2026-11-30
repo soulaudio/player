@@ -20,6 +20,7 @@ pub mod playlist_detail;
 pub mod playlists;
 pub mod queue;
 pub mod reveal;
+pub mod scans;
 pub mod scrollbar;
 pub mod settings;
 pub mod sidebar;

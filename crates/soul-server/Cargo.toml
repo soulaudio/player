@@ -12,7 +12,16 @@ axum = "0.7"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+    "bmp",
+    "tiff",
+] }
 jsonwebtoken = "9"
+postcard = { version = "1", features = ["use-std"] }
 rand = "0.8"
 ring = "0.17"
 rpassword = "7"
@@ -21,8 +30,9 @@ serde_json = "1"
 sha2 = "0.10"
 soul-player-backend = { path = "../soul-player-backend" }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 toml = "0.8"
+tracing = "0.1"
 
 [dev-dependencies]
 assert_cmd = "2"

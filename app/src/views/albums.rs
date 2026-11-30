@@ -12,7 +12,7 @@ use std::rc::Rc;
 use rune::{
     Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
 };
-use soul_player_host::{Command, TrackView};
+use soul_player_host::{AlbumUidRef, Command, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
@@ -38,10 +38,21 @@ use crate::views::track_row::{
 pub(crate) struct Album {
     /// The album's identity (`TrackView::album_key`).
     pub(crate) key: u32,
+    /// The album's durable [`AlbumUidRef`] (from its tracks' `album_ref`), stable
+    /// across a rescan's id renumbering. Carried into [`crate::AlbumRef::album`] by
+    /// [`Album::open_ref`] so an open album page re-resolves by uid first. `None`
+    /// on an ephemeral source (`source_uid == 0`) that mints no uids.
+    pub(crate) album_ref: Option<AlbumUidRef>,
     /// The album's durable identity, the custom-cover key (see
     /// [`crate::covers::AlbumIdentity`]). `group_albums` sets the title-only
-    /// fallback; `State::grouped_albums` stamps the real one from the host.
+    /// fallback; `State::grouped_albums` stamps the real one (a uid when the
+    /// album has an [`album_ref`](Self::album_ref), else a path identity) from the host.
     pub(crate) identity: crate::covers::AlbumIdentity,
+    /// The album's stable path identity key ([`soul_player_host::album_identity_key`]:
+    /// album folder + title). Kept alongside `identity` so a uid cover can be
+    /// adopted from, and re-attached to, its pre-uid path-identity file. Stamped by
+    /// `State::grouped_albums`; the fallback until then is the title-only key.
+    pub(crate) identity_key: String,
     pub(crate) name: String,
     /// The album artist, falling back to the first track's artist.
     pub(crate) artist: String,
@@ -67,6 +78,7 @@ impl Album {
         crate::AlbumRef {
             key: self.key,
             name: self.name.clone(),
+            album: self.album_ref,
         }
     }
 }
@@ -86,6 +98,14 @@ pub(crate) struct AlbumPage {
 /// The open album: same key AND title, else (after a rescan re-numbered ids) the
 /// first album with that title, else `None`.
 pub(crate) fn resolve_album<'a>(albums: &'a [Album], r: &crate::AlbumRef) -> Option<&'a Album> {
+    // Prefer the durable album uid: it survives a rescan that renumbered the
+    // volatile `key` (and even an album retitle). Fall back to key+title, then the
+    // title alone, for a route with no uid (ephemeral source / pre-v9).
+    if let Some(aref) = r.album
+        && let Some(a) = albums.iter().find(|a| a.album_ref == Some(aref))
+    {
+        return Some(a);
+    }
     albums
         .iter()
         .find(|a| a.key == r.key && a.name == r.name)
@@ -123,13 +143,15 @@ pub(crate) fn group_albums(library: &[TrackView]) -> Vec<Album> {
                 .or(t.artist.as_deref())
                 .unwrap_or_default()
                 .to_string();
+            let unlocated =
+                soul_player_host::unlocated_album_identity_key(t.album.as_deref().unwrap_or(""));
             albums.push(Album {
                 key: t.album_key,
-                identity: crate::covers::AlbumIdentity::new(
-                    soul_player_host::unlocated_album_identity_key(
-                        t.album.as_deref().unwrap_or(""),
-                    ),
-                ),
+                // Every member of one album shares the same (source_uid, album_uid),
+                // so the first track's ref identifies the album durably.
+                album_ref: t.album_ref,
+                identity: crate::covers::AlbumIdentity::new(unlocated.clone()),
+                identity_key: unlocated,
                 name,
                 artist,
                 disc_count: t.disc_count.max(1),
@@ -344,6 +366,9 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             title: a.name.clone(),
             subtitle: album_subtitle(a, s.album_year),
             cover_id: a.cover_id,
+            // A remote album draws the server's cover thumbnail (via `MediaKey::AlbumCover`);
+            // a local album with no durable ref keeps the `cover_id`-embedded path.
+            album: a.album_ref,
             cover_override: s.covers.album_cover_path(&a.identity),
             circular: false,
             play_ids: a.ids.clone(),
@@ -804,6 +829,25 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .child(hero)
             .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
             .child(list)
+            // The album's side-image "Scans" gallery below the tracklist. Rendered only
+            // when the open album has image scans (the memo returns `None` otherwise, so
+            // an album with no scans shows no section).
+            .child(
+                match s
+                    .open_album
+                    .as_ref()
+                    .and_then(|a| a.album)
+                    .and_then(|a| s.scan_model(&a))
+                {
+                    // Keep the grid mounted whether or not the viewer is open, so the album
+                    // page's content height (and thus its scroll offset) never collapses when
+                    // the viewer opens and then jumps to the top. The cells self-suppress their
+                    // GPU image surfaces while the viewer is open (see `scans::cell`), so nothing
+                    // bleeds through the viewer's dimmed scrim.
+                    Some(model) => crate::views::scans::section(s, p, scale, &model),
+                    None => el().key("scans-none"),
+                },
+            )
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -829,6 +873,15 @@ mod tests {
             disc_count: 1,
             duration_secs: 60.0,
             ..Default::default()
+        }
+    }
+
+    /// Like [`ktv`] but also stamps the track's durable [`AlbumUidRef`], so
+    /// `group_albums` can carry it onto the [`Album`].
+    fn uktv(id: u32, album: &str, key: u32, aref: AlbumUidRef) -> TrackView {
+        TrackView {
+            album_ref: Some(aref),
+            ..ktv(id, album, key, 1, 1)
         }
     }
 
@@ -880,19 +933,58 @@ mod tests {
         let r = crate::AlbumRef {
             key: 20,
             name: "Hits".into(),
+            album: None,
         };
         assert_eq!(resolve_album(&albums, &r).map(|a| a.key), Some(20));
         // A rescan renumbered the album ids: the title still finds an album.
         let stale = crate::AlbumRef {
             key: 99,
             name: "Hits".into(),
+            album: None,
         };
         assert_eq!(resolve_album(&albums, &stale).map(|a| a.key), Some(10));
         let gone = crate::AlbumRef {
             key: 10,
             name: "Nope".into(),
+            album: None,
         };
         assert!(resolve_album(&albums, &gone).is_none());
+    }
+
+    #[test]
+    fn album_ref_resolves_by_uid_after_an_insert() {
+        // An album carrying a durable uid. A rescan renumbered its key AND it was
+        // retitled, but the uid still finds it (the whole point of carrying it).
+        let aref = AlbumUidRef {
+            source_uid: 0xdead_beef_0000_0001,
+            album_uid: 3,
+        };
+        let albums = group_albums(&[uktv(1, "Hits", 10, aref)]);
+        assert_eq!(
+            albums[0].album_ref,
+            Some(aref),
+            "group_albums carries the uid"
+        );
+        let by_uid = crate::AlbumRef {
+            key: 999,                                 // stale key
+            name: "A Totally Different Title".into(), // stale title
+            album: Some(aref),
+        };
+        assert_eq!(
+            resolve_album(&albums, &by_uid).map(|a| a.key),
+            Some(10),
+            "resolves by the durable uid despite a stale key and title"
+        );
+        // A ref whose uid matches nothing falls through to key/title (here: none).
+        let other = crate::AlbumRef {
+            key: 999,
+            name: "Nope".into(),
+            album: Some(AlbumUidRef {
+                source_uid: 1,
+                album_uid: 1,
+            }),
+        };
+        assert!(resolve_album(&albums, &other).is_none());
     }
 
     /// Click the element with `key`: find its position, drive a full
@@ -1067,6 +1159,46 @@ mod tests {
         );
     }
 
+    /// Skeleton-first (F4): the VERY FIRST frame after navigating to Albums paints the page
+    /// structure AND a placeholder cover tile per visible card, never a blank/frozen wait. With
+    /// the cover byte/tag I/O moved off the UI thread (F1), that first frame builds without
+    /// blocking on any decode, so the grid is populated with skeleton tiles immediately and fills
+    /// in as covers resolve on the pool. The offline host decodes nothing synchronously, so a
+    /// cold first frame that still contains the card chrome + cover tiles is the proof.
+    #[test]
+    fn albums_paints_structure_and_skeleton_tiles_on_the_first_frame() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            albums_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = synth_library(240); // ~20 albums
+        s.route = crate::Route::Albums;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // the cold first frame: no prior layout, no decoded covers
+        let els = rt.elements();
+        let has_cards = els
+            .iter()
+            .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("album-")));
+        let cover_tiles = els
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("cover-area"))
+            .count();
+        assert!(
+            has_cards,
+            "the album cards are built on the first frame (structure appears immediately)"
+        );
+        assert!(
+            cover_tiles > 0,
+            "every visible card shows a skeleton/placeholder cover tile on the first frame, got {cover_tiles}"
+        );
+    }
+
     /// An album's `remote_source` is the unanimous host across every one of
     /// its tracks; a mix of remote and local has no consensus and must show
     /// no badge.
@@ -1111,7 +1243,9 @@ mod tests {
         use crate::config::AlbumYearSource::*;
         let a = Album {
             key: 1,
+            album_ref: None,
             identity: crate::covers::AlbumIdentity::new(String::new()),
+            identity_key: String::new(),
             name: "x".into(),
             artist: "y".into(),
             disc_count: 1,
@@ -1994,6 +2128,7 @@ mod tests {
         s.open_album = Some(crate::AlbumRef {
             key: 7,
             name: "Box".into(),
+            album: None,
         });
         s
     }
@@ -2096,10 +2231,12 @@ mod tests {
         let boxed = crate::AlbumRef {
             key: 7,
             name: "Box".into(),
+            album: None,
         };
         let other = crate::AlbumRef {
             key: 8,
             name: "Other".into(),
+            album: None,
         };
         assert_eq!(&*s.album_page(&boxed).unwrap().play_ids, &[1, 2, 3]);
         assert_eq!(&*s.album_page(&other).unwrap().play_ids, &[9]);

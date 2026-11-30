@@ -1,0 +1,22 @@
+# Enforce the sanctioned catalog read path: all `.soulidx` reading/rescanning goes
+# through `soul-audio-library` (which owns `Repository<MultiCatalog>` + the scan UoW).
+# This bans the "other implementations" - a raw reader, a hand-rolled caching reader,
+# or a hand-rolled aggregate catalog - from being re-introduced in app code.
+#
+# NOT banned (intentionally): naming `&MultiCatalog` (the sanctioned `repo.catalog()`
+# seam hands it back to view-building helpers), and the pure `pack`/`unpack`/`try_pack`
+# id helpers. Direct baking (`write_index`/`CatalogInput`) needs no ban here: `soul-audio-index`
+# is a dev-dependency, so production code can't name it at all; the test-only baking
+# helpers are the sanctioned exception.
+#
+# `soul-server` + `soul-player-backend` (this root workspace) read this file. The separate
+# `crates/soul-player-host/` and `app/` workspaces keep in-sync copies.
+disallowed-types = [
+  { path = "soul_audio_index::IndexReader", reason = "read .soulidx only through soul-audio-library, never a raw IndexReader" },
+  { path = "soul_audio_repository::CachedSource", reason = "caching readers are built inside soul-audio-library, not here" },
+]
+disallowed-methods = [
+  { path = "soul_audio_multicatalog::MultiCatalog::new", reason = "build the aggregate inside soul-audio-library; don't hand-roll a MultiCatalog here (naming &MultiCatalog from repo.catalog() is fine)" },
+  { path = "soul_audio_import::purge_ghosts", reason = "mutate the catalog through soul-audio-library LibraryStore::purge_ghosts, not the raw importer op" },
+  { path = "soul_audio_import::relink", reason = "mutate the catalog through soul-audio-library LibraryStore::relink, not the raw importer op" },
+]

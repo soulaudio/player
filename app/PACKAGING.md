@@ -1,7 +1,7 @@
 # Packaging, auto-update & releases
 
 Desktop installers are produced with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)
-(the Tauri bundler extracted to run on any binary). Config lives in
+(a standalone bundler that runs on any binary). Config lives in
 `[package.metadata.packager]` in `Cargo.toml`.
 
 ## Build an installer locally

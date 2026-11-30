@@ -3,7 +3,7 @@
 //! mode with native-rate switching on macOS, the card claimed directly as `hw:CARD,DEV`
 //! on Linux, or a headless
 //! `NullSink` for device-free runs and unit tests. Mirrors the sink choice that
-//! previously lived in the (now-removed) Tauri head's `actor.rs`/`offline.rs`.
+//! previously lived in the (now-removed) desktop GUI head's `actor.rs`/`offline.rs`.
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};

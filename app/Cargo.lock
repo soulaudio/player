@@ -147,8 +147,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
 name = "alloc-probe"
 version = "0.1.0"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib",
+]
 
 [[package]]
 name = "allocator-api2"
@@ -161,6 +176,18 @@ name = "alsa"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed7572b7ba83a31e20d1b48970ee402d2e3e0537dcfe0a3ff4d6eb7508617d43"
+dependencies = [
+ "alsa-sys",
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
+name = "alsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c88dbbce13b232b26250e1e2e6ac18b6a891a646b8148285036ebce260ac5c3"
 dependencies = [
  "alsa-sys",
  "bitflags 2.13.2",
@@ -605,6 +632,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -976,7 +1013,7 @@ version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
 dependencies = [
- "alsa",
+ "alsa 0.9.1",
  "core-foundation-sys",
  "coreaudio-rs",
  "dasp_sample",
@@ -1416,6 +1453,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "file-id"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1fc6a637b6dc58414714eddd9170ff187ecb0933d4c7024d1abbd23a3cc26e9"
+dependencies = [
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2248,9 +2294,9 @@ dependencies = [
 
 [[package]]
 name = "inotify"
-version = "0.9.6"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8069d3ec154eb856955c1c0fbffefbf5f3c40a104ec912d4797314c1801abff"
+checksum = "fdd168d97690d0b8c412d6b6c10360277f4d7ee495c5d0d5d5fe0854923255cc"
 dependencies = [
  "bitflags 1.3.2",
  "inotify-sys",
@@ -2274,6 +2320,15 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding",
  "generic-array",
+]
+
+[[package]]
+name = "instant"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -2409,6 +2464,184 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jxl-bitstream"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b480e752277e29eb4054f69546887a9b84656fe78c08f54ba5850ced98a378fe"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "jxl-coding"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd972bcd125e776f1eb241ac50e39f956095a1c2770c64736c968f8946bd9a3c"
+dependencies = [
+ "jxl-bitstream",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-color"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f316b1358c1711755b3ee8e8cb5c4a1dad12e796233088a7a513440782de80b2"
+dependencies = [
+ "jxl-bitstream",
+ "jxl-coding",
+ "jxl-grid",
+ "jxl-image",
+ "jxl-oxide-common",
+ "jxl-threadpool",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-frame"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d967c6fd669c7c01060b5022d8835fa82fd46b06ffc98b549f17600a097c2b3"
+dependencies = [
+ "jxl-bitstream",
+ "jxl-coding",
+ "jxl-grid",
+ "jxl-image",
+ "jxl-modular",
+ "jxl-oxide-common",
+ "jxl-threadpool",
+ "jxl-vardct",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-grid"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01671307879a033bfa52e6e8784b941aca770b3f3a7d33830b455b6844f793fb"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "jxl-image"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5f752d62577c702a94dbbce4045caf08cb58639e8a4d56464b40ecf33ffe565"
+dependencies = [
+ "jxl-bitstream",
+ "jxl-grid",
+ "jxl-oxide-common",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-jbr"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d032bcec660647828527ff42c6f5776d2fd44b8357f9f6d9ac6dc07218e46"
+dependencies = [
+ "brotli-decompressor",
+ "jxl-bitstream",
+ "jxl-frame",
+ "jxl-grid",
+ "jxl-image",
+ "jxl-modular",
+ "jxl-oxide-common",
+ "jxl-threadpool",
+ "jxl-vardct",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-modular"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a2f045b24c738dd91d482be385512b512721ae08a671bd4b27bf1c47f215235"
+dependencies = [
+ "jxl-bitstream",
+ "jxl-coding",
+ "jxl-grid",
+ "jxl-oxide-common",
+ "jxl-threadpool",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-oxide"
+version = "0.12.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d36c662923f47586880211f3bc7c0d83fb3a9b410d278c7bde93450748abeef3"
+dependencies = [
+ "brotli-decompressor",
+ "jxl-bitstream",
+ "jxl-color",
+ "jxl-frame",
+ "jxl-grid",
+ "jxl-image",
+ "jxl-jbr",
+ "jxl-oxide-common",
+ "jxl-render",
+ "jxl-threadpool",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-oxide-common"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b62394c5021b3a9e7e0dbb2d639d555d019090c9946c39f6d3b09d390db4157b"
+dependencies = [
+ "jxl-bitstream",
+]
+
+[[package]]
+name = "jxl-render"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d34386bfdb6a19b5a30cc9beb4d475d537422c31ae8c39bb69640fcce3fcaf19"
+dependencies = [
+ "bytemuck",
+ "jxl-bitstream",
+ "jxl-coding",
+ "jxl-color",
+ "jxl-frame",
+ "jxl-grid",
+ "jxl-image",
+ "jxl-modular",
+ "jxl-oxide-common",
+ "jxl-threadpool",
+ "jxl-vardct",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-threadpool"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25f15eb830aa77a7f21148d72e153562a26bfe570139bd4922eab1908dd499d3"
+dependencies = [
+ "rayon",
+ "rayon-core",
+ "tracing",
+]
+
+[[package]]
+name = "jxl-vardct"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce72a18c6d3a47172ab6c479be2bdb56f22066b5d7092663f03b4490820b4511"
+dependencies = [
+ "jxl-bitstream",
+ "jxl-coding",
+ "jxl-grid",
+ "jxl-modular",
+ "jxl-oxide-common",
+ "jxl-threadpool",
+ "tracing",
 ]
 
 [[package]]
@@ -2666,23 +2899,12 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "0.8.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4a650543ca06a924e8b371db273b2756685faae30f8487da1b56505a8f78b0c"
-dependencies = [
- "libc",
- "log",
- "wasi",
- "windows-sys 0.48.0",
-]
-
-[[package]]
-name = "mio"
 version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -2865,32 +3087,43 @@ dependencies = [
 
 [[package]]
 name = "notify"
-version = "6.1.1"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6205bd8bb1e454ad2e27422015fb5e4f2bcc7e08fa8f27058670d208324a4d2d"
+checksum = "c533b4c39709f9ba5005d8002048266593c1cfaf3c5f0739d5b8ab0c6c504009"
 dependencies = [
  "bitflags 2.13.2",
- "crossbeam-channel",
  "filetime",
  "fsevent-sys",
  "inotify",
  "kqueue",
  "libc",
  "log",
- "mio 0.8.11",
+ "mio",
+ "notify-types",
  "walkdir",
- "windows-sys 0.48.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
-name = "notify-debouncer-mini"
-version = "0.4.1"
+name = "notify-debouncer-full"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d40b221972a1fc5ef4d858a2f671fb34c75983eb385463dff3780eeff6a9d43"
+checksum = "9dcf855483228259b2353f89e99df35fc639b2b2510d1166e4858e3f67ec1afb"
 dependencies = [
- "crossbeam-channel",
+ "file-id",
  "log",
  "notify",
+ "notify-types",
+ "walkdir",
+]
+
+[[package]]
+name = "notify-types"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "585d3cb5e12e01aed9e8a1f70d5c6b5e86fe2a6e48fc8cd0b3e0b8df6f6eb174"
+dependencies = [
+ "instant",
 ]
 
 [[package]]
@@ -4194,6 +4427,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5315,7 +5568,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-artbake"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
  "image",
@@ -5326,7 +5579,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-catalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
  "serde",
@@ -5336,7 +5589,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-control"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "soul-audio-core",
  "soul-audio-engine",
@@ -5346,7 +5599,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-core"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
 ]
@@ -5354,9 +5607,9 @@ dependencies = [
 [[package]]
 name = "soul-audio-desktop"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
- "alsa",
+ "alsa 0.10.0",
  "anyhow",
  "coreaudio-rs",
  "cpal",
@@ -5371,7 +5624,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-dsp"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "serde",
  "soul-audio-eq",
@@ -5380,7 +5633,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-engine"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "soul-audio-core",
 ]
@@ -5388,7 +5641,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-eq"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "libm",
  "soul-audio-core",
@@ -5397,20 +5650,23 @@ dependencies = [
 [[package]]
 name = "soul-audio-import"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
+ "embedded-io 0.6.1",
  "embedded-io-adapters",
  "serde",
  "soul-audio-catalog",
  "soul-audio-core",
  "soul-audio-index",
+ "soul-audio-playlist",
  "soul-audio-tags",
+ "twox-hash",
 ]
 
 [[package]]
 name = "soul-audio-index"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-artbake",
@@ -5419,14 +5675,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "soul-audio-library"
+version = "0.1.0"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
+dependencies = [
+ "anyhow",
+ "embedded-io-adapters",
+ "soul-audio-catalog",
+ "soul-audio-import",
+ "soul-audio-multicatalog",
+ "soul-audio-playlist",
+ "soul-audio-repository",
+]
+
+[[package]]
 name = "soul-audio-loudness"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 
 [[package]]
 name = "soul-audio-multicatalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "soul-audio-catalog",
  "soul-audio-index",
@@ -5435,35 +5705,49 @@ dependencies = [
 [[package]]
 name = "soul-audio-organize"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io-adapters",
+ "soul-audio-index",
  "soul-audio-tags",
 ]
 
 [[package]]
 name = "soul-audio-playlist"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "serde",
+ "soul-audio-catalog",
 ]
 
 [[package]]
 name = "soul-audio-queue"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "heapless 0.8.0",
  "soul-audio-engine",
 ]
 
 [[package]]
-name = "soul-audio-tags"
+name = "soul-audio-repository"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4f7ccafa571ae75a046bc201cf661a23748a822e"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
 dependencies = [
  "embedded-io 0.6.1",
+ "soul-audio-catalog",
+ "soul-audio-core",
+ "soul-audio-index",
+]
+
+[[package]]
+name = "soul-audio-tags"
+version = "0.1.0"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#847ec0e939651aa9fa71e8b2919b6c09b8f80ad4"
+dependencies = [
+ "embedded-io 0.6.1",
+ "soul-audio-catalog",
  "soul-audio-core",
 ]
 
@@ -5482,7 +5766,7 @@ dependencies = [
  "soul-audio-desktop",
  "soul-audio-engine",
  "soul-audio-import",
- "soul-audio-index",
+ "soul-audio-library",
  "soul-audio-loudness",
  "soul-audio-multicatalog",
  "soul-audio-playlist",
@@ -5501,17 +5785,19 @@ dependencies = [
  "getrandom 0.2.17",
  "keyring",
  "libm",
- "notify-debouncer-mini",
+ "notify-debouncer-full",
  "open",
  "png 0.18.1",
  "realfft",
  "reqwest",
  "serde_json",
  "sha2",
+ "soul-audio-catalog",
  "soul-audio-core",
  "soul-audio-desktop",
  "soul-audio-dsp",
  "soul-audio-eq",
+ "soul-audio-library",
  "soul-audio-loudness",
  "soul-audio-multicatalog",
  "soul-audio-organize",
@@ -5532,6 +5818,7 @@ dependencies = [
  "dirs 6.0.0",
  "display-info",
  "image",
+ "jxl-oxide",
  "open",
  "os_info",
  "parley_engine",
@@ -5549,6 +5836,7 @@ dependencies = [
  "souvlaki",
  "sys-locale",
  "tempfile",
+ "thumbhash",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-appender",
@@ -5952,6 +6240,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "thumbhash"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b7726e0245a7331bd0c9a1fb4fd99fd695bcd478ca569f0eda2ff2cb14e7a00"
+
+[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6046,7 +6340,7 @@ checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
- "mio 1.2.4",
+ "mio",
  "pin-project-lite",
  "socket2",
  "windows-sys 0.61.2",
@@ -6359,6 +6653,12 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

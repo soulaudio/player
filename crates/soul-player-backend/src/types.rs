@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use soul_audio_catalog::TrackRef;
 use soul_audio_core::DeckState;
 use soul_audio_import::SkippedGroup;
 use soul_audio_loudness::LoudnessMetrics;
@@ -160,6 +161,17 @@ pub enum Command {
     /// dropout guard); Full runs it flat-out. The playing track's lazy on-demand analysis is
     /// unaffected.
     SetLoudnessAnalysisMode(LoudnessAnalysisMode),
+    /// Rewrite every live id (play queue, now-playing, the two preload slots)
+    /// through a library swap's [`IdRemap`](crate::library::IdRemap), so a rebake
+    /// that renumbered ids (v9 sorts them by artist/album, so one inserted album
+    /// shifts every later id) keeps playing the SAME songs rather than whatever now
+    /// sits at the stale ids. Sent by the host right after it swaps the actor's
+    /// library. Ghosts (a track whose file is gone) drop out of the upcoming queue;
+    /// the current track keeps playing. In-process only (the `IdRemap` holds `Arc`s
+    /// to two baked libraries), so this variant is `#[serde(skip)]`: it never
+    /// crosses the serialized wire the other commands share.
+    #[serde(skip)]
+    RemapIds(crate::library::IdRemap),
 }
 
 /// How aggressively the background loudness sweep (the scan-time Tier-2 analysis that fills
@@ -298,27 +310,55 @@ pub enum Event {
     /// ReplayGain / device changes.
     SignalPath(Option<SignalPath>),
     /// A previously-unmeasured track finished background loudness analysis: `path`
-    /// identifies the file and `loudness` is its full metric set (integrated LUFS,
-    /// LRA, true-peak, PLR, DR), emitted once when the analysis completes. The app
-    /// renders the readouts, derives the ReplayGain gain from the integrated
-    /// loudness, and persists the set (keyed by path + mtime/size) to seed back next
-    /// launch via [`Command::SeedLoudness`].
+    /// identifies the file, `loudness` is its full metric set (integrated LUFS, LRA,
+    /// true-peak, PLR, DR), and `audio_key` is the track's retag-stable audio content
+    /// key (`Catalog::audio_key`, `0` when the source has none). Emitted once when the
+    /// analysis completes. The app renders the readouts, derives the ReplayGain gain
+    /// from the integrated loudness, and persists the set keyed by `audio_key` (so it
+    /// survives a move/retag) to seed back next launch; a `0` key falls back to the
+    /// path-keyed side cache.
     TrackLoudnessAnalyzed {
-        /// The analyzed file's path (the key the app persists the metrics under).
+        /// The analyzed file's path.
         path: PathBuf,
         /// The full measured metric set for that file.
         loudness: TrackLoudness,
+        /// The track's retag-stable audio content key (`0` = none).
+        audio_key: u64,
     },
-    /// A library rescan found tracks that disappeared from an **available** source
-    /// since the last scan: `root` is the source they were under and `count` is how
-    /// many vanished. Emitted once per affected root so a UI can warn ("N tracks
-    /// removed from <folder>"). Only genuine per-file deletions from a reachable
-    /// root are reported, an offline / unmounted root is skipped wholesale (never
-    /// scanned), so unplugging a drive never mass-reports its tracks as removed.
-    TracksRemoved {
-        /// The source root the vanished tracks were under.
+    /// A library rescan found tracks whose files **vanished** from an available
+    /// source since the last scan and could not be matched to a new path: `root`
+    /// is the source they were under, `count` how many newly became ghosts (their
+    /// uids are kept so playlists/covers survive, but they can't be played until
+    /// the files return). Emitted once per affected root so a UI can offer a
+    /// "Review missing files" notice. Only genuine deletions from a *reachable*
+    /// root are reported; an offline / unmounted root is skipped wholesale (never
+    /// scanned), so unplugging a drive never mass-reports its tracks as missing.
+    /// A *renamed/moved* file is NOT missing (see [`TracksMoved`](Self::TracksMoved)).
+    TracksMissing {
+        /// The source root the now-missing tracks were under.
         root: PathBuf,
-        /// How many tracks disappeared from that root since the last scan.
+        /// How many tracks newly became ghosts under that root this scan.
+        count: usize,
+    },
+    /// A rescan matched files that had gone missing back to a path again (a drive
+    /// returned, a file was restored, or a rename was recognised late): `root` is
+    /// the source, `count` how many ghosts were relinked to live tracks this scan,
+    /// keeping their uids (so playlists/covers re-attach). Emitted once per root.
+    TracksRelinked {
+        /// The source root whose ghosts were matched to a path again.
+        root: PathBuf,
+        /// How many ghosts this scan relinked to live files under that root.
+        count: usize,
+    },
+    /// A rescan recognised tracks that **moved** to a new path within a source (a
+    /// rename, or an organiser shuffle) and carried their uids across, so no user
+    /// data was lost: `root` is the source, `count` how many files moved this scan.
+    /// Informational (nothing is missing), emitted at info level once per root so a
+    /// UI can show a transient "N tracks reorganised" style note if it wishes.
+    TracksMoved {
+        /// The source root the moved tracks live under.
+        root: PathBuf,
+        /// How many files moved within that root this scan.
         count: usize,
     },
     /// A library rescan walked past audio files it could not import: `root` is the
@@ -347,6 +387,32 @@ pub enum Event {
     PlaybackFailed {
         /// The format can't be decoded in this build (vs. a different failure).
         unsupported: bool,
+    },
+    /// A rescan baked `root` but its new scan state could not be durably persisted
+    /// (the identity write failed), so that bake was **not** published: publishing
+    /// uids whose identity never reached disk would risk reuse on the next scan.
+    /// The root keeps its previously published state (or shows empty if it had
+    /// none). Emitted once per affected root so a UI can warn that the library
+    /// could not be saved and offer a retry. `error` is the human-readable cause.
+    LibraryStateNotSaved {
+        /// The source root whose scan state failed to persist.
+        root: PathBuf,
+        /// The underlying I/O error, for the notice and the log.
+        error: String,
+    },
+    /// A rescan found a root's durable identity was **gone** (lost / corrupt /
+    /// quarantined), so the scan minted a NEW `source_uid` for it: every stored
+    /// `(source_uid, uid)` / `(source_uid, album_uid)` ref under this root is now
+    /// stale. Detected by comparing the scan's fresh `source_uid` against the one
+    /// the persister last recorded for the root (its `roots.toml` entry). Emitted
+    /// **once** per reset (the persister records the new uid, so the next scan
+    /// matches and stays silent), only for a root whose bake was durably persisted
+    /// and published. The app treats every ref with the old `source_uid` as stale
+    /// and re-attaches user data (playlists, custom covers) to the new identity BY
+    /// FILE PATH: nothing is lost, weaker refs re-resolve and heal to the new uids.
+    LibraryIdentityRebuilt {
+        /// The source root whose identity was re-minted.
+        root: PathBuf,
     },
 }
 
@@ -391,6 +457,20 @@ pub struct QueueState {
     pub context_pos: u32,
     /// The total number of tracks in the context.
     pub context_len: u32,
+}
+
+/// A durable reference to an album: the owning source's random `source_uid`
+/// paired with the album's stable `album_uid` within it (.soulidx v9). Unlike
+/// [`TrackView::album_key`] (a volatile compound id renumbered on every rescan),
+/// this survives rescans, moves and re-aggregation, so a head can re-attach a
+/// custom album cover to the same album across a library swap. `None` on an
+/// ephemeral source (`source_uid == 0`, e.g. `Library::scan`), which mints no uids.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumUidRef {
+    /// The owning library root's random id (`soul_audio_catalog::Catalog::source_uid`).
+    pub source_uid: u64,
+    /// The album's stable uid within that source (`soul_audio_catalog::Catalog::album_uid`).
+    pub album_uid: u32,
 }
 
 /// A library track as sent to the UI (no path, no cover bytes).
@@ -462,6 +542,17 @@ pub struct TrackView {
     /// The disc's subtitle (`DISCSUBTITLE`/`TSST`, else the disc folder's text,
     /// e.g. `Disc 1 - Mondstadt`), `None` when absent. Interned.
     pub disc_subtitle: Option<Arc<str>>,
+    /// The track's stable `(source_uid, uid)` identity (.soulidx v9), surviving
+    /// rescans and moves unlike the volatile [`id`](Self::id). `None` on an
+    /// ephemeral source (`source_uid == 0`) that mints no uids. Filled by
+    /// `Library::views_by` from the catalog's `persistent_ref`.
+    #[serde(default)]
+    pub uid: Option<TrackRef>,
+    /// The track's album as a durable [`AlbumUidRef`], for re-attaching a custom
+    /// album cover across a library swap. `None` on an ephemeral source. Filled by
+    /// `Library::views_by`.
+    #[serde(default)]
+    pub album_ref: Option<AlbumUidRef>,
 }
 
 impl TrackView {
@@ -693,6 +784,7 @@ mod tests {
         let ev = Event::TrackLoudnessAnalyzed {
             path: PathBuf::from("/music/untagged.flac"),
             loudness: loudness(-14.0),
+            audio_key: 0x8000_0000_0000_0007,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), ev);

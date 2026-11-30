@@ -153,6 +153,7 @@ pub(crate) fn track_row(
     let album_nav = t.album.as_deref().map(|n| crate::AlbumRef {
         key: t.album_key,
         name: n.to_string(),
+        album: t.album_ref,
     });
     // A remote track has no local file, so its menu hides the "open containing folder" group.
     let rc_remote = t.remote_source.is_some();

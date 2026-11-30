@@ -462,6 +462,20 @@ impl RemoteLibrary {
     pub fn library(&self) -> Arc<Library> {
         Arc::clone(&self.lib)
     }
+
+    /// The remote server backing aggregate `source` (its index into the
+    /// combined roots this was [`build`](Self::build)t from), or `None` when
+    /// that source is a LOCAL root (or out of range). Lets the host route a
+    /// side-file / thumbnail byte fetch for a remote album straight to its
+    /// owning server, the read-only analogue of what [`path_of`](Self::path_of)
+    /// does for a track id.
+    #[must_use]
+    pub fn server_for_source(&self, source: usize) -> Option<Arc<RemoteServer>> {
+        match self.resolve.get(source)? {
+            SourceResolve::Local => None,
+            SourceResolve::Remote { server, .. } => Some(Arc::clone(server)),
+        }
+    }
 }
 
 impl TrackSource for RemoteLibrary {
@@ -479,6 +493,13 @@ impl TrackSource for RemoteLibrary {
 
     fn duration_of(&self, id: u32) -> Option<f64> {
         self.lib.duration_of(id)
+    }
+
+    /// The audio content key comes from the aggregate catalog, which carries baked
+    /// `audio_key`s for both local and remote members, so a remote track's loudness is
+    /// keyed the same retag-stable way a local one is.
+    fn audio_key(&self, id: u32) -> Option<u64> {
+        self.lib.audio_key(id)
     }
 
     /// A **local** id delegates straight to the local `Library`'s own
@@ -1008,6 +1029,89 @@ pub fn fetch_index(server: &RemoteServer) -> anyhow::Result<Vec<IndexBlob>> {
         .bytes()
         .with_context(|| format!("reading response body from {endpoint}"))?;
     deframe(&bytes)
+}
+
+/// Which thumbnail of an album to fetch: its chosen cover, or a side-file image
+/// by its index `n` in the album's side-file table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbSlot {
+    /// The album's chosen cover.
+    Cover,
+    /// Side file `n` (must be a raster image on the server).
+    Side(u32),
+}
+
+/// Fetch the original bytes of side file `n` of album `(source_uid, album_uid)`
+/// from `server` (`GET /v0/side/{source_uid}/{album_uid}/{n}`). The side-file
+/// TABLE (which `n` is which) comes from the index the client already holds;
+/// this just downloads one entry. Refreshes a stale access token and retries
+/// once on a `401`. A non-2xx response (including a `409` version skew, which
+/// tells the caller to refetch `/v0/index`) is an `Err`.
+pub fn fetch_side(
+    server: &RemoteServer,
+    source_uid: u64,
+    album_uid: u32,
+    n: u32,
+) -> anyhow::Result<Vec<u8>> {
+    fetch_authed_bytes(
+        server,
+        &format!("/v0/side/{source_uid:016x}/{album_uid}/{n}"),
+    )
+}
+
+/// Fetch a JPEG thumbnail of `(source_uid, album_uid)` at `slot` and `size`
+/// (snapped server-side to `{128,256,512,1024}`) from
+/// `GET /v0/thumb/{source_uid}/{album_uid}/{n|cover}?size=S`. Same auth-retry
+/// and error contract as [`fetch_side`].
+pub fn fetch_thumb(
+    server: &RemoteServer,
+    source_uid: u64,
+    album_uid: u32,
+    slot: ThumbSlot,
+    size: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let slot = match slot {
+        ThumbSlot::Cover => "cover".to_string(),
+        ThumbSlot::Side(n) => n.to_string(),
+    };
+    fetch_authed_bytes(
+        server,
+        &format!("/v0/thumb/{source_uid:016x}/{album_uid}/{slot}?size={size}"),
+    )
+}
+
+/// `GET {server.url}{path}` with the bearer token, returning the body bytes.
+/// Mirrors the loader's refresh-on-`401` pattern (see
+/// [`RemoteLibrary::open_decoder`]): a stale access token is re-minted from the
+/// stored refresh token and the request retried ONCE. A non-success status
+/// (after any refresh) is an `Err`, so the caller can react to a `409` version
+/// skew by refetching `/v0/index`.
+fn fetch_authed_bytes(server: &RemoteServer, path: &str) -> anyhow::Result<Vec<u8>> {
+    let once = || -> anyhow::Result<Vec<u8>> {
+        let endpoint = format!("{}{path}", server.url);
+        let response = http_client(HTTP_REQUEST_TIMEOUT)
+            .get(&endpoint)
+            .bearer_auth(server.access_token())
+            .send()
+            .with_context(|| format!("GET {endpoint}"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Unauthorized.into());
+        }
+        if !response.status().is_success() {
+            bail!("GET {endpoint} failed: {}", response.status());
+        }
+        Ok(response
+            .bytes()
+            .with_context(|| format!("reading response body from {endpoint}"))?
+            .to_vec())
+    };
+    match once() {
+        Err(e) if e.chain().any(|c| c.is::<Unauthorized>()) => {
+            server.refresh_access()?;
+            once()
+        }
+        other => other,
+    }
 }
 
 /// Split a bundle framed as `[u32 LE n][per blob: u32 LE length, that many
@@ -1678,6 +1782,262 @@ mod tests {
         let remote = RemoteServer::new(server.url.clone(), "not-a-real-token".to_string());
 
         assert!(fetch_index(&remote).is_err());
+    }
+
+    /// A valid 1×1 PNG, used as an album cover + image side file in the remote
+    /// fetcher round-trip test.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// `fetch_side` downloads a side file's exact bytes, and `fetch_thumb`
+    /// downloads a JPEG thumbnail of the album's cover, against a REAL server.
+    #[test]
+    fn fetch_side_and_thumb_round_trip_against_a_real_server() {
+        let root = tempfile::tempdir().expect("library root");
+        let album = root.path().join("The Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::copy(testdata_dir().join("tone.flac"), album.join("01.flac")).unwrap();
+        fs::write(album.join("cover.png"), PNG_1X1).unwrap();
+
+        let server = start_server_over(vec![root.path().to_path_buf()]);
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        let source_uid = server
+            .services
+            .index
+            .source_uid_of(root.path())
+            .expect("a source_uid for the scanned root");
+        let album_uid = server
+            .services
+            .index
+            .album_refs()
+            .into_iter()
+            .find(|&(s, _)| s == source_uid)
+            .expect("one album")
+            .1;
+
+        // The album's only side file (n = 0) is cover.png: its bytes round-trip.
+        let side = fetch_side(&remote, source_uid, album_uid, 0).expect("fetch_side");
+        assert_eq!(
+            side, PNG_1X1,
+            "fetch_side returns the exact side-file bytes"
+        );
+
+        // A JPEG thumbnail of the album's chosen cover.
+        let thumb = fetch_thumb(&remote, source_uid, album_uid, ThumbSlot::Cover, 256)
+            .expect("fetch_thumb");
+        assert_eq!(&thumb[..2], &[0xFF, 0xD8], "fetch_thumb returns a JPEG");
+
+        // An unknown album is a clean error, not a panic or wrong bytes.
+        assert!(
+            fetch_side(&remote, source_uid, album_uid ^ 0xffff, 0).is_err(),
+            "fetch_side of an unknown album errors"
+        );
+    }
+
+    /// Stand up an in-process server over a one-album library whose only side
+    /// file is `cover.png`, connect a fresh host to it, and resolve the remote
+    /// album's durable ref plus its image side index. The returned `TempDir`
+    /// holds the album's files, which the server reads on every `/v0/side`, so
+    /// the caller must keep it alive for the test's duration.
+    fn remote_album_host() -> (
+        tempfile::TempDir,
+        TestServer,
+        crate::PlayerHandle,
+        crate::AlbumUidRef,
+        u32,
+    ) {
+        let root = tempfile::tempdir().expect("album library root");
+        let album = root.path().join("The Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::copy(testdata_dir().join("tone.flac"), album.join("01.flac")).unwrap();
+        fs::write(album.join("cover.png"), PNG_1X1).unwrap();
+
+        let server = start_server_over(vec![root.path().to_path_buf()]);
+        let handle = crate::PlayerHandle::offline();
+        handle
+            .add_remote_source_with_tokens(&server.url, login_as_test_user(&server))
+            .expect("connect the host to the remote server");
+
+        let album_ref = handle
+            .views()
+            .into_iter()
+            .find(|v| v.remote_source.is_some())
+            .and_then(|v| v.album_ref)
+            .expect("the synced remote album has a durable ref");
+        let index = handle
+            .album_side_views(album_ref)
+            .into_iter()
+            .find(|v| v.kind == crate::SideKind::Image)
+            .map_or(0, |v| v.index);
+        (root, server, handle, album_ref, index)
+    }
+
+    #[test]
+    fn side_bytes_fetches_a_remote_side_image_through_v0_side() {
+        let (_root, _server, host, album, index) = remote_album_host();
+
+        let got = host.side_bytes(album, index).expect("remote side bytes");
+        assert!(
+            got.mime.starts_with("image/"),
+            "a remote side reports an image mime, got {:?}",
+            got.mime
+        );
+        assert_eq!(
+            got.bytes, PNG_1X1,
+            "the exact remote side-file bytes round-trip through /v0/side"
+        );
+    }
+
+    #[test]
+    fn side_thumb_fetches_a_server_rendered_jpeg_for_a_remote_side() {
+        let (_root, _server, host, album, index) = remote_album_host();
+
+        let thumb = host
+            .side_thumb(album, index, 256)
+            .expect("remote side thumbnail");
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(
+            &thumb.bytes[..2],
+            &[0xFF, 0xD8],
+            "the server renders a JPEG thumbnail regardless of the source format"
+        );
+    }
+
+    #[test]
+    fn cover_thumb_fetches_a_server_rendered_cover_jpeg_for_a_remote_album() {
+        let (_root, _server, host, album, _index) = remote_album_host();
+
+        let thumb = host
+            .cover_thumb(album, 256)
+            .expect("remote album cover thumbnail");
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(
+            &thumb.bytes[..2],
+            &[0xFF, 0xD8],
+            "the server renders a JPEG cover thumbnail for the album's chosen cover"
+        );
+    }
+
+    #[test]
+    fn side_bytes_of_an_out_of_range_remote_side_errs_without_looping() {
+        let (_root, _server, host, album, _index) = remote_album_host();
+
+        // n = 999 is past the album's side table: the server 404s, the one-shot
+        // refetch+retry 404s again, and the error surfaces (-> placeholder), never
+        // a hang or a wrong image.
+        assert!(
+            host.side_bytes(album, 999).is_err(),
+            "an out-of-range remote side is a clean Err"
+        );
+    }
+
+    #[test]
+    fn remote_side_response_carries_the_index_version_and_409s_on_a_stale_one() {
+        let (_root, server, _host, _album, _index) = remote_album_host();
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        let source_uid = server
+            .services
+            .index
+            .source_uid_of(_root.path())
+            .expect("a source_uid for the scanned root");
+        let album_uid = server
+            .services
+            .index
+            .album_refs()
+            .into_iter()
+            .find(|&(s, _)| s == source_uid)
+            .expect("one album")
+            .1;
+        let version = server.services.index.version().0;
+        let path = format!("{}/v0/side/{source_uid:016x}/{album_uid}/0", server.url);
+
+        // A plain request stamps the current index version and serves the bytes.
+        let ok = reqwest::blocking::Client::new()
+            .get(&path)
+            .bearer_auth(remote.access_token())
+            .send()
+            .expect("GET /v0/side");
+        assert!(ok.status().is_success(), "a current request is served");
+        let stamped: u64 = ok
+            .headers()
+            .get("x-soul-index-version")
+            .expect("the response carries X-Soul-Index-Version")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            stamped, version,
+            "the stamp is the server's current version"
+        );
+
+        // A client that baked against a DIFFERENT version gets a clean 409.
+        let conflict = reqwest::blocking::Client::new()
+            .get(&path)
+            .bearer_auth(remote.access_token())
+            .header("x-soul-index-version", (version + 1).to_string())
+            .send()
+            .expect("GET /v0/side with a stale version");
+        assert_eq!(
+            conflict.status(),
+            reqwest::StatusCode::CONFLICT,
+            "a stale index version is a 409: refetch /v0/index and retry"
+        );
+    }
+
+    #[test]
+    fn with_index_skew_retry_refetches_the_index_once_and_a_recovering_fetch_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = start_server();
+        let handle = crate::PlayerHandle::offline();
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        // First attempt fails (a simulated 409 index-version skew), the retry (after
+        // the index refetch) succeeds.
+        let calls = AtomicUsize::new(0);
+        let got = handle.with_index_skew_retry(&remote, || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("simulated index-version skew (409)")
+            }
+            Ok(42u32)
+        });
+        assert_eq!(got.expect("the retry recovers"), 42);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "exactly one refetch + retry: the fetch runs twice, never looping"
+        );
+    }
+
+    #[test]
+    fn with_index_skew_retry_surfaces_the_error_after_a_single_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = start_server();
+        let handle = crate::PlayerHandle::offline();
+        let remote = Arc::new(RemoteServer::new(server.url.clone(), server.token()));
+
+        // A genuine 404 (the side is gone) fails both times: the error surfaces, so the
+        // caller draws the broken-image placeholder. The fetch still runs only twice.
+        let calls = AtomicUsize::new(0);
+        let got: anyhow::Result<u32> = handle.with_index_skew_retry(&remote, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("persistent failure (genuine 404)")
+        });
+        assert!(got.is_err(), "a persistent failure surfaces as Err");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one retry only: never an infinite loop"
+        );
     }
 
     #[test]

@@ -61,7 +61,10 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = config::load(config_path)?;
-    let index = CoreIndex::scan(cfg.roots.clone())?;
+    // Persist the library identity durably under `state_dir` so each root's
+    // `source_uid` + uids survive a restart (a remote client's playlist refs stay
+    // valid), instead of minting a fresh namespace every launch.
+    let index = CoreIndex::scan_with_state(cfg.roots.clone(), &cfg.state_dir())?;
     let media = FsMedia;
     let users = FileUsers::open(&cfg.db)?;
     let services = Arc::new(Services {

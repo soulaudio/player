@@ -43,5 +43,7 @@ pub use model::PlaylistId;
 pub use model::slugify;
 pub use model::{Playlist, PlaylistEntry};
 #[allow(unused_imports)]
+pub use store::EntryFix;
+#[allow(unused_imports)]
 pub use store::playlist_store_path;
 pub use store::{PlaylistStore, PlaylistSummary};

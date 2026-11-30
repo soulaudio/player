@@ -1,7 +1,7 @@
 # cargo-deny policy for the ROOT (headless `soul-player-backend`) workspace.
 # Advisory (CVE) scanning is owned by the `cargo audit` job; this gate enforces
 # license compliance, dependency-source pinning, and ban rules across the full
-# feature graph. The app (Tauri) workspace uses `deny.app.toml` instead.
+# feature graph. The app (rune) workspace uses `deny.app.toml` instead.
 #
 # ARCHITECTURE BOUNDARY (see docs/ARCHITECTURE.md): the service is headless,
 # all logic, no visualization. The `[bans]` list below forbids GUI/windowing
@@ -12,7 +12,7 @@
 version = 2
 # Permissive-only allow-list (MIT / Apache / BSD / ISC / Unicode / Zlib family),
 # deliberately blocking copyleft. Entries not actually present only warn, so the
-# list stays broad enough to cover Tauri, the webview bindings, and cpal's
+# list stays broad enough to cover the webview bindings and cpal's
 # per-platform audio backends.
 allow = [
   "MIT",

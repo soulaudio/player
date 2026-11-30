@@ -7,9 +7,12 @@
 //! projection and `soul-audio-queue::play_upcoming` for the click semantics.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+use std::rc::Rc;
+
 use rune::{
-    Align, Cursor, Drag, El, Live, Phase, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col,
-    el, icon, row, text,
+    Align, Cursor, Drag, El, GrowthSpec, Live, Phase, PointerPress, PopupItem, PopupMenu,
+    ScrollSpec, Tx, col, el, icon, memo, row, text,
 };
 use soul_player_host::Command;
 
@@ -40,6 +43,187 @@ pub(crate) const QUEUE_ROW_H: f32 = 44.0;
 /// sidebar's layout cost stays flat however long the real upcoming context is.
 /// The manual band isn't capped (it's a small, user-curated list).
 pub(crate) const CONTEXT_CAP: usize = 150;
+
+/// The virtual list's per-row height estimate (unvisited rows use it until measured); a queue
+/// row is a cover plus padding, like [`QUEUE_ROW_H`].
+const QUEUE_ROW_EST_H: f32 = QUEUE_ROW_H;
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`context_row`] / [`manual_row`] BUILDS (each `memo` MISS), so a test can
+    /// assert the rail's memo holds: a steady playback tick over an unchanged queue reuses every
+    /// mounted row and must not advance this. Test-only, so the shipped binary carries no counter.
+    static ROW_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of context/manual row builds since the last [`reset_row_builds`]. Test-only probe for
+/// the "a steady tick does not rebuild the rows" assertion (the rail's memo holding).
+#[cfg(test)]
+pub(crate) fn row_builds() -> u64 {
+    ROW_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the row-build probe (see [`row_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_row_builds() {
+    ROW_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the row-build probe from inside a row's `memo` closure (a cache miss = a real build).
+#[inline]
+fn note_row_build() {
+    #[cfg(test)]
+    ROW_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+/// One flattened virtual-row of the rail, in top-to-bottom layout order. The rail is a single
+/// `El::virtual_rows` list over this model, so only the rows in (and just around) the scroll
+/// viewport are ever built, however deep the context runs; a playback tick reuses the built rows
+/// via each row's `memo`. The two band headers, the "+N more" summary and the drag drop-line are
+/// rows too, so the whole rail is one window.
+#[derive(Clone)]
+enum Row {
+    /// The "Up next" context-band eyebrow.
+    ContextHeader,
+    /// The muted "+N more" summary for the context rows beyond [`CONTEXT_CAP`].
+    More(usize),
+    /// A context ("Next from") row: upcoming slot `k`, playing track `id`.
+    Context { id: u32, k: u32 },
+    /// The "Next in queue" manual-band eyebrow (carries Clear).
+    ManualHeader,
+    /// The accent drop-indicator shown at the drag target slot.
+    DropLine,
+    /// A manual-queue row: backend index `i`, track `id`, upcoming slot `k`, `dragged` while lifted.
+    Manual {
+        i: usize,
+        id: u32,
+        k: u32,
+        dragged: bool,
+    },
+}
+
+/// Build the flattened row model, top to bottom: the context band (its header, an optional
+/// "+N more", then the nearest [`CONTEXT_CAP`] upcoming rows furthest-future -> soonest) over the
+/// manual band (its header, then the manual rows soonest-at-the-bottom with the drag drop-line at
+/// its target). Pure and cheap (a small `Vec` of ids/indices, never any `El`), so it can run each
+/// frame; the windowing + per-row `memo` keep the actual build bounded.
+fn build_model(s: &State) -> Vec<Row> {
+    let manual_len = s.up_next.len();
+    let mut rows = Vec::new();
+
+    if !s.context_ids.is_empty() {
+        rows.push(Row::ContextHeader);
+        let total = s.context_ids.len();
+        let shown = total.min(CONTEXT_CAP);
+        if total > CONTEXT_CAP {
+            rows.push(Row::More(total - CONTEXT_CAP));
+        }
+        // Furthest-future (top) down to soonest (bottom), mirroring the old `.take(CAP).rev()`.
+        for j in (0..shown).rev() {
+            rows.push(Row::Context {
+                id: s.context_ids[j],
+                k: (manual_len + j + 1) as u32,
+            });
+        }
+    }
+
+    if manual_len > 0 {
+        rows.push(Row::ManualHeader);
+        let target = s.queue_drag.map(|(_, to)| to);
+        for i in (0..manual_len).rev() {
+            if target == Some(i) {
+                rows.push(Row::DropLine);
+            }
+            rows.push(Row::Manual {
+                i,
+                id: s.up_next[i],
+                k: (i + 1) as u32,
+                dragged: s.queue_drag.is_some_and(|(from, _)| from == i),
+            });
+        }
+    }
+
+    rows
+}
+
+/// The stable key for a model row, matching the `El`'s own key so finders/tests resolve a row by
+/// the same key as before virtualization (`queue-context-{k}`, `queue-manual-{i}`, the headers).
+fn row_key(row: &Row) -> Cow<'static, str> {
+    match row {
+        Row::ContextHeader => Cow::Borrowed("queue-next-from"),
+        Row::More(_) => Cow::Borrowed("queue-context-more"),
+        Row::Context { k, .. } => Cow::Owned(format!("queue-context-{k}")),
+        Row::ManualHeader => Cow::Borrowed("queue-next-in-queue"),
+        Row::DropLine => Cow::Borrowed("drop-line"),
+        Row::Manual { i, .. } => Cow::Owned(format!("queue-manual-{i}")),
+    }
+}
+
+/// A theme token for the row `memo` version: the palette is fully determined by light/dark, which
+/// a user theme preference can flip without the window's environment (`system_dark`) changing, so
+/// it must join the version or a reused row would keep stale colours.
+fn theme_token(p: &Palette) -> (u32, u32, u32) {
+    (p.bg.r.to_bits(), p.fg.r.to_bits(), p.accent.r.to_bits())
+}
+
+/// Build one model row into its `El`. The two heavy rows (context/manual, each a cover + two
+/// shaped texts) are wrapped in `memo` keyed by their stable key and versioned by everything the
+/// build reads that can change: the track `id` at that slot, the drag state, the theme, the
+/// media `generation` (so a cover that decodes AFTER the row was built still streams in, since a
+/// `MediaFrame` is a snapshot), and the display `scale` (folded in as `to_bits()`, since `cover()`
+/// requests its texture at `DisplaySize { px, scale }` and a row dragged to a different-DPI
+/// monitor must re-request at the new tier rather than stay pinned to the old one). A steady tick
+/// leaves all of these unchanged, so every mounted row is reused with no rebuild.
+fn build_row(
+    s: &State,
+    row: &Row,
+    p: &Palette,
+    scale: f32,
+    media_gen: u64,
+    theme: (u32, u32, u32),
+) -> El {
+    match row {
+        Row::ContextHeader => {
+            band_header("queue-next-from", t!("queue.upNext").to_string(), None, p)
+        }
+        Row::More(n) => more_row(*n, p),
+        Row::Context { id, k } => {
+            let (id, k) = (*id, *k);
+            let pal = *p;
+            memo(
+                format!("queue-context-{k}"),
+                (id, theme, media_gen, scale.to_bits()),
+                move || {
+                    note_row_build();
+                    context_row(s, &pal, scale, id, k)
+                },
+            )
+        }
+        Row::ManualHeader => band_header(
+            "queue-next-in-queue",
+            t!("queue.nextInQueue").to_string(),
+            Some(clear_button(p)),
+            p,
+        )
+        // Restore the old `gap MD` separation between the context band above and this band (the
+        // flattened stack's uniform `gap XXS` is tighter); harmless when the manual band stands
+        // alone, since the flex spacer sits above it.
+        .mt(space::SM),
+        Row::DropLine => drop_line(p),
+        Row::Manual { i, id, k, dragged } => {
+            let (i, id, k, dragged) = (*i, *id, *k, *dragged);
+            let pal = *p;
+            memo(
+                format!("queue-manual-{i}"),
+                (id, dragged, theme, media_gen, scale.to_bits()),
+                move || {
+                    note_row_build();
+                    manual_row(s, &pal, scale, i, id, k, dragged)
+                },
+            )
+        }
+    }
+}
 
 /// Where a dragged row lands: its own index plus one slot per `QUEUE_ROW_H` of
 /// vertical travel, clamped into the band. Pure, so the drag handler and its
@@ -360,93 +544,82 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
             .child(empty_state(p));
     }
 
-    let manual_len = s.up_next.len();
-    let mut content = col()
-        .key("queue-content")
-        .gap(space::MD)
-        // No horizontal padding here: the band headers (`px LG`) and rows (grip/
-        // spacer gutter + `pr LG`) own their own insets so covers line up with
-        // the now-playing cover.
-        .pt(space::SM)
-        .pb(space::SM)
-        // A leading flex-grow spacer pushes the bands to the BOTTOM of the scroll
-        // viewport, so a short queue hugs the now-playing panel below it and grows
-        // upward toward the nav instead of floating at the top. When the bands
-        // overflow it collapses to zero, the content flows top-down as usual, and the
-        // `stick_bottom` scroll takes over, so the overflow is still measured the
-        // normal (downward) way. A `justify_end` on the viewport would bottom-align
-        // too, but it flips the overflow upward, which the scroll reads as "nothing to
-        // scroll" and zeroes the scrollbar; the spacer sidesteps that.
-        .child(el().key("queue-top-spacer").grow(1.0).min_h(0.0));
+    // The rail reads BOTTOM-UP into the now-playing panel below it: the very next track sits at
+    // the bottom (adjacent to now playing) and later tracks stack upward. The flattened model
+    // ([`build_model`]) lays the context band (plays last) ABOVE the manual band (plays first),
+    // each furthest-future -> soonest, so the whole rail is one virtualized window.
+    let model: Rc<[Row]> = Rc::from(build_model(s));
+    let count = model.len();
+    let media_gen = s.media.art_generation();
+    let theme = theme_token(p);
+    let pal = *p;
 
-    // The queue reads BOTTOM-UP into the now-playing panel below it: the very next
-    // track sits at the bottom (adjacent to now playing) and later tracks stack
-    // upward. So the context band (plays last) renders ABOVE the manual band (plays
-    // first), and within each band the rows run furthest-future -> soonest (`.rev()`).
+    // The key closure only needs the model's SHAPE (positions), so it borrows the shared `Rc`;
+    // the build closure needs it too.
+    let key_model = model.clone();
+    let build_model_rc = model.clone();
 
-    // Context band: the shuffle-correct remainder of what's playing. "Up next"
-    // (short, like Spotify's queue) rather than a verbose "Next from <album>".
-    // On top because it plays after the manual queue.
-    if !s.context_ids.is_empty() {
-        let mut band = col()
-            .key("queue-context-band")
-            .gap(space::XXS)
-            .child(band_header(
-                "queue-next-from",
-                t!("queue.upNext").to_string(),
-                None,
-                p,
-            ));
-        // Lay out at most the nearest `CONTEXT_CAP` upcoming rows (reversed: the
-        // furthest shown sits at the top, the soonest at the bottom). A longer
-        // context is summarised by a "+N more" row above them, so the number of rows
-        // never grows without bound no matter how deep the queue runs.
-        let total = s.context_ids.len();
-        if total > CONTEXT_CAP {
-            band = band.child(more_row(total - CONTEXT_CAP, p));
-        }
-        for (j, &id) in s.context_ids.iter().enumerate().take(CONTEXT_CAP).rev() {
-            let k = (manual_len + j + 1) as u32;
-            band = band.child(context_row(s, p, scale, id, k));
-        }
-        content = content.child(band);
-    }
+    // One virtual list over the model: layout builds only the rows in (and just around) the
+    // viewport, so a deep context no longer lays out ~150 rows every frame. `virtual_rows_version`
+    // keys off the queue's SHAPE (manual length, capped context length, the "+N more" flag and the
+    // drag target) so a steady tick skips re-keying every row; a row's own `memo` (in `build_row`)
+    // skips rebuilding it.
+    let rows = col()
+        .key("queue-rows")
+        // The band row gap (was each band's `gap XXS`); the extra separation the old `gap MD`
+        // between bands gave is restored by the manual header's own top margin in `build_row`.
+        .gap(space::XXS)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            QUEUE_ROW_EST_H,
+            move |_s: &State, i: usize| row_key(&key_model[i]),
+            move |st: &State, i: usize| {
+                build_row(st, &build_model_rc[i], &pal, scale, media_gen, theme)
+            },
+        )
+        .virtual_rows_version((
+            s.up_next.len(),
+            s.context_ids.len().min(CONTEXT_CAP),
+            s.context_ids.len() > CONTEXT_CAP,
+            s.queue_drag,
+        ));
 
-    // Manual band ("Next in queue") at the bottom, its first row (index 0) is the
-    // immediate next track, drawn last so it lands just above now playing.
-    if !s.up_next.is_empty() {
-        let mut band = col()
-            .key("queue-manual-band")
-            .gap(space::XXS)
-            .child(band_header(
-                "queue-next-in-queue",
-                t!("queue.nextInQueue").to_string(),
-                Some(clear_button(p)),
-                p,
-            ));
-        let target = s.queue_drag.map(|(_, to)| to);
-        for (i, &id) in s.up_next.iter().enumerate().rev() {
-            if target == Some(i) {
-                band = band.child(drop_line(p));
-            }
-            let dragged = s.queue_drag.is_some_and(|(from, _)| from == i);
-            band = band.child(manual_row(s, p, scale, i, id, (i + 1) as u32, dragged));
-        }
-        content = content.child(band);
-    }
-
+    // A leading flex-grow spacer INSIDE the scroll pushes a short queue to the BOTTOM of the rail
+    // (hugging the now-playing panel) and collapses to zero once the queue overflows, so a deep
+    // queue fills the rail and the `stick_bottom` scroll takes over, exactly as the old banded
+    // rail did. The virtual growth stack must be the scroll's LAST child (nothing below it), but a
+    // sibling ABOVE it is fine, so the spacer sits before it. The scroll keeps `grow(1.0)` so it
+    // fills the rail and gives the virtual list a BOUNDED viewport to window against (a size-to-
+    // content scroll would collapse onto the mounted window and never overflow).
     col()
         .key("queue")
         .grow(1.0)
         .min_h(0.0)
         .child(scrollbar::attach(
-            content
-                // Anchor to the bottom so the soonest track (next to play) stays in
-                // view against the now-playing panel as the queue drains.
+            col()
+                .key("queue-content")
+                // No horizontal padding: the band headers (`px LG`) and rows (grip/spacer gutter +
+                // `pr LG`) own their own insets so covers line up with the now-playing cover.
                 .scroll(ScrollSpec { stick_bottom: true })
                 .scroll_edge_fade(FADE_H)
                 .grow(1.0)
-                .min_h(0.0),
+                .min_h(0.0)
+                .pt(space::SM)
+                .pb(space::SM)
+                // Restores the old banded rail's `gap MD` separation between this spacer and the
+                // first band header below it (visible once the queue is short enough for the
+                // spacer to show). Put on the spacer's own bottom margin, not a `queue-content`
+                // col `.gap()`, so only this one boundary widens; the inter-band gap is already
+                // owned by `rows`' own `gap XXS` plus `ManualHeader.mt(space::SM)` and must stay
+                // untouched here.
+                .child(
+                    el().key("queue-top-spacer")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .mb(space::MD),
+                )
+                .child(rows),
             "queue-content",
             &QUEUE_SCROLL_THUMB.with(|t| t.clone()),
             "queue-scrollbar",
@@ -471,5 +644,96 @@ mod tests {
         assert_eq!(drop_index(1, -QUEUE_ROW_H * 9.0, 5), 0);
         // Degenerate.
         assert_eq!(drop_index(0, 100.0, 0), 0);
+    }
+
+    fn model_keys(s: &State) -> Vec<String> {
+        build_model(s)
+            .iter()
+            .map(|r| row_key(r).into_owned())
+            .collect()
+    }
+
+    fn queue_state() -> State {
+        State::new(soul_player_host::PlayerHandle::offline())
+    }
+
+    #[test]
+    fn the_model_lays_the_context_band_over_the_manual_band_bottom_up() {
+        let mut s = queue_state();
+        s.up_next = vec![10, 20]; // manual rows i=0,1
+        s.context_ids = vec![30, 40, 50]; // context rows
+        // Context k = manual_len(2) + j + 1; rows run furthest-future (top) -> soonest (bottom),
+        // then the manual band soonest-at-the-bottom. Keys match the pre-virtualization element
+        // keys exactly, so finders still resolve a row the same way.
+        assert_eq!(
+            model_keys(&s),
+            vec![
+                "queue-next-from",
+                "queue-context-5", // j=2
+                "queue-context-4", // j=1
+                "queue-context-3", // j=0 (soonest context)
+                "queue-next-in-queue",
+                "queue-manual-1", // furthest manual (top)
+                "queue-manual-0", // soonest manual (bottom, against now playing)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_target_inserts_a_single_drop_line_before_its_row() {
+        let mut s = queue_state();
+        s.up_next = vec![10, 20, 30];
+        // Dragging row 0 to target index 1: a drop-line sits before the manual row at i=1, and
+        // the lifted row (i=0) is marked dragged.
+        s.queue_drag = Some((0, 1));
+        assert_eq!(
+            model_keys(&s),
+            vec![
+                "queue-next-in-queue",
+                "queue-manual-2",
+                "drop-line",
+                "queue-manual-1",
+                "queue-manual-0",
+            ]
+        );
+        let dragged = build_model(&s).into_iter().find_map(|r| match r {
+            Row::Manual { i, dragged, .. } => Some((i, dragged)),
+            _ => None,
+        });
+        assert_eq!(
+            dragged,
+            Some((2, false)),
+            "the top manual row is not the lifted one"
+        );
+        assert!(
+            build_model(&s).iter().any(|r| matches!(
+                r,
+                Row::Manual {
+                    i: 0,
+                    dragged: true,
+                    ..
+                }
+            )),
+            "the lifted row (i=0) is marked dragged"
+        );
+    }
+
+    #[test]
+    fn a_deep_context_caps_the_model_at_the_window_cap_plus_a_more_row() {
+        let mut s = queue_state();
+        s.context_ids = vec![7; 1000];
+        let model = build_model(&s);
+        // header + "+N more" + CONTEXT_CAP context rows.
+        assert_eq!(model.len(), CONTEXT_CAP + 2);
+        assert!(matches!(model[0], Row::ContextHeader));
+        assert!(
+            matches!(model[1], Row::More(n) if n == 1000 - CONTEXT_CAP),
+            "the dropped rows are summarised"
+        );
+        let context_rows = model
+            .iter()
+            .filter(|r| matches!(r, Row::Context { .. }))
+            .count();
+        assert_eq!(context_rows, CONTEXT_CAP);
     }
 }

@@ -5973,6 +5973,11 @@ fn main() -> anyhow::Result<()> {
         on_key: Some(handle_key),
         // Drives the live EQ spectrum analyzer while the Audio tab is open + playing.
         poll: Some(spectrum_poll),
+        // Smallest the user can resize to. The width keeps the mobile single-pane
+        // floor; the height is tall enough that the left sidebar always shows its nav
+        // menu, a bit of the (scrolling) queue, the now-playing panel, and the WHOLE
+        // footer, rather than the default 420x400 clipping the lower sections.
+        min_size: Some((420.0, 560.0)),
         scenes: &[
             ("settings", scene_settings),
             ("home", scene_home),

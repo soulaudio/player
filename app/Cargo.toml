@@ -59,7 +59,7 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "07c369b13e8bd82c3f0a74164bd132965de88830", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", features = ["native-file-dialog"] }
 # Rune's parley stack pulls parley_engine WITHOUT its `complex-scripts` feature,
 # so CJK (Chinese/Japanese) text hits `new_for_non_complex_scripts` and logs
 # "No segmentation model for complex script". We don't use parley_engine
@@ -160,7 +160,7 @@ signal-hook = "0.3"
 # pinned rev as `rune`, so its objc2 0.5 is the one Rune already compiles. It posts only
 # from a bundled `.app` (`available()`); an unbundled dev binary stays silent.
 [target.'cfg(target_os = "macos")'.dependencies]
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "07c369b13e8bd82c3f0a74164bd132965de88830" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["UI_Notifications", "Data_Xml_Dom", "Foundation"] }
@@ -386,3 +386,18 @@ assets = [
 # and the updater's .app.tar.gz carry an intact signature, and a downloaded copy gets
 # Gatekeeper's "Open Anyway" path. No identity, keychain or secret is involved.
 signing-identity = "-"
+
+# Rune vendors patched forks of these crates through its OWN [patch.crates-io]; a dependency's
+# patch does not apply to the workspace that depends on it, so (as rune's Cargo.toml notes for
+# every entry) an app that builds rune must replicate them, pointing at rune's vendored copies in
+# its git tree. parley_engine is REQUIRED to resolve (rune-text uses its vendored line-dictionaries
+# feature); the rest carry rune's platform/behavior fixes. Keep the rev in lockstep with the rune pin.
+[patch.crates-io]
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "parley_engine" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "winit" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "wgpu-hal" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "naga" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "sctk-adwaita" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_windows" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_atspi_common" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_macos" }

@@ -1,9 +1,8 @@
 //! Artists grid + an artist's detail page, mirroring Albums (the original's
 //! Artists tab). Groups the flat library by artist; each card is a circular
 //! avatar with the artist name and a track count, and clicking one opens the
-//! artist's detail page (Top Songs + Discography). Reuses albums'
-//! `grid::responsive_grid` and `detail_track_row` so the two library pages stay
-//! consistent.
+//! artist's detail page (Top Songs + Discography). Reuses `grid::responsive_grid`
+//! and the shared `views::track_row` so the two library pages stay consistent.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -18,12 +17,13 @@ use soul_player_host::{Command, TrackView};
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::albums::{Album, detail_track_row};
+use crate::views::albums::Album;
 use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
 use crate::views::grid;
 use crate::views::icons;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::{cover, cover_from_path, group_remote_source};
+use crate::views::track_row::{TrackNumber, TrackRow, detail_row_width, track_row};
 
 /// One grouped artist: display name, a track id to draw a cover from, every
 /// track id (in library order) for Play All / the detail list, and whether
@@ -336,19 +336,19 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         );
     // One shared play context for every top-song row (built once per frame).
     let top_ids: std::rc::Rc<[u32]> = artist.ids.as_slice().into();
+    // The shared track row, configured for an artist: no cover thumbnail (the artist's
+    // own avatar is the hero) and no artist column (constant here), but KEEP the album
+    // column since the top songs span albums. Numbered by running position.
+    let top_spec = TrackRow {
+        show_cover: false,
+        number: TrackNumber::RowIndex,
+        show_artist: false,
+        show_album: true,
+        width: detail_row_width(cx, "artist-detail"),
+    };
     for (i, &id) in artist.ids.iter().take(shown).enumerate() {
         if let Some(t) = s.track(id) {
-            top = top.child(detail_track_row(
-                s.now_playing_id,
-                s.playing,
-                p,
-                &top_ids,
-                i,
-                None,
-                t,
-                false, // one artist: artist column is constant
-                true,  // but the top songs span albums
-            ));
+            top = top.child(track_row(s, p, t, &top_ids, i, &top_spec, scale));
         }
     }
     if artist.ids.len() > 5 {

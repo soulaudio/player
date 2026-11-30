@@ -268,11 +268,11 @@ fn title_row(p: &Palette) -> El {
         )
 }
 
-/// The track-header card: a small, dim "Adding track" label over the pending
-/// track's title (resolved from `s.library` by id), so the user always sees
-/// *which* track their toggles apply to. A muted, rounded panel mirroring the
-/// old app's header card.
-fn track_header(s: &State, p: &Palette, track_ids: &[u32]) -> El {
+/// The "Adding track" card: a small, dim caption over the pending track's title
+/// (resolved from `s.library` by id), so the user always sees *which* track their
+/// toggles apply to. A muted, rounded panel mirroring the old app's header card.
+/// (Not a track-row column header, that is the shared `views::track_row`.)
+fn adding_track_card(s: &State, p: &Palette, track_ids: &[u32]) -> El {
     // One track shows its title ("Adding track" / "Song"); an album or artist
     // set shows how many ("Adding tracks" / "12 tracks").
     let (caption, title) = if let [single] = track_ids {
@@ -415,7 +415,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                     .gap(space::MD)
                     .modal(true, crate::close_add_to_playlist)
                     .child(title_row(p))
-                    .child(track_header(s, p, track_ids))
+                    .child(adding_track_card(s, p, track_ids))
                     .child(search)
                     .child(new_playlist_field(s, p))
                     .child(body)

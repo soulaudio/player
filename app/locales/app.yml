@@ -751,6 +751,27 @@ library.addToQueue:
   zh: '添加到队列'
   cs: 'Přidat do fronty'
   ja: 'キューに追加'
+track.moreOptions:
+  en: 'More options'
+  de: 'Weitere Optionen'
+  es: 'Más opciones'
+  zh: '更多选项'
+  cs: 'Další možnosti'
+  ja: 'その他のオプション'
+track.goToArtist:
+  en: 'Go to artist'
+  de: 'Zum Künstler'
+  es: 'Ir al artista'
+  zh: '转到艺术家'
+  cs: 'Přejít na interpreta'
+  ja: 'アーティストへ移動'
+track.goToAlbum:
+  en: 'Go to album'
+  de: 'Zum Album'
+  es: 'Ir al álbum'
+  zh: '转到专辑'
+  cs: 'Přejít na album'
+  ja: 'アルバムへ移動'
 library.colTitle:
   en: 'Title'
   de: 'Titel'

@@ -1,0 +1,12 @@
+# Keep in sync with the repo-root ./clippy.toml - separate cargo workspaces don't share
+# clippy config, so soul-player-host (its own [workspace]) needs its own copy.
+# Enforces the sanctioned catalog read path: read via soul-audio-library, never a raw
+# reader / hand-rolled aggregate. Naming `&MultiCatalog` (from repo.catalog()) + the
+# pack/unpack free fns stay allowed.
+disallowed-types = [
+  { path = "soul_audio_index::IndexReader", reason = "read .soulidx only through soul-audio-library, never a raw IndexReader" },
+  { path = "soul_audio_repository::CachedSource", reason = "caching readers are built inside soul-audio-library, not here" },
+]
+disallowed-methods = [
+  { path = "soul_audio_multicatalog::MultiCatalog::new", reason = "build the aggregate inside soul-audio-library; don't hand-roll a MultiCatalog here (naming &MultiCatalog from repo.catalog() is fine)" },
+]

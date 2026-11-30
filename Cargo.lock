@@ -1512,7 +1512,6 @@ dependencies = [
  "soul-audio-multicatalog",
  "soul-audio-playlist",
  "soul-audio-queue",
- "soul-audio-repository",
  "soul-audio-tags",
  "tracing",
 ]

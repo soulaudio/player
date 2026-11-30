@@ -1,15 +1,13 @@
 //! Local music library, backed by the shared data layer's baked `.soulidx`.
 //!
 //! The recursive folder scan + tag reading lives in [`soul_audio_import`] (shared
-//! 1:1 with the e-ink DAP). This desktop wrapper now **dogfoods the whole shared
-//! pipeline**: each watched folder is scanned + baked to a `.soulidx` and read
-//! back through the no-alloc [`IndexReader`] (over an *owning* in-memory source,
-//! no leak, no on-disk cache), and the folders are aggregated into one browse by
-//! [`MultiCatalog`]. The surface the actor + UI consume
-//! ([`scan`](Library::scan) / [`path_of`](Library::path_of) /
-//! [`duration_of`](Library::duration_of) / [`views`](Library::views)) is
-//! unchanged, only the backing store moved from an in-memory `CatalogInput` to
-//! the baked index the DAP also reads.
+//! 1:1 with the e-ink DAP). This desktop wrapper is a thin shell over the
+//! sanctioned [`soul_audio_library::Library`]: every catalog read and rescan
+//! routes through that crate's sealed `Repository<MultiCatalog>`, so this crate
+//! constructs no raw reader and bakes nothing directly. The surface the actor +
+//! UI consume ([`scan`](Library::scan) / [`path_of`](Library::path_of) /
+//! [`duration_of`](Library::duration_of) / [`views`](Library::views)) adds only
+//! the app's presentation layer on top of that sealed data-access crate.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

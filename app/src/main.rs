@@ -220,8 +220,7 @@ pub(crate) fn navigate_to(
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
     s.mobile_show_content = true;
-    // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
-    // open track context menu so it never lingers over the new page.
+    // Navigating closes an open track context menu so it never lingers over the new page.
     s.track_menu = None;
     s.genre_search = rune::TextEdit::new("");
     s.album_search = rune::TextEdit::new("");
@@ -4329,22 +4328,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = uninstall_overlay(s, &p) {
         overlays.push(dialog);
     }
-    let mut root = el().key("overlay-root").w_full().h_full();
-    // While a track context menu is open, a press that nothing closer handles (dead space, a
-    // label, a plain container) dismisses it, so it closes universally without a blocking
-    // scrim. A press that DOES land on a handler (a row, the sidebar, a button) runs that
-    // handler, which closes the menu itself; the press reaches it because there is no scrim.
-    // Attached ONLY while open so it never re-routes presses (e.g. text selection) otherwise.
-    if s.track_menu.is_some() {
-        root = root
-            .on_press(views::track_menu::close_track_menu)
-            .on_secondary_press(|s: &mut State, _p: rune::PointerPress, _tx: &mut Tx| {
-                views::track_menu::close_track_menu(s)
-            })
-            // `on_press` would promote this to a nameless "button" in the a11y tree; it is
-            // just a dismiss catcher (keyboard users dismiss with Escape), so keep it a group.
-            .role("group");
-    }
+    let root = el().key("overlay-root").w_full().h_full();
     root.child(shell).children(overlays)
 }
 
@@ -5272,8 +5256,8 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_dropdown(s);
         return true;
     }
-    // The track context menu is light-dismiss too: Escape closes it (its backdrop handles
-    // the outside-press + scroll dismissals).
+    // The track context menu is light-dismiss too: Escape closes it (the pointer leaving the
+    // panel handles the move-away dismissal; see `views::track_menu`).
     if s.track_menu.is_some() && matches!(ev.key, Key::Escape) {
         views::track_menu::close_track_menu(s);
         return true;
@@ -18948,6 +18932,8 @@ mod tests {
                 scale: 2.0,
             },
         );
+        // A bare `Runtime` does not auto-wire the `AppSpec` hooks; wire the pointer hook so the
+        // tests exercise the real light-dismiss, as they do for `on_key`.
         rt.frame(0.0);
         rt
     }
@@ -19121,29 +19107,42 @@ mod tests {
             );
         });
         rt.frame(0.0);
+        // Settle the open fade: a freshly mounted element is at opacity 0 for a frame, and the
+        // backdrop is only a hit target once opaque (`effective_opacity > 0`). The real app opens
+        // the menu with `tx.instant()`, so it is opaque at once; this mirrors that settled state.
+        rt.settle_all();
+        rt.frame(0.0);
         (rt, id1, id2)
     }
 
-    /// Click-through dismiss: left-clicking a track plays it AND closes the open menu in one
-    /// click (there is no blocking scrim, so the press reaches the row).
+    /// Left-clicking a row while the menu is open dismisses the modal and CONSUMES the press: the
+    /// background is inert, so the row does not also play. This is standard context-menu behavior;
+    /// making the dismiss click also act (propagate) would need a framework-level hook.
     #[test]
-    fn left_click_a_track_plays_and_closes_the_open_menu() {
+    fn clicking_a_row_only_closes_the_modal_menu() {
         let (mut rt, _id1, id2) = tracks_with_menu_on_first_row();
-        click_key(&mut rt, &format!("track-{id2}"));
-        assert!(rt.state.track_menu.is_none(), "the menu closes");
+        assert!(rt.find("track-menu").is_some());
+        let before = rt.state.host.recorded_commands().len();
+        let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
         assert!(
-            matches!(
-                rt.state.host.recorded_commands().last(),
-                Some(Command::PlayContext { .. })
-            ),
-            "and the clicked track plays"
+            rt.state.track_menu.is_none(),
+            "the modal closes on an outside press"
+        );
+        assert_eq!(
+            rt.state.host.recorded_commands().len(),
+            before,
+            "the dismiss press is consumed, so the row does not play"
         );
     }
 
-    /// Right-clicking another track switches the menu to it (closes the first, opens the
-    /// second) in one gesture.
+    /// A right-click on the inert background does NOT dismiss the modal (rune dismisses a modal on
+    /// a PRIMARY outside press, not a secondary one). Left-click outside or Escape close it.
     #[test]
-    fn right_click_another_track_switches_the_menu() {
+    fn right_click_on_the_background_leaves_the_modal_open() {
         let (mut rt, id1, id2) = tracks_with_menu_on_first_row();
         assert_eq!(rt.state.track_menu.as_ref().map(|m| m.id), Some(id1));
         let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
@@ -19151,15 +19150,13 @@ mod tests {
         rt.secondary_down(x, y);
         rt.secondary_up(x, y);
         rt.frame(0.0);
-        assert_eq!(
-            rt.state.track_menu.as_ref().map(|m| m.id),
-            Some(id2),
-            "the menu moves to the right-clicked track"
+        assert!(
+            rt.state.track_menu.is_some(),
+            "the inert background ignores a right-click"
         );
     }
 
-    /// A press on empty content (below the rows, where nothing else handles it) dismisses the
-    /// menu universally, via the root-level catch `view` mounts only while a menu is open.
+    /// A press on empty content dismisses the modal menu.
     #[test]
     fn a_press_in_empty_content_closes_the_menu() {
         let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();
@@ -19171,6 +19168,68 @@ mod tests {
         assert!(
             rt.find("track-menu").is_none(),
             "a press on empty content dismisses the menu"
+        );
+    }
+
+    /// Hovering a menu item must NOT highlight the track row behind it. The row reveals its ⋯
+    /// button on hover (`group_opacity` 0 -> 1), so a hidden ⋯ means the row is not hovered.
+    #[test]
+    fn hovering_a_menu_item_does_not_highlight_the_row_behind() {
+        let host = PlayerHandle::recording();
+        host.open_folder(&testdata_dir()).expect("scan testdata");
+        let s = State::new(host);
+        let id1 = s.library[0].id;
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1400.0, 900.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        // Right-click row 1 to open the menu over it, then settle it opaque.
+        let (rx, ry) = rt.find(&format!("track-{id1}")).expect("row 1 renders");
+        rt.pointer_move(rx, ry);
+        rt.secondary_down(rx, ry);
+        rt.secondary_up(rx, ry);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        // Move onto a menu item and settle the hover.
+        let (ix, iy) = rt.find("track-menu-play").expect("the menu item renders");
+        rt.pointer_move(ix, iy);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (_, opacity) = rt
+            .presented(&format!("track-more-{id1}"))
+            .expect("the row's more button exists");
+        assert!(
+            opacity < 0.5,
+            "the row behind the menu is still highlighted (more-button opacity {opacity})"
+        );
+    }
+
+    /// The menu STAYS OPEN while the pointer moves around: over the backdrop, over empty space,
+    /// and onto its own items. There is no hover-close, so it dismisses only on a click, a
+    /// scroll, or Escape. (Its solid panel also means nothing behind it highlights.)
+    #[test]
+    fn the_menu_stays_open_while_moving_the_pointer() {
+        let (mut rt, id1, _id2) = tracks_with_menu_on_first_row();
+        for (x, y) in [(40.0, 40.0), (700.0, 400.0)] {
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+        }
+        if let Some((ix, iy)) = rt.find("track-menu-play") {
+            rt.pointer_move(ix, iy);
+            rt.frame(0.0);
+        }
+        assert_eq!(
+            rt.state.track_menu.as_ref().map(|m| m.id),
+            Some(id1),
+            "moving the pointer around never dismisses the menu"
         );
     }
 

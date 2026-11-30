@@ -157,9 +157,9 @@ pub(crate) fn close_track_menu(s: &mut State) {
 /// `.anchored_fit` path positions and clamps both anchor kinds.
 const POINT_ANCHOR: &str = "track-menu-point";
 
-/// The root-mounted overlay: `None` when closed. A transparent light-dismiss backdrop plus
-/// the themed panel, anchored under the ⋯ button or at the right-click point (via a 0-size
-/// point element, so rune's `anchored_fit` flips/clamps it to the window either way).
+/// The root-mounted overlay: `None` when closed. The themed `modal` panel (rune makes the
+/// background inert and handles outside-press / Escape dismissal), anchored under the ⋯ button or
+/// at the right-click point (via a 0-size point element, so `anchored_fit` clamps it to the window).
 pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let menu = s.track_menu.as_ref()?;
     let (anchor_key, point): (String, Option<El>) = match &menu.anchor {
@@ -173,6 +173,20 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let mut panel = col()
         .key("track-menu")
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 4.0)
+        // `modal`: while the menu is mounted the background is INERT, so nothing behind it hovers
+        // or takes a press (fixing the "rows behind the menu highlight" bleed), and it traps focus
+        // for keyboard item nav. `click_outside = true` means an outside press dismisses it; Escape
+        // does too. The press is consumed (standard context-menu behavior), so it dismisses without
+        // also acting on what is under it. Unlike `views::dropdown` this blocks page scroll, which
+        // is correct for a context menu (you are not meant to scroll the page under an open one).
+        //
+        // Dismiss-AND-propagate (close the menu AND let that same click act on the control under
+        // it) is impossible from app code: rune has no press bubbling, no global pointer hook
+        // (`AppSpec` owns the loop and exposes only `on_key`/`poll`/`setup`/`view`), and no way to
+        // re-dispatch or re-inject a press. It needs a framework-level hook, requested upstream in
+        // https://github.com/anomalyco/rune/issues/2947 (AppSpec::on_pointer_down). Until that
+        // lands, the modal is the correct app-side behavior.
+        .modal(true, close_track_menu)
         .focus_group()
         .fill(p.card)
         .radius(radius::MD)
@@ -221,13 +235,9 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         });
     }
 
-    // NO blocking scrim: a full-window catcher on top would swallow the next click, so a
-    // click could not reach (and act on) what is under it. Instead the click PROPAGATES and
-    // the menu closes from what the click lands on: a track row (left-click plays + closes,
-    // right-click opens that row's menu), the sidebar / nav (closes + navigates), a menu
-    // item, Escape, and, for a press on dead space that nothing else handles, the root-level
-    // catch `view` mounts only while a menu is open. The wrapper has no fill and no handler,
-    // so it is not a hit target and never blocks the content beneath it.
+    // The panel is `modal`, so rune handles the inert background and the outside-press / Escape
+    // dismissal itself; no separate backdrop element is needed. The root just hosts the optional
+    // point anchor (for the right-click location) and the panel.
     let mut root = el()
         .key("track-menu-overlay")
         .absolute(0.0, 0.0)

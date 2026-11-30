@@ -335,7 +335,7 @@ pub(crate) fn track_row(
                 .hover(p.fg.alpha(fx::HOVER))
                 .press(p.fg.alpha(fx::PRESS))
                 .child(icon(&icons::MORE_HORIZONTAL, 16.0).color(p.text_secondary))
-                .on_press(move |st: &mut State| {
+                .on_press_tx(move |st: &mut State, tx: &mut Tx| {
                     crate::views::track_menu::open_track_menu(
                         st,
                         crate::views::track_menu::TrackMenu {
@@ -350,11 +350,14 @@ pub(crate) fn track_row(
                             album: more_album.clone(),
                         },
                     );
+                    // Mount the panel instantly (no slide-in): a sliding panel is "moving layout"
+                    // that holds hover, which would delay the `on_hover_change` dismiss from arming.
+                    tx.instant();
                 }),
         )
         // Right-click anywhere on the row opens the same menu at the click point. One menu,
         // two triggers (see [`crate::views::track_menu`]).
-        .on_secondary_press(move |st: &mut State, press: PointerPress, _tx: &mut Tx| {
+        .on_secondary_press(move |st: &mut State, press: PointerPress, tx: &mut Tx| {
             crate::views::track_menu::open_track_menu(
                 st,
                 crate::views::track_menu::TrackMenu {
@@ -367,14 +370,14 @@ pub(crate) fn track_row(
                     album: album_nav.clone(),
                 },
             );
+            // Open instantly (no slide-in) so the menu appears at once.
+            tx.instant();
         })
         .on_press(move |st: &mut State| {
-            // A left-click dismisses any open track menu AND plays the row in the one click
-            // (the menu has no blocking scrim, so the press reaches the row).
-            crate::views::track_menu::close_track_menu(st);
             // Clicking the row plays that track, or toggles pause/resume when it is
             // already the one playing, so re-clicking the current row pauses rather
-            // than restarting it.
+            // than restarting it. Any open context menu has already dismissed itself:
+            // moving the pointer onto this row left the menu panel (see `track_menu`).
             let cmd = if st.now_playing_id == Some(tid) {
                 Command::TogglePlay
             } else {

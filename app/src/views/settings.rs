@@ -1512,11 +1512,11 @@ fn token_label(i: usize) -> String {
     .to_string()
 }
 
-/// A selectable theme card with its actions in the header. Every concrete theme
-/// (built-in or custom) can be edited and exported; a built-in's Edit forks it
-/// into a new custom (it can't be changed in place). Only a custom can be
-/// deleted. The actions sit outside the clickable card so they don't fight its
-/// select-on-press. `system_dark` seeds a built-in fork's resolved colours.
+/// A selectable theme card with its actions in the header. A custom theme can be
+/// edited in place, exported, and deleted; a built-in can only be Duplicated (into
+/// an editable custom) and exported. The actions handle their own press so they
+/// don't fight the card's select-on-press. `system_dark` seeds a built-in's
+/// resolved colours when it is duplicated.
 fn theme_card_with_actions(
     spec: &crate::theme::ThemeSpec,
     display_name: String,
@@ -1545,20 +1545,26 @@ fn theme_card_with_actions(
             ))
     } else {
         let edit_id = spec.id.clone();
-        // A custom edits in place; a built-in forks into a new custom.
-        let edit = theme_card_icon(
-            format!("theme-edit-{}", spec.id),
-            &icons::PENCIL,
-            t!("settings.themeEdit").to_string(),
-            p,
-            move |st| {
-                if is_custom {
-                    crate::open_theme_editor_edit(st, &edit_id);
-                } else {
-                    crate::open_theme_editor_fork(st, &edit_id, system_dark);
-                }
-            },
-        );
+        // A custom theme is edited in place (its own JSON, hot-reloaded on save).
+        // A built-in can't be changed, so it is Duplicated into a new custom
+        // instead: Edit never silently spawns a copy, Duplicate clearly does.
+        let edit = if is_custom {
+            theme_card_icon(
+                format!("theme-edit-{}", spec.id),
+                &icons::PENCIL,
+                t!("settings.themeEdit").to_string(),
+                p,
+                move |st| crate::open_theme_editor_edit(st, &edit_id),
+            )
+        } else {
+            theme_card_icon(
+                format!("theme-duplicate-{}", spec.id),
+                &icons::COPY,
+                t!("settings.themeDuplicate").to_string(),
+                p,
+                move |st| crate::open_theme_editor_fork(st, &edit_id, system_dark),
+            )
+        };
         let spec_for_export = spec.clone();
         let export = theme_card_icon_tx(
             format!("theme-export-{}", spec.id),
@@ -1727,20 +1733,41 @@ fn theme_section_card(s: &State, p: &Palette, system_dark: bool) -> El {
         .child(theme_grid(s, p, system_dark))
 }
 
-/// One editable token row in the theme editor: a prominent swatch that is itself
-/// the click target, the localized label, and the hex value (an inline input
-/// when editing). The element keys keep the raw token name (stable across
+/// A rune [`Color`] from a `#rrggbb` string, falling back to `muted` if it does
+/// not parse (so a mid-edit value never crashes a swatch).
+fn color_or(hex: &str, fallback: Color) -> Color {
+    rune::color::hex(hex).unwrap_or(fallback)
+}
+
+/// A rune [`Color`] from an HSV triple (via the theme crate's `hsv_to_hex`), for
+/// the picker's gradient tracks and pure-hue backdrop.
+fn hsv_color(hsv: [f32; 3]) -> Color {
+    rune::color::hex(&crate::theme::hsv_to_hex(hsv)).unwrap_or(Color::BLACK)
+}
+
+/// A draggable picker handle: a white ring (with a faint dark outline for
+/// visibility on light colours) centred on the point `(x, y)`.
+fn picker_handle(x: f32, y: f32, size: f32) -> El {
+    el().absolute(x, y)
+        .w(size)
+        .h(size)
+        .radius(radius::FULL)
+        .border(2.0, Color::WHITE)
+        .shadow(0.0, 3.0, Color::BLACK.alpha(0.55))
+}
+
+/// One editable token row in the theme editor: a prominent swatch and the hex
+/// value, both opening the colour picker for that token. The selected row is
+/// washed in the primary tint. Keys keep the raw token name (stable across
 /// locales): `theme-editor-swatch-bg`, `theme-editor-color-bg`.
 fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> El {
     let raw = crate::theme::TOKEN_NAMES[i];
     let label = token_label(i);
     let hex = draft.colors.get(i);
     let valid = crate::theme::parse_hex6(hex).is_some();
-    let sw_color = rune::color::hex(hex).unwrap_or(p.muted);
-    let editing = s.theme_edit_token == Some(i);
+    let sw_color = color_or(hex, p.muted);
+    let selected = s.theme_edit_token == Some(i);
 
-    // The swatch is a large, rounded chip that reads as the colour and is the
-    // primary click target to edit it.
     let swatch_btn = el()
         .key(format!("theme-editor-swatch-{raw}"))
         .role("button")
@@ -1750,50 +1777,243 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
         .h(26.0)
         .radius(radius::SM)
         .fill(sw_color)
-        .border(1.0, p.border)
+        .border(if selected { 2.0 } else { 1.0 }, if selected { p.primary } else { p.border })
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i));
 
-    let value: El = if editing {
-        text_input(&s.theme_edit_buf, type_::CAPTION.mono())
-            .key(format!("theme-editor-color-{raw}"))
-            .label(label.clone())
-            .single_line()
-            .w_full()
-            .px(space::SM)
-            .py(space::XS)
-            .radius(radius::SM)
-            .fill(p.primary.alpha(fx::SELECTED))
-            .color(p.fg)
-            .on_edit(|st: &mut State| &mut st.theme_edit_buf)
-            .on_submit(|st: &mut State, _tx| crate::commit_theme_token(st))
-    } else {
-        text(hex.to_string())
-            .font(type_::CAPTION.mono())
-            .color(if valid { p.text_secondary } else { p.danger })
-            .key(format!("theme-editor-color-{raw}"))
-            .label(label.clone())
-            .role("button")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .px(space::SM)
-            .py(space::XS)
-            .radius(radius::SM)
-            .fill(p.muted)
-            .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i))
-    };
-    // Fixed label width + a growing hex field so the swatch / label / value
-    // columns line up across the rows of a group.
+    // The whole row is the click target; the picker opens in the preview pane.
     row()
         .key(format!("theme-editor-row-{raw}"))
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
         .w_full()
         .center_y()
         .gap(space::SM)
+        .px(space::XS)
+        .py(space::XS)
+        .radius(radius::SM)
+        .fill(if selected { p.primary.alpha(fx::SELECTED) } else { Color::TRANSPARENT })
+        .hover(p.fg.alpha(fx::HOVER))
+        .cursor(Cursor::Pointer)
         .child(swatch_btn)
-        .child(text(label).font(type_::BODY).color(p.fg).w(92.0).truncate())
-        .child(el().w(108.0).child(value))
-        .child(el().grow(1.0).min_w(0.0))
+        .child(text(label).font(type_::BODY).color(p.fg).grow(1.0).min_w(0.0).truncate())
+        .child(
+            text(hex.to_string())
+                .font(type_::CAPTION.mono())
+                .color(if valid { p.text_secondary } else { p.danger })
+                .key(format!("theme-editor-color-{raw}"))
+                .label(token_label(i)),
+        )
+        .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i))
+}
+
+/// The colour picker, shown in the editor's right pane while a token is selected:
+/// a 2D saturation/value field, a rainbow hue bar, the hex entry, and the live
+/// WCAG contrast of this colour against the surfaces it must stay readable on.
+fn theme_color_picker(
+    i: usize,
+    draft: &crate::theme::ThemeSpec,
+    s: &State,
+    p: &Palette,
+    cx: &Cx<State>,
+) -> El {
+    let raw = crate::theme::TOKEN_NAMES[i];
+    let label = token_label(i);
+    let hex = draft.colors.get(i).to_string();
+    let valid = crate::theme::parse_hex6(&hex).is_some();
+    let hsv = s
+        .theme_edit_hsv
+        .or_else(|| crate::theme::hex_to_hsv(&hex))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let [h, sat, val] = hsv;
+    let cur = color_or(&hex, p.muted);
+
+    // --- Saturation / value field (2D drag). Base is the pure hue; a white
+    // left-to-right wash sets saturation, a black top-to-bottom wash sets value.
+    let sv_key = format!("theme-picker-sv-{raw}");
+    let sv_wh = cx.layout_size(&sv_key).unwrap_or([248.0, 150.0]);
+    let (sv_w, sv_h) = (sv_wh[0], sv_wh[1]);
+    let hsize = 14.0;
+    let sv_hx = (sat * sv_w - hsize / 2.0).clamp(-hsize / 2.0, sv_w - hsize / 2.0);
+    let sv_hy = ((1.0 - val) * sv_h - hsize / 2.0).clamp(-hsize / 2.0, sv_h - hsize / 2.0);
+    let sv = el()
+        .key(sv_key)
+        .role("slider")
+        .label(t!("settings.themePickerSatVal").to_string())
+        .focusable(true)
+        .w_full()
+        .h(150.0)
+        .radius(radius::SM)
+        .fill(hsv_color([h, 1.0, 1.0]))
+        .border(1.0, p.border)
+        .cursor(Cursor::Crosshair)
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(radius::SM)
+                .linear_gradient(90.0, [(0.0, Color::WHITE), (1.0, Color::WHITE.alpha(0.0))]),
+        )
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(radius::SM)
+                .linear_gradient(180.0, [(0.0, Color::BLACK.alpha(0.0)), (1.0, Color::BLACK)]),
+        )
+        .child(picker_handle(sv_hx, sv_hy, hsize))
+        .on_drag(move |st: &mut State, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Up && d.cancelled() {
+                return;
+            }
+            let sat = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            let val = (1.0 - d.y / d.h.max(1.0)).clamp(0.0, 1.0);
+            crate::theme_picker_set_sv(st, sat, val);
+            tx.instant();
+        });
+
+    // --- Hue bar (1D drag), a full-spectrum rainbow track.
+    let hue_key = format!("theme-picker-hue-{raw}");
+    let hue_w = cx.layout_size(&hue_key).map(|wh| wh[0]).unwrap_or(248.0);
+    let hue_hx = (h / 360.0 * hue_w - hsize / 2.0).clamp(-hsize / 2.0, hue_w - hsize / 2.0);
+    let rainbow = [
+        (0.0, hsv_color([0.0, 1.0, 1.0])),
+        (1.0 / 6.0, hsv_color([60.0, 1.0, 1.0])),
+        (2.0 / 6.0, hsv_color([120.0, 1.0, 1.0])),
+        (3.0 / 6.0, hsv_color([180.0, 1.0, 1.0])),
+        (4.0 / 6.0, hsv_color([240.0, 1.0, 1.0])),
+        (5.0 / 6.0, hsv_color([300.0, 1.0, 1.0])),
+        (1.0, hsv_color([0.0, 1.0, 1.0])),
+    ];
+    let hue = el()
+        .key(hue_key)
+        .role("slider")
+        .label(t!("settings.themePickerHue").to_string())
+        .focusable(true)
+        .w_full()
+        .h(16.0)
+        .radius(radius::FULL)
+        .linear_gradient(90.0, rainbow)
+        .border(1.0, p.border)
+        .cursor(Cursor::ResizeColumn)
+        .child(picker_handle(hue_hx, 1.0, hsize))
+        .on_drag(move |st: &mut State, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Up && d.cancelled() {
+                return;
+            }
+            let hue = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) * 360.0;
+            crate::theme_picker_set_hue(st, hue);
+            tx.instant();
+        });
+
+    // --- Hex entry: a live swatch + the editable #rrggbb field.
+    let hex_input = text_input(&s.theme_edit_buf, type_::BODY.mono())
+        .key(format!("theme-editor-color-input-{raw}"))
+        .label(label.clone())
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .fill(p.muted)
+        .color(if valid { p.fg } else { p.danger })
+        .on_edit(|st: &mut State| &mut st.theme_edit_buf)
+        .on_submit(|st: &mut State, _tx| crate::theme_commit_hex(st));
+    let hex_row = row()
+        .center_y()
+        .gap(space::SM)
+        .child(
+            el().w(30.0)
+                .h(30.0)
+                .radius(radius::SM)
+                .fill(cur)
+                .border(1.0, p.border),
+        )
+        .child(hex_input);
+
+    // --- Live contrast of this colour against every surface it must read on.
+    let pairs = crate::theme::contrast_pairs_for(i);
+    let mut col_body = col()
+        .key(format!("theme-picker-{raw}"))
+        .gap(space::MD)
+        .child(
+            row().center_y().gap(space::SM).child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(p.fg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            ).child(theme_chip(
+                "theme-picker-done".into(),
+                t!("settings.themeDone").to_string(),
+                p,
+                crate::close_theme_picker,
+            )),
+        )
+        .child(sv)
+        .child(hue)
+        .child(hex_row);
+    if !pairs.is_empty() {
+        let mut contrast = col().gap(space::XS).child(
+            text(t!("settings.themeContrast").to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
+        );
+        for (a, b, crit) in pairs {
+            contrast = contrast.child(picker_contrast_row(a, b, crit, draft, p));
+        }
+        col_body = col_body.child(contrast);
+    }
+    col_body
+}
+
+/// One row of the picker's contrast readout: a chip showing the foreground token
+/// over the background token, the pair's name, its WCAG ratio, and a pass/low/
+/// fail verdict. A critical pair that fails AA blocks the save; a soft one warns.
+fn picker_contrast_row(
+    a: usize,
+    b: usize,
+    critical: bool,
+    draft: &crate::theme::ThemeSpec,
+    p: &Palette,
+) -> El {
+    let fg = color_or(draft.colors.get(a), p.fg);
+    let bg = color_or(draft.colors.get(b), p.bg);
+    let ratio = crate::theme::contrast(draft.colors.get(a), draft.colors.get(b));
+    let (status_color, status_key) = if ratio >= crate::theme::AA_CONTRAST {
+        (p.online, "settings.themeContrastAA")
+    } else if !critical && ratio >= crate::theme::AA_LARGE_CONTRAST {
+        (p.warning, "settings.themeContrastAALarge")
+    } else {
+        (p.danger, "settings.themeContrastFail")
+    };
+    row()
+        .center_y()
+        .gap(space::SM)
+        .child(
+            // The foreground token as a dot on the background token, so the pair
+            // being measured reads at a glance.
+            el().w(24.0)
+                .h(24.0)
+                .radius(radius::XS)
+                .fill(bg)
+                .border(1.0, p.border)
+                .center()
+                .child(el().w(11.0).h(11.0).radius(radius::FULL).fill(fg)),
+        )
+        .child(
+            text(format!("{} / {}", token_label(a), token_label(b)))
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(text(format!("{ratio:.1}")).font(type_::CAPTION.mono()).color(p.fg))
+        .child(text(t!(status_key).to_string()).font(type_::CAPTION).color(status_color))
 }
 
 /// A small live preview of the draft palette: a card with the theme name, a
@@ -2029,9 +2249,15 @@ fn theme_dark_toggle_row(on: bool, p: &Palette) -> El {
 /// of the 13 colour tokens, a live preview, a validation summary (including a
 /// duplicate-name error), and Cancel / Save. `None` when closed. Width follows
 /// the window so it stays usable on a narrow one.
-pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
+pub fn theme_editor_overlay(s: &State, _p: &Palette, cx: &Cx<State>) -> Option<El> {
     let ed = s.theme_editor.as_ref()?;
     let draft = crate::theme_editor_draft(s).unwrap_or_else(|| ed.draft.clone());
+    // The modal keeps the committed theme's palette for its own chrome, so it
+    // stays legible while the live draft recolours everything behind it (hot
+    // reload). The passed-in palette is the draft mid-edit, which we don't want
+    // for the editor's own surfaces.
+    let chrome = crate::committed_palette(s, cx.system_dark());
+    let p = &chrome;
     let title = if ed.editing_existing.is_some() {
         t!("settings.themeEditTitle").to_string()
     } else {
@@ -2105,11 +2331,17 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
     for w in &result.warnings {
         messages = messages.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
     }
+    // The right pane is the colour picker while a token is selected (its own live
+    // contrast is the feedback you need while picking), otherwise the preview.
+    let right_pane = match s.theme_edit_token {
+        Some(i) => theme_color_picker(i, &draft, s, p, cx),
+        None => preview,
+    };
     let preview_col = col()
         .key("theme-editor-preview-col")
-        .w(280.0)
-        .gap(space::SM)
-        .child(preview)
+        .w(300.0)
+        .gap(space::MD)
+        .child(right_pane)
         .child(messages);
 
     // Two panes: the form scrolls on the left, the preview stays beside it on a

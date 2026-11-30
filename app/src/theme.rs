@@ -491,6 +491,98 @@ pub fn validate_spec(spec: &ThemeSpec) -> ValidationResult {
     ValidationResult { errors, warnings }
 }
 
+/// The WCAG contrast pairs the editor surfaces live while picking a colour,
+/// as `(a, b, critical)` token indices (into [`TOKEN_NAMES`]). Mirrors
+/// [`validate_spec`]: the three critical text-on-surface pairs are hard (a theme
+/// with one failing can't be saved), the rest advisory. Contrast is symmetric,
+/// so the picker shows every pair the edited token appears in, from either side.
+pub const CONTRAST_PAIRS: [(usize, usize, bool); 9] = [
+    (1, 0, true),   // fg / bg
+    (1, 2, true),   // fg / card
+    (0, 3, true),   // bg / primary  (a primary button draws its label in bg)
+    (7, 0, false),  // text_secondary / bg
+    (7, 2, false),  // text_secondary / card
+    (4, 0, false),  // accent / bg
+    (8, 0, false),  // online / bg
+    (9, 0, false),  // warning / bg
+    (10, 0, false), // danger / bg
+];
+
+/// The contrast pairs that involve token `i`, for the picker's live readout.
+/// Each entry is `(fg_index, bg_index, critical)` with `i` placed first so the
+/// edited colour reads as the foreground being checked against a surface.
+pub fn contrast_pairs_for(i: usize) -> Vec<(usize, usize, bool)> {
+    CONTRAST_PAIRS
+        .iter()
+        .filter(|(a, b, _)| *a == i || *b == i)
+        .map(|&(a, b, crit)| if a == i { (a, b, crit) } else { (b, a, crit) })
+        .collect()
+}
+
+/// WCAG AA threshold for normal text. Below this a critical pair is an error
+/// (blocks save); a soft pair is a warning.
+pub const AA_CONTRAST: f32 = 4.5;
+/// WCAG AA threshold for large text / UI components; between this and
+/// [`AA_CONTRAST`] a pair is "borderline" rather than failing.
+pub const AA_LARGE_CONTRAST: f32 = 3.0;
+
+/// sRGB `[u8; 3]` to HSV: hue in `0..360`, saturation and value in `0..=1`.
+/// Hue is 0 for any greyscale colour (the picker keeps its own hue across a
+/// greyscale stop so the hue bar doesn't snap to red there).
+pub fn rgb_to_hsv([r, g, b]: [u8; 3]) -> [f32; 3] {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    [h, s, max]
+}
+
+/// HSV (hue `0..360`, saturation/value `0..=1`) back to sRGB `[u8; 3]`.
+pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [u8; 3] {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to8 = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    [to8(r), to8(g), to8(b)]
+}
+
+/// sRGB `[u8; 3]` to a `#rrggbb` string.
+pub fn rgb_to_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// HSV to a `#rrggbb` string (via [`hsv_to_rgb`]).
+pub fn hsv_to_hex(hsv: [f32; 3]) -> String {
+    rgb_to_hex(hsv_to_rgb(hsv))
+}
+
+/// A `#rrggbb` string to HSV, or `None` if it does not parse.
+pub fn hex_to_hsv(hex: &str) -> Option<[f32; 3]> {
+    parse_hex6(hex).map(rgb_to_hsv)
+}
+
 /// A sample custom spec for tests across this crate (starts from a built-in,
 /// then overrides identity).
 #[cfg(test)]
@@ -533,6 +625,61 @@ mod tests {
             palette_from(&SPRUCE).bg
         );
         assert_eq!(resolve_spec("spruce", &[], false).id, "spruce");
+    }
+
+    #[test]
+    fn hsv_round_trips_through_rgb() {
+        // Primaries, greys, and an arbitrary mid-tone survive rgb->hsv->rgb.
+        for rgb in [
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [128, 128, 128],
+            [0xac, 0x94, 0xdb], // the night primary
+            [0x5c, 0xb2, 0x7f], // the spruce primary
+        ] {
+            let back = hsv_to_rgb(rgb_to_hsv(rgb));
+            // Allow a 1-step rounding wobble per channel.
+            for ch in 0..3 {
+                assert!(
+                    (back[ch] as i16 - rgb[ch] as i16).abs() <= 1,
+                    "round-trip {rgb:?} -> {back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hsv_hex_helpers_agree() {
+        assert_eq!(hsv_to_hex(rgb_to_hsv([255, 0, 0])), "#ff0000");
+        assert_eq!(rgb_to_hex([0xac, 0x94, 0xdb]), "#ac94db");
+        assert_eq!(hex_to_hsv("#000000").unwrap()[2], 0.0); // value 0 for black
+        assert!(hex_to_hsv("nope").is_none());
+    }
+
+    #[test]
+    fn hue_is_zero_for_greyscale_and_right_for_primaries() {
+        assert_eq!(rgb_to_hsv([80, 80, 80])[1], 0.0); // saturation 0 -> grey
+        assert!((rgb_to_hsv([255, 0, 0])[0] - 0.0).abs() < 0.5); // red ~0°
+        assert!((rgb_to_hsv([0, 255, 0])[0] - 120.0).abs() < 0.5); // green ~120°
+        assert!((rgb_to_hsv([0, 0, 255])[0] - 240.0).abs() < 0.5); // blue ~240°
+    }
+
+    #[test]
+    fn contrast_pairs_follow_the_edited_token() {
+        // fg (1) is checked against bg and card, both critical, fg listed first.
+        let fg = contrast_pairs_for(1);
+        assert!(fg.contains(&(1, 0, true)));
+        assert!(fg.contains(&(1, 2, true)));
+        // bg (0) appears in many pairs; it is re-oriented to lead with bg.
+        let bg = contrast_pairs_for(0);
+        assert!(bg.iter().all(|&(a, _, _)| a == 0));
+        assert!(bg.contains(&(0, 1, true))); // fg/bg, flipped to bg-first
+        assert!(bg.contains(&(0, 3, true))); // bg/primary
+        // border (6) is in no contrast pair.
+        assert!(contrast_pairs_for(6).is_empty());
     }
 
     #[test]

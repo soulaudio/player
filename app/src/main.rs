@@ -656,8 +656,14 @@ struct State {
     theme_name_buf: rune::TextEdit,
     /// The shared hex input buffer for whichever token row is being edited.
     theme_edit_buf: rune::TextEdit,
-    /// Which token (0..13, in `theme::TOKEN_NAMES` order) is being edited inline.
+    /// Which token (0..13, in `theme::TOKEN_NAMES` order) has the colour picker
+    /// open. `None` when no picker is open.
     theme_edit_token: Option<usize>,
+    /// The picker's working HSV `[hue 0..360, sat 0..1, val 0..1]` for the open
+    /// token. Kept alongside the hex so the hue survives a greyscale stop (where
+    /// hue is otherwise undefined) and the sliders don't snap. `None` when the
+    /// picker is closed; seeded from the token's hex when it opens.
+    theme_edit_hsv: Option<[f32; 3]>,
     /// Which date an album's "year" is read from (persisted): the original
     /// first-release date, or this particular release's own date. Consumed by
     /// the library/discography display and sort.
@@ -1139,6 +1145,7 @@ impl State {
             theme_name_buf: rune::TextEdit::new(""),
             theme_edit_buf: rune::TextEdit::new(""),
             theme_edit_token: None,
+            theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
             sort_axis: BrowseAxis::ArtistAlbumTrack,
@@ -2098,6 +2105,24 @@ pub(crate) fn startup_scan_failed(s: &mut State, e: anyhow::Error) {
 
 /// The palette for the currently selected theme.
 pub(crate) fn current_palette(s: &State, system_dark: bool) -> theme::Palette {
+    // Hot reload: while the theme editor is open, the whole app previews the
+    // draft live, so every colour change is seen in context (not just the
+    // editor's mini-preview). A draft mid-edit with an unparseable hex falls
+    // back to the active theme rather than flashing. The editor modal itself
+    // keeps a stable palette (see `theme_editor_overlay`) so it stays legible
+    // even while the draft is being pushed to extremes.
+    if s.theme_editor.is_some()
+        && let Some(pal) = theme_editor_draft(s).and_then(|d| d.try_palette())
+    {
+        return pal;
+    }
+    theme::resolve_palette(&s.active_theme, &s.custom_themes, system_dark)
+}
+
+/// The committed palette (the active theme), ignoring any in-progress editor
+/// draft. The editor modal's own chrome uses this so it stays readable while the
+/// draft recolours everything behind it.
+pub(crate) fn committed_palette(s: &State, system_dark: bool) -> theme::Palette {
     theme::resolve_palette(&s.active_theme, &s.custom_themes, system_dark)
 }
 
@@ -2235,23 +2260,26 @@ pub(crate) fn open_theme_editor_edit(s: &mut State, id: &str) {
     s.theme_feedback = None;
 }
 
-/// Begin inline editing of token `i`: seed the shared buffer with its current
-/// value and focus it. Commits any token already being edited first.
+/// Open the colour picker on token `i`: seed the hex buffer and the working HSV
+/// from its current value. Commits (and closes) any token already open first, so
+/// clicking a second swatch moves the picker there.
 pub(crate) fn theme_edit_token_start(s: &mut State, i: usize) {
     commit_theme_token(s);
     let Some(ed) = s.theme_editor.as_ref() else {
         return;
     };
-    s.theme_edit_buf = rune::TextEdit::new(ed.draft.colors.get(i));
-    s.theme_edit_buf.focused = true;
+    let hex = ed.draft.colors.get(i).to_string();
+    s.theme_edit_buf = rune::TextEdit::new(&hex);
     s.theme_edit_buf.anchor = 0; // select-all so typing replaces
+    s.theme_edit_hsv = Some(theme::hex_to_hsv(&hex).unwrap_or([0.0, 0.0, 0.0]));
     s.theme_edit_token = Some(i);
 }
 
-/// Commit the open inline token edit into the draft (normalizing a missing `#`).
-/// Keeps the raw text even if it is not valid hex, so the editor can flag it.
-pub(crate) fn commit_theme_token(s: &mut State) {
-    let Some(i) = s.theme_edit_token.take() else {
+/// Normalize the hex buffer (prepend a missing `#`) and write it into the open
+/// token, without closing the picker. The raw text is kept even if it is not
+/// valid hex, so the editor can still flag it.
+fn write_open_token_hex(s: &mut State) {
+    let Some(i) = s.theme_edit_token else {
         return;
     };
     let mut v = s.theme_edit_buf.text.trim().to_string();
@@ -2261,6 +2289,75 @@ pub(crate) fn commit_theme_token(s: &mut State) {
     if let Some(ed) = s.theme_editor.as_mut() {
         ed.draft.colors.set(i, v);
     }
+}
+
+/// Commit the hex the user typed and re-seed the working HSV from it, so the
+/// saturation/value field and hue bar follow a pasted or typed colour. Keeps the
+/// picker open (unlike [`commit_theme_token`]).
+pub(crate) fn theme_commit_hex(s: &mut State) {
+    write_open_token_hex(s);
+    if let Some(i) = s.theme_edit_token
+        && let Some(ed) = s.theme_editor.as_ref()
+        && let Some(hsv) = theme::hex_to_hsv(ed.draft.colors.get(i))
+    {
+        s.theme_edit_hsv = Some(hsv);
+    }
+}
+
+/// Write `hsv` to the open token: store it as the working HSV, derive the hex,
+/// set it on the draft, and mirror it into the hex buffer so the field updates
+/// as the sliders move.
+fn apply_picker_hsv(s: &mut State, hsv: [f32; 3]) {
+    let Some(i) = s.theme_edit_token else {
+        return;
+    };
+    s.theme_edit_hsv = Some(hsv);
+    let hex = theme::hsv_to_hex(hsv);
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.draft.colors.set(i, hex.clone());
+    }
+    s.theme_edit_buf = rune::TextEdit::new(&hex);
+}
+
+/// The picker's current working HSV (live value, else derived from the open
+/// token's hex, else black).
+fn picker_hsv(s: &State) -> [f32; 3] {
+    s.theme_edit_hsv
+        .or_else(|| {
+            let i = s.theme_edit_token?;
+            let ed = s.theme_editor.as_ref()?;
+            theme::hex_to_hsv(ed.draft.colors.get(i))
+        })
+        .unwrap_or([0.0, 0.0, 0.0])
+}
+
+/// Picker: set the saturation + value (the 2D field) while keeping the hue.
+pub(crate) fn theme_picker_set_sv(s: &mut State, sat: f32, val: f32) {
+    let [h, _, _] = picker_hsv(s);
+    apply_picker_hsv(s, [h, sat.clamp(0.0, 1.0), val.clamp(0.0, 1.0)]);
+}
+
+/// Picker: set the hue (the rainbow bar) while keeping saturation + value.
+pub(crate) fn theme_picker_set_hue(s: &mut State, hue: f32) {
+    let [_, sat, val] = picker_hsv(s);
+    apply_picker_hsv(s, [hue.rem_euclid(360.0), sat, val]);
+}
+
+/// Close the colour picker, committing the open token's value.
+pub(crate) fn close_theme_picker(s: &mut State) {
+    commit_theme_token(s);
+}
+
+/// Commit the open token edit into the draft and close the picker (normalizing a
+/// missing `#`). Keeps the raw text even if it is not valid hex, so the editor
+/// can flag it.
+pub(crate) fn commit_theme_token(s: &mut State) {
+    if s.theme_edit_token.is_none() {
+        return;
+    }
+    write_open_token_hex(s);
+    s.theme_edit_token = None;
+    s.theme_edit_hsv = None;
 }
 
 /// Toggle the draft's dark flag (affects the preview background and grouping).
@@ -2320,6 +2417,7 @@ pub(crate) fn save_theme_editor(s: &mut State) {
     s.custom_themes.sort_by_key(|t| t.name.to_lowercase());
     s.theme_editor = None;
     s.theme_edit_token = None;
+    s.theme_edit_hsv = None;
     s.theme_feedback = None;
     set_active_theme(s, draft.id);
 }
@@ -2328,6 +2426,7 @@ pub(crate) fn save_theme_editor(s: &mut State) {
 pub(crate) fn close_theme_editor(s: &mut State) {
     s.theme_editor = None;
     s.theme_edit_token = None;
+    s.theme_edit_hsv = None;
 }
 
 /// Set + persist the album-year source (used by the Appearance settings buttons).
@@ -5530,6 +5629,15 @@ fn scene_settings_theme_editor_de(s: &mut State) {
     s.settings_tab = SettingsTab::Appearance;
     open_theme_editor_new(s, true);
 }
+/// The theme editor with the colour picker open on a token (foreground), so the
+/// a11y sweep audits the saturation/value field, hue bar, hex entry, and the
+/// live contrast rows, and `--snap` can show the picker.
+fn scene_settings_theme_picker(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    open_theme_editor_new(s, true);
+    theme_edit_token_start(s, 1); // foreground: has two critical contrast pairs
+}
 /// Appearance with the language dropdown open, for snapshotting the themed panel.
 fn scene_settings_lang_open(s: &mut State) {
     s.route = Route::Settings;
@@ -6213,6 +6321,7 @@ fn main() -> anyhow::Result<()> {
             ("settings-updates-off", scene_settings_updates_off),
             ("settings-appearance", scene_settings_appearance),
             ("settings-theme-editor", scene_settings_theme_editor),
+            ("settings-theme-picker", scene_settings_theme_picker),
             ("settings-theme-editor-de", scene_settings_theme_editor_de),
             ("add-source-open", scene_add_source_open),
             ("track-menu", scene_track_menu),
@@ -18066,6 +18175,45 @@ mod tests {
         );
     }
 
+    /// The colour picker: opening a token seeds the working HSV, the hue/sat/val
+    /// setters write a valid hex onto the draft, and the hue survives a greyscale
+    /// value (where hue is otherwise undefined).
+    #[test]
+    fn color_picker_sliders_update_the_token() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_new(&mut s, true);
+        theme_edit_token_start(&mut s, 3); // primary
+        assert!(s.theme_edit_hsv.is_some(), "picker seeds a working HSV");
+
+        // Set a pure red via the sliders.
+        theme_picker_set_hue(&mut s, 0.0);
+        theme_picker_set_sv(&mut s, 1.0, 1.0);
+        assert_eq!(
+            s.theme_editor.as_ref().unwrap().draft.colors.primary,
+            "#ff0000",
+            "sliders write hex onto the draft"
+        );
+        // The hex buffer mirrors the sliders so the field tracks them.
+        assert_eq!(s.theme_edit_buf.text, "#ff0000");
+
+        // Drop the value to black, then raise it: the hue (red) is preserved.
+        theme_picker_set_sv(&mut s, 1.0, 0.0);
+        assert_eq!(s.theme_edit_hsv.unwrap()[0], 0.0, "hue kept at black");
+        theme_picker_set_sv(&mut s, 1.0, 1.0);
+        assert_eq!(
+            s.theme_editor.as_ref().unwrap().draft.colors.primary,
+            "#ff0000",
+            "back to red, not reset to another hue"
+        );
+
+        // Typing a hex re-seeds the working HSV so the sliders follow it.
+        s.theme_edit_buf = rune::TextEdit::new("#00ff00");
+        theme_commit_hex(&mut s);
+        let [h, _, _] = s.theme_edit_hsv.unwrap();
+        assert!((h - 120.0).abs() < 1.0, "typed green re-seeds hue ~120");
+    }
+
     /// Edit opens the editor on the existing theme and keeps its id on save.
     #[test]
     fn theme_editor_edit_keeps_the_id() {
@@ -18135,10 +18283,11 @@ mod tests {
         );
     }
 
-    /// Every concrete theme card (built-in and custom) offers Edit + Export;
-    /// only customs offer Delete; System (a meta-selection) offers none.
+    /// A built-in theme card offers Duplicate + Export (it can't be edited in
+    /// place); a custom offers Edit + Export + Delete; System (a meta-selection)
+    /// offers none.
     #[test]
-    fn builtin_cards_offer_edit_and_export() {
+    fn builtin_cards_offer_duplicate_custom_offers_edit() {
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -18148,12 +18297,25 @@ mod tests {
             .push(crate::theme::test_spec("ocean", "Ocean", true));
         let mut rt = Runtime::new(st, view, (1100.0, 900.0), env);
         rt.frame(0.0);
-        assert!(rt.find("theme-edit-day").is_some(), "Day has Edit");
+        // Built-ins: Duplicate, not Edit (Edit never silently makes a copy).
+        assert!(rt.find("theme-duplicate-day").is_some(), "Day has Duplicate");
+        assert!(rt.find("theme-edit-day").is_none(), "Day has no in-place Edit");
         assert!(rt.find("theme-export-night").is_some(), "Night has Export");
-        assert!(rt.find("theme-edit-spruce").is_some(), "Spruce has Edit");
+        assert!(
+            rt.find("theme-duplicate-spruce").is_some(),
+            "Spruce has Duplicate"
+        );
+        // Custom: edits in place, no Duplicate action.
         assert!(rt.find("theme-edit-ocean").is_some(), "custom has Edit");
+        assert!(
+            rt.find("theme-duplicate-ocean").is_none(),
+            "custom is not Duplicated"
+        );
         assert!(rt.find("theme-delete-ocean").is_some(), "custom has Delete");
-        assert!(rt.find("theme-edit-system").is_none(), "System has no Edit");
+        assert!(
+            rt.find("theme-duplicate-system").is_none(),
+            "System has no Duplicate"
+        );
         assert!(
             rt.find("theme-delete-day").is_none(),
             "a built-in has no Delete"
@@ -20254,6 +20416,7 @@ mod tests {
         ("settings-audio-eq", scene_settings_audio_eq),
         ("settings-appearance", scene_settings_appearance),
         ("settings-theme-editor", scene_settings_theme_editor),
+        ("settings-theme-picker", scene_settings_theme_picker),
         ("settings-about", scene_settings_about),
         ("settings-lang-open", scene_settings_lang_open),
         ("add-source-open", scene_add_source_open),

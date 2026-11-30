@@ -121,20 +121,18 @@ fn mobile_back_button(width: f32, p: &Palette) -> El {
     back_cell("mobile-back", width, p).on_press(|s: &mut State| s.mobile_show_content = false)
 }
 
-/// The shared full-band-height back cell: `width` wide for a hitbox matching the
-/// trailing caption buttons, with the arrow LEFT-aligned (a small inset, not
-/// centered) so it sits tight to the band's leading edge rather than floating in
-/// the middle of a wide cell. Caller attaches the `on_press`.
+/// The shared full-band-height back cell: `width` wide with the arrow centered, so
+/// its hitbox and glyph position mirror the trailing caption buttons (the `X`). The
+/// band drops its left pad so the cell is flush at the leading edge. Caller attaches
+/// the `on_press`.
 fn back_cell(key: &'static str, width: f32, p: &Palette) -> El {
-    row()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(t!("common.back").to_string())
         .focusable(true)
         .w(width)
         .h_full()
-        .items_center()
-        .pl(space::SNUG)
+        .center()
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
@@ -191,7 +189,6 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
         s.route,
         crate::Route::Album | crate::Route::Artist | crate::Route::Genre | crate::Route::Playlist
     );
-    let has_back = mobile_content || (!mobile && on_detail);
     // Match the caption buttons' per-cell width (their shared `chrome.trailing` gutter
     // split three ways) so the back cell is the same size as `X`; where no gutter is
     // reserved (non-Windows), fall back to a comfortable cell.
@@ -232,10 +229,12 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
             p.bg
         })
         .items_center()
-        // No left pad when a back cell is present: it sits flush at the band's leading
-        // edge (mirroring the flush `X` at the trailing edge). Otherwise the content
-        // keeps its usual inset.
-        .pl(if has_back { space::NONE } else { space::MD })
+        // No left pad: a back cell (when present) sits flush at the band's leading
+        // edge, mirroring the flush `X` at the trailing edge, and the pad stays
+        // CONSTANT across routes so nothing shifts when the back appears/disappears
+        // (e.g. returning to the menu). The only other leading content is the empty
+        // draggable gap, which an inset would not visibly change anyway.
+        .pl(space::NONE)
         .window_drag()
         .child(content);
 

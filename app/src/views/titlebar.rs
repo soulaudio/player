@@ -106,14 +106,16 @@ pub(crate) fn remote_health_summary(sources: &[SourceStatus]) -> Option<RemoteSu
 /// The title-bar back arrow shown at the leading edge on a detail route (desktop).
 /// Returns to the previous view via [`crate::go_back`]; keyed `detail-back` and
 /// labelled, so the a11y sweep and screen readers find it on every detail page.
-fn detail_back_button(p: &Palette) -> El {
+/// A full-band-height cell `width` wide, flush at the band's leading edge, so its
+/// hitbox matches the trailing caption buttons (the `X`) and the mobile back cell.
+fn detail_back_button(width: f32, p: &Palette) -> El {
     el().key("detail-back")
         .role("button")
         .label(t!("common.back").to_string())
         .focusable(true)
-        .size(28.0, 28.0)
+        .w(width)
+        .h_full()
         .center()
-        .radius(radius::SM)
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
@@ -180,29 +182,30 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
         .h_full()
         .items_center()
         .gap(space::SM);
-    // Leading edge. On the mobile CONTENT screen the band carries ONLY the page's
-    // back arrow (no title), flush in the top-left corner with the same hitbox as
-    // the trailing caption buttons (see `mobile_back_button`); the strip drops its
-    // left pad for it below. On desktop a detail route gets a back arrow too (the
-    // page draws its own title); the band starts right of the sidebar there, so it
-    // lands at the top-left of the content area.
+    // Leading edge. A back cell appears on the mobile CONTENT screen (returns to the
+    // menu) and on a desktop DETAIL route (returns to the browse page). Either way it
+    // is a full-band-height cell flush at the band's leading edge with the SAME hitbox
+    // as the trailing caption buttons (the `X`): the strip drops its left pad for it
+    // below. On mobile it carries only the arrow (no page title). The desktop band
+    // starts right of the sidebar, so a desktop back lands at the content's top-left.
     let mobile_content = mobile && s.mobile_show_content;
     let on_detail = matches!(
         s.route,
         crate::Route::Album | crate::Route::Artist | crate::Route::Genre | crate::Route::Playlist
     );
+    let has_back = mobile_content || (!mobile && on_detail);
+    // Match the caption buttons' per-cell width (their shared `chrome.trailing` gutter
+    // split three ways) so the back cell is the same size as `X`; where no gutter is
+    // reserved (non-Windows), fall back to a comfortable cell.
+    let cap_cell = if chrome.trailing > 0.0 {
+        chrome.trailing / 3.0
+    } else {
+        HEIGHT + space::MD
+    };
     if mobile_content {
-        // Match the caption buttons' per-cell width (their shared `chrome.trailing`
-        // gutter, split three ways) so the back cell is the same size as `X`; where
-        // no gutter is reserved (non-Windows), fall back to a comfortable cell.
-        let cap_cell = if chrome.trailing > 0.0 {
-            chrome.trailing / 3.0
-        } else {
-            HEIGHT + space::MD
-        };
         content = content.child(mobile_back_button(cap_cell, p));
     } else if !mobile && on_detail {
-        content = content.child(detail_back_button(p));
+        content = content.child(detail_back_button(cap_cell, p));
     }
     if s.scan_progress.is_some() || remote_summary.is_some() {
         // A leading grow-spacer pushes the widgets to the trailing edge, just left
@@ -231,10 +234,10 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
             p.bg
         })
         .items_center()
-        // No left pad on the mobile content screen: the back cell sits flush in the
-        // top-left corner (mirroring the flush `X` at the top-right). Elsewhere the
-        // content keeps its usual inset.
-        .pl(if mobile_content { space::NONE } else { space::MD })
+        // No left pad when a back cell is present: it sits flush at the band's leading
+        // edge (mirroring the flush `X` at the trailing edge). Otherwise the content
+        // keeps its usual inset.
+        .pl(if has_back { space::NONE } else { space::MD })
         .window_drag()
         .child(content);
 

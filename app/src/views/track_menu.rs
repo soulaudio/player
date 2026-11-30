@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use rune::{Align, Cursor, El, Icon, PointerPress, Side, Tx, WheelEvent, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, Side, col, el, icon, row, text};
 use soul_player_host::{Command, TrackLocator};
 
 use crate::State;
@@ -221,33 +221,18 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         });
     }
 
-    // Universal light-dismiss: a transparent full-window catcher behind the panel. ANY
-    // press (left or right) or scroll anywhere outside the panel closes the menu, so it is
-    // never left hanging over the app (clicking the sidebar, empty space, another row, all
-    // dismiss it); Escape is handled by the app key handler. rune routes a press to a
-    // single target, so this catcher consumes the dismissing click, the standard context
-    // menu behavior. Mirrors `views::dropdown`.
+    // NO blocking scrim: a full-window catcher on top would swallow the next click, so a
+    // click could not reach (and act on) what is under it. Instead the click PROPAGATES and
+    // the menu closes from what the click lands on: a track row (left-click plays + closes,
+    // right-click opens that row's menu), the sidebar / nav (closes + navigates), a menu
+    // item, Escape, and, for a press on dead space that nothing else handles, the root-level
+    // catch `view` mounts only while a menu is open. The wrapper has no fill and no handler,
+    // so it is not a hit target and never blocks the content beneath it.
     let mut root = el()
         .key("track-menu-overlay")
         .absolute(0.0, 0.0)
         .w_full()
-        .h_full()
-        .child(
-            el().key("track-menu-backdrop")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(p.card.alpha(0.0))
-                .on_press(close_track_menu)
-                .on_secondary_press(|s: &mut State, _press: PointerPress, _tx: &mut Tx| {
-                    close_track_menu(s);
-                })
-                .on_wheel(|s: &mut State, _ev: WheelEvent, _tx| {
-                    close_track_menu(s);
-                    true
-                })
-                .role("group"),
-        );
+        .h_full();
     if let Some(point) = point {
         root = root.child(point);
     }

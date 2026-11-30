@@ -220,6 +220,9 @@ pub(crate) fn navigate_to(
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
     s.mobile_show_content = true;
+    // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
+    // open track context menu so it never lingers over the new page.
+    s.track_menu = None;
     s.genre_search = rune::TextEdit::new("");
     s.album_search = rune::TextEdit::new("");
     s.artist_search = rune::TextEdit::new("");
@@ -4025,11 +4028,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = uninstall_overlay(s, &p) {
         overlays.push(dialog);
     }
-    el().key("overlay-root")
-        .w_full()
-        .h_full()
-        .child(shell)
-        .children(overlays)
+    let mut root = el().key("overlay-root").w_full().h_full();
+    // While a track context menu is open, a press that nothing closer handles (dead space, a
+    // label, a plain container) dismisses it, so it closes universally without a blocking
+    // scrim. A press that DOES land on a handler (a row, the sidebar, a button) runs that
+    // handler, which closes the menu itself; the press reaches it because there is no scrim.
+    // Attached ONLY while open so it never re-routes presses (e.g. text selection) otherwise.
+    if s.track_menu.is_some() {
+        root = root
+            .on_press(views::track_menu::close_track_menu)
+            .on_secondary_press(|s: &mut State, _p: rune::PointerPress, _tx: &mut Tx| {
+                views::track_menu::close_track_menu(s)
+            })
+            // `on_press` would promote this to a nameless "button" in the a11y tree; it is
+            // just a dismiss catcher (keyboard users dismiss with Escape), so keep it a group.
+            .role("group");
+    }
+    root.child(shell).children(overlays)
 }
 
 /// The routed main content area, keyed `"content"`. On desktop it fills the
@@ -18312,35 +18327,89 @@ mod tests {
         );
     }
 
-    /// Universal light-dismiss: a LEFT-click anywhere outside the panel closes the menu (the
-    /// full-window backdrop catches it), so the menu is never left hanging over the app.
-    #[test]
-    fn the_track_menu_closes_on_left_click_away() {
-        let mut rt = track_menu_open(false);
-        assert!(rt.find("track-menu").is_some());
-        // Top-left corner is well outside the panel (anchored near 100,100).
-        rt.pointer_move(10.0, 10.0);
-        rt.pointer_down(10.0, 10.0);
-        rt.pointer_up(10.0, 10.0);
+    /// The Tracks page (recording host) with the menu open for the FIRST row, anchored far
+    /// right so the panel does not cover the rows on the left.
+    fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
+        let host = PlayerHandle::recording();
+        host.open_folder(&testdata_dir()).expect("scan testdata");
+        let s = State::new(host);
+        let (id1, id2) = (s.library[0].id, s.library[1].id);
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1400.0, 900.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
         rt.frame(0.0);
+        let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([id1, id2]);
+        rt.update(move |st: &mut State, _tx| {
+            views::track_menu::open_track_menu(
+                st,
+                views::track_menu::TrackMenu {
+                    id: id1,
+                    ids,
+                    start: 0,
+                    anchor: views::track_menu::MenuAnchor::At(1200.0, 500.0),
+                    remote: false,
+                    artist: None,
+                    album: None,
+                },
+            );
+        });
+        rt.frame(0.0);
+        (rt, id1, id2)
+    }
+
+    /// Click-through dismiss: left-clicking a track plays it AND closes the open menu in one
+    /// click (there is no blocking scrim, so the press reaches the row).
+    #[test]
+    fn left_click_a_track_plays_and_closes_the_open_menu() {
+        let (mut rt, _id1, id2) = tracks_with_menu_on_first_row();
+        click_key(&mut rt, &format!("track-{id2}"));
+        assert!(rt.state.track_menu.is_none(), "the menu closes");
         assert!(
-            rt.find("track-menu").is_none(),
-            "a left-click away dismisses the menu"
+            matches!(
+                rt.state.host.recorded_commands().last(),
+                Some(Command::PlayContext { .. })
+            ),
+            "and the clicked track plays"
         );
     }
 
-    /// A RIGHT-click away from the panel dismisses it too (not just a left-click).
+    /// Right-clicking another track switches the menu to it (closes the first, opens the
+    /// second) in one gesture.
     #[test]
-    fn the_track_menu_closes_on_right_click_away() {
-        let mut rt = track_menu_open(false);
+    fn right_click_another_track_switches_the_menu() {
+        let (mut rt, id1, id2) = tracks_with_menu_on_first_row();
+        assert_eq!(rt.state.track_menu.as_ref().map(|m| m.id), Some(id1));
+        let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.track_menu.as_ref().map(|m| m.id),
+            Some(id2),
+            "the menu moves to the right-clicked track"
+        );
+    }
+
+    /// A press on empty content (below the rows, where nothing else handles it) dismisses the
+    /// menu universally, via the root-level catch `view` mounts only while a menu is open.
+    #[test]
+    fn a_press_in_empty_content_closes_the_menu() {
+        let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();
         assert!(rt.find("track-menu").is_some());
-        rt.pointer_move(10.0, 10.0);
-        rt.secondary_down(10.0, 10.0);
-        rt.secondary_up(10.0, 10.0);
+        rt.pointer_move(700.0, 760.0);
+        rt.pointer_down(700.0, 760.0);
+        rt.pointer_up(700.0, 760.0);
         rt.frame(0.0);
         assert!(
             rt.find("track-menu").is_none(),
-            "a right-click away dismisses the menu"
+            "a press on empty content dismisses the menu"
         );
     }
 

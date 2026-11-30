@@ -3355,7 +3355,9 @@ fn eq_band_editor(unit: usize, s: &State, p: &Palette, mobile: bool) -> El {
     let can_add = n < soul_player_host::MAX_BANDS;
     let add = chip_btn(
         format!("eq-add-band-{unit}"),
-        "+ Add band".into(),
+        // Shorter label on a phone-width pane so the three-button toolbar fits one line
+        // under the "Bands (n)" heading instead of the last chip spilling the card edge.
+        if mobile { "+ Add" } else { "+ Add band" }.into(),
         if can_add {
             p.primary.alpha(0.16)
         } else {
@@ -3570,7 +3572,18 @@ fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile: bool) -> E
     } else {
         (format!("{:.0}", band.freq), "Hz")
     };
-    let freq = num_field(unit, i, NumField::Freq, freq_num, freq_unit, 40.0, s, p);
+    // Narrower number columns on a phone-width pane so freq + gain + Q fit the nested
+    // card on one line (the desktop widths spill the Q box past the card edge at 320px).
+    let freq = num_field(
+        unit,
+        i,
+        NumField::Freq,
+        freq_num,
+        freq_unit,
+        if mobile { 34.0 } else { 40.0 },
+        s,
+        p,
+    );
     // Gain: an editable box for shapes that use gain; a static dash (same column
     // metrics) for the cuts / notch that don't.
     let gain = if gains {
@@ -3580,7 +3593,7 @@ fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile: bool) -> E
             NumField::Gain,
             format!("{:+.1}", band.gain_db),
             "dB",
-            46.0,
+            if mobile { 40.0 } else { 46.0 },
             s,
             p,
         )
@@ -3617,7 +3630,7 @@ fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile: bool) -> E
             NumField::Q,
             format!("{:.2}", band.q),
             "",
-            44.0,
+            if mobile { 36.0 } else { 44.0 },
             s,
             p,
         ));
@@ -3669,7 +3682,8 @@ fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile: bool) -> E
                 row()
                     .w_full()
                     .center_y()
-                    .gap(space::SM)
+                    // Tight gap so the three number columns clear the nested card at 320px.
+                    .gap(space::XS)
                     .child(freq)
                     .child(gain)
                     .child(q),

@@ -18,11 +18,10 @@ pub(crate) enum MediaKey {
         seed: Option<u64>,
     },
     CustomCover(std::path::PathBuf),
-    /// A seed-only generated cover with no backing track. Test-only: production always
-    /// requests the generated fallback through `TrackEmbedded`/`Artist` (whose producer folds
-    /// the `host.art`-else-generated decision), so the only direct `Generated` requests are the
-    /// module tests that exercise the generated-cover decode path in isolation.
-    #[cfg(test)]
+    /// A seed-only generated cover with no backing track: the deterministic seed-art a page
+    /// whose subject has neither a track nor a stored cover falls back to (the Genre detail,
+    /// whose art is always derived from its name). Track-backed pages instead fold the
+    /// `host.art`-else-generated decision into `TrackEmbedded`/`Artist`.
     Generated(u64),
     Scan {
         source_uid: u64,

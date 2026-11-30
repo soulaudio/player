@@ -66,6 +66,7 @@ mod playlists;
 mod plural;
 mod report;
 mod scans;
+mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
 // The tray (Rune `Tray`) has Linux/Windows backends only; macOS uses `macos_menu`.
@@ -340,6 +341,9 @@ pub(crate) fn navigate_to(
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
     s.mobile_show_content = true;
+    // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
+    // open track context menu so it never lingers over the new page.
+    s.track_menu = None;
     s.genre_search = rune::TextEdit::new("");
     s.album_search = rune::TextEdit::new("");
     s.artist_search = rune::TextEdit::new("");
@@ -405,32 +409,6 @@ pub(crate) enum SettingsTab {
     About,
 }
 
-/// Light/dark preference: follow the OS, or force one. Persisted; the Appearance
-/// settings section sets it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum ThemePref {
-    System,
-    Light,
-    Dark,
-}
-
-impl ThemePref {
-    fn from_config(s: &str) -> Self {
-        match s {
-            "light" => ThemePref::Light,
-            "dark" => ThemePref::Dark,
-            _ => ThemePref::System,
-        }
-    }
-    fn as_config(self) -> &'static str {
-        match self {
-            ThemePref::System => "system",
-            ThemePref::Light => "light",
-            ThemePref::Dark => "dark",
-        }
-    }
-}
-
 /// The managed-library "Add music → organize" flow as an explicit phase machine,
 /// driven entirely by direct state transitions (the pure `organize_*` helpers
 /// below) so it is fully headless-testable. `State::organize` holds the current
@@ -482,6 +460,11 @@ type TrackIndexMap = std::rc::Rc<std::collections::HashMap<u32, usize>>;
 /// The virtualized Tracks list's memoized `(visible indices, play-context ids)`
 /// (see [`State::visible_tracks`]).
 type VisibleTracks = (std::rc::Rc<[usize]>, std::rc::Rc<[u32]>);
+
+/// The memoized `visible_genre_tracks` entry: its cache key (library fingerprint,
+/// genre name, lowercased query, active loudness sort) paired with the result (see
+/// [`State::visible_genre_tracks`]).
+type GenreTracksCache = Option<(u64, String, String, Option<LoudnessKey>, VisibleTracks)>;
 
 /// The Albums grid's memoized visible-index cache keyed by
 /// `(library fingerprint, lowercased query, genre filter)` (see
@@ -592,7 +575,7 @@ struct State {
     /// frame (and, with a search active, ran `track_matches` over every track in the
     /// genre each frame, ~most of the library for a genre like "Rock"). Recomputed
     /// only when the library, the open genre, or the query changes.
-    visible_genre_tracks_cache: std::cell::RefCell<Option<(u64, String, String, VisibleTracks)>>,
+    visible_genre_tracks_cache: std::cell::RefCell<GenreTracksCache>,
     /// The Albums grid's visible album indices, memoized by (library fingerprint,
     /// lowercased query, genre filter). The genre/search filter otherwise rebuilt
     /// its index Vec, allocating a lowercased `String` per album, EVERY frame over
@@ -671,6 +654,10 @@ struct State {
     /// global action, not a page-local widget) and is reset only by
     /// `open_add_to_playlist`(`_many`)/`close_add_to_playlist`.
     add_to_playlist_for: Vec<u32>,
+    /// The open track context menu (`views::track_menu`), or `None` when closed. A
+    /// window-root overlay like `add_to_playlist_for`, set by the row's ⋯ button and
+    /// right-click, cleared by a pick / outside press / Escape.
+    track_menu: Option<views::track_menu::TrackMenu>,
     /// The overlay's inline "New playlist..." field, bound the same way
     /// `playlist_new_buf` binds the Playlists page's own field.
     add_to_playlist_buf: rune::TextEdit,
@@ -790,8 +777,30 @@ struct State {
     /// Which Settings category the content pane shows (ephemeral; defaults to
     /// `Appearance`). Switched by the settings page's own category rail.
     settings_tab: SettingsTab,
-    /// Light/dark preference (persisted); `System` follows the OS.
-    theme_pref: ThemePref,
+    /// Selected theme (persisted): `system` | `day` | `night` | a custom id.
+    active_theme: String,
+    /// User-created themes, loaded from `<config>/soul-player/themes/*.json`.
+    custom_themes: Vec<theme::ThemeSpec>,
+    /// Feedback from the last theme import (errors or low-contrast warnings),
+    /// shown as a banner under the theme grid. Cleared on the next selection.
+    theme_feedback: Option<theme::ValidationResult>,
+    /// The custom theme id whose Delete is awaiting confirmation (its card shows
+    /// Confirm/Cancel instead of the normal actions).
+    theme_delete_confirm: Option<String>,
+    /// The open theme editor (New or Edit), if any.
+    theme_editor: Option<ThemeEditState>,
+    /// The editor's name input buffer.
+    theme_name_buf: rune::TextEdit,
+    /// The shared hex input buffer for whichever token row is being edited.
+    theme_edit_buf: rune::TextEdit,
+    /// Which token (0..13, in `theme::TOKEN_NAMES` order) has the colour picker
+    /// open. `None` when no picker is open.
+    theme_edit_token: Option<usize>,
+    /// The picker's working HSV `[hue 0..360, sat 0..1, val 0..1]` for the open
+    /// token. Kept alongside the hex so the hue survives a greyscale stop (where
+    /// hue is otherwise undefined) and the sliders don't snap. `None` when the
+    /// picker is closed; seeded from the token's hex when it opens.
+    theme_edit_hsv: Option<[f32; 3]>,
     /// Which date an album's "year" is read from (persisted): the original
     /// first-release date, or this particular release's own date. Consumed by
     /// the library/discography display and sort.
@@ -1031,6 +1040,13 @@ struct State {
     /// The `(unit, band)` whose handle is selected/focused (shows its per-band curve
     /// + a readout). `None` when nothing is selected.
     eq_selected: Option<(usize, usize)>,
+    /// Which DSP unit's card is "active" (armed): the unit index, or `None`. A card is
+    /// armed by clicking into it and disarmed by clicking outside (or its pencil
+    /// toggle). Only an armed card's node / number-box WHEEL gestures adjust values;
+    /// over an unarmed card the wheel falls through to the page scroll, so scrolling
+    /// past the EQ never changes a value by accident. Shifted/cleared alongside the
+    /// other `dsp_*` indices when units are removed or reordered.
+    dsp_active: Option<usize>,
     /// In-flight Ableton-style number-box drag in the band table: `(unit, band,
     /// which number, the value at the press)`, so the vertical drag applies
     /// absolutely from the press point. `None` when not dragging a number.
@@ -1059,6 +1075,15 @@ struct State {
     /// Whether Shift is held (tracked via `Key::Modifier`), so a number drag can
     /// fine-tune, the `Drag` event carries no modifiers, unlike the wheel's.
     shift_held: bool,
+    /// The live, rebindable keyboard-shortcut table (defaults + the user's overrides).
+    /// `handle_key` dispatches through it and Settings → Keyboard edits it.
+    shortcuts: shortcuts::Shortcuts,
+    /// The action whose Settings → Keyboard row is "listening" for a new chord, or `None`.
+    /// While set, the next real key press is captured as that action's binding.
+    kbd_capturing: Option<shortcuts::ShortcutAction>,
+    /// The last rejected rebind, `(the action being bound, the action that already owns the
+    /// key)`, so the pane can note the clash. Cleared on the next successful bind or capture.
+    kbd_conflict: Option<(shortcuts::ShortcutAction, shortcuts::ShortcutAction)>,
     /// The latest spectrum-analyzer columns (smoothed dBFS, 20 Hz…20 kHz log) the
     /// EQ graph draws behind the curve. Empty when not playing / tab hidden. Pulled
     /// from the host by `spectrum_poll` at frame rate.
@@ -1267,6 +1292,7 @@ impl State {
             playlist_rename_buf: rune::TextEdit::new(""),
             playlist_delete_confirm: None,
             add_to_playlist_for: Vec::new(),
+            track_menu: None,
             add_to_playlist_buf: rune::TextEdit::new(""),
             add_to_playlist_search: rune::TextEdit::new(""),
             artwork_crop: None,
@@ -1303,9 +1329,15 @@ impl State {
             artist_search: rune::TextEdit::new(""),
             artist_top_expanded: false,
             settings_tab: SettingsTab::Appearance,
-            theme_pref: config::load_theme_pref()
-                .map(|s| ThemePref::from_config(&s))
-                .unwrap_or(ThemePref::System),
+            active_theme: config::load_active_theme(),
+            custom_themes: config::load_custom_themes(),
+            theme_feedback: None,
+            theme_delete_confirm: None,
+            theme_editor: None,
+            theme_name_buf: rune::TextEdit::new(""),
+            theme_edit_buf: rune::TextEdit::new(""),
+            theme_edit_token: None,
+            theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
             sort_axis: BrowseAxis::ArtistAlbumTrack,
@@ -1362,6 +1394,7 @@ impl State {
             playlist_drag: None,
             eq_drag: None,
             eq_selected: None,
+            dsp_active: None,
             eq_num_drag: None,
             eq_edit: None,
             eq_edit_buf: rune::TextEdit::new(""),
@@ -1372,6 +1405,9 @@ impl State {
             profile_rename_buf: rune::TextEdit::new(""),
             eq_wheel_accum: 0.0,
             shift_held: false,
+            shortcuts: shortcuts::Shortcuts::from_overrides(&config::load_keybinds()),
+            kbd_capturing: None,
+            kbd_conflict: None,
             spectrum: Vec::new(),
             spectrum_seq: 0,
             managed_dest,
@@ -1741,10 +1777,12 @@ impl State {
     /// lowercased, matching `track_matches`'s contract.
     pub(crate) fn visible_genre_tracks(&self, genre: &str, ids: &[u32], q: &str) -> VisibleTracks {
         let fp = self.library_fingerprint();
-        if let Some((cfp, cg, cq, vt)) = self.visible_genre_tracks_cache.borrow().as_ref()
+        let sort = self.loudness_sort;
+        if let Some((cfp, cg, cq, cs, vt)) = self.visible_genre_tracks_cache.borrow().as_ref()
             && *cfp == fp
             && cg == genre
             && cq == q
+            && *cs == sort
         {
             return vt.clone();
         }
@@ -1766,9 +1804,31 @@ impl State {
                 kept.push(id);
             }
         }
+        // Honor the shared Tracks loudness sort so toggling DR / Loudness reorders the
+        // genre list exactly as it does the Tracks page. The base order (no loudness
+        // sort) is the grouping's library order, which already follows `sort_axis`.
+        // Stable, highest-value-first, un-analyzed last, mirroring `sort_by_loudness`.
+        if let Some(key) = sort {
+            use std::cmp::Ordering;
+            let lib = &self.library;
+            let mut order: Vec<usize> = (0..idxs.len()).collect();
+            order.sort_by(|&a, &b| {
+                match (
+                    loudness_metric(&lib[idxs[a]], key),
+                    loudness_metric(&lib[idxs[b]], key),
+                ) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+            });
+            idxs = order.iter().map(|&i| idxs[i]).collect();
+            kept = order.iter().map(|&i| kept[i]).collect();
+        }
         let vt: VisibleTracks = (idxs.into(), kept.into());
         *self.visible_genre_tracks_cache.borrow_mut() =
-            Some((fp, genre.to_string(), q.to_string(), vt.clone()));
+            Some((fp, genre.to_string(), q.to_string(), sort, vt.clone()));
         vt
     }
 
@@ -2578,19 +2638,318 @@ pub(crate) fn startup_scan_failed(s: &mut State, e: anyhow::Error) {
     }
 }
 
-/// Resolve the effective dark/light mode from the user's preference.
-pub(crate) fn is_dark(pref: ThemePref, system_dark: bool) -> bool {
-    match pref {
-        ThemePref::System => system_dark,
-        ThemePref::Light => false,
-        ThemePref::Dark => true,
+/// The palette for the currently selected theme.
+pub(crate) fn current_palette(s: &State, system_dark: bool) -> theme::Palette {
+    // Always the active theme, so the app chrome (and the editor modal, which
+    // renders inside it) stays on one consistent theme. The theme being edited
+    // is previewed in the editor's own preview pane + colour picker, not by
+    // recolouring everything behind the modal (which read as "wrong theme" when
+    // editing a theme other than the active one). On save the new theme becomes
+    // active and applies everywhere at once.
+    theme::resolve_palette(&s.active_theme, &s.custom_themes, system_dark)
+}
+
+/// Set + persist the selected theme (used by the Appearance theme picker).
+pub(crate) fn set_active_theme(s: &mut State, id: String) {
+    s.active_theme = id.clone();
+    s.theme_feedback = None;
+    config::save_active_theme(&id);
+}
+
+/// Parse + validate + add/replace a custom theme from JSON text, then select it.
+/// Returns the validation result (errors or warnings) for the UI banner. On a
+/// hard error nothing is added. The pure core, so it is unit-testable without a
+/// file dialog.
+pub(crate) fn import_theme_json(s: &mut State, json: &str) -> theme::ValidationResult {
+    let spec: theme::ThemeSpec = match serde_json::from_str(json) {
+        Ok(spec) => spec,
+        Err(_) => {
+            return theme::ValidationResult {
+                errors: vec![theme::ThemeIssue::NotJson],
+                warnings: Vec::new(),
+            };
+        }
+    };
+    let result = theme::validate_spec(&spec);
+    if !result.errors.is_empty() {
+        return result;
+    }
+    let _ = config::save_custom_theme(&spec);
+    s.custom_themes.retain(|t| t.id != spec.id);
+    s.custom_themes.push(spec.clone());
+    s.custom_themes.sort_by_key(|t| t.name.to_lowercase());
+    set_active_theme(s, spec.id);
+    result
+}
+
+/// Import a theme from a file the user picked, surfacing the outcome as the
+/// theme banner.
+pub(crate) fn import_theme_file(s: &mut State, path: &std::path::Path) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let result = import_theme_json(s, &text);
+            s.theme_feedback = Some(result);
+        }
+        Err(_) => {
+            s.theme_feedback = Some(theme::ValidationResult {
+                errors: vec![theme::ThemeIssue::Unreadable],
+                warnings: Vec::new(),
+            });
+        }
     }
 }
 
-/// Set + persist the theme preference (used by the Appearance settings buttons).
-pub(crate) fn set_theme_pref(s: &mut State, pref: ThemePref) {
-    s.theme_pref = pref;
-    config::save_theme_pref(pref.as_config());
+/// Write a custom theme to the path the user chose (pretty-printed JSON).
+pub(crate) fn export_theme_file(spec: &theme::ThemeSpec, path: &std::path::Path) {
+    if let Ok(json) = serde_json::to_string_pretty(spec) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Arm the in-card delete confirmation for a custom theme.
+pub(crate) fn ask_delete_theme(s: &mut State, id: String) {
+    s.theme_delete_confirm = Some(id);
+}
+
+/// Dismiss the delete confirmation without deleting.
+pub(crate) fn cancel_delete_theme(s: &mut State) {
+    s.theme_delete_confirm = None;
+}
+
+/// Delete a custom theme: remove its file and its entry, and if it was active,
+/// fall back to following the system theme.
+pub(crate) fn delete_custom_theme(s: &mut State, id: &str) {
+    config::delete_custom_theme(id);
+    s.custom_themes.retain(|t| t.id != id);
+    s.theme_delete_confirm = None;
+    if s.active_theme == id {
+        set_active_theme(s, "system".to_string());
+    }
+}
+
+/// The in-progress theme the editor modal is building.
+pub(crate) struct ThemeEditState {
+    pub draft: theme::ThemeSpec,
+    /// `Some(old_id)` when editing an existing custom theme (its id is kept).
+    pub editing_existing: Option<String>,
+}
+
+/// Open the editor on a new theme, seeded from the current theme's colours.
+pub(crate) fn open_theme_editor_new(s: &mut State, system_dark: bool) {
+    let mut draft = theme::resolve_spec(&s.active_theme, &s.custom_themes, system_dark);
+    draft.author = None;
+    draft.id = String::new(); // assigned (slugified) on save
+    draft.name = t!("settings.themeNewName").to_string();
+    s.theme_name_buf = rune::TextEdit::new(&draft.name);
+    s.theme_editor = Some(ThemeEditState {
+        draft,
+        editing_existing: None,
+    });
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+}
+
+/// Fork a theme (built-in or custom) into a new, editable custom theme seeded
+/// from its colours. This is how a built-in is "edited": you cannot change the
+/// built-in itself, so Edit on it opens a copy.
+pub(crate) fn open_theme_editor_fork(s: &mut State, source_id: &str, system_dark: bool) {
+    s.theme_delete_confirm = None;
+    let mut draft = theme::resolve_spec(source_id, &s.custom_themes, system_dark);
+    let base = draft.name.clone();
+    draft.author = None;
+    draft.id = String::new();
+    draft.name = t!("settings.themeCopyName", name => base).to_string();
+    s.theme_name_buf = rune::TextEdit::new(&draft.name);
+    s.theme_editor = Some(ThemeEditState {
+        draft,
+        editing_existing: None,
+    });
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+}
+
+/// Open the editor on an existing custom theme.
+pub(crate) fn open_theme_editor_edit(s: &mut State, id: &str) {
+    s.theme_delete_confirm = None;
+    let Some(spec) = s.custom_themes.iter().find(|t| t.id == id).cloned() else {
+        return;
+    };
+    s.theme_name_buf = rune::TextEdit::new(&spec.name);
+    s.theme_editor = Some(ThemeEditState {
+        draft: spec,
+        editing_existing: Some(id.to_string()),
+    });
+    s.theme_edit_token = None;
+    s.theme_feedback = None;
+}
+
+/// Open the colour picker on token `i`: seed the hex buffer and the working HSV
+/// from its current value. Commits (and closes) any token already open first, so
+/// clicking a second swatch moves the picker there.
+pub(crate) fn theme_edit_token_start(s: &mut State, i: usize) {
+    commit_theme_token(s);
+    let Some(ed) = s.theme_editor.as_ref() else {
+        return;
+    };
+    let hex = ed.draft.colors.get(i).to_string();
+    s.theme_edit_buf = rune::TextEdit::new(&hex);
+    s.theme_edit_buf.anchor = 0; // select-all so typing replaces
+    s.theme_edit_hsv = Some(theme::hex_to_hsv(&hex).unwrap_or([0.0, 0.0, 0.0]));
+    s.theme_edit_token = Some(i);
+}
+
+/// Normalize the hex buffer (prepend a missing `#`) and write it into the open
+/// token, without closing the picker. The raw text is kept even if it is not
+/// valid hex, so the editor can still flag it.
+fn write_open_token_hex(s: &mut State) {
+    let Some(i) = s.theme_edit_token else {
+        return;
+    };
+    let mut v = s.theme_edit_buf.text.trim().to_string();
+    if !v.is_empty() && !v.starts_with('#') {
+        v = format!("#{v}");
+    }
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.draft.colors.set(i, v);
+    }
+}
+
+/// Commit the hex the user typed and re-seed the working HSV from it, so the
+/// saturation/value field and hue bar follow a pasted or typed colour. Keeps the
+/// picker open (unlike [`commit_theme_token`]).
+pub(crate) fn theme_commit_hex(s: &mut State) {
+    write_open_token_hex(s);
+    if let Some(i) = s.theme_edit_token
+        && let Some(ed) = s.theme_editor.as_ref()
+        && let Some(hsv) = theme::hex_to_hsv(ed.draft.colors.get(i))
+    {
+        s.theme_edit_hsv = Some(hsv);
+    }
+}
+
+/// Write `hsv` to the open token: store it as the working HSV, derive the hex,
+/// set it on the draft, and mirror it into the hex buffer so the field updates
+/// as the sliders move.
+fn apply_picker_hsv(s: &mut State, hsv: [f32; 3]) {
+    let Some(i) = s.theme_edit_token else {
+        return;
+    };
+    s.theme_edit_hsv = Some(hsv);
+    let hex = theme::hsv_to_hex(hsv);
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.draft.colors.set(i, hex.clone());
+    }
+    s.theme_edit_buf = rune::TextEdit::new(&hex);
+}
+
+/// The picker's current working HSV (live value, else derived from the open
+/// token's hex, else black).
+fn picker_hsv(s: &State) -> [f32; 3] {
+    s.theme_edit_hsv
+        .or_else(|| {
+            let i = s.theme_edit_token?;
+            let ed = s.theme_editor.as_ref()?;
+            theme::hex_to_hsv(ed.draft.colors.get(i))
+        })
+        .unwrap_or([0.0, 0.0, 0.0])
+}
+
+/// Picker: set the saturation + value (the 2D field) while keeping the hue.
+pub(crate) fn theme_picker_set_sv(s: &mut State, sat: f32, val: f32) {
+    let [h, _, _] = picker_hsv(s);
+    apply_picker_hsv(s, [h, sat.clamp(0.0, 1.0), val.clamp(0.0, 1.0)]);
+}
+
+/// Picker: set the hue (the rainbow bar) while keeping saturation + value.
+pub(crate) fn theme_picker_set_hue(s: &mut State, hue: f32) {
+    let [_, sat, val] = picker_hsv(s);
+    apply_picker_hsv(s, [hue.rem_euclid(360.0), sat, val]);
+}
+
+/// Close the colour picker, committing the open token's value.
+pub(crate) fn close_theme_picker(s: &mut State) {
+    commit_theme_token(s);
+}
+
+/// Commit the open token edit into the draft and close the picker (normalizing a
+/// missing `#`). Keeps the raw text even if it is not valid hex, so the editor
+/// can flag it.
+pub(crate) fn commit_theme_token(s: &mut State) {
+    if s.theme_edit_token.is_none() {
+        return;
+    }
+    write_open_token_hex(s);
+    s.theme_edit_token = None;
+    s.theme_edit_hsv = None;
+}
+
+/// Toggle the draft's dark flag (affects the preview background and grouping).
+pub(crate) fn theme_editor_toggle_dark(s: &mut State) {
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.draft.dark = !ed.draft.dark;
+    }
+}
+
+/// The draft as it currently stands (name from the live buffer, id resolved),
+/// for validation and the live preview. Does not mutate state.
+pub(crate) fn theme_editor_draft(s: &State) -> Option<theme::ThemeSpec> {
+    let ed = s.theme_editor.as_ref()?;
+    let mut draft = ed.draft.clone();
+    let name = s.theme_name_buf.text.trim();
+    if !name.is_empty() {
+        draft.name = name.to_string();
+    }
+    draft.id = match &ed.editing_existing {
+        Some(old) => old.clone(),
+        None => theme::slug(&draft.name),
+    };
+    Some(draft)
+}
+
+/// True when a NEW theme's name would clash with an existing custom theme (its
+/// slugged id is already taken). Editing keeps its own id, so it never clashes.
+/// Built-in-name clashes are reported separately by `validate_spec` (reserved id).
+pub(crate) fn theme_name_collides(s: &State, draft: &theme::ThemeSpec) -> bool {
+    let Some(ed) = s.theme_editor.as_ref() else {
+        return false;
+    };
+    ed.editing_existing.is_none() && s.custom_themes.iter().any(|t| t.id == draft.id)
+}
+
+/// Save the editor's draft. On a duplicate name or a validation error (bad hex or
+/// a failing critical contrast pair) the editor stays open and the problem shows;
+/// otherwise the theme is written, added/updated, selected, and the editor closes.
+pub(crate) fn save_theme_editor(s: &mut State) {
+    commit_theme_token(s);
+    let Some(draft) = theme_editor_draft(s) else {
+        return;
+    };
+    // A duplicate name is reported by the editor's own live check (localized);
+    // refuse the save so the button can't bypass it.
+    if theme_name_collides(s, &draft) {
+        return;
+    }
+    let result = theme::validate_spec(&draft);
+    if !result.errors.is_empty() {
+        s.theme_feedback = Some(result);
+        return;
+    }
+    let _ = config::save_custom_theme(&draft);
+    s.custom_themes.retain(|t| t.id != draft.id);
+    s.custom_themes.push(draft.clone());
+    s.custom_themes.sort_by_key(|t| t.name.to_lowercase());
+    s.theme_editor = None;
+    s.theme_edit_token = None;
+    s.theme_edit_hsv = None;
+    s.theme_feedback = None;
+    set_active_theme(s, draft.id);
+}
+
+/// Close the editor without saving.
+pub(crate) fn close_theme_editor(s: &mut State) {
+    s.theme_editor = None;
+    s.theme_edit_token = None;
+    s.theme_edit_hsv = None;
 }
 
 /// Set + persist the album-year source (used by the Appearance settings buttons).
@@ -3325,6 +3684,27 @@ fn clear_eq_editor(s: &mut State) {
     s.eq_selected = None;
     s.eq_drag = None;
     s.dsp_rename = None;
+    // Disarm the card too: unit indices shift on add/remove/reorder/profile-switch (the
+    // callers of this), so a stale armed index would point at the wrong card.
+    s.dsp_active = None;
+}
+
+/// Arm DSP unit `i`'s card (clicking into it), so its node / number-box wheel gestures
+/// adjust values; clears any armed card first so only one is ever active.
+pub(crate) fn arm_dsp_card(s: &mut State, i: usize) {
+    s.dsp_active = Some(i);
+}
+
+/// Disarm whatever card is armed (clicking outside, or the pencil toggle), so wheel
+/// gestures over the EQ fall through to the page scroll again.
+pub(crate) fn disarm_dsp_card(s: &mut State) {
+    s.dsp_active = None;
+}
+
+/// Whether unit `i`'s card is armed, so its node / number-box wheel gestures adjust
+/// values instead of scrolling the page.
+pub(crate) fn dsp_card_armed(s: &State, i: usize) -> bool {
+    s.dsp_active == Some(i)
 }
 
 /// Toggle whether unit `i`'s card is expanded (its body shown).
@@ -4644,7 +5024,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // request issued before the app handle was wired (`pump` is interior-mutable, so `&State`
     // suffices and there is no per-frame tag read or disk I/O when the mailbox is empty).
     s.media.pump();
-    let p = theme::palette(is_dark(s.theme_pref, cx.system_dark()));
+    let p = current_palette(s, cx.system_dark());
     let scale = cx.env().scale;
     // Keyboard focus ring in the theme's own colour (the old app's
     // `focus-visible:ring-1 ring-ring`, where `ring` == `primary`), in place of
@@ -4659,7 +5039,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|size| size[0])
         .filter(|w| *w > 0.0)
         .unwrap_or(1100.0);
-    let mobile = window_w < views::sidebar::MOBILE_BREAKPOINT;
+    // The app-wide responsive handle for this frame, derived once from the
+    // committed root width. Consumers read `vp.is_mobile()` instead of comparing
+    // against a breakpoint literal (enforced by the arch test). `mobile` stays a
+    // local alias because several sites below (the shell branch, the title bar)
+    // already read a bool.
+    let vp = ui::Viewport::from_width(window_w);
+    let mobile = vp.is_mobile();
 
     // The window shell. `app-root` keeps the key `window_w`/mobile detection
     // measure (a row or col reports its laid-out width identically).
@@ -4667,14 +5053,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Mobile single-pane (the old app's `isMobile`): the title-bar band spans
         // the top, the mobile layout (menu home, or content with a back bar) below.
         let body = if s.mobile_show_content {
+            // The back arrow + page title now live IN the title-bar band (see
+            // `titlebar::bar`), so the content pane fills the body directly, no
+            // separate top bar.
             col()
                 .key("shell")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(p.bg)
-                .child(views::sidebar::mobile_top_bar(mobile_title(s), &p))
-                .child(content_pane(s, &p, cx, scale))
+                .child(content_pane(s, &p, cx, scale, vp))
         } else {
             col()
                 .key("shell")
@@ -4682,7 +5070,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(p.bg)
-                .child(views::sidebar::sidebar(s, &p, cx, scale, true, 0.0))
+                .child(views::sidebar::sidebar(
+                    s,
+                    &p,
+                    cx,
+                    scale,
+                    views::sidebar::SidebarMode::Menu,
+                    0.0,
+                ))
         };
         col()
             .key("app-root")
@@ -4708,7 +5103,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 // swap. The handle itself renders the visible rail.
                 col().key("sidebar-slot").w(0.0).h_full()
             } else {
-                views::sidebar::sidebar(s, &p, cx, scale, false, sidebar_top)
+                views::sidebar::sidebar(
+                    s,
+                    &p,
+                    cx,
+                    scale,
+                    views::sidebar::SidebarMode::Rail,
+                    sidebar_top,
+                )
             })
             .child(views::sidebar::resize_handle(s.sidebar_collapsed, &p))
             .child(
@@ -4716,8 +5118,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("shell")
                     .grow(1.0)
                     .min_h(0.0)
+                    // Let the shell shrink below its content's min-content width. Without
+                    // this a wide browse grid's min-content latches the shell (and so the
+                    // whole app) wider than the window on resize-DOWN, the content, and
+                    // the title band with it, overflow past the right edge and shove the
+                    // `_ [] X` controls off-screen. Pairs with `min_w(0)` on `content` and
+                    // each browse page so the grid reflows instead of overflowing.
+                    .min_w(0.0)
                     .child(views::titlebar::bar(s, &p, cx, mobile))
-                    .child(content_pane(s, &p, cx, scale)),
+                    .child(content_pane(s, &p, cx, scale, vp)),
             )
     };
 
@@ -4737,6 +5146,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
     overlays.extend(views::scans::overlay(s, &p, scale));
+    overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
     overlays.extend(views::playlists::new_playlist_overlay(s, &p));
     // The crash-report modal draws over everything, on any route, last, so it
@@ -4752,11 +5162,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = uninstall_overlay(s, &p) {
         overlays.push(dialog);
     }
-    el().key("overlay-root")
-        .w_full()
-        .h_full()
-        .child(shell)
-        .children(overlays)
+    let mut root = el().key("overlay-root").w_full().h_full();
+    // While a track context menu is open, a press that nothing closer handles (dead space, a
+    // label, a plain container) dismisses it, so it closes universally without a blocking
+    // scrim. A press that DOES land on a handler (a row, the sidebar, a button) runs that
+    // handler, which closes the menu itself; the press reaches it because there is no scrim.
+    // Attached ONLY while open so it never re-routes presses (e.g. text selection) otherwise.
+    if s.track_menu.is_some() {
+        root = root
+            .on_press(views::track_menu::close_track_menu)
+            .on_secondary_press(|s: &mut State, _p: rune::PointerPress, _tx: &mut Tx| {
+                views::track_menu::close_track_menu(s)
+            })
+            // `on_press` would promote this to a nameless "button" in the a11y tree; it is
+            // just a dismiss catcher (keyboard users dismiss with Escape), so keep it a group.
+            .role("group");
+    }
+    root.child(shell).children(overlays)
 }
 
 /// The routed main content area, keyed `"content"`. On desktop it fills the
@@ -4811,7 +5233,18 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
     )
 }
 
-fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -> El {
+fn content_pane(
+    s: &State,
+    p: &theme::Palette,
+    cx: &mut Cx<State>,
+    scale: f32,
+    vp: ui::Viewport,
+) -> El {
+    // `vp` is the WINDOW viewport (derived in `view`): mobile means the shell is
+    // single-pane. Settings keys its rail-vs-tab-strip switch on it so a desktop
+    // window keeps the rail even when its content pane is moderately narrow. Detail
+    // pages fold on their own pane width (`detail_row_width`), like the Tracks list.
+    //
     // Cache the content pane's laid-out width so a render-only section off the `cx`
     // path (the album Scans grid, via `State::content_pane_w`) can size its responsive
     // flow. Read before building the page so the album detail sees this frame's value;
@@ -4824,14 +5257,14 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
         Route::Albums => views::albums::albums_page(s, p, cx, scale).grow(1.0),
-        Route::Album => views::albums::album_detail(s, p, scale).grow(1.0),
+        Route::Album => views::albums::album_detail(s, p, cx, scale).grow(1.0),
         Route::Artists => views::artists::artists_page(s, p, cx, scale).grow(1.0),
         Route::Artist => views::artists::artist_detail(s, p, cx, scale).grow(1.0),
         Route::Genres => views::genres::genres_page(s, p, cx).grow(1.0),
-        Route::Genre => views::genres::genre_detail(s, p, scale).grow(1.0),
+        Route::Genre => views::genres::genre_detail(s, p, cx, scale).grow(1.0),
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
-        Route::Playlist => views::playlist_detail::page(s, p, scale).grow(1.0),
-        Route::Settings => views::settings::settings_page(s, p, cx).grow(1.0),
+        Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
+        Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
     // scale it back up to fill the pane. Because the page, and its responsive grid,
@@ -4847,11 +5280,16 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
             .key("content-zoom")
             .w(pane_w / s.ui_zoom)
             .h(pane_h / s.ui_zoom)
+            // Hold the zoom frame to its measured width; a browse grid's min-content must
+            // not expand it past the pane (see `shell`'s note), or the page overflows.
+            .min_w(0.0)
             .scale(s.ui_zoom)
             .origin(0.0, 0.0)
             .child(page)
     };
-    let mut content = col().key("content").grow(1.0).min_h(0.0);
+    // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
+    // min-content can't hold it open when the window shrinks (reflow, don't overflow).
+    let mut content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
     // A standing "couldn't play that track" banner sits above whatever page is showing, so the
     // reason a play attempt produced silence is visible everywhere, not buried in one page.
     if let Some(banner) = playback_notice_banner(s, p) {
@@ -4922,7 +5360,8 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let mut card = col()
         .key("move-dialog")
-        .w(400.0)
+        .w_full()
+        .max_w(400.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4964,6 +5403,7 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.move_offer = None)),
     )
@@ -4992,7 +5432,8 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let card = col()
         .key("rosetta-dialog")
-        .w(400.0)
+        .w_full()
+        .max_w(400.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -5029,6 +5470,7 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.rosetta_offer = false)),
     )
@@ -5070,7 +5512,8 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let mut card = col()
         .key("uninstall-dialog")
-        .w(420.0)
+        .w_full()
+        .max_w(420.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -5130,6 +5573,7 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.uninstall_confirm = false)),
     )
@@ -5164,6 +5608,9 @@ fn crash_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            // Keep a margin so the card never touches the window edges on a phone-width
+            // window; `center()` then centers the max_w-capped dialog within it.
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(crash_dialog(p).modal(true, dismiss_crash)),
     )
@@ -5176,7 +5623,10 @@ fn crash_dialog(p: &theme::Palette) -> El {
     use crate::ui::{radius, space};
     col()
         .key("crash-dialog")
-        .w(380.0)
+        // Caps at 380 on a roomy window but shrinks to the available width on a phone, so
+        // the card never overflows a 320px window.
+        .w_full()
+        .max_w(380.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -5225,37 +5675,6 @@ fn crash_dialog(p: &theme::Palette) -> El {
                         }),
                 ),
         )
-}
-
-/// The current page's title, shown in the mobile back bar.
-fn mobile_title(s: &State) -> String {
-    match s.route {
-        Route::Home => t!("nav.home").to_string(),
-        Route::Library => t!("nav.tracks").to_string(),
-        Route::Albums => t!("nav.albums").to_string(),
-        Route::Album => s
-            .open_album
-            .as_ref()
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| t!("nav.albums").to_string()),
-        Route::Artists => t!("nav.artists").to_string(),
-        Route::Artist => s
-            .open_artist
-            .clone()
-            .unwrap_or_else(|| t!("nav.artists").to_string()),
-        Route::Genres => t!("nav.genres").to_string(),
-        Route::Genre => s
-            .open_genre
-            .clone()
-            .unwrap_or_else(|| t!("nav.genres").to_string()),
-        Route::Playlists => t!("nav.playlists").to_string(),
-        Route::Playlist => s
-            .open_playlist
-            .and_then(|id| s.playlists.get(id))
-            .map(|pl| pl.name.clone())
-            .unwrap_or_else(|| t!("nav.playlists").to_string()),
-        Route::Settings => t!("settings.title").to_string(),
-    }
 }
 
 /// Show or hide a primary nav item (Settings → Navigation), persisting the
@@ -5650,6 +6069,40 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.key_repeat() {
         return false;
     }
+    // Rebinding: while a Settings → Keyboard row is "listening", capture the next real
+    // chord as that action's new binding (Escape cancels, a taken chord is refused with a
+    // note), and consume the event either way so it never also fires the old binding.
+    if let Some(action) = s.kbd_capturing {
+        // Only honour capture with the Keyboard pane actually open; if the user navigated
+        // away with a row still armed, drop it so the next keypress isn't swallowed.
+        let on_pane = s.route == Route::Settings && s.settings_tab == SettingsTab::Keyboard;
+        if !on_pane {
+            s.kbd_capturing = None;
+        } else {
+            if matches!(ev.key, Key::Escape) {
+                s.kbd_capturing = None;
+            } else if let Some(chord) = shortcuts::event_to_chord(ev) {
+                match s
+                    .shortcuts
+                    .conflict(&chord, action, rune::KeyPlatform::current())
+                {
+                    Some(other) => {
+                        // Keep the old binding; tell the pane which action owns the key.
+                        s.kbd_conflict = Some((action, other));
+                        s.kbd_capturing = None;
+                    }
+                    None => {
+                        s.shortcuts.set(action, chord);
+                        s.kbd_capturing = None;
+                        s.kbd_conflict = None;
+                        config::save_keybinds(&s.shortcuts.overrides());
+                    }
+                }
+            }
+            // A bare modifier (not yet a full chord) keeps listening; all consumed.
+            return true;
+        }
+    }
     // An open dropdown is light-dismiss (no modal): Escape closes it. Its backdrop
     // handles the outside-press + scroll dismissals.
     if s.open_dropdown.is_some() && matches!(ev.key, Key::Escape) {
@@ -5667,35 +6120,50 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if viewer_key(s, &ev.key, ev.mods.ctrl) {
         return true;
     }
-    // The Tracks filter is a focused text input now (`library_search`), which
-    // handles its own typing/Backspace/Escape when focused; a focused field
-    // consumes keys before this handler, so no search-mode branch is needed here.
+    // The track context menu is light-dismiss too: Escape closes it (its backdrop handles
+    // the outside-press + scroll dismissals).
+    if s.track_menu.is_some() && matches!(ev.key, Key::Escape) {
+        views::track_menu::close_track_menu(s);
+        return true;
+    }
+    // Focus the Tracks filter with "/" (a focused field then consumes keys itself); not a
+    // rebindable transport action, and route-specific, so it stays a dedicated branch.
+    if let Key::Text(t) = &ev.key
+        && t == "/"
+        && matches!(s.route, Route::Library)
+    {
+        s.library_search.focused = true;
+        return true;
+    }
+    // The rebindable transport shortcuts, dispatched through the live keybinding table so
+    // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
+    if let Some(action) = s.shortcuts.action_for(ev) {
+        dispatch_shortcut(s, action);
+        return true;
+    }
+    // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
+    // 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`. Not rebindable.
     match &ev.key {
-        // Ctrl-chord playback bindings, matching the original soul-player's
-        // Keyboard settings tab (Play/Pause, Next, Prev, Volume Up/Down, Mute).
-        // Guarded on `ev.mods.ctrl` and placed BEFORE the plain arms so a ctrl
-        // chord never falls through to the unmodified handler. Search-input mode
-        // already returned above, so these never fire while typing a filter.
-        Key::Text(t) if t == " " && ev.mods.ctrl => s.host.send(Command::TogglePlay),
-        Key::Right if ev.mods.ctrl => s.host.send(Command::Next),
-        Key::Left if ev.mods.ctrl => s.host.send(Command::Prev),
-        Key::Up if ev.mods.ctrl => set_volume(s, s.volume + 0.05),
-        Key::Down if ev.mods.ctrl => set_volume(s, s.volume - 0.05),
-        Key::Text(t) if ev.mods.ctrl && t.eq_ignore_ascii_case("m") => {
-            s.host.send(Command::ToggleMute)
-        }
-        Key::Text(t) if t == "/" && matches!(s.route, Route::Library) => {
-            s.library_search.focused = true
-        }
-        Key::Text(t) if t == " " => s.host.send(Command::TogglePlay),
-        Key::Right => s.host.send(Command::Next),
-        Key::Left => s.host.send(Command::Prev),
-        Key::Up => set_volume(s, s.volume + 0.05),
-        Key::Down => set_volume(s, s.volume - 0.05),
-        Key::Text(t) if t.eq_ignore_ascii_case("s") => {
-            s.host.send(Command::SetShuffle(!s.shuffle));
-        }
-        Key::Text(t) if t.eq_ignore_ascii_case("r") => {
+        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
+        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
+        Key::Command('0') => set_zoom(s, 1.0),
+        _ => return false,
+    }
+    true
+}
+
+/// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+    use shortcuts::ShortcutAction as A;
+    match action {
+        A::PlayPause => s.host.send(Command::TogglePlay),
+        A::Next => s.host.send(Command::Next),
+        A::Prev => s.host.send(Command::Prev),
+        A::VolumeUp => set_volume(s, s.volume + 0.05),
+        A::VolumeDown => set_volume(s, s.volume - 0.05),
+        A::Mute => s.host.send(Command::ToggleMute),
+        A::Shuffle => s.host.send(Command::SetShuffle(!s.shuffle)),
+        A::RepeatCycle => {
             let next = match s.repeat {
                 RepeatMode::Off => RepeatMode::All,
                 RepeatMode::All => RepeatMode::One,
@@ -5703,14 +6171,34 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             };
             s.host.send(Command::SetRepeat(next));
         }
-        // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out,
-        // "0" resets to 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`.
-        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
-        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
-        Key::Command('0') => set_zoom(s, 1.0),
-        _ => return false,
     }
-    true
+}
+
+/// Settings → Keyboard: start "listening" for `action`'s new chord (the next key press is
+/// captured by `handle_key`). Toggles off if the same row is already listening.
+pub(crate) fn start_kbd_capture(s: &mut State, action: shortcuts::ShortcutAction) {
+    s.kbd_conflict = None;
+    s.kbd_capturing = if s.kbd_capturing == Some(action) {
+        None
+    } else {
+        Some(action)
+    };
+}
+
+/// Restore one action to its default binding and persist.
+pub(crate) fn reset_keybind(s: &mut State, action: shortcuts::ShortcutAction) {
+    s.shortcuts.reset(action);
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
+}
+
+/// Restore every shortcut to its default binding and persist.
+pub(crate) fn reset_all_keybinds(s: &mut State) {
+    s.shortcuts.reset_all();
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
 }
 
 /// Snapshot scenes for headless e2e rendering (`--scene NAME`): each is a named
@@ -5776,6 +6264,10 @@ fn scene_settings_audio_eq(s: &mut State) {
     s.dsp_expanded = vec![true, false, false];
     // Select a mid band (unit 0, band 4) so its per-band curve shows.
     s.eq_selected = Some((0, 4));
+    // Arm unit 0's card (as clicking into it would), so `--snap` shows the armed state:
+    // the accent outline + the lit pencil that mark a card whose nodes/values take the
+    // wheel.
+    s.dsp_active = Some(0);
     // A synthetic spectrum (pink-ish decline + a few bumps) so `--snap` shows the
     // analyzer behind the curve, there is no live audio in a headless snapshot.
     s.spectrum = (0..SPECTRUM_COLS)
@@ -5798,6 +6290,7 @@ fn scene_settings_audio_eq_off(s: &mut State) {
     // Unit 0 (the open card) disabled, so its body dims under the lit header toggle.
     s.dsp_units[0].set_enabled(false);
     s.eq_selected = None;
+    s.dsp_active = None; // an off card isn't armed for editing
 }
 fn scene_settings_about(s: &mut State) {
     s.route = Route::Settings;
@@ -5868,12 +6361,44 @@ fn scene_settings_appearance(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::Appearance;
 }
+/// Settings → Appearance with the theme editor open on a fresh draft, for
+/// snapshotting and the a11y sweep of the editor's controls.
+fn scene_settings_theme_editor(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    open_theme_editor_new(s, true);
+}
 /// Settings → Music Data with the add-source menu open (its scrim makes the page
 /// inert), for sweeping the modal's option buttons.
 fn scene_add_source_open(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::MusicData;
     s.open_dropdown = Some("add-source".to_string());
+}
+/// The track context menu (`views::track_menu`) open for the first library track, so the
+/// a11y sweep audits its item rows (each a labelled, focusable button).
+fn scene_track_menu(s: &mut State) {
+    let Some(t) = s.library.first().cloned() else {
+        return;
+    };
+    let album = t.album.as_deref().map(|n| AlbumRef {
+        key: t.album_key,
+        name: n.to_string(),
+        album: t.album_ref,
+    });
+    let ids: std::rc::Rc<[u32]> = s.library.iter().map(|x| x.id).collect();
+    views::track_menu::open_track_menu(
+        s,
+        views::track_menu::TrackMenu {
+            id: t.id,
+            ids,
+            start: 0,
+            anchor: views::track_menu::MenuAnchor::At(200.0, 200.0),
+            remote: t.remote_source.is_some(),
+            artist: t.artist.as_deref().map(str::to_string),
+            album,
+        },
+    );
 }
 /// The "Move to Applications" prompt for an app run from its disk image.
 fn scene_move_dialog(s: &mut State) {
@@ -6046,6 +6571,22 @@ fn scene_settings_appearance_de(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::Appearance;
 }
+/// The theme editor in German, for checking the longer labels do not overflow.
+fn scene_settings_theme_editor_de(s: &mut State) {
+    apply_locale("de");
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    open_theme_editor_new(s, true);
+}
+/// The theme editor with the colour picker open on a token (foreground), so the
+/// a11y sweep audits the saturation/value field, hue bar, hex entry, and the
+/// live contrast rows, and `--snap` can show the picker.
+fn scene_settings_theme_picker(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    open_theme_editor_new(s, true);
+    theme_edit_token_start(s, 1); // foreground: has two critical contrast pairs
+}
 /// Appearance with the language dropdown open, for snapshotting the themed panel.
 fn scene_settings_lang_open(s: &mut State) {
     s.route = Route::Settings;
@@ -6054,13 +6595,13 @@ fn scene_settings_lang_open(s: &mut State) {
 }
 /// Same, forced to the light (Day) palette, for a theme-robustness snapshot.
 fn scene_settings_lang_open_light(s: &mut State) {
-    s.theme_pref = ThemePref::Light;
+    s.active_theme = "day".to_string();
     scene_settings_lang_open(s);
 }
 /// Same, in German: confirms the panel's localized "System" + native names.
 fn scene_settings_lang_open_de(s: &mut State) {
     apply_locale("de");
-    s.theme_pref = ThemePref::Dark;
+    s.active_theme = "night".to_string();
     scene_settings_lang_open(s);
 }
 fn scene_albums(s: &mut State) {
@@ -6126,6 +6667,58 @@ fn seed_demo_library(s: &mut State) {
 fn scene_grid(s: &mut State) {
     seed_demo_library(s);
     s.route = Route::Albums;
+}
+/// Albums with the genre Filters panel OPEN over a library spanning MANY genres, so
+/// `--snap` (and `genre_filter_chips_wrap_and_stay_visible_on_desktop_and_mobile`) can
+/// validate the chip row's wrap + padding + width at desktop and mobile widths.
+fn scene_albums_filters(s: &mut State) {
+    const MANY_GENRES: &[&str] = &[
+        "Ambient",
+        "Classical",
+        "Electronic",
+        "Folk",
+        "Jazz",
+        "Hip-Hop",
+        "Rock",
+        "Pop",
+        "Metal",
+        "Blues",
+        "Country",
+        "Reggae",
+        "Soul",
+        "Funk",
+        "Disco",
+        "Techno",
+        "House",
+        "Drum & Bass",
+        "Experimental",
+        "Post-Rock",
+        "Shoegaze",
+        "Synthwave",
+        "Trip-Hop",
+        "Downtempo",
+    ];
+    let mut lib = Vec::new();
+    let mut id = 1u32;
+    for (a, genre) in MANY_GENRES.iter().enumerate() {
+        for t in 1..=2u32 {
+            lib.push(soul_player_host::TrackView {
+                id,
+                title: Some(format!("Track {t}")),
+                artist: Some(format!("Artist {:02}", a + 1).into()),
+                album: Some(format!("Album {:02}", a + 1).into()),
+                genre: Some((*genre).into()),
+                duration_secs: 180.0,
+                album_key: (a as u32) + 1,
+                ..Default::default()
+            });
+            id += 1;
+        }
+    }
+    s.library = lib;
+    s.route = Route::Albums;
+    s.albums_filters_open = true;
+    s.mobile_show_content = true; // show the Albums content (not the menu) on mobile
 }
 /// The seeded Albums grid with playback running: a track part-way through, a
 /// populated Up Next, and the transport lit. The app at rest shows an empty
@@ -6200,6 +6793,66 @@ fn scene_demo_artist_list(s: &mut State) {
 fn scene_demo_genre_search(s: &mut State) {
     scene_demo_genre(s);
     s.genre_search = rune::TextEdit::new("lantern");
+}
+// Mobile (narrow-window, content-pane-showing) variants of the detail pages and
+// Settings, so `--snap --size 420x820` renders the responsive content pane rather
+// than the menu. Pair each with a narrow `--size`.
+fn scene_m_genre(s: &mut State) {
+    scene_demo_genre(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_artist(s: &mut State) {
+    scene_demo_artist(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings(s: &mut State) {
+    scene_settings(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_audio(s: &mut State) {
+    scene_settings_audio(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_data(s: &mut State) {
+    scene_settings_music(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_eq(s: &mut State) {
+    scene_settings_audio_eq(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_playlist(s: &mut State) {
+    scene_playlist_detail(s);
+    s.mobile_show_content = true;
+}
+/// Mobile content with a scan running AND an enabled remote source, so `--snap`
+/// shows the title bar carrying the back + title alongside the trailing scan and
+/// cloud (remote-health) widgets at a narrow width.
+fn scene_m_scan(s: &mut State) {
+    scene_demo_genre(s);
+    s.mobile_show_content = true;
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1024,
+        total: 1210,
+    });
+    s.sources.push(SourceStatus {
+        path: std::path::PathBuf::from("http://cloud.test"),
+        enabled: true,
+        available: true,
+        track_count: 7,
+        kind: SourceKind::Remote {
+            url: "http://cloud.test".to_string(),
+        },
+        remote: Some(soul_player_host::RemoteHealth {
+            online: true,
+            latency_ms: Some(42),
+            server_version: Some("0.9.0".to_string()),
+            index_version: Some(3),
+            last_checked_unix: None,
+        }),
+        index_skew: None,
+    });
 }
 fn scene_artist_detail(s: &mut State) {
     s.route = Route::Artist;
@@ -6802,6 +7455,13 @@ fn main() -> anyhow::Result<()> {
         on_key: Some(handle_key),
         // Drives the live EQ spectrum analyzer while the Audio tab is open + playing.
         poll: Some(spectrum_poll),
+        // Smallest the user can resize to. 320 is the width of the smallest mainstream
+        // phone (the old iPhone SE), so the mobile single-pane layout is exercised down
+        // to the narrowest target it will ship to; the height is tall enough that the
+        // left sidebar always shows its nav menu, a bit of the (scrolling) queue, the
+        // now-playing panel, and the WHOLE footer, rather than the default 420x400
+        // clipping the lower sections.
+        min_size: Some((320.0, 600.0)),
         scenes: &[
             ("settings", scene_settings),
             ("home", scene_home),
@@ -6825,7 +7485,11 @@ fn main() -> anyhow::Result<()> {
             ("settings-updates-failed", scene_settings_updates_failed),
             ("settings-updates-off", scene_settings_updates_off),
             ("settings-appearance", scene_settings_appearance),
+            ("settings-theme-editor", scene_settings_theme_editor),
+            ("settings-theme-picker", scene_settings_theme_picker),
+            ("settings-theme-editor-de", scene_settings_theme_editor_de),
             ("add-source-open", scene_add_source_open),
+            ("track-menu", scene_track_menu),
             ("crash-dialog", scene_crash_dialog),
             ("move-dialog", scene_move_dialog),
             ("rosetta-dialog", scene_rosetta_dialog),
@@ -6856,6 +7520,7 @@ fn main() -> anyhow::Result<()> {
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
             ("grid", scene_grid),
+            ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),
             ("grid-z150", scene_grid_z150),
             ("grid-z200", scene_grid_z200),
@@ -6871,6 +7536,14 @@ fn main() -> anyhow::Result<()> {
             ("no-match", scene_no_match),
             ("collapsed", scene_collapsed),
             ("mobile-content", scene_mobile_content),
+            ("m-genre", scene_m_genre),
+            ("m-artist", scene_m_artist),
+            ("m-settings", scene_m_settings),
+            ("m-settings-audio", scene_m_settings_audio),
+            ("m-settings-data", scene_m_settings_data),
+            ("m-settings-eq", scene_m_settings_eq),
+            ("m-playlist", scene_m_playlist),
+            ("m-scan", scene_m_scan),
             ("queue", scene_queue),
             ("signal-path", scene_signal_path),
             ("signal-path-open", scene_signal_path_open),
@@ -7286,6 +7959,390 @@ mod tests {
             "a committing frame scaled with the library ({small} allocs at 2k tracks vs \
              {large} at 20k): the tracks list is re-keying every row, is \
              virtual_rows_version missing?"
+        );
+    }
+
+    /// Repro for "resizing the window DOWN keeps the old (wider) grid width, which
+    /// shoves the `_ [] X` controls off the top-right". The browse chain
+    /// (shell → content → albums → scroll) has `min_h(0)` but no `min_w(0)`, so the
+    /// grid's min-content latches every ancestor wide: on resize-down the whole app
+    /// overflows the narrower window instead of the grid reflowing. The grid must fit
+    /// the new width AND the titlebar band (which carries the controls at its right
+    /// edge) must stay inside the window.
+    #[test]
+    fn shrinking_the_window_reflows_the_album_grid_and_keeps_the_controls_in_view() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = Route::Albums;
+        let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0); // settle wide, the grid fills 2000pt
+        let narrow = 1000.0_f32;
+        rt.set_viewport((narrow, 1000.0), 1.0); // drag the window smaller
+        rt.frame(0.0);
+        rt.frame(0.0); // let the grid catch up to the narrower width
+
+        let mut max_card_right = 0.0f32;
+        for slot in 0..20 {
+            if let Some((r, op)) = rt.presented(&format!("album-{slot}"))
+                && op > 0.01
+            {
+                max_card_right = max_card_right.max(r[0] + r[2]);
+            }
+        }
+        assert!(max_card_right > 0.0, "album cards render after the resize");
+        assert!(
+            max_card_right <= narrow + 1.0,
+            "after shrinking to {narrow}pt the album grid stayed wide and overflows (a card \
+             reaches {max_card_right}pt), it must reflow to the narrower window"
+        );
+
+        let (band, _) = rt.presented("titlebar").expect("the titlebar band renders");
+        assert!(
+            band[0] + band[2] <= narrow + 1.0,
+            "the titlebar band overflows the {narrow}pt window (right={}), overflow is what \
+             pushes the _ [] X controls off the top-right",
+            band[0] + band[2]
+        );
+    }
+
+    /// Repro for "the artists grid is glitchy and constantly moving". The same missing
+    /// `min_w(0)` lets the grid's own width feed back into the width it is measured at,
+    /// so the layout never converges and the cards jitter frame to frame. At a FIXED
+    /// window size and no state change, the grid must be perfectly still.
+    #[test]
+    fn the_artists_grid_is_stable_at_rest() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = Route::Artists;
+        let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+        for _ in 0..4 {
+            rt.frame(0.0); // settle
+        }
+        let before = rt
+            .presented("artist-0")
+            .map(|(r, _)| [r[0].round(), r[1].round(), r[2].round()]);
+        for _ in 0..8 {
+            rt.frame(0.0); // more frames at the SAME size, nothing should move
+        }
+        let after = rt
+            .presented("artist-0")
+            .map(|(r, _)| [r[0].round(), r[1].round(), r[2].round()]);
+        assert!(before.is_some(), "the first artist card renders");
+        assert_eq!(
+            before, after,
+            "the artists grid is not at rest, the first card moved from {before:?} to {after:?} \
+             over 8 idle frames (an oscillating width-measurement feedback loop)"
+        );
+    }
+
+    /// The Artists grid must reflow on resize-down just like Albums (same browse chain,
+    /// same `min_w(0)` fix), not stay stuck at the old wide width and overflow.
+    #[test]
+    fn shrinking_the_window_reflows_the_artist_grid() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = Route::Artists;
+        let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let narrow = 1000.0_f32;
+        rt.set_viewport((narrow, 1000.0), 1.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let mut max_card_right = 0.0f32;
+        for slot in 0..8 {
+            if let Some((r, op)) = rt.presented(&format!("artist-{slot}"))
+                && op > 0.01
+            {
+                max_card_right = max_card_right.max(r[0] + r[2]);
+            }
+        }
+        assert!(max_card_right > 0.0, "artist cards render after the resize");
+        assert!(
+            max_card_right <= narrow + 1.0,
+            "after shrinking to {narrow}pt the artist grid overflows (a card reaches \
+             {max_card_right}pt), it must reflow to the narrower window"
+        );
+    }
+
+    /// Comprehensive net: after the window shrinks, NOTHING on any browse page may run
+    /// off the window horizontally (reuses `horizontal_overflows`, which checks every
+    /// drawn element, cards, the title band, the `_ [] X` controls, text). Before the
+    /// `min_w(0)` fix the grid's min-content held the whole app open at the old width,
+    /// so dozens of elements overflowed the narrower window. Sweeps all four grid pages.
+    #[test]
+    fn browse_pages_do_not_overflow_the_window_after_it_shrinks() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        let routes = [
+            ("albums", Route::Albums),
+            ("artists", Route::Artists),
+            ("genres", Route::Genres),
+            ("playlists", Route::Playlists),
+        ];
+        let narrow = 900.0_f32;
+        let mut failures = Vec::new();
+        for (name, route) in routes {
+            let mut s = State::new(PlayerHandle::offline());
+            seed_demo_library(&mut s);
+            s.route = route;
+            let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+            rt.frame(0.0);
+            rt.frame(0.0); // settle wide
+            rt.set_viewport((narrow, 1000.0), 1.0); // drag the window smaller
+            rt.frame(0.0);
+            rt.frame(0.0); // settle narrow
+            for bad in horizontal_overflows(&rt, narrow) {
+                failures.push(format!("[{name} shrunk to {narrow}pt] {bad}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "elements overflow the window after resize-down:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// The browse grids must show a scrollbar thumb when the grid overflows (they now
+    /// reuse `scrollbar::attach_managed`, same as the Tracks list, before, the grids
+    /// scrolled but drew no bar). Covers albums + artists, which the seeded demo library
+    /// fills past a short viewport. Mirrors `library_scroll_shows_a_scrollbar_thumb…`,
+    /// including the live waker the Live-bound thumb rect needs to land.
+    #[test]
+    fn browse_grids_show_a_scrollbar_thumb_when_they_overflow() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let _locale = config::use_test_locale("en"); // deterministic + no locale race
+        for (route, bar_key) in [
+            (Route::Albums, "albums-scrollbar"),
+            (Route::Artists, "artists-scrollbar"),
+        ] {
+            let mut s = State::new(PlayerHandle::offline());
+            seed_demo_library(&mut s);
+            s.route = route;
+            // A short window so the seeded grid overflows vertically and must scroll.
+            let mut rt = Runtime::new(s, view, (1100.0, 300.0), env);
+            rt.set_live_waker(std::sync::Arc::new(|| {}));
+            rt.frame(0.0);
+            rt.frame(0.0);
+            let (thumb, _) = rt
+                .presented(bar_key)
+                .unwrap_or_else(|| panic!("{bar_key} thumb lays out over the overflowing grid"));
+            assert!(
+                thumb[3] > 0.0,
+                "{bar_key} must have height when the grid overflows, got {thumb:?}"
+            );
+        }
+    }
+
+    /// The genre Filters chips must WRAP to fit the window and show in full, at both a
+    /// desktop and a mobile width, not run off one line (desktop) or get clipped by a
+    /// too-short reveal panel (mobile). Uses a library spanning many genres so the chips
+    /// must wrap to several rows.
+    #[test]
+    fn genre_filter_chips_wrap_and_stay_visible_on_desktop_and_mobile() {
+        const N_GENRES: usize = 24; // matches scene_albums_filters
+        // Hold the locale lock across the whole test (it pins "en" for a deterministic
+        // layout AND keeps this test from racing the locale-string assertions).
+        let _locale = config::use_test_locale("en");
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        for (label, w, h) in [("desktop", 1440.0_f32, 900.0_f32), ("mobile", 460.0, 840.0)] {
+            let mut s = State::new(PlayerHandle::offline());
+            scene_albums_filters(&mut s); // many genres, Filters open, mobile content shown
+            let mut rt = Runtime::new(s, view, (w, h), env);
+            rt.frame(0.0);
+            rt.frame(0.0); // settle the reveal-panel height
+
+            // The reveal panel that holds the chips, it must be tall enough to contain
+            // every row (the mobile bug pinned it to a too-short measured height).
+            let (panel, _) = rt
+                .presented("albums-genre-chips-reveal")
+                .expect("the Filters chip panel renders when open");
+            let panel_bottom = panel[1] + panel[3];
+            let chips: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("albums-genre-chip-"))
+                })
+                .map(|e| (e.key.clone(), e.rect))
+                .collect();
+            assert_eq!(
+                chips.len(),
+                N_GENRES,
+                "{label}: all {N_GENRES} genre chips lay out, got {}",
+                chips.len()
+            );
+            for (key, rect) in &chips {
+                let [x, y, cw, ch] = *rect;
+                // (a) within the window horizontally (no one-line overflow).
+                assert!(
+                    x >= -1.0 && x + cw <= w + 1.0,
+                    "{label}: chip {key:?} runs off the window (rect {rect:?}, window {w})"
+                );
+                // (b) inside the reveal panel vertically (not clipped below it).
+                assert!(
+                    y + ch <= panel_bottom + 1.0,
+                    "{label}: chip {key:?} (bottom {}) is clipped below the Filters panel \
+                     (bottom {panel_bottom})",
+                    y + ch
+                );
+            }
+            // (c) the chips are spaced off the grid, the first album card sits clearly
+            // below the lowest chip, not flush against it.
+            let lowest_chip_bottom = chips
+                .iter()
+                .map(|(_, r)| r[1] + r[3])
+                .fold(0.0_f32, f32::max);
+            let (card, _) = rt
+                .presented("album-0")
+                .expect("the first album card renders below the filters");
+            assert!(
+                card[1] >= lowest_chip_bottom + 4.0,
+                "{label}: the album grid butts against the filter chips (card top {}, chips \
+                 bottom {lowest_chip_bottom})",
+                card[1]
+            );
+            // (d) the grid scroll area keeps real height below the filters, a 0 pt-tall
+            // scroll (a `.grow()` in an unbounded column) would hide the whole grid.
+            let (scroll, _) = rt
+                .presented("albums-scroll")
+                .expect("the albums scroll area renders");
+            assert!(
+                scroll[3] > 50.0,
+                "{label}: the albums scroll area is only {:.0}pt tall below the open filters \
+                 (grid hidden)",
+                scroll[3]
+            );
+        }
+    }
+
+    /// The responsivity net: EVERY page must contain itself horizontally, nothing runs
+    /// off or is clipped, at a sweep of desktop widths, at mobile widths, AND after a
+    /// live resize-DOWN from wide to narrow (the path the `min_w(0)` fixes address, where
+    /// a stale wide layout would otherwise overflow the shrunk window). Reuses
+    /// `horizontal_overflows` (checks every drawn element) over a seeded library so the
+    /// grids, lists and detail pages all have real content. Collects ALL offenders into
+    /// one report so a regression names every page + width it breaks at.
+    #[test]
+    fn every_page_is_responsive_across_widths_and_on_resize_down() {
+        let _locale = config::use_test_locale("en");
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        // (label, setup), each setup builds a fully-populated State for that page.
+        type Page = (&'static str, fn(&mut State));
+        let pages: &[Page] = &[
+            ("home", |s| {
+                seed_demo_library(s);
+                s.route = Route::Home;
+            }),
+            ("library", |s| {
+                seed_demo_library(s);
+                s.route = Route::Library;
+            }),
+            ("albums", |s| {
+                seed_demo_library(s);
+                s.route = Route::Albums;
+            }),
+            ("albums-filters", scene_albums_filters),
+            ("artists", |s| {
+                seed_demo_library(s);
+                s.route = Route::Artists;
+            }),
+            ("genres", |s| {
+                seed_demo_library(s);
+                s.route = Route::Genres;
+            }),
+            ("playlists", |s| {
+                seed_demo_library(s);
+                s.route = Route::Playlists;
+            }),
+            ("album-detail", scene_album_detail),
+            ("artist-detail", scene_artist_detail),
+            ("genre-detail", scene_demo_genre),
+            ("playlist-detail", scene_playlist_detail),
+            ("settings", |s| {
+                s.route = Route::Settings;
+            }),
+        ];
+        // Desktop range (down to just above the mobile breakpoint) and mobile range.
+        let desktop = [1920.0_f32, 1440.0, 1100.0, 820.0, 700.0];
+        // 320 is the old iPhone SE / smallest mainstream phone (the resize floor).
+        let mobile = [600.0_f32, 480.0, 360.0, 320.0];
+        let mut failures = Vec::new();
+
+        for (label, setup) in pages {
+            for &w in &desktop {
+                let mut s = State::new(PlayerHandle::offline());
+                setup(&mut s);
+                let mut rt = Runtime::new(s, view, (w, 900.0), env);
+                rt.frame(0.0);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, w) {
+                    failures.push(format!("[{label} @ {w:.0}pt] {bad}"));
+                }
+            }
+            for &w in &mobile {
+                let mut s = State::new(PlayerHandle::offline());
+                setup(&mut s);
+                s.mobile_show_content = true; // show the page, not the mobile menu
+                let mut rt = Runtime::new(s, view, (w, 900.0), env);
+                rt.frame(0.0);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, w) {
+                    failures.push(format!("[{label} @ {w:.0}pt mobile] {bad}"));
+                }
+            }
+            // Live resize-DOWN: open wide, then shrink in steps (stays on desktop so the
+            // test isolates grid/content reflow from the desktop↔mobile shell swap).
+            let mut s = State::new(PlayerHandle::offline());
+            setup(&mut s);
+            let mut rt = Runtime::new(s, view, (1920.0, 900.0), env);
+            rt.frame(0.0);
+            rt.frame(0.0);
+            for &w in &[1440.0_f32, 1100.0, 820.0, 700.0] {
+                rt.set_viewport((w, 900.0), 1.0);
+                rt.frame(0.0);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, w) {
+                    failures.push(format!("[{label} resized 1920->{w:.0}pt] {bad}"));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} responsivity overflow(s) across pages/widths:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 
@@ -8186,7 +9243,7 @@ mod tests {
             rt.find("remote-health-indicator").is_some(),
             "the indicator shows with enabled remotes present"
         );
-        let p = theme::palette(true);
+        let p = theme::night();
         assert_eq!(
             el_info(&rt, "remote-health-dot").fill,
             p.online,
@@ -8208,7 +9265,7 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let p = theme::palette(true);
+        let p = theme::night();
         assert_eq!(
             el_info(&rt, "remote-health-dot").fill,
             p.warning,
@@ -8229,7 +9286,7 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let p = theme::palette(true);
+        let p = theme::night();
         assert_eq!(
             el_info(&rt, "remote-health-dot").fill,
             p.danger,
@@ -11403,6 +12460,219 @@ mod tests {
         assert!(rt.state.volume > before, "Ctrl+Up raises the volume");
     }
 
+    fn plain(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods::default(),
+        }
+    }
+    fn ctrl_ev(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        }
+    }
+
+    /// E2E: rebinding a shortcut in the Keyboard pane actually changes what the key does,
+    /// and it survives a restart. Clicks the Play/Pause pill to start listening, presses a
+    /// plain `P` to capture it, then `P` drives play/pause while the old Ctrl+Space no longer
+    /// does, and a fresh `State` off the same config keeps the override.
+    #[test]
+    fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new()); // clean slate
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Click the Play/Pause pill → that row listens for a new key.
+        click_key(&mut rt, "kbd-edit-play-pause");
+        rt.frame(0.0);
+        assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+        // Press plain P → captured, listening ends, the binding is no longer the default.
+        rt.key(plain(Key::Text("p".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.kbd_capturing, None,
+            "a captured key ends listening"
+        );
+        assert!(
+            !rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+            "Play/Pause was rebound"
+        );
+
+        // P now toggles play; the old Ctrl+Space no longer does.
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(plain(Key::Text("p".to_string())));
+        rt.frame(0.0);
+        let cmds = rt.state.host.recorded_commands();
+        assert_eq!(cmds.len(), base + 1, "P toggles play now");
+        assert_eq!(cmds.last(), Some(&Command::TogglePlay));
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(ctrl_ev(Key::Text(" ".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.host.recorded_commands().len(),
+            base,
+            "the old Ctrl+Space binding is gone"
+        );
+
+        // Persisted: a simulated restart off the same config reads the override back.
+        let s2 = State::new(PlayerHandle::offline());
+        assert!(
+            !s2.shortcuts.is_default(ShortcutAction::PlayPause),
+            "the rebind survives a restart"
+        );
+    }
+
+    /// A rebind to a key another action already owns is refused (the old binding stays) and
+    /// the clash is noted, so two actions never share a chord.
+    #[test]
+    fn a_conflicting_rebind_is_refused_and_noted() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Listen on Next, then press Ctrl+Left, which Prev already owns.
+        click_key(&mut rt, "kbd-edit-next");
+        rt.frame(0.0);
+        rt.key(ctrl_ev(Key::Left));
+        rt.frame(0.0);
+        assert!(
+            rt.state.shortcuts.is_default(ShortcutAction::Next),
+            "a taken key is refused, Next keeps its default"
+        );
+        assert_eq!(
+            rt.state.kbd_conflict.map(|(_, owner)| owner),
+            Some(ShortcutAction::Prev),
+            "the clash names Prev as the owner"
+        );
+        assert_eq!(rt.state.kbd_capturing, None);
+
+        // Ctrl+Left still means Prev (never Next).
+        rt.key(ctrl_ev(Key::Left));
+        rt.frame(0.0);
+        let cmds = rt.state.host.recorded_commands();
+        assert!(cmds.contains(&Command::Prev) && !cmds.contains(&Command::Next));
+    }
+
+    /// Resetting a rebound shortcut restores its default, through the per-row reset button.
+    #[test]
+    fn resetting_a_rebound_shortcut_restores_the_default() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        // Rebind Mute to plain J through the pane.
+        click_key(&mut rt, "kbd-edit-mute");
+        rt.frame(0.0);
+        rt.key(plain(Key::Text("j".to_string())));
+        rt.frame(0.0);
+        assert!(!rt.state.shortcuts.is_default(ShortcutAction::Mute));
+        // J now mutes, Ctrl+M no longer does.
+        rt.key(plain(Key::Text("j".to_string())));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .host
+                .recorded_commands()
+                .contains(&Command::ToggleMute)
+        );
+
+        // A changed row shows a reset affordance; triggering it (what the button's press
+        // calls) restores the default and persists.
+        assert!(
+            rt.find("kbd-reset-mute").is_some(),
+            "a rebound row shows a reset button"
+        );
+        reset_keybind(&mut rt.state, ShortcutAction::Mute);
+        rt.frame(0.0);
+        assert!(rt.state.shortcuts.is_default(ShortcutAction::Mute));
+        // Ctrl+M mutes again; the reset persisted (a restart reads it as default).
+        let base = rt.state.host.recorded_commands().len();
+        rt.key(ctrl_ev(Key::Text("m".to_string())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.host.recorded_commands().len(), base + 1);
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::ToggleMute)
+        );
+        assert!(
+            State::new(PlayerHandle::offline())
+                .shortcuts
+                .is_default(ShortcutAction::Mute)
+        );
+    }
+
+    /// Navigating away from the Keyboard pane with a row still "listening" drops the
+    /// capture, so a later keypress elsewhere is never swallowed as a rebind.
+    #[test]
+    fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
+        use crate::shortcuts::ShortcutAction;
+        let _g = config::use_test_config_dir();
+        config::save_keybinds(&std::collections::HashMap::new());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = State::new(PlayerHandle::recording());
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Keyboard;
+        let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+
+        click_key(&mut rt, "kbd-edit-play-pause");
+        rt.frame(0.0);
+        assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+        // Switch tabs with the row still armed, then press a key.
+        rt.update(|st: &mut State, _tx: &mut rune::Tx| st.settings_tab = SettingsTab::Audio);
+        rt.frame(0.0);
+        rt.key(plain(Key::Text("x".to_string())));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.kbd_capturing, None,
+            "the stale capture was dropped"
+        );
+        assert!(
+            rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+            "no accidental rebind happened"
+        );
+    }
+
     /// Capstone end-to-end: the whole Playlists lifecycle driven through ONE
     /// running `Runtime` over the real scanned `testdata/` library, chaining
     /// every feature the earlier capstones (above) proved in isolation
@@ -12788,6 +14058,7 @@ mod tests {
         s.settings_tab = SettingsTab::Audio;
         active_eq_mut(&mut s).enabled = true;
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its graph takes the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("eq-graph-0").expect("the EQ graph renders");
@@ -12933,6 +14204,7 @@ mod tests {
         active_eq_mut(&mut s).enabled = true;
         active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
         rt.frame(0.0);
         let (x, y) = rt
@@ -12968,6 +14240,7 @@ mod tests {
         active_eq_mut(&mut s).enabled = true;
         active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
         rt.frame(0.0);
         let (x, y) = rt
@@ -13011,6 +14284,7 @@ mod tests {
         active_eq_mut(&mut s).enabled = true;
         active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
         s.dsp_expanded = vec![true];
+        s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
         let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
         rt.frame(0.0);
         let (x, y) = rt
@@ -13864,6 +15138,7 @@ mod tests {
             eq.bands = soul_player_host::default_bands().to_vec();
         }
         s.dsp_expanded = vec![true, true];
+        s.dsp_active = Some(1); // arm card 1, the one this test scrolls
         let mut rt = Runtime::new(s, view, (1500.0, 4200.0), env);
         rt.frame(0.0);
         // Both graphs render their own nodes, namespaced by unit.
@@ -14671,6 +15946,10 @@ mod tests {
             rt.find("lang-picker-menu").is_none(),
             "the panel is closed initially"
         );
+        // The language card is the last card; the theme preview grid above it is
+        // tall, so bring the picker into view before clicking it.
+        rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+        rt.frame(0.0);
         // Open it, then settle the panel's enter transition (it fades/scales in
         // from opacity 0, so it isn't hit-testable until the animation finishes).
         click_key(&mut rt, "lang-picker");
@@ -14701,6 +15980,10 @@ mod tests {
             scale: 2.0,
         };
         let open = |rt: &mut Runtime<State>| {
+            // The language card is the last card; the theme preview grid above it
+            // is tall, so bring the picker into view before clicking it.
+            rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+            rt.frame(0.0);
             click_key(rt, "lang-picker");
             rt.settle_all();
             rt.frame(0.0);
@@ -15848,6 +17131,129 @@ mod tests {
         );
     }
 
+    /// Architecture: `views::track_row` is the ONE track-row component. Every track list
+    /// (Tracks, Genre, Album, Artist, Playlist) builds its rows + header with it, so they
+    /// look and behave identically and the Spotify-style ⋯ menu lives in one place. This
+    /// scans every other view for drift: a second row/header BUILDER function, the retired
+    /// `detail_track_row`/`detail_track_header`, or a hand-built `album-track-` row key (the
+    /// shared row owns its own keys). Callers that want position-stable keys (the playlist's
+    /// duplicate-track entries) re-`.key(..)` the shared row's output instead.
+    #[test]
+    fn track_rows_only_use_the_shared_component() {
+        let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // The shared component itself is the ONE place these live.
+            if name == "track_row.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read view source");
+            for (i, line) in src.lines().enumerate() {
+                // Only code, not doc/comments that may legitimately name the retired API.
+                let code = line.split("//").next().unwrap_or("");
+                let mut flag =
+                    |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+                // A second row/header BUILDER function (the shared ones live in track_row.rs).
+                // Match the DEFINITION name after `fn `, not a `track_row(..)`/
+                // `track_header_row(..)` call (which has no `fn ` before it).
+                if let Some(rest) = code.split("fn ").nth(1) {
+                    let fn_name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if fn_name.contains("track_row") || fn_name.contains("track_header") {
+                        flag("defines a bespoke track-row builder; reuse views::track_row");
+                    }
+                }
+                // The retired row's dead names must never reappear.
+                if code.contains("detail_track_row") || code.contains("detail_track_header") {
+                    flag("names the retired detail_track_row/header; reuse views::track_row");
+                }
+                // The old hand-built album-detail row key; the shared row owns its keys now.
+                if code.contains("album-track-") {
+                    flag("hand-keys an album-track- row; reuse views::track_row");
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "every track list must build rows with views::track_row (one shared component):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Architecture: the view layer must express spacing, corner radius, and type
+    /// through the `ui::{space, radius, type_}` design tokens, never bare pixel or
+    /// `TextStyle` literals, so the 4pt grid and the type scale stay consistent app
+    /// wide (and a density mode could rescale them from one place). This scans every
+    /// view for `.gap/.padding/.px../.radius(<number>)` and `.font(<not type_>)`. A
+    /// spacing/radius argument that *references* a token is allowed, so a deliberate
+    /// composed value like `.pl(space::SM + ICON + space::SM)` (aligning under an
+    /// icon) still passes, it is token-anchored, not a magic number.
+    #[test]
+    fn views_use_design_tokens_for_spacing_radius_and_type() {
+        let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        const SPACING: &[&str] = &["gap", "padding", "px", "py", "pt", "pb", "pl", "pr"];
+        // The argument text of the first `.method(` on `code` at/after `from`, read
+        // up to the first `)` (these builder calls take a single simple argument).
+        fn first_arg<'a>(code: &'a str, needle: &str) -> Option<&'a str> {
+            let at = code.find(needle)? + needle.len();
+            Some(code[at..].split(')').next().unwrap_or("").trim())
+        }
+        fn starts_with_digit(arg: &str) -> bool {
+            arg.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let src = std::fs::read_to_string(&path).expect("read view source");
+            for (i, line) in src.lines().enumerate() {
+                // Code only, so a doc comment naming a method is never flagged.
+                let code = line.split("//").next().unwrap_or("");
+                let mut flag =
+                    |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+                // Spacing + radius: a bare numeric literal with no token reference.
+                for m in SPACING {
+                    if let Some(arg) = first_arg(code, &format!(".{m}("))
+                        && starts_with_digit(arg)
+                        && !arg.contains("space::")
+                    {
+                        flag("spacing is a pixel literal; use a ui::space token");
+                    }
+                }
+                if let Some(arg) = first_arg(code, ".radius(")
+                    && starts_with_digit(arg)
+                    && !arg.contains("radius::")
+                {
+                    flag("radius is a pixel literal; use a ui::radius token");
+                }
+                // Type: `.font(..)` must reference a `type_` token, not a raw size
+                // or a bare `TextStyle`. `.contains` (not `.starts_with`) so a
+                // conditional like `if .. { type_::A } else { type_::B }` passes.
+                if let Some(arg) = first_arg(code, ".font(")
+                    && !arg.contains("type_::")
+                {
+                    flag("font is not a ui::type_ token");
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "views must use ui::{{space, radius, type_}} design tokens, not pixel/TextStyle \
+             literals (keeps the 4pt grid + type scale consistent):\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// A slider shows the horizontal-drag cursor only while it is actually being
     /// dragged, hovering keeps the plain cursor, so the change reads as "you are
     /// dragging" rather than a persistent hint.
@@ -15929,7 +17335,7 @@ mod tests {
         assert_eq!(rt.state.dragging_slider, None, "the drag has ended");
     }
 
-    /// Scrolling the wheel over the volume row nudges the volume, up (dy < 0)
+    /// Scrolling the wheel over the volume row nudges the volume, up (dy > 0)
     /// louder, down quieter, the end-to-end path through `on_wheel` →
     /// `wheel_volume_delta` → `set_volume`. Starts mid-range so both directions
     /// move (the default 1.0 is already at the ceiling).
@@ -15945,16 +17351,16 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("volume-row").expect("the volume row renders");
-        // Scroll up → one 5% step louder.
-        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+        // Scroll up (dy > 0) → one 5% step louder.
+        rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
         rt.frame(0.0);
         assert!(
             (rt.state.volume - 0.55).abs() < 1e-6,
             "scroll up raised the volume, got {}",
             rt.state.volume
         );
-        // Scroll down → back to 0.5.
-        rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+        // Scroll down (dy < 0) → back to 0.5.
+        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
         rt.frame(0.0);
         assert!(
             (rt.state.volume - 0.50).abs() < 1e-6,
@@ -17462,14 +18868,6 @@ mod tests {
     }
 
     #[test]
-    fn is_dark_respects_the_theme_preference() {
-        assert!(is_dark(ThemePref::Dark, false));
-        assert!(!is_dark(ThemePref::Light, true));
-        assert!(is_dark(ThemePref::System, true));
-        assert!(!is_dark(ThemePref::System, false));
-    }
-
-    #[test]
     fn settings_shows_appearance_theme_options() {
         let env = Env {
             system_dark: true,
@@ -17481,9 +18879,9 @@ mod tests {
             rt.find("appearance").is_some(),
             "Settings has an Appearance section"
         );
-        assert!(rt.find("theme-system").is_some());
-        assert!(rt.find("theme-light").is_some());
-        assert!(rt.find("theme-dark").is_some());
+        assert!(rt.find("theme-card-system").is_some());
+        assert!(rt.find("theme-card-day").is_some());
+        assert!(rt.find("theme-card-night").is_some());
         assert!(rt.find("album-year-original").is_some());
         assert!(rt.find("album-year-release").is_some());
     }
@@ -17509,7 +18907,8 @@ mod tests {
 
     /// Settings toggle buttons match the old app's control metrics: ~36 pt tall
     /// (py 8 + a 14 pt label), the same button height the original's settings
-    /// controls use.
+    /// controls use. Measured on the album-year toggle (the theme picker is now
+    /// a grid of taller preview cards, not a toggle row).
     #[test]
     fn settings_toggle_buttons_are_36pt_tall() {
         let env = Env {
@@ -17519,8 +18918,8 @@ mod tests {
         let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
         rt.frame(0.0);
         let ([_, _, _, h], _) = rt
-            .presented("theme-system")
-            .expect("the Appearance section renders a theme toggle");
+            .presented("album-year-original")
+            .expect("the Appearance section renders a toggle button");
         assert!(
             (h - 36.0).abs() <= 4.0,
             "a settings toggle is ~36 pt tall (old app's control height), got {h}"
@@ -17533,7 +18932,7 @@ mod tests {
     #[test]
     fn slider_thumb_is_hidden_until_hover() {
         fn solo_slider(_s: &State, cx: &mut Cx<State>) -> El {
-            let p = theme::palette(false);
+            let p = theme::day();
             col().padding(40.0).child(crate::views::slider::slider(
                 "solo",
                 0.5,
@@ -17762,8 +19161,12 @@ mod tests {
         );
         assert!(rt.find("detail-back").is_some(), "a back link renders");
         assert!(
-            rt.find("album-track-0").is_some(),
-            "the artist's tracks are listed"
+            rt.find("track-1").is_some(),
+            "the artist's tracks are listed (shared track row, keyed by id)"
+        );
+        assert!(
+            rt.find("track-cover-1").is_none(),
+            "artist Top-Songs rows show no cover thumbnail (the artist avatar is the hero)"
         );
         click(&mut rt, "artist-play-all");
         assert_eq!(
@@ -17776,7 +19179,7 @@ mod tests {
         );
     }
 
-    /// The artist detail's Top-Songs rows share `albums::detail_track_row`
+    /// The artist detail's Top-Songs rows share the one `views::track_row`
     /// with the main track list and the album detail page, so a remote
     /// track there shows the same cloud badge + hover tooltip too.
     #[test]
@@ -18158,9 +19561,9 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
-        // Only the first five tracks show; the sixth row is hidden.
-        assert!(rt.find("album-track-4").is_some(), "the fifth track shows");
-        assert!(rt.find("album-track-5").is_none(), "the sixth is collapsed");
+        // Only the first five tracks show (ids 1..=5); the sixth row (id 6) is hidden.
+        assert!(rt.find("track-5").is_some(), "the fifth track shows");
+        assert!(rt.find("track-6").is_none(), "the sixth is collapsed");
         assert!(
             rt.find("artist-top-toggle").is_some(),
             "a Show more toggle renders"
@@ -18168,7 +19571,7 @@ mod tests {
         click(&mut rt, "artist-top-toggle");
         assert!(rt.state.artist_top_expanded, "the toggle expands Top Songs");
         assert!(
-            rt.find("album-track-5").is_some(),
+            rt.find("track-6").is_some(),
             "the sixth track shows once expanded"
         );
     }
@@ -18277,8 +19680,12 @@ mod tests {
         );
         assert!(rt.find("detail-back").is_some(), "a back link renders");
         assert!(
-            rt.find("album-track-0").is_some(),
-            "the genre's tracks are listed"
+            rt.find("track-1").is_some(),
+            "the genre's tracks are listed (shared track row, keyed by id)"
+        );
+        assert!(
+            rt.find("track-cover-1").is_some(),
+            "genre rows show the 32px cover thumbnail (full Tracks-table parity)"
         );
         click(&mut rt, "genre-play-all");
         assert_eq!(
@@ -18288,6 +19695,37 @@ mod tests {
                 start: 0
             }],
             "Play All plays only this genre's tracks, from the top"
+        );
+    }
+
+    /// The genre hero shows a generated cover (seeded from the genre name), not the old
+    /// muted music-note icon tile. The generated cover fills the full `DETAIL_COVER`
+    /// square (176); the icon tile was a smaller 120 box, so the drawn width distinguishes
+    /// the two without peeking at pixels.
+    #[test]
+    fn the_genre_hero_shows_a_generated_cover_not_an_icon_tile() {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.library = vec![genre_track(1, "Rock"), genre_track(2, "Rock")];
+        s.route = Route::Genre;
+        s.open_genre = Some("Rock".into());
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        let (rect, _) = rt
+            .presented("genre-cover")
+            .expect("the genre hero renders a cover");
+        assert!(
+            rect[2] > 150.0,
+            "the genre hero shows the full-size generated cover (176), not the 120 icon tile (drawn width {})",
+            rect[2]
         );
     }
 
@@ -18338,16 +19776,94 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("genre-search").is_some(), "the search box renders");
         assert!(
-            rt.find("album-track-0").is_some() && rt.find("album-track-1").is_some(),
+            rt.find("track-1").is_some() && rt.find("track-2").is_some(),
             "both tracks show"
         );
-        // Type a query that matches only "Blue".
+        // Type a query that matches only "Blue" (track 1).
         rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
         rt.frame(0.0);
-        assert!(rt.find("album-track-0").is_some(), "the match stays");
+        assert!(rt.find("track-1").is_some(), "the match stays");
         assert!(
-            rt.find("album-track-1").is_none(),
+            rt.find("track-2").is_none(),
             "the non-match is filtered out"
+        );
+    }
+
+    /// Toggling the shared Tracks loudness sort reorders the genre's track list, the same
+    /// control and state the Tracks page uses. Two tracks whose DR order differs from their
+    /// base (title) order must swap top-to-bottom when DR sort turns on.
+    #[test]
+    fn toggling_the_loudness_sort_reorders_the_genre_list() {
+        fn dr_track(id: u32, title: &str, dr: f32) -> soul_player_host::TrackView {
+            soul_player_host::TrackView {
+                id,
+                title: Some(title.into()),
+                artist: Some("A".into()),
+                album: Some("Alb".into()),
+                genre: Some("Jazz".into()),
+                duration_secs: 1.0,
+                loudness: Some(soul_player_host::TrackLoudness {
+                    integrated_lufs: -14.0,
+                    lra: 5.0,
+                    true_peak_dbtp: -1.0,
+                    plr: 8.0,
+                    dr,
+                }),
+                album_key: crate::views::albums::test_album_key(Some("Alb")),
+                ..Default::default()
+            }
+        }
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.show_loudness_columns = true;
+        // Base (title) order is track 1 ("Aaa") then track 2 ("Bbb"); DR order is the
+        // reverse (track 2 has the higher DR, so it sorts first under DR).
+        s.library = vec![dr_track(1, "Aaa", 6.0), dr_track(2, "Bbb", 14.0)];
+        s.route = Route::Genre;
+        s.open_genre = Some("Jazz".into());
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+
+        // Row order top-to-bottom, read by each row's vertical position.
+        let order = |rt: &Runtime<State>| -> Vec<u32> {
+            let mut rows: Vec<(f32, u32)> = [1u32, 2]
+                .iter()
+                .filter_map(|&id| rt.find(&format!("track-{id}")).map(|(_, y)| (y, id)))
+                .collect();
+            rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            rows.into_iter().map(|(_, id)| id).collect()
+        };
+        assert_eq!(order(&rt), vec![1, 2], "base order follows the title axis");
+
+        // Turn on the DR sort, the way `set_loudness_sort` does: record it AND physically
+        // re-sort the library (its `host.views_by` re-fetch is skipped here since this
+        // headless handle has no scanned library to re-fetch). The genre list then
+        // reorders exactly as the Tracks page does.
+        rt.update(|st: &mut State, _tx: &mut Tx| {
+            st.loudness_sort = Some(LoudnessKey::Dr);
+            sort_by_loudness(&mut st.library, LoudnessKey::Dr);
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let sorted_ids = rt.state.visible_genre_tracks("Jazz", &[2, 1], "").1;
+        assert_eq!(
+            &*sorted_ids,
+            &[2, 1],
+            "visible_genre_tracks returns the genre in DR order (track 2 first)"
+        );
+        assert_eq!(
+            order(&rt),
+            vec![2, 1],
+            "DR sort puts the higher-DR track (2) first"
         );
     }
 
@@ -18703,10 +20219,14 @@ mod tests {
         assert!(rt.find("album-play-all").is_some(), "a Play-all button");
         assert!(rt.find("detail-back").is_some(), "a back link");
         assert!(
-            rt.find("album-track-0").is_some() && rt.find("album-track-1").is_some(),
-            "both album tracks are listed"
+            rt.find("track-1").is_some() && rt.find("track-2").is_some(),
+            "both album tracks are listed (shared track row, keyed by id)"
         );
-        click(&mut rt, "album-track-1");
+        assert!(
+            rt.find("track-cover-1").is_none(),
+            "album-detail rows show no cover thumbnail (the album art is the hero)"
+        );
+        click(&mut rt, "track-2");
         assert_eq!(
             rt.state.host.recorded_commands(),
             vec![Command::PlayContext {
@@ -18722,7 +20242,7 @@ mod tests {
         );
     }
 
-    /// The album detail page's track rows share `albums::detail_track_row`
+    /// The album detail page's track rows share the one `views::track_row`
     /// with the main track list, so a track carrying a remote source
     /// (`TrackView::remote_source == Some(host)`) must show the SAME subtle
     /// cloud badge and hover tooltip ([`El::help`]) there too, not just in
@@ -19438,6 +20958,372 @@ mod tests {
         assert!(rt.find("appearance").is_some(), "back to Appearance");
     }
 
+    /// The Appearance theme grid lists System, the built-ins, and every custom
+    /// theme, and clicking a card selects it.
+    #[test]
+    fn theme_grid_lists_builtins_and_customs_and_selects() {
+        let _guard = config::use_test_config_dir();
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("theme-card-system").is_some(), "System card");
+        assert!(rt.find("theme-card-day").is_some(), "Day card");
+        assert!(rt.find("theme-card-night").is_some(), "Night card");
+        assert!(rt.find("theme-card-ocean").is_some(), "custom card");
+        click_key(&mut rt, "theme-card-ocean");
+        assert_eq!(rt.state.active_theme, "ocean");
+    }
+
+    /// Pure import core: valid JSON is added and selected; invalid input is
+    /// rejected with errors and changes nothing.
+    #[test]
+    fn import_theme_json_adds_valid_and_rejects_invalid() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        let r = import_theme_json(&mut s, &serde_json::to_string(&spec).unwrap());
+        assert!(r.errors.is_empty());
+        assert!(s.custom_themes.iter().any(|t| t.id == "ocean"));
+        assert_eq!(s.active_theme, "ocean");
+
+        let before = s.custom_themes.len();
+        let r = import_theme_json(&mut s, "{ not json");
+        assert!(!r.errors.is_empty());
+        assert_eq!(s.custom_themes.len(), before, "nothing added on bad JSON");
+
+        let reserved = crate::theme::test_spec("night", "X", true);
+        let r = import_theme_json(&mut s, &serde_json::to_string(&reserved).unwrap());
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| matches!(e, crate::theme::ThemeIssue::ReservedName))
+        );
+    }
+
+    /// End-to-end: Import opens an open-file dialog; answering it with a valid
+    /// theme adds and selects it.
+    #[test]
+    fn importing_a_theme_file_through_the_button() {
+        let _guard = config::use_test_config_dir();
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        let path = std::env::temp_dir().join(format!("soul-theme-in-{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-import");
+        rt.frame(0.0);
+        let (kind, _opts) = rt.file_dialog().expect("Import opens a file dialog");
+        assert_eq!(kind, FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        assert!(rt.state.custom_themes.iter().any(|t| t.id == "ocean"));
+        assert_eq!(rt.state.active_theme, "ocean");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// End-to-end: Export opens a save dialog; answering it writes the theme JSON.
+    #[test]
+    fn exporting_a_custom_theme_through_the_button() {
+        let _guard = config::use_test_config_dir();
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-export-ocean");
+        rt.frame(0.0);
+        let (kind, _opts) = rt.file_dialog().expect("Export opens a save dialog");
+        assert_eq!(kind, FileDialogKind::Save);
+        let out = std::env::temp_dir().join(format!("soul-theme-out-{}.json", std::process::id()));
+        rt.resolve_file_dialog(Some(out.clone())).unwrap();
+        rt.frame(0.0);
+        let txt = std::fs::read_to_string(&out).expect("export wrote the file");
+        assert!(txt.contains("\"id\": \"ocean\""), "wrote the theme: {txt}");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Delete asks for confirmation first, then removes the theme and its file,
+    /// falling back to the system theme when the deleted one was active.
+    #[test]
+    fn deleting_a_custom_theme_confirms_then_removes() {
+        let _guard = config::use_test_config_dir();
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        config::save_custom_theme(&spec).unwrap();
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes.push(spec);
+        st.active_theme = "ocean".to_string();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        // Clicking Delete arms the in-card confirmation (Confirm/Cancel appear).
+        click_key(&mut rt, "theme-delete-ocean");
+        rt.frame(0.0);
+        assert_eq!(rt.state.theme_delete_confirm.as_deref(), Some("ocean"));
+        assert!(
+            rt.find("theme-delete-confirm-ocean").is_some(),
+            "confirm chip shows"
+        );
+        assert!(
+            rt.find("theme-delete-cancel-ocean").is_some(),
+            "cancel chip shows"
+        );
+        // Confirming (the chip's action) deletes the theme, removes its file, and
+        // falls back to the system theme. The action is exercised directly: the
+        // Confirm/Cancel chips are adjacent and small, which `click_key` cannot
+        // target reliably (see the keyboard-shortcuts note).
+        delete_custom_theme(&mut rt.state, "ocean");
+        assert!(rt.state.custom_themes.is_empty(), "removed from state");
+        assert_eq!(rt.state.active_theme, "system", "fell back to system");
+        assert!(config::load_custom_themes().is_empty(), "file removed");
+    }
+
+    /// The editor: open New, edit a token, Save. The theme is added, persisted,
+    /// and selected, and the editor closes.
+    #[test]
+    fn theme_editor_new_edit_and_save() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_new(&mut s, true);
+        assert!(s.theme_editor.is_some(), "editor open");
+        s.theme_name_buf = rune::TextEdit::new("My Theme");
+        // Edit bg (token 0).
+        theme_edit_token_start(&mut s, 0);
+        s.theme_edit_buf = rune::TextEdit::new("#102030");
+        commit_theme_token(&mut s);
+        assert_eq!(s.theme_editor.as_ref().unwrap().draft.colors.bg, "#102030");
+        save_theme_editor(&mut s);
+        assert!(s.theme_editor.is_none(), "closed on save");
+        let saved = s
+            .custom_themes
+            .iter()
+            .find(|t| t.name == "My Theme")
+            .expect("theme saved");
+        assert_eq!(saved.colors.bg, "#102030");
+        assert_eq!(s.active_theme, saved.id, "the new theme is selected");
+        assert!(
+            !config::load_custom_themes().is_empty(),
+            "persisted to disk"
+        );
+    }
+
+    /// Save is refused while a critical contrast pair fails; the editor stays
+    /// open and the error is surfaced.
+    #[test]
+    fn theme_editor_save_blocks_on_failing_contrast() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_new(&mut s, true);
+        s.theme_name_buf = rune::TextEdit::new("Bad");
+        theme_edit_token_start(&mut s, 0); // bg
+        s.theme_edit_buf = rune::TextEdit::new("#111111");
+        commit_theme_token(&mut s);
+        theme_edit_token_start(&mut s, 1); // fg, nearly equal to bg
+        s.theme_edit_buf = rune::TextEdit::new("#131313");
+        commit_theme_token(&mut s);
+        save_theme_editor(&mut s);
+        assert!(s.theme_editor.is_some(), "stays open on bad contrast");
+        assert!(s.theme_feedback.as_ref().unwrap().errors.iter().any(|e| {
+            matches!(
+                e,
+                crate::theme::ThemeIssue::Contrast {
+                    pair: 0,
+                    critical: true,
+                    ..
+                }
+            )
+        }));
+    }
+
+    /// The colour picker: opening a token seeds the working HSV, the hue/sat/val
+    /// setters write a valid hex onto the draft, and the hue survives a greyscale
+    /// value (where hue is otherwise undefined).
+    #[test]
+    fn color_picker_sliders_update_the_token() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_new(&mut s, true);
+        theme_edit_token_start(&mut s, 3); // primary
+        assert!(s.theme_edit_hsv.is_some(), "picker seeds a working HSV");
+
+        // Set a pure red via the sliders.
+        theme_picker_set_hue(&mut s, 0.0);
+        theme_picker_set_sv(&mut s, 1.0, 1.0);
+        assert_eq!(
+            s.theme_editor.as_ref().unwrap().draft.colors.primary,
+            "#ff0000",
+            "sliders write hex onto the draft"
+        );
+        // The hex buffer mirrors the sliders so the field tracks them.
+        assert_eq!(s.theme_edit_buf.text, "#ff0000");
+
+        // Drop the value to black, then raise it: the hue (red) is preserved.
+        theme_picker_set_sv(&mut s, 1.0, 0.0);
+        assert_eq!(s.theme_edit_hsv.unwrap()[0], 0.0, "hue kept at black");
+        theme_picker_set_sv(&mut s, 1.0, 1.0);
+        assert_eq!(
+            s.theme_editor.as_ref().unwrap().draft.colors.primary,
+            "#ff0000",
+            "back to red, not reset to another hue"
+        );
+
+        // Typing a hex re-seeds the working HSV so the sliders follow it.
+        s.theme_edit_buf = rune::TextEdit::new("#00ff00");
+        theme_commit_hex(&mut s);
+        let [h, _, _] = s.theme_edit_hsv.unwrap();
+        assert!((h - 120.0).abs() < 1.0, "typed green re-seeds hue ~120");
+    }
+
+    /// Edit opens the editor on the existing theme and keeps its id on save.
+    #[test]
+    fn theme_editor_edit_keeps_the_id() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        s.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        open_theme_editor_edit(&mut s, "ocean");
+        let ed = s.theme_editor.as_ref().expect("editor open");
+        assert_eq!(ed.editing_existing.as_deref(), Some("ocean"));
+        assert_eq!(s.theme_name_buf.text, "Ocean");
+        save_theme_editor(&mut s);
+        assert_eq!(
+            s.custom_themes.iter().filter(|t| t.id == "ocean").count(),
+            1,
+            "no duplicate on edit-save"
+        );
+    }
+
+    /// A new theme whose name matches an existing custom theme is a duplicate:
+    /// detected, and the save is refused (the editor stays open).
+    #[test]
+    fn theme_editor_blocks_a_duplicate_name() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        s.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        open_theme_editor_new(&mut s, true);
+        s.theme_name_buf = rune::TextEdit::new("Ocean"); // slug "ocean" already taken
+        let draft = theme_editor_draft(&s).unwrap();
+        assert!(theme_name_collides(&s, &draft), "duplicate name detected");
+        save_theme_editor(&mut s);
+        assert_eq!(
+            s.custom_themes.iter().filter(|t| t.id == "ocean").count(),
+            1,
+            "the duplicate was not saved"
+        );
+        assert!(s.theme_editor.is_some(), "editor stays open on duplicate");
+    }
+
+    /// The Spruce built-in is selectable and resolves to its palette.
+    #[test]
+    fn spruce_builtin_is_selectable() {
+        let mut s = settings_state(&[], &[]);
+        set_active_theme(&mut s, "spruce".to_string());
+        assert_eq!(s.active_theme, "spruce");
+        let p = current_palette(&s, false);
+        assert_eq!(p.bg, crate::theme::resolve_palette("spruce", &[], false).bg);
+    }
+
+    /// Editing a built-in forks it into a NEW custom seeded from its colours
+    /// (built-ins cannot be changed in place), which then saves as a custom.
+    #[test]
+    fn editing_a_builtin_forks_it_to_a_new_custom() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        open_theme_editor_fork(&mut s, "spruce", false);
+        let ed = s.theme_editor.as_ref().expect("editor open");
+        assert!(ed.editing_existing.is_none(), "a fork is a new theme");
+        let spruce_bg = crate::theme::resolve_spec("spruce", &[], false).colors.bg;
+        assert_eq!(ed.draft.colors.bg, spruce_bg, "seeded from Spruce");
+        assert!(!s.theme_name_buf.text.is_empty(), "has a copy name");
+        save_theme_editor(&mut s);
+        assert!(
+            s.custom_themes.iter().any(|t| t.colors.bg == spruce_bg),
+            "the fork saved as a custom theme"
+        );
+    }
+
+    /// A built-in theme card offers Duplicate + Export (it can't be edited in
+    /// place); a custom offers Edit + Export + Delete; System (a meta-selection)
+    /// offers none.
+    #[test]
+    fn builtin_cards_offer_duplicate_custom_offers_edit() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut st = settings_state(&[], &[]);
+        st.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        let mut rt = Runtime::new(st, view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        // Built-ins: Duplicate, not Edit (Edit never silently makes a copy).
+        assert!(
+            rt.find("theme-duplicate-day").is_some(),
+            "Day has Duplicate"
+        );
+        assert!(
+            rt.find("theme-edit-day").is_none(),
+            "Day has no in-place Edit"
+        );
+        assert!(rt.find("theme-export-night").is_some(), "Night has Export");
+        assert!(
+            rt.find("theme-duplicate-spruce").is_some(),
+            "Spruce has Duplicate"
+        );
+        // Custom: edits in place, no Duplicate action.
+        assert!(rt.find("theme-edit-ocean").is_some(), "custom has Edit");
+        assert!(
+            rt.find("theme-duplicate-ocean").is_none(),
+            "custom is not Duplicated"
+        );
+        assert!(rt.find("theme-delete-ocean").is_some(), "custom has Delete");
+        assert!(
+            rt.find("theme-duplicate-system").is_none(),
+            "System has no Duplicate"
+        );
+        assert!(
+            rt.find("theme-delete-day").is_none(),
+            "a built-in has no Delete"
+        );
+    }
+
+    /// End-to-end: the New theme button opens the editor modal with its controls.
+    #[test]
+    fn new_theme_button_opens_the_editor() {
+        let _guard = config::use_test_config_dir();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 1400.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "theme-new");
+        rt.frame(0.0);
+        assert!(rt.state.theme_editor.is_some(), "editor opened");
+        assert!(rt.find("theme-editor").is_some(), "modal renders");
+        assert!(rt.find("theme-editor-name").is_some(), "name field");
+        assert!(rt.find("theme-editor-color-bg").is_some(), "bg token row");
+        assert!(rt.find("theme-editor-save").is_some(), "save button");
+    }
+
     #[test]
     fn settings_controls_apply_their_effect_on_click() {
         // These clicks persist (theme/ReplayGain `save_*`), isolate config to a
@@ -19447,14 +21333,14 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        // Appearance (the default tab): clicking a theme updates the preference.
+        // Appearance (the default tab): clicking a theme updates the selection.
         let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
         rt.frame(0.0);
         assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
-        click_key(&mut rt, "theme-dark");
-        assert_eq!(rt.state.theme_pref, ThemePref::Dark);
-        click_key(&mut rt, "theme-light");
-        assert_eq!(rt.state.theme_pref, ThemePref::Light);
+        click_key(&mut rt, "theme-card-night");
+        assert_eq!(rt.state.active_theme, "night");
+        click_key(&mut rt, "theme-card-day");
+        assert_eq!(rt.state.active_theme, "day");
         // Assert only the click-driven transition, like the theme buttons above.
         click_key(&mut rt, "album-year-release");
         assert_eq!(rt.state.album_year, config::AlbumYearSource::Release);
@@ -19546,12 +21432,15 @@ mod tests {
         );
     }
 
-    /// DR is the headline loudness indicator and renders at every width; Integrated LUFS
-    /// is secondary and joins only on a wide pane (where there is room beside artist/album).
-    /// This matches the design and guards the overflow regression that first appeared when
-    /// BOTH columns were added to every non-compact row.
+    /// The loudness columns, end to end through the real `view`: on a wide pane DR (the
+    /// headline) and Integrated LUFS (secondary) both render; on a phone-width (compact)
+    /// pane BOTH drop so the folded title/artist keep their room. This guards the overflow
+    /// regression that first appeared when both columns were added to every row, and the
+    /// 320px title-crush that appeared when DR alone stayed on a compact pane. (The Standard
+    /// tier, where DR shows but LUFS does not, is pinned precisely in
+    /// `library::tracks_header_row_shows_the_labels_its_tier_reveals`.)
     #[test]
-    fn dr_shows_everywhere_but_lufs_only_on_a_wide_pane() {
+    fn dr_and_lufs_show_on_a_wide_pane_and_both_drop_on_a_compact_one() {
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -19580,9 +21469,8 @@ mod tests {
 
         // Narrow but still a desktop window (>= the 640 mobile breakpoint, so the library
         // renders rather than the mobile menu): the ~440pt pane is the compact tier, where
-        // DR still shows (the headline) but LUFS drops so the folded title/artist keep their
-        // room. A fresh scan, so read its own first id (scan-assigned ids need not match the
-        // wide state's).
+        // the whole loudness pair drops so the folded title/artist keep their room. A fresh
+        // scan, so read its own first id (scan-assigned ids need not match the wide state's).
         let narrow_state = populated();
         let narrow_tid = narrow_state
             .library
@@ -19593,12 +21481,12 @@ mod tests {
         narrow.frame(0.0);
         narrow.frame(0.0);
         assert!(
-            narrow.find(&format!("dr-{narrow_tid}")).is_some(),
-            "the DR column still shows on a narrow pane"
+            narrow.find(&format!("dr-{narrow_tid}")).is_none(),
+            "the DR column drops on a compact pane so the title keeps its room"
         );
         assert!(
             narrow.find(&format!("lufs-{narrow_tid}")).is_none(),
-            "the LUFS column is hidden on a narrow pane"
+            "the LUFS column is hidden on a compact pane"
         );
     }
 
@@ -21276,9 +23164,12 @@ mod tests {
         );
     }
 
-    /// Each track row offers an add-to-queue button (`Command::Enqueue`).
+    /// Each track row carries the Spotify-style ⋯ "more" button (keyed
+    /// `track-more-{id}`, revealed on hover) that opens the shared context menu, and
+    /// no longer the old inline `+` enqueue button. The menu's own actions are
+    /// unit-tested in `views::track_row::tests`.
     #[test]
-    fn track_rows_offer_add_to_queue() {
+    fn track_rows_offer_the_more_menu_button() {
         let host = PlayerHandle::offline();
         host.open_folder(&testdata_dir()).expect("scan testdata");
         let s = State::new(host);
@@ -21290,8 +23181,274 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         assert!(
-            rt.find(&format!("enqueue-{first_id}")).is_some(),
-            "a track row offers an add-to-queue button"
+            rt.find(&format!("track-more-{first_id}")).is_some(),
+            "a track row offers the ⋯ more-options button"
+        );
+        assert!(
+            rt.find(&format!("enqueue-{first_id}")).is_none(),
+            "the old inline + enqueue button is gone"
+        );
+    }
+
+    /// A fully-populated single-track library over a recording host, with the themed track
+    /// menu already open for that track (bypassing the hover-revealed ⋯ button's opacity so
+    /// the test drives the menu, not the reveal). `remote` toggles the file-ops group.
+    fn track_menu_open(remote: bool) -> Runtime<State> {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.library = vec![soul_player_host::TrackView {
+            id: 7,
+            title: Some("Aria".into()),
+            artist: Some("Composer".into()),
+            album: Some("Amp".into()),
+            duration_secs: 60.0,
+            remote_source: remote.then(|| "listen.home.lan".to_string()),
+            ..Default::default()
+        }];
+        views::track_menu::open_track_menu(
+            &mut s,
+            views::track_menu::TrackMenu {
+                id: 7,
+                ids: std::rc::Rc::from([7u32]),
+                start: 0,
+                anchor: views::track_menu::MenuAnchor::At(100.0, 100.0),
+                remote,
+                artist: Some("Composer".into()),
+                album: Some(AlbumRef::by_name("Amp")),
+            },
+        );
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    /// The open themed menu renders its panel and its icon+label rows (replacing the native
+    /// OS popup, which showed no icons off macOS and did not exist on Linux).
+    #[test]
+    fn the_track_menu_renders_its_rows() {
+        let rt = track_menu_open(false);
+        assert!(rt.find("track-menu").is_some(), "the panel renders");
+        for id in [
+            "track-menu-play",
+            "track-menu-play-next",
+            "track-menu-enqueue",
+            "track-menu-add-to-playlist",
+            "track-menu-go-to-artist",
+            "track-menu-go-to-album",
+            "track-menu-open-folder",
+        ] {
+            assert!(rt.find(id).is_some(), "{id} renders");
+        }
+    }
+
+    /// A remote track's menu hides the file-ops group (no local file to reveal).
+    #[test]
+    fn the_track_menu_hides_open_folder_for_a_remote_track() {
+        let rt = track_menu_open(true);
+        assert!(rt.find("track-menu").is_some(), "the menu still opens");
+        assert!(
+            rt.find("track-menu-open-folder").is_none(),
+            "a remote track has no containing folder to reveal"
+        );
+        assert!(
+            rt.find("track-menu-enqueue").is_some(),
+            "the non-file actions remain"
+        );
+    }
+
+    /// The menu is light-dismiss: Escape closes it (via `handle_key`, which a bare test
+    /// `Runtime` does not auto-wire, so the test sets it like the other key-path tests).
+    #[test]
+    fn the_track_menu_closes_on_escape() {
+        let mut rt = track_menu_open(false);
+        rt.on_key = Some(handle_key);
+        assert!(rt.find("track-menu").is_some());
+        key(&mut rt, Key::Escape);
+        rt.frame(0.0);
+        assert!(rt.find("track-menu").is_none(), "Escape dismisses the menu");
+    }
+
+    /// Open the menu for the local track (id 7) and click one item; EVERY pick must close
+    /// the menu, so that is asserted here and each per-item test only checks the side effect.
+    fn track_menu_pick(item: &str) -> Runtime<State> {
+        let mut rt = track_menu_open(false);
+        click_key(&mut rt, item);
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-menu").is_none(),
+            "picking {item} closes the menu"
+        );
+        rt
+    }
+
+    /// Play plays the row's context from the clicked track.
+    #[test]
+    fn track_menu_play_plays_the_context() {
+        let rt = track_menu_pick("track-menu-play");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::PlayContext {
+                ids: vec![7],
+                start: 0,
+            }),
+        );
+    }
+
+    /// Play next queues the track to play after the current one.
+    #[test]
+    fn track_menu_play_next_sends_play_next() {
+        let rt = track_menu_pick("track-menu-play-next");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::PlayNext(7)),
+        );
+    }
+
+    /// Add to queue appends the track to the override queue.
+    #[test]
+    fn track_menu_add_to_queue_sends_enqueue() {
+        let rt = track_menu_pick("track-menu-enqueue");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::Enqueue(7)),
+        );
+    }
+
+    /// Add to playlist opens the themed membership overlay for that track.
+    #[test]
+    fn track_menu_add_to_playlist_opens_the_overlay() {
+        let rt = track_menu_pick("track-menu-add-to-playlist");
+        assert_eq!(
+            rt.state.add_to_playlist_for,
+            vec![7],
+            "the add-to-playlist overlay targets the clicked track"
+        );
+    }
+
+    /// Go to artist navigates to that artist's detail page.
+    #[test]
+    fn track_menu_go_to_artist_navigates() {
+        let rt = track_menu_pick("track-menu-go-to-artist");
+        assert!(matches!(rt.state.route, Route::Artist));
+        assert_eq!(rt.state.open_artist.as_deref(), Some("Composer"));
+    }
+
+    /// Go to album navigates to that album's detail page.
+    #[test]
+    fn track_menu_go_to_album_navigates() {
+        let rt = track_menu_pick("track-menu-go-to-album");
+        assert!(matches!(rt.state.route, Route::Album));
+        assert_eq!(
+            rt.state.open_album.as_ref().map(|a| a.name.as_str()),
+            Some("Amp"),
+        );
+    }
+
+    /// Open containing folder is wired and closes the menu. The folder reveal is a
+    /// fire-and-forget `open::that` (not a host command, and this headless handle resolves
+    /// no local path), so there is nothing to record: the item exists, the pick closes, and
+    /// no spurious host command is sent. The path resolution itself is unit-tested in
+    /// `views::track_menu` (`containing_folder_is_the_parent_of_a_local_file`).
+    #[test]
+    fn track_menu_open_folder_is_wired_and_closes() {
+        let rt = track_menu_pick("track-menu-open-folder");
+        assert!(
+            rt.state.host.recorded_commands().is_empty(),
+            "revealing a folder sends no host command"
+        );
+    }
+
+    /// The Tracks page (recording host) with the menu open for the FIRST row, anchored far
+    /// right so the panel does not cover the rows on the left.
+    fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
+        let host = PlayerHandle::recording();
+        host.open_folder(&testdata_dir()).expect("scan testdata");
+        let s = State::new(host);
+        let (id1, id2) = (s.library[0].id, s.library[1].id);
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1400.0, 900.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([id1, id2]);
+        rt.update(move |st: &mut State, _tx| {
+            views::track_menu::open_track_menu(
+                st,
+                views::track_menu::TrackMenu {
+                    id: id1,
+                    ids,
+                    start: 0,
+                    anchor: views::track_menu::MenuAnchor::At(1200.0, 500.0),
+                    remote: false,
+                    artist: None,
+                    album: None,
+                },
+            );
+        });
+        rt.frame(0.0);
+        (rt, id1, id2)
+    }
+
+    /// Click-through dismiss: left-clicking a track plays it AND closes the open menu in one
+    /// click (there is no blocking scrim, so the press reaches the row).
+    #[test]
+    fn left_click_a_track_plays_and_closes_the_open_menu() {
+        let (mut rt, _id1, id2) = tracks_with_menu_on_first_row();
+        click_key(&mut rt, &format!("track-{id2}"));
+        assert!(rt.state.track_menu.is_none(), "the menu closes");
+        assert!(
+            matches!(
+                rt.state.host.recorded_commands().last(),
+                Some(Command::PlayContext { .. })
+            ),
+            "and the clicked track plays"
+        );
+    }
+
+    /// Right-clicking another track switches the menu to it (closes the first, opens the
+    /// second) in one gesture.
+    #[test]
+    fn right_click_another_track_switches_the_menu() {
+        let (mut rt, id1, id2) = tracks_with_menu_on_first_row();
+        assert_eq!(rt.state.track_menu.as_ref().map(|m| m.id), Some(id1));
+        let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.track_menu.as_ref().map(|m| m.id),
+            Some(id2),
+            "the menu moves to the right-clicked track"
+        );
+    }
+
+    /// A press on empty content (below the rows, where nothing else handles it) dismisses the
+    /// menu universally, via the root-level catch `view` mounts only while a menu is open.
+    #[test]
+    fn a_press_in_empty_content_closes_the_menu() {
+        let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();
+        assert!(rt.find("track-menu").is_some());
+        rt.pointer_move(700.0, 760.0);
+        rt.pointer_down(700.0, 760.0);
+        rt.pointer_up(700.0, 760.0);
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-menu").is_none(),
+            "a press on empty content dismisses the menu"
         );
     }
 
@@ -21611,6 +23768,93 @@ mod tests {
     // Collapse and the resize handle are desktop-only. See the original's
     // `MainLayout` / `LeftSidebar` / `NavBar`.
 
+    /// The responsive breakpoint has exactly one reader: `ui::Viewport::from_width`.
+    /// Every other "are we mobile?" decision must go through `Viewport` / `LayoutMode`,
+    /// never a bespoke constant or a hand-rolled width-vs-640 comparison. This keeps
+    /// the responsive mode one enforced concept across the whole app, not just the
+    /// sidebar. (Companion to `dropdowns_only_use_the_shared_component`.)
+    ///
+    /// Scans every `src/**/*.rs`, comments stripped. A line is skipped if it contains
+    /// the `contains` call so this scanner's own predicate lines, which necessarily
+    /// hold the banned substrings, never self-flag while `main.rs` (where the scanner
+    /// lives and where `view()` decides mobile) stays in scope. A bare 640 literal is
+    /// NOT an offense: it is a legitimate window HEIGHT in several test viewports; only
+    /// a comparison against 640 is.
+    #[test]
+    fn mobile_is_only_decided_through_the_viewport() {
+        use std::path::PathBuf;
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let is_ui = rel == "ui.rs";
+                let text = std::fs::read_to_string(&path).expect("read src file");
+                for (i, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    // Skip the scanner's own predicate lines (and any incidental string
+                    // search), so the banned substrings in this test do not self-flag.
+                    if code.contains(".contains(") {
+                        continue;
+                    }
+                    // Offender messages must NOT themselves contain the banned
+                    // substrings (these lines lack the contains call, so they are
+                    // scanned): keep them token-free so the scanner never self-flags.
+                    let here = |msg: &str| format!("{rel}:{} {} // {}", i + 1, line.trim(), msg);
+                    // (a) the breakpoint symbol may be read only inside ui.rs.
+                    if !is_ui && code.contains("breakpoint::MOBILE") {
+                        offenders.push(here(
+                            "reads the breakpoint symbol outside ui.rs; use ui::Viewport",
+                        ));
+                    }
+                    // (b) nobody may re-introduce a bespoke breakpoint constant.
+                    if code.contains("MOBILE_BREAKPOINT") {
+                        offenders.push(here(
+                            "declares a bespoke breakpoint const; use ui::Viewport",
+                        ));
+                    }
+                    // (c) no hand-rolled width/breakpoint comparison outside ui.rs.
+                    if !is_ui
+                        && (code.contains("< 640")
+                            || code.contains("<= 640")
+                            || code.contains("> 640")
+                            || code.contains(">= 640")
+                            || code.contains("<640")
+                            || code.contains("<=640")
+                            || code.contains(">640")
+                            || code.contains(">=640")
+                            || code.contains("640 <")
+                            || code.contains("640 >")
+                            || code.contains("640<")
+                            || code.contains("640>"))
+                    {
+                        offenders.push(here(
+                            "hand-rolls a width/breakpoint comparison; use ui::Viewport",
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "responsive checks must go through ui::Viewport, not a bespoke breakpoint:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// Boot `view` at a logical window size, settling two frames so the root's
     /// committed width drives the mobile branch (the first frame reads no prior
     /// layout and falls back to desktop).
@@ -21691,6 +23935,84 @@ mod tests {
         assert!(
             rt.find("sidebar").is_some(),
             "the sidebar menu is shown again"
+        );
+    }
+
+    /// On the mobile CONTENT screen the back arrow lives IN the title bar and still
+    /// coexists with the trailing scan-activity and remote (cloud) indicators
+    /// without overflowing: the scan widget picks its narrow variant from the band
+    /// width. Swept across phone widths.
+    #[test]
+    fn the_mobile_title_bar_fits_back_scan_and_cloud() {
+        for w in [360.0_f32, 420.0, 540.0] {
+            let rt = booted(w, 760.0, |s| {
+                s.route = Route::Albums;
+                s.mobile_show_content = true;
+                s.scan_progress = Some(ScanProgress {
+                    phase: soul_player_host::ScanPhase::Extracting,
+                    done: 1024,
+                    total: 1210,
+                });
+                s.sources.push(online_remote_status("http://cloud.test"));
+            });
+            assert!(
+                rt.find("mobile-back").is_some(),
+                "@{w}: back lives in the band"
+            );
+            assert!(
+                rt.find("titlebar-scan").is_some(),
+                "@{w}: the scan widget shows"
+            );
+            assert!(
+                rt.find("remote-health-indicator").is_some(),
+                "@{w}: the cloud indicator shows"
+            );
+            let over = horizontal_overflows(&rt, w);
+            assert!(
+                over.is_empty(),
+                "@{w}pt: the mobile title bar overflowed:\n{}",
+                over.join("\n")
+            );
+        }
+    }
+
+    /// The mobile menu is a launcher, not a rail: it shows NO selection chrome.
+    /// Even on a route that would light a tab on desktop, the menu drops every nav
+    /// dot (option B) so nothing reads as "selected".
+    #[test]
+    fn the_mobile_menu_drops_the_nav_selection_dots() {
+        // Narrow window + menu shown, on the Albums route (a desktop rail would
+        // fill the Albums dot).
+        let rt = booted(500.0, 720.0, |s| s.route = Route::Albums);
+        assert!(rt.find("sidebar").is_some(), "the mobile menu renders");
+        for key in [
+            "nav-home-dot",
+            "nav-albums-dot",
+            "nav-artists-dot",
+            "nav-playlists-dot",
+            "nav-genres-dot",
+            "nav-library-dot",
+        ] {
+            assert!(
+                rt.find(key).is_none(),
+                "{key} must not render on the mobile menu (no selection chrome)"
+            );
+        }
+    }
+
+    /// The desktop rail keeps its nav dots (the selection indicator): the menu-only
+    /// suppression must not leak onto desktop.
+    #[test]
+    fn the_desktop_rail_keeps_the_nav_selection_dots() {
+        // A wide window boots the desktop rail (booted sets sidebar_collapsed = false).
+        let rt = booted(1100.0, 720.0, |s| s.route = Route::Albums);
+        assert!(
+            rt.find("nav-albums-dot").is_some(),
+            "the rail shows the active nav dot"
+        );
+        assert!(
+            rt.find("nav-home-dot").is_some(),
+            "the rail shows every nav dot"
         );
     }
 
@@ -21846,22 +24168,34 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let labels: Vec<Option<String>> = (0..3)
-            .map(|i| el_info(&rt, &format!("album-track-{i}")).label)
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                Some("Intro".into()),
-                Some("Theme".into()),
-                Some("Reprise".into())
-            ],
-            "disc 1 (tracks 5, 6) then disc 2"
+        // Display order is (disc, track): Intro (d1 t5, id 1), Theme (d1 t6, id 2),
+        // Reprise (d2 t1, id 3). Rows key by track id (the shared row), so look them up
+        // by id; each row's accessible label leads with its title.
+        let label = |id: u32| {
+            el_info(&rt, &format!("track-{id}"))
+                .label
+                .unwrap_or_default()
+        };
+        assert!(
+            label(1).starts_with("Intro"),
+            "id 1 is Intro, got {:?}",
+            label(1)
         );
-        let no = |i: usize| el_info(&rt, &format!("album-track-{i}-no")).text;
+        assert!(
+            label(2).starts_with("Theme"),
+            "id 2 is Theme, got {:?}",
+            label(2)
+        );
+        assert!(
+            label(3).starts_with("Reprise"),
+            "id 3 is Reprise, got {:?}",
+            label(3)
+        );
+        let no = |id: u32| el_info(&rt, &format!("track-num-{id}")).text;
         assert_eq!(
-            (no(0), no(1), no(2)),
-            (Some("5".into()), Some("6".into()), Some("1".into()))
+            (no(1), no(2), no(3)),
+            (Some("5".into()), Some("6".into()), Some("1".into())),
+            "the leading cell shows each track's per-disc NUMBER, not a running index"
         );
         assert_eq!(
             el_info(&rt, "album-disc-1-title").text.as_deref(),
@@ -21876,8 +24210,15 @@ mod tests {
             Some("3 min")
         );
         let y = |k: &str| el_info(&rt, k).rect[1];
-        assert!(y("album-disc-1") < y("album-track-0"));
-        assert!(y("album-track-1") < y("album-disc-2") && y("album-disc-2") < y("album-track-2"));
+        assert!(
+            y("album-disc-1") < y("track-1"),
+            "disc-1 header tops disc 1"
+        );
+        assert!(
+            y("track-1") < y("track-2"),
+            "within disc 1, track 5 (Intro) precedes track 6 (Theme)"
+        );
+        assert!(y("track-2") < y("album-disc-2") && y("album-disc-2") < y("track-3"));
     }
 
     /// A single-disc album draws no disc header.
@@ -21908,7 +24249,7 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
         rt.frame(0.0);
-        assert!(rt.find("album-track-0").is_some());
+        assert!(rt.find("track-1").is_some());
         assert!(rt.find("album-disc-1").is_none());
     }
 
@@ -22768,9 +25109,12 @@ mod tests {
         ("settings-audio", scene_settings_audio),
         ("settings-audio-eq", scene_settings_audio_eq),
         ("settings-appearance", scene_settings_appearance),
+        ("settings-theme-editor", scene_settings_theme_editor),
+        ("settings-theme-picker", scene_settings_theme_picker),
         ("settings-about", scene_settings_about),
         ("settings-lang-open", scene_settings_lang_open),
         ("add-source-open", scene_add_source_open),
+        ("track-menu", scene_track_menu),
         ("organize-confirm", scene_organize_confirm),
         ("signal-path-open", scene_signal_path_open),
         ("crash-dialog", scene_crash_dialog),
@@ -22958,8 +25302,8 @@ mod tests {
             "with the resize handle"
         );
         assert!(
-            rt.find("mobile-top-bar").is_none(),
-            "and no mobile back bar on desktop"
+            rt.find("mobile-back").is_none(),
+            "and no mobile back control in the band on desktop"
         );
     }
 

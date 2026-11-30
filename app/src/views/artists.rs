@@ -1,9 +1,8 @@
 //! Artists grid + an artist's detail page, mirroring Albums (the original's
 //! Artists tab). Groups the flat library by artist; each card is a circular
 //! avatar with the artist name and a track count, and clicking one opens the
-//! artist's detail page (Top Songs + Discography). Reuses albums'
-//! `grid::responsive_grid` and `detail_track_row` so the two library pages stay
-//! consistent.
+//! artist's detail page (Top Songs + Discography). Reuses `grid::responsive_grid`
+//! and the shared `views::track_row` so the two library pages stay consistent.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -18,12 +17,15 @@ use soul_player_host::{Command, TrackView};
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::albums::{Album, detail_track_row};
+use crate::views::albums::Album;
 use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
 use crate::views::grid;
 use crate::views::icons;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::{cover, cover_from_path, group_remote_source};
+use crate::views::track_row::{
+    TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_row,
+};
 
 /// One grouped artist: display name, a track id to draw a cover from, every
 /// track id (in library order) for Play All / the detail list, and whether
@@ -137,7 +139,6 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             circular: true,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
-            dr: None, // artists span albums; DR is an album-level indicator
         },
         card_w,
         scale,
@@ -234,8 +235,13 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .key("artists")
         .grow(1.0)
         .min_h(0.0)
+        // `min_w(0)`: track the parent width, not the grid's min-content, so the grid
+        // reflows on resize-down instead of overflowing (see `albums_page`). Without it
+        // the measured width feeds back on itself and the grid never settles, the live
+        // symptom was the Artists grid "constantly moving".
+        .min_w(0.0)
         .child(search_bar)
-        .child(
+        .child(crate::views::scrollbar::attach_managed(
             // Scroll on the growing wrapper, not the grid, see `albums_page`: a flex-wrap
             // grid that is itself the growing scroll element stretches its wrapped rows
             // down the viewport when they don't fill it. Natural-height grid, growing
@@ -248,8 +254,12 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)
+                .min_w(0.0)
                 .child(grid),
-        )
+            "artists-scroll",
+            "artists-scrollbar",
+            p,
+        ))
 }
 
 /// An artist's detail page (the original's ArtistPage): a back link, a circular
@@ -310,6 +320,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         None, // no clock: artist meta is "albums, tracks", not a duration
         detail_actions("artist-play-all", artist.ids.clone(), p),
         Some(ArtworkTarget::Artist(artist.name.clone())),
+        detail_is_mobile(cx, "artist-detail"),
     );
 
     // Top Songs: the first five (or all, expanded), as album-art track rows.
@@ -329,19 +340,19 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         );
     // One shared play context for every top-song row (built once per frame).
     let top_ids: std::rc::Rc<[u32]> = artist.ids.as_slice().into();
+    // The shared track row, configured for an artist: no cover thumbnail (the artist's
+    // own avatar is the hero) and no artist column (constant here), but KEEP the album
+    // column since the top songs span albums. Numbered by running position.
+    let top_spec = TrackRow {
+        show_cover: false,
+        number: TrackNumber::RowIndex,
+        show_artist: false,
+        show_album: true,
+        width: detail_row_width(cx, "artist-detail"),
+    };
     for (i, &id) in artist.ids.iter().take(shown).enumerate() {
         if let Some(t) = s.track(id) {
-            top = top.child(detail_track_row(
-                s.now_playing_id,
-                s.playing,
-                p,
-                &top_ids,
-                i,
-                None,
-                t,
-                false, // one artist: artist column is constant
-                true,  // but the top songs span albums
-            ));
+            top = top.child(track_row(s, p, t, &top_ids, i, &top_spec, scale));
         }
     }
     if artist.ids.len() > 5 {
@@ -445,8 +456,6 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         circular: false,
                         play_ids: alb.ids.clone(),
                         remote_source: alb.remote_source.clone(),
-                        // Same loudness-columns toggle as the Tracks page + album grid.
-                        dr: s.show_loudness_columns.then_some(alb.dr).flatten(),
                     },
                     card_w,
                     scale,
@@ -466,20 +475,27 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
     }
 
-    col().key("artist-detail").grow(1.0).min_h(0.0).child(
-        col()
-            .key("artist-detail-content")
-            .padding(space::PANE)
-            .child(hero)
-            .child(top)
-            .child(disc)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(24.0)
-            .grow(1.0)
-            .min_h(0.0),
-    )
+    col()
+        .key("artist-detail")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(
+            col()
+                .key("artist-detail-content")
+                .padding(space::PANE)
+                .child(hero)
+                .child(top)
+                .child(disc)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                // `min_w(0)`: the discography grid must reflow on resize-down, not overflow.
+                .min_w(0.0),
+        )
 }
 
 /// One Discography row (list mode): a small square cover, the album name, and
@@ -701,7 +717,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             artists_page(s, &p, cx, scale)
         }
@@ -761,7 +777,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             artists_page(s, &p, cx, scale)
         }
@@ -813,7 +829,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             artists_page(s, &p, cx, cx.env().scale)
         }
 

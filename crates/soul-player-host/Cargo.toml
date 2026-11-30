@@ -23,7 +23,7 @@ soul-player-backend = { path = "../soul-player-backend" }
 # duplicate rescan / purge / relink lifecycle to it, so the host no longer keeps its
 # own `caches` / `source_bytes` maps. A direct path dep (matching the backend's) rather
 # than git+patch because this crate is not published to the git source yet.
-soul-audio-library = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-library" }
+soul-audio-library = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 # The catalog's on-disk `LoudnessRec` the store stamps a bake with: a rescan converts
 # the host's live `TrackLoudness` map into it before handing the scan to the store.
 soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
@@ -152,24 +152,3 @@ alloc-probe = { path = "../alloc-probe" }
 soul-server = { path = "../soul-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 axum = "0.7"
-
-# DEV-ONLY: point core deps at the local feat/soulidx-v9 worktree. The final app PR
-# (Task 12) removes this block and bumps the git dep to the merged core rev. This is a
-# separate workspace with its own Cargo.lock, so it carries its own patch block.
-[patch."https://github.com/soulaudio/soul-audio-core"]
-soul-audio-core         = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-core" }
-soul-audio-engine       = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-engine" }
-soul-audio-queue        = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-queue" }
-soul-audio-control      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-control" }
-soul-audio-desktop      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-desktop" }
-soul-audio-tags         = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-tags" }
-soul-audio-loudness     = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-loudness" }
-soul-audio-catalog      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-catalog" }
-soul-audio-index        = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-index" }
-soul-audio-import       = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-import" }
-soul-audio-playlist     = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-playlist" }
-soul-audio-multicatalog = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-multicatalog" }
-soul-audio-organize     = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-organize" }
-soul-audio-artbake      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-artbake" }
-soul-audio-eq           = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-eq" }
-soul-audio-dsp          = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-dsp" }

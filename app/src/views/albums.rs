@@ -10,8 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
-    Align, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row,
-    text,
+    Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
 };
 use soul_player_host::{AlbumUidRef, Command, TrackView};
 
@@ -20,9 +19,11 @@ use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
 use crate::views::grid;
-use crate::views::library::fmt_dur;
 use crate::views::media_card::{CardSpec, media_card};
-use crate::views::player::{group_remote_source, remote_badge};
+use crate::views::player::group_remote_source;
+use crate::views::track_row::{
+    TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_header_row, track_row,
+};
 
 /// One grouped album (grouped by `TrackView::album_key`, so two same-title
 /// albums stay apart and CD1/CD2 of one release join): its identity, display
@@ -372,10 +373,6 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             circular: false,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
-            // The DR badge follows the same loudness-columns toggle the Tracks
-            // page uses (Settings -> Appearance), so turning loudness off hides
-            // it on the album grid cards too.
-            dr: s.show_loudness_columns.then_some(a.dr).flatten(),
         },
         card_w,
         scale,
@@ -509,8 +506,15 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         let genres = s.album_genre_set();
         let mut chip_row = row()
             .key("albums-genre-chips")
+            // Fill the pane width so `flex_wrap` has a bound to wrap within; without it
+            // the row hugs its content and lays every chip out on ONE line that runs off
+            // the window (clipping the rest) instead of wrapping to more rows.
+            .w_full()
             .px(space::PANE)
             .pt(space::SM)
+            // Space the chips off the grid below, the last (bottom) chip row otherwise
+            // butts straight against the first album row.
+            .pb(space::MD)
             .gaps(space::SM, space::SM)
             .flex_wrap();
         for (i, g) in genres.iter().enumerate() {
@@ -610,7 +614,15 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         grid
     };
-    let mut page = col().key("albums").grow(1.0).min_h(0.0).child(search_bar);
+    // `min_w(0)`: the page (whose width is read back as the grid's `pane`) must track
+    // its parent, not its own grid's min-content, otherwise shrinking the window leaves
+    // the grid stuck at the old width, overflowing (and pushing the window controls off).
+    let mut page = col()
+        .key("albums")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(search_bar);
     if let Some(chip_row) = chips {
         // Fully shown while open; the shared `reveal` fade+collapse (same as the
         // sidebar) drives only the fade-OUT (open=false, progress 1->0): fade at full
@@ -634,12 +646,16 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .clip_rounded(radius::SM)
             .opacity(op)
             .child(chip_row);
-        if let Some(h) = natural_h {
+        // While fully OPEN, hug the content so every wrapped chip row shows, a narrow
+        // (mobile) window wraps the chips to more rows than a `natural_h` measured at a
+        // wider layout would allow, so pinning the height there clips the lower rows.
+        // The measured height is only needed to drive the fade-OUT collapse (hf < 1).
+        if !filters_open && let Some(h) = natural_h {
             wrapper = wrapper.h(h * hf);
         }
         page = page.child(wrapper);
     }
-    page.child(
+    page.child(crate::views::scrollbar::attach_managed(
         // Scroll on the growing wrapper, NOT the grid itself. A flex-wrap grid that is
         // the growing scroll element has flexbox stretch its wrapped lines to fill the
         // height, spreading the rows apart whenever the library doesn't fill the window
@@ -654,211 +670,12 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .scroll_edge_fade(24.0)
             .grow(1.0)
             .min_h(0.0)
-            .child(body),
-    )
-}
-
-/// One row on the album detail page: the track number (or a ⏸/▶ state glyph when
-/// it's the current track), title and duration. Clicking plays the album from
-/// that track, or toggles pause/resume when it is already the one playing.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn detail_track_row(
-    now_playing: Option<u32>,
-    is_playing: bool,
-    p: &Palette,
-    ids: &std::rc::Rc<[u32]>,
-    i: usize,
-    // The row number to show; `None` numbers by position `i + 1`.
-    number: Option<u16>,
-    t: &TrackView,
-    // Which of the ARTIST / ALBUM columns to show. The old app always shows both;
-    // we show them only where they add information: genre and playlist detail
-    // (tracks span many artists/albums) show both, artist detail shows ALBUM
-    // (one artist, many albums), album detail shows neither (both are constant).
-    show_artist: bool,
-    show_album: bool,
-) -> El {
-    let playing = now_playing == Some(t.id);
-    // One shared list for every row; a click copies it once into the command.
-    let ids = std::rc::Rc::clone(ids);
-    let start = i as u32;
-    let tid = t.id;
-    let mut r = row()
-        .key(format!("album-track-{i}"))
-        .role("button")
-        .label(
-            t.title
-                .clone()
-                .unwrap_or_else(|| t!("library.unknown").to_string()),
-        )
-        .focusable(true)
-        .gap(space::MD)
-        .center_y()
-        .px(space::MD)
-        .py(space::SM)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS));
-    if playing {
-        // The now-playing row keeps an accent wash (old app's `bg-accent/20`).
-        r = r.fill(p.accent.alpha(0.2));
-    }
-    r = r
-        .child(
-            text(if playing {
-                (if is_playing { "⏸" } else { "▶" }).to_string()
-            } else {
-                number.map_or_else(|| format!("{}", i + 1), |n| n.to_string())
-            })
-            .key(format!("album-track-{i}-no"))
-            .font(type_::ITEM)
-            .color(if playing { p.accent } else { p.text_secondary })
-            .align(Align::Center)
-            .w(28.0),
-        )
-        .child(
-            text(
-                t.title
-                    .clone()
-                    .unwrap_or_else(|| t!("library.unknown").to_string()),
-            )
-            .font(type_::ITEM)
-            .color(if playing { p.accent } else { p.fg })
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-        );
-    // ARTIST / ALBUM columns (the old app's TrackList), each a flexible column
-    // sharing the row with the title, shown only where it adds information.
-    if show_artist {
-        r = r.child(
-            text(t.artist.as_deref().unwrap_or_default())
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    }
-    if show_album {
-        r = r.child(
-            text(t.album.as_deref().unwrap_or_default())
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    }
-    // A subtle cloud badge for a track streaming from a remote source;
-    // nothing renders for a local track, the unremarked default.
-    if let Some(host) = &t.remote_source {
-        r = r.child(remote_badge(t.id, host, p));
-    }
-    // Codec format badge (FLAC / MP3 / DSF ...), the same color-coded pill the
-    // Tracks table uses, matching the old app's FORMAT column. Nothing renders
-    // when the format is unknown.
-    if let Some(fmt) = &t.format {
-        r = r.child(crate::views::library::format_badge(fmt, p));
-    }
-    // Right-click opens the same track actions as a library row (the add-to-
-    // playlist item opens the themed `views::add_to_playlist` overlay), so a
-    // track is reachable from every detail page (album/artist/genre/playlist),
-    // not just the library. `menu_ids` shares the play context for the menu's
-    // "Play" action; the row's own `on_press` still owns `ids`.
-    let menu_ids = std::rc::Rc::clone(&ids);
-    r.child(
-        text(fmt_dur(t.duration_secs))
-            .font(type_::ITEM)
-            .color(p.text_secondary)
-            .w(56.0),
-    )
-    .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-        // Clone per invocation so this outer handler stays `Fn` (the inner
-        // `move` callback would otherwise move `menu_ids` out of it).
-        let play_ids = menu_ids.clone();
-        tx.popup_menu(
-            PopupMenu::new()
-                .item(PopupItem::new("play", t!("player.play").to_string()))
-                .item(PopupItem::new(
-                    "play-next",
-                    t!("library.playNext").to_string(),
-                ))
-                .item(PopupItem::new(
-                    "enqueue",
-                    t!("library.addToQueue").to_string(),
-                ))
-                .item(PopupItem::new(
-                    "add-to-playlist",
-                    t!("playlists.addTo").to_string(),
-                )),
-            press,
-            move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids.to_vec(),
-                    start,
-                }),
-                Some("play-next") => st.host.send(Command::PlayNext(tid)),
-                Some("enqueue") => st.host.send(Command::Enqueue(tid)),
-                Some("add-to-playlist") => crate::open_add_to_playlist(st, tid),
-                _ => {}
-            },
-        );
-    })
-    .on_press(move |st: &mut State| {
-        let cmd = if st.now_playing_id == Some(tid) {
-            Command::TogglePlay
-        } else {
-            Command::PlayContext {
-                ids: ids.to_vec(),
-                start,
-            }
-        };
-        st.host.send(cmd);
-    })
-}
-
-/// Uppercase column-header labels over the album-detail track table, mirroring
-/// [`detail_track_row`]'s columns exactly: a blank `#`-width spacer, TITLE
-/// (grow), FORMAT (over the codec-badge area) and DURATION. `detail_track_row`
-/// doesn't gate any of these by pane width, so neither does the header.
-pub(crate) fn detail_track_header(p: &Palette, show_artist: bool, show_album: bool) -> El {
-    let col_head = |label: String| {
-        text(label)
-            .font(type_::CAPTION)
-            .color(p.text_secondary)
-            .grow(1.0)
-            .truncate()
             .min_w(0.0)
-    };
-    let mut h = row()
-        .key("album-tracks-header")
-        .gap(space::MD)
-        .center_y()
-        .px(space::MD)
-        .py(space::XS)
-        .child(el().key("album-tracks-header-index").w(28.0))
-        .child(col_head(t!("library.colTitle").to_uppercase()));
-    if show_artist {
-        h = h.child(col_head(t!("library.colArtist").to_uppercase()));
-    }
-    if show_album {
-        h = h.child(col_head(t!("library.colAlbum").to_uppercase()));
-    }
-    h.child(
-        el().key("album-tracks-header-format").w(52.0).child(
-            text(t!("library.colFormat").to_uppercase())
-                .font(type_::CAPTION)
-                .color(p.text_secondary),
-        ),
-    )
-    .child(
-        text(t!("library.colDuration").to_uppercase())
-            .font(type_::CAPTION)
-            .color(p.text_secondary)
-            .w(56.0),
-    )
+            .child(body),
+        "albums-scroll",
+        "albums-scrollbar",
+        p,
+    ))
 }
 
 /// A multi-disc album's disc header row: "Disc 2 · Liyue" (subtitle when present)
@@ -897,7 +714,7 @@ fn disc_header(d: &soul_player_host::DiscSection, p: &Palette) -> El {
 /// and a Play-All pill, over the album's numbered track list. The album is
 /// `State::open_album`, re-derived from the current library; if it has vanished we
 /// just offer the way back.
-pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
+pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // The page content is memoized per (library, album) (see `State::album_page`).
     let Some(page) = s.open_album.as_ref().and_then(|r| s.album_page(r)) else {
         return col()
@@ -966,8 +783,21 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
             .identity
             .is_located()
             .then(|| ArtworkTarget::Album(album.identity.clone())),
+        detail_is_mobile(cx, "album-detail"),
     );
 
+    // The shared track row, configured for an album: a per-disc track NUMBER (not a
+    // running index) in the leading cell, and NO cover thumbnail (the album's own art is
+    // the hero) nor artist / album columns (both are constant across the album). The
+    // `number` is set per row below; the width-gated columns follow the detail pane.
+    let width = detail_row_width(cx, "album-detail");
+    let row_spec = |number: u16| TrackRow {
+        show_cover: false,
+        number: TrackNumber::Explicit(number as u32),
+        show_artist: false,
+        show_album: false,
+        width,
+    };
     let show_disc_headers = album.disc_count > 1 && page.discs.len() > 1;
     let mut list = col().key("album-tracks").role("list").gap(space::XXS);
     // `i` indexes `play_ids`: it advances only for rows actually added.
@@ -978,16 +808,14 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
         }
         for &(id, number) in &d.rows {
             if let Some(t) = s.track(id) {
-                list = list.child(detail_track_row(
-                    s.now_playing_id,
-                    s.playing,
+                list = list.child(track_row(
+                    s,
                     p,
+                    t,
                     &page.play_ids,
                     i,
-                    Some(number),
-                    t,
-                    false, // album detail: artist is constant
-                    false, // album detail: album is constant
+                    &row_spec(number),
+                    scale,
                 ));
                 i += 1;
             }
@@ -999,7 +827,7 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
             .key("album-detail-content")
             .padding(space::PANE)
             .child(hero)
-            .child(detail_track_header(p, false, false))
+            .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
             .child(list)
             // The album's side-image "Scans" gallery below the tracklist. Rendered only
             // when the open album has image scans (the memo returns `None` otherwise, so
@@ -1304,7 +1132,7 @@ mod tests {
     fn albums_grid_virtualizes_a_huge_library() {
         use rune::{Env, Runtime};
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
@@ -1341,7 +1169,7 @@ mod tests {
     fn albums_paints_structure_and_skeleton_tiles_on_the_first_frame() {
         use rune::{Env, Runtime};
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
@@ -1547,7 +1375,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1593,7 +1421,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1645,16 +1473,34 @@ mod tests {
             (caption - ALBUM_CAPTION_H).abs() < 1.0,
             "the row-stride caption ({ALBUM_CAPTION_H}) matches the tile's text block ({caption})"
         );
+
+        // The short title's subtitle sits directly beneath it, one line plus the
+        // gap, NOT pushed down by a reserved empty second title line. (The uniform
+        // tile height is held by the text column, so the slack falls below.)
+        let top = |name: &str| {
+            els.iter()
+                .find(|e| e.text.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name:?} not rendered"))
+                .rect[1]
+        };
+        let subtitle_offset = top("Solo") - top("Short");
+        let expected = line + space::XXS;
+        assert!(
+            (subtitle_offset - expected).abs() < 1.5,
+            "a one-line title's subtitle tucks right under it (expected {expected}, got {subtitle_offset})"
+        );
     }
 
-    /// Through the real Albums grid: an album whose tracks are analyzed shows a DR badge on
-    /// its cover carrying the mean DR; an un-analyzed album shows none.
+    /// The album DR indicator belongs on the detail page, not the grid: album grid cards
+    /// never paint a DR badge on the cover, even for a fully-analyzed album with the
+    /// loudness columns turned on. (The album DR still rides the detail header's meta line,
+    /// see `album_detail_header_shows_the_album_dr_when_analyzed`.)
     #[test]
-    fn album_card_shows_the_mean_dr_badge_when_analyzed() {
+    fn album_grid_cards_never_show_a_dr_badge() {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1673,14 +1519,14 @@ mod tests {
         };
 
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
-        // Album "X": mean(6, 12) = 9 → "DR9". Album "Y": un-analyzed → no badge.
+        // Album "X" is fully analyzed (mean 9), "Y" is not: neither may paint a badge.
         s.library = vec![
             dr_track(1, "X", Some(6.0)),
             dr_track(2, "X", Some(12.0)),
             dr_track(3, "Y", None),
         ];
         s.route = crate::Route::Albums;
-        s.show_loudness_columns = true; // DR badges follow this toggle
+        s.show_loudness_columns = true; // even with loudness on, the grid stays badge-free
 
         let env = Env {
             system_dark: true,
@@ -1690,28 +1536,9 @@ mod tests {
         rt.frame(0.0);
 
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-        let dr_badges: Vec<&String> = texts.iter().filter(|t| t.starts_with("DR")).collect();
-        assert_eq!(
-            dr_badges,
-            vec!["DR9"],
-            "exactly the analyzed album shows its mean-DR badge; got {texts:?}"
-        );
-
-        // The DR badge follows the loudness-columns toggle, same as the Tracks
-        // page: turning it off hides the badge on the album grid cards.
-        rt.update(|st: &mut State, _tx: &mut rune::Tx| st.show_loudness_columns = false);
-        rt.frame(0.0);
-        // Skip `exiting` elements: the removed badge lingers mid exit-animation
-        // with its stale "DR9" text until it settles.
-        let after: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| !e.exiting)
-            .filter_map(|e| e.text)
-            .collect();
         assert!(
-            !after.iter().any(|t| t.starts_with("DR")),
-            "loudness off -> no DR badge on the album cards; got {after:?}"
+            !texts.iter().any(|t| t.starts_with("DR")),
+            "album grid cards must not paint a DR badge, DR belongs on the detail page; got {texts:?}"
         );
     }
 
@@ -1724,7 +1551,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -1777,9 +1604,9 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         fn render(s: State) -> Runtime<State> {
@@ -1837,9 +1664,9 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");
@@ -1882,9 +1709,9 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");
@@ -1913,9 +1740,9 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         fn detail_texts(s: State) -> Vec<String> {
@@ -2018,7 +1845,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
             albums_page(s, &p, cx, scale)
         }
@@ -2095,7 +1922,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
 
@@ -2168,7 +1995,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
 
@@ -2246,9 +2073,9 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");
@@ -2264,11 +2091,15 @@ mod tests {
             scale: 2.0,
         };
         let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        // Two frames: the shared header gates its FORMAT / loudness columns on the pane's
+        // measured width, which the first frame hasn't committed yet. The second reads the
+        // wide (~1100) album-detail pane, so the FORMAT column joins.
+        rt.frame(0.0);
         rt.frame(0.0);
 
         assert!(
-            rt.find("album-tracks-header").is_some(),
-            "the header row renders above the track list"
+            rt.find("tracks-header").is_some(),
+            "the shared header row renders above the track list"
         );
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "TITLE"), "TITLE label renders");
@@ -2304,9 +2135,9 @@ mod tests {
 
     fn render_album_page(s: State) -> rune::Runtime<State> {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
         let env = rune::Env {
             system_dark: true,
@@ -2344,7 +2175,8 @@ mod tests {
         };
         assert_eq!(text_of(&rt, "album-disc-2-dur").as_deref(), Some("3 min"));
         assert_eq!(text_of(&rt, "album-disc-1-dur").as_deref(), Some("2 min"));
-        click(&mut rt, "album-track-2");
+        // The third rendered row (disc 2's track, id 3) keys by id on the shared row.
+        click(&mut rt, "track-3");
         assert_eq!(play_contexts(&rt), [(vec![1, 2, 3], 2)]);
     }
 
@@ -2360,7 +2192,7 @@ mod tests {
         let fp = s.library_fingerprint();
         *s.albums_cache.borrow_mut() = Some((fp, vec![album].into()));
         let mut rt = render_album_page(s);
-        click(&mut rt, "album-track-2");
+        click(&mut rt, "track-3");
         assert_eq!(
             play_contexts(&rt),
             [(vec![1, 2, 3], 2)],
@@ -2434,7 +2266,7 @@ mod tests {
         let mut s = two_disc_album_page();
         s.library.truncate(2);
         let rt = render_album_page(s);
-        assert!(rt.find("album-track-1").is_some());
+        assert!(rt.find("track-2").is_some());
         assert!(rt.find("album-disc-1").is_none(), "one section: no header");
     }
 
@@ -2446,9 +2278,9 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");

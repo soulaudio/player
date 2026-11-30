@@ -477,8 +477,7 @@ impl MediaCache {
             }
             MediaKey::TrackEmbedded { id, .. } => Some(u64::from(*id)),
             MediaKey::Artist { cover_id, .. } => Some(u64::from(*cover_id)),
-            // A generated cover decodes to an encoded PNG and is not disk-cached (test-only key).
-            #[cfg(test)]
+            // A generated cover decodes to an encoded PNG and is not disk-cached.
             MediaKey::Generated(_) => None,
         }
     }
@@ -866,7 +865,6 @@ fn produce(
             };
             (p, None)
         }
-        #[cfg(test)]
         MediaKey::Generated(seed) => (encoded(*seed), None),
         MediaKey::Scan { .. } | MediaKey::AlbumCover { .. } => {
             (produce_remote(host, key, max_px, want, format), None)

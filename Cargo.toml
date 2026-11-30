@@ -27,23 +27,3 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-
-# DEV-ONLY: point core deps at the local feat/soulidx-v9 worktree. The final app PR
-# (Task 12) removes this block and bumps the git dep to the merged core rev.
-# Only the crates THIS workspace (soul-player-backend + soul-server) resolves are
-# listed; soul-audio-{dsp,eq,organize} are host/app-only, so patching them here
-# would warn as unused.
-[patch."https://github.com/soulaudio/soul-audio-core"]
-soul-audio-core         = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-core" }
-soul-audio-engine       = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-engine" }
-soul-audio-queue        = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-queue" }
-soul-audio-control      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-control" }
-soul-audio-desktop      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-desktop" }
-soul-audio-tags         = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-tags" }
-soul-audio-loudness     = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-loudness" }
-soul-audio-catalog      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-catalog" }
-soul-audio-index        = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-index" }
-soul-audio-import       = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-import" }
-soul-audio-playlist     = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-playlist" }
-soul-audio-multicatalog = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-multicatalog" }
-soul-audio-artbake      = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-artbake" }

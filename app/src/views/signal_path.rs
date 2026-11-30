@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn meter_color_warms_only_when_hot() {
-        let p = crate::theme::palette(true);
+        let p = crate::theme::night();
         assert_eq!(
             meter_color(0.5, &p),
             p.primary,

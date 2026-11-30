@@ -3,8 +3,8 @@
 //! flat card on the muted surface rather than the album-art square, matching
 //! the original's genre card grid. Groups the flat library by genre; the backend's
 //! `BrowseAxis::Genre` order already clusters a genre's tracks together, and the
-//! importer's "Unknown Genre" is a real, keep-able bucket. Reuses albums'
-//! `detail_track_row` so the detail list stays consistent with the other pages,
+//! importer's "Unknown Genre" is a real, keep-able bucket. The detail list reuses the
+//! shared `views::track_row` (full Tracks-table parity: cover thumbnails, columns, sort),
 //! and `grid::responsive_grid` so the tile grid columns the same as Albums/Artists.
 #![forbid(unsafe_code)]
 
@@ -13,16 +13,19 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, row, text};
-use soul_player_host::TrackView;
+use soul_player_host::{TrackView, generated_cover};
 
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::albums::{detail_track_header, detail_track_row, fmt_total_dur};
+use crate::views::albums::fmt_total_dur;
 use crate::views::detail_page::{HeroArt, detail_actions, detail_hero};
 use crate::views::grid;
 use crate::views::icons;
 use crate::views::player::{group_remote_source, remote_badge_for};
+use crate::views::track_row::{
+    TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_header_row, track_row,
+};
 
 /// One grouped genre: its display name, every track id (in library order) for
 /// Play All / the detail list, and whether every one of its tracks streams from
@@ -192,8 +195,10 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
         .key("genres")
         .grow(1.0)
         .min_h(0.0)
+        // `min_w(0)`: reflow the grid on resize-down instead of overflowing (see `albums_page`).
+        .min_w(0.0)
         .child(search_bar)
-        .child(
+        .child(crate::views::scrollbar::attach_managed(
             col()
                 .key("genres-scroll")
                 .scroll(ScrollSpec {
@@ -202,8 +207,12 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)
+                .min_w(0.0)
                 .child(grid),
-        )
+            "genres-scroll",
+            "genres-scrollbar",
+            p,
+        ))
 }
 
 /// A genre's detail page: a back link, the shared hero using a muted music-note
@@ -211,7 +220,7 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
 /// Play All), then the genre's track list. The genre is `State::open_genre`,
 /// re-derived from the current library; if it has vanished we just offer the way
 /// back.
-pub fn genre_detail(s: &State, p: &Palette, scale: f32) -> El {
+pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let grouped = s.grouped_genres();
     let Some(genre) = s
         .open_genre
@@ -237,12 +246,17 @@ pub fn genre_detail(s: &State, p: &Palette, scale: f32) -> El {
         fmt_total_dur(total)
     );
 
+    // A deterministic generated cover seeded from the genre name (the same seed-art the
+    // art-less album / artist covers use), replacing the old muted music-note tile. A
+    // genre is a computed grouping, so its art is always derived, never user-settable
+    // (hence no artwork target below).
+    let seed = generated_cover::artist_seed(&genre.name).unwrap_or(0);
     let hero = detail_hero(
         s,
         p,
         scale,
         "genre",
-        HeroArt::Icon(&icons::MUSIC),
+        HeroArt::Generated { seed },
         t!("genre.eyebrow").to_uppercase(),
         genre.name.clone(),
         genre.remote_source.clone(),
@@ -250,33 +264,55 @@ pub fn genre_detail(s: &State, p: &Palette, scale: f32) -> El {
         meta,
         Some(&icons::CLOCK),
         detail_actions("genre-play-all", genre.ids.clone(), p),
-        None, // genres have no editable artwork (icon tile)
+        None, // genres have no editable artwork (derived cover)
+        detail_is_mobile(cx, "genre-detail"),
     );
 
     let q = s.genre_search.text.to_lowercase();
-    // This genre's `(library indices, ids)`, filtered by `q`, MEMOIZED by (library
-    // fingerprint, genre, query) so a big genre ("Rock" can be most of the library)
-    // is not re-filtered and re-collected every frame (see
-    // `State::visible_genre_tracks`); the virtual rows below index these directly.
+    // This genre's `(library indices, ids)`, filtered by `q` and ordered by the shared
+    // Tracks sort, MEMOIZED by (library fingerprint, genre, query, loudness sort) so a
+    // big genre ("Rock" can be most of the library) is not re-filtered and re-collected
+    // every frame (see `State::visible_genre_tracks`); the virtual rows below index these
+    // directly.
     let (idxs, ids) = s.visible_genre_tracks(&genre.name, &genre.ids, &q);
+    // Full Tracks-table parity: the SAME shared row as the Library page (cover thumbnail,
+    // running position, artist + album columns), column-gated by the detail pane's width.
+    let width = detail_row_width(cx, "genre-detail");
+    let spec = TrackRow {
+        show_cover: true,
+        number: TrackNumber::RowIndex,
+        show_artist: true,
+        show_album: true,
+        width,
+    };
     let search = crate::views::library::search_box(
         &s.genre_search,
         "genre-search",
         t!("genre.searchPlaceholder").to_string(),
         p,
         |st: &mut State| &mut st.genre_search,
-    )
-    .w_full();
-    // Fixed top: the hero + search + (when there are rows) the column header. These
-    // stay put while the track list scrolls below, which also lets the list be the
-    // DIRECT child of its scroll viewport, as `virtual_rows` requires.
+    );
+    // The search sits in the shared top bar beside the Sort toggle, exactly as the Tracks
+    // page does, reusing the same `loudness_sort` state + pills so sorting is one control.
+    let search_bar = row()
+        .key("genre-search-bar")
+        .center_y()
+        .gap(space::SM)
+        .child(search.grow(1.0).max_w(crate::views::library::SEARCH_MAX_W))
+        .child(crate::views::library::sort_toggle(s, p));
+    // Fixed top: the hero + search + (when open) the sort bar + (when there are rows) the
+    // column header. These stay put while the track list scrolls below, which also lets
+    // the list be the DIRECT child of its scroll viewport, as `virtual_rows` requires.
     let mut top = col()
         .key("genre-detail-top")
         .padding(space::PANE)
         .child(hero)
-        .child(search);
+        .child(search_bar);
+    if s.tracks_sort_open {
+        top = top.child(crate::views::library::sort_bar(s, p));
+    }
     if !ids.is_empty() {
-        top = top.child(detail_track_header(p, true, true));
+        top = top.child(track_header_row(p, &spec, s.show_loudness_columns));
     }
     // The scrolled, VIRTUALIZED track list: a huge genre lays out only the on-screen
     // window of rows, not all of them. The row closures capture the memoized library
@@ -294,8 +330,8 @@ pub fn genre_detail(s: &State, p: &Palette, scale: f32) -> El {
     } else {
         let lib = s.library_rc();
         let pal = *p;
-        let (now, playing) = (s.now_playing_id, s.playing);
         let count = idxs.len();
+        let (key_lib, key_idxs) = (lib.clone(), idxs.clone());
         let (build_lib, build_idxs, build_ids) = (lib.clone(), idxs.clone(), ids.clone());
         col()
             .key("genre-tracks")
@@ -305,26 +341,35 @@ pub fn genre_detail(s: &State, p: &Palette, scale: f32) -> El {
             .virtual_rows(
                 count,
                 DETAIL_ROW_EST_H,
-                move |_s: &State, i: usize| Cow::Owned(format!("album-track-{i}")),
                 move |_s: &State, i: usize| {
-                    detail_track_row(
-                        now,
-                        playing,
+                    // Key each row by its track id (the shared row's own key), so finders
+                    // and tests resolve a genre row the same as a Tracks row.
+                    Cow::Owned(format!("track-{}", key_lib[key_idxs[i]].id))
+                },
+                move |s: &State, i: usize| {
+                    track_row(
+                        s,
                         &pal,
+                        &build_lib[build_idxs[i]],
                         &build_ids,
                         i,
-                        None,
-                        &build_lib[build_idxs[i]],
-                        true, // a genre spans many artists
-                        true, // and many albums
+                        &spec,
+                        scale,
                     )
                 },
             )
-            // Positional keys change only when the visible genre tracks do, i.e. on
-            // (library fingerprint, genre, query), `visible_genre_tracks`' own cache key.
-            // Lets a re-commit skip re-keying every row of a huge genre ("Rock" can be
-            // most of the library).
-            .virtual_rows_version((s.library_fingerprint(), genre.name.as_str(), q.as_str()))
+            // Keys change only when the visible genre tracks do: (library fingerprint,
+            // genre, query, loudness sort), `visible_genre_tracks`' own cache key. The
+            // loudness sort is in it because it re-orders the rows (so the i-th key maps
+            // to a different track) without necessarily moving the fingerprint. Lets a
+            // re-commit skip re-keying every row of a huge genre ("Rock" can be most of
+            // the library).
+            .virtual_rows_version((
+                s.library_fingerprint(),
+                genre.name.as_str(),
+                q.as_str(),
+                s.loudness_sort.map(|k| k as u8),
+            ))
     };
     col()
         .key("genre-detail")
@@ -425,7 +470,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             genres_page(s, &p, cx)
         }
 
@@ -487,7 +532,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             genres_page(s, &p, cx)
         }
 

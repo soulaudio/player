@@ -26,3 +26,5 @@ pub mod sidebar;
 pub mod signal_path;
 pub mod slider;
 pub mod titlebar;
+pub mod track_menu;
+pub mod track_row;

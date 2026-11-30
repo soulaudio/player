@@ -32,6 +32,12 @@ pub(crate) enum HeroArt {
     /// uses. `circular` clips it to a circle (a custom artist avatar) so an
     /// overridden artist hero matches its circular grid card.
     Image { path: PathBuf, circular: bool },
+    /// A deterministic generated cover from a `seed` (the same seed-art path an art-less
+    /// album / artist falls back to), for a page whose subject has no real artwork but is
+    /// not a user-settable cover, the Genre detail: a genre is a computed grouping, so its
+    /// art is always derived from its name, never stored. Rendered as a full `DETAIL_COVER`
+    /// square, unlike the muted [`Icon`](HeroArt::Icon) tile it replaces.
+    Generated { seed: u64 },
     /// A centered glyph in a muted `radius::MD` tile.
     Icon(&'static Icon),
 }
@@ -81,6 +87,30 @@ fn hero_artwork(
                 artwork,
             )
         }
+        HeroArt::Generated { seed } => with_artwork_overlay(
+            el().key(format!("{prefix}-cover"))
+                .size(DETAIL_COVER, DETAIL_COVER)
+                .radius(radius::MD)
+                .clip_rounded(radius::MD)
+                .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
+                .child(crate::views::player::image_el(
+                    s.media.image(
+                        crate::media::MediaKey::Generated(seed),
+                        &s.host,
+                        s.app_handle.clone(),
+                        crate::media::DisplaySize {
+                            px: DETAIL_COVER,
+                            scale,
+                        },
+                    ),
+                    DETAIL_COVER,
+                    radius::MD,
+                    p,
+                )),
+            p,
+            radius::MD,
+            artwork,
+        ),
         HeroArt::Icon(glyph) => el()
             .key(format!("{prefix}-cover"))
             .size(ICON_TILE, ICON_TILE)
@@ -161,6 +191,9 @@ pub(crate) fn detail_hero(
     meta_icon: Option<&'static Icon>,
     actions: El,
     artwork: Option<ArtworkTarget>,
+    // On a mobile-width pane stack the artwork over the text block (a `col`) instead
+    // of side-by-side, so the title/meta get the full narrow width.
+    mobile: bool,
 ) -> El {
     let title_el = text(title).font(type_::DISPLAY).color(p.fg).truncate();
     // A local/mixed-source group (the common case) keeps the plain title; only a
@@ -211,11 +244,22 @@ pub(crate) fn detail_hero(
     };
     info = info.child(meta_el).child(actions);
 
-    row()
-        .key(format!("{prefix}-header"))
-        .flex_wrap()
-        .gap(space::XL)
-        .pb(space::SECTION)
+    // Desktop: artwork left, text right, reflowing via `flex_wrap`. Mobile: an
+    // explicit column (stacked) so the text block always gets the full width
+    // rather than being squeezed beside the cover.
+    let container = if mobile {
+        col()
+            .key(format!("{prefix}-header"))
+            .gap(space::LG)
+            .pb(space::SECTION)
+    } else {
+        row()
+            .key(format!("{prefix}-header"))
+            .flex_wrap()
+            .gap(space::XL)
+            .pb(space::SECTION)
+    };
+    container
         .child(hero_artwork(s, p, scale, prefix, art, artwork))
         .child(info)
 }
@@ -292,6 +336,11 @@ pub(crate) fn detail_actions(play_key: &str, ids: Vec<u32>, p: &Palette) -> El {
         .key(format!("{play_key}-actions"))
         .gap(space::SM)
         .center_y()
+        // Wrap the Enqueue-All button below the Play-All pill when the hero's text column
+        // is pinched narrow (a short-named subject, e.g. a genre, doesn't widen the column
+        // enough to push the whole block below the artwork on a mobile pane), so the row
+        // never runs off-window. On a roomy pane both sit on one line, unchanged.
+        .flex_wrap()
         .child(play_all_pill(play_key, ids.clone(), p))
         .child(enqueue_all_button("detail-enqueue-all", ids, p))
 }

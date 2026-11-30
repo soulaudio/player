@@ -284,11 +284,11 @@ fn title_row(p: &Palette) -> El {
         )
 }
 
-/// The track-header card: a small, dim "Adding track" label over the pending
-/// track's title (resolved from `s.library` by id), so the user always sees
-/// *which* track their toggles apply to. A muted, rounded panel mirroring the
-/// old app's header card.
-fn track_header(s: &State, p: &Palette, track_ids: &[u32]) -> El {
+/// The "Adding track" card: a small, dim caption over the pending track's title
+/// (resolved from `s.library` by id), so the user always sees *which* track their
+/// toggles apply to. A muted, rounded panel mirroring the old app's header card.
+/// (Not a track-row column header, that is the shared `views::track_row`.)
+fn adding_track_card(s: &State, p: &Palette, track_ids: &[u32]) -> El {
     // One track shows its title ("Adding track" / "Song"); an album or artist
     // set shows how many ("Adding tracks" / "12 tracks").
     let (caption, title) = if let [single] = track_ids {
@@ -419,11 +419,16 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            // A margin so the card never touches the window edges on a phone-width window;
+            // `center()` centers the max_w-capped dialog within it.
+            .px(space::LG)
             .fill(Color::BLACK.alpha(0.45))
             .child(
                 col()
                     .key("add-to-playlist-dialog")
-                    .w(380.0)
+                    // Caps at 380 on a roomy window, shrinks to fit a 320px one.
+                    .w_full()
+                    .max_w(380.0)
                     .fill(p.card)
                     .radius(radius::LG)
                     .border(1.0, p.border)
@@ -431,7 +436,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                     .gap(space::MD)
                     .modal(true, crate::close_add_to_playlist)
                     .child(title_row(p))
-                    .child(track_header(s, p, track_ids))
+                    .child(adding_track_card(s, p, track_ids))
                     .child(search)
                     .child(new_playlist_field(s, p))
                     .child(body)
@@ -462,7 +467,7 @@ mod tests {
     /// view tests use), falling back to an empty placeholder when it's
     /// closed so the view fn always returns an `El`.
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-        let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+        let p = crate::current_palette(s, cx.system_dark());
         overlay(s, &p).unwrap_or_else(|| el().key("add-to-playlist-none"))
     }
 

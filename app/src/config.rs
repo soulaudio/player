@@ -165,8 +165,13 @@ struct Config {
     /// remote added before this field existed loads enabled.
     #[serde(default)]
     remotes_disabled: Vec<String>,
-    /// Theme preference: `system` | `light` | `dark`.
+    /// Theme preference: `system` | `light` | `dark`. Legacy, kept only to
+    /// migrate into `active_theme` on the first load after this upgrade.
     theme: String,
+    /// Selected theme: `system` | `day` | `night` | a custom theme id. The
+    /// source of truth for the palette; migrated from `theme` when absent.
+    #[serde(default)]
+    active_theme: String,
     /// Resizable sidebar width (clamped to the legal range on load).
     sidebar_width: f32,
     /// Whether the sidebar is collapsed to its rail.
@@ -244,6 +249,11 @@ struct Config {
     /// the Move to Applications prompt), so that folder isn't asked about again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     move_prompt_kept: Option<String>,
+    /// Settings → Keyboard: the user's rebound shortcuts, as `action-id -> canonical
+    /// chord string` (see `crate::shortcuts`). Only CHANGED bindings are stored, so new
+    /// defaults still take effect; a config from before rebinding loads this as empty.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    keybinds: HashMap<String, String>,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
@@ -389,6 +399,7 @@ impl Default for Config {
             remotes: Vec::new(),
             remotes_disabled: Vec::new(),
             theme: "system".into(),
+            active_theme: String::new(),
             sidebar_width: DEFAULT_WIDTH,
             sidebar_collapsed: false,
             ui_zoom: 1.0,
@@ -412,6 +423,7 @@ impl Default for Config {
             update_auto_check: true,
             update_auto_install: false,
             move_prompt_kept: None,
+            keybinds: HashMap::new(),
         }
     }
 }
@@ -419,13 +431,29 @@ impl Default for Config {
 /// Load the config: defaults if missing/garbled, migrating the pre-TOML
 /// plain-text files (`sources.txt`/`theme.txt`/`sidebar.txt`) on first run.
 fn load() -> Config {
-    if let Some(p) = config_path()
+    let mut cfg = if let Some(p) = config_path()
         && let Ok(body) = std::fs::read_to_string(&p)
         && let Ok(cfg) = toml::from_str::<Config>(&body)
     {
-        return cfg;
+        cfg
+    } else {
+        migrate_legacy().unwrap_or_default()
+    };
+    migrate_theme(&mut cfg);
+    cfg
+}
+
+/// One-time migration: the old `theme` ("system"/"light"/"dark") becomes
+/// `active_theme` ("system"/"day"/"night") when the new key is absent.
+fn migrate_theme(cfg: &mut Config) {
+    if cfg.active_theme.is_empty() {
+        cfg.active_theme = match cfg.theme.as_str() {
+            "light" => "day",
+            "dark" => "night",
+            _ => "system",
+        }
+        .to_string();
     }
-    migrate_legacy().unwrap_or_default()
 }
 
 /// Write `bytes` to `path` atomically: write a sibling temp file, then rename it
@@ -725,16 +753,63 @@ pub fn set_remote_enabled(url: &str, enabled: bool) {
     save(&cfg);
 }
 
-/// The saved theme preference ("system"/"light"/"dark").
-pub fn load_theme_pref() -> Option<String> {
-    Some(load().theme)
+/// The saved theme id ("system"/"day"/"night"/a custom id).
+pub fn load_active_theme() -> String {
+    load().active_theme
 }
 
-/// Persist the theme preference.
-pub fn save_theme_pref(pref: &str) {
+/// Persist the selected theme id.
+pub fn save_active_theme(id: &str) {
     let mut cfg = load();
-    cfg.theme = pref.to_string();
+    cfg.active_theme = id.to_string();
     save(&cfg);
+}
+
+/// `<config>/soul-player/themes`: one JSON file per custom theme.
+pub fn themes_dir() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("themes"))
+}
+
+/// Every valid custom theme on disk, sorted by name. A file that fails to parse
+/// or validate is skipped with a warning, never fatal.
+pub fn load_custom_themes() -> Vec<crate::theme::ThemeSpec> {
+    let Some(dir) = themes_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let parsed = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<crate::theme::ThemeSpec>(&t).ok());
+        match parsed {
+            Some(spec) if crate::theme::validate_spec(&spec).errors.is_empty() => out.push(spec),
+            _ => tracing::warn!(path = %path.display(), "skipping invalid theme file"),
+        }
+    }
+    out.sort_by_key(|t| t.name.to_lowercase());
+    out
+}
+
+/// Write a custom theme to `themes/<id>.json` (pretty-printed).
+pub fn save_custom_theme(spec: &crate::theme::ThemeSpec) -> std::io::Result<()> {
+    let dir = themes_dir().ok_or_else(|| std::io::Error::other("no config dir"))?;
+    std::fs::create_dir_all(&dir)?;
+    let json = serde_json::to_string_pretty(spec).map_err(std::io::Error::other)?;
+    atomic_write(&dir.join(format!("{}.json", spec.id)), json)
+}
+
+/// Remove a custom theme's file. A missing file is not an error.
+pub fn delete_custom_theme(id: &str) {
+    if let Some(dir) = themes_dir() {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    }
 }
 
 /// The saved album-year source (which date the UI shows/sorts by). Default Original.
@@ -910,6 +985,18 @@ pub fn load_nav_hidden() -> Vec<String> {
 pub fn save_nav_hidden(hidden: &[String]) {
     let mut cfg = load();
     cfg.nav_hidden = hidden.to_vec();
+    save(&cfg);
+}
+
+/// The user's rebound keyboard shortcuts (`action-id -> chord string`); empty = all default.
+pub fn load_keybinds() -> HashMap<String, String> {
+    load().keybinds
+}
+
+/// Persist the rebound keyboard shortcuts (only the non-default overrides).
+pub fn save_keybinds(keybinds: &HashMap<String, String>) {
+    let mut cfg = load();
+    cfg.keybinds = keybinds.clone();
     save(&cfg);
 }
 
@@ -2007,6 +2094,62 @@ mod tests {
         assert_eq!(mode, "auto", "and sees only defaults there");
     }
 
+    /// The legacy `theme` key ("light"/"dark"/"system") migrates to
+    /// `active_theme` ("day"/"night"/"system") when the new key is absent.
+    #[test]
+    fn legacy_theme_migrates_to_active_theme() {
+        let cfg = Config {
+            theme: "dark".into(),
+            active_theme: String::new(),
+            ..Default::default()
+        };
+        save(&cfg);
+        assert_eq!(load().active_theme, "night");
+
+        let cfg = Config {
+            theme: "light".into(),
+            active_theme: String::new(),
+            ..Default::default()
+        };
+        save(&cfg);
+        assert_eq!(load().active_theme, "day");
+    }
+
+    #[test]
+    fn active_theme_round_trips() {
+        save_active_theme("midnight-ocean");
+        assert_eq!(load_active_theme(), "midnight-ocean");
+    }
+
+    #[test]
+    fn custom_themes_round_trip_on_disk() {
+        assert!(load_custom_themes().is_empty(), "starts empty");
+        let spec = crate::theme::test_spec("ocean", "Ocean", true);
+        save_custom_theme(&spec).unwrap();
+        let loaded = load_custom_themes();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "ocean");
+        assert_eq!(loaded[0].name, "Ocean");
+        delete_custom_theme("ocean");
+        assert!(load_custom_themes().is_empty(), "deleted");
+    }
+
+    #[test]
+    fn load_skips_an_invalid_theme_file() {
+        let dir = themes_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{ not valid theme }").unwrap();
+        let good = crate::theme::test_spec("good", "Good", false);
+        save_custom_theme(&good).unwrap();
+        let loaded = load_custom_themes();
+        assert_eq!(
+            loaded.len(),
+            1,
+            "the broken file is skipped, the good one loads"
+        );
+        assert_eq!(loaded[0].id, "good");
+    }
+
     /// When the atomic rename fails (on Windows a scanner or a second instance
     /// can hold `config.toml` open), the save falls back to writing the file in
     /// place: never silently lost, and no stray temp file is left behind.
@@ -2086,6 +2229,7 @@ mod tests {
             remotes: vec!["http://server-a".into(), "http://server-b".into()],
             remotes_disabled: vec!["http://server-b".into()],
             theme: "dark".into(),
+            active_theme: "night".into(),
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             ui_zoom: 1.3,
@@ -2142,9 +2286,11 @@ mod tests {
             update_auto_check: false,
             update_auto_install: true,
             move_prompt_kept: Some("/Users/me/Downloads/Soul Player.app".into()),
+            keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
+        assert_eq!(back.keybinds, cfg.keybinds, "keybinds round-trip");
         assert_eq!(back.sources, cfg.sources);
         assert_eq!(back.remotes, cfg.remotes);
         assert_eq!(back.remotes_disabled, cfg.remotes_disabled);

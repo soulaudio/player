@@ -25,10 +25,6 @@ pub const MAX_WIDTH: f32 = 480.0;
 pub const COLLAPSE_THRESHOLD: f32 = 200.0;
 /// Width of the collapsed rail (the old app's `CollapsedSidebarStrip`, `w-3`).
 pub const STRIP_WIDTH: f32 = 12.0;
-/// Below this logical window width the shell goes single-pane "mobile": the
-/// sidebar is the full-width menu and a nav tap flips to full-screen content.
-/// Matches the original's `MOBILE_BREAKPOINT` (Tailwind `sm`, 640 px).
-pub const MOBILE_BREAKPOINT: f32 = 640.0;
 /// Width of the invisible drag strip straddling the sidebar's right edge.
 const HANDLE_WIDTH: f32 = 6.0;
 
@@ -105,6 +101,46 @@ fn nav_active(route: Route, def: &NavDef) -> bool {
     }
 }
 
+/// How the sidebar is being shown this frame. On the desktop **rail** (beside the
+/// content) a "you are here" selection is meaningful; the mobile **menu** is a
+/// full-screen launcher you navigate away from, so it shows no selection at all,
+/// and drops the trailing nav dots. Derived at the `view()` call sites from the
+/// app-wide `ui::Viewport` plus `State::mobile_show_content`. The single gate for
+/// every active-state decision in this module.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SidebarMode {
+    /// Desktop: a fixed-width rail with a right border; selection shown.
+    Rail,
+    /// Mobile: a full-width menu screen, no border; no selection, no dots.
+    Menu,
+}
+
+impl SidebarMode {
+    /// Whether this surface highlights the current route / Settings. Rail only.
+    pub(crate) fn shows_selection(self) -> bool {
+        matches!(self, SidebarMode::Rail)
+    }
+
+    /// Whether the sidebar spans the whole window (menu) or sits at `sidebar_width`
+    /// with a right border (rail).
+    fn full_width(self) -> bool {
+        matches!(self, SidebarMode::Menu)
+    }
+}
+
+/// Whether nav item `def` is shown selected in `mode`, the single gate: in `Menu`
+/// nothing is selected, even the current route; on the `Rail` it follows
+/// [`nav_active`] (a detail sub-route lights its parent tab).
+pub(crate) fn nav_is_selected(mode: SidebarMode, route: Route, def: &NavDef) -> bool {
+    mode.shows_selection() && nav_active(route, def)
+}
+
+/// Whether the Settings gear is shown selected in `mode`: only on the `Rail`, and
+/// only on the Settings route.
+pub(crate) fn gear_is_selected(mode: SidebarMode, route: Route) -> bool {
+    mode.shows_selection() && route == Route::Settings
+}
+
 /// The nav item's natural height in points (20 pt NAV label + a status dot + the
 /// `XS` top/bottom padding). Used as the collapse target by the reveal animation.
 pub(crate) const NAV_ITEM_H: f32 = 33.0;
@@ -126,38 +162,46 @@ fn nav_item(
     key: &str,
     label: String,
     route: Route,
-    active: bool,
+    selected: bool,
+    show_dot: bool,
     progress: f32,
     p: &Palette,
 ) -> El {
-    let dot = el()
-        .key(format!("{key}-dot"))
-        .w(8.0)
-        .h(8.0)
-        .radius(radius::XS);
-    let dot = if active {
-        dot.fill(p.primary)
-    } else {
-        dot.border_sides([1.0, 1.0, 1.0, 1.0], p.border)
-    };
+    // The trailing status dot is the rail's selection indicator (filled = current
+    // tab, hollow = not). The mobile menu passes `show_dot = false` and drops it
+    // entirely: on a launcher screen the indicator has no referent.
+    let dot = show_dot.then(|| {
+        let dot = el()
+            .key(format!("{key}-dot"))
+            .w(8.0)
+            .h(8.0)
+            .radius(radius::XS);
+        if selected {
+            dot.fill(p.primary)
+        } else {
+            dot.border_sides([1.0, 1.0, 1.0, 1.0], p.border)
+        }
+    });
+    let mut row_el = row().w_full().center_y().child(
+        text(label.clone())
+            .font(type_::NAV)
+            .color(if selected {
+                p.primary
+            } else {
+                p.text_secondary
+            })
+            .grow(1.0),
+    );
+    if let Some(dot) = dot {
+        row_el = row_el.child(dot);
+    }
     let mut button = el()
         .key(key.to_string())
         .w_full()
         .px(space::MD)
         .py(space::XS)
         .radius(radius::SM)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(label.clone())
-                        .font(type_::NAV)
-                        .color(if active { p.primary } else { p.text_secondary })
-                        .grow(1.0),
-                )
-                .child(dot),
-        );
+        .child(row_el);
     // Interactive only while at all visible. A hidden-at-rest row (opacity 0) and a
     // collapsing row (invisible, mid-fold) carry no role/focus/handlers, so Tab and
     // clicks pass them by; the moment the fade makes it visible it becomes a button.
@@ -179,6 +223,7 @@ fn nav_item(
                 s.albums_filters_open = false;
                 s.album_genre_filter.clear();
                 s.playlist_new_buf = rune::TextEdit::new("");
+                s.track_menu = None;
                 s.route = route;
                 s.mobile_show_content = true;
             });
@@ -192,35 +237,6 @@ fn nav_item(
         .child(button)
 }
 
-/// The mobile content view's top bar: a back arrow that returns to the sidebar
-/// "menu" (the old app's title-bar back → `setMobileShowContent(false)`), next
-/// to the current page's title. Desktop never renders this.
-pub fn mobile_top_bar(title: String, p: &Palette) -> El {
-    row()
-        .key("mobile-top-bar")
-        .w_full()
-        .center_y()
-        .gap(space::XS)
-        .px(space::SM)
-        .py(space::SNUG)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(
-            el().key("mobile-back")
-                .role("button")
-                .label(t!("common.back").to_string())
-                .focusable(true)
-                .size(32.0, 32.0)
-                .center()
-                .radius(radius::MD)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .child(text("←").font(type_::NAV).color(p.fg))
-                .on_press(|s: &mut State| s.mobile_show_content = false),
-        )
-        .child(text(title).font(type_::TITLE).color(p.fg))
-}
-
 /// The left sidebar. On desktop it is a fixed, resizable `s.sidebar_width`
 /// column with a right border; on mobile (`full_width`) it spans the whole
 /// window with no border, the old app's `w-full border-r-0` menu view.
@@ -229,14 +245,14 @@ pub fn sidebar(
     p: &Palette,
     cx: &Cx<State>,
     scale: f32,
-    full_width: bool,
+    mode: SidebarMode,
     top_inset: f32,
 ) -> El {
     // `top_inset` reserves the title-bar band at the very top on macOS, where the
     // traffic lights sit over the sidebar's leading edge; it is 0 on Windows/Linux.
     // The `p.card` fill still reaches the top, the padding only pushes content down.
     let shell = col().key("sidebar").h_full().fill(p.card).pt(top_inset);
-    let shell = if full_width {
+    let shell = if mode.full_width() {
         shell.w_full()
     } else {
         shell
@@ -273,7 +289,8 @@ pub fn sidebar(
                     def.key,
                     nav_label(def.id),
                     def.route,
-                    nav_active(s.route, def),
+                    nav_is_selected(mode, s.route, def),
+                    mode.shows_selection(),
                     s.nav_reveal(def.id),
                     p,
                 ));
@@ -282,13 +299,13 @@ pub fn sidebar(
         })
         .child(queue_section(s, p, scale))
         .child(player_panel(s, p, cx, scale))
-        .child(settings_footer(s, p))
+        .child(settings_footer(s, p, mode))
 }
 
 /// The bottom footer (old app's `SettingsFooter`): a Settings gear on the left,
 /// the muted app version on the right, under a top border.
-fn settings_footer(s: &State, p: &Palette) -> El {
-    let active = s.route == Route::Settings;
+fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
+    let active = gear_is_selected(mode, s.route);
     row()
         .key("settings-footer")
         .w_full()
@@ -308,6 +325,7 @@ fn settings_footer(s: &State, p: &Palette) -> El {
                 .radius(radius::MD)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
+                    s.track_menu = None;
                     s.route = Route::Settings;
                     s.mobile_show_content = true;
                 })
@@ -417,6 +435,35 @@ pub fn resize_handle(collapsed: bool, p: &Palette) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_rail_shows_selection() {
+        assert!(SidebarMode::Rail.shows_selection());
+        assert!(!SidebarMode::Menu.shows_selection());
+    }
+
+    #[test]
+    fn rail_selects_the_current_route_but_menu_never_does() {
+        // NAV_DEFS[1] is Albums.
+        let albums = &NAV_DEFS[1];
+        assert_eq!(albums.id, "albums");
+        // Rail: the matching route (and its detail sub-route) light up.
+        assert!(nav_is_selected(SidebarMode::Rail, Route::Albums, albums));
+        assert!(nav_is_selected(SidebarMode::Rail, Route::Album, albums));
+        // Rail: a non-matching route does not.
+        assert!(!nav_is_selected(SidebarMode::Rail, Route::Home, albums));
+        // Menu: never, not even the matching route.
+        assert!(!nav_is_selected(SidebarMode::Menu, Route::Albums, albums));
+        assert!(!nav_is_selected(SidebarMode::Menu, Route::Album, albums));
+    }
+
+    #[test]
+    fn the_gear_is_selected_on_settings_only_on_the_rail() {
+        assert!(gear_is_selected(SidebarMode::Rail, Route::Settings));
+        assert!(!gear_is_selected(SidebarMode::Rail, Route::Home));
+        // Menu: never, even on the Settings route.
+        assert!(!gear_is_selected(SidebarMode::Menu, Route::Settings));
+    }
 
     /// The original app's sidebar orders Playlists before Genres (home, albums,
     /// artists, playlists, genres, tracks): a prior -ng pass had them swapped.

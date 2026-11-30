@@ -390,7 +390,7 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
         .key(format!("queue-manual-body-{i}"))
         .grow(1.0)
         .min_w(0.0)
-        .gap(0.0)
+        .gap(space::NONE)
         .center_y()
         .pl(space::SM)
         .py(space::XS)
@@ -415,7 +415,7 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
         // No inter-child gap: the 16 pt grip IS the left gutter, so the body's
         // cover lands at the 16 pt pane inset. `pr` insets the pill from the
         // right edge; `hover_group` reveals the grip + remove on hover.
-        .gap(0.0)
+        .gap(space::NONE)
         .center_y()
         .pr(space::SM)
         .cursor(Cursor::Pointer)
@@ -449,7 +449,7 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
         .key(format!("queue-context-body-{k}"))
         .grow(1.0)
         .min_w(0.0)
-        .gap(0.0)
+        .gap(space::NONE)
         .center_y()
         .pl(space::SM)
         .py(space::XS)
@@ -470,7 +470,7 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
         .role("button")
         .label(row_name)
         .focusable(true)
-        .gap(0.0)
+        .gap(space::NONE)
         .center_y()
         .pr(space::SM)
         .cursor(Cursor::Pointer)

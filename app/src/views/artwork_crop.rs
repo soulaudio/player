@@ -24,6 +24,7 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
+use crate::views::dialog;
 use crate::views::icons;
 use crate::views::player::cover_from_path;
 use crate::views::slider::slider;
@@ -47,10 +48,6 @@ const MAX_ZOOM: f32 = 6.0;
 const OUTPUT_PX: u32 = 512;
 /// The current-artwork preview side in the manage ('select') dialogue, in points.
 const MANAGE_PREVIEW: f32 = 140.0;
-/// The manage dialogue's fixed width, in points: the same outer width as the crop
-/// dialogue (its `VIEW` plus the card's `LG` padding on each side), so stepping
-/// Change -> crop keeps the card the same size instead of jumping.
-const MANAGE_DIALOG_W: f32 = VIEW + 2.0 * space::LG;
 
 thread_local! {
     /// The image offset at the moment a pan drag started. `Drag::dx/dy` are the
@@ -174,40 +171,6 @@ fn image_layer(s: &State, crop: &ArtworkCrop, key: &str, left: f32, top: f32, p:
         Some(image) if image.error().is_none() => base.pixels_fit(image.pixels(), SurfaceFit::Fill),
         _ => base.fill(p.muted),
     }
-}
-
-/// A footer button in the add-to-playlist footer's shape: muted (secondary) or
-/// primary-filled, labelled + focusable + pointer, with hover/press feedback.
-fn footer_button(
-    key: &str,
-    label: String,
-    primary: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    let mut b = el()
-        .key(key.to_string())
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .px(space::MD)
-        .py(space::XS)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer);
-    if primary {
-        b = b
-            .fill(p.primary)
-            .hover(p.bg.alpha(fx::HOVER_FILL))
-            .press(p.bg.alpha(fx::PRESS_FILL))
-            .child(text(label).color(p.bg));
-    } else {
-        b = b
-            .fill(p.muted)
-            .hover(p.fg.alpha(fx::HOVER))
-            .press(p.fg.alpha(fx::PRESS))
-            .child(text(label).color(p.fg));
-    }
-    b.on_press(on_press)
 }
 
 /// The pan/zoom VIEW: the dimmed full image behind a bright, framed cut-out, all
@@ -343,32 +306,15 @@ fn manage_dialogue(s: &State, p: &Palette, cx: &Cx<State>, target: &ArtworkTarge
         |st: &mut State| crate::close_artwork_edit(st),
     ));
 
-    col()
-        .key("artwork-edit-modal")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::BLACK.alpha(0.45))
-        .child(
-            col()
-                .key("artwork-edit-dialog")
-                .w(MANAGE_DIALOG_W)
-                .fill(p.card)
-                .radius(radius::LG)
-                .border(1.0, p.border)
-                .padding(space::LG)
-                .gap(space::LG)
-                .center()
-                .modal(true, crate::close_artwork_edit)
-                .child(
-                    text(t!("artwork.cropTitle").to_string())
-                        .font(type_::TITLE)
-                        .color(p.fg),
-                )
-                .child(preview)
-                .child(actions),
-        )
+    let panel = dialog::card("artwork-edit-dialog", dialog::W_SM, p)
+        .child(dialog::heading(
+            t!("artwork.cropTitle").to_string(),
+            None,
+            p,
+        ))
+        .child(row().w_full().center().child(preview))
+        .child(actions);
+    dialog::scrim("artwork-edit", panel, crate::close_artwork_edit)
 }
 
 /// The primary "Change Image" button: opens an image file dialog and, on a pick,
@@ -446,57 +392,50 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
         ))
         .child(icon(&icons::PLUS, 16.0).color(p.text_secondary));
 
-    let footer = row()
-        .key("artwork-crop-footer")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(footer_button(
+    let footer = dialog::footer(vec![
+        dialog::button(
             "artwork-crop-cancel",
             t!("common.cancel").to_string(),
             false,
+            true,
             p,
             crop_cancel,
-        ))
-        .child(footer_button(
+        ),
+        dialog::button(
             "artwork-crop-confirm",
             t!("artwork.setCover").to_string(),
             true,
+            true,
             p,
             confirm,
-        ));
+        ),
+    ]);
 
-    col()
-        .key("artwork-crop-modal")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
+    // Content-sized (the crop frame sets the width), so build the card inline with
+    // the shared dialog tokens rather than the max-width `dialog::card`.
+    let panel = col()
+        .key("artwork-crop-dialog")
+        .focus_group()
+        .fill(p.card)
+        .radius(radius::LG)
+        .border(1.0, p.border)
+        .padding(space::XL)
+        .gap(space::LG)
         .center()
-        .fill(Color::BLACK.alpha(0.45))
         .child(
-            col()
-                .key("artwork-crop-dialog")
-                .fill(p.card)
-                .radius(radius::LG)
-                .border(1.0, p.border)
-                .padding(space::LG)
-                .gap(space::MD)
-                .center()
-                .modal(true, crop_cancel)
-                .child(
-                    text(t!("artwork.cropTitle").to_string())
-                        .font(type_::TITLE)
-                        .color(p.fg),
-                )
-                .child(
-                    text(t!("artwork.cropHint").to_string())
-                        .font(type_::CAPTION)
-                        .color(p.text_secondary),
-                )
-                .child(crop_view(s, crop, p))
-                .child(zoom_row)
-                .child(footer),
+            text(t!("artwork.cropTitle").to_string())
+                .font(type_::HEADING)
+                .color(p.fg),
         )
+        .child(
+            text(t!("artwork.cropHint").to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
+        )
+        .child(crop_view(s, crop, p))
+        .child(zoom_row)
+        .child(footer);
+    dialog::scrim("artwork-crop", panel, crop_cancel)
 }
 
 /// Confirm handler: crop the source to a square per the live pan/zoom, store it

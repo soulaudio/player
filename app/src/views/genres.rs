@@ -24,7 +24,7 @@ use crate::views::grid;
 use crate::views::icons;
 use crate::views::player::{group_remote_source, remote_badge_for};
 use crate::views::track_row::{
-    TrackNumber, TrackRow, detail_row_width, track_header_row, track_row,
+    TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_header_row, track_row,
 };
 
 /// One grouped genre: its display name, every track id (in library order) for
@@ -265,6 +265,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         Some(&icons::CLOCK),
         detail_actions("genre-play-all", genre.ids.clone(), p),
         None, // genres have no editable artwork (derived cover)
+        detail_is_mobile(cx, "genre-detail"),
     );
 
     let q = s.genre_search.text.to_lowercase();

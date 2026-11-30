@@ -4229,7 +4229,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|size| size[0])
         .filter(|w| *w > 0.0)
         .unwrap_or(1100.0);
-    let mobile = window_w < views::sidebar::MOBILE_BREAKPOINT;
+    // The app-wide responsive handle for this frame, derived once from the
+    // committed root width. Consumers read `vp.is_mobile()` instead of comparing
+    // against a breakpoint literal (enforced by the arch test). `mobile` stays a
+    // local alias because several sites below (the shell branch, the title bar)
+    // already read a bool.
+    let vp = ui::Viewport::from_width(window_w);
+    let mobile = vp.is_mobile();
 
     // The window shell. `app-root` keeps the key `window_w`/mobile detection
     // measure (a row or col reports its laid-out width identically).
@@ -4237,14 +4243,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Mobile single-pane (the old app's `isMobile`): the title-bar band spans
         // the top, the mobile layout (menu home, or content with a back bar) below.
         let body = if s.mobile_show_content {
+            // The back arrow + page title now live IN the title-bar band (see
+            // `titlebar::bar`), so the content pane fills the body directly, no
+            // separate top bar.
             col()
                 .key("shell")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(p.bg)
-                .child(views::sidebar::mobile_top_bar(mobile_title(s), &p))
-                .child(content_pane(s, &p, cx, scale))
+                .child(content_pane(s, &p, cx, scale, vp))
         } else {
             col()
                 .key("shell")
@@ -4252,7 +4260,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(p.bg)
-                .child(views::sidebar::sidebar(s, &p, cx, scale, true, 0.0))
+                .child(views::sidebar::sidebar(
+                    s,
+                    &p,
+                    cx,
+                    scale,
+                    views::sidebar::SidebarMode::Menu,
+                    0.0,
+                ))
         };
         col()
             .key("app-root")
@@ -4278,7 +4293,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 // swap. The handle itself renders the visible rail.
                 col().key("sidebar-slot").w(0.0).h_full()
             } else {
-                views::sidebar::sidebar(s, &p, cx, scale, false, sidebar_top)
+                views::sidebar::sidebar(
+                    s,
+                    &p,
+                    cx,
+                    scale,
+                    views::sidebar::SidebarMode::Rail,
+                    sidebar_top,
+                )
             })
             .child(views::sidebar::resize_handle(s.sidebar_collapsed, &p))
             .child(
@@ -4294,7 +4316,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     // each browse page so the grid reflows instead of overflowing.
                     .min_w(0.0)
                     .child(views::titlebar::bar(s, &p, cx, mobile))
-                    .child(content_pane(s, &p, cx, scale)),
+                    .child(content_pane(s, &p, cx, scale, vp)),
             )
     };
 
@@ -4400,7 +4422,17 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
     )
 }
 
-fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -> El {
+fn content_pane(
+    s: &State,
+    p: &theme::Palette,
+    cx: &mut Cx<State>,
+    scale: f32,
+    vp: ui::Viewport,
+) -> El {
+    // `vp` is the WINDOW viewport (derived in `view`): mobile means the shell is
+    // single-pane. Settings keys its rail-vs-tab-strip switch on it so a desktop
+    // window keeps the rail even when its content pane is moderately narrow. Detail
+    // pages fold on their own pane width (`detail_row_width`), like the Tracks list.
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
@@ -4411,8 +4443,8 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
         Route::Genres => views::genres::genres_page(s, p, cx).grow(1.0),
         Route::Genre => views::genres::genre_detail(s, p, cx, scale).grow(1.0),
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
-        Route::Playlist => views::playlist_detail::page(s, p, scale).grow(1.0),
-        Route::Settings => views::settings::settings_page(s, p, cx).grow(1.0),
+        Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
+        Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
     // scale it back up to fill the pane. Because the page, and its responsive grid,
@@ -4508,7 +4540,8 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let mut card = col()
         .key("move-dialog")
-        .w(400.0)
+        .w_full()
+        .max_w(400.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4550,6 +4583,7 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.move_offer = None)),
     )
@@ -4578,7 +4612,8 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let card = col()
         .key("rosetta-dialog")
-        .w(400.0)
+        .w_full()
+        .max_w(400.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4615,6 +4650,7 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.rosetta_offer = false)),
     )
@@ -4656,7 +4692,8 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let mut card = col()
         .key("uninstall-dialog")
-        .w(420.0)
+        .w_full()
+        .max_w(420.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4716,6 +4753,7 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.uninstall_confirm = false)),
     )
@@ -4750,6 +4788,9 @@ fn crash_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            // Keep a margin so the card never touches the window edges on a phone-width
+            // window; `center()` then centers the max_w-capped dialog within it.
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(crash_dialog(p).modal(true, dismiss_crash)),
     )
@@ -4762,7 +4803,10 @@ fn crash_dialog(p: &theme::Palette) -> El {
     use crate::ui::{radius, space};
     col()
         .key("crash-dialog")
-        .w(380.0)
+        // Caps at 380 on a roomy window but shrinks to the available width on a phone, so
+        // the card never overflows a 320px window.
+        .w_full()
+        .max_w(380.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4811,37 +4855,6 @@ fn crash_dialog(p: &theme::Palette) -> El {
                         }),
                 ),
         )
-}
-
-/// The current page's title, shown in the mobile back bar.
-fn mobile_title(s: &State) -> String {
-    match s.route {
-        Route::Home => t!("nav.home").to_string(),
-        Route::Library => t!("nav.tracks").to_string(),
-        Route::Albums => t!("nav.albums").to_string(),
-        Route::Album => s
-            .open_album
-            .as_ref()
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| t!("nav.albums").to_string()),
-        Route::Artists => t!("nav.artists").to_string(),
-        Route::Artist => s
-            .open_artist
-            .clone()
-            .unwrap_or_else(|| t!("nav.artists").to_string()),
-        Route::Genres => t!("nav.genres").to_string(),
-        Route::Genre => s
-            .open_genre
-            .clone()
-            .unwrap_or_else(|| t!("nav.genres").to_string()),
-        Route::Playlists => t!("nav.playlists").to_string(),
-        Route::Playlist => s
-            .open_playlist
-            .and_then(|id| s.playlists.get(id))
-            .map(|pl| pl.name.clone())
-            .unwrap_or_else(|| t!("nav.playlists").to_string()),
-        Route::Settings => t!("settings.title").to_string(),
-    }
 }
 
 /// Show or hide a primary nav item (Settings → Navigation), persisting the
@@ -5848,6 +5861,66 @@ fn scene_demo_genre_search(s: &mut State) {
     scene_demo_genre(s);
     s.genre_search = rune::TextEdit::new("lantern");
 }
+// Mobile (narrow-window, content-pane-showing) variants of the detail pages and
+// Settings, so `--snap --size 420x820` renders the responsive content pane rather
+// than the menu. Pair each with a narrow `--size`.
+fn scene_m_genre(s: &mut State) {
+    scene_demo_genre(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_artist(s: &mut State) {
+    scene_demo_artist(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings(s: &mut State) {
+    scene_settings(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_audio(s: &mut State) {
+    scene_settings_audio(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_data(s: &mut State) {
+    scene_settings_music(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_eq(s: &mut State) {
+    scene_settings_audio_eq(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_playlist(s: &mut State) {
+    scene_playlist_detail(s);
+    s.mobile_show_content = true;
+}
+/// Mobile content with a scan running AND an enabled remote source, so `--snap`
+/// shows the title bar carrying the back + title alongside the trailing scan and
+/// cloud (remote-health) widgets at a narrow width.
+fn scene_m_scan(s: &mut State) {
+    scene_demo_genre(s);
+    s.mobile_show_content = true;
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1024,
+        total: 1210,
+    });
+    s.sources.push(SourceStatus {
+        path: std::path::PathBuf::from("http://cloud.test"),
+        enabled: true,
+        available: true,
+        track_count: 7,
+        kind: SourceKind::Remote {
+            url: "http://cloud.test".to_string(),
+        },
+        remote: Some(soul_player_host::RemoteHealth {
+            online: true,
+            latency_ms: Some(42),
+            server_version: Some("0.9.0".to_string()),
+            index_version: Some(3),
+            last_checked_unix: None,
+        }),
+        index_skew: None,
+    });
+}
 fn scene_artist_detail(s: &mut State) {
     s.route = Route::Artist;
     s.open_artist = s
@@ -6300,6 +6373,13 @@ fn main() -> anyhow::Result<()> {
         on_key: Some(handle_key),
         // Drives the live EQ spectrum analyzer while the Audio tab is open + playing.
         poll: Some(spectrum_poll),
+        // Smallest the user can resize to. 320 is the width of the smallest mainstream
+        // phone (the old iPhone SE), so the mobile single-pane layout is exercised down
+        // to the narrowest target it will ship to; the height is tall enough that the
+        // left sidebar always shows its nav menu, a bit of the (scrolling) queue, the
+        // now-playing panel, and the WHOLE footer, rather than the default 420x400
+        // clipping the lower sections.
+        min_size: Some((320.0, 600.0)),
         scenes: &[
             ("settings", scene_settings),
             ("home", scene_home),
@@ -6362,6 +6442,14 @@ fn main() -> anyhow::Result<()> {
             ("no-match", scene_no_match),
             ("collapsed", scene_collapsed),
             ("mobile-content", scene_mobile_content),
+            ("m-genre", scene_m_genre),
+            ("m-artist", scene_m_artist),
+            ("m-settings", scene_m_settings),
+            ("m-settings-audio", scene_m_settings_audio),
+            ("m-settings-data", scene_m_settings_data),
+            ("m-settings-eq", scene_m_settings_eq),
+            ("m-playlist", scene_m_playlist),
+            ("m-scan", scene_m_scan),
             ("queue", scene_queue),
             ("signal-path", scene_signal_path),
             ("signal-path-open", scene_signal_path_open),
@@ -7102,7 +7190,8 @@ mod tests {
         ];
         // Desktop range (down to just above the mobile breakpoint) and mobile range.
         let desktop = [1920.0_f32, 1440.0, 1100.0, 820.0, 700.0];
-        let mobile = [600.0_f32, 480.0, 360.0];
+        // 320 is the old iPhone SE / smallest mainstream phone (the resize floor).
+        let mobile = [600.0_f32, 480.0, 360.0, 320.0];
         let mut failures = Vec::new();
 
         for (label, setup) in pages {
@@ -18531,12 +18620,15 @@ mod tests {
         );
     }
 
-    /// DR is the headline loudness indicator and renders at every width; Integrated LUFS
-    /// is secondary and joins only on a wide pane (where there is room beside artist/album).
-    /// This matches the design and guards the overflow regression that first appeared when
-    /// BOTH columns were added to every non-compact row.
+    /// The loudness columns, end to end through the real `view`: on a wide pane DR (the
+    /// headline) and Integrated LUFS (secondary) both render; on a phone-width (compact)
+    /// pane BOTH drop so the folded title/artist keep their room. This guards the overflow
+    /// regression that first appeared when both columns were added to every row, and the
+    /// 320px title-crush that appeared when DR alone stayed on a compact pane. (The Standard
+    /// tier, where DR shows but LUFS does not, is pinned precisely in
+    /// `library::tracks_header_row_shows_the_labels_its_tier_reveals`.)
     #[test]
-    fn dr_shows_everywhere_but_lufs_only_on_a_wide_pane() {
+    fn dr_and_lufs_show_on_a_wide_pane_and_both_drop_on_a_compact_one() {
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -18565,9 +18657,8 @@ mod tests {
 
         // Narrow but still a desktop window (>= the 640 mobile breakpoint, so the library
         // renders rather than the mobile menu): the ~440pt pane is the compact tier, where
-        // DR still shows (the headline) but LUFS drops so the folded title/artist keep their
-        // room. A fresh scan, so read its own first id (scan-assigned ids need not match the
-        // wide state's).
+        // the whole loudness pair drops so the folded title/artist keep their room. A fresh
+        // scan, so read its own first id (scan-assigned ids need not match the wide state's).
         let narrow_state = populated();
         let narrow_tid = narrow_state
             .library
@@ -18578,12 +18669,12 @@ mod tests {
         narrow.frame(0.0);
         narrow.frame(0.0);
         assert!(
-            narrow.find(&format!("dr-{narrow_tid}")).is_some(),
-            "the DR column still shows on a narrow pane"
+            narrow.find(&format!("dr-{narrow_tid}")).is_none(),
+            "the DR column drops on a compact pane so the title keeps its room"
         );
         assert!(
             narrow.find(&format!("lufs-{narrow_tid}")).is_none(),
-            "the LUFS column is hidden on a narrow pane"
+            "the LUFS column is hidden on a compact pane"
         );
     }
 
@@ -19481,6 +19572,93 @@ mod tests {
     // Collapse and the resize handle are desktop-only. See the original's
     // `MainLayout` / `LeftSidebar` / `NavBar`.
 
+    /// The responsive breakpoint has exactly one reader: `ui::Viewport::from_width`.
+    /// Every other "are we mobile?" decision must go through `Viewport` / `LayoutMode`,
+    /// never a bespoke constant or a hand-rolled width-vs-640 comparison. This keeps
+    /// the responsive mode one enforced concept across the whole app, not just the
+    /// sidebar. (Companion to `dropdowns_only_use_the_shared_component`.)
+    ///
+    /// Scans every `src/**/*.rs`, comments stripped. A line is skipped if it contains
+    /// the `contains` call so this scanner's own predicate lines, which necessarily
+    /// hold the banned substrings, never self-flag while `main.rs` (where the scanner
+    /// lives and where `view()` decides mobile) stays in scope. A bare 640 literal is
+    /// NOT an offense: it is a legitimate window HEIGHT in several test viewports; only
+    /// a comparison against 640 is.
+    #[test]
+    fn mobile_is_only_decided_through_the_viewport() {
+        use std::path::PathBuf;
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let is_ui = rel == "ui.rs";
+                let text = std::fs::read_to_string(&path).expect("read src file");
+                for (i, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    // Skip the scanner's own predicate lines (and any incidental string
+                    // search), so the banned substrings in this test do not self-flag.
+                    if code.contains(".contains(") {
+                        continue;
+                    }
+                    // Offender messages must NOT themselves contain the banned
+                    // substrings (these lines lack the contains call, so they are
+                    // scanned): keep them token-free so the scanner never self-flags.
+                    let here = |msg: &str| format!("{rel}:{} {} // {}", i + 1, line.trim(), msg);
+                    // (a) the breakpoint symbol may be read only inside ui.rs.
+                    if !is_ui && code.contains("breakpoint::MOBILE") {
+                        offenders.push(here(
+                            "reads the breakpoint symbol outside ui.rs; use ui::Viewport",
+                        ));
+                    }
+                    // (b) nobody may re-introduce a bespoke breakpoint constant.
+                    if code.contains("MOBILE_BREAKPOINT") {
+                        offenders.push(here(
+                            "declares a bespoke breakpoint const; use ui::Viewport",
+                        ));
+                    }
+                    // (c) no hand-rolled width/breakpoint comparison outside ui.rs.
+                    if !is_ui
+                        && (code.contains("< 640")
+                            || code.contains("<= 640")
+                            || code.contains("> 640")
+                            || code.contains(">= 640")
+                            || code.contains("<640")
+                            || code.contains("<=640")
+                            || code.contains(">640")
+                            || code.contains(">=640")
+                            || code.contains("640 <")
+                            || code.contains("640 >")
+                            || code.contains("640<")
+                            || code.contains("640>"))
+                    {
+                        offenders.push(here(
+                            "hand-rolls a width/breakpoint comparison; use ui::Viewport",
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "responsive checks must go through ui::Viewport, not a bespoke breakpoint:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// Boot `view` at a logical window size, settling two frames so the root's
     /// committed width drives the mobile branch (the first frame reads no prior
     /// layout and falls back to desktop).
@@ -19561,6 +19739,84 @@ mod tests {
         assert!(
             rt.find("sidebar").is_some(),
             "the sidebar menu is shown again"
+        );
+    }
+
+    /// On the mobile CONTENT screen the back arrow lives IN the title bar and still
+    /// coexists with the trailing scan-activity and remote (cloud) indicators
+    /// without overflowing: the scan widget picks its narrow variant from the band
+    /// width. Swept across phone widths.
+    #[test]
+    fn the_mobile_title_bar_fits_back_scan_and_cloud() {
+        for w in [360.0_f32, 420.0, 540.0] {
+            let rt = booted(w, 760.0, |s| {
+                s.route = Route::Albums;
+                s.mobile_show_content = true;
+                s.scan_progress = Some(ScanProgress {
+                    phase: soul_player_host::ScanPhase::Extracting,
+                    done: 1024,
+                    total: 1210,
+                });
+                s.sources.push(online_remote_status("http://cloud.test"));
+            });
+            assert!(
+                rt.find("mobile-back").is_some(),
+                "@{w}: back lives in the band"
+            );
+            assert!(
+                rt.find("titlebar-scan").is_some(),
+                "@{w}: the scan widget shows"
+            );
+            assert!(
+                rt.find("remote-health-indicator").is_some(),
+                "@{w}: the cloud indicator shows"
+            );
+            let over = horizontal_overflows(&rt, w);
+            assert!(
+                over.is_empty(),
+                "@{w}pt: the mobile title bar overflowed:\n{}",
+                over.join("\n")
+            );
+        }
+    }
+
+    /// The mobile menu is a launcher, not a rail: it shows NO selection chrome.
+    /// Even on a route that would light a tab on desktop, the menu drops every nav
+    /// dot (option B) so nothing reads as "selected".
+    #[test]
+    fn the_mobile_menu_drops_the_nav_selection_dots() {
+        // Narrow window + menu shown, on the Albums route (a desktop rail would
+        // fill the Albums dot).
+        let rt = booted(500.0, 720.0, |s| s.route = Route::Albums);
+        assert!(rt.find("sidebar").is_some(), "the mobile menu renders");
+        for key in [
+            "nav-home-dot",
+            "nav-albums-dot",
+            "nav-artists-dot",
+            "nav-playlists-dot",
+            "nav-genres-dot",
+            "nav-library-dot",
+        ] {
+            assert!(
+                rt.find(key).is_none(),
+                "{key} must not render on the mobile menu (no selection chrome)"
+            );
+        }
+    }
+
+    /// The desktop rail keeps its nav dots (the selection indicator): the menu-only
+    /// suppression must not leak onto desktop.
+    #[test]
+    fn the_desktop_rail_keeps_the_nav_selection_dots() {
+        // A wide window boots the desktop rail (booted sets sidebar_collapsed = false).
+        let rt = booted(1100.0, 720.0, |s| s.route = Route::Albums);
+        assert!(
+            rt.find("nav-albums-dot").is_some(),
+            "the rail shows the active nav dot"
+        );
+        assert!(
+            rt.find("nav-home-dot").is_some(),
+            "the rail shows every nav dot"
         );
     }
 
@@ -20848,8 +21104,8 @@ mod tests {
             "with the resize handle"
         );
         assert!(
-            rt.find("mobile-top-bar").is_none(),
-            "and no mobile back bar on desktop"
+            rt.find("mobile-back").is_none(),
+            "and no mobile back control in the band on desktop"
         );
     }
 

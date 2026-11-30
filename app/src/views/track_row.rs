@@ -19,8 +19,9 @@ use crate::views::player::{cover, remote_badge};
 
 /// How much horizontal room the track list has, in three tiers driven by the
 /// content pane's own width (see `track_list`). Each tier reveals one more
-/// column band: `Compact` folds artist under the title; `Standard` breaks out
-/// the artist/album columns; `Wide` additionally shows the loudness/DR columns.
+/// column band: `Compact` (phone-width) folds artist under the title and drops
+/// the loudness columns so the title keeps the space; `Standard` breaks out the
+/// artist/album columns and the DR column; `Wide` additionally shows Integrated LUFS.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowWidth {
     Compact,
@@ -59,17 +60,27 @@ pub(crate) struct TrackRow {
 
 /// The column-gating tier for a DETAIL page's track table (Genre / Album / Artist), from
 /// its measured pane width (`page_key` is the page root's key, read from last frame's
-/// layout). Detail pages never fold to `Compact` (a detail hero already implies a roomy
-/// pane), so this is a two-way split on the wide threshold; [`track_list`] keeps its own
-/// three-tier pick for the full-window Tracks page. Returns `Standard` before the first
-/// layout (no measured width yet).
+/// layout). A mobile-width pane folds to `Compact` (the artist rides under the title, the
+/// album/loudness columns drop) so a genre/playlist detail's three text columns do not
+/// crush each other at phone widths; a roomy pane gets `Wide`, and the middle is
+/// `Standard`. [`track_list`] keeps its own three-tier pick for the full-window Tracks
+/// page. Returns `Standard` before the first layout (no measured width yet). The mobile
+/// boundary routes through [`crate::ui::Viewport`], the app-wide width classifier.
 ///
 /// [`track_list`]: crate::views::library::track_list
 pub(crate) fn detail_row_width(cx: &Cx<State>, page_key: &str) -> RowWidth {
     match cx.layout_size(page_key) {
         Some([w, _]) if w > 760.0 => RowWidth::Wide,
+        Some([w, _]) if crate::ui::Viewport::from_width(w).is_mobile() => RowWidth::Compact,
         _ => RowWidth::Standard,
     }
+}
+
+/// Whether a detail page's pane is mobile-width, i.e. its track table folds to
+/// `Compact`. The detail hero reads this to stack its artwork over its text block,
+/// so a page's hero and rows switch to the narrow layout on the same boundary.
+pub(crate) fn detail_is_mobile(cx: &Cx<State>, page_key: &str) -> bool {
+    matches!(detail_row_width(cx, page_key), RowWidth::Compact)
 }
 
 /// The Integrated-LUFS cell for a track row: `-14.0`, or `·` until the track is analyzed
@@ -221,7 +232,9 @@ pub(crate) fn track_row(
         // Track hover (and keyboard focus landing inside) so the trailing ⋯ button
         // fades in, the way Spotify reveals its row "more" affordance on hover.
         .hover_group_focus()
-        .gap(space::MD)
+        // Tighter inter-column gap on a phone-width pane, where every pixel the chrome
+        // gives back is title legibility.
+        .gap(if compact { space::SM } else { space::MD })
         .center_y()
         .px(space::MD)
         .py(space::SM)
@@ -234,8 +247,13 @@ pub(crate) fn track_row(
         // TrackList `isCurrentTrack ? bg-accent/20`.
         r = r.fill(p.accent.alpha(0.2));
     }
-    r = r
-        .child(
+    // The leading number column is dropped on a phone-width pane when the row carries a
+    // cover (Tracks/Genre/Playlist): the cover thumbnail is the visual anchor there, so the
+    // running index is redundant and only steals width the title needs (Spotify/Apple Music
+    // likewise drop it on mobile). Album/Artist detail keep it (no cover; the per-disc number
+    // is the row's identity), as does every non-compact pane.
+    if !(compact && spec.show_cover) {
+        r = r.child(
             // The now-playing row shows a play/pause state glyph in the accent
             // colour (pause while playing, click the row to pause; play when paused);
             // other rows show their track number. The old app's TrackList swaps
@@ -253,8 +271,9 @@ pub(crate) fn track_row(
             .font(type_::ITEM)
             .align(Align::Center)
             .w(28.0),
-        )
-        .child(title_col);
+        );
+    }
+    r = r.child(title_col);
     // A subtle cloud badge for a track streaming from a remote source;
     // nothing renders for a local track, the unremarked default.
     if let Some(host) = &t.remote_source {
@@ -305,10 +324,12 @@ pub(crate) fn track_row(
     // Audiophile loudness columns, mirroring the duration column (right-aligned, fixed
     // width). The whole pair is behind the Appearance "loudness columns" preference
     // (`show_loudness_columns`). When shown: DR is the headline indicator (narrow,
-    // color-banded) at every width; Integrated LUFS is secondary and only joins on a
-    // WIDE pane, where there is room beside artist/album without crowding them. Each
+    // color-banded) from the Standard tier up; Integrated LUFS is secondary and only
+    // joins on a WIDE pane, where there is room beside artist/album without crowding
+    // them. Both drop on a Compact (phone-width) pane: at that width even the narrow DR
+    // cell pinches the title down to a few glyphs, so the title keeps the space. Each
     // shows "·" until the background sweep analyzes the track.
-    if s.show_loudness_columns {
+    if s.show_loudness_columns && spec.width != RowWidth::Compact {
         r = r.child(dr_cell(t, p));
         if spec.width == RowWidth::Wide {
             r = r.child(lufs_cell(t, p));
@@ -419,12 +440,16 @@ pub(crate) fn track_header_row(p: &Palette, spec: &TrackRow, show_loudness: bool
 
     let mut r = row()
         .key("tracks-header")
-        .gap(space::MD)
+        // Mirror the row's compact gap + dropped number column (see `track_row`), so the
+        // header labels stay aligned over their cells.
+        .gap(if compact { space::SM } else { space::MD })
         .center_y()
         .px(space::MD)
-        .py(space::XS)
-        .child(el().key("tracks-header-index").w(28.0))
-        .child(title_header);
+        .py(space::XS);
+    if !(compact && spec.show_cover) {
+        r = r.child(el().key("tracks-header-index").w(28.0));
+    }
+    r = r.child(title_header);
     if !compact && spec.show_artist {
         r = r.child(
             label(t!("library.colArtist").to_uppercase())
@@ -449,7 +474,9 @@ pub(crate) fn track_header_row(p: &Palette, spec: &TrackRow, show_loudness: bool
         );
     }
     r = r.child(label(t!("library.colDuration").to_uppercase()).w(56.0));
-    if show_loudness {
+    // Mirror the row's loudness gating exactly: DR/LUFS drop on a Compact (phone-width)
+    // pane so the header's columns line up over the rows' (see `track_row`).
+    if show_loudness && !compact {
         r = r.child(label(t!("library.colDr").to_uppercase()).w(44.0));
         if spec.width == RowWidth::Wide {
             r = r.child(label(t!("library.colLufs").to_uppercase()).w(64.0));

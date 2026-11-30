@@ -256,7 +256,13 @@ fn remove_cover_control(p: &Palette, id: PlaylistId) -> El {
 /// field, or an open delete-confirm prompt, per
 /// `State::playlist_renaming`/`playlist_delete_confirm` for this playlist.
 fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> El {
-    let mut r = row().key("playlist-actions").gap(space::SM).center_y();
+    // Wrap the (up to 7) controls onto a second line on a narrow pane instead of
+    // overflowing; on a wide pane they fit one line and never wrap.
+    let mut r = row()
+        .key("playlist-actions")
+        .flex_wrap()
+        .gap(space::SM)
+        .center_y();
     if !play_ids.is_empty() {
         r = r
             .child(
@@ -545,7 +551,7 @@ fn missing_playlist() -> El {
 /// looked up in `State::playlists`; its entries' durable locators are
 /// resolved against the live library ONCE per render via
 /// `host.resolve_locators`.
-pub fn page(s: &State, p: &Palette, scale: f32) -> El {
+pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
     let Some(id) = s.open_playlist else {
         return missing_playlist();
     };
@@ -597,6 +603,7 @@ pub fn page(s: &State, p: &Palette, scale: f32) -> El {
         Some(&crate::views::icons::CLOCK),
         hero_actions(s, p, id, resolved.play_ids.clone()),
         None, // playlists manage their cover via their own hero actions
+        vp.is_mobile(),
     );
 
     // Fixed hero on top, then the VIRTUALIZED entry list below in its own scroll
@@ -693,7 +700,14 @@ mod tests {
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
         let p = crate::current_palette(s, cx.system_dark());
         let scale = cx.env().scale;
-        page(s, &p, scale)
+        // Classify the page's own width so a narrow-window test exercises the mobile
+        // hero, mirroring how `content_pane` derives the viewport.
+        let w = cx
+            .layout_size("playlist-detail")
+            .map(|[w, _]| w)
+            .filter(|w| *w > 0.0)
+            .unwrap_or(1100.0);
+        page(s, &p, scale, crate::ui::Viewport::from_width(w))
     }
 
     fn env() -> Env {

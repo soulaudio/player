@@ -131,3 +131,92 @@ pub mod type_ {
     /// 20 / 600: the sidebar nav labels.
     pub const NAV: TextStyle = TextStyle::new(20.0, 600.0);
 }
+
+/// The one responsive breakpoint. Below this logical window width the shell is
+/// single-pane "mobile" (the old app's Tailwind `sm`, 640 px); at or above it the
+/// desktop rail-plus-content layout applies. This is the ONLY place the raw value
+/// lives: every "is this width mobile?" decision goes through [`Viewport`].
+pub mod breakpoint {
+    /// Mobile/desktop cutover, logical px (Tailwind `sm`).
+    pub const MOBILE: f32 = 640.0;
+}
+
+/// Which layout a given width calls for. The whole app's vocabulary for screen
+/// size, so no view hand-rolls a `width < 640` comparison (enforced by
+/// `mobile_is_only_decided_through_the_viewport` in the main test module).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutMode {
+    /// Narrow: single-pane, the sidebar is a full-screen menu.
+    Mobile,
+    /// Wide: the sidebar is a rail beside the content.
+    Desktop,
+}
+
+impl LayoutMode {
+    /// True in [`LayoutMode::Mobile`].
+    pub fn is_mobile(self) -> bool {
+        matches!(self, LayoutMode::Mobile)
+    }
+}
+
+/// A per-frame snapshot of the window's responsive state: its logical width and
+/// the mode that width resolves to. Threaded through the view tree like `scale`;
+/// any view that adapts to width reads `vp.is_mobile()` rather than comparing
+/// against a literal. Derived once in `view()` from the committed root width.
+#[derive(Clone, Copy, Debug)]
+pub struct Viewport {
+    /// The classified logical width (window width, or a pane width where a view
+    /// classifies its own content box, e.g. the track list).
+    pub width: f32,
+    /// The mode `width` resolves to.
+    pub mode: LayoutMode,
+}
+
+impl Viewport {
+    /// Classify a logical width into a [`LayoutMode`]. The ONE reader of
+    /// [`breakpoint::MOBILE`]. Strict less-than: a width exactly at the breakpoint
+    /// is already [`LayoutMode::Desktop`].
+    pub fn from_width(width: f32) -> Self {
+        let mode = if width < breakpoint::MOBILE {
+            LayoutMode::Mobile
+        } else {
+            LayoutMode::Desktop
+        };
+        Viewport { width, mode }
+    }
+
+    /// True when the (classified) width is [`LayoutMode::Mobile`].
+    pub fn is_mobile(self) -> bool {
+        self.mode.is_mobile()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LayoutMode, Viewport, breakpoint};
+
+    #[test]
+    fn width_below_breakpoint_is_mobile() {
+        let vp = Viewport::from_width(639.0);
+        assert_eq!(vp.mode, LayoutMode::Mobile);
+        assert!(vp.is_mobile());
+        assert_eq!(vp.width, 639.0);
+    }
+
+    #[test]
+    fn width_at_or_above_breakpoint_is_desktop() {
+        // Strict less-than: exactly the breakpoint is already desktop.
+        assert_eq!(
+            Viewport::from_width(breakpoint::MOBILE).mode,
+            LayoutMode::Desktop
+        );
+        assert_eq!(Viewport::from_width(641.0).mode, LayoutMode::Desktop);
+        assert!(!Viewport::from_width(641.0).is_mobile());
+    }
+
+    #[test]
+    fn layout_mode_is_mobile_predicate() {
+        assert!(LayoutMode::Mobile.is_mobile());
+        assert!(!LayoutMode::Desktop.is_mobile());
+    }
+}

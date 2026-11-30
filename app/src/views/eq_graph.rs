@@ -479,9 +479,14 @@ fn readout_bar(unit: usize, s: &State, p: &Palette) -> El {
         .and_then(|(u, i)| unit_bands(s, u).get(i).map(|b| (u, i, *b)))
     else {
         return bar.child(
+            // Grows + truncates so the hint never pushes past the card's right edge on a
+            // phone-width pane (the bar is a fixed height, so it cannot wrap).
             text("Drag a node, or add a band, to shape the sound".to_string())
                 .font(type_::CAPTION)
-                .color(p.text_secondary),
+                .color(p.text_secondary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         );
     };
     let txt = if band.kind.uses_gain() {
@@ -516,9 +521,17 @@ fn readout_bar(unit: usize, s: &State, p: &Palette) -> El {
     } else {
         chip.fill(p.muted).color(p.text_secondary)
     };
-    bar.child(text(txt).font(type_::CAPTION).color(p.fg))
-        .child(el().grow(1.0))
-        .child(chip)
+    // The summary grows + truncates (taking the spacer's old role), so a long shape ·
+    // freq · gain · Q string gives way instead of shoving the bypass chip off the edge.
+    bar.child(
+        text(txt)
+            .font(type_::CAPTION)
+            .color(p.fg)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    )
+    .child(chip)
 }
 
 /// The response-curve graph: the `canvas`, axis labels, and a draggable handle per

@@ -221,7 +221,11 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let width = cx
         .layout_size("library-page")
         .map(|[w, _]| {
-            if w <= 640.0 {
+            // The compact boundary IS the app-wide mobile breakpoint, routed through
+            // `Viewport` so the pane folds its columns on the same line the shell goes
+            // single-pane (no second, drifting 640 literal). The wide-columns boundary
+            // (760) is library-specific and stays a local literal.
+            if crate::ui::Viewport::from_width(w).is_mobile() {
                 RowWidth::Compact
             } else if w > 760.0 {
                 RowWidth::Wide
@@ -661,8 +665,9 @@ mod tests {
 
     /// End to end through the real Tracks table: the column-header row renders
     /// above the list, and its labels match `track_row`'s own tier gating:
-    /// TITLE/DURATION/DR always show; ARTIST/ALBUM join at Standard+; FORMAT
-    /// and LUFS only join at Wide.
+    /// TITLE/DURATION always show; ARTIST/ALBUM and DR join at Standard+; FORMAT
+    /// and LUFS only join at Wide; a Compact (phone-width) pane keeps only
+    /// TITLE/DURATION so the folded title keeps its room.
     #[test]
     fn tracks_header_row_shows_the_labels_its_tier_reveals() {
         let _locale = crate::config::use_test_locale("en");
@@ -703,7 +708,7 @@ mod tests {
         assert!(wide_texts.iter().any(|t| t == "DR"));
         assert!(wide_texts.iter().any(|t| t == "LUFS"));
 
-        // Standard (a mid content pane, 641..=760): artist/album join, but not
+        // Standard (a mid content pane, 641..=760): artist/album and DR join, but not
         // the wide-only FORMAT/LUFS columns.
         let standard = render(700.0);
         let standard_texts = texts(&standard);
@@ -711,16 +716,20 @@ mod tests {
         assert!(standard_texts.iter().any(|t| t == "ARTIST"));
         assert!(standard_texts.iter().any(|t| t == "ALBUM"));
         assert!(standard_texts.iter().any(|t| t == "DURATION"));
+        assert!(standard_texts.iter().any(|t| t == "DR"));
         assert!(!standard_texts.iter().any(|t| t == "FORMAT"));
         assert!(!standard_texts.iter().any(|t| t == "LUFS"));
 
-        // Compact (a narrow content pane): artist/album fold away too.
+        // Compact (a narrow content pane): artist/album fold away, and the loudness DR
+        // column drops too so the folded title keeps its room (LUFS is already wide-only).
         let compact = render(500.0);
         let compact_texts = texts(&compact);
         assert!(compact_texts.iter().any(|t| t == "TITLE"));
         assert!(compact_texts.iter().any(|t| t == "DURATION"));
         assert!(!compact_texts.iter().any(|t| t == "ARTIST"));
         assert!(!compact_texts.iter().any(|t| t == "ALBUM"));
+        assert!(!compact_texts.iter().any(|t| t == "DR"));
+        assert!(!compact_texts.iter().any(|t| t == "LUFS"));
     }
 
     /// Virtualization: a large library builds only the window of rows the viewport

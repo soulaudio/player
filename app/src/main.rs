@@ -3934,13 +3934,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Mobile single-pane (the old app's `isMobile`): the title-bar band spans
         // the top, the mobile layout (menu home, or content with a back bar) below.
         let body = if s.mobile_show_content {
+            // The back arrow + page title now live IN the title-bar band (see
+            // `titlebar::bar`), so the content pane fills the body directly, no
+            // separate top bar.
             col()
                 .key("shell")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(p.bg)
-                .child(views::sidebar::mobile_top_bar(mobile_title(s), &p))
                 .child(content_pane(s, &p, cx, scale, vp))
         } else {
             col()
@@ -4509,7 +4511,7 @@ fn crash_dialog(p: &theme::Palette) -> El {
 }
 
 /// The current page's title, shown in the mobile back bar.
-fn mobile_title(s: &State) -> String {
+pub(crate) fn mobile_title(s: &State) -> String {
     match s.route {
         Route::Home => t!("nav.home").to_string(),
         Route::Library => t!("nav.tracks").to_string(),
@@ -5513,6 +5515,35 @@ fn scene_m_playlist(s: &mut State) {
     scene_playlist_detail(s);
     s.mobile_show_content = true;
 }
+/// Mobile content with a scan running AND an enabled remote source, so `--snap`
+/// shows the title bar carrying the back + title alongside the trailing scan and
+/// cloud (remote-health) widgets at a narrow width.
+fn scene_m_scan(s: &mut State) {
+    scene_demo_genre(s);
+    s.mobile_show_content = true;
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1024,
+        total: 1210,
+    });
+    s.sources.push(SourceStatus {
+        path: std::path::PathBuf::from("http://cloud.test"),
+        enabled: true,
+        available: true,
+        track_count: 7,
+        kind: SourceKind::Remote {
+            url: "http://cloud.test".to_string(),
+        },
+        remote: Some(soul_player_host::RemoteHealth {
+            online: true,
+            latency_ms: Some(42),
+            server_version: Some("0.9.0".to_string()),
+            index_version: Some(3),
+            last_checked_unix: None,
+        }),
+        index_skew: None,
+    });
+}
 fn scene_artist_detail(s: &mut State) {
     s.route = Route::Artist;
     s.open_artist = s
@@ -6028,6 +6059,7 @@ fn main() -> anyhow::Result<()> {
             ("m-settings", scene_m_settings),
             ("m-settings-audio", scene_m_settings_audio),
             ("m-playlist", scene_m_playlist),
+            ("m-scan", scene_m_scan),
             ("queue", scene_queue),
             ("signal-path", scene_signal_path),
             ("signal-path-open", scene_signal_path_open),
@@ -18615,6 +18647,39 @@ mod tests {
         );
     }
 
+    /// On the mobile CONTENT screen the back arrow + page title live IN the title
+    /// bar, and still coexist with the trailing scan-activity and remote (cloud)
+    /// indicators without overflowing: the title truncates and the scan widget
+    /// picks its narrow variant from the band width. Swept across phone widths.
+    #[test]
+    fn the_mobile_title_bar_fits_back_title_scan_and_cloud() {
+        for w in [360.0_f32, 420.0, 540.0] {
+            let rt = booted(w, 760.0, |s| {
+                s.route = Route::Albums;
+                s.mobile_show_content = true;
+                s.scan_progress = Some(ScanProgress {
+                    phase: soul_player_host::ScanPhase::Extracting,
+                    done: 1024,
+                    total: 1210,
+                });
+                s.sources.push(online_remote_status("http://cloud.test"));
+            });
+            assert!(rt.find("mobile-back").is_some(), "@{w}: back lives in the band");
+            assert!(rt.find("mobile-title").is_some(), "@{w}: title lives in the band");
+            assert!(rt.find("titlebar-scan").is_some(), "@{w}: the scan widget shows");
+            assert!(
+                rt.find("remote-health-indicator").is_some(),
+                "@{w}: the cloud indicator shows"
+            );
+            let over = horizontal_overflows(&rt, w);
+            assert!(
+                over.is_empty(),
+                "@{w}pt: the mobile title bar overflowed:\n{}",
+                over.join("\n")
+            );
+        }
+    }
+
     /// The mobile menu is a launcher, not a rail: it shows NO selection chrome.
     /// Even on a route that would light a tab on desktop, the menu drops every nav
     /// dot (option B) so nothing reads as "selected".
@@ -19936,8 +20001,8 @@ mod tests {
             "with the resize handle"
         );
         assert!(
-            rt.find("mobile-top-bar").is_none(),
-            "and no mobile back bar on desktop"
+            rt.find("mobile-title").is_none(),
+            "and no mobile back/title in the band on desktop"
         );
     }
 

@@ -121,6 +121,25 @@ fn detail_back_button(p: &Palette) -> El {
         .on_press(crate::go_back)
 }
 
+/// The title-bar back arrow on the mobile CONTENT screen: returns to the sidebar
+/// menu (`mobile_show_content = false`). Keyed `mobile-back` so the mobile-nav
+/// tests and screen readers find it (same key the old `mobile_top_bar` used).
+/// Mobile only.
+fn mobile_back_button(p: &Palette) -> El {
+    el().key("mobile-back")
+        .role("button")
+        .label(t!("common.back").to_string())
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .child(text("←").font(type_::NAV).color(p.fg))
+        .on_press(|s: &mut State| s.mobile_show_content = false)
+}
+
 /// The window title-bar band over the content: `HEIGHT` tall, draggable. On Windows
 /// it carries our own always-visible `_ [] X` glyphs at the trailing edge; the open
 /// area to their left is where custom header components go later.
@@ -160,20 +179,36 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
         .h_full()
         .items_center()
         .gap(space::SM);
-    // A back arrow at the leading edge on a detail route, inline with the window
-    // controls (the original's title-bar back). Desktop only: the narrow layout
-    // uses the mobile top bar's own back (see `sidebar::mobile_top_bar`). The
-    // title-bar band starts right of the sidebar, so this lands at the top-left
-    // of the content area, exactly where the original puts it.
+    // Leading edge. On the mobile CONTENT screen the band itself carries the page's
+    // back arrow + title (this REPLACES the old separate `mobile_top_bar`); the
+    // title grows and truncates so it yields space to the trailing scan / remote
+    // widgets and never overflows. On desktop a detail route gets just a back arrow
+    // (the page draws its own title). The band starts right of the sidebar on
+    // desktop, so the back lands at the top-left of the content area.
+    let mobile_content = mobile && s.mobile_show_content;
     let on_detail = matches!(
         s.route,
         crate::Route::Album | crate::Route::Artist | crate::Route::Genre | crate::Route::Playlist
     );
-    if !mobile && on_detail {
+    if mobile_content {
+        content = content.child(mobile_back_button(p)).child(
+            text(crate::mobile_title(s))
+                .key("mobile-title")
+                .font(type_::TITLE)
+                .color(p.fg)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    } else if !mobile && on_detail {
         content = content.child(detail_back_button(p));
     }
     if s.scan_progress.is_some() || remote_summary.is_some() {
-        content = content.child(el().grow(1.0));
+        // A leading grow-spacer pushes the widgets to the trailing edge, UNLESS the
+        // mobile title is already present and growing (it is the spacer then).
+        if !mobile_content {
+            content = content.child(el().grow(1.0));
+        }
         if let Some(prog) = &s.scan_progress {
             content = content.child(scan_activity(prog, s.scan_anim, p, band_w));
         }

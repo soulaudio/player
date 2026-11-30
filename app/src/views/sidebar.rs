@@ -232,35 +232,6 @@ fn nav_item(
         .child(button)
 }
 
-/// The mobile content view's top bar: a back arrow that returns to the sidebar
-/// "menu" (the old app's title-bar back → `setMobileShowContent(false)`), next
-/// to the current page's title. Desktop never renders this.
-pub fn mobile_top_bar(title: String, p: &Palette) -> El {
-    row()
-        .key("mobile-top-bar")
-        .w_full()
-        .center_y()
-        .gap(space::XS)
-        .px(space::SM)
-        .py(space::SNUG)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(
-            el().key("mobile-back")
-                .role("button")
-                .label(t!("common.back").to_string())
-                .focusable(true)
-                .size(32.0, 32.0)
-                .center()
-                .radius(radius::MD)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .child(text("←").font(type_::NAV).color(p.fg))
-                .on_press(|s: &mut State| s.mobile_show_content = false),
-        )
-        .child(text(title).font(type_::TITLE).color(p.fg))
-}
-
 /// The left sidebar. On desktop it is a fixed, resizable `s.sidebar_width`
 /// column with a right border; on mobile (`full_width`) it spans the whole
 /// window with no border, the old app's `w-full border-r-0` menu view.

@@ -23,6 +23,9 @@ use crate::views::grid;
 use crate::views::library::fmt_dur;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::{group_remote_source, remote_badge};
+use crate::views::track_row::{
+    TrackNumber, TrackRow, detail_row_width, track_header_row, track_row,
+};
 
 /// One grouped album (grouped by `TrackView::album_key`, so two same-title
 /// albums stay apart and CD1/CD2 of one release join): its identity, display
@@ -813,48 +816,6 @@ pub(crate) fn detail_track_row(
     })
 }
 
-/// Uppercase column-header labels over the album-detail track table, mirroring
-/// [`detail_track_row`]'s columns exactly: a blank `#`-width spacer, TITLE
-/// (grow), FORMAT (over the codec-badge area) and DURATION. `detail_track_row`
-/// doesn't gate any of these by pane width, so neither does the header.
-pub(crate) fn detail_track_header(p: &Palette, show_artist: bool, show_album: bool) -> El {
-    let col_head = |label: String| {
-        text(label)
-            .font(type_::CAPTION)
-            .color(p.text_secondary)
-            .grow(1.0)
-            .truncate()
-            .min_w(0.0)
-    };
-    let mut h = row()
-        .key("album-tracks-header")
-        .gap(space::MD)
-        .center_y()
-        .px(space::MD)
-        .py(space::XS)
-        .child(el().key("album-tracks-header-index").w(28.0))
-        .child(col_head(t!("library.colTitle").to_uppercase()));
-    if show_artist {
-        h = h.child(col_head(t!("library.colArtist").to_uppercase()));
-    }
-    if show_album {
-        h = h.child(col_head(t!("library.colAlbum").to_uppercase()));
-    }
-    h.child(
-        el().key("album-tracks-header-format").w(52.0).child(
-            text(t!("library.colFormat").to_uppercase())
-                .font(type_::CAPTION)
-                .color(p.text_secondary),
-        ),
-    )
-    .child(
-        text(t!("library.colDuration").to_uppercase())
-            .font(type_::CAPTION)
-            .color(p.text_secondary)
-            .w(56.0),
-    )
-}
-
 /// A multi-disc album's disc header row: "Disc 2 · Liyue" (subtitle when present)
 /// and the disc's total duration, aligned with the track rows' insets.
 fn disc_header(d: &soul_player_host::DiscSection, p: &Palette) -> El {
@@ -891,7 +852,7 @@ fn disc_header(d: &soul_player_host::DiscSection, p: &Palette) -> El {
 /// and a Play-All pill, over the album's numbered track list. The album is
 /// `State::open_album`, re-derived from the current library; if it has vanished we
 /// just offer the way back.
-pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
+pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // The page content is memoized per (library, album) (see `State::album_page`).
     let Some(page) = s.open_album.as_ref().and_then(|r| s.album_page(r)) else {
         return col()
@@ -962,6 +923,18 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
             .then(|| ArtworkTarget::Album(album.identity.clone())),
     );
 
+    // The shared track row, configured for an album: a per-disc track NUMBER (not a
+    // running index) in the leading cell, and NO cover thumbnail (the album's own art is
+    // the hero) nor artist / album columns (both are constant across the album). The
+    // `number` is set per row below; the width-gated columns follow the detail pane.
+    let width = detail_row_width(cx, "album-detail");
+    let row_spec = |number: u16| TrackRow {
+        show_cover: false,
+        number: TrackNumber::Explicit(number as u32),
+        show_artist: false,
+        show_album: false,
+        width,
+    };
     let show_disc_headers = album.disc_count > 1 && page.discs.len() > 1;
     let mut list = col().key("album-tracks").role("list").gap(space::XXS);
     // `i` indexes `play_ids`: it advances only for rows actually added.
@@ -972,16 +945,14 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
         }
         for &(id, number) in &d.rows {
             if let Some(t) = s.track(id) {
-                list = list.child(detail_track_row(
-                    s.now_playing_id,
-                    s.playing,
+                list = list.child(track_row(
+                    s,
                     p,
+                    t,
                     &page.play_ids,
                     i,
-                    Some(number),
-                    t,
-                    false, // album detail: artist is constant
-                    false, // album detail: album is constant
+                    &row_spec(number),
+                    scale,
                 ));
                 i += 1;
             }
@@ -993,7 +964,7 @@ pub fn album_detail(s: &State, p: &Palette, scale: f32) -> El {
             .key("album-detail-content")
             .padding(space::PANE)
             .child(hero)
-            .child(detail_track_header(p, false, false))
+            .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
             .child(list)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -1647,7 +1618,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         fn render(s: State) -> Runtime<State> {
@@ -1707,7 +1678,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");
@@ -1752,7 +1723,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");
@@ -1783,7 +1754,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         fn detail_texts(s: State) -> Vec<String> {
@@ -2116,7 +2087,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");
@@ -2132,11 +2103,15 @@ mod tests {
             scale: 2.0,
         };
         let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        // Two frames: the shared header gates its FORMAT / loudness columns on the pane's
+        // measured width, which the first frame hasn't committed yet. The second reads the
+        // wide (~1100) album-detail pane, so the FORMAT column joins.
+        rt.frame(0.0);
         rt.frame(0.0);
 
         assert!(
-            rt.find("album-tracks-header").is_some(),
-            "the header row renders above the track list"
+            rt.find("tracks-header").is_some(),
+            "the shared header row renders above the track list"
         );
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "TITLE"), "TITLE label renders");
@@ -2173,7 +2148,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
         let env = rune::Env {
             system_dark: true,
@@ -2211,7 +2186,8 @@ mod tests {
         };
         assert_eq!(text_of(&rt, "album-disc-2-dur").as_deref(), Some("3 min"));
         assert_eq!(text_of(&rt, "album-disc-1-dur").as_deref(), Some("2 min"));
-        click(&mut rt, "album-track-2");
+        // The third rendered row (disc 2's track, id 3) keys by id on the shared row.
+        click(&mut rt, "track-3");
         assert_eq!(play_contexts(&rt), [(vec![1, 2, 3], 2)]);
     }
 
@@ -2227,7 +2203,7 @@ mod tests {
         let fp = s.library_fingerprint();
         *s.albums_cache.borrow_mut() = Some((fp, vec![album].into()));
         let mut rt = render_album_page(s);
-        click(&mut rt, "album-track-2");
+        click(&mut rt, "track-3");
         assert_eq!(
             play_contexts(&rt),
             [(vec![1, 2, 3], 2)],
@@ -2299,7 +2275,7 @@ mod tests {
         let mut s = two_disc_album_page();
         s.library.truncate(2);
         let rt = render_album_page(s);
-        assert!(rt.find("album-track-1").is_some());
+        assert!(rt.find("track-2").is_some());
         assert!(rt.find("album-disc-1").is_none(), "one section: no header");
     }
 
@@ -2313,7 +2289,7 @@ mod tests {
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
             let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
             let scale = cx.env().scale;
-            album_detail(s, &p, scale)
+            album_detail(s, &p, cx, scale)
         }
 
         let _locale = crate::config::use_test_locale("en");

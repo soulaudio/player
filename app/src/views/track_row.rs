@@ -190,21 +190,24 @@ pub(crate) fn track_row(
     s: &State,
     p: &Palette,
     t: &TrackView,
-    ids: &[u32],
+    ids: &std::rc::Rc<[u32]>,
     index: usize,
     spec: &TrackRow,
     scale: f32,
 ) -> El {
     let compact = spec.width == RowWidth::Compact;
     let playing = s.now_playing_id == Some(t.id);
-    let ids = ids.to_vec();
+    // Share the ONE play-context list by `Rc`, never a per-row `Vec` copy: a Tracks /
+    // genre page's context can be the whole (up to million-entry) visible set, and every
+    // built row would otherwise clone it (here and once per menu trigger). Each closure
+    // holds a cheap `Rc` clone and materializes a `Vec` only when it actually plays.
+    let ids = std::rc::Rc::clone(ids);
     let start = index as u32;
     let tid = t.id; // Copy out of the borrow so the button/menu closures can own it.
-    // The context menu is opened from two places (row right-click + the ⋯ button),
-    // each an `Fn` that may fire repeatedly, so each gets its OWN owned copy of the
-    // play context and navigation targets to clone from per open.
-    let menu_ids = ids.clone();
-    let more_ids = ids.clone();
+    // The context menu is opened from two places (row right-click + the ⋯ button), each
+    // an `Fn` that may fire repeatedly, so each gets its own `Rc` handle on the list.
+    let menu_ids = std::rc::Rc::clone(&ids);
+    let more_ids = std::rc::Rc::clone(&ids);
     let artist_nav = t.artist.as_deref().map(str::to_string);
     let album_nav = t.album.as_deref().map(|n| crate::AlbumRef {
         key: t.album_key,
@@ -407,7 +410,7 @@ pub(crate) fn track_row(
                         more_anchor.clone(),
                         track_pick(
                             tid,
-                            more_ids.clone(),
+                            more_ids.to_vec(),
                             start,
                             more_artist.clone(),
                             more_album.clone(),
@@ -423,7 +426,7 @@ pub(crate) fn track_row(
                 press,
                 track_pick(
                     tid,
-                    menu_ids.clone(),
+                    menu_ids.to_vec(),
                     start,
                     artist_nav.clone(),
                     album_nav.clone(),
@@ -438,7 +441,7 @@ pub(crate) fn track_row(
                 Command::TogglePlay
             } else {
                 Command::PlayContext {
-                    ids: ids.clone(),
+                    ids: ids.to_vec(),
                     start,
                 }
             };
@@ -587,11 +590,12 @@ mod tests {
     }
 
     fn probe_tracks(s: &State, _cx: &mut Cx<State>) -> El {
+        let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
         track_row(
             s,
             &crate::theme::palette(true),
             &s.library[0],
-            &[1u32],
+            &ids,
             0,
             &TRACKS_SPEC,
             2.0,
@@ -599,11 +603,12 @@ mod tests {
     }
 
     fn probe_album(s: &State, _cx: &mut Cx<State>) -> El {
+        let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
         track_row(
             s,
             &crate::theme::palette(true),
             &s.library[0],
-            &[1u32],
+            &ids,
             0,
             &ALBUM_SPEC,
             2.0,

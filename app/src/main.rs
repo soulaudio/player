@@ -4079,7 +4079,7 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
         Route::Albums => views::albums::albums_page(s, p, cx, scale).grow(1.0),
-        Route::Album => views::albums::album_detail(s, p, scale).grow(1.0),
+        Route::Album => views::albums::album_detail(s, p, cx, scale).grow(1.0),
         Route::Artists => views::artists::artists_page(s, p, cx, scale).grow(1.0),
         Route::Artist => views::artists::artist_detail(s, p, cx, scale).grow(1.0),
         Route::Genres => views::genres::genres_page(s, p, cx).grow(1.0),
@@ -16807,10 +16807,14 @@ mod tests {
         assert!(rt.find("album-play-all").is_some(), "a Play-all button");
         assert!(rt.find("detail-back").is_some(), "a back link");
         assert!(
-            rt.find("album-track-0").is_some() && rt.find("album-track-1").is_some(),
-            "both album tracks are listed"
+            rt.find("track-1").is_some() && rt.find("track-2").is_some(),
+            "both album tracks are listed (shared track row, keyed by id)"
         );
-        click(&mut rt, "album-track-1");
+        assert!(
+            rt.find("track-cover-1").is_none(),
+            "album-detail rows show no cover thumbnail (the album art is the hero)"
+        );
+        click(&mut rt, "track-2");
         assert_eq!(
             rt.state.host.recorded_commands(),
             vec![Command::PlayContext {
@@ -18572,22 +18576,34 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        let labels: Vec<Option<String>> = (0..3)
-            .map(|i| el_info(&rt, &format!("album-track-{i}")).label)
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                Some("Intro".into()),
-                Some("Theme".into()),
-                Some("Reprise".into())
-            ],
-            "disc 1 (tracks 5, 6) then disc 2"
+        // Display order is (disc, track): Intro (d1 t5, id 1), Theme (d1 t6, id 2),
+        // Reprise (d2 t1, id 3). Rows key by track id (the shared row), so look them up
+        // by id; each row's accessible label leads with its title.
+        let label = |id: u32| {
+            el_info(&rt, &format!("track-{id}"))
+                .label
+                .unwrap_or_default()
+        };
+        assert!(
+            label(1).starts_with("Intro"),
+            "id 1 is Intro, got {:?}",
+            label(1)
         );
-        let no = |i: usize| el_info(&rt, &format!("album-track-{i}-no")).text;
+        assert!(
+            label(2).starts_with("Theme"),
+            "id 2 is Theme, got {:?}",
+            label(2)
+        );
+        assert!(
+            label(3).starts_with("Reprise"),
+            "id 3 is Reprise, got {:?}",
+            label(3)
+        );
+        let no = |id: u32| el_info(&rt, &format!("track-num-{id}")).text;
         assert_eq!(
-            (no(0), no(1), no(2)),
-            (Some("5".into()), Some("6".into()), Some("1".into()))
+            (no(1), no(2), no(3)),
+            (Some("5".into()), Some("6".into()), Some("1".into())),
+            "the leading cell shows each track's per-disc NUMBER, not a running index"
         );
         assert_eq!(
             el_info(&rt, "album-disc-1-title").text.as_deref(),
@@ -18602,8 +18618,15 @@ mod tests {
             Some("3 min")
         );
         let y = |k: &str| el_info(&rt, k).rect[1];
-        assert!(y("album-disc-1") < y("album-track-0"));
-        assert!(y("album-track-1") < y("album-disc-2") && y("album-disc-2") < y("album-track-2"));
+        assert!(
+            y("album-disc-1") < y("track-1"),
+            "disc-1 header tops disc 1"
+        );
+        assert!(
+            y("track-1") < y("track-2"),
+            "within disc 1, track 5 (Intro) precedes track 6 (Theme)"
+        );
+        assert!(y("track-2") < y("album-disc-2") && y("album-disc-2") < y("track-3"));
     }
 
     /// A single-disc album draws no disc header.
@@ -18633,7 +18656,7 @@ mod tests {
         };
         let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
         rt.frame(0.0);
-        assert!(rt.find("album-track-0").is_some());
+        assert!(rt.find("track-1").is_some());
         assert!(rt.find("album-disc-1").is_none());
     }
 

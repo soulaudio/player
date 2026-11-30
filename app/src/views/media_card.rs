@@ -180,15 +180,17 @@ pub(crate) fn media_card(
         .color(p.fg)
         .align(text_align)
         .group_opacity(1.0, 0.8);
-    // An album title wraps to [`TITLE_LINES`] lines (a shared prefix like
-    // "Genshin Impact - ..." must stay distinguishable) and reserves both so a
-    // one-line title does not leave its row ragged. An artist name stays one line.
+    // An album title wraps up to [`TITLE_LINES`] lines (a shared prefix like
+    // "Genshin Impact - ..." must stay distinguishable), then clamps. It takes its
+    // NATURAL height, not a reserved two-line box: a one-line title must sit
+    // directly above the subtitle with no empty second line between them. The
+    // uniform tile height is held by the text column's `min_h` instead (below), so
+    // the slack from a short title falls beneath the subtitle. An artist name stays
+    // one line.
     let title_el = if spec.circular {
         title_el.truncate()
     } else {
-        title_el
-            .max_lines(TITLE_LINES)
-            .min_h(TITLE_LINES as f32 * type_::CARD_TITLE.line_height)
+        title_el.max_lines(TITLE_LINES)
     };
     // A local/mixed-source card (the common case) keeps the plain title; only a
     // card whose tracks all stream from one remote host gains the badge, same
@@ -209,6 +211,18 @@ pub(crate) fn media_card(
         .gap(space::XXS)
         .min_w(0.0)
         .child(title_row);
+    // Square (album) cards reserve a uniform caption height (two title lines + the
+    // subtitle) so every tile in the virtual grid is the same height, whether a
+    // title is one line or two. Reserving it here on the whole text block (rather
+    // than on the title) is what keeps a one-line title's subtitle tucked right
+    // beneath it. Matches `albums::ALBUM_CAPTION_H` (minus the cover→text gap).
+    if !spec.circular {
+        text_col = text_col.min_h(
+            TITLE_LINES as f32 * type_::CARD_TITLE.line_height
+                + space::XXS
+                + type_::CARD_SUBTITLE.line_height,
+        );
+    }
     if let Some(sub) = spec.subtitle {
         text_col = text_col.child(
             text(sub)

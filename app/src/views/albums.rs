@@ -1339,6 +1339,22 @@ mod tests {
             (caption - ALBUM_CAPTION_H).abs() < 1.0,
             "the row-stride caption ({ALBUM_CAPTION_H}) matches the tile's text block ({caption})"
         );
+
+        // The short title's subtitle sits directly beneath it, one line plus the
+        // gap, NOT pushed down by a reserved empty second title line. (The uniform
+        // tile height is held by the text column, so the slack falls below.)
+        let top = |name: &str| {
+            els.iter()
+                .find(|e| e.text.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name:?} not rendered"))
+                .rect[1]
+        };
+        let subtitle_offset = top("Solo") - top("Short");
+        let expected = line + space::XXS;
+        assert!(
+            (subtitle_offset - expected).abs() < 1.5,
+            "a one-line title's subtitle tucks right under it (expected {expected}, got {subtitle_offset})"
+        );
     }
 
     /// The album DR indicator belongs on the detail page, not the grid: album grid cards

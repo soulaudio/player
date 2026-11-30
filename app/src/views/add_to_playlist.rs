@@ -403,11 +403,16 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            // A margin so the card never touches the window edges on a phone-width window;
+            // `center()` centers the max_w-capped dialog within it.
+            .px(space::LG)
             .fill(Color::BLACK.alpha(0.45))
             .child(
                 col()
                     .key("add-to-playlist-dialog")
-                    .w(380.0)
+                    // Caps at 380 on a roomy window, shrinks to fit a 320px one.
+                    .w_full()
+                    .max_w(380.0)
                     .fill(p.card)
                     .radius(radius::LG)
                     .border(1.0, p.border)

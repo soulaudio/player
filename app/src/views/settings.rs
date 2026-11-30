@@ -3409,15 +3409,26 @@ fn eq_band_editor(unit: usize, s: &State, p: &Palette, mobile: bool) -> El {
             );
         },
     );
+    // Keep the "Bands (n)" label a readable min width and grow it to fill; group the
+    // three toolbar buttons so, when the card is too narrow for all of them on one line
+    // (a phone-width pane), `flex_wrap` drops the WHOLE group to its own line below the
+    // label instead of clipping "+ Add band" off the right edge. The inner group wraps
+    // too, as a last resort if even the three buttons do not fit a very narrow pane.
     let header = row()
         .w_full()
-        .center_y()
-        .gap(space::XS)
-        .child(count)
-        .child(el().grow(1.0))
-        .child(import)
-        .child(export)
-        .child(add);
+        .gap(space::SM)
+        .items_center()
+        .flex_wrap()
+        .child(count.grow(1.0).min_w(90.0))
+        .child(
+            row()
+                .gap(space::SM)
+                .items_center()
+                .flex_wrap()
+                .child(import)
+                .child(export)
+                .child(add),
+        );
     let mut editor = col()
         .key(format!("eq-editor-{unit}"))
         .w_full()

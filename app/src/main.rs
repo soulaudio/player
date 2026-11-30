@@ -4205,7 +4205,8 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let mut card = col()
         .key("move-dialog")
-        .w(400.0)
+        .w_full()
+        .max_w(400.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4247,6 +4248,7 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.move_offer = None)),
     )
@@ -4275,7 +4277,8 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let card = col()
         .key("rosetta-dialog")
-        .w(400.0)
+        .w_full()
+        .max_w(400.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4312,6 +4315,7 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.rosetta_offer = false)),
     )
@@ -4353,7 +4357,8 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
     };
     let mut card = col()
         .key("uninstall-dialog")
-        .w(420.0)
+        .w_full()
+        .max_w(420.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)
@@ -4413,6 +4418,7 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(card.modal(true, |s: &mut State| s.uninstall_confirm = false)),
     )
@@ -4447,6 +4453,9 @@ fn crash_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
+            // Keep a margin so the card never touches the window edges on a phone-width
+            // window; `center()` then centers the max_w-capped dialog within it.
+            .px(crate::ui::space::LG)
             .fill(rune::Color::BLACK.alpha(0.45))
             .child(crash_dialog(p).modal(true, dismiss_crash)),
     )
@@ -4459,7 +4468,10 @@ fn crash_dialog(p: &theme::Palette) -> El {
     use crate::ui::{radius, space};
     col()
         .key("crash-dialog")
-        .w(380.0)
+        // Caps at 380 on a roomy window but shrinks to the available width on a phone, so
+        // the card never overflows a 320px window.
+        .w_full()
+        .max_w(380.0)
         .fill(p.card)
         .radius(radius::LG)
         .border(1.0, p.border)

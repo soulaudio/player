@@ -187,7 +187,15 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
         .key("titlebar")
         .w_full()
         .h(HEIGHT)
-        .fill(p.bg)
+        // On the mobile MENU screen the band sits directly above the full-width,
+        // card-coloured sidebar, so match it (`p.card`) and the top reads as one
+        // continuous surface. Everywhere else (desktop, and the mobile CONTENT
+        // screen) it sits over the page background.
+        .fill(if mobile && !s.mobile_show_content {
+            p.card
+        } else {
+            p.bg
+        })
         .items_center()
         .pl(space::MD)
         .window_drag()

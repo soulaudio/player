@@ -674,6 +674,15 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
+    /// Settings -> Behavior: when the window is closed, keep running in the system tray
+    /// (still playing) instead of quitting. Persisted; drives [`close_action`] in `on_close`.
+    minimize_to_tray: bool,
+    /// Whether the one-time "still running in the tray" hint has been shown (persisted),
+    /// so it never repeats across sessions.
+    tray_hint_seen: bool,
+    /// Runtime-only: set when the window hides to the tray for the first time, so the
+    /// one-time hint banner renders the next time the window is visible. Not persisted.
+    tray_hint_pending: bool,
     /// Which baked axis the library list is ordered by.
     sort_axis: BrowseAxis,
     /// An optional client-side loudness sort layered over `sort_axis` (DR or Integrated
@@ -1151,6 +1160,9 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
+            minimize_to_tray: config::load_minimize_to_tray(),
+            tray_hint_seen: config::load_tray_hint_seen(),
+            tray_hint_pending: false,
             sort_axis: BrowseAxis::ArtistAlbumTrack,
             loudness_sort: None,
             loudness_dirty: false,
@@ -2437,6 +2449,54 @@ pub(crate) fn set_show_loudness_columns(s: &mut State, show: bool) {
         s.loudness_sort = None;
         s.library = s.host.views_by(s.sort_axis);
     }
+}
+
+/// Set + persist whether closing the window keeps Soul Player running in the tray,
+/// used by the Behavior settings toggle.
+pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
+    s.minimize_to_tray = on;
+    config::save_minimize_to_tray(on);
+}
+
+/// What a window-close should do: either hide the window (keep running in the tray) or
+/// quit the process. The decision is a pure function of the preference and whether this
+/// close is part of a genuine app-quit, so it is unit-testable without a real window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CloseAction {
+    /// Keep the app, its state, and playback alive; the window hides to the tray.
+    Hide,
+    /// Flush and quit the process.
+    Quit,
+}
+
+/// Decide what the window's close button does. With `App::keep_running()` set, a close
+/// hides the window UNLESS `on_close` quits, so this gates that: hide only when the
+/// minimize-to-tray preference is on AND this is an ordinary window close. A genuine
+/// app-quit (tray "Quit", Cmd+Q, OS shutdown; `rune::quitting()`) always quits, and with
+/// the preference off a close quits exactly as it did before the feature.
+pub(crate) fn close_action(minimize_to_tray: bool, quitting: bool) -> CloseAction {
+    if quitting || !minimize_to_tray {
+        CloseAction::Quit
+    } else {
+        CloseAction::Hide
+    }
+}
+
+/// Record the first hide-to-tray so the one-time hint renders on the next restore. A no-op
+/// after the first time (the `tray_hint_seen` preference is persisted), so the hint, a
+/// gentle "it kept running in the tray", shows at most once ever.
+fn note_first_hide_to_tray(s: &mut State) {
+    if s.tray_hint_seen {
+        return;
+    }
+    s.tray_hint_pending = true;
+    s.tray_hint_seen = true;
+    config::save_tray_hint_seen(true);
+}
+
+/// Dismiss the one-time tray hint banner (the user acknowledged it, or it was shown).
+fn dismiss_tray_hint(s: &mut State) {
+    s.tray_hint_pending = false;
 }
 
 /// Set + persist the library indexing-speed mode and apply it to the host (takes
@@ -6500,6 +6560,11 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let app = builder
+        // Keep the app, its state, and its event loop running when the window is closed,
+        // so a close can HIDE the window (keeping the tray + playback alive) instead of
+        // quitting. `on_close` decides hide-vs-quit per the minimize-to-tray preference;
+        // with the preference off it quits exactly as before (see [`close_action`]).
+        .keep_running()
         .titlebar(Titlebar::new(views::titlebar::HEIGHT).traffic_lights(
             views::titlebar::TRAFFIC_LIGHTS.0,
             views::titlebar::TRAFFIC_LIGHTS.1,
@@ -6581,10 +6646,24 @@ fn main() -> anyhow::Result<()> {
                 start_taskbar_icon_theming(hwnd, tray_host.clone(), ah.clone());
             }
         })
-        // Flush on the real exit paths: a window close (Windows/Linux → quit) and
-        // an app Quit / OS logout (Cmd+Q, `WM_ENDSESSION`), where the run loop may
-        // not return cleanly.
-        .on_close(|s: &mut State, _tx: &mut Tx| flush_on_exit(s))
+        // On a window close, hide to the tray or quit per the minimize-to-tray
+        // preference ([`close_action`]). Only the QUIT path flushes + exits; hiding keeps
+        // everything alive (so `flush_on_exit`'s one-shot latch is not tripped by a hide)
+        // and records the one-time tray hint. A genuine app-quit always takes the quit
+        // path. With the preference off this reproduces the old "close quits" behaviour.
+        .on_close(
+            |s: &mut State, tx: &mut Tx| match close_action(s.minimize_to_tray, rune::quitting()) {
+                CloseAction::Hide => note_first_hide_to_tray(s),
+                CloseAction::Quit => {
+                    flush_on_exit(s);
+                    // Escalate an ordinary window close (preference off) into a quit; a
+                    // genuine app-quit is already quitting, so let it proceed.
+                    if !rune::quitting() {
+                        tx.quit();
+                    }
+                }
+            },
+        )
         .on_quit(|s: &mut State, _tx: &mut Tx| {
             flush_on_exit(s);
             // A confirmed uninstall goes once nothing will write again.
@@ -8287,6 +8366,58 @@ mod tests {
         rt.frame(0.0);
         click_key(&mut rt, "np-heart");
         assert_eq!(rt.state.add_to_playlist_for, vec![id]);
+    }
+
+    /// The window-close decision: hide to the tray ONLY when the preference is on and
+    /// this is an ordinary close; a genuine app-quit always quits, and with the preference
+    /// off a close quits exactly as before the feature existed.
+    #[test]
+    fn close_action_hides_only_when_enabled_and_not_quitting() {
+        use CloseAction::{Hide, Quit};
+        assert_eq!(
+            close_action(false, false),
+            Quit,
+            "pref off, plain close -> quit (old behaviour)"
+        );
+        assert_eq!(close_action(false, true), Quit, "pref off, app quit -> quit");
+        assert_eq!(
+            close_action(true, false),
+            Hide,
+            "pref on, plain close -> hide to tray"
+        );
+        assert_eq!(
+            close_action(true, true),
+            Quit,
+            "pref on, genuine app quit -> quit anyway"
+        );
+    }
+
+    #[test]
+    fn set_minimize_to_tray_round_trips_state_and_persists() {
+        let _g = config::use_test_config_dir();
+        let mut s = State::new(PlayerHandle::recording());
+        assert!(!s.minimize_to_tray, "off by default");
+        set_minimize_to_tray(&mut s, true);
+        assert!(s.minimize_to_tray && config::load_minimize_to_tray(), "set + persisted");
+        set_minimize_to_tray(&mut s, false);
+        assert!(!s.minimize_to_tray && !config::load_minimize_to_tray());
+    }
+
+    #[test]
+    fn the_tray_hint_fires_once_then_never_again() {
+        let _g = config::use_test_config_dir();
+        let mut s = State::new(PlayerHandle::recording());
+        assert!(!s.tray_hint_pending && !s.tray_hint_seen);
+        note_first_hide_to_tray(&mut s);
+        assert!(s.tray_hint_pending, "the first hide arms the one-time hint");
+        assert!(
+            s.tray_hint_seen && config::load_tray_hint_seen(),
+            "and records it persistently"
+        );
+        // Dismissing, then hiding again, must NOT re-arm the hint.
+        dismiss_tray_hint(&mut s);
+        note_first_hide_to_tray(&mut s);
+        assert!(!s.tray_hint_pending, "the hint shows at most once, ever");
     }
 
     /// Full heart -> dialogue -> toggle membership flow, driven end-to-end

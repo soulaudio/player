@@ -13,23 +13,19 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
-use embedded_io_adapters::std::FromStd;
 use soul_audio_catalog::{
     AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, SideRole,
     StrRef, TrackRef,
 };
 use soul_audio_desktop::{OwnedDecoder, open_track};
 use soul_audio_import::{Identity, Metadata, ScanCache, ScanProgress, SkippedGroup};
-use soul_audio_index::IndexReader;
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
-use soul_audio_repository::CachedSource;
 
 use crate::types::{AlbumUidRef, TrackLocator, TrackLoudness, TrackView};
 
@@ -140,11 +136,11 @@ impl ScanStatePersister for NoopPersister {
 /// published bytes to fall back on, rather than publishing uids that were never
 /// written to disk. This runs in that recovery path, so it must not add a second
 /// fault: an (effectively impossible) empty-bake failure logs and falls back to an
-/// empty byte blob, which the lenient [`IndexReader`] reads as a zero-track catalog
-/// just the same.
+/// empty byte blob, which the lenient reader reads as a zero-track catalog just
+/// the same.
 #[must_use]
 pub fn empty_index_blob() -> IndexBlob {
-    match soul_audio_index::build::write_index(&soul_audio_index::build::CatalogInput::default()) {
+    match soul_audio_import::empty_index() {
         Ok(bytes) => bytes.into(),
         Err(e) => {
             tracing::error!("empty bake failed ({e:?}); falling back to an empty index blob");
@@ -459,35 +455,28 @@ fn side_image(kind: SideKind, detail: &SideDetail) -> SideImage {
 /// only ever reads, so `Arc<[u8]>` (which is `AsRef<[u8]>`) backs it directly.
 pub type IndexBlob = Arc<[u8]>;
 
-/// A `.soulidx` reader over an **owning** in-memory source: `Cursor` owns a shared
-/// [`IndexBlob`] handle, so the reader is `'static` with no leak and no on-disk
-/// cache, and drops cleanly (releasing its share of the blob) when the `Library` is
-/// swapped out on rescan. Routed through the sanctioned [`CachedSource`] at
-/// `N = 0`: a zero-cost passthrough (no block-cache frames), so this stays
-/// behavior-preserving while using the same cache-capable reader seam the DAP
-/// does.
-type MemReader = IndexReader<CachedSource<FromStd<Cursor<IndexBlob>>, 0>>;
-
 /// Whether `blob` is a `.soulidx` of the reader's current format version. A blob
 /// of another version (e.g. from an older or newer remote server) reads as an
 /// empty catalog; this tells that apart from a genuinely empty library.
 #[must_use]
 pub fn index_is_current(blob: &IndexBlob) -> bool {
-    let reader: MemReader =
-        IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob.clone()))));
-    reader.is_current()
+    soul_audio_library::index_is_current(blob)
 }
 
-/// The `.soulidx` format version this build reads.
-pub const INDEX_FORMAT_VERSION: u16 = soul_audio_index::FORMAT_VERSION;
+/// The `.soulidx` format version this build reads. A hardcoded mirror of
+/// `soul_audio_index::FORMAT_VERSION` rather than a direct reference to it:
+/// `soul-audio-index` is a dev-only dependency of this crate (production reads
+/// route through `soul-audio-library` / `soul-audio-repository`, never a raw
+/// reader), so production code cannot name that crate. Kept in sync by the
+/// `index_format_version_constant_matches_core` test below, which does have
+/// the dev-dependency and fails if a core format bump forgets to update this.
+pub const INDEX_FORMAT_VERSION: u16 = 9;
 
 /// The `format_version` in `blob`'s `.soulidx` header (another version reads as
 /// an empty catalog), `None` when it has no readable header at all.
 #[must_use]
 pub fn index_format_version(blob: &IndexBlob) -> Option<u16> {
-    let reader: MemReader =
-        IndexReader::new(CachedSource::new(FromStd::new(Cursor::new(blob.clone()))));
-    reader.format_version()
+    soul_audio_library::index_format_version(blob)
 }
 
 /// The desktop library: a thin shell over the sanctioned
@@ -1422,6 +1411,17 @@ mod tests {
         v7[4..6].copy_from_slice(&7u16.to_le_bytes());
         assert_eq!(index_format_version(&v7.into()), Some(7));
         assert_eq!(index_format_version(&Arc::from(&b"junk"[..])), None);
+    }
+
+    /// `INDEX_FORMAT_VERSION` is hardcoded (production code has no
+    /// non-dev dependency on `soul-audio-index` to read its `FORMAT_VERSION`
+    /// from directly, see its doc comment); this pins the mirror to the real
+    /// value so a core format bump that forgets to update it fails here
+    /// instead of silently reporting a stale version to callers (e.g. the
+    /// host's remote index-skew check).
+    #[test]
+    fn index_format_version_constant_matches_core() {
+        assert_eq!(INDEX_FORMAT_VERSION, soul_audio_index::FORMAT_VERSION);
     }
 
     /// Quantifies the memory the `Arc<str>` interning of `TrackView`'s

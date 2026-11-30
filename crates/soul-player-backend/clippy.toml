@@ -1,0 +1,3 @@
+disallowed-types = [
+  { path = "soul_audio_index::IndexReader", reason = "read .soulidx only through soul-audio-library / soul-audio-repository, never a raw reader" },
+]

@@ -31,6 +31,7 @@ use crate::organize_job::{
 use crate::plural::tn;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
+use crate::views::dialog;
 use crate::views::dropdown;
 use crate::views::icons;
 use crate::views::scrollbar;
@@ -413,50 +414,6 @@ fn add_source_menu(s: &State, p: &Palette) -> El {
         .child(dialog)
 }
 
-/// Min / max width of the remote-connect form card, echoing the add-source
-/// dialog's own bounds (a small login-style card, not a wide one).
-const REMOTE_FORM_MIN_W: f32 = 320.0;
-const REMOTE_FORM_MAX_W: f32 = 440.0;
-
-/// One labelled text field of the [`remote_form_overlay`]: a small caption
-/// above a bordered single-line input bound to `buf` through `accessor`.
-/// `key` becomes both the input's a11y key and (with a `-group` suffix) its
-/// wrapping column's key; `label` is both the caption text and the input's
-/// `.label(...)` (its accessible name, a `textbox` isn't named from its
-/// content).
-fn remote_field(
-    key: &'static str,
-    label: String,
-    buf: &rune::TextEdit,
-    accessor: fn(&mut State) -> &mut rune::TextEdit,
-    p: &Palette,
-) -> El {
-    col()
-        .key(format!("{key}-group"))
-        .w_full()
-        .gap(space::XXS)
-        .child(
-            text(label.clone())
-                .font(type_::LABEL)
-                .color(p.text_secondary),
-        )
-        .child(
-            text_input(buf, type_::BODY)
-                .key(key)
-                .label(label)
-                .single_line()
-                .w_full()
-                .px(space::SM)
-                .py(space::XS)
-                .radius(radius::SM)
-                .fill(p.muted)
-                .color(p.fg)
-                .border_sides([1.0; 4], p.border)
-                .on_edit(accessor)
-                .on_submit(|s: &mut State, _tx| connect_remote_source(s)),
-        )
-}
-
 /// The Connect button: like `organize_button` while idle, but while
 /// `connecting` it switches to the "waiting for your browser" label and
 /// drops `focusable`/`on_press`/`cursor` in favour of a dimmed, inert state,
@@ -473,14 +430,22 @@ fn remote_connect_button(connecting: bool, p: &Palette) -> El {
         .role("button")
         .label(label.clone())
         .focusable(!connecting)
-        .padding(space::SM)
+        .px(space::LG)
+        .py(space::SM)
         .radius(radius::SM)
         .fill(if connecting { p.muted } else { p.primary })
-        .child(text(label).color(if connecting { p.text_secondary } else { p.bg }));
+        .child(text(label).font(type_::LABEL).color(if connecting {
+            p.text_secondary
+        } else {
+            p.bg
+        }));
     if connecting {
         base.opacity(fx::DISABLED)
     } else {
-        base.cursor(Cursor::Pointer).on_press(connect_remote_source)
+        base.cursor(Cursor::Pointer)
+            .hover(p.bg.alpha(fx::HOVER_FILL))
+            .press(p.bg.alpha(fx::PRESS_FILL))
+            .on_press(connect_remote_source)
     }
 }
 
@@ -500,39 +465,26 @@ pub fn remote_form_overlay(s: &State, p: &Palette) -> Option<El> {
     if !s.remote_form_open {
         return None;
     }
-    let mut dialog = col()
-        .key("remote-form")
-        .focus_group()
+    let field = dialog::labeled_field(
+        t!("settings.remoteUrlLabel").to_string(),
+        text_input(&s.remote_url_buf, type_::BODY)
+            .key("remote-url")
+            .label(t!("settings.remoteUrlLabel").to_string())
+            .single_line()
+            .on_edit(|s: &mut State| &mut s.remote_url_buf)
+            .on_submit(|s: &mut State, _tx| connect_remote_source(s)),
+        p,
+    );
+    let mut panel = dialog::card("remote-form", dialog::W_SM, p)
         .focus_return(ADD_SOURCE_MENU.to_string())
-        .min_w(REMOTE_FORM_MIN_W)
-        .max_w(REMOTE_FORM_MAX_W)
-        .fill(p.card)
-        .radius(radius::MD)
-        .border_sides([1.0; 4], p.border)
-        .padding(space::LG)
-        .gap(space::SM)
-        .min_h(space::NONE)
-        .child(
-            text(t!("settings.remoteConnectTitle").to_string())
-                .font(type_::ITEM_STRONG)
-                .color(p.fg)
-                .wrap(),
-        )
-        .child(
-            text(t!("settings.remoteConnectHint").to_string())
-                .font(type_::CAPTION)
-                .color(p.text_secondary)
-                .wrap(),
-        )
-        .child(remote_field(
-            "remote-url",
-            t!("settings.remoteUrlLabel").to_string(),
-            &s.remote_url_buf,
-            |s: &mut State| &mut s.remote_url_buf,
+        .child(dialog::heading(
+            t!("settings.remoteConnectTitle").to_string(),
+            Some(t!("settings.remoteConnectHint").to_string()),
             p,
-        ));
+        ))
+        .child(field);
     if s.remote_connecting {
-        dialog = dialog.child(
+        panel = panel.child(
             text(t!("settings.remoteConnecting").to_string())
                 .key("remote-connecting-status")
                 .font(type_::CAPTION)
@@ -540,7 +492,7 @@ pub fn remote_form_overlay(s: &State, p: &Palette) -> Option<El> {
                 .wrap(),
         );
     } else if let Some(msg) = &s.remote_error {
-        dialog = dialog.child(
+        panel = panel.child(
             text(t!("settings.remoteConnectError", error => msg).to_string())
                 .key("remote-error")
                 .font(type_::CAPTION)
@@ -548,43 +500,18 @@ pub fn remote_form_overlay(s: &State, p: &Palette) -> Option<El> {
                 .wrap(),
         );
     }
-    let dialog = dialog
-        .child(
-            row()
-                .gap(space::SM)
-                .flex_wrap()
-                .child(organize_button(
-                    "remote-cancel",
-                    t!("settings.cancel").to_string(),
-                    false,
-                    p,
-                    close_remote_form,
-                ))
-                .child(remote_connect_button(s.remote_connecting, p)),
-        )
-        .modal(true, close_remote_form);
-    Some(
-        col()
-            .key("remote-form-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .fill(Color::BLACK.alpha(0.45))
-            // The scrim's own dim-in keeps its fade (a backdrop easing in reads fine),
-            // but `instant_changes` lands everything it HOLDS, the card and every
-            // field/button inside it, at once. Without this, each nested level (card,
-            // field group, button row, button) plays its OWN independent entrance fade
-            // on top of its ancestors', so the opacities multiply: by the first real
-            // frame the Connect button was measured at ~0.2% opacity (0.05 at the card,
-            // squared again by the button row and the button itself) while the card's
-            // own border/fill was already visible, reading as the card rendering
-            // "cut", with its content missing, on the very first open. Landing the held
-            // subtree at once makes the whole card (not just its outline) appear fully
-            // formed the instant it mounts.
-            .instant_changes()
-            .child(dialog),
-    )
+    panel = panel.child(dialog::footer(vec![
+        dialog::button(
+            "remote-cancel",
+            t!("settings.cancel").to_string(),
+            false,
+            true,
+            p,
+            close_remote_form,
+        ),
+        remote_connect_button(s.remote_connecting, p),
+    ]));
+    Some(dialog::scrim("remote-form", panel, close_remote_form))
 }
 
 /// The **Add music…** menu row: it runs the managed-library organizer (the
@@ -5671,18 +5598,19 @@ const ORGANIZE_CARD_MAX_W: f32 = 460.0;
 fn organize_card(p: &Palette) -> El {
     col()
         .key("organize-card")
+        .focus_group()
         .fill(p.card)
         .radius(radius::LG)
         .border_sides([1.0; 4], p.border)
-        .padding(space::LG)
-        .gap(space::MD)
+        .padding(space::XL)
+        .gap(space::LG)
         .min_w(ORGANIZE_CARD_MIN_W)
         .max_w(ORGANIZE_CARD_MAX_W)
 }
 
 /// A modal title line (wraps so a longer locale reflows instead of overflowing).
 fn organize_title(title: String, p: &Palette) -> El {
-    text(title).font(type_::TITLE).color(p.fg).wrap()
+    text(title).font(type_::HEADING).color(p.fg).wrap()
 }
 
 /// One organize-modal action button (Confirm / Cancel / Close), mirroring
@@ -5815,7 +5743,7 @@ fn organize_content(phase: &OrganizePhase, p: &Palette) -> El {
         OrganizePhase::Planning => organize_card(p).child(
             text(t!("settings.scanning").to_string())
                 .key("organize-planning")
-                .font(type_::TITLE)
+                .font(type_::HEADING)
                 .color(p.fg)
                 .wrap(),
         ),
@@ -5991,16 +5919,11 @@ fn organize_content(phase: &OrganizePhase, p: &Palette) -> El {
 /// as the Cancel button).
 pub fn organize_overlay(s: &State, p: &Palette) -> Option<El> {
     let phase = s.organize.as_ref()?;
-    Some(
-        col()
-            .key("organize-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .fill(Color::BLACK.alpha(0.45))
-            .child(organize_content(phase, p).modal(true, organize_dismiss)),
-    )
+    Some(dialog::scrim(
+        "organize",
+        organize_content(phase, p),
+        organize_dismiss,
+    ))
 }
 
 /// Settings' root-mounted overlay layer: the open dropdown's floating panel, if

@@ -67,7 +67,7 @@ realfft = "3"
 notify-debouncer-full = "0.4"
 # Read current CPU load so the "Automatic" indexing mode can scale scan
 # parallelism to how busy the machine is. Minimal features (system/CPU only).
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # Blocking HTTP client for the remote-source client: auth, index fetch, and
 # track download all happen synchronously on the loader's thread.
 reqwest = { version = "0.12", features = ["blocking", "json"] }

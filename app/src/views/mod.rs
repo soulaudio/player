@@ -6,6 +6,7 @@ pub mod albums;
 pub mod artists;
 pub mod artwork_crop;
 pub mod detail_page;
+pub mod dialog;
 pub mod dropdown;
 pub mod eq_graph;
 pub mod genres;

@@ -13,13 +13,14 @@
 //! element left to anchor under.
 #![forbid(unsafe_code)]
 
-use rune::{Color, Cursor, El, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, col, el, icon, row, text, text_input};
 use soul_player_host::HexU64;
 
 use crate::State;
 use crate::playlists::{PlaylistEntry, PlaylistId, PlaylistSummary};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
+use crate::views::dialog;
 use crate::views::icons;
 
 /// The membership checkbox's size: filled and checked when the track is
@@ -265,7 +266,7 @@ fn title_row(p: &Palette) -> El {
         .justify_between()
         .child(
             text(t!("playlists.addTo").to_string())
-                .font(type_::TITLE)
+                .font(type_::HEADING)
                 .color(p.fg),
         )
         .child(
@@ -323,39 +324,24 @@ fn adding_track_card(s: &State, p: &Palette, track_ids: &[u32]) -> El {
 /// old app's two-button footer. Toggles already persist immediately, so the
 /// two are behaviourally identical; the pair is a familiarity affordance.
 fn footer(p: &Palette) -> El {
-    row()
-        .key("add-to-playlist-footer")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(
-            el().key("add-to-playlist-cancel")
-                .role("button")
-                .label(t!("common.cancel").to_string())
-                .focusable(true)
-                .px(space::MD)
-                .py(space::XS)
-                .radius(radius::SM)
-                .fill(p.muted)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .child(text(t!("common.cancel").to_string()).color(p.fg))
-                .on_press(|st: &mut State| crate::close_add_to_playlist(st)),
-        )
-        .child(
-            el().key("add-to-playlist-done")
-                .role("button")
-                .label(t!("playlists.done").to_string())
-                .focusable(true)
-                .px(space::MD)
-                .py(space::XS)
-                .radius(radius::SM)
-                .fill(p.primary)
-                .cursor(Cursor::Pointer)
-                .child(text(t!("playlists.done").to_string()).color(p.bg))
-                .on_press(|st: &mut State| crate::close_add_to_playlist(st)),
-        )
+    dialog::footer(vec![
+        dialog::button(
+            "add-to-playlist-cancel",
+            t!("common.cancel").to_string(),
+            false,
+            true,
+            p,
+            |st: &mut State| crate::close_add_to_playlist(st),
+        ),
+        dialog::button(
+            "add-to-playlist-done",
+            t!("playlists.done").to_string(),
+            true,
+            true,
+            p,
+            |st: &mut State| crate::close_add_to_playlist(st),
+        ),
+    ])
 }
 
 /// The "Add to playlist" overlay, mounted at the window root (via
@@ -412,37 +398,18 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
     )
     .w_full();
 
-    Some(
-        col()
-            .key("add-to-playlist-modal")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            // A margin so the card never touches the window edges on a phone-width window;
-            // `center()` centers the max_w-capped dialog within it.
-            .px(space::LG)
-            .fill(Color::BLACK.alpha(0.45))
-            .child(
-                col()
-                    .key("add-to-playlist-dialog")
-                    // Caps at 380 on a roomy window, shrinks to fit a 320px one.
-                    .w_full()
-                    .max_w(380.0)
-                    .fill(p.card)
-                    .radius(radius::LG)
-                    .border(1.0, p.border)
-                    .padding(space::LG)
-                    .gap(space::MD)
-                    .modal(true, crate::close_add_to_playlist)
-                    .child(title_row(p))
-                    .child(adding_track_card(s, p, track_ids))
-                    .child(search)
-                    .child(new_playlist_field(s, p))
-                    .child(body)
-                    .child(footer(p)),
-            ),
-    )
+    let panel = dialog::card("add-to-playlist-dialog", dialog::W_SM, p)
+        .child(title_row(p))
+        .child(adding_track_card(s, p, track_ids))
+        .child(search)
+        .child(new_playlist_field(s, p))
+        .child(body)
+        .child(footer(p));
+    Some(dialog::scrim(
+        "add-to-playlist",
+        panel,
+        crate::close_add_to_playlist,
+    ))
 }
 
 #[cfg(test)]

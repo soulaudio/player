@@ -22,7 +22,7 @@ use crate::views::grid;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::group_remote_source;
 use crate::views::track_row::{
-    TrackNumber, TrackRow, detail_row_width, track_header_row, track_row,
+    TrackNumber, TrackRow, detail_is_mobile, detail_row_width, track_header_row, track_row,
 };
 
 /// One grouped album (grouped by `TrackView::album_key`, so two same-title
@@ -758,6 +758,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .identity
             .is_located()
             .then(|| ArtworkTarget::Album(album.identity.clone())),
+        detail_is_mobile(cx, "album-detail"),
     );
 
     // The shared track row, configured for an album: a per-disc track NUMBER (not a

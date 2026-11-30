@@ -183,6 +183,9 @@ pub(crate) fn detail_hero(
     meta_icon: Option<&'static Icon>,
     actions: El,
     artwork: Option<ArtworkTarget>,
+    // On a mobile-width pane stack the artwork over the text block (a `col`) instead
+    // of side-by-side, so the title/meta get the full narrow width.
+    mobile: bool,
 ) -> El {
     let title_el = text(title).font(type_::DISPLAY).color(p.fg).truncate();
     // A local/mixed-source group (the common case) keeps the plain title; only a
@@ -233,11 +236,22 @@ pub(crate) fn detail_hero(
     };
     info = info.child(meta_el).child(actions);
 
-    row()
-        .key(format!("{prefix}-header"))
-        .flex_wrap()
-        .gap(space::XL)
-        .pb(space::SECTION)
+    // Desktop: artwork left, text right, reflowing via `flex_wrap`. Mobile: an
+    // explicit column (stacked) so the text block always gets the full width
+    // rather than being squeezed beside the cover.
+    let container = if mobile {
+        col()
+            .key(format!("{prefix}-header"))
+            .gap(space::LG)
+            .pb(space::SECTION)
+    } else {
+        row()
+            .key(format!("{prefix}-header"))
+            .flex_wrap()
+            .gap(space::XL)
+            .pb(space::SECTION)
+    };
+    container
         .child(hero_artwork(s, p, scale, prefix, art, artwork))
         .child(info)
 }

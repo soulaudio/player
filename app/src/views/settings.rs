@@ -121,18 +121,24 @@ fn category_item(
     tab: SettingsTab,
     active: bool,
     p: &Palette,
+    // A horizontal (mobile tab-strip) item sizes to its content so the tabs pack
+    // side by side and wrap; the vertical rail item fills the rail width.
+    horizontal: bool,
 ) -> El {
     let fg = if active { p.bg } else { p.text_secondary };
-    let item = el()
+    let mut item = el()
         .key(key.to_string())
         .role("tab")
         .label(label.clone())
         .focusable(true)
-        .w_full()
         .px(space::MD)
         .py(space::SM)
         .radius(radius::MD)
-        .cursor(Cursor::Pointer)
+        .cursor(Cursor::Pointer);
+    if !horizontal {
+        item = item.w_full();
+    }
+    let item = item
         .child(
             row()
                 .gap(space::SM)
@@ -152,68 +158,90 @@ fn category_item(
 /// each icon + label. Music Data uses the music note and Audio the speaker;
 /// Appearance / Keyboard / About use the palette / keyboard / info glyphs added
 /// to `views::icons`.
-fn category_nav(s: &State, p: &Palette) -> El {
+fn category_nav(s: &State, p: &Palette, horizontal: bool) -> El {
     let tab = s.settings_tab;
-    col()
-        .key("settings-nav")
-        .w(NAV_WIDTH)
-        .h_full()
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
-        // Top inset `LG` so the first category item's box lines up with the main
-        // sidebar's first nav item and the content pane's first card; sides and
-        // bottom stay `MD`.
-        .px(space::MD)
-        .pt(space::LG)
-        .pb(space::MD)
-        .gap(space::XXS)
-        .child(category_item(
-            "cat-appearance",
-            &icons::PALETTE,
-            t!("settings.appearance").to_string(),
-            SettingsTab::Appearance,
-            tab == SettingsTab::Appearance,
-            p,
-        ))
-        .child(category_item(
-            "cat-music-data",
-            &icons::MUSIC,
-            t!("settings.musicData").to_string(),
-            SettingsTab::MusicData,
-            tab == SettingsTab::MusicData,
-            p,
-        ))
-        .child(category_item(
-            "cat-audio",
-            &icons::VOLUME,
-            t!("settings.audio").to_string(),
-            SettingsTab::Audio,
-            tab == SettingsTab::Audio,
-            p,
-        ))
-        .child(category_item(
-            "cat-keyboard",
-            &icons::KEYBOARD,
-            t!("settings.keyboard").to_string(),
-            SettingsTab::Keyboard,
-            tab == SettingsTab::Keyboard,
-            p,
-        ))
-        .child(category_item(
-            "cat-updates",
-            &icons::DOWNLOAD,
-            t!("settings.updates").to_string(),
-            SettingsTab::Updates,
-            tab == SettingsTab::Updates,
-            p,
-        ))
-        .child(category_item(
-            "cat-about",
-            &icons::INFO,
-            t!("settings.about").to_string(),
-            SettingsTab::About,
-            tab == SettingsTab::About,
-            p,
-        ))
+    // Desktop: a vertical rail with a right border. Mobile: a horizontal tab strip
+    // with a bottom border that WRAPS onto as many rows as the width needs, so the
+    // categories ride above the content (and every one stays visible and on-window)
+    // instead of stealing 184px beside it.
+    let nav = if horizontal {
+        row()
+            .key("settings-nav")
+            .w_full()
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .px(space::MD)
+            .pt(space::SM)
+            .pb(space::SM)
+            .gap(space::XS)
+            .flex_wrap()
+    } else {
+        col()
+            .key("settings-nav")
+            .w(NAV_WIDTH)
+            .h_full()
+            .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
+            // Top inset `LG` so the first category item's box lines up with the main
+            // sidebar's first nav item and the content pane's first card; sides and
+            // bottom stay `MD`.
+            .px(space::MD)
+            .pt(space::LG)
+            .pb(space::MD)
+            .gap(space::XXS)
+    };
+    nav.child(category_item(
+        "cat-appearance",
+        &icons::PALETTE,
+        t!("settings.appearance").to_string(),
+        SettingsTab::Appearance,
+        tab == SettingsTab::Appearance,
+        p,
+        horizontal,
+    ))
+    .child(category_item(
+        "cat-music-data",
+        &icons::MUSIC,
+        t!("settings.musicData").to_string(),
+        SettingsTab::MusicData,
+        tab == SettingsTab::MusicData,
+        p,
+        horizontal,
+    ))
+    .child(category_item(
+        "cat-audio",
+        &icons::VOLUME,
+        t!("settings.audio").to_string(),
+        SettingsTab::Audio,
+        tab == SettingsTab::Audio,
+        p,
+        horizontal,
+    ))
+    .child(category_item(
+        "cat-keyboard",
+        &icons::KEYBOARD,
+        t!("settings.keyboard").to_string(),
+        SettingsTab::Keyboard,
+        tab == SettingsTab::Keyboard,
+        p,
+        horizontal,
+    ))
+    .child(category_item(
+        "cat-updates",
+        &icons::DOWNLOAD,
+        t!("settings.updates").to_string(),
+        SettingsTab::Updates,
+        tab == SettingsTab::Updates,
+        p,
+        horizontal,
+    ))
+    .child(category_item(
+        "cat-about",
+        &icons::INFO,
+        t!("settings.about").to_string(),
+        SettingsTab::About,
+        tab == SettingsTab::About,
+        p,
+        horizontal,
+    ))
 }
 
 // ── Leaf controls ────────────────────────────────────────────────────────────
@@ -2803,6 +2831,9 @@ fn profile_bar(s: &State, p: &Palette) -> El {
     row()
         .key("profile-bar")
         .w_full()
+        // Wrap the icon buttons below the switcher on a narrow pane instead of
+        // overflowing; the grow-ing switcher holds the first line on a wide one.
+        .flex_wrap()
         .center_y()
         .gap(space::XS)
         .child(switcher)
@@ -4314,7 +4345,8 @@ thread_local! {
 /// The Settings page: the category rail on the left, the selected category's
 /// cards centred and width-capped on the right (mirroring the original's
 /// `max-w-4xl mx-auto`), scrollable with a themed scrollbar.
-pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
+pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>, vp: crate::ui::Viewport) -> El {
+    let mobile = vp.is_mobile();
     let content = match s.settings_tab {
         SettingsTab::Appearance => col()
             .key("settings-content")
@@ -4347,45 +4379,57 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
     let inner = content
         .w_full()
         .max_w(CONTENT_MAX_W)
-        .px(space::XL)
+        // Trim the side padding on a mobile pane so cards get the width back.
+        .px(if mobile { space::MD } else { space::XL })
         .pt(space::LG)
         .pb(space::XXL);
     // One Live carries the thumb geometry from the viewport's scroll callback to
     // the thumb element in the same frame.
     let thumb = SETTINGS_SCROLL_THUMB.with(|t| t.clone());
-    row()
-        .key("settings")
+    // The scroll VIEWPORT fills the whole body (so its scrollbar sits at the
+    // window's far-right edge, not floating at the content column's edge);
+    // `items_center` centers the `max_w`-capped content column within it, so
+    // every tab's cards share one consistent width and a centered position
+    // even when the window is wider than the column.
+    let body = row()
+        .key("settings-body")
         .grow(1.0)
         .min_h(0.0)
-        .child(category_nav(s, p))
-        .child(
-            // The scroll VIEWPORT fills the whole body (so its scrollbar sits at the
-            // window's far-right edge, not floating at the content column's edge);
-            // `items_center` centers the `max_w`-capped content column within it, so
-            // every tab's cards share one consistent width and a centered position
-            // even when the window is wider than the column.
-            row()
-                .key("settings-body")
+        .child(scrollbar::attach(
+            col()
+                .key("settings-scroll")
                 .grow(1.0)
                 .min_h(0.0)
-                .child(scrollbar::attach(
-                    col()
-                        .key("settings-scroll")
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .items_center()
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        // Fade the top/bottom edges as content runs under them.
-                        .scroll_edge_fade(20.0)
-                        .child(inner),
-                    "settings-scroll",
-                    &thumb,
-                    "settings-scrollbar",
-                    p,
-                )),
-        )
+                .items_center()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                // Fade the top/bottom edges as content runs under them.
+                .scroll_edge_fade(20.0)
+                .child(inner),
+            "settings-scroll",
+            &thumb,
+            "settings-scrollbar",
+            p,
+        ));
+    // Desktop: a fixed category rail beside the scrolling content. Mobile: the
+    // categories ride a horizontal tab strip ABOVE the content (a `col`), so the
+    // content gets the full narrow width instead of ~96px beside the 184px rail.
+    if mobile {
+        col()
+            .key("settings")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(category_nav(s, p, true))
+            .child(body)
+    } else {
+        row()
+            .key("settings")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(category_nav(s, p, false))
+            .child(body)
+    }
 }
 
 // ── Organize modal (the "Add music → organize" apply flow) ───────────────────

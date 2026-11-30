@@ -3941,7 +3941,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_h(0.0)
                 .fill(p.bg)
                 .child(views::sidebar::mobile_top_bar(mobile_title(s), &p))
-                .child(content_pane(s, &p, cx, scale))
+                .child(content_pane(s, &p, cx, scale, vp))
         } else {
             col()
                 .key("shell")
@@ -3998,7 +3998,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     // each browse page so the grid reflows instead of overflowing.
                     .min_w(0.0)
                     .child(views::titlebar::bar(s, &p, cx, mobile))
-                    .child(content_pane(s, &p, cx, scale)),
+                    .child(content_pane(s, &p, cx, scale, vp)),
             )
     };
 
@@ -4091,7 +4091,11 @@ fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
     )
 }
 
-fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -> El {
+fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32, vp: ui::Viewport) -> El {
+    // `vp` is the WINDOW viewport (derived in `view`): mobile means the shell is
+    // single-pane. Settings keys its rail-vs-tab-strip switch on it so a desktop
+    // window keeps the rail even when its content pane is moderately narrow. Detail
+    // pages fold on their own pane width (`detail_row_width`), like the Tracks list.
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
@@ -4102,8 +4106,8 @@ fn content_pane(s: &State, p: &theme::Palette, cx: &mut Cx<State>, scale: f32) -
         Route::Genres => views::genres::genres_page(s, p, cx).grow(1.0),
         Route::Genre => views::genres::genre_detail(s, p, cx, scale).grow(1.0),
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
-        Route::Playlist => views::playlist_detail::page(s, p, scale).grow(1.0),
-        Route::Settings => views::settings::settings_page(s, p, cx).grow(1.0),
+        Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
+        Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
     // scale it back up to fill the pane. Because the page, and its responsive grid,
@@ -5486,6 +5490,29 @@ fn scene_demo_genre_search(s: &mut State) {
     scene_demo_genre(s);
     s.genre_search = rune::TextEdit::new("lantern");
 }
+// Mobile (narrow-window, content-pane-showing) variants of the detail pages and
+// Settings, so `--snap --size 420x820` renders the responsive content pane rather
+// than the menu. Pair each with a narrow `--size`.
+fn scene_m_genre(s: &mut State) {
+    scene_demo_genre(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_artist(s: &mut State) {
+    scene_demo_artist(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings(s: &mut State) {
+    scene_settings(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_settings_audio(s: &mut State) {
+    scene_settings_audio(s);
+    s.mobile_show_content = true;
+}
+fn scene_m_playlist(s: &mut State) {
+    scene_playlist_detail(s);
+    s.mobile_show_content = true;
+}
 fn scene_artist_detail(s: &mut State) {
     s.route = Route::Artist;
     s.open_artist = s
@@ -5996,6 +6023,11 @@ fn main() -> anyhow::Result<()> {
             ("no-match", scene_no_match),
             ("collapsed", scene_collapsed),
             ("mobile-content", scene_mobile_content),
+            ("m-genre", scene_m_genre),
+            ("m-artist", scene_m_artist),
+            ("m-settings", scene_m_settings),
+            ("m-settings-audio", scene_m_settings_audio),
+            ("m-playlist", scene_m_playlist),
             ("queue", scene_queue),
             ("signal-path", scene_signal_path),
             ("signal-path-open", scene_signal_path_open),

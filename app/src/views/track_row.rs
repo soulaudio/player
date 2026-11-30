@@ -61,17 +61,27 @@ pub(crate) struct TrackRow {
 
 /// The column-gating tier for a DETAIL page's track table (Genre / Album / Artist), from
 /// its measured pane width (`page_key` is the page root's key, read from last frame's
-/// layout). Detail pages never fold to `Compact` (a detail hero already implies a roomy
-/// pane), so this is a two-way split on the wide threshold; [`track_list`] keeps its own
-/// three-tier pick for the full-window Tracks page. Returns `Standard` before the first
-/// layout (no measured width yet).
+/// layout). A mobile-width pane folds to `Compact` (the artist rides under the title, the
+/// album/loudness columns drop) so a genre/playlist detail's three text columns do not
+/// crush each other at phone widths; a roomy pane gets `Wide`, and the middle is
+/// `Standard`. [`track_list`] keeps its own three-tier pick for the full-window Tracks
+/// page. Returns `Standard` before the first layout (no measured width yet). The mobile
+/// boundary routes through [`crate::ui::Viewport`], the app-wide width classifier.
 ///
 /// [`track_list`]: crate::views::library::track_list
 pub(crate) fn detail_row_width(cx: &Cx<State>, page_key: &str) -> RowWidth {
     match cx.layout_size(page_key) {
         Some([w, _]) if w > 760.0 => RowWidth::Wide,
+        Some([w, _]) if crate::ui::Viewport::from_width(w).is_mobile() => RowWidth::Compact,
         _ => RowWidth::Standard,
     }
+}
+
+/// Whether a detail page's pane is mobile-width, i.e. its track table folds to
+/// `Compact`. The detail hero reads this to stack its artwork over its text block,
+/// so a page's hero and rows switch to the narrow layout on the same boundary.
+pub(crate) fn detail_is_mobile(cx: &Cx<State>, page_key: &str) -> bool {
+    matches!(detail_row_width(cx, page_key), RowWidth::Compact)
 }
 
 /// The Integrated-LUFS cell for a track row: `-14.0`, or `·` until the track is analyzed

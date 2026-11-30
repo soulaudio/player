@@ -41,19 +41,32 @@ pub(crate) fn menu_action(id: &str) -> Option<TrayAction> {
     }
 }
 
+/// The pixel size the tray icon is handed over at. rune builds the Windows `HICON` at
+/// exactly the pixels we provide (`CreateIcon`), and the notification area then draws it
+/// with a LOW-QUALITY scaler, so a 512px source came out pixelated. Resizing to the common
+/// small-icon size ourselves (with a good filter) fixes it: Windows draws it 1:1 at 200%
+/// DPI (where the slot is 32px) and a clean minor downscale below, and the Linux
+/// StatusNotifier host scales this crisp pixmap as it needs. 32 (not a per-DPI
+/// `GetSystemMetrics` query) keeps this cross-platform and `unsafe`-free.
+const ICON_PX: u32 = 32;
+
 /// Decode the bundled app icon (PNG) to RGBA for the tray, in the variant that
 /// contrasts the taskbar theme (`dark` → white-bodied mark; light → dark-bodied), so
-/// the tray mark stays legible. Rune can't repaint a live tray icon, so a theme flip
-/// recreates the tray with the other variant (see `main`'s theme watcher).
+/// the tray mark stays legible, resized to [`ICON_PX`] so the mark stays crisp rather than
+/// being pixelated by the OS's own downscale (see [`ICON_PX`]). Rune can't repaint a live
+/// tray icon, so a theme flip recreates the tray with the other variant (see `main`'s
+/// theme watcher).
 fn icon(dark: bool) -> Option<TrayIcon> {
     let png: &[u8] = if dark {
         include_bytes!("../icons/icon.png")
     } else {
         include_bytes!("../icons/icon-light.png")
     };
-    let img = image::load_from_memory(png).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    Some(TrayIcon::rgba(w, h, img.into_raw()))
+    let img = image::load_from_memory(png)
+        .ok()?
+        .resize_exact(ICON_PX, ICON_PX, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    Some(TrayIcon::rgba(ICON_PX, ICON_PX, img.into_raw()))
 }
 
 /// The tray menu: a disabled now-playing header, then transport controls (the Play/Pause

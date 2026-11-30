@@ -64,13 +64,14 @@ pub use soul_audio_catalog::{BrowseAxis, GhostReason, ImageFormat, SideKind, Sid
 /// persist it (warm startup) through the one backend contract. `Identity` /
 /// `Metadata` are the two halves a head persists separately (each with its own
 /// version), and `journal` the move-journal the host truncates after persisting.
-/// `Ghost`/`relink`/`purge_ghosts`/`RelinkError` are the missing-files surface the
-/// host exposes to a head (list vanished tracks, relink one to a user-picked file,
-/// forget it for good).
+/// `Ghost`/`RelinkError` are the missing-files surface the host exposes to a head
+/// (list vanished tracks, relink one to a user-picked file, forget it for good) -
+/// but the relink/purge OPERATIONS now live on `soul_audio_library::LibraryStore`
+/// (reached via the host's `relink_ghost`/`purge_ghosts`), not as raw importer
+/// free functions handed out here.
 pub use soul_audio_import::{
     CoverChoice, Ghost, IDENTITY_VERSION, Identity, Metadata, RelinkError, SCAN_CACHE_VERSION,
     ScanCache, ScanPhase, ScanProgress, SkipReason, SkippedGroup, journal, load_covers,
-    purge_ghosts, relink,
 };
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{

@@ -9,4 +9,6 @@ disallowed-types = [
 ]
 disallowed-methods = [
   { path = "soul_audio_multicatalog::MultiCatalog::new", reason = "build the aggregate inside soul-audio-library; don't hand-roll a MultiCatalog here (naming &MultiCatalog from repo.catalog() is fine)" },
+  { path = "soul_audio_import::purge_ghosts", reason = "mutate the catalog through soul-audio-library LibraryStore::purge_ghosts, not the raw importer op" },
+  { path = "soul_audio_import::relink", reason = "mutate the catalog through soul-audio-library LibraryStore::relink, not the raw importer op" },
 ]

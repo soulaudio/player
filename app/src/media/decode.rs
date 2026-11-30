@@ -112,13 +112,34 @@ pub(crate) fn decode_any_rgba(bytes: &[u8], mime: &str, max_px: u32) -> Produced
     }
 }
 
+/// A dedicated, CAPPED rayon pool for the viewer-tier JXL decode, sized by the exact same
+/// headroom formula `pool::pool_size()` uses for the media decode pool (`cores - 2`, clamped
+/// `2..=12`), so the two levers can never compose into every-core oversubscription: even while
+/// ~12 grid workers are each decoding a thumb, the viewer's parallel decode is bounded to
+/// `<= cores - 2` threads, leaving the same headroom reserved for audio/UI. Built once, lazily
+/// (the pool spins up real OS threads, so this only pays that cost if a Full-tier decode ever
+/// runs). Reusing `pool::pool_size()` rather than re-deriving the formula means a future change
+/// to the headroom only has to happen in one place.
+fn decode_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(crate::media::pool::pool_size())
+            .thread_name(|i| format!("jxl-decode-{i}"))
+            .build()
+            .expect("dedicated jxl decode pool")
+    })
+}
+
 /// A rayon-backed [`jxl::api::JxlParallelRunner`]. `jxl` ships only an internal `SequentialRunner`;
 /// feeding `process()`/`flush_pixels()` a real multithreaded runner is what turns a ~470 ms single-
 /// threaded cold scan decode into ~90-110 ms (a ~5-6x win, tying libjxl's own C++ decoder). This
-/// drives the GLOBAL rayon pool, so it is used ONLY for the latency-critical, usually-alone viewer-
-/// tier (Full) decode (`decode_jxl_rgba_parallel`); the grid decodes single-threaded on the media
-/// pool (whose width provides grid throughput) so ~12 workers never each spin a 16-thread runner and
-/// oversubscribe. See the threading-topology note in `decode_jxl_rgba_parallel`.
+/// drives the DEDICATED, capped [`decode_pool`] (not the global rayon pool), so it is used ONLY
+/// for the latency-critical, usually-alone viewer-tier (Full) decode (`decode_jxl_rgba_parallel`);
+/// the grid decodes single-threaded on the media pool (whose width provides grid throughput). The
+/// cap means the worst case of a Full-tier decode running concurrently with a grid fill is bounded
+/// to `pool::pool_size()` extra threads (a transient, sub-second decode), never every core. See the
+/// threading-topology note in `decode_jxl_rgba_parallel`.
 struct RayonRunner;
 
 impl jxl::api::JxlParallelRunner for RayonRunner {
@@ -128,11 +149,11 @@ impl jxl::api::JxlParallelRunner for RayonRunner {
         fun: &jxl::api::JxlParallelRunnerFun<'_>,
     ) -> jxl::error::Result<()> {
         use rayon::prelude::*;
-        (0..num).into_par_iter().try_for_each(fun)
+        decode_pool().install(|| (0..num).into_par_iter().try_for_each(fun))
     }
 
     fn num_threads(&self) -> usize {
-        rayon::current_num_threads()
+        decode_pool().current_num_threads()
     }
 }
 
@@ -149,14 +170,17 @@ pub(crate) fn decode_jxl_rgba(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>
     decode_jxl_inner(bytes, false)
 }
 
-/// Decode one JPEG XL keyframe to 8-bit straight-alpha sRGB RGBA using the GLOBAL rayon pool (a
-/// [`RayonRunner`]). Same contract/output as [`decode_jxl_rgba`]; ~5-6x faster on a large scan.
+/// Decode one JPEG XL keyframe to 8-bit straight-alpha sRGB RGBA using the dedicated, CAPPED
+/// [`decode_pool`] (a [`RayonRunner`]), not the global rayon pool. Same contract/output as
+/// [`decode_jxl_rgba`]; ~5-6x faster on a large scan.
 ///
 /// Threading topology (resolved by `media_bench::bench_decoder_*`): the decode pool provides grid
 /// throughput with single-threaded decodes (Win 1 raised its width), and ONLY the viewer tier
-/// (`Tier::Full`, px=2048 - one image, usually alone) gets the full rayon runner. Giving every pool
-/// worker its own 16-thread runner would oversubscribe (12x16 threads on 16 cores) and regress the
-/// grid, so the two levers are kept separate: `produce_scan` calls this only for the Full tier.
+/// (`Tier::Full`, px=2048 - one image, usually alone) gets the capped rayon runner. Giving every
+/// pool worker its own runner would oversubscribe, so the two levers are kept separate:
+/// `produce_scan` calls this only for the Full tier, and the runner's own pool is capped to
+/// `pool::pool_size()` threads so even a Full decode running concurrently with a grid fill stays
+/// bounded, leaving audio/UI the same headroom the media pool reserves.
 pub(crate) fn decode_jxl_rgba_parallel(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     decode_jxl_inner(bytes, true)
 }
@@ -430,6 +454,25 @@ mod tests {
         );
     }
 
+    /// FIX 2: the dedicated viewer-decode pool must stay within the SAME headroom
+    /// `pool::pool_size()` reserves for audio/UI (`cores - 2`, clamped `2..=12`), and must
+    /// actually be that function's value (not a second, independently-drifting formula), so a
+    /// future change to either side cannot silently let a Full-tier decode oversubscribe past
+    /// the grid pool's headroom.
+    #[test]
+    fn jxl_decode_pool_thread_count_leaves_audio_ui_headroom() {
+        let n = decode_pool().current_num_threads();
+        assert!(
+            (2..=12).contains(&n),
+            "the dedicated decode pool must stay in the pool_size headroom range, got {n}"
+        );
+        assert_eq!(
+            n,
+            crate::media::pool::pool_size(),
+            "the viewer decode pool must use the exact same headroom formula as the media pool"
+        );
+    }
+
     /// The exact RGBA the new `jxl`-crate decoder produces for the checked-in fixture, pinned so a
     /// future decoder swap / option change that shifts the pixels is caught. The fixture is a 2x2
     /// with no alpha; the four opaque RGB pixels are recorded here. (Documented parity reference:
@@ -463,6 +506,99 @@ mod tests {
     const EXPECTED_TINY_RGBA: [u8; 16] = [
         255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
     ];
+
+    /// FIX 1 (parity coverage): encode known pixels to REAL JXL bytes via the pure-Rust,
+    /// lossless-only `zune_jpegxl` encoder (a dev-dependency only; never used by the shipped
+    /// decoder), then decode them back through `decode_jxl_rgba`. `tiny.jxl` only exercises the
+    /// `(false, false)` (plain RGB) arm of `decode_jxl_inner`'s `(grayscale, has_alpha)` match; this
+    /// round-trip pins the FULL channel-negotiation + U8 conversion path for the other three arms,
+    /// end to end, not just the pure `expand_channels_to_rgba` unit coverage below.
+    fn encode_jxl(
+        pixels: &[u8],
+        w: usize,
+        h: usize,
+        colorspace: zune_core::colorspace::ColorSpace,
+    ) -> Vec<u8> {
+        use zune_core::bit_depth::BitDepth;
+        use zune_core::options::EncoderOptions;
+        use zune_jpegxl::JxlSimpleEncoder;
+        let options = EncoderOptions::new(w, h, colorspace, BitDepth::Eight);
+        let encoder = JxlSimpleEncoder::new(pixels, options);
+        let mut out = Vec::new();
+        encoder
+            .encode(&mut out)
+            .expect("zune_jpegxl encodes a tiny in-test fixture losslessly");
+        out
+    }
+
+    /// FIX 1: a real TRUE-GRAYSCALE source (`decode_jxl_inner`'s `(grayscale=true, has_alpha=false)`
+    /// arm, producing `JxlColorType::Grayscale`) decodes to gray replicated across R/G/B with
+    /// opaque alpha, exactly - the branch `tiny.jxl` (RGB, no alpha) never reaches.
+    #[test]
+    fn decode_jxl_rgba_decodes_a_real_grayscale_fixture() {
+        use zune_core::colorspace::ColorSpace;
+        let gray: [u8; 4] = [10, 90, 180, 250]; // 2x2, 1 byte/pixel
+        let bytes = encode_jxl(&gray, 2, 2, ColorSpace::Luma);
+        let (w, h, rgba) = decode_jxl_rgba(&bytes).expect("a real grayscale jxl decodes");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            [
+                10, 10, 10, 255, //
+                90, 90, 90, 255, //
+                180, 180, 180, 255, //
+                250, 250, 250, 255,
+            ],
+            "grayscale expands to R=G=B, opaque alpha, exactly"
+        );
+    }
+
+    /// FIX 1: a real GRAY+ALPHA source (`decode_jxl_inner`'s `(grayscale=true, has_alpha=true)` arm,
+    /// `JxlColorType::GrayscaleAlpha`) carries its REAL, non-opaque alpha through to RGBA exactly -
+    /// not forced-opaque, not premultiplied.
+    #[test]
+    fn decode_jxl_rgba_decodes_a_real_grayscale_alpha_fixture() {
+        use zune_core::colorspace::ColorSpace;
+        // 2x2, interleaved (gray, alpha) pairs; alpha is deliberately NOT all-255.
+        let gray_alpha: [u8; 8] = [20, 255, 60, 128, 140, 0, 220, 64];
+        let bytes = encode_jxl(&gray_alpha, 2, 2, ColorSpace::LumaA);
+        let (w, h, rgba) = decode_jxl_rgba(&bytes).expect("a real gray+alpha jxl decodes");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            [
+                20, 20, 20, 255, //
+                60, 60, 60, 128, //
+                140, 140, 140, 0, //
+                220, 220, 220, 64,
+            ],
+            "gray+alpha expands to R=G=B, carrying the real alpha untouched"
+        );
+    }
+
+    /// FIX 1: a real RGBA source with a non-opaque pixel (`decode_jxl_inner`'s
+    /// `(grayscale=false, has_alpha=true)` arm, `JxlColorType::Rgba`) decodes with alpha preserved
+    /// AS-IS (straight, not premultiplied) - matching the decoder's `AlphaMode::AsIs` contract.
+    /// Premultiplication would dim/zero the color channels on the half- and zero-alpha pixels, so
+    /// an exact match here distinguishes AsIs from premultiplied.
+    #[test]
+    fn decode_jxl_rgba_decodes_a_real_rgba_fixture_with_non_opaque_alpha() {
+        use zune_core::colorspace::ColorSpace;
+        #[rustfmt::skip]
+        let rgba_in: [u8; 16] = [
+            255, 0, 0, 255,
+            0, 255, 0, 128,
+            0, 0, 255, 0,
+            10, 20, 30, 64,
+        ];
+        let bytes = encode_jxl(&rgba_in, 2, 2, ColorSpace::RGBA);
+        let (w, h, rgba) = decode_jxl_rgba(&bytes).expect("a real rgba jxl decodes");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba, rgba_in,
+            "rgba passes through exactly, alpha as-is (straight, not premultiplied)"
+        );
+    }
 
     #[test]
     fn decode_jxl_rgba_rejects_a_header_declaring_a_decompression_bomb() {

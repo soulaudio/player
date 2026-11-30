@@ -178,6 +178,8 @@ alloc-probe = { path = "../crates/alloc-probe" }
 # under the linux-only block below, so the cache round-trip / prune / corrupt-file
 # tests also build and run on the Windows dev host.
 tempfile = "3"
+zune-core = "0.5.4"
+zune-jpegxl = "0.5.3"
 
 # The Linux session E2E test (`tests/linux_session_e2e.rs`) spawns the REAL
 # binary and inspects the MPRIS session it publishes, so it needs a D-Bus

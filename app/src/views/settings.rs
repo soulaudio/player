@@ -48,10 +48,11 @@ use crate::{
     reorder_dsp_units, scan_in_background, set_active_theme, set_album_year, set_dsp_unit_enabled,
     set_eq_band_enabled, set_eq_preamp, set_exclusive, set_exclusive_strict, set_indexing_mode,
     set_locale_pref, set_loudness_analysis_mode, set_managed_dest, set_managed_disc_folders,
-    set_managed_layout, set_managed_strategy, set_nav_visible, set_output_device,
-    set_replaygain_mode, set_replaygain_preamp, set_settings_tab, set_show_loudness_columns,
-    start_dsp_rename, start_profile_rename, switch_profile, toggle_dsp_expanded,
-    toggle_eq_bands_expanded, toggle_remote_enabled, unit_bands, unit_enabled, unit_preamp,
+    set_managed_layout, set_managed_strategy, set_minimize_to_tray, set_nav_visible,
+    set_output_device, set_replaygain_mode, set_replaygain_preamp, set_settings_tab,
+    set_show_loudness_columns, start_dsp_rename, start_profile_rename, switch_profile,
+    toggle_dsp_expanded, toggle_eq_bands_expanded, toggle_remote_enabled, unit_bands, unit_enabled,
+    unit_preamp,
 };
 use soul_player_host::{IndexingMode, LoudnessAnalysisMode};
 
@@ -2888,6 +2889,65 @@ fn loudness_columns_toggle(on: bool, p: &Palette) -> El {
         .on_press(move |s: &mut State| set_show_loudness_columns(s, !s.show_loudness_columns))
 }
 
+/// Behavior: app-lifecycle preferences. Today just minimize-to-tray (keep running when
+/// the window is closed); a natural home for future "launch on startup" and similar.
+fn behavior_card(s: &State, p: &Palette) -> El {
+    card("behavior", p)
+        .child(heading(
+            t!("settings.behavior").to_string(),
+            t!("settings.behaviorDesc").to_string(),
+            p,
+        ))
+        .child(
+            row()
+                .key("minimize-to-tray-row")
+                .center_y()
+                .gap(space::SM)
+                .flex_wrap()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XXS)
+                        .child(
+                            text(t!("settings.minimizeToTray").to_string())
+                                .font(type_::ITEM)
+                                .color(p.fg),
+                        )
+                        .child(
+                            text(t!("settings.minimizeToTrayDesc").to_string())
+                                .font(type_::CAPTION)
+                                .color(p.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(minimize_to_tray_toggle(s.minimize_to_tray, p)),
+        )
+}
+
+/// The minimize-to-tray on/off switch (a filled pill), persisted via
+/// [`set_minimize_to_tray`]. Filled `primary` when closing keeps the app in the tray,
+/// muted when a close quits.
+fn minimize_to_tray_toggle(on: bool, p: &Palette) -> El {
+    el().key("minimize-to-tray-toggle")
+        .role("button")
+        .label(t!("settings.minimizeToTray").to_string())
+        .focusable(true)
+        .padding(space::SM)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(if on { p.primary } else { p.muted })
+        .child(
+            text(if on {
+                t!("settings.on").to_string()
+            } else {
+                t!("settings.off").to_string()
+            })
+            .color(if on { p.bg } else { p.fg }),
+        )
+        .on_press(move |s: &mut State| set_minimize_to_tray(s, !s.minimize_to_tray))
+}
+
 /// Language: a dropdown of System (follow the OS) plus each shipped locale in its
 /// native name.
 fn language_card(s: &State, p: &Palette) -> El {
@@ -5473,6 +5533,7 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>, vp: crate::ui::View
             .gap(space::LG)
             .child(theme_section_card(s, p, cx.system_dark()))
             .child(appearance_card(s, p))
+            .child(behavior_card(s, p))
             .child(navigation_card(s, p))
             .child(language_card(s, p)),
         SettingsTab::MusicData => col()

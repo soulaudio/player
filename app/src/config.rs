@@ -253,6 +253,15 @@ struct Config {
     /// defaults still take effect; a config from before rebinding loads this as empty.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     keybinds: HashMap<String, String>,
+    /// Settings → Behavior: when the window is closed, keep Soul Player running in
+    /// the system tray (still playing) instead of quitting. Opt-in (default off), so a
+    /// config from before this setting keeps the long-standing "close quits" behaviour.
+    #[serde(default)]
+    minimize_to_tray: bool,
+    /// Whether the one-time "still running in the tray" hint has been shown. Set the
+    /// first time the window hides to the tray so the hint never repeats. Default off.
+    #[serde(default)]
+    tray_hint_seen: bool,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
@@ -423,6 +432,8 @@ impl Default for Config {
             update_auto_install: false,
             move_prompt_kept: None,
             keybinds: HashMap::new(),
+            minimize_to_tray: false,
+            tray_hint_seen: false,
         }
     }
 }
@@ -761,6 +772,30 @@ pub fn load_show_loudness_columns() -> bool {
 pub fn save_show_loudness_columns(show: bool) {
     let mut cfg = load();
     cfg.show_loudness_columns = show;
+    save(&cfg);
+}
+
+/// Settings → Behavior: keep running in the tray when the window is closed. Default `false`.
+pub fn load_minimize_to_tray() -> bool {
+    load().minimize_to_tray
+}
+
+/// Persist the minimize-to-tray preference.
+pub fn save_minimize_to_tray(on: bool) {
+    let mut cfg = load();
+    cfg.minimize_to_tray = on;
+    save(&cfg);
+}
+
+/// Whether the one-time "still running in the tray" hint has already been shown.
+pub fn load_tray_hint_seen() -> bool {
+    load().tray_hint_seen
+}
+
+/// Persist that the tray hint has been shown, so it never repeats.
+pub fn save_tray_hint_seen(seen: bool) {
+    let mut cfg = load();
+    cfg.tray_hint_seen = seen;
     save(&cfg);
 }
 
@@ -1727,6 +1762,8 @@ mod tests {
             update_auto_install: true,
             move_prompt_kept: Some("/Users/me/Downloads/Soul Player.app".into()),
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
+            minimize_to_tray: true,
+            tray_hint_seen: true,
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
@@ -1753,6 +1790,10 @@ mod tests {
         assert_eq!(back.album_year_source, AlbumYearSource::Release);
         assert!(!back.show_loudness_columns);
         assert!(!back.update_auto_check && back.update_auto_install);
+        assert!(
+            back.minimize_to_tray && back.tray_hint_seen,
+            "tray prefs round-trip"
+        );
     }
 
     #[test]
@@ -1771,6 +1812,32 @@ mod tests {
         assert!(!load_show_loudness_columns());
         save_show_loudness_columns(true);
         assert!(load_show_loudness_columns());
+    }
+
+    #[test]
+    fn minimize_to_tray_round_trips_and_defaults_to_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_minimize_to_tray(), "off by default"); // opt-in
+        save_minimize_to_tray(true);
+        assert!(load_minimize_to_tray());
+        save_minimize_to_tray(false);
+        assert!(!load_minimize_to_tray());
+    }
+
+    #[test]
+    fn tray_hint_seen_round_trips_and_defaults_to_unseen() {
+        let _g = use_test_config_dir();
+        assert!(!load_tray_hint_seen(), "unseen by default");
+        save_tray_hint_seen(true);
+        assert!(load_tray_hint_seen());
+    }
+
+    #[test]
+    fn a_config_written_before_minimize_to_tray_loads_as_off() {
+        // Older configs / the e2e harness write no `minimize_to_tray` key: it must
+        // deserialize to `false` (close still quits), not surprise users.
+        let back: Config = toml::from_str("theme = 'dark'\n").unwrap();
+        assert!(!back.minimize_to_tray && !back.tray_hint_seen);
     }
 
     #[test]

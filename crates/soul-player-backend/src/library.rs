@@ -21,7 +21,7 @@ use soul_audio_catalog::{
     StrRef, TrackRef,
 };
 use soul_audio_desktop::{OwnedDecoder, open_track};
-use soul_audio_import::{Identity, Metadata, ScanCache, ScanProgress, SkippedGroup};
+use soul_audio_import::{ScanCache, ScanProgress, SkippedGroup};
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
 
@@ -70,64 +70,14 @@ pub struct IncrementalBuild {
 /// returned by [`scan_many_incremental`](Library::scan_many_incremental).
 pub use soul_audio_library::RootScan;
 
-/// The durable-persistence seam the host writes scan state through, so the host
-/// itself stays free of any config-path knowledge: the app injects a
-/// filesystem-backed implementation (`config::FileScanState`), the server its own,
-/// and tests an in-memory or deliberately-failing one.
-///
-/// The ordering contract (see [`Identity`]): the host calls
-/// [`persist_identity`](Self::persist_identity) for a rescanned root and only
-/// publishes that root's bake and truncates its move journal once the call
-/// returned `Ok`: a bake carrying freshly minted uids must never be published
-/// before the identity that owns those uids is durably on disk, or a crash would
-/// let the next scan reuse them. [`persist_metadata`](Self::persist_metadata) is
-/// best-effort (the metadata half is re-extractable), so it returns nothing and
-/// can run after publishing, coalesced.
-pub trait ScanStatePersister: Send + Sync {
-    /// Durably persist `root`'s [`Identity`] (atomic temp-file write + fsync +
-    /// rename) and return only once it is on disk. Called **before** the scan's
-    /// bake is published. An `Err` tells the host to hold that root's previous
-    /// published state rather than hand out unpersisted uids.
-    fn persist_identity(&self, root: &Path, identity: &Identity) -> std::io::Result<()>;
-    /// Persist `root`'s re-extractable [`Metadata`] (best-effort: a lost write
-    /// only costs a re-read, never an identity). Runs after publishing.
-    fn persist_metadata(&self, root: &Path, metadata: &Metadata);
-    /// A de-configured root: move its identity aside (kept, never deleted, so a
-    /// re-add keeps the same uids) and drop its disposable metadata. Default
-    /// no-op for persisters that do not retire (server / tests).
-    fn retire(&self, _root: &Path) {}
-    /// The last persisted [`ScanCache`] for `root` (identity + metadata), if any,
-    /// restoring a retired identity in the process, so a root configured again
-    /// mid-session resumes with its prior uids instead of cold-scanning into a
-    /// fresh namespace. Default `None` (no durable prior).
-    fn load_prior(&self, _root: &Path) -> Option<ScanCache> {
-        None
-    }
-    /// The `source_uid` this persister last durably recorded for `root` (its
-    /// `roots.toml` entry), if any. The host reads it **before**
-    /// [`persist_identity`](Self::persist_identity) overwrites it, and compares it
-    /// against the scan's fresh `source_uid`: a recorded uid that differs means the
-    /// durable identity was lost and core minted a new namespace (an identity
-    /// reset), so the host re-attaches user data by path. `None` for a never-seen
-    /// root (a first scan, not a reset) or a persister with no durable record
-    /// (server / tests), so neither reports a false reset.
-    fn recorded_source_uid(&self, _root: &Path) -> Option<u64> {
-        None
-    }
-}
-
-/// A [`ScanStatePersister`] that persists nothing: the default for a headless /
-/// offline handle and the tests that do not exercise persistence. Identity writes
-/// "succeed" (as no-ops) so a bake is published as before.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopPersister;
-
-impl ScanStatePersister for NoopPersister {
-    fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
-}
+/// The durable-persistence seam the host writes scan state through (a root's
+/// `Identity` is persisted before its bake is published, so a crash never reuses
+/// freshly-minted uids). Defined in the sanctioned data-access crate and
+/// re-exported here: the app injects a filesystem-backed `config::FileScanState`,
+/// the server its own, tests an in-memory or failing one, and [`NoopPersister`]
+/// persists nothing (headless / offline). The `LibraryStore` write methods take
+/// `&dyn ScanStatePersister`, so this is the same trait the store consumes.
+pub use soul_audio_library::{NoopPersister, ScanStatePersister};
 
 /// An empty baked `.soulidx` blob (a source with no tracks). The host publishes a
 /// root empty when its scan cannot be durably persisted and it has no previously
@@ -485,17 +435,27 @@ pub fn index_format_version(blob: &IndexBlob) -> Option<u16> {
 /// ids are the aggregate's **compound** ids (source in the high bits); for a
 /// single folder they are the plain record ids.
 pub struct Library {
-    /// The sanctioned std data-access layer: owns the `Repository<MultiCatalog>`,
-    /// the per-source roots/counts/`source_uid`s, and the scan/rescan unit-of-work.
-    inner: soul_audio_library::Library,
+    /// The sanctioned std data-access layer snapshot (owns the
+    /// `Repository<MultiCatalog>` + the per-source roots/counts/`source_uid`s).
+    /// Held behind an `Arc` so wrapping a `LibraryStore` snapshot (and the swap
+    /// into the playback actor) is a pointer move, not a rebuild.
+    inner: Arc<soul_audio_library::Library>,
 }
 
 impl Library {
+    /// Wrap a sanctioned-layer snapshot (e.g. `LibraryStore::snapshot()`) as the
+    /// app's read shell. The catalog-write lifecycle lives in `soul_audio_library`;
+    /// the backend only ever wraps the snapshots the store produces.
+    #[must_use]
+    pub fn from_core(inner: Arc<soul_audio_library::Library>) -> Library {
+        Library { inner }
+    }
+
     /// Scan + bake a single watched folder, read back through the shared index,
     /// the `N = 1` case of [`scan_many`](Library::scan_many).
     pub fn scan(root: &Path) -> anyhow::Result<Library> {
         Ok(Library {
-            inner: soul_audio_library::Library::scan(root)?,
+            inner: Arc::new(soul_audio_library::Library::scan(root)?),
         })
     }
 
@@ -507,7 +467,7 @@ impl Library {
     /// importer's. Errors if any root fails to scan.
     pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
         Ok(Library {
-            inner: soul_audio_library::Library::scan_many(roots)?,
+            inner: Arc::new(soul_audio_library::Library::scan_many(roots)?),
         })
     }
 
@@ -553,7 +513,9 @@ impl Library {
             &loud,
         )?;
         Ok(IncrementalBuild {
-            library: Library { inner: b.library },
+            library: Library {
+                inner: Arc::new(b.library),
+            },
             caches: b.caches,
             removed: b.removed,
             skipped: b.skipped,
@@ -571,7 +533,7 @@ impl Library {
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
         Library {
-            inner: soul_audio_library::Library::from_source_bytes(roots, bytes),
+            inner: Arc::new(soul_audio_library::Library::from_source_bytes(roots, bytes)),
         }
     }
 

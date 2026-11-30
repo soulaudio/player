@@ -1849,7 +1849,10 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
         .h(26.0)
         .radius(radius::SM)
         .fill(sw_color)
-        .border(if selected { 2.0 } else { 1.0 }, if selected { p.primary } else { p.border })
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected { p.primary } else { p.border },
+        )
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i));
 
@@ -1865,11 +1868,22 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
         .px(space::XS)
         .py(space::XS)
         .radius(radius::SM)
-        .fill(if selected { p.primary.alpha(fx::SELECTED) } else { Color::TRANSPARENT })
+        .fill(if selected {
+            p.primary.alpha(fx::SELECTED)
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(p.fg.alpha(fx::HOVER))
         .cursor(Cursor::Pointer)
         .child(swatch_btn)
-        .child(text(label).font(type_::BODY).color(p.fg).grow(1.0).min_w(0.0).truncate())
+        .child(
+            text(label)
+                .font(type_::BODY)
+                .color(p.fg)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
         .child(
             text(hex.to_string())
                 .font(type_::CAPTION.mono())
@@ -2011,19 +2025,23 @@ fn theme_color_picker(
         .key(format!("theme-picker-{raw}"))
         .gap(space::MD)
         .child(
-            row().center_y().gap(space::SM).child(
-                text(label)
-                    .font(type_::LABEL)
-                    .color(p.fg)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            ).child(theme_chip(
-                "theme-picker-done".into(),
-                t!("settings.themeDone").to_string(),
-                p,
-                crate::close_theme_picker,
-            )),
+            row()
+                .center_y()
+                .gap(space::SM)
+                .child(
+                    text(label)
+                        .font(type_::LABEL)
+                        .color(p.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(theme_chip(
+                    "theme-picker-done".into(),
+                    t!("settings.themeDone").to_string(),
+                    p,
+                    crate::close_theme_picker,
+                )),
         )
         .child(sv)
         .child(hue)

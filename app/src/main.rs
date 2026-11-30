@@ -18359,8 +18359,14 @@ mod tests {
         let mut rt = Runtime::new(st, view, (1100.0, 900.0), env);
         rt.frame(0.0);
         // Built-ins: Duplicate, not Edit (Edit never silently makes a copy).
-        assert!(rt.find("theme-duplicate-day").is_some(), "Day has Duplicate");
-        assert!(rt.find("theme-edit-day").is_none(), "Day has no in-place Edit");
+        assert!(
+            rt.find("theme-duplicate-day").is_some(),
+            "Day has Duplicate"
+        );
+        assert!(
+            rt.find("theme-edit-day").is_none(),
+            "Day has no in-place Edit"
+        );
         assert!(rt.find("theme-export-night").is_some(), "Night has Export");
         assert!(
             rt.find("theme-duplicate-spruce").is_some(),

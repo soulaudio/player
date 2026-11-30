@@ -367,7 +367,11 @@ pub const RESERVED_IDS: [&str; 4] = ["system", "day", "night", "spruce"];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ThemeIssue {
     /// A WCAG contrast pair (index into [`CONTRAST_PAIRS`]) is below AA.
-    Contrast { pair: usize, ratio: f32, critical: bool },
+    Contrast {
+        pair: usize,
+        ratio: f32,
+        critical: bool,
+    },
     /// Colour token `token` (index into [`TOKEN_NAMES`]) isn't a valid `#rrggbb`.
     BadColor { token: usize },
     /// The name reduces to a built-in's reserved id.
@@ -472,7 +476,11 @@ pub fn validate_spec(spec: &ThemeSpec) -> ValidationResult {
     for (pair, &(a, b, critical)) in CONTRAST_PAIRS.iter().enumerate() {
         let ratio = contrast(spec.colors.get(a), spec.colors.get(b));
         if ratio < AA_CONTRAST {
-            let issue = ThemeIssue::Contrast { pair, ratio, critical };
+            let issue = ThemeIssue::Contrast {
+                pair,
+                ratio,
+                critical,
+            };
             if critical {
                 errors.push(issue);
             } else {
@@ -666,8 +674,14 @@ mod tests {
         // fg (1) participates in fg/bg (pair 0) and fg/card (pair 1), both critical;
         // the pair keeps its semantic (ink, surface) order regardless of edited token.
         let fg = contrast_pairs_for(1);
-        assert!(fg.iter().any(|&(p, a, b, c)| p == 0 && a == 1 && b == 0 && c));
-        assert!(fg.iter().any(|&(p, a, b, c)| p == 1 && a == 1 && b == 2 && c));
+        assert!(
+            fg.iter()
+                .any(|&(p, a, b, c)| p == 0 && a == 1 && b == 0 && c)
+        );
+        assert!(
+            fg.iter()
+                .any(|&(p, a, b, c)| p == 1 && a == 1 && b == 2 && c)
+        );
         // bg (0) appears both as ink (bg/primary) and as surface (fg/bg).
         let bg = contrast_pairs_for(0);
         assert!(bg.iter().any(|&(_, a, b, _)| a == 0 && b == 3)); // bg/primary

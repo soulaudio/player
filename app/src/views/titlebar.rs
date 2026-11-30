@@ -109,18 +109,7 @@ pub(crate) fn remote_health_summary(sources: &[SourceStatus]) -> Option<RemoteSu
 /// A full-band-height cell `width` wide, flush at the band's leading edge, so its
 /// hitbox matches the trailing caption buttons (the `X`) and the mobile back cell.
 fn detail_back_button(width: f32, p: &Palette) -> El {
-    el().key("detail-back")
-        .role("button")
-        .label(t!("common.back").to_string())
-        .focusable(true)
-        .w(width)
-        .h_full()
-        .center()
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS))
-        .child(text("←").font(type_::NAV).color(p.fg))
-        .on_press(crate::go_back)
+    back_cell("detail-back", width, p).on_press(crate::go_back)
 }
 
 /// The title-bar back arrow on the mobile CONTENT screen: a full-band-height cell
@@ -129,18 +118,27 @@ fn detail_back_button(width: f32, p: &Palette) -> El {
 /// `h_full` + `center` means no top/left padding). Returns to the sidebar menu.
 /// Keyed `mobile-back` so the tests and screen readers find it. Mobile only.
 fn mobile_back_button(width: f32, p: &Palette) -> El {
-    el().key("mobile-back")
+    back_cell("mobile-back", width, p).on_press(|s: &mut State| s.mobile_show_content = false)
+}
+
+/// The shared full-band-height back cell: `width` wide for a hitbox matching the
+/// trailing caption buttons, with the arrow LEFT-aligned (a small inset, not
+/// centered) so it sits tight to the band's leading edge rather than floating in
+/// the middle of a wide cell. Caller attaches the `on_press`.
+fn back_cell(key: &'static str, width: f32, p: &Palette) -> El {
+    row()
+        .key(key)
         .role("button")
         .label(t!("common.back").to_string())
         .focusable(true)
         .w(width)
         .h_full()
-        .center()
+        .items_center()
+        .pl(space::SNUG)
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
         .child(text("←").font(type_::NAV).color(p.fg))
-        .on_press(|s: &mut State| s.mobile_show_content = false)
 }
 
 /// The window title-bar band over the content: `HEIGHT` tall, draggable. On Windows

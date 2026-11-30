@@ -7,9 +7,7 @@
 //! forbids any other file from re-implementing a track row.
 #![forbid(unsafe_code)]
 
-use rune::{
-    Align, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, Tx, col, el, icon, row, text,
-};
+use rune::{Align, Cursor, Cx, El, PointerPress, Tx, col, el, icon, row, text};
 use soul_player_host::{Command, TrackLoudness, TrackView};
 
 use crate::State;
@@ -115,74 +113,6 @@ fn dr_cell(t: &TrackView, p: &Palette) -> El {
         .w(44.0)
 }
 
-/// The per-track context menu, shared by the row's right-click and the ⋯ "more"
-/// button so BOTH triggers show exactly the same actions (as Spotify's row does:
-/// one menu, several ways to open it). "Go to artist" / "Go to album" appear only
-/// when the track carries that metadata. "Add to playlist" is a native menu ITEM
-/// opening the themed `views::add_to_playlist` overlay (not a `PopupMenu::picker`,
-/// which the arch test bans only for selection dropdowns).
-fn track_menu(has_artist: bool, has_album: bool) -> PopupMenu {
-    let mut m = PopupMenu::new()
-        .item(PopupItem::new("play", t!("player.play").to_string()))
-        .item(PopupItem::new(
-            "play-next",
-            t!("library.playNext").to_string(),
-        ))
-        .item(PopupItem::new(
-            "enqueue",
-            t!("library.addToQueue").to_string(),
-        ));
-    if has_artist {
-        m = m.item(PopupItem::new(
-            "go-to-artist",
-            t!("track.goToArtist").to_string(),
-        ));
-    }
-    if has_album {
-        m = m.item(PopupItem::new(
-            "go-to-album",
-            t!("track.goToAlbum").to_string(),
-        ));
-    }
-    m.item(PopupItem::new(
-        "add-to-playlist",
-        t!("playlists.addTo").to_string(),
-    ))
-}
-
-/// The pick handler shared by the row's right-click and the ⋯ button: dispatches the
-/// chosen [`track_menu`] item. `play_ids`/`start` drive Play (the visible context);
-/// `tid` the single-track actions; `artist`/`album` the navigation items. `FnOnce`
-/// since each opened menu resolves once; the callers clone the captured data per open.
-fn track_pick(
-    tid: u32,
-    play_ids: Vec<u32>,
-    start: u32,
-    artist: Option<String>,
-    album: Option<crate::AlbumRef>,
-) -> impl FnOnce(&mut State, Option<&str>, &mut Tx) {
-    move |st: &mut State, picked, _tx: &mut Tx| match picked {
-        Some("play") => st.host.send(Command::PlayContext {
-            ids: play_ids,
-            start,
-        }),
-        Some("play-next") => st.host.send(Command::PlayNext(tid)),
-        Some("enqueue") => st.host.send(Command::Enqueue(tid)),
-        Some("go-to-artist") => {
-            if let Some(a) = artist {
-                crate::navigate_to(st, crate::Route::Artist, None, Some(a), None, None);
-            }
-        }
-        Some("go-to-album") => {
-            if let Some(a) = album {
-                crate::navigate_to(st, crate::Route::Album, Some(a), None, None, None);
-            }
-        }
-        Some("add-to-playlist") => crate::open_add_to_playlist(st, tid),
-        _ => {}
-    }
-}
-
 /// One track row. `ids` is the id list of the *currently visible* (possibly
 /// filtered) tracks, so playing starts a context over exactly what's on screen;
 /// `index` is the row's position within it.
@@ -213,8 +143,9 @@ pub(crate) fn track_row(
         key: t.album_key,
         name: n.to_string(),
     });
-    let has_artist = artist_nav.is_some();
-    let has_album = album_nav.is_some();
+    // A remote track has no local file, so its menu hides the "open containing folder" group.
+    let rc_remote = t.remote_source.is_some();
+    let more_remote = rc_remote;
     let more_artist = artist_nav.clone();
     let more_album = album_nav.clone();
     let more_anchor = format!("track-more-{tid}");
@@ -404,33 +335,37 @@ pub(crate) fn track_row(
                 .hover(p.fg.alpha(fx::HOVER))
                 .press(p.fg.alpha(fx::PRESS))
                 .child(icon(&icons::MORE_HORIZONTAL, 16.0).color(p.text_secondary))
-                .on_press_tx(move |_st: &mut State, tx: &mut Tx| {
-                    tx.popup_menu(
-                        track_menu(has_artist, has_album),
-                        more_anchor.clone(),
-                        track_pick(
-                            tid,
-                            more_ids.to_vec(),
+                .on_press(move |st: &mut State| {
+                    crate::views::track_menu::open_track_menu(
+                        st,
+                        crate::views::track_menu::TrackMenu {
+                            id: tid,
+                            ids: std::rc::Rc::clone(&more_ids),
                             start,
-                            more_artist.clone(),
-                            more_album.clone(),
-                        ),
+                            anchor: crate::views::track_menu::MenuAnchor::Below(
+                                more_anchor.clone(),
+                            ),
+                            remote: more_remote,
+                            artist: more_artist.clone(),
+                            album: more_album.clone(),
+                        },
                     );
                 }),
         )
-        // Right-click anywhere on the row opens the same menu, anchored at the click
-        // point. One menu, two triggers (see [`track_menu`]).
-        .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-            tx.popup_menu(
-                track_menu(has_artist, has_album),
-                press,
-                track_pick(
-                    tid,
-                    menu_ids.to_vec(),
+        // Right-click anywhere on the row opens the same menu at the click point. One menu,
+        // two triggers (see [`crate::views::track_menu`]).
+        .on_secondary_press(move |st: &mut State, press: PointerPress, _tx: &mut Tx| {
+            crate::views::track_menu::open_track_menu(
+                st,
+                crate::views::track_menu::TrackMenu {
+                    id: tid,
+                    ids: std::rc::Rc::clone(&menu_ids),
                     start,
-                    artist_nav.clone(),
-                    album_nav.clone(),
-                ),
+                    anchor: crate::views::track_menu::MenuAnchor::At(press.x, press.y),
+                    remote: rc_remote,
+                    artist: artist_nav.clone(),
+                    album: album_nav.clone(),
+                },
             );
         })
         .on_press(move |st: &mut State| {
@@ -722,80 +657,6 @@ mod tests {
                 .as_deref(),
             Some("More options"),
             "the ⋯ button is labelled for assistive tech",
-        );
-    }
-
-    /// `track_menu` shows Go-to-artist / Go-to-album only when the track carries that
-    /// metadata; the core actions (play/next/queue/playlist) are always present.
-    #[test]
-    fn track_menu_shows_navigation_only_with_metadata() {
-        let full = track_menu(true, true);
-        for id in ["play", "play-next", "enqueue", "add-to-playlist"] {
-            assert!(full.find(id).is_some(), "core action {id} is present");
-        }
-        assert!(full.find("go-to-artist").is_some());
-        assert!(full.find("go-to-album").is_some());
-
-        let bare = track_menu(false, false);
-        assert!(
-            bare.find("go-to-artist").is_none(),
-            "no artist -> no go-to-artist item",
-        );
-        assert!(
-            bare.find("go-to-album").is_none(),
-            "no album -> no go-to-album item",
-        );
-        assert!(bare.find("play").is_some(), "core actions remain");
-    }
-
-    fn blank_view(_s: &State, _cx: &mut Cx<State>) -> El {
-        el().key("root")
-    }
-
-    /// The shared pick handler (used by both the right-click and the ⋯ button) fires the
-    /// right action: Play sends a `PlayContext` over the visible ids; Go-to-artist /
-    /// Go-to-album navigate to the matching detail page.
-    #[test]
-    fn track_pick_plays_and_navigates() {
-        let mut rt = Runtime::new(
-            State::new(PlayerHandle::recording()),
-            blank_view,
-            (800.0, 200.0),
-            Env {
-                system_dark: true,
-                scale: 2.0,
-            },
-        );
-
-        rt.update(|st: &mut State, tx: &mut Tx| {
-            track_pick(1, vec![1, 2, 3], 0, Some("Composer".into()), None)(st, Some("play"), tx)
-        });
-        assert_eq!(
-            rt.state.host.recorded_commands().last(),
-            Some(&Command::PlayContext {
-                ids: vec![1, 2, 3],
-                start: 0,
-            }),
-            "Play starts a context over the visible ids",
-        );
-
-        rt.update(|st: &mut State, tx: &mut Tx| {
-            track_pick(1, vec![1], 0, Some("Composer".into()), None)(st, Some("go-to-artist"), tx)
-        });
-        assert!(matches!(rt.state.route, crate::Route::Artist));
-        assert_eq!(rt.state.open_artist.as_deref(), Some("Composer"));
-
-        rt.update(|st: &mut State, tx: &mut Tx| {
-            track_pick(1, vec![1], 0, None, Some(crate::AlbumRef::by_name("Amp")))(
-                st,
-                Some("go-to-album"),
-                tx,
-            )
-        });
-        assert!(matches!(rt.state.route, crate::Route::Album));
-        assert_eq!(
-            rt.state.open_album.as_ref().map(|a| a.name.as_str()),
-            Some("Amp"),
         );
     }
 }

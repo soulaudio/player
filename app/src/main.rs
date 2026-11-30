@@ -543,6 +543,10 @@ struct State {
     /// global action, not a page-local widget) and is reset only by
     /// `open_add_to_playlist`(`_many`)/`close_add_to_playlist`.
     add_to_playlist_for: Vec<u32>,
+    /// The open track context menu (`views::track_menu`), or `None` when closed. A
+    /// window-root overlay like `add_to_playlist_for`, set by the row's ⋯ button and
+    /// right-click, cleared by a pick / outside press / Escape.
+    track_menu: Option<views::track_menu::TrackMenu>,
     /// The overlay's inline "New playlist..." field, bound the same way
     /// `playlist_new_buf` binds the Playlists page's own field.
     add_to_playlist_buf: rune::TextEdit,
@@ -1100,6 +1104,7 @@ impl State {
             playlist_rename_buf: rune::TextEdit::new(""),
             playlist_delete_confirm: None,
             add_to_playlist_for: Vec::new(),
+            track_menu: None,
             add_to_playlist_buf: rune::TextEdit::new(""),
             add_to_playlist_search: rune::TextEdit::new(""),
             artwork_crop: None,
@@ -4004,6 +4009,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
+    overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
     overlays.extend(views::playlists::new_playlist_overlay(s, &p));
     // The crash-report modal draws over everything, on any route, last, so it
@@ -4950,6 +4956,12 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_dropdown(s);
         return true;
     }
+    // The track context menu is light-dismiss too: Escape closes it (its backdrop handles
+    // the outside-press + scroll dismissals).
+    if s.track_menu.is_some() && matches!(ev.key, Key::Escape) {
+        views::track_menu::close_track_menu(s);
+        return true;
+    }
     // Focus the Tracks filter with "/" (a focused field then consumes keys itself); not a
     // rebindable transport action, and route-specific, so it stays a dedicated branch.
     if let Key::Text(t) = &ev.key
@@ -5191,6 +5203,30 @@ fn scene_add_source_open(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::MusicData;
     s.open_dropdown = Some("add-source".to_string());
+}
+/// The track context menu (`views::track_menu`) open for the first library track, so the
+/// a11y sweep audits its item rows (each a labelled, focusable button).
+fn scene_track_menu(s: &mut State) {
+    let Some(t) = s.library.first().cloned() else {
+        return;
+    };
+    let album = t.album.as_deref().map(|n| AlbumRef {
+        key: t.album_key,
+        name: n.to_string(),
+    });
+    let ids: std::rc::Rc<[u32]> = s.library.iter().map(|x| x.id).collect();
+    views::track_menu::open_track_menu(
+        s,
+        views::track_menu::TrackMenu {
+            id: t.id,
+            ids,
+            start: 0,
+            anchor: views::track_menu::MenuAnchor::At(200.0, 200.0),
+            remote: t.remote_source.is_some(),
+            artist: t.artist.as_deref().map(str::to_string),
+            album,
+        },
+    );
 }
 /// The "Move to Applications" prompt for an app run from its disk image.
 fn scene_move_dialog(s: &mut State) {
@@ -5949,6 +5985,7 @@ fn main() -> anyhow::Result<()> {
             ("settings-updates-off", scene_settings_updates_off),
             ("settings-appearance", scene_settings_appearance),
             ("add-source-open", scene_add_source_open),
+            ("track-menu", scene_track_menu),
             ("crash-dialog", scene_crash_dialog),
             ("move-dialog", scene_move_dialog),
             ("rosetta-dialog", scene_rosetta_dialog),
@@ -18099,6 +18136,110 @@ mod tests {
         );
     }
 
+    /// A fully-populated single-track library over a recording host, with the themed track
+    /// menu already open for that track (bypassing the hover-revealed ⋯ button's opacity so
+    /// the test drives the menu, not the reveal). `remote` toggles the file-ops group.
+    fn track_menu_open(remote: bool) -> Runtime<State> {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.library = vec![soul_player_host::TrackView {
+            id: 7,
+            title: Some("Aria".into()),
+            artist: Some("Composer".into()),
+            album: Some("Amp".into()),
+            duration_secs: 60.0,
+            remote_source: remote.then(|| "listen.home.lan".to_string()),
+            ..Default::default()
+        }];
+        views::track_menu::open_track_menu(
+            &mut s,
+            views::track_menu::TrackMenu {
+                id: 7,
+                ids: std::rc::Rc::from([7u32]),
+                start: 0,
+                anchor: views::track_menu::MenuAnchor::At(100.0, 100.0),
+                remote,
+                artist: Some("Composer".into()),
+                album: Some(AlbumRef::by_name("Amp")),
+            },
+        );
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    /// The open themed menu renders its panel and its icon+label rows (replacing the native
+    /// OS popup, which showed no icons off macOS and did not exist on Linux).
+    #[test]
+    fn the_track_menu_renders_its_rows() {
+        let rt = track_menu_open(false);
+        assert!(rt.find("track-menu").is_some(), "the panel renders");
+        for id in [
+            "track-menu-play",
+            "track-menu-play-next",
+            "track-menu-enqueue",
+            "track-menu-add-to-playlist",
+            "track-menu-go-to-artist",
+            "track-menu-go-to-album",
+            "track-menu-open-folder",
+        ] {
+            assert!(rt.find(id).is_some(), "{id} renders");
+        }
+    }
+
+    /// A remote track's menu hides the file-ops group (no local file to reveal).
+    #[test]
+    fn the_track_menu_hides_open_folder_for_a_remote_track() {
+        let rt = track_menu_open(true);
+        assert!(rt.find("track-menu").is_some(), "the menu still opens");
+        assert!(
+            rt.find("track-menu-open-folder").is_none(),
+            "a remote track has no containing folder to reveal"
+        );
+        assert!(
+            rt.find("track-menu-enqueue").is_some(),
+            "the non-file actions remain"
+        );
+    }
+
+    /// Clicking a menu item runs its action and closes the menu: Add to queue enqueues the
+    /// track, then the panel is gone.
+    #[test]
+    fn track_menu_add_to_queue_enqueues_and_closes() {
+        let mut rt = track_menu_open(false);
+        click_key(&mut rt, "track-menu-enqueue");
+        assert_eq!(
+            rt.state.host.recorded_commands().last(),
+            Some(&Command::Enqueue(7)),
+            "Add to queue enqueues the track"
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-menu").is_none(),
+            "the menu closes after a pick"
+        );
+    }
+
+    /// The menu is light-dismiss: Escape closes it (via `handle_key`, which a bare test
+    /// `Runtime` does not auto-wire, so the test sets it like the other key-path tests).
+    #[test]
+    fn the_track_menu_closes_on_escape() {
+        let mut rt = track_menu_open(false);
+        rt.on_key = Some(handle_key);
+        assert!(rt.find("track-menu").is_some());
+        key(&mut rt, Key::Escape);
+        rt.frame(0.0);
+        assert!(rt.find("track-menu").is_none(), "Escape dismisses the menu");
+    }
+
     /// Track rows show a 32 pt cover thumbnail hugging the title, the old app's
     /// `w-8 h-8 rounded-lg` TrackList cover column (ours previously had none).
     #[test]
@@ -19583,6 +19724,7 @@ mod tests {
         ("settings-about", scene_settings_about),
         ("settings-lang-open", scene_settings_lang_open),
         ("add-source-open", scene_add_source_open),
+        ("track-menu", scene_track_menu),
         ("organize-confirm", scene_organize_confirm),
         ("signal-path-open", scene_signal_path_open),
         ("crash-dialog", scene_crash_dialog),

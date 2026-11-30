@@ -2482,32 +2482,56 @@ pub(crate) enum CloseAction {
 
 /// Decide what the window's close button does. With `App::keep_running()` set, a close
 /// hides the window UNLESS `on_close` quits, so this gates that: hide only when the
-/// minimize-to-tray preference is on AND this is an ordinary window close. A genuine
-/// app-quit (tray "Quit", Cmd+Q, OS shutdown; `rune::quitting()`) always quits, and with
-/// the preference off a close quits exactly as it did before the feature.
-pub(crate) fn close_action(minimize_to_tray: bool, quitting: bool) -> CloseAction {
-    if quitting || !minimize_to_tray {
-        CloseAction::Quit
-    } else {
+/// minimize-to-tray preference is on, this is an ordinary window close, AND there is a
+/// restore affordance (`tray_present`) so the app is never stranded hidden with no way
+/// back. A genuine app-quit (tray "Quit", Cmd+Q, OS shutdown; `rune::quitting()`) always
+/// quits, and with the preference off a close quits exactly as before the feature.
+pub(crate) fn close_action(
+    minimize_to_tray: bool,
+    quitting: bool,
+    tray_present: bool,
+) -> CloseAction {
+    if minimize_to_tray && !quitting && tray_present {
         CloseAction::Hide
+    } else {
+        CloseAction::Quit
     }
 }
 
-/// Record the first hide-to-tray so the one-time hint renders on the next restore. A no-op
-/// after the first time (the `tray_hint_seen` preference is persisted), so the hint, a
-/// gentle "it kept running in the tray", shows at most once ever.
+/// Whether a hidden window has a visible way back: the system tray on Windows/Linux (only
+/// once it was actually created; creation can fail, e.g. no StatusNotifier host), or the
+/// Dock on macOS (always present, and it reopens a `keep_running`-hidden window). Gates
+/// hide-to-tray so a close never leaves the app running invisibly with no restore path.
+fn tray_present() -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        TRAY.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+}
+
+/// Arm the one-time "still running in the tray" hint so it renders on the next restore,
+/// unless it has already been shown (`tray_hint_seen`, persisted). Deliberately does NOT
+/// persist `seen` here: a user who hides, never reopens, then quits from the tray would
+/// otherwise burn the hint without ever seeing it. `seen` is persisted in
+/// [`dismiss_tray_hint`], once the banner has actually been shown and acknowledged.
 fn note_first_hide_to_tray(s: &mut State) {
-    if s.tray_hint_seen {
-        return;
+    if !s.tray_hint_seen {
+        s.tray_hint_pending = true;
     }
-    s.tray_hint_pending = true;
-    s.tray_hint_seen = true;
-    config::save_tray_hint_seen(true);
 }
 
-/// Dismiss the one-time tray hint banner (the user acknowledged it, or it was shown).
+/// Dismiss the one-time tray hint banner and record, persistently, that it has now been
+/// shown, so it never appears again.
 fn dismiss_tray_hint(s: &mut State) {
     s.tray_hint_pending = false;
+    if !s.tray_hint_seen {
+        s.tray_hint_seen = true;
+        config::save_tray_hint_seen(true);
+    }
 }
 
 /// Set + persist the library indexing-speed mode and apply it to the host (takes
@@ -5175,6 +5199,26 @@ fn raise_window() {
     }
 }
 
+/// Rebuild the live system-tray menu (its now-playing header + Play/Pause label) from the
+/// current state, and record the (id, playing) baseline the change-gate compares against.
+/// Unconditional: callers either gate on a change (the per-tick feed) or need a forced
+/// resync (after the tray is recreated on a taskbar-theme flip, whose fresh menu is idle).
+/// A no-op where there is no tray (creation failed); not compiled on macOS (no tray).
+#[cfg(not(target_os = "macos"))]
+fn refresh_tray_menu(s: &mut State) {
+    s.tray_last_id = s.now_playing_id;
+    s.tray_last_playing = s.playing;
+    let title = s
+        .now_playing_id
+        .and_then(|id| s.track(id))
+        .and_then(|t| t.title.clone());
+    if let Ok(guard) = TRAY.lock()
+        && let Some(tray) = guard.as_ref()
+    {
+        systray::refresh(tray, title.as_deref(), s.playing);
+    }
+}
+
 /// Push now-playing changes to the OS media session after each event is folded
 /// into `State`. No-op until the session is up (`media_tx`).
 fn feed_media_session(s: &mut State) {
@@ -5191,22 +5235,11 @@ fn feed_media_session(s: &mut State) {
     }
 
     // Keep the tray menu's now-playing header + Play/Pause label current, gated on an actual
-    // (track, playing) change so the native menu is not rebuilt every tick. A no-op where
-    // there is no tray (macOS, or creation failed). Done before the media-session gate below
-    // so it tracks playback even if the OS session never came up.
+    // (track, playing) change so the native menu is not rebuilt every tick. Done before the
+    // media-session gate below so it tracks playback even if the OS session never came up.
     #[cfg(not(target_os = "macos"))]
     if s.now_playing_id != s.tray_last_id || s.playing != s.tray_last_playing {
-        s.tray_last_id = s.now_playing_id;
-        s.tray_last_playing = s.playing;
-        let title = s
-            .now_playing_id
-            .and_then(|id| s.track(id))
-            .and_then(|t| t.title.clone());
-        if let Ok(guard) = TRAY.lock()
-            && let Some(tray) = guard.as_ref()
-        {
-            systray::refresh(tray, title.as_deref(), s.playing);
-        }
+        refresh_tray_menu(s);
     }
 
     let Some(tx) = s.media_tx.clone() else {
@@ -5306,9 +5339,18 @@ fn start_taskbar_icon_theming(
                 // The window icon is handled inside the watcher; follow with the
                 // tray. Drop the old one first (removes its icon) so there are never
                 // two.
-                let mut guard = TRAY.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = None;
-                *guard = systray::create(tray_host.clone(), ah.clone(), dark);
+                {
+                    let mut guard = TRAY.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = None;
+                    *guard = systray::create(tray_host.clone(), ah.clone(), dark);
+                }
+                // The recreated tray starts with the IDLE menu; resync it to the live
+                // now-playing state on the main thread (where `State` lives), so the header
+                // and Play/Pause label don't go stale after a taskbar-theme flip. Gated to
+                // match `refresh_tray_menu` + the `tray_last_*` fields (absent on macOS,
+                // where this watcher block still compiles for its own tests).
+                #[cfg(not(target_os = "macos"))]
+                ah.update(|s: &mut State, _tx: &mut Tx| refresh_tray_menu(s));
             },
         );
     }
@@ -6724,8 +6766,8 @@ fn main() -> anyhow::Result<()> {
         // everything alive (so `flush_on_exit`'s one-shot latch is not tripped by a hide)
         // and records the one-time tray hint. A genuine app-quit always takes the quit
         // path. With the preference off this reproduces the old "close quits" behaviour.
-        .on_close(
-            |s: &mut State, tx: &mut Tx| match close_action(s.minimize_to_tray, rune::quitting()) {
+        .on_close(|s: &mut State, tx: &mut Tx| {
+            match close_action(s.minimize_to_tray, rune::quitting(), tray_present()) {
                 CloseAction::Hide => note_first_hide_to_tray(s),
                 CloseAction::Quit => {
                     flush_on_exit(s);
@@ -6735,8 +6777,8 @@ fn main() -> anyhow::Result<()> {
                         tx.quit();
                     }
                 }
-            },
-        )
+            }
+        })
         .on_quit(|s: &mut State, _tx: &mut Tx| {
             flush_on_exit(s);
             // A confirmed uninstall goes once nothing will write again.
@@ -8441,27 +8483,37 @@ mod tests {
         assert_eq!(rt.state.add_to_playlist_for, vec![id]);
     }
 
-    /// The window-close decision: hide to the tray ONLY when the preference is on and
-    /// this is an ordinary close; a genuine app-quit always quits, and with the preference
-    /// off a close quits exactly as before the feature existed.
+    /// The window-close decision: hide to the tray ONLY when the preference is on, this is
+    /// an ordinary close, AND a tray is present to restore from. A genuine app-quit always
+    /// quits; with the preference off (or no tray) a close quits as before the feature.
     #[test]
-    fn close_action_hides_only_when_enabled_and_not_quitting() {
+    fn close_action_hides_only_when_enabled_present_and_not_quitting() {
         use CloseAction::{Hide, Quit};
+        // (minimize_to_tray, quitting, tray_present)
         assert_eq!(
-            close_action(false, false),
+            close_action(true, false, true),
+            Hide,
+            "pref on, plain close, tray present -> hide"
+        );
+        assert_eq!(
+            close_action(false, false, true),
             Quit,
             "pref off, plain close -> quit (old behaviour)"
         );
-        assert_eq!(close_action(false, true), Quit, "pref off, app quit -> quit");
         assert_eq!(
-            close_action(true, false),
-            Hide,
-            "pref on, plain close -> hide to tray"
+            close_action(false, true, true),
+            Quit,
+            "pref off, app quit -> quit"
         );
         assert_eq!(
-            close_action(true, true),
+            close_action(true, true, true),
             Quit,
             "pref on, genuine app quit -> quit anyway"
+        );
+        assert_eq!(
+            close_action(true, false, false),
+            Quit,
+            "pref on but NO tray -> quit, never strand the app hidden"
         );
     }
 
@@ -8471,24 +8523,33 @@ mod tests {
         let mut s = State::new(PlayerHandle::recording());
         assert!(!s.minimize_to_tray, "off by default");
         set_minimize_to_tray(&mut s, true);
-        assert!(s.minimize_to_tray && config::load_minimize_to_tray(), "set + persisted");
+        assert!(
+            s.minimize_to_tray && config::load_minimize_to_tray(),
+            "set + persisted"
+        );
         set_minimize_to_tray(&mut s, false);
         assert!(!s.minimize_to_tray && !config::load_minimize_to_tray());
     }
 
     #[test]
-    fn the_tray_hint_fires_once_then_never_again() {
+    fn the_tray_hint_is_armed_until_shown_then_never_again() {
         let _g = config::use_test_config_dir();
         let mut s = State::new(PlayerHandle::recording());
         assert!(!s.tray_hint_pending && !s.tray_hint_seen);
+        // Hiding arms the hint but does NOT persist "seen" yet: a user who never reopens
+        // (quits from the tray) must still get the hint on a later session.
         note_first_hide_to_tray(&mut s);
         assert!(s.tray_hint_pending, "the first hide arms the one-time hint");
         assert!(
-            s.tray_hint_seen && config::load_tray_hint_seen(),
-            "and records it persistently"
+            !s.tray_hint_seen && !config::load_tray_hint_seen(),
+            "not marked seen until the banner is actually shown"
         );
-        // Dismissing, then hiding again, must NOT re-arm the hint.
+        // Dismissing the shown banner records it persistently; a later hide never re-arms.
         dismiss_tray_hint(&mut s);
+        assert!(
+            !s.tray_hint_pending && s.tray_hint_seen && config::load_tray_hint_seen(),
+            "dismissing clears + persists seen"
+        );
         note_first_hide_to_tray(&mut s);
         assert!(!s.tray_hint_pending, "the hint shows at most once, ever");
     }
@@ -8507,11 +8568,18 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
         rt.frame(0.0);
         rt.frame(0.0);
-        assert!(rt.find("tray-hint").is_some(), "the hint banner shows while pending");
+        assert!(
+            rt.find("tray-hint").is_some(),
+            "the hint banner shows while pending"
+        );
         click_key(&mut rt, "tray-hint-dismiss");
         rt.frame(0.0);
         assert!(!rt.state.tray_hint_pending, "the ✕ clears the pending hint");
         assert!(rt.find("tray-hint").is_none(), "and the banner is gone");
+        assert!(
+            rt.state.tray_hint_seen && config::load_tray_hint_seen(),
+            "dismissing records the hint as seen, so it never shows again"
+        );
     }
 
     /// The Behavior settings toggle flips + persists the minimize-to-tray preference,

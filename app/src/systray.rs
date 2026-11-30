@@ -163,7 +163,10 @@ mod tests {
             }
             _ => panic!("the first item is the now-playing header"),
         }
-        assert_eq!(label_of(&idle, HEADER), Some(t!("tray.nothingPlaying").as_ref()));
+        assert_eq!(
+            label_of(&idle, HEADER),
+            Some(t!("tray.nothingPlaying").as_ref())
+        );
         assert_eq!(
             label_of(&idle, PLAY_PAUSE),
             Some(t!("tray.play").as_ref()),

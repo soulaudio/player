@@ -1790,7 +1790,10 @@ mod tests {
         assert_eq!(back.album_year_source, AlbumYearSource::Release);
         assert!(!back.show_loudness_columns);
         assert!(!back.update_auto_check && back.update_auto_install);
-        assert!(back.minimize_to_tray && back.tray_hint_seen, "tray prefs round-trip");
+        assert!(
+            back.minimize_to_tray && back.tray_hint_seen,
+            "tray prefs round-trip"
+        );
     }
 
     #[test]

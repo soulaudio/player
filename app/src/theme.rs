@@ -361,12 +361,35 @@ pub fn slug(name: &str) -> String {
 /// Ids reserved for the built-in selections; a custom theme cannot take one.
 pub const RESERVED_IDS: [&str; 4] = ["system", "day", "night", "spruce"];
 
+/// One problem with a theme spec, as structured data so the UI can render a
+/// human, localized explanation (never a raw `"fg/bg"` token pair). The view
+/// layer turns each of these into a sentence (see `settings::theme_issue_text`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThemeIssue {
+    /// A WCAG contrast pair (index into [`CONTRAST_PAIRS`]) is below AA.
+    Contrast { pair: usize, ratio: f32, critical: bool },
+    /// Colour token `token` (index into [`TOKEN_NAMES`]) isn't a valid `#rrggbb`.
+    BadColor { token: usize },
+    /// The name reduces to a built-in's reserved id.
+    ReservedName,
+    /// The id isn't lowercase letters, digits, or hyphens.
+    BadId,
+    /// The name is blank.
+    EmptyName,
+    /// The theme's format version is newer than this build understands.
+    VersionTooNew,
+    /// An imported file wasn't valid JSON.
+    NotJson,
+    /// An imported file couldn't be read.
+    Unreadable,
+}
+
 /// The outcome of validating a theme spec: hard `errors` block import/save,
 /// `warnings` are advisory (low-contrast but still usable pairs).
 #[derive(Clone, Debug, Default)]
 pub struct ValidationResult {
-    pub errors: Vec<String>,
-    pub warnings: Vec<String>,
+    pub errors: Vec<ThemeIssue>,
+    pub warnings: Vec<ThemeIssue>,
 }
 
 /// Parse a `#rrggbb` string to 8-bit sRGB. `None` if it is not exactly that.
@@ -416,76 +439,45 @@ pub fn validate_spec(spec: &ThemeSpec) -> ValidationResult {
     let mut warnings = Vec::new();
 
     if spec.version > CURRENT_THEME_VERSION {
-        errors.push(format!(
-            "theme format version {} is newer than this app supports ({CURRENT_THEME_VERSION})",
-            spec.version
-        ));
+        errors.push(ThemeIssue::VersionTooNew);
     }
     if RESERVED_IDS.contains(&spec.id.as_str()) {
-        errors.push(format!("id '{}' is reserved for a built-in theme", spec.id));
+        errors.push(ThemeIssue::ReservedName);
     } else if spec.id.is_empty()
         || !spec
             .id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        errors.push("id must be lowercase letters, digits, or hyphens".into());
+        errors.push(ThemeIssue::BadId);
     }
     if spec.name.trim().is_empty() {
-        errors.push("name must not be empty".into());
+        errors.push(ThemeIssue::EmptyName);
     }
 
-    let c = &spec.colors;
-    let tokens = [
-        ("bg", &c.bg),
-        ("fg", &c.fg),
-        ("card", &c.card),
-        ("primary", &c.primary),
-        ("accent", &c.accent),
-        ("muted", &c.muted),
-        ("border", &c.border),
-        ("text_secondary", &c.text_secondary),
-        ("online", &c.online),
-        ("warning", &c.warning),
-        ("danger", &c.danger),
-        ("format_lossless", &c.format_lossless),
-        ("format_dsd", &c.format_dsd),
-    ];
-    for (k, v) in tokens {
-        if parse_hex6(v).is_none() {
-            errors.push(format!("{k} is not a #rrggbb colour: {v:?}"));
+    let mut any_bad_color = false;
+    for i in 0..TOKEN_NAMES.len() {
+        if parse_hex6(spec.colors.get(i)).is_none() {
+            errors.push(ThemeIssue::BadColor { token: i });
+            any_bad_color = true;
         }
     }
-    // Contrast only makes sense once every colour parsed.
-    if !errors.is_empty() {
+    // Contrast only makes sense once every colour parses.
+    if any_bad_color {
         return ValidationResult { errors, warnings };
     }
 
-    const AA: f32 = 4.5;
-    // Critical: text on its background must be readable, or the theme is broken.
-    // `bg/primary`: a primary button renders its label in `bg`.
-    for (label, fg, bg) in [
-        ("fg/bg", &c.fg, &c.bg),
-        ("fg/card", &c.fg, &c.card),
-        ("bg/primary", &c.bg, &c.primary),
-    ] {
-        let r = contrast(fg, bg);
-        if r < AA {
-            errors.push(format!("{label} contrast {r:.1} is below AA (4.5)"));
-        }
-    }
-    // Advisory: secondary/accent/status text, lower contrast by design.
-    for (label, fg, bg) in [
-        ("text_secondary/bg", &c.text_secondary, &c.bg),
-        ("text_secondary/card", &c.text_secondary, &c.card),
-        ("accent/bg", &c.accent, &c.bg),
-        ("online/bg", &c.online, &c.bg),
-        ("warning/bg", &c.warning, &c.bg),
-        ("danger/bg", &c.danger, &c.bg),
-    ] {
-        let r = contrast(fg, bg);
-        if r < AA {
-            warnings.push(format!("{label} contrast {r:.1} is below AA"));
+    // One source of truth for the pairs (shared with the picker's live readout):
+    // a critical pair below AA breaks the theme (error); a soft pair only warns.
+    for (pair, &(a, b, critical)) in CONTRAST_PAIRS.iter().enumerate() {
+        let ratio = contrast(spec.colors.get(a), spec.colors.get(b));
+        if ratio < AA_CONTRAST {
+            let issue = ThemeIssue::Contrast { pair, ratio, critical };
+            if critical {
+                errors.push(issue);
+            } else {
+                warnings.push(issue);
+            }
         }
     }
     ValidationResult { errors, warnings }
@@ -509,13 +501,15 @@ pub const CONTRAST_PAIRS: [(usize, usize, bool); 9] = [
 ];
 
 /// The contrast pairs that involve token `i`, for the picker's live readout.
-/// Each entry is `(fg_index, bg_index, critical)` with `i` placed first so the
-/// edited colour reads as the foreground being checked against a surface.
-pub fn contrast_pairs_for(i: usize) -> Vec<(usize, usize, bool)> {
+/// Each entry is `(pair_index, ink_token, surface_token, critical)` in the pair's
+/// own semantic order (ink over surface), so the view can look up the pair's human
+/// description by `pair_index` regardless of which of the two the user is editing.
+pub fn contrast_pairs_for(i: usize) -> Vec<(usize, usize, usize, bool)> {
     CONTRAST_PAIRS
         .iter()
-        .filter(|(a, b, _)| *a == i || *b == i)
-        .map(|&(a, b, crit)| if a == i { (a, b, crit) } else { (b, a, crit) })
+        .enumerate()
+        .filter(|(_, (a, b, _))| *a == i || *b == i)
+        .map(|(pair, &(a, b, crit))| (pair, a, b, crit))
         .collect()
 }
 
@@ -668,16 +662,16 @@ mod tests {
     }
 
     #[test]
-    fn contrast_pairs_follow_the_edited_token() {
-        // fg (1) is checked against bg and card, both critical, fg listed first.
+    fn contrast_pairs_find_pairs_involving_the_token() {
+        // fg (1) participates in fg/bg (pair 0) and fg/card (pair 1), both critical;
+        // the pair keeps its semantic (ink, surface) order regardless of edited token.
         let fg = contrast_pairs_for(1);
-        assert!(fg.contains(&(1, 0, true)));
-        assert!(fg.contains(&(1, 2, true)));
-        // bg (0) appears in many pairs; it is re-oriented to lead with bg.
+        assert!(fg.iter().any(|&(p, a, b, c)| p == 0 && a == 1 && b == 0 && c));
+        assert!(fg.iter().any(|&(p, a, b, c)| p == 1 && a == 1 && b == 2 && c));
+        // bg (0) appears both as ink (bg/primary) and as surface (fg/bg).
         let bg = contrast_pairs_for(0);
-        assert!(bg.iter().all(|&(a, _, _)| a == 0));
-        assert!(bg.contains(&(0, 1, true))); // fg/bg, flipped to bg-first
-        assert!(bg.contains(&(0, 3, true))); // bg/primary
+        assert!(bg.iter().any(|&(_, a, b, _)| a == 0 && b == 3)); // bg/primary
+        assert!(bg.iter().any(|&(_, a, b, _)| a == 1 && b == 0)); // fg/bg (bg is surface)
         // border (6) is in no contrast pair.
         assert!(contrast_pairs_for(6).is_empty());
     }
@@ -719,10 +713,15 @@ mod tests {
 
     #[test]
     fn validate_rejects_bad_hex_reserved_id_and_low_contrast() {
-        // Bad hex.
+        // Bad hex on fg (token 1).
         let mut bad = test_spec("x", "X", true);
         bad.colors.fg = "nothex".into();
-        assert!(validate_spec(&bad).errors.iter().any(|e| e.contains("fg")));
+        assert!(
+            validate_spec(&bad)
+                .errors
+                .iter()
+                .any(|e| matches!(e, ThemeIssue::BadColor { token: 1 }))
+        );
 
         // Reserved id.
         let reserved = test_spec("night", "Mine", true);
@@ -730,29 +729,35 @@ mod tests {
             validate_spec(&reserved)
                 .errors
                 .iter()
-                .any(|e| e.contains("reserved"))
+                .any(|e| matches!(e, ThemeIssue::ReservedName))
         );
 
-        // Unreadable fg on bg: a critical-pair hard error.
+        // Unreadable fg on bg: a critical-pair hard error (pair 0 = fg/bg).
         let mut low = test_spec("y", "Y", true);
         low.colors.bg = "#111111".into();
         low.colors.fg = "#131313".into();
-        assert!(
-            validate_spec(&low)
-                .errors
-                .iter()
-                .any(|e| e.contains("fg/bg"))
-        );
+        assert!(validate_spec(&low).errors.iter().any(|e| matches!(
+            e,
+            ThemeIssue::Contrast {
+                pair: 0,
+                critical: true,
+                ..
+            }
+        )));
     }
 
     #[test]
     fn validate_warns_but_accepts_low_accent_contrast() {
         let mut s = test_spec("z", "Z", true);
-        // Accent nearly matching bg: a warning, not an error.
+        // Accent nearly matching bg: a warning (pair 5 = accent/bg), not an error.
         s.colors.accent = s.colors.bg.clone();
         let r = validate_spec(&s);
         assert!(r.errors.is_empty(), "accent contrast should not block");
-        assert!(r.warnings.iter().any(|w| w.contains("accent/bg")));
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| matches!(w, ThemeIssue::Contrast { pair: 5, .. }))
+        );
     }
 
     #[test]

@@ -2128,9 +2128,9 @@ pub(crate) fn set_active_theme(s: &mut State, id: String) {
 pub(crate) fn import_theme_json(s: &mut State, json: &str) -> theme::ValidationResult {
     let spec: theme::ThemeSpec = match serde_json::from_str(json) {
         Ok(spec) => spec,
-        Err(e) => {
+        Err(_) => {
             return theme::ValidationResult {
-                errors: vec![format!("not valid JSON: {e}")],
+                errors: vec![theme::ThemeIssue::NotJson],
                 warnings: Vec::new(),
             };
         }
@@ -2155,9 +2155,9 @@ pub(crate) fn import_theme_file(s: &mut State, path: &std::path::Path) {
             let result = import_theme_json(s, &text);
             s.theme_feedback = Some(result);
         }
-        Err(e) => {
+        Err(_) => {
             s.theme_feedback = Some(theme::ValidationResult {
-                errors: vec![format!("could not read the file: {e}")],
+                errors: vec![theme::ThemeIssue::Unreadable],
                 warnings: Vec::new(),
             });
         }
@@ -18084,7 +18084,11 @@ mod tests {
 
         let reserved = crate::theme::test_spec("night", "X", true);
         let r = import_theme_json(&mut s, &serde_json::to_string(&reserved).unwrap());
-        assert!(r.errors.iter().any(|e| e.contains("reserved")));
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| matches!(e, crate::theme::ThemeIssue::ReservedName))
+        );
     }
 
     /// End-to-end: Import opens an open-file dialog; answering it with a valid
@@ -18220,14 +18224,16 @@ mod tests {
         commit_theme_token(&mut s);
         save_theme_editor(&mut s);
         assert!(s.theme_editor.is_some(), "stays open on bad contrast");
-        assert!(
-            s.theme_feedback
-                .as_ref()
-                .unwrap()
-                .errors
-                .iter()
-                .any(|e| e.contains("fg/bg"))
-        );
+        assert!(s.theme_feedback.as_ref().unwrap().errors.iter().any(|e| {
+            matches!(
+                e,
+                crate::theme::ThemeIssue::Contrast {
+                    pair: 0,
+                    critical: true,
+                    ..
+                }
+            )
+        }));
     }
 
     /// The colour picker: opening a token seeds the working HSV, the hue/sat/val

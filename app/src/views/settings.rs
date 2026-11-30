@@ -1512,6 +1512,68 @@ fn token_label(i: usize) -> String {
     .to_string()
 }
 
+/// A plain-language name for contrast `pair` (index into `theme::CONTRAST_PAIRS`),
+/// e.g. "Text on the background". Shared by the picker's live readout and the
+/// editor's warnings, so neither ever shows a raw `fg/bg` token pair.
+fn contrast_pair_desc(pair: usize) -> String {
+    match pair {
+        0 => t!("settings.themePairFgBg"),
+        1 => t!("settings.themePairFgCard"),
+        2 => t!("settings.themePairBgPrimary"),
+        3 => t!("settings.themePairSecondaryBg"),
+        4 => t!("settings.themePairSecondaryCard"),
+        5 => t!("settings.themePairAccentBg"),
+        6 => t!("settings.themePairOnlineBg"),
+        7 => t!("settings.themePairWarningBg"),
+        _ => t!("settings.themePairDangerBg"),
+    }
+    .to_string()
+}
+
+/// The plain-language verdict + colour for a WCAG ratio: easy to read (meets AA,
+/// green), large text only (meets AA for large text, amber, soft pairs), or hard
+/// to read (red). A critical pair never gets the amber middle grade.
+fn contrast_verdict(ratio: f32, critical: bool, p: &Palette) -> (Color, String) {
+    if ratio >= crate::theme::AA_CONTRAST {
+        (p.online, t!("settings.themeContrastEasy").to_string())
+    } else if !critical && ratio >= crate::theme::AA_LARGE_CONTRAST {
+        (p.warning, t!("settings.themeContrastLarge").to_string())
+    } else {
+        (p.danger, t!("settings.themeContrastHard").to_string())
+    }
+}
+
+/// A human, localized sentence for a theme validation issue (import or editor),
+/// never a raw token or ratio jargon.
+fn theme_issue_text(issue: &crate::theme::ThemeIssue) -> String {
+    use crate::theme::ThemeIssue as I;
+    match issue {
+        I::Contrast {
+            pair,
+            ratio,
+            critical,
+        } => {
+            let what = contrast_pair_desc(*pair);
+            let ratio = format!("{ratio:.1}");
+            if *critical {
+                t!("settings.themeIssueContrastBad", what => what, ratio => ratio)
+            } else {
+                t!("settings.themeIssueContrastLow", what => what, ratio => ratio)
+            }
+            .to_string()
+        }
+        I::BadColor { token } => {
+            t!("settings.themeIssueBadColor", name => token_label(*token)).to_string()
+        }
+        I::ReservedName => t!("settings.themeIssueReserved").to_string(),
+        I::BadId => t!("settings.themeIssueBadId").to_string(),
+        I::EmptyName => t!("settings.themeIssueNoName").to_string(),
+        I::VersionTooNew => t!("settings.themeIssueVersion").to_string(),
+        I::NotJson => t!("settings.themeIssueNotJson").to_string(),
+        I::Unreadable => t!("settings.themeIssueUnreadable").to_string(),
+    }
+}
+
 /// A selectable theme card with its actions in the header. A custom theme can be
 /// edited in place, exported, and deleted; a built-in can only be Duplicated (into
 /// an editable custom) and exported. The actions handle their own press so they
@@ -1645,10 +1707,20 @@ fn theme_feedback_banner(s: &State, p: &Palette) -> Option<El> {
     }
     let mut col = col().key("theme-feedback").gap(space::XXS);
     for e in &fb.errors {
-        col = col.child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap());
+        col = col.child(
+            text(theme_issue_text(e))
+                .font(type_::CAPTION)
+                .color(p.danger)
+                .wrap(),
+        );
     }
     for w in &fb.warnings {
-        col = col.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
+        col = col.child(
+            text(theme_issue_text(w))
+                .font(type_::CAPTION)
+                .color(p.warning)
+                .wrap(),
+        );
     }
     Some(col)
 }
@@ -1962,58 +2034,61 @@ fn theme_color_picker(
                 .font(type_::CAPTION)
                 .color(p.text_secondary),
         );
-        for (a, b, crit) in pairs {
-            contrast = contrast.child(picker_contrast_row(a, b, crit, draft, p));
+        for (pair, ink, surface, crit) in pairs {
+            contrast = contrast.child(picker_contrast_row(pair, ink, surface, crit, draft, p));
         }
         col_body = col_body.child(contrast);
     }
     col_body
 }
 
-/// One row of the picker's contrast readout: a chip showing the foreground token
-/// over the background token, the pair's name, its WCAG ratio, and a pass/low/
-/// fail verdict. A critical pair that fails AA blocks the save; a soft one warns.
+/// One row of the picker's contrast readout: a chip showing the ink colour as a
+/// dot on its surface, a plain-language description of the pair ("Text on the
+/// background"), and a plain verdict with the exact ratio ("Easy to read ·
+/// 15.7:1"). A critical pair that fails AA blocks the save; a soft one warns.
 fn picker_contrast_row(
-    a: usize,
-    b: usize,
+    pair: usize,
+    ink: usize,
+    surface: usize,
     critical: bool,
     draft: &crate::theme::ThemeSpec,
     p: &Palette,
 ) -> El {
-    let fg = color_or(draft.colors.get(a), p.fg);
-    let bg = color_or(draft.colors.get(b), p.bg);
-    let ratio = crate::theme::contrast(draft.colors.get(a), draft.colors.get(b));
-    let (status_color, status_key) = if ratio >= crate::theme::AA_CONTRAST {
-        (p.online, "settings.themeContrastAA")
-    } else if !critical && ratio >= crate::theme::AA_LARGE_CONTRAST {
-        (p.warning, "settings.themeContrastAALarge")
-    } else {
-        (p.danger, "settings.themeContrastFail")
-    };
+    let fg = color_or(draft.colors.get(ink), p.fg);
+    let bg = color_or(draft.colors.get(surface), p.bg);
+    let ratio = crate::theme::contrast(draft.colors.get(ink), draft.colors.get(surface));
+    let (vcolor, verdict) = contrast_verdict(ratio, critical, p);
     row()
         .center_y()
         .gap(space::SM)
         .child(
-            // The foreground token as a dot on the background token, so the pair
-            // being measured reads at a glance.
-            el().w(24.0)
-                .h(24.0)
-                .radius(radius::XS)
+            // The ink colour as a dot on its surface, so the pair being measured
+            // reads at a glance.
+            el().w(28.0)
+                .h(28.0)
+                .radius(radius::SM)
                 .fill(bg)
                 .border(1.0, p.border)
                 .center()
-                .child(el().w(11.0).h(11.0).radius(radius::FULL).fill(fg)),
+                .child(el().w(12.0).h(12.0).radius(radius::FULL).fill(fg)),
         )
         .child(
-            text(format!("{} / {}", token_label(a), token_label(b)))
-                .font(type_::CAPTION)
-                .color(p.text_secondary)
+            col()
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .child(
+                    text(contrast_pair_desc(pair))
+                        .font(type_::CAPTION)
+                        .color(p.fg)
+                        .truncate(),
+                )
+                .child(
+                    text(format!("{verdict} · {ratio:.1}:1"))
+                        .font(type_::CAPTION)
+                        .color(vcolor)
+                        .truncate(),
+                ),
         )
-        .child(text(format!("{ratio:.1}")).font(type_::CAPTION.mono()).color(p.fg))
-        .child(text(t!(status_key).to_string()).font(type_::CAPTION).color(status_color))
 }
 
 /// A small live preview of the draft palette: a card with the theme name, a
@@ -2323,10 +2398,20 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
         );
     }
     for e in &result.errors {
-        messages = messages.child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap());
+        messages = messages.child(
+            text(theme_issue_text(e))
+                .font(type_::CAPTION)
+                .color(p.danger)
+                .wrap(),
+        );
     }
     for w in &result.warnings {
-        messages = messages.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
+        messages = messages.child(
+            text(theme_issue_text(w))
+                .font(type_::CAPTION)
+                .color(p.warning)
+                .wrap(),
+        );
     }
     // The right pane is the colour picker while a token is selected (its own live
     // contrast is the feedback you need while picking), otherwise the preview.

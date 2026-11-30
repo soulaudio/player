@@ -41,10 +41,9 @@ use notify_debouncer_full::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
     DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache, new_debouncer,
 };
+use soul_audio_library::{LibraryStore, RescanOutcome, StoreWriteError};
 use soul_player_backend::library::TrackSource;
-use soul_player_backend::{
-    AudioPlayer, IncrementalBuild, IndexBlob, Library, OutputConfig, cover_bytes, empty_index_blob,
-};
+use soul_player_backend::{AudioPlayer, IndexBlob, Library, OutputConfig, cover_bytes};
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
 
 use remote::{DownloadCache, MediaFetch, RemoteLibrary, RemoteServer, TokenStore};
@@ -77,6 +76,7 @@ pub use soul_audio_playlist::{
     TrackSnapshot, choose_playlist_cover, entries_fingerprint, first_distinct_album_indices,
     select_cover, slugify,
 };
+use soul_player_backend::RelinkError;
 pub use soul_player_backend::{
     AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
     IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState,
@@ -86,7 +86,6 @@ pub use soul_player_backend::{
     album_tracklist, disc_track_key, is_unlocated_album_identity_key, journal,
     unlocated_album_identity_key,
 };
-use soul_player_backend::{RelinkError, relink};
 
 type Subscriber = Box<dyn Fn(Event) + Send>;
 /// A handler for a background (watcher-triggered) library refresh (see
@@ -124,51 +123,6 @@ fn fan_out<T: Clone>(subs: &Subscribers<T>, payload: T) {
             tracing::error!("an event subscriber panicked; isolated so the others still fire");
         }
     }
-}
-
-/// Interleave freshly-baked bytes (re-scanned roots) with cached bytes (reused roots), in
-/// `to_scan` order, for the scoped-rescan rebuild. `rescan_mask[i]` is `true` when `to_scan[i]`
-/// was freshly scanned (bytes come from `fresh_bytes`, in order) and `false` when it is reused
-/// (bytes come from `cached`).
-///
-/// A reused root whose cached bytes have **vanished** is OMITTED rather than panicked on: a
-/// concurrent rescan can prune `source_bytes` (its own `retain`) between when this rescan's
-/// reuse set was computed and when we read the bytes here, so the "mask is false only when
-/// bytes exist" invariant can race. Dropping the root keeps the returned roots/bytes aligned
-/// for [`Library::from_source_bytes`]; the concurrent rescan produces the authoritative library
-/// a moment later.
-///
-/// Returns `(roots, bytes)` aligned 1:1 for `from_source_bytes`, plus the `(root, bytes)` pairs
-/// to persist for the freshly re-scanned roots.
-#[allow(clippy::type_complexity)]
-fn merge_scoped_bytes(
-    to_scan: &[PathBuf],
-    rescan_mask: &[bool],
-    fresh_bytes: Vec<IndexBlob>,
-    cached: &HashMap<PathBuf, IndexBlob>,
-) -> (Vec<PathBuf>, Vec<IndexBlob>, Vec<(PathBuf, IndexBlob)>) {
-    let mut fresh_iter = fresh_bytes.into_iter();
-    let mut roots: Vec<PathBuf> = Vec::with_capacity(to_scan.len());
-    let mut merged: Vec<IndexBlob> = Vec::with_capacity(to_scan.len());
-    let mut store: Vec<(PathBuf, IndexBlob)> = Vec::new();
-    for (root, &scanned_here) in to_scan.iter().zip(rescan_mask) {
-        if scanned_here {
-            let b = fresh_iter.next().expect("fresh bytes per re-scanned root");
-            store.push((root.clone(), b.clone()));
-            roots.push(root.clone());
-            merged.push(b);
-        } else if let Some(b) = cached.get(root).cloned() {
-            roots.push(root.clone());
-            merged.push(b);
-        } else {
-            tracing::debug!(
-                ?root,
-                "a reused root's cached bytes vanished mid-rescan (concurrent rescan pruned \
-                 them); omitting it from this rebuild"
-            );
-        }
-    }
-    (roots, merged, store)
 }
 
 /// Files one rescan walked past without importing: `(root, groups)` for each root
@@ -298,6 +252,24 @@ impl From<RelinkError> for RelinkFailure {
             RelinkError::UnknownGhost(uid) => RelinkFailure::UnknownGhost(uid),
             RelinkError::UnknownPath(path) => RelinkFailure::UnknownPath(path),
             RelinkError::UidInUse(path) => RelinkFailure::UidInUse(path),
+        }
+    }
+}
+
+/// Map a [`soul_audio_library::StoreWriteError`] (the store's write-side failure) to
+/// the host's [`RelinkFailure`], the UI-facing refusal both `relink_ghost` and
+/// `purge_ghosts` report. One-to-one across the shared variants; the store's
+/// [`StoreWriteError::NotPublished`] carries no text, so this supplies the same
+/// message the host used when its own rebake could not republish.
+fn map_store_err(e: StoreWriteError) -> RelinkFailure {
+    match e {
+        StoreWriteError::UnknownGhost(uid) => RelinkFailure::UnknownGhost(uid),
+        StoreWriteError::UnknownPath(path) => RelinkFailure::UnknownPath(path),
+        StoreWriteError::UidInUse(path) => RelinkFailure::UidInUse(path),
+        StoreWriteError::UnknownRoot(path) => RelinkFailure::UnknownRoot(path),
+        StoreWriteError::NotSaved(err) => RelinkFailure::NotSaved(err),
+        StoreWriteError::NotPublished => {
+            RelinkFailure::NotPublished("the library could not be republished".to_string())
         }
     }
 }
@@ -906,20 +878,16 @@ struct Inner {
     /// reports the true counts from the last aggregation instead of a 0
     /// placeholder, keeping the Sources list in step with the loaded library.
     last_sources: Mutex<Vec<SourceStatus>>,
-    /// The per-source incremental scan caches, keyed by root path. A rescan reuses
-    /// each root's cache (re-reading only new/changed files) and refreshes it; the
-    /// app persists this map at exit and seeds it at startup
-    /// ([`seed_caches`](PlayerHandle::seed_caches)) so a launch is a warm diff, not
-    /// a cold full read. A configured-but-unscanned root (disabled / offline) keeps
-    /// its cache for when it returns; a de-configured root's cache is pruned.
-    caches: Mutex<HashMap<PathBuf, ScanCache>>,
-    /// The per-source baked `.soulidx` bytes, keyed by root path, the last build's
-    /// output per root. A scoped (watcher-triggered) rescan re-scans only the roots
-    /// whose files changed and reuses the cached bytes of the rest verbatim (each
-    /// root bakes independently, so the result is byte-identical to a full rescan).
-    /// Kept in lock-step with `caches`: refreshed for re-scanned roots, pruned for
-    /// de-configured ones.
-    source_bytes: Mutex<HashMap<PathBuf, IndexBlob>>,
+    /// The sanctioned catalog-write owner ([`soul_audio_library::LibraryStore`]): the
+    /// host delegates its whole write lifecycle to it (rescan, purge, relink). The
+    /// store owns each configured source's incremental [`ScanCache`] (identity +
+    /// metadata, carried across rescans) and the last `.soulidx` bytes baked for it,
+    /// and rebuilds the published snapshot from whichever sources are currently
+    /// published. Seeded at startup ([`seed_caches`](PlayerHandle::seed_caches)) so a
+    /// launch is a warm diff, not a cold full read; a configured-but-unscanned root
+    /// (disabled / offline) keeps its cache for when it returns, a de-configured
+    /// root's is pruned. Held behind a `Mutex` so a scan and a relink never race.
+    store: Mutex<LibraryStore>,
     /// Remote sources added via [`add_remote_source`](PlayerHandle::add_remote_source),
     /// each authenticated server alongside its last-fetched per-root index
     /// blobs, the v0 remote state: not threaded through `folders` /
@@ -1191,8 +1159,7 @@ impl PlayerHandle {
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
                 last_sources: Mutex::new(Vec::new()),
-                caches: Mutex::new(HashMap::new()),
-                source_bytes: Mutex::new(HashMap::new()),
+                store: Mutex::new(LibraryStore::new()),
                 remotes: Mutex::new(Vec::new()),
                 remote_enabled: Mutex::new(HashMap::new()),
                 remote_library: Mutex::new(None),
@@ -1363,58 +1330,16 @@ impl PlayerHandle {
         affected: Option<&std::collections::HashSet<PathBuf>>,
     ) -> anyhow::Result<ScanReport> {
         use std::collections::HashSet;
+        // The enabled + reachable subset of the configured set, in configured order:
+        // what the store actually re-reads (it decides scoped-vs-full reuse itself).
         let to_scan: Vec<PathBuf> = cfg
             .iter()
             .filter(|f| f.enabled && f.path.is_dir())
             .map(|f| f.path.clone())
             .collect();
-        // Which of `to_scan` do we actually re-read? All of them for a full rescan;
-        // for a scoped one, only the affected roots plus any that have no cached bytes
-        // to reuse. The rest are rebuilt from their cached baked bytes.
-        let rescan_mask: Vec<bool> = {
-            let bytes = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            to_scan
-                .iter()
-                .map(|r| match affected {
-                    None => true,
-                    Some(set) => set.contains(r) || !bytes.contains_key(r),
-                })
-                .collect()
-        };
-        let rescan_roots: Vec<PathBuf> = to_scan
-            .iter()
-            .zip(&rescan_mask)
-            .filter(|(_, m)| **m)
-            .map(|(r, _)| r.clone())
-            .collect();
-        // Warm priors for the roots we scan: each root's cached scan state, so only
-        // new/changed files are re-read. A root with no in-memory cache (a re-added
-        // source whose cache was pruned) falls back to its durable prior through the
-        // persister, which restores a retired identity, so it resumes with the same
-        // uids instead of cold-scanning into a fresh namespace. An empty cache is a
-        // genuine cold scan.
-        let in_memory: Vec<Option<ScanCache>> = {
-            let caches = self.inner.caches.lock().expect("caches mutex");
-            rescan_roots
-                .iter()
-                .map(|r| caches.get(r).cloned())
-                .collect()
-        };
-        let persister = self
-            .inner
-            .persister
-            .lock()
-            .expect("persister mutex")
-            .clone();
-        let priors: Vec<ScanCache> = rescan_roots
-            .iter()
-            .zip(in_memory)
-            .map(|(r, cached)| {
-                cached
-                    .or_else(|| persister.load_prior(r))
-                    .unwrap_or_default()
-            })
-            .collect();
+        // The FULL configured set (disabled / offline roots included): the store keeps
+        // a configured-but-unscanned root's cache warm and retires only the rest.
+        let configured: HashSet<PathBuf> = cfg.iter().map(|f| f.path.clone()).collect();
         // Resolve the extraction parallelism for the current indexing mode. Copy the
         // mode out of the lock first: the initial sample can sleep ~200 ms and we
         // don't want to block a concurrent mode change.
@@ -1432,205 +1357,122 @@ impl PlayerHandle {
         let sampler = matches!(mode, IndexingMode::Automatic)
             .then(|| LoadSampler::spawn(Arc::clone(&target), ceiling));
         // Snapshot the live loudness map so the bake stamps any known per-track loudness
-        // into the `.soulidx` (DAP + rebake-persistent column); fresh sweep results fill in
-        // afterwards via the live map on the next rebake.
+        // into the `.soulidx` (DAP + rebake-persistent column); fresh sweep results fill
+        // in afterwards via the live map on the next rebake. The store takes the catalog's
+        // on-disk `LoudnessRec`, so convert the host's `TrackLoudness` map into it.
         let loud_snapshot = self
             .inner
             .loudness_map
             .lock()
             .expect("loudness map mutex")
             .clone();
-        let build = Library::scan_many_incremental(
-            &rescan_roots,
-            &priors,
-            ceiling,
-            &target,
-            &mut |p| self.broadcast_scan_progress(Some(p)),
-            &loud_snapshot,
-        );
+        let loud: HashMap<u64, soul_audio_catalog::LoudnessRec> = loud_snapshot
+            .iter()
+            .map(|(k, v)| (*k, (*v).into()))
+            .collect();
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        // The scan is stale if the configured set changed since `cfg` was snapshotted:
+        // the store checks this right before it mutates and discards the scan if so (a
+        // source was added / removed / toggled since, triggering its OWN authoritative
+        // rescan; committing this one could resurrect a just-removed source).
+        let still_current = || *self.inner.folders.lock().expect("folders mutex") == cfg;
+        // Delegate the whole unit of work to the store: the scoped-vs-full reuse
+        // decision, scan + bake, persist-identity-before-publish (holding a
+        // persist-failed root to its prior bytes), retire de-configured roots, and the
+        // one snapshot rebuild. The progress ticks fan out live on the scanning thread.
+        let outcome = {
+            let mut store = self.inner.store.lock().expect("store mutex");
+            store.rescan(
+                &to_scan,
+                &configured,
+                affected,
+                &loud,
+                ceiling,
+                &target,
+                &mut |p| self.broadcast_scan_progress(Some(p)),
+                &still_current,
+                &*persister,
+            )
+        };
         // Terminal tick: the scan is over (whether it succeeded or errored), so retire
         // any progress indicator. Emitted on this same ordered stream *after* every
         // `Some` tick, so the UI's show→hide can't be left stuck.
         self.broadcast_scan_progress(None);
-        let IncrementalBuild {
-            // The scan's aggregate library and its flat `caches`/`bytes` are rederived
-            // below from the per-root `RootScan`s, so only roots whose identity was
-            // durably persisted (persist before publish) reach the published library.
-            library: _,
-            caches: _,
-            removed: _,
-            skipped,
-            bytes: _,
-            roots: root_scans,
-        } = build?;
         drop(sampler); // stop the sampler as soon as the scan is done
-
-        // If the configured folder set changed WHILE this scan ran, this result is
-        // stale: a source was added / removed / toggled since `cfg` was snapshotted,
-        // and that change triggered its OWN fresh rescan which owns the authoritative
-        // commit. Bail before persisting or publishing anything, committing this stale
-        // scan would clobber that and could resurrect a just-removed source, and
-        // persisting its identity here would be wasted work the authoritative rescan
-        // redoes. (The common case, no concurrent config change, falls straight
-        // through.)
-        if *self.inner.folders.lock().expect("folders mutex") != cfg {
+        let RescanOutcome {
+            snapshot,
+            committed,
+            not_saved,
+            // The store surfaces removals as `removed`; the host does not emit a
+            // per-removal event (the missing/moved deltas on `committed` cover it).
+            removed: _removed,
+            skipped,
+            truncate_marks,
+            metadata,
+            stale,
+        } = outcome?;
+        // Stale: the store detected a concurrent config change and committed nothing
+        // (the authoritative rescan owns the publish), so discard this result. It
+        // neither renumbered the published library nor has committed deltas to report.
+        if stale {
             return Ok(ScanReport {
                 update: WatchUpdate {
                     views: self.views(),
                     sources: self.sources(),
-                    // This stale scan is discarded (the authoritative rescan owns the
-                    // commit), so it neither renumbered the published library nor has
-                    // committed deltas to report.
                     remap: None,
                 },
                 scan_events: Vec::new(),
                 skipped,
             });
         }
-
-        // Persist each rescanned root's identity DURABLY before its bake is published
-        // (persist before publish): a bake carries freshly minted uids, so publishing
-        // them before the identity that owns them is on disk would let a crash reuse
-        // them on the next scan. On `Ok`, the root publishes its fresh bytes + cache
-        // and its move journal is truncated (below, once the library is live). On
-        // `Err`, the root keeps its previously published bytes + cache (or publishes
-        // empty if it had none), its journal is left intact for the next scan, and a
-        // [`Event::LibraryStateNotSaved`] warns the UI. `committed_*` are parallel to
-        // `rescan_roots`, exactly what the assembly below expects per re-scanned root.
-        let prior_bytes = self
-            .inner
-            .source_bytes
-            .lock()
-            .expect("source_bytes mutex")
-            .clone();
-        let prior_caches = self.inner.caches.lock().expect("caches mutex").clone();
-        let mut committed_bytes: Vec<IndexBlob> = Vec::with_capacity(root_scans.len());
-        let mut committed_caches: Vec<ScanCache> = Vec::with_capacity(root_scans.len());
-        let mut truncate_marks: Vec<(PathBuf, journal::Mark)> = Vec::new();
-        let mut metadata_to_persist: Vec<(PathBuf, Metadata)> = Vec::new();
-        // The missing / moved / relinked deltas to surface, per committed root only:
-        // a held-back (persist-failed) root publishes its prior bytes, so reporting its
-        // scan's deltas would describe a change the live library doesn't carry.
+        // Surface each committed root's reconciliation. Only committed (durably
+        // persisted, published) roots are reported: a held-back root publishes its
+        // prior bytes, so re-attaching or reporting deltas against a library it does
+        // not carry would be premature. An identity reset re-attaches user data by
+        // path; the missing / moved / relinked deltas become the after-the-fact notices.
         let mut scan_events: Vec<RootScanEvents> = Vec::new();
-        for rs in root_scans {
-            // Detect an identity reset BEFORE persisting (which rewrites the
-            // persister's record to the fresh uid): the root is still on record
-            // with a DIFFERENT `source_uid`, so its durable identity was lost /
-            // corrupt / quarantined and the scan minted a new namespace. Every
-            // stored ref under the old uid is now stale; the app re-attaches user
-            // data by path on the [`Event::LibraryIdentityRebuilt`] below. A
-            // never-seen root (first scan) records `None`, so it is not a reset.
-            let identity_reset = persister
-                .recorded_source_uid(&rs.root)
-                .is_some_and(|recorded| recorded != rs.source_uid);
-            match persister.persist_identity(&rs.root, rs.cache.identity()) {
-                Ok(()) => {
-                    // Only a committed (durably persisted, published) root signals a
-                    // rebuild: a held-back root keeps its prior bytes, so re-attaching
-                    // against a library it does not carry would be premature. Fired
-                    // here, after the new uid is on disk and before the library goes
-                    // live; the persister now records the new uid, so the next scan
-                    // matches and this fires exactly once per reset.
-                    if identity_reset {
-                        tracing::warn!(
-                            root = ?rs.root,
-                            source_uid = rs.source_uid,
-                            "library identity was rebuilt (a fresh namespace was minted); \
-                             re-attaching playlists and covers by file path"
-                        );
-                        self.emit(Event::LibraryIdentityRebuilt {
-                            root: rs.root.clone(),
-                        });
-                    }
-                    if !rs.journal_mark.is_empty() {
-                        truncate_marks.push((rs.root.clone(), rs.journal_mark));
-                    }
-                    if !rs.ghosts.is_empty() || !rs.moves.is_empty() || !rs.relinked.is_empty() {
-                        scan_events.push(RootScanEvents {
-                            root: rs.root.clone(),
-                            missing: rs.ghosts.len(),
-                            moved: rs.moves.len(),
-                            relinked: rs.relinked.len(),
-                        });
-                    }
-                    metadata_to_persist.push((rs.root.clone(), rs.cache.metadata().clone()));
-                    committed_caches.push(rs.cache);
-                    committed_bytes.push(rs.bytes);
-                }
-                Err(e) => {
-                    tracing::error!(
-                        root = ?rs.root,
-                        error = %e,
-                        "scan state not persisted; holding the last saved state for this root"
-                    );
-                    self.emit(Event::LibraryStateNotSaved {
-                        root: rs.root.clone(),
-                        error: e.to_string(),
-                    });
-                    committed_bytes.push(
-                        prior_bytes
-                            .get(&rs.root)
-                            .cloned()
-                            .unwrap_or_else(empty_index_blob),
-                    );
-                    committed_caches.push(prior_caches.get(&rs.root).cloned().unwrap_or_default());
-                }
+        for c in &committed {
+            if c.identity_reset {
+                tracing::warn!(
+                    root = ?c.root,
+                    source_uid = c.source_uid,
+                    "library identity was rebuilt (a fresh namespace was minted); \
+                     re-attaching playlists and covers by file path"
+                );
+                self.emit(Event::LibraryIdentityRebuilt {
+                    root: c.root.clone(),
+                });
+            }
+            if c.missing != 0 || c.moved != 0 || c.relinked != 0 {
+                scan_events.push(RootScanEvents {
+                    root: c.root.clone(),
+                    missing: c.missing,
+                    moved: c.moved,
+                    relinked: c.relinked,
+                });
             }
         }
-
-        // Assemble the final library + the per-root bytes to cache from the committed
-        // bytes. A full rescan uses them directly (parallel to `to_scan`); a scoped one
-        // interleaves them with the cached bytes of the roots it reused, in `to_scan`
-        // order, and rebuilds the aggregate from them.
-        let (library, store_bytes): (Library, Vec<(PathBuf, IndexBlob)>) = if affected.is_none() {
-            let store = to_scan
-                .iter()
-                .cloned()
-                .zip(committed_bytes.iter().cloned())
-                .collect();
-            (Library::from_source_bytes(&to_scan, committed_bytes), store)
-        } else {
-            let cached = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            let (roots, merged, store) =
-                merge_scoped_bytes(&to_scan, &rescan_mask, committed_bytes, &cached);
-            drop(cached);
-            (Library::from_source_bytes(&roots, merged), store)
-        };
-
-        let configured: HashSet<&PathBuf> = cfg.iter().map(|f| &f.path).collect();
-        // Refresh the re-scanned roots' caches; keep configured-but-unscanned roots
-        // warm (a disabled / offline source re-aggregates when it returns); retire the
-        // durable identity of roots no longer configured (moved aside, never deleted,
-        // so a re-add keeps its uids) and prune their in-memory cache.
-        let retired: Vec<PathBuf> = {
-            let mut caches = self.inner.caches.lock().expect("caches mutex");
-            for (root, cache) in rescan_roots.iter().zip(committed_caches) {
-                caches.insert(root.clone(), cache);
-            }
-            let gone: Vec<PathBuf> = caches
-                .keys()
-                .filter(|p| !configured.contains(*p))
-                .cloned()
-                .collect();
-            caches.retain(|p, _| configured.contains(p));
-            gone
-        };
-        // Retire each de-configured root's durable identity (moved aside, never
-        // deleted, so a re-add keeps its uids) and drop its disposable metadata,
-        // outside the caches lock (it is file I/O).
-        for root in &retired {
-            persister.retire(root);
+        // A root whose identity could not be persisted held its last saved state;
+        // warn the UI so it can show the library is not durable for that root.
+        for (root, err) in &not_saved {
+            tracing::error!(
+                root = ?root,
+                error = %err,
+                "scan state not persisted; holding the last saved state for this root"
+            );
+            self.emit(Event::LibraryStateNotSaved {
+                root: root.clone(),
+                error: err.clone(),
+            });
         }
-        // Same bookkeeping for the baked-bytes cache (refresh re-scanned, prune gone).
-        {
-            let mut bytes = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            for (root, b) in store_bytes {
-                bytes.insert(root, b);
-            }
-            bytes.retain(|p, _| configured.contains(p));
-        }
-        let lib = Arc::new(library);
-        let counts = lib.source_counts(); // (root, n) for the scanned roots only
+        // Publish the store's fresh snapshot (wrap the core snapshot in the app shell).
+        let lib = Arc::new(Library::from_core(snapshot));
+        let counts = lib.source_counts(); // (root, n) for the published roots only
         self.set_library(lib);
         // This committed rescan already reconciled every root it covered, so a
         // `hold_rescans` guard need not re-scan them on drop: clear its dirty set
@@ -1649,7 +1491,7 @@ impl PlayerHandle {
         // the move-journal lines this scan consumed (off the UI thread, with a short
         // retry) and to flush the disposable metadata half (coalesced).
         Self::truncate_journals(truncate_marks);
-        self.persist_metadata_coalesced(metadata_to_persist);
+        self.persist_metadata_coalesced(metadata);
         // Status for the FULL configured set, disabled / unavailable sources are
         // listed too, with 0 tracks, so the caller can render and re-enable them.
         let local_sources: Vec<SourceStatus> = cfg
@@ -1811,7 +1653,12 @@ impl PlayerHandle {
     /// durable (written before every publish); this only saves a re-read next
     /// launch, so the app calls it once on exit.
     pub fn flush_scan_state(&self) {
-        let caches = self.inner.caches.lock().expect("caches mutex").clone();
+        let caches = self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .caches_snapshot();
         let persister = self
             .inner
             .persister
@@ -1888,7 +1735,11 @@ impl PlayerHandle {
     /// stored version against [`SCAN_CACHE_VERSION`]) before seeding. Replaces any
     /// current cache map.
     pub fn seed_caches(&self, caches: HashMap<PathBuf, ScanCache>) {
-        *self.inner.caches.lock().expect("caches mutex") = caches;
+        self.inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .seed_caches(caches);
     }
 
     /// The current per-source scan caches, keyed by root path, persist this (with
@@ -1897,7 +1748,11 @@ impl PlayerHandle {
     /// root that has been scanned; de-configured roots are already pruned.
     #[must_use]
     pub fn caches_snapshot(&self) -> HashMap<PathBuf, ScanCache> {
-        self.inner.caches.lock().expect("caches mutex").clone()
+        self.inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .caches_snapshot()
     }
 
     /// Set the library-scan [`IndexingMode`] (the "indexing speed" the user picks in
@@ -3127,40 +2982,28 @@ impl PlayerHandle {
     /// [`RelinkFailure::NotSaved`] when the shrunken identity cannot be persisted
     /// (the purge is rolled back; the on-disk state is unchanged).
     pub fn purge_ghosts(&self, root: &Path, uids: &[u32]) -> Result<usize, RelinkFailure> {
-        if uids.is_empty() {
-            return Ok(0);
-        }
-        let (purged, identity, rollback) = {
-            let mut caches = self.inner.caches.lock().expect("caches mutex");
-            let Some(cache) = caches.get_mut(root) else {
-                return Ok(0);
-            };
-            let rollback = cache.clone();
-            let purged = soul_player_backend::purge_ghosts(cache, uids);
-            if purged == 0 {
-                return Ok(0);
-            }
-            (purged, cache.identity().clone(), rollback)
-        };
-        // Persist the shrunken identity before the purge is considered done. On
-        // failure, restore the pre-purge cache so the forgotten ghosts come back
-        // (in memory and on disk alike) and report it, rather than let a confirmed
-        // Forget quietly undo itself on the next scan.
+        // The store owns the forget: it mutates the retained cache, persists the
+        // shrunken identity, and rolls back (cache unchanged) on a persist failure.
         let persister = self
             .inner
             .persister
             .lock()
             .expect("persister mutex")
             .clone();
-        if let Err(e) = persister.persist_identity(root, &identity) {
-            self.inner
-                .caches
-                .lock()
-                .expect("caches mutex")
-                .insert(root.to_path_buf(), rollback);
-            return Err(RelinkFailure::NotSaved(e.to_string()));
+        match self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .purge_ghosts(root, uids, &*persister)
+        {
+            Ok(n) => Ok(n),
+            // Host contract: forgetting from a root the store does not know is a no-op,
+            // not an error (the list the head holds can name a de-configured root).
+            Err(StoreWriteError::UnknownRoot(_)) => Ok(0),
+            Err(StoreWriteError::NotSaved(e)) => Err(RelinkFailure::NotSaved(e)),
+            Err(other) => Err(map_store_err(other)),
         }
-        Ok(purged)
     }
 
     /// Every vanished track across all scanned sources, as [`GhostView`]s (the
@@ -3171,23 +3014,24 @@ impl PlayerHandle {
     /// no source has a ghost.
     #[must_use]
     pub fn ghosts(&self) -> Vec<GhostView> {
-        let caches = self.inner.caches.lock().expect("caches mutex");
-        let mut out: Vec<GhostView> = caches
-            .iter()
-            .flat_map(|(root, cache)| {
-                let source_uid = cache.source_uid();
-                cache.ghosts().iter().map(move |g| GhostView {
-                    root: root.clone(),
-                    source_uid,
-                    uid: g.uid,
-                    album_uid: g.album_uid,
-                    title: g.title.clone(),
-                    artist: g.artist.clone(),
-                    album: g.album.clone(),
-                    last_path: g.path.clone(),
-                    missing_since_s: g.missing_since_s,
-                    reason: g.reason,
-                })
+        let mut out: Vec<GhostView> = self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .ghosts()
+            .into_iter()
+            .map(|g| GhostView {
+                root: g.root,
+                source_uid: g.source_uid,
+                uid: g.ghost.uid,
+                album_uid: g.ghost.album_uid,
+                title: g.ghost.title,
+                artist: g.ghost.artist,
+                album: g.ghost.album,
+                last_path: g.ghost.path,
+                missing_since_s: g.ghost.missing_since_s,
+                reason: g.ghost.reason,
             })
             .collect();
         out.sort_by(|a, b| a.root.cmp(&b.root).then(a.uid.cmp(&b.uid)));
@@ -3221,82 +3065,57 @@ impl PlayerHandle {
         if !path_is_under(path, root) {
             return Err(RelinkFailure::OutsideRoot(path.to_path_buf()));
         }
-        // The root must be a scanned source with a cache to relink within.
-        let already_live = {
-            let caches = self.inner.caches.lock().expect("caches mutex");
-            let Some(cache) = caches.get(root) else {
-                return Err(RelinkFailure::UnknownRoot(root.to_path_buf()));
-            };
-            cache.uid_of(path).is_some()
-        };
-        // A file the cache has not seen yet (never scanned) is scanned in once so
-        // core can relink against a live track; a file already present re-reads
-        // nothing. This intermediate publish is superseded by the rebake below.
-        if !already_live && path.is_file() {
-            let mut one = std::collections::HashSet::new();
-            one.insert(root.to_path_buf());
-            self.rescan_scoped(&one)
-                .map_err(|_| RelinkFailure::UnknownPath(path.to_path_buf()))?;
-        }
-        // Apply the relink in memory, keeping a clone to roll back to if the
-        // identity cannot be persisted. Core leaves the cache unchanged on its own
-        // errors (unknown ghost / path / uid in use), so those return directly.
-        let (outcome, identity, rollback) = {
-            let mut caches = self.inner.caches.lock().expect("caches mutex");
-            let Some(cache) = caches.get_mut(root) else {
-                return Err(RelinkFailure::UnknownRoot(root.to_path_buf()));
-            };
-            let rollback = cache.clone();
-            let displaced = relink(cache, uid, path)?;
-            (
-                RelinkOutcome { uid, displaced },
-                cache.identity().clone(),
-                rollback,
-            )
-        };
-        // Persist the edited identity DURABLY before publishing a bake that carries
-        // it (persist before publish). On failure, restore the pre-relink cache so
-        // memory matches disk, and report it rather than hand out an unsaved relink.
         let persister = self
             .inner
             .persister
             .lock()
             .expect("persister mutex")
             .clone();
-        if let Err(e) = persister.persist_identity(root, &identity) {
+        // The store owns the cache edit + persist-before-publish + rebake: it mutates
+        // the retained cache, persists the edited identity (rolling back on failure),
+        // rebakes just this source, and rebuilds the published snapshot.
+        let do_relink = |p: &Arc<dyn ScanStatePersister>| {
             self.inner
-                .caches
+                .store
                 .lock()
-                .expect("caches mutex")
-                .insert(root.to_path_buf(), rollback);
-            return Err(RelinkFailure::NotSaved(e.to_string()));
-        }
-        // Rebake this root from its edited cache (the identity is already durable,
-        // so the scan's own persist is a no-op) and publish, so the relinked file is
-        // live under the ghost's uid. No tags are re-read: nothing on disk changed.
-        let mut one = std::collections::HashSet::new();
-        one.insert(root.to_path_buf());
-        if let Ok(report) = self.rescan_scoped(&one) {
-            self.broadcast_watch(report.update);
-        }
-        // Confirm the republish actually took. A scan error OR a persist-held-back
-        // root (`rescan_scoped` returns `Ok` even then) would leave the open library
-        // on the pre-relink bake, so the file would not resolve to the ghost's uid.
-        // The relink is already durable, so this is `NotPublished` (the next rescan
-        // publishes it), not a lost edit; the head tells the user a rescan is
-        // needed rather than claim the track is playable now.
-        if self.persistent_ref_of_path(path).map(|r| r.uid) == Some(uid) {
-            Ok(outcome)
-        } else {
-            tracing::warn!(
-                ?root,
-                uid,
-                "relink persisted but the library could not be republished; a rescan will publish it"
-            );
-            Err(RelinkFailure::NotPublished(
-                "the library could not be republished".to_string(),
-            ))
-        }
+                .expect("store mutex")
+                .relink(root, uid, path, &**p)
+        };
+        let out = match do_relink(&persister) {
+            Ok(o) => o,
+            Err(StoreWriteError::UnknownRoot(_)) => {
+                return Err(RelinkFailure::UnknownRoot(root.to_path_buf()));
+            }
+            // A file the store has not seen yet (never scanned) is scanned in once so
+            // there is a live track to relink against, then retried; a file already
+            // present took the `Ok` arm above and never reaches here.
+            Err(StoreWriteError::UnknownPath(_)) if path.is_file() => {
+                let mut one = std::collections::HashSet::new();
+                one.insert(root.to_path_buf());
+                self.rescan_scoped(&one)
+                    .map_err(|_| RelinkFailure::UnknownPath(path.to_path_buf()))?;
+                do_relink(&persister).map_err(map_store_err)?
+            }
+            Err(e) => return Err(map_store_err(e)),
+        };
+        // Publish the store's rebuilt snapshot (the relinked file is now live under
+        // the ghost's uid) and broadcast the refresh so the UI reflects it.
+        let lib = Arc::new(Library::from_core(out.snapshot.clone()));
+        self.set_library(lib);
+        self.broadcast_watch(WatchUpdate {
+            views: self.views(),
+            sources: self.sources(),
+            remap: self
+                .inner
+                .last_remap
+                .lock()
+                .expect("last_remap mutex")
+                .clone(),
+        });
+        Ok(RelinkOutcome {
+            uid: out.uid,
+            displaced: out.displaced,
+        })
     }
 
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
@@ -3617,19 +3436,26 @@ impl PlayerHandle {
     /// [`reconnect_remote_source`](Self::reconnect_remote_source).
     fn rebuild_remote_library(&self) {
         let folders = self.inner.folders.lock().expect("folders mutex").clone();
-        let bytes = self.inner.source_bytes.lock().expect("source_bytes mutex");
-        // Configured-source order (not the `HashMap`'s arbitrary one) so the
-        // aggregate's local source indices are stable and match what a plain
-        // rescan would have produced.
+        // The store's current per-root baked bytes, keyed for a configured-order lookup.
+        let have: HashMap<PathBuf, IndexBlob> = self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .source_bytes()
+            .into_iter()
+            .collect();
+        // Configured-source order (not the map's arbitrary one) so the aggregate's
+        // local source indices are stable and match what a plain rescan would have
+        // produced.
         let local: Vec<(PathBuf, IndexBlob)> = folders
             .iter()
             // Same gate as a plain rescan (enabled + reachable), so the aggregate's
             // local sources match what a rescan would produce, a disabled/offline
             // folder with stale cached bytes must not leak back in.
             .filter(|f| f.enabled && f.path.is_dir())
-            .filter_map(|f| bytes.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
+            .filter_map(|f| have.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
             .collect();
-        drop(bytes);
 
         let remotes = self.inner.remotes.lock().expect("remotes mutex").clone();
         // A disabled remote stays retained (so it keeps listing in `sources()`,
@@ -3920,40 +3746,6 @@ mod tests {
             2,
             "the good subscriber fired on both fan-outs: the panic was isolated and the \
              lock was never poisoned"
-        );
-    }
-
-    #[test]
-    fn merge_scoped_bytes_omits_a_reused_root_whose_cache_raced_away() {
-        let to_scan = vec![
-            PathBuf::from("/a"),
-            PathBuf::from("/b"),
-            PathBuf::from("/c"),
-        ];
-        // /a was re-scanned; /b and /c are "reused" (mask false).
-        let rescan_mask = vec![true, false, false];
-        let ib = |b: &[u8]| -> IndexBlob { b.into() };
-        let fresh = vec![ib(b"A")];
-        let mut cached: HashMap<PathBuf, IndexBlob> = HashMap::new();
-        cached.insert(PathBuf::from("/b"), ib(b"B"));
-        // /c's cached bytes are MISSING: a concurrent rescan pruned them after this rescan's
-        // reuse set was computed. The old code `.expect`'d here and panicked the scan thread.
-        let (roots, merged, store) = merge_scoped_bytes(&to_scan, &rescan_mask, fresh, &cached);
-        assert_eq!(
-            roots,
-            vec![PathBuf::from("/a"), PathBuf::from("/b")],
-            "the raced-away /c is omitted, not panicked on"
-        );
-        assert_eq!(merged, vec![ib(b"A"), ib(b"B")]);
-        assert_eq!(
-            roots.len(),
-            merged.len(),
-            "roots and bytes stay aligned 1:1 for from_source_bytes"
-        );
-        assert_eq!(
-            store,
-            vec![(PathBuf::from("/a"), ib(b"A"))],
-            "only the freshly re-scanned root is persisted"
         );
     }
 
@@ -6608,27 +6400,6 @@ mod tests {
         fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
     }
 
-    /// A [`ScanStatePersister`] that fails from the `fail_from`-th call onward
-    /// (counting every `persist_identity`), so a test can let setup scans and one
-    /// specific later write succeed and fail the very next one. Unlike the real
-    /// `FileScanState` it does not skip an unchanged write, so the relink rebake's
-    /// re-persist is a real, countable call.
-    struct CountingPersister {
-        calls: Arc<AtomicUsize>,
-        fail_from: Arc<AtomicUsize>,
-    }
-    impl ScanStatePersister for CountingPersister {
-        fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
-            let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            if n >= self.fail_from.load(Ordering::SeqCst) {
-                Err(std::io::Error::other("disk full (test)"))
-            } else {
-                Ok(())
-            }
-        }
-        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
-    }
-
     #[test]
     fn ghosts_lists_vanished_tracks_with_their_root_and_snapshot() {
         let dir = tempfile::Builder::new()
@@ -6891,57 +6662,6 @@ mod tests {
         assert!(
             h.ghosts().iter().any(|g| g.uid == gone_uid),
             "the ghost is restored (cache rolled back) after a failed save, not silently forgotten"
-        );
-    }
-
-    #[test]
-    fn relink_ghost_reports_not_published_when_the_rebake_cannot_persist() {
-        let dir = tempfile::Builder::new()
-            .prefix("relink_notpub")
-            .tempdir()
-            .unwrap();
-        let root = dir.path().to_path_buf();
-        // Succeeds for every setup scan and the relink's own (explicit) persist, then
-        // fails from the next call on, so the rebake's re-persist holds the root back
-        // (the library is never republished with the relink).
-        let calls = Arc::new(AtomicUsize::new(0));
-        let fail_from = Arc::new(AtomicUsize::new(usize::MAX));
-        let h = PlayerHandle::offline().with_persister(Arc::new(CountingPersister {
-            calls: Arc::clone(&calls),
-            fail_from: Arc::clone(&fail_from),
-        }));
-        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
-        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
-        h.set_sources(&[(root.clone(), true)]).unwrap();
-        let gone_uid = h
-            .persistent_ref_of_path(&root.join("gone.wav"))
-            .expect("gone uid")
-            .uid;
-        std::fs::remove_file(root.join("gone.wav")).unwrap();
-        std::fs::write(root.join("found.wav"), wav(32_000, 70_000)).unwrap();
-        h.set_sources(&[(root.clone(), true)]).unwrap();
-        let found_fresh = h
-            .persistent_ref_of_path(&root.join("found.wav"))
-            .expect("found uid");
-
-        // Let the explicit relink persist (the NEXT call) succeed, but fail the
-        // rebake's re-persist (the one after it).
-        let next = calls.load(Ordering::SeqCst);
-        fail_from.store(next + 1, Ordering::SeqCst);
-        let err = h
-            .relink_ghost(&root, gone_uid, &root.join("found.wav"))
-            .expect_err("a rebake that cannot republish is reported");
-        assert!(
-            matches!(err, RelinkFailure::NotPublished(_)),
-            "a failed republish maps to NotPublished, got {err:?}"
-        );
-        // The open library still shows the pre-relink identity (not republished).
-        assert_eq!(
-            h.persistent_ref_of_path(&root.join("found.wav"))
-                .expect("found.wav still live")
-                .uid,
-            found_fresh.uid,
-            "the library was not republished, so the file keeps its old uid"
         );
     }
 

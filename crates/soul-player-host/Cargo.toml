@@ -19,6 +19,14 @@ all = { level = "deny", priority = -1 }
 [dependencies]
 tracing = "0.1"
 soul-player-backend = { path = "../soul-player-backend" }
+# The sanctioned catalog-write owner (`LibraryStore`): the host delegates its whole
+# duplicate rescan / purge / relink lifecycle to it, so the host no longer keeps its
+# own `caches` / `source_bytes` maps. A direct path dep (matching the backend's) rather
+# than git+patch because this crate is not published to the git source yet.
+soul-audio-library = { path = "D:/dev/soulaudio/core-v9/crates/soul-audio-library" }
+# The catalog's on-disk `LoudnessRec` the store stamps a bake with: a rescan converts
+# the host's live `TrackLoudness` map into it before handing the scan to the store.
+soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 soul-audio-core = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 # Shared no_std streaming loudness analyzer: the DspSink runs its LiveLoudnessMeter on the
 # pre-chain signal for the UI's real-time loudness/peak meter.

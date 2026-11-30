@@ -1390,8 +1390,8 @@ fn theme_card(id: &str, name: String, preview: El, active: bool, p: &Palette) ->
         .on_press(move |s: &mut State| set_active_theme(s, id.clone()))
 }
 
-/// A small text-chip button that mutates state (the card actions below are not
-/// `Tx`-based, unlike import/export which open a file dialog).
+/// A small text-chip button that mutates state (used for the delete confirm,
+/// where words are clearer than an icon).
 fn theme_chip(key: String, label: String, p: &Palette, on: impl Fn(&mut State) + 'static) -> El {
     text(label)
         .font(type_::LABEL)
@@ -1405,6 +1405,94 @@ fn theme_chip(key: String, label: String, p: &Palette, on: impl Fn(&mut State) +
         .fill(p.muted)
         .color(p.text_secondary)
         .on_press(move |st: &mut State| on(st))
+}
+
+/// An icon + label button that opens a file dialog (New, Import).
+fn theme_icon_btn_tx(
+    key: String,
+    glyph: &'static Icon,
+    label: String,
+    p: &Palette,
+    on: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .center_y()
+        .gap(space::XS)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(p.muted)
+        .child(icon(glyph, 16.0).color(p.text_secondary))
+        .child(text(label).font(type_::LABEL).color(p.text_secondary))
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| on(s, tx))
+}
+
+/// An icon-only chip button that mutates state (Edit, Delete). The accessible
+/// name comes from `a11y` since there is no visible text.
+fn theme_icon_chip(
+    key: String,
+    glyph: &'static Icon,
+    a11y: String,
+    p: &Palette,
+    on: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .px(space::XS)
+        .py(space::XXS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(p.muted)
+        .child(icon(glyph, 15.0).color(p.text_secondary))
+        .on_press(move |st: &mut State| on(st))
+}
+
+/// An icon-only chip button that opens a file dialog (per-theme Export).
+fn theme_icon_chip_tx(
+    key: String,
+    glyph: &'static Icon,
+    a11y: String,
+    p: &Palette,
+    on: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .px(space::XS)
+        .py(space::XXS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(p.muted)
+        .child(icon(glyph, 15.0).color(p.text_secondary))
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| on(s, tx))
+}
+
+/// The localized label for colour token `i` (0..13, in `theme::TOKEN_NAMES` order).
+fn token_label(i: usize) -> String {
+    match i {
+        0 => t!("settings.themeTokenBg"),
+        1 => t!("settings.themeTokenFg"),
+        2 => t!("settings.themeTokenCard"),
+        3 => t!("settings.themeTokenPrimary"),
+        4 => t!("settings.themeTokenAccent"),
+        5 => t!("settings.themeTokenMuted"),
+        6 => t!("settings.themeTokenBorder"),
+        7 => t!("settings.themeTokenTextSecondary"),
+        8 => t!("settings.themeTokenOnline"),
+        9 => t!("settings.themeTokenWarning"),
+        10 => t!("settings.themeTokenDanger"),
+        11 => t!("settings.themeTokenFormatLossless"),
+        _ => t!("settings.themeTokenFormatDsd"),
+    }
+    .to_string()
 }
 
 /// A custom theme: the selectable card, with Export and Delete (or a delete
@@ -1438,8 +1526,9 @@ fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> 
             ))
     } else {
         let spec_for_export = spec.clone();
-        let export = chip_btn_tx(
+        let export = theme_icon_chip_tx(
             format!("theme-export-{}", spec.id),
+            &icons::DOWNLOAD,
             t!("settings.themeExport").to_string(),
             p,
             move |_s, tx| {
@@ -1465,15 +1554,17 @@ fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> 
         row()
             .gap(space::XXS)
             .flex_wrap()
-            .child(theme_chip(
+            .child(theme_icon_chip(
                 format!("theme-edit-{}", spec.id),
+                &icons::PENCIL,
                 t!("settings.themeEdit").to_string(),
                 p,
                 move |st| crate::open_theme_editor_edit(st, &edit_id),
             ))
             .child(export)
-            .child(theme_chip(
+            .child(theme_icon_chip(
                 format!("theme-delete-{}", spec.id),
+                &icons::TRASH,
                 t!("settings.themeDelete").to_string(),
                 p,
                 move |st| crate::ask_delete_theme(st, del_id.clone()),
@@ -1482,11 +1573,12 @@ fn custom_theme_card(spec: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> 
     col().gap(space::XXS).child(card).child(actions)
 }
 
-/// The theme-import button: opens a file picker, then validates and applies the
-/// chosen JSON theme (surfacing any error or warning in the banner below).
+/// The theme-import button (icon + label): opens a file picker, then validates
+/// and applies the chosen JSON theme.
 fn theme_import_button(p: &Palette) -> El {
-    chip_btn_tx(
+    theme_icon_btn_tx(
         "theme-import".into(),
+        &icons::UPLOAD,
         t!("settings.themeImport").to_string(),
         p,
         move |_s, tx| {
@@ -1548,6 +1640,7 @@ fn theme_grid(s: &State, p: &Palette, system_dark: bool) -> El {
         let name = match spec.id.as_str() {
             "day" => t!("settings.themeDay").to_string(),
             "night" => t!("settings.themeNight").to_string(),
+            "spruce" => t!("settings.themeSpruce").to_string(),
             _ => spec.name.clone(),
         };
         grid = grid.child(theme_card(
@@ -1561,13 +1654,14 @@ fn theme_grid(s: &State, p: &Palette, system_dark: bool) -> El {
     for spec in &s.custom_themes {
         grid = grid.child(custom_theme_card(spec, s, p));
     }
-    let new_button = chip_btn_tx(
+    let new_button = theme_icon_btn_tx(
         "theme-new".into(),
+        &icons::PLUS,
         t!("settings.themeNew").to_string(),
         p,
         move |s: &mut State, _tx| crate::open_theme_editor_new(s, system_dark),
     );
-    let mut out = col().gap(space::SM).child(grid).child(
+    let mut out = col().gap(space::MD).child(grid).child(
         row()
             .gap(space::SM)
             .flex_wrap()
@@ -1580,20 +1674,34 @@ fn theme_grid(s: &State, p: &Palette, system_dark: bool) -> El {
     out
 }
 
-/// One editable token row in the theme editor: name, swatch, and a hex value
-/// that opens an inline input on press.
+/// The Appearance tab's theme section, as its own card: a heading over the
+/// picker grid and the New / Import actions.
+fn theme_section_card(s: &State, p: &Palette, system_dark: bool) -> El {
+    card("theme", p)
+        .child(heading(
+            t!("settings.theme").to_string(),
+            t!("settings.themeChooseDesc").to_string(),
+            p,
+        ))
+        .child(theme_grid(s, p, system_dark))
+}
+
+/// One editable token row in the theme editor: localized label, swatch, and a
+/// hex value that opens an inline input on press. The element key keeps the raw
+/// token name (`theme-editor-color-bg`), stable across locales.
 fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Palette) -> El {
-    let name = crate::theme::TOKEN_NAMES[i];
+    let raw = crate::theme::TOKEN_NAMES[i];
+    let label = token_label(i);
     let hex = draft.colors.get(i);
     let valid = crate::theme::parse_hex6(hex).is_some();
     let sw_color = rune::color::hex(hex).unwrap_or(p.muted);
     let editing = s.theme_edit_token == Some(i);
     let value: El = if editing {
         text_input(&s.theme_edit_buf, type_::BODY.mono())
-            .key(format!("theme-editor-color-{name}"))
-            .label(name.to_string())
+            .key(format!("theme-editor-color-{raw}"))
+            .label(label.clone())
             .single_line()
-            .w(96.0)
+            .grow(1.0)
             .px(space::XS)
             .py(space::XXS)
             .radius(radius::SM)
@@ -1605,12 +1713,12 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
         text(hex.to_string())
             .font(type_::BODY.mono())
             .color(if valid { p.fg } else { p.danger })
-            .key(format!("theme-editor-color-{name}"))
-            .label(name.to_string())
+            .key(format!("theme-editor-color-{raw}"))
+            .label(label.clone())
             .role("button")
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .w(96.0)
+            .grow(1.0)
             .px(space::XS)
             .py(space::XXS)
             .radius(radius::SM)
@@ -1618,16 +1726,18 @@ fn theme_token_row(i: usize, draft: &crate::theme::ThemeSpec, s: &State, p: &Pal
             .on_press(move |st: &mut State| crate::theme_edit_token_start(st, i))
     };
     row()
+        .key(format!("theme-editor-row-{raw}"))
+        .w_full()
         .center_y()
         .gap(space::SM)
         .child(
-            text(name.to_string())
+            text(label)
                 .font(type_::LABEL)
                 .color(p.text_secondary)
-                .w(120.0),
+                .grow(1.0),
         )
         .child(swatch(sw_color, p.border))
-        .child(value)
+        .child(el().w(96.0).child(value))
 }
 
 /// A small live preview of the draft palette: a card with the theme name, a
@@ -1670,9 +1780,16 @@ fn theme_preview_block(name: &str, pal: &Palette) -> El {
         )
 }
 
-/// The theme editor modal: a name field, the 13 token rows, a dark toggle, a
-/// live preview, a validation summary, and Cancel / Save. `None` when closed.
-pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
+/// A small section label inside the editor (web-form convention).
+fn editor_section_label(text_s: String, p: &Palette) -> El {
+    text(text_s).font(type_::LABEL).color(p.text_secondary)
+}
+
+/// The theme editor modal: an Identity section (name + dark), a responsive grid
+/// of the 13 colour tokens, a live preview, a validation summary (including a
+/// duplicate-name error), and Cancel / Save. `None` when closed. Width follows
+/// the window so it stays usable on a narrow one.
+pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
     let ed = s.theme_editor.as_ref()?;
     let draft = crate::theme_editor_draft(s).unwrap_or_else(|| ed.draft.clone());
     let title = if ed.editing_existing.is_some() {
@@ -1681,9 +1798,14 @@ pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
         t!("settings.themeNew").to_string()
     };
 
-    // Left column: name, dark toggle, token rows.
-    let mut rows = col()
-        .gap(space::XS)
+    // Responsive: cap the dialog to the window width, so a narrow window still
+    // fits (the colour grid reflows from three columns down to one).
+    let vw = cx.layout_size("app-root").map(|wh| wh[0]).unwrap_or(1100.0);
+    let dialog_w = (vw - 96.0).clamp(300.0, 900.0);
+
+    // Identity: name + dark toggle.
+    let identity = col()
+        .gap(space::SM)
         .child(remote_field(
             "theme-editor-name",
             t!("settings.themeName").to_string(),
@@ -1698,11 +1820,26 @@ pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
             p,
             crate::theme_editor_toggle_dark,
         ));
-    for i in 0..crate::theme::TOKEN_NAMES.len() {
-        rows = rows.child(theme_token_row(i, &draft, s, p));
-    }
 
-    // Right column: live preview (only when every colour parses) + validation.
+    // Colours: a flex-wrapped grid of token rows (3 columns when wide, 1 narrow).
+    let mut grid = row().gap(space::SM).flex_wrap();
+    for i in 0..crate::theme::TOKEN_NAMES.len() {
+        grid = grid.child(
+            col()
+                .min_w(248.0)
+                .grow(1.0)
+                .child(theme_token_row(i, &draft, s, p)),
+        );
+    }
+    let colours = col()
+        .gap(space::SM)
+        .child(editor_section_label(
+            t!("settings.themeColors").to_string(),
+            p,
+        ))
+        .child(grid);
+
+    // Live preview (only when every colour parses) + validation messages.
     let preview = match draft.try_palette() {
         Some(pal) => theme_preview_block(&draft.name, &pal),
         None => text(t!("settings.themePreview").to_string())
@@ -1710,23 +1847,36 @@ pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
             .color(p.text_secondary),
     };
     let result = crate::theme::validate_spec(&draft);
-    let mut right = col().gap(space::SM).min_w(180.0).child(preview);
+    let collides = crate::theme_name_collides(s, &draft);
+    let has_error = collides || !result.errors.is_empty();
+    let mut messages = col().key("theme-editor-messages").gap(space::XXS);
+    if collides {
+        messages = messages.child(
+            text(t!("settings.themeDuplicateName", name => draft.name.clone()).to_string())
+                .key("theme-editor-dup-error")
+                .font(type_::CAPTION)
+                .color(p.danger)
+                .wrap(),
+        );
+    }
     for e in &result.errors {
-        right = right.child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap());
+        messages = messages.child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap());
     }
     for w in &result.warnings {
-        right = right.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
+        messages = messages.child(text(w.clone()).font(type_::CAPTION).color(p.warning).wrap());
     }
 
-    let body = row()
+    let scroll_body = col()
         .gap(space::LG)
-        .flex_wrap()
-        .child(rows.grow(1.0))
-        .child(right);
+        .child(identity)
+        .child(colours)
+        .child(preview)
+        .child(messages);
 
     let buttons = row()
         .gap(space::SM)
         .flex_wrap()
+        .justify_end()
         .child(organize_button(
             "theme-editor-cancel",
             t!("settings.cancel").to_string(),
@@ -1737,7 +1887,7 @@ pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
         .child(organize_button(
             "theme-editor-save",
             t!("settings.themeSave").to_string(),
-            result.errors.is_empty(),
+            !has_error,
             p,
             crate::save_theme_editor,
         ));
@@ -1745,23 +1895,22 @@ pub fn theme_editor_overlay(s: &State, p: &Palette) -> Option<El> {
     let dialog = col()
         .key("theme-editor")
         .focus_group()
-        .min_w(360.0)
-        .max_w(720.0)
-        .max_h(620.0)
+        .w(dialog_w)
+        .max_h(660.0)
         .fill(p.card)
         .radius(radius::MD)
         .border_sides([1.0; 4], p.border)
         .padding(space::LG)
         .gap(space::MD)
-        .child(text(title).font(type_::ITEM_STRONG).color(p.fg).wrap())
+        .child(text(title).font(type_::TITLE).color(p.fg).wrap())
         .child(
             col()
                 .key("theme-editor-scroll")
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .max_h(460.0)
-                .child(body),
+                .max_h(500.0)
+                .child(scroll_body),
         )
         .child(buttons)
         .modal(true, crate::close_theme_editor);
@@ -2111,14 +2260,13 @@ fn navigation_card(s: &State, p: &Palette) -> El {
     c
 }
 
-fn appearance_card(s: &State, p: &Palette, system_dark: bool) -> El {
+fn appearance_card(s: &State, p: &Palette) -> El {
     card("appearance", p)
         .child(heading(
             t!("settings.appearance").to_string(),
             t!("settings.appearanceDesc").to_string(),
             p,
         ))
-        .child(theme_grid(s, p, system_dark))
         .child(
             row()
                 .key("album-year-row")
@@ -4710,7 +4858,8 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
         SettingsTab::Appearance => col()
             .key("settings-content")
             .gap(space::LG)
-            .child(appearance_card(s, p, cx.system_dark()))
+            .child(theme_section_card(s, p, cx.system_dark()))
+            .child(appearance_card(s, p))
             .child(navigation_card(s, p))
             .child(language_card(s, p)),
         SettingsTab::MusicData => col()
@@ -5150,7 +5299,7 @@ pub fn settings_overlays(s: &State, p: &Palette, cx: &Cx<State>) -> Vec<El> {
     if let Some(form) = remote_form_overlay(s, p) {
         overlays.push(form);
     }
-    if let Some(editor) = theme_editor_overlay(s, p) {
+    if let Some(editor) = theme_editor_overlay(s, p, cx) {
         overlays.push(editor);
     }
     if dropdown::is_open(s, ADD_DSP_MENU) {

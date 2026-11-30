@@ -2257,30 +2257,34 @@ pub(crate) fn theme_editor_draft(s: &State) -> Option<theme::ThemeSpec> {
     }
     draft.id = match &ed.editing_existing {
         Some(old) => old.clone(),
-        None => unique_theme_id(&theme::slug(&draft.name), &s.custom_themes),
+        None => theme::slug(&draft.name),
     };
     Some(draft)
 }
 
-/// A custom id not reserved and not already taken, from `base` plus a suffix.
-fn unique_theme_id(base: &str, customs: &[theme::ThemeSpec]) -> String {
-    let mut id = base.to_string();
-    let mut n = 2;
-    while theme::RESERVED_IDS.contains(&id.as_str()) || customs.iter().any(|t| t.id == id) {
-        id = format!("{base}-{n}");
-        n += 1;
-    }
-    id
+/// True when a NEW theme's name would clash with an existing custom theme (its
+/// slugged id is already taken). Editing keeps its own id, so it never clashes.
+/// Built-in-name clashes are reported separately by `validate_spec` (reserved id).
+pub(crate) fn theme_name_collides(s: &State, draft: &theme::ThemeSpec) -> bool {
+    let Some(ed) = s.theme_editor.as_ref() else {
+        return false;
+    };
+    ed.editing_existing.is_none() && s.custom_themes.iter().any(|t| t.id == draft.id)
 }
 
-/// Save the editor's draft. On a validation error (bad hex or a failing critical
-/// contrast pair) the editor stays open and the errors show; otherwise the theme
-/// is written, added/updated, selected, and the editor closes.
+/// Save the editor's draft. On a duplicate name or a validation error (bad hex or
+/// a failing critical contrast pair) the editor stays open and the problem shows;
+/// otherwise the theme is written, added/updated, selected, and the editor closes.
 pub(crate) fn save_theme_editor(s: &mut State) {
     commit_theme_token(s);
     let Some(draft) = theme_editor_draft(s) else {
         return;
     };
+    // A duplicate name is reported by the editor's own live check (localized);
+    // refuse the save so the button can't bypass it.
+    if theme_name_collides(s, &draft) {
+        return;
+    }
     let result = theme::validate_spec(&draft);
     if !result.errors.is_empty() {
         s.theme_feedback = Some(result);
@@ -18023,6 +18027,37 @@ mod tests {
             1,
             "no duplicate on edit-save"
         );
+    }
+
+    /// A new theme whose name matches an existing custom theme is a duplicate:
+    /// detected, and the save is refused (the editor stays open).
+    #[test]
+    fn theme_editor_blocks_a_duplicate_name() {
+        let _guard = config::use_test_config_dir();
+        let mut s = settings_state(&[], &[]);
+        s.custom_themes
+            .push(crate::theme::test_spec("ocean", "Ocean", true));
+        open_theme_editor_new(&mut s, true);
+        s.theme_name_buf = rune::TextEdit::new("Ocean"); // slug "ocean" already taken
+        let draft = theme_editor_draft(&s).unwrap();
+        assert!(theme_name_collides(&s, &draft), "duplicate name detected");
+        save_theme_editor(&mut s);
+        assert_eq!(
+            s.custom_themes.iter().filter(|t| t.id == "ocean").count(),
+            1,
+            "the duplicate was not saved"
+        );
+        assert!(s.theme_editor.is_some(), "editor stays open on duplicate");
+    }
+
+    /// The Spruce built-in is selectable and resolves to its palette.
+    #[test]
+    fn spruce_builtin_is_selectable() {
+        let mut s = settings_state(&[], &[]);
+        set_active_theme(&mut s, "spruce".to_string());
+        assert_eq!(s.active_theme, "spruce");
+        let p = current_palette(&s, false);
+        assert_eq!(p.bg, crate::theme::resolve_palette("spruce", &[], false).bg);
     }
 
     /// End-to-end: the New theme button opens the editor modal with its controls.

@@ -593,7 +593,7 @@ mod tests {
         let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
         track_row(
             s,
-            &crate::theme::palette(true),
+            &crate::theme::night(),
             &s.library[0],
             &ids,
             0,
@@ -606,7 +606,7 @@ mod tests {
         let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
         track_row(
             s,
-            &crate::theme::palette(true),
+            &crate::theme::night(),
             &s.library[0],
             &ids,
             0,

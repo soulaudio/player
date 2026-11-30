@@ -203,6 +203,11 @@ const NIGHT: [&str; 13] = [
     "#110f1a", "#e9e9ed", "#1b1825", "#ac94db", "#dd9a3c", "#221f2d", "#2a2735", "#9a94ab",
     "#7fd99a", "#e3b655", "#e2726a", "#7fb8e8", "#c678dd",
 ];
+/// Spruce (dark): deep forest greens, a fir-green primary, warm amber accent.
+const SPRUCE: [&str; 13] = [
+    "#0e1a13", "#e4ece5", "#16271c", "#5cb27f", "#d8a441", "#1c2e22", "#2b3e31", "#9db4a4",
+    "#6bd48f", "#e0b44e", "#e0706a", "#5bc0c8", "#b48ad6",
+];
 
 fn palette_from(a: &[&str; 13]) -> Palette {
     Palette {
@@ -272,50 +277,66 @@ fn night_spec() -> ThemeSpec {
     }
 }
 
-/// The built-in themes, in picker order.
-pub fn builtin_specs() -> [ThemeSpec; 2] {
-    [day_spec(), night_spec()]
-}
-
-// Which theme an `active` string resolves to, given the custom list and the OS
-// dark flag. The one decision point behind `resolve_palette`.
-enum Resolved<'a> {
-    Day,
-    Night,
-    Custom(&'a ThemeSpec),
-}
-
-fn resolve<'a>(active: &str, customs: &'a [ThemeSpec], system_dark: bool) -> Resolved<'a> {
-    let system = |dark: bool| if dark { Resolved::Night } else { Resolved::Day };
-    match active {
-        "day" => Resolved::Day,
-        "night" => Resolved::Night,
-        "system" => system(system_dark),
-        id => match customs.iter().find(|s| s.id == id) {
-            Some(s) => Resolved::Custom(s),
-            // A deleted theme still referenced: fall back to the system pair.
-            None => system(system_dark),
-        },
+fn spruce_spec() -> ThemeSpec {
+    ThemeSpec {
+        version: CURRENT_THEME_VERSION,
+        id: "spruce".into(),
+        name: "Spruce".into(),
+        author: None,
+        dark: true,
+        colors: colors_from(&SPRUCE),
     }
 }
 
-/// The palette for the selected theme. `active` is `system` | `day` | `night` |
-/// a custom theme id.
+/// The built-in themes, in picker order.
+pub fn builtin_specs() -> [ThemeSpec; 3] {
+    [day_spec(), night_spec(), spruce_spec()]
+}
+
+/// The palette for the selected theme. `active` is `system` | a built-in id
+/// (`day`/`night`/`spruce`) | a custom theme id. The built-in arms stay
+/// alloc-free (this runs once per view render); only a custom id walks the list.
 pub fn resolve_palette(active: &str, customs: &[ThemeSpec], system_dark: bool) -> Palette {
-    match resolve(active, customs, system_dark) {
-        Resolved::Day => day(),
-        Resolved::Night => night(),
-        Resolved::Custom(s) => Palette::from(s),
+    match active {
+        "day" => day(),
+        "night" => night(),
+        "spruce" => palette_from(&SPRUCE),
+        "system" => {
+            if system_dark {
+                night()
+            } else {
+                day()
+            }
+        }
+        id => customs
+            .iter()
+            .find(|s| s.id == id)
+            .map(Palette::from)
+            // A deleted theme still referenced: fall back to the system pair.
+            .unwrap_or_else(|| if system_dark { night() } else { day() }),
     }
 }
 
 /// The resolved theme spec (its name/dark/colours), for the editor to duplicate
-/// as the starting point of a new theme.
+/// as the starting point of a new theme. Cold path (editor only).
 pub fn resolve_spec(active: &str, customs: &[ThemeSpec], system_dark: bool) -> ThemeSpec {
-    match resolve(active, customs, system_dark) {
-        Resolved::Day => day_spec(),
-        Resolved::Night => night_spec(),
-        Resolved::Custom(s) => s.clone(),
+    let system = || {
+        if system_dark {
+            night_spec()
+        } else {
+            day_spec()
+        }
+    };
+    match active {
+        "day" => day_spec(),
+        "night" => night_spec(),
+        "spruce" => spruce_spec(),
+        "system" => system(),
+        id => customs
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .unwrap_or_else(system),
     }
 }
 
@@ -338,7 +359,7 @@ pub fn slug(name: &str) -> String {
 }
 
 /// Ids reserved for the built-in selections; a custom theme cannot take one.
-pub const RESERVED_IDS: [&str; 3] = ["system", "day", "night"];
+pub const RESERVED_IDS: [&str; 4] = ["system", "day", "night", "spruce"];
 
 /// The outcome of validating a theme spec: hard `errors` block import/save,
 /// `warnings` are advisory (low-contrast but still usable pairs).
@@ -493,12 +514,25 @@ mod tests {
     }
 
     #[test]
-    fn builtins_are_day_then_night() {
+    fn builtins_are_day_night_spruce() {
         let specs = builtin_specs();
-        assert_eq!(specs[0].id, "day");
-        assert_eq!(specs[1].id, "night");
-        assert!(!specs[0].dark && specs[1].dark);
+        let ids: Vec<_> = specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["day", "night", "spruce"]);
+        assert!(!specs[0].dark && specs[1].dark && specs[2].dark);
         assert_eq!(specs[0].colors.bg, "#fbfaf8");
+        // Every built-in id is reserved, so a custom theme cannot shadow it.
+        for s in &specs {
+            assert!(RESERVED_IDS.contains(&s.id.as_str()));
+        }
+    }
+
+    #[test]
+    fn resolve_selects_spruce_builtin() {
+        assert_eq!(
+            resolve_palette("spruce", &[], false).bg,
+            palette_from(&SPRUCE).bg
+        );
+        assert_eq!(resolve_spec("spruce", &[], false).id, "spruce");
     }
 
     #[test]

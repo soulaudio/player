@@ -5735,6 +5735,65 @@ fn scene_grid(s: &mut State) {
     seed_demo_library(s);
     s.route = Route::Albums;
 }
+/// Like [`seed_demo_library`] but with album titles of deliberately mixed length,
+/// some one word, some long enough to wrap to two lines, to eyeball the grid
+/// caption layout (a short title keeps its artist tucked right beneath it; long
+/// titles wrap and every tile stays the same height).
+fn seed_demo_library_mixed(s: &mut State) {
+    const ARTISTS: &[&str] = &[
+        "Aurora Fields",
+        "Beacon",
+        "Cobalt Trio",
+        "Dust & Echo",
+        "Elian Vos",
+        "Fenwick",
+        "Glass Harbor",
+        "Halcyon",
+    ];
+    const ALBUMS: &[&str] = &[
+        "Dusk",
+        "An Evening with the Chamber Orchestra",
+        "Reverie",
+        "Songs for a Long and Quiet Winter",
+        "Lantern",
+        "Open Skies",
+        "The Cartography of Forgotten Coastlines",
+        "Ivy",
+        "Meridian",
+        "A Postcard from the Edge of the Known Map",
+        "Nocturne",
+        "Hymns for Early Risers and Restless Night Owls",
+        "Tidewater",
+        "Field Recordings from an Abandoned Greenhouse",
+        "Ember",
+        "Halcyon Days",
+    ];
+    let mut lib = Vec::new();
+    let mut id = 1u32;
+    for (a, album) in ALBUMS.iter().enumerate() {
+        let artist = ARTISTS[a % ARTISTS.len()];
+        for t in 1..=4u32 {
+            lib.push(soul_player_host::TrackView {
+                id,
+                title: Some(format!("Track {t}")),
+                artist: Some(artist.into()),
+                album: Some((*album).into()),
+                genre: Some("Ambient".into()),
+                duration_secs: 180.0,
+                album_key: (a as u32) + 1,
+                ..Default::default()
+            });
+            id += 1;
+        }
+    }
+    s.library = lib;
+}
+/// The Albums grid with mixed-length titles, for eyeballing the caption layout.
+/// `--snap` only.
+fn scene_albums_mixed(s: &mut State) {
+    seed_demo_library_mixed(s);
+    s.route = Route::Albums;
+}
 /// Albums with the genre Filters panel OPEN over a library spanning MANY genres, so
 /// `--snap` (and `genre_filter_chips_wrap_and_stay_visible_on_desktop_and_mobile`) can
 /// validate the chip row's wrap + padding + width at desktop and mobile widths.
@@ -6353,6 +6412,10 @@ fn main() -> anyhow::Result<()> {
             );
             host.send(soul_player_host::Command::PlayContext { ids, start: 0 });
         }
+    } else if std::env::var_os("SOUL_PLAYER_DEMO").is_some() {
+        // Dev-only visual check: skip restoring real sources (and the scan that
+        // would overwrite the seeded demo library in the init hook below).
+        tracing::info!("SOUL_PLAYER_DEMO: skipping source restore, using the demo library");
     } else {
         let saved = config::load_sources_with_enabled();
         if !saved.is_empty() {
@@ -6421,6 +6484,7 @@ fn main() -> anyhow::Result<()> {
             ("settings-lang-open-light", scene_settings_lang_open_light),
             ("settings-lang-open-de", scene_settings_lang_open_de),
             ("albums", scene_albums),
+            ("albums-mixed", scene_albums_mixed),
             ("album-detail", scene_album_detail),
             ("artists", scene_artists),
             ("artist-detail", scene_artist_detail),
@@ -6532,6 +6596,14 @@ fn main() -> anyhow::Result<()> {
             // Set from the start (not in the first-frame update that kicks the scan off): a
             // file that launched the app arrives during AppKit's launch, before that frame.
             s.startup_scan_pending = needs_startup_scan;
+            // Dev-only visual check (`SOUL_PLAYER_DEMO=1`): seed a synthetic library with
+            // mixed-length album titles so the Albums grid can be eyeballed live without a
+            // real music folder. Skips the startup scan so the seed is not clobbered.
+            if std::env::var_os("SOUL_PLAYER_DEMO").is_some() {
+                seed_demo_library_mixed(&mut s);
+                s.route = Route::Albums;
+                s.startup_scan_pending = false;
+            }
             s
         })
         .on_ready({

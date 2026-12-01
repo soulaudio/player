@@ -1,8 +1,8 @@
-//! Perf test harness: the shared synthetic load generators ([`r#gen`]) and the
-//! `PERF` line emitter every scale/profiling bench in this crate reports
-//! through. Test-only (`#[cfg(test)]` in `main.rs`): every bench that uses it
-//! is itself a `#[cfg(test)] #[ignore]` test, run on demand with
-//! `--ignored`, never as part of the normal suite.
+//! Perf test harness: the shared synthetic load generators ([`generators`])
+//! and the `PERF` line emitter every scale/profiling bench in this crate
+//! reports through. Test-only (`#[cfg(test)]` in `main.rs`): every bench
+//! that uses it is itself a `#[cfg(test)] #[ignore]` test, run on demand
+//! with `--ignored`, never as part of the normal suite.
 //!
 //! # Gating philosophy
 //!
@@ -22,11 +22,11 @@
 //! under a plain `cargo test`.
 
 // NOTE: `gen` is a reserved keyword under the 2024 edition (reserved for a
-// future `gen {}` generator-block syntax), so the module (file `gen.rs`,
-// holding the shared synthetic-library generators) must be declared and
-// referenced via the raw identifier `r#gen` everywhere, not plain `gen`.
-#[cfg(test)]
-pub(crate) mod r#gen;
+// future `gen {}` generator-block syntax), so the module holding the shared
+// synthetic-library generators is named `generators` (not `gen`) while its
+// file stays `gen.rs`.
+#[path = "gen.rs"]
+pub(crate) mod generators;
 
 /// Formats one `PERF` line: the hard line-format contract later CI parsing
 /// depends on. Kept as a pure function (no I/O) so it is unit-testable
@@ -112,5 +112,14 @@ mod tests {
             Some(("nav/browse".into(), "built".into(), 42.0, Some(50000)))
         );
         assert_eq!(parse_perf_line("not a perf line"), None);
+    }
+
+    /// Forces the `perf!` macro itself to type-check and expand (both arms),
+    /// not just the pure `perf_line` formatter it delegates to. No output
+    /// assertion: the point is compile-time coverage of the macro body.
+    #[test]
+    fn perf_macro_expands() {
+        perf!("decode", "jxl", ratio = 5.8);
+        perf!("nav", "browse", built = 42, n = 50000);
     }
 }

@@ -961,7 +961,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::perf::r#gen::{atv, synth_library};
+    use crate::perf::generators::{atv, synth_library};
 
     fn ktv(id: u32, album: &str, key: u32, disc: u16, track: u16) -> TrackView {
         TrackView {

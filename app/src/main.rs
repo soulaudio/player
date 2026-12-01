@@ -8355,7 +8355,7 @@ mod tests {
     use super::*;
     // The profile model types are only used by the profile tests (production code
     // reaches them through `soul_player_host::` full paths).
-    use crate::perf::r#gen::synth_tracks;
+    use crate::perf::generators::synth_tracks;
     use crate::views::sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, STRIP_WIDTH};
     use soul_player_host::{DspChain, Profile, ProfileSet};
 

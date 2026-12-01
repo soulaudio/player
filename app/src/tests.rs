@@ -10248,6 +10248,107 @@ fn source_row_shows_full_path_and_track_count() {
     assert!(rt.find("count-0").is_some(), "a track-count label is shown");
 }
 
+/// GAP B: a LOCAL source that is mid-scan shows its OWN "Scanning…" line with the running
+/// count, not just the single global title-bar widget.
+#[test]
+fn a_scanning_local_source_shows_its_own_progress_line() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // Mark the one local source mid-scan with a determinate aggregate count.
+    s.scanning_sources = vec![s.sources[0].path.clone()];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 5,
+        total: 20,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("source-scanning-0").is_some(),
+        "a scanning local source renders its own Scanning line"
+    );
+    // The running done/total (5/20) shows on that line.
+    assert!(
+        rt.elements().iter().any(|e| e
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains('5') && t.contains("20"))),
+        "the Scanning line shows the running count"
+    );
+    // A source that is NOT scanning has no scanning line.
+    let mut s2 = settings_state(std::slice::from_ref(&dir), &[]);
+    s2.settings_tab = SettingsTab::MusicData;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("source-scanning-0").is_none(),
+        "an idle source shows no Scanning line"
+    );
+}
+
+/// GAP A: a freshly added local source appears in the Sources card IMMEDIATELY (a
+/// provisional count-0 row, marked scanning), before its background scan returns the
+/// `WatchUpdate`. (`scan_in_background` is synchronous in tests, so the real bug, an
+/// empty card during a long scan, only shows with a live `app_handle`; this asserts the
+/// optimistic step that closes that gap, and that it never duplicates an existing root.)
+#[test]
+fn adding_a_local_source_shows_its_row_before_the_scan_returns() {
+    let _g = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    assert!(s.sources.is_empty(), "no sources before the add");
+    let new_root = PathBuf::from("D:\\Fresh Music");
+    crate::add_local_source_optimistic(&mut s, &new_root);
+    assert_eq!(s.sources.len(), 1, "the new source shows up right away");
+    assert_eq!(
+        s.sources[0].track_count, 0,
+        "with a provisional count of 0 until the scan lands"
+    );
+    assert!(
+        matches!(&s.sources[0].kind, SourceKind::Local { path } if path == &new_root),
+        "as a local source at the added root"
+    );
+    assert!(
+        s.scanning_sources.contains(&new_root),
+        "and marked mid-scan so its row shows Scanning"
+    );
+    // Re-adding the same root is a no-op (no duplicate row).
+    crate::add_local_source_optimistic(&mut s, &new_root);
+    assert_eq!(
+        s.sources.len(),
+        1,
+        "re-adding an existing root does not duplicate it"
+    );
+}
+
+/// A completing `WatchUpdate` clears every per-source Scanning marker (the fresh
+/// `s.sources` carries the real counts), so no row spins forever.
+#[test]
+fn a_completing_scan_clears_the_scanning_markers() {
+    let dir = testdata_dir();
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.scanning_sources = vec![s.sources[0].path.clone()];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Discovering,
+        done: 0,
+        total: 1,
+    });
+    let up = s
+        .host
+        .set_folders(std::slice::from_ref(&dir))
+        .expect("a rescan WatchUpdate");
+    crate::apply_watch(&mut s, up);
+    assert!(
+        s.scanning_sources.is_empty(),
+        "the completing scan clears the Scanning markers"
+    );
+    assert!(s.scan_progress.is_none(), "and retires the global widget");
+}
+
 /// Unix seconds right now, for building a fresh [`RemoteHealth`] probe
 /// timestamp directly in a test, with no real server needed (the Inc-2
 /// program spec: `SourceStatus`/`RemoteHealth` values are built by hand).
@@ -17980,6 +18081,7 @@ const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("collapsed", scene_collapsed),
     ("mobile-content", scene_mobile_content),
     ("settings-music", scene_settings_music),
+    ("settings-music-scanning", scene_settings_music_scanning),
     ("settings-keyboard", scene_settings_keyboard),
     ("settings-audio", scene_settings_audio),
     ("settings-audio-eq", scene_settings_audio_eq),

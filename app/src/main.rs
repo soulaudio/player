@@ -76,6 +76,7 @@ mod theme;
 mod ui;
 mod update;
 mod views;
+mod warm;
 
 /// The UI locales shipped besides the English fallback (see `locales/app.yml`).
 pub(crate) const LOCALES: &[&str] = &["en", "de", "es", "zh", "cs", "ja"];
@@ -340,6 +341,9 @@ pub(crate) fn navigate_to(
     s.open_artist = open_artist;
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
+    // A fresh visit: the album-detail Scans gallery must re-validate its side set off the UI
+    // thread (F-P1), so a side-file-only change since the last visit cannot serve stale.
+    s.scan_revalidated.set(false);
     s.mobile_show_content = true;
     // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
     // open track context menu so it never lingers over the new page.
@@ -372,6 +376,8 @@ pub(crate) fn go_back(s: &mut State) {
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
     s.album_genre_filter.clear();
+    // A fresh visit: re-validate the album-detail Scans gallery's side set off-thread (F-P1).
+    s.scan_revalidated.set(false);
     s.playlist_new_buf = rune::TextEdit::new("");
     s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
@@ -513,6 +519,26 @@ type AlbumPageCache =
 type ScanModelCache =
     std::cell::RefCell<Option<(u64, AlbumUidRef, Option<std::rc::Rc<scans::ScanModel>>)>>;
 
+/// Memoized ASYNC scan model for the album-detail VIEW: `(side-set digest, album, model)`,
+/// filled off the UI thread by the warmer (F-P1). The digest is computed off-thread (listing
+/// an album's side set must not block the UI thread), so the UI thread cannot re-key on it
+/// directly; instead each VISIT re-validates: a navigation clears [`State::scan_revalidated`],
+/// and the first request of a fresh visit re-lists + re-digests the album's side set off the
+/// UI thread (deduped) and rebuilds the model only when the digest moved. Staleness is thus
+/// BOUNDED to the last visit, matching the digest-exact sync [`State::scan_model`] intent (a
+/// side-file-only change the track-only `library_fingerprint` never reflects); that sync path
+/// still backs scenes / commands / tests / the fullscreen viewer.
+type ScanModelAsyncCache =
+    std::cell::RefCell<Option<(u64, AlbumUidRef, Option<std::rc::Rc<scans::ScanModel>>)>>;
+
+/// The album-detail view's scan-model state (see [`State::scan_model_ready`]):
+/// `Pending` while the off-thread build runs (F-P1), else `Ready` with the model (or
+/// `None` when the album has no browsable image sides).
+pub(crate) enum ScanReady {
+    Pending,
+    Ready(Option<std::rc::Rc<scans::ScanModel>>),
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -552,11 +578,30 @@ struct State {
     /// section + viewer (Phase 1 Tasks 4-6).
     #[allow(dead_code)] // read by `scan_model`, whose callers land in Tasks 4-6
     scan_model_cache: ScanModelCache,
+    /// The album-detail view's off-thread scan model (see [`ScanModelAsyncCache`] and
+    /// [`State::scan_model_ready`]). Filled by the warmer so the first album-detail
+    /// paint shows the tracklist immediately and the Scans section streams in.
+    scan_model_async_cache: ScanModelAsyncCache,
+    /// Whether [`State::scan_model_async_cache`] has been re-validated since the last
+    /// navigation (the F-P1 staleness fix). Cleared by [`navigate_to`] / [`go_back`] so the
+    /// first album-detail request of a fresh visit re-lists the album's side set off the UI
+    /// thread and rebuilds the cached model when its digest moved; set once that lands.
+    scan_revalidated: std::cell::Cell<bool>,
     /// A shared `Rc` snapshot of the library for the virtualized Tracks list, so its
     /// per-row closures index the track data by `Rc` instead of CLONING every
     /// visible track every frame, a million clones/frame otherwise. Rebuilt only
     /// when the library changes (keyed by the same fingerprint as the groupings).
     library_rc_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[TrackView]>)>>,
+    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders (the
+    /// `Rc` snapshot above is `!Send`). Rebuilt only when the library changes (same
+    /// fingerprint key), so a warm build borrows nothing from `State` and the snapshot
+    /// copy is paid once per change, off any per-frame path.
+    library_arc_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<[TrackView]>)>>,
+    /// The off-UI-thread builder for the cold first-visit models (album/artist
+    /// groupings, playlist resolution, album scan model). See [`warm::Warmer`]. Wired
+    /// in `setup_art`; unwired in headless tests, where the `*_ready` accessors build
+    /// synchronously instead.
+    warmer: warm::Warmer,
     /// A memoized `track id -> library index` map so [`State::track`] (and the
     /// detail pages) resolve a track in O(1) instead of an O(n) `library.iter().find`,
     /// that linear scan, run per queue row and per now-playing lookup, was ~150M
@@ -1292,7 +1337,11 @@ impl State {
             artist_discography_cache: std::cell::RefCell::new(None),
             album_page_cache: std::cell::RefCell::new(None),
             scan_model_cache: std::cell::RefCell::new(None),
+            scan_model_async_cache: std::cell::RefCell::new(None),
+            scan_revalidated: std::cell::Cell::new(false),
             library_rc_cache: std::cell::RefCell::new(None),
+            library_arc_cache: std::cell::RefCell::new(None),
+            warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
             visible_tracks_cache: std::cell::RefCell::new(None),
             visible_genre_tracks_cache: std::cell::RefCell::new(None),
@@ -1550,6 +1599,202 @@ impl State {
         grouped
     }
 
+    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders, memoized
+    /// like [`library_rc`](Self::library_rc) by the library fingerprint.
+    fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, rc)) = self.library_arc_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return rc.clone();
+        }
+        let rc: std::sync::Arc<[TrackView]> = self.library.as_slice().into();
+        *self.library_arc_cache.borrow_mut() = Some((fp, rc.clone()));
+        rc
+    }
+
+    /// The album grouping if it is READY (warm for the current library), else `None`
+    /// after ensuring an off-thread build is scheduled, so the grid paints a skeleton
+    /// this frame and fills in when the build lands (F-P1). An UNWIRED warmer (headless
+    /// tests / command handlers) builds synchronously and returns the real grouping, so
+    /// their behaviour is unchanged.
+    pub(crate) fn grouped_albums_ready(&self) -> Option<std::rc::Rc<[views::albums::Album]>> {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, rc)) = self.albums_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return Some(rc.clone());
+        }
+        if !self.warmer.is_wired() {
+            return Some(self.grouped_albums());
+        }
+        self.warmer
+            .ensure_albums(fp, &self.host, self.library_arc(), self.app_handle.clone());
+        None
+    }
+
+    /// The artist grouping if READY, else `None` after scheduling the off-thread build
+    /// (F-P1). See [`grouped_albums_ready`](Self::grouped_albums_ready).
+    pub(crate) fn grouped_artists_ready(&self) -> Option<std::rc::Rc<[views::artists::Artist]>> {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, rc)) = self.artists_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return Some(rc.clone());
+        }
+        if !self.warmer.is_wired() {
+            return Some(self.grouped_artists());
+        }
+        self.warmer
+            .ensure_artists(fp, self.library_arc(), self.app_handle.clone());
+        None
+    }
+
+    /// The resolved playlist if READY, else `None` after scheduling the off-thread
+    /// whole-catalog resolution (F-P1): the virtualized detail page paints its hero +
+    /// placeholder rows until it lands. Unwired -> synchronous (unchanged for tests).
+    pub(crate) fn resolved_playlist_ready(
+        &self,
+        id: soul_player_host::PlaylistId,
+    ) -> Option<std::rc::Rc<soul_player_host::ResolvedPlaylist>> {
+        let Some(playlist) = self.playlists.get(id) else {
+            return Some(std::rc::Rc::new(
+                soul_player_host::ResolvedPlaylist::default(),
+            ));
+        };
+        let lib_fp = self.library_fingerprint();
+        let ent_fp = crate::playlists::entries_fingerprint(playlist);
+        if let Some((clib, cid, cent, rc)) = self.resolved_playlist_cache.borrow().as_ref()
+            && *clib == lib_fp
+            && *cid == id
+            && *cent == ent_fp
+        {
+            return Some(rc.clone());
+        }
+        if !self.warmer.is_wired() {
+            return Some(self.resolved_playlist(id));
+        }
+        self.warmer.ensure_playlist(
+            lib_fp,
+            id,
+            ent_fp,
+            &self.host,
+            playlist.entries.clone(),
+            self.app_handle.clone(),
+        );
+        None
+    }
+
+    /// The album scan model for the detail VIEW: `Ready(model)` once the off-thread build has
+    /// landed (F-P1), else `Pending` while the FIRST build runs (the Scans section paints a
+    /// stride-matched placeholder meanwhile). A cached model is served on a revisit while its
+    /// side set is re-validated off the UI thread (see [`ScanModelAsyncCache`]), so a
+    /// side-file-only change can never leave the gallery stale past the next visit. Unwired ->
+    /// build synchronously via [`scan_model`](Self::scan_model), so scenes / tests are unchanged.
+    pub(crate) fn scan_model_ready(&self, album: &AlbumUidRef) -> ScanReady {
+        // Unwired (headless tests / command handlers): the digest-exact sync path, which
+        // re-lists + re-digests on every call, so it is never stale.
+        if !self.warmer.is_wired() {
+            return ScanReady::Ready(self.scan_model(album));
+        }
+        // A model cached for THIS album. Snapshot it (and its digest) and drop the borrow
+        // before scheduling, so a re-validation never re-enters the RefCell.
+        let cached = {
+            let c = self.scan_model_async_cache.borrow();
+            match c.as_ref() {
+                Some((digest, ca, model)) if ca == album => Some((*digest, model.clone())),
+                _ => None,
+            }
+        };
+        if let Some((digest, model)) = cached {
+            // Not yet re-validated this visit: re-list + re-digest the side set off the UI
+            // thread (deduped), serving the cached model meanwhile (no skeleton flash). A
+            // digest match keeps this model; a change swaps the rebuild in via `pump_warm`.
+            if !self.scan_revalidated.get() {
+                self.warmer
+                    .ensure_scan(*album, Some(digest), &self.host, self.app_handle.clone());
+            }
+            return ScanReady::Ready(model);
+        }
+        // Nothing cached for this album yet: build it off the UI thread, placeholder meanwhile.
+        self.warmer
+            .ensure_scan(*album, None, &self.host, self.app_handle.clone());
+        ScanReady::Pending
+    }
+
+    /// Drain the warmer's mailbox into the memo caches on the UI thread, dropping a
+    /// result whose fingerprint has moved on (the library / playlist changed under the
+    /// build). Called at the top of every frame (like `media.pump`) and poked by a
+    /// worker via `AppHandle::update` the moment a build lands.
+    pub(crate) fn pump_warm(&self) {
+        for r in self.warmer.drain() {
+            match r {
+                warm::WarmResult::Albums { fp, albums } => {
+                    if fp == self.library_fingerprint() {
+                        let rc: std::rc::Rc<[views::albums::Album]> = albums.into();
+                        *self.albums_cache.borrow_mut() = Some((fp, rc));
+                    }
+                }
+                warm::WarmResult::Artists { fp, artists } => {
+                    if fp == self.library_fingerprint() {
+                        let rc: std::rc::Rc<[views::artists::Artist]> = artists.into();
+                        *self.artists_cache.borrow_mut() = Some((fp, rc));
+                    }
+                }
+                warm::WarmResult::Playlist {
+                    lib_fp,
+                    id,
+                    ent_fp,
+                    resolved,
+                } => {
+                    if lib_fp == self.library_fingerprint() {
+                        *self.resolved_playlist_cache.borrow_mut() =
+                            Some((lib_fp, id, ent_fp, std::rc::Rc::new(resolved)));
+                    }
+                }
+                warm::WarmResult::Scan {
+                    album,
+                    digest,
+                    build,
+                } => {
+                    match build {
+                        warm::ScanBuild::Rebuilt(model) => {
+                            *self.scan_model_async_cache.borrow_mut() =
+                                Some((digest, album, model.map(std::rc::Rc::new)));
+                        }
+                        // The side set was unchanged: keep the cached model, just re-stamp its
+                        // (equal) digest on the matching entry.
+                        warm::ScanBuild::Unchanged => {
+                            if let Some((cd, ca, _)) =
+                                self.scan_model_async_cache.borrow_mut().as_mut()
+                                && *ca == album
+                            {
+                                *cd = digest;
+                            }
+                        }
+                    }
+                    // The cache now reflects this album's side set as of this visit.
+                    self.scan_revalidated.set(true);
+                }
+            }
+        }
+    }
+
+    /// Block until every scheduled warm build has landed and been pumped into its memo
+    /// cache, so a headless caller (the benches / skeleton tests) can observe the result
+    /// deterministically. Mirrors `media.settle`. Test-only: the running app never blocks
+    /// on a warm build (it drains via `pump_warm` each frame + the worker's repaint poke).
+    #[cfg(test)]
+    pub(crate) fn settle_warm(&self) {
+        loop {
+            self.pump_warm();
+            if self.warmer.idle() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// The album title an identity is keyed by: track `rep`'s album tag, `""`
     /// when untagged (matching the host's untitled reading).
     fn identity_title(&self, rep: u32) -> &str {
@@ -1562,6 +1807,8 @@ impl State {
     /// derives from its representative track's ([`identity_rep`]) locator (one host call, one lock). Runs
     /// only on a cache fill, i.e. once per library change.
     fn stamp_album_identities(&self, albums: &mut [views::albums::Album]) {
+        // UI-thread path: resolve each rep's title via the memoized `track` index
+        // (O(1) per album), then apply the host-derived durable identities.
         let reps: Vec<(u32, &str)> = albums
             .iter()
             .map(|a| {
@@ -1569,20 +1816,7 @@ impl State {
                 (rep, self.identity_title(rep))
             })
             .collect();
-        let keys = self.host.album_identities(&reps);
-        for (album, key) in albums.iter_mut().zip(keys) {
-            // A real album keys its cover on its durable (source_uid, album_uid) so
-            // the cover follows a retag / renumber / move; an ephemeral source
-            // (source_uid == 0) mints no uids, so it falls back to the path identity.
-            album.identity = match album.album_ref {
-                Some(r) if r.source_uid != 0 => covers::AlbumIdentity::Uid {
-                    source_uid: r.source_uid,
-                    album_uid: r.album_uid,
-                },
-                _ => covers::AlbumIdentity::new(key.clone()),
-            };
-            album.identity_key = key;
-        }
+        apply_album_identities(&self.host, albums, &reps);
     }
 
     /// The album detail page's content for `r`, memoized against the library
@@ -2452,6 +2686,98 @@ fn source_set_complete(s: &State) -> bool {
 /// changes. Falls back to the cover track for an album without members.
 fn identity_rep(album: &views::albums::Album) -> u32 {
     album.ids.first().copied().unwrap_or(album.cover_id)
+}
+
+/// Apply the host-derived durable [`covers::AlbumIdentity`] to each grouped album,
+/// given its representative `(id, title)` pairs. The one host lock (over all albums)
+/// lives here, so both the UI-thread stamp and the off-thread [`build_grouped_albums`]
+/// share one rule.
+fn apply_album_identities(
+    host: &PlayerHandle,
+    albums: &mut [views::albums::Album],
+    reps: &[(u32, &str)],
+) {
+    let keys = host.album_identities(reps);
+    for (album, key) in albums.iter_mut().zip(keys) {
+        // A real album keys its cover on its durable (source_uid, album_uid) so
+        // the cover follows a retag / renumber / move; an ephemeral source
+        // (source_uid == 0) mints no uids, so it falls back to the path identity.
+        album.identity = match album.album_ref {
+            Some(r) if r.source_uid != 0 => covers::AlbumIdentity::Uid {
+                source_uid: r.source_uid,
+                album_uid: r.album_uid,
+            },
+            _ => covers::AlbumIdentity::new(key.clone()),
+        };
+        album.identity_key = key;
+    }
+}
+
+/// Group the library into albums AND stamp their durable identities, OFF the UI thread
+/// (the warm worker, F-P1). Mirrors the body of [`State::grouped_albums`] but takes its
+/// inputs by value so it is `Send`: the representative titles come from a fresh
+/// `id -> album title` map built from `lib` (the UI-thread path uses the memoized `track`
+/// index instead, which a worker has no access to). Returns an owned `Vec<Album>` the
+/// pump wraps in an `Rc` on the UI thread.
+pub(crate) fn build_grouped_albums(
+    lib: &[TrackView],
+    host: &PlayerHandle,
+) -> Vec<views::albums::Album> {
+    use std::collections::HashMap;
+    let mut albums = views::albums::group_albums(lib);
+    let title_by_id: HashMap<u32, &str> = lib
+        .iter()
+        .map(|t| (t.id, t.album.as_deref().unwrap_or("")))
+        .collect();
+    let reps: Vec<(u32, &str)> = albums
+        .iter()
+        .map(|a| {
+            let rep = identity_rep(a);
+            (rep, *title_by_id.get(&rep).unwrap_or(&""))
+        })
+        .collect();
+    apply_album_identities(host, &mut albums, &reps);
+    albums
+}
+
+/// Group the library into artists OFF the UI thread (the warm worker, F-P1). A thin
+/// wrapper over [`views::artists::group_artists`] (no identity stamping) kept here so
+/// the warm module calls one build entry point per model.
+pub(crate) fn build_grouped_artists(lib: &[TrackView]) -> Vec<views::artists::Artist> {
+    views::artists::group_artists(lib)
+}
+
+/// Resolve a playlist's entries against the live library OFF the UI thread (the warm
+/// worker, F-P1): `host.resolve_playlist` rebuilds a whole-catalog locator map
+/// (O(library)), which the virtualized detail page must not pay on its first frame.
+/// Returns the owned `ResolvedPlaylist` the pump wraps in an `Rc`.
+pub(crate) fn build_resolved_playlist(
+    host: &PlayerHandle,
+    entries: &[soul_player_host::PlaylistEntry],
+) -> soul_player_host::ResolvedPlaylist {
+    host.resolve_playlist(entries)
+}
+
+/// Build an album's scan (side-image) model OFF the UI thread (the warm worker, F-P1) from an
+/// ALREADY-LISTED side set, so the warm job lists the album's sides ONCE (for both the side-set
+/// digest AND the model). Drops the side the header already shows as the cover, and returns
+/// `None` when the album has no browsable image sides. Mirrors the build half of
+/// [`State::scan_model`].
+pub(crate) fn scan_model_from_views(
+    host: &PlayerHandle,
+    album: AlbumUidRef,
+    views: &[soul_player_host::SideView],
+) -> Option<scans::ScanModel> {
+    if views
+        .iter()
+        .any(|v| v.kind == soul_player_host::SideKind::Image)
+    {
+        let cover_side = host.album_cover_side_index(album);
+        let model = scans::build_scan_model(views, album, cover_side);
+        (!model.items.is_empty()).then_some(model)
+    } else {
+        None
+    }
 }
 
 /// What keeps the source set from being complete (see [`source_set_complete`]):
@@ -5118,6 +5444,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // request issued before the app handle was wired (`pump` is interior-mutable, so `&State`
     // suffices and there is no per-frame tag read or disk I/O when the mailbox is empty).
     s.media.pump();
+    // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
+    // playlist resolution, or scan model lands in its memo cache here on the UI thread,
+    // so the next view read is a cache hit. Cheap (one mutex peek) when nothing landed.
+    s.pump_warm();
     let p = current_palette(s, cx.system_dark());
     let scale = cx.env().scale;
     // Keyboard focus ring in the theme's own colour (the old app's
@@ -6028,6 +6358,10 @@ fn start_taskbar_icon_theming(
 /// or scan wakes a redraw instead of needing a poll loop.
 fn setup_art(s: &mut State, waker: Waker) {
     s.media.wire(waker);
+    // Spin up the off-thread browse-model builder too (F-P1), so a cold first visit to
+    // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy
+    // O(library) build in, instead of stalling the UI thread on it.
+    s.warmer.wire();
 }
 
 /// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:
@@ -8620,8 +8954,60 @@ mod tests {
         /// One cold / re-nav / content-ready pass over the browse routes for an already-built
         /// State. `budget_ms` gates the RE-NAV first-paint (where set); the cold first paint and
         /// content-ready are reported.
+        /// Seed a playlist of the first `count` library tracks (fabricated locators so it
+        /// is non-empty for the offline synthetic host too), for the Playlist route.
+        fn seed_playlist(s: &mut State, count: usize) -> playlists::PlaylistId {
+            let pid = s.playlists.create("Bench Mix");
+            let ids: Vec<u32> = s.library.iter().take(count).map(|t| t.id).collect();
+            let entries: Vec<(soul_player_host::TrackLocator, _)> =
+                ids.iter()
+                    .filter_map(|&id| {
+                        let v = s.track(id)?;
+                        let snapshot = v.snapshot();
+                        let locator = s.host.locator_of(id).unwrap_or(
+                            soul_player_host::TrackLocator::Local {
+                                path: format!("/bench/{id}.flac"),
+                            },
+                        );
+                        Some((locator, snapshot))
+                    })
+                    .collect();
+            for (locator, snapshot) in entries {
+                s.playlists.add_entry(
+                    pid,
+                    soul_player_host::PlaylistEntry {
+                        locator,
+                        snapshot,
+                        mbid: None,
+                        track_ref: None,
+                        audio_key: None,
+                    },
+                );
+            }
+            pid
+        }
+
+        /// Point `open_album` / `open_artist` / `open_playlist` at a real target for a
+        /// detail route (the grid groupings are warm by the time the loop reaches a detail
+        /// route, so reading them here is a cache hit, not a cold build).
+        fn setup_route(s: &mut State, route: Route, pid: playlists::PlaylistId) {
+            match route {
+                Route::Album => s.open_album = s.grouped_albums().first().map(|a| a.open_ref()),
+                Route::Artist => {
+                    s.open_artist = s.grouped_artists().first().map(|a| a.name.clone());
+                }
+                Route::Playlist => s.open_playlist = Some(pid),
+                _ => {}
+            }
+        }
+
         fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
             s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
+            // NOTE: the warmer is left UNWIRED here, so the `*_ready` accessors build
+            // synchronously: this keeps the cold-first-paint a faithful RAW baseline (the
+            // one-time O(library) build) and the re-nav the warm steady state. The
+            // skeleton-first + pre-warmed path is measured separately in `run_prewarm`.
+            let pid = seed_playlist(&mut s, 24);
             s.route = Route::Home;
             let env = Env {
                 system_dark: true,
@@ -8630,14 +9016,26 @@ mod tests {
             let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
             rt.frame(0.0); // mount the chrome once so we time the NAV, not first startup
             rt.frame(0.016);
-            for (name, route) in [
-                ("Albums", Route::Albums),
-                ("Artists", Route::Artists),
-                ("Tracks", Route::Library),
+            // `gate` = enforce the <16 ms re-nav budget on this route. Every route is gated:
+            // a re-nav paints a warm (or library-independent) page, which must land within a
+            // frame. Settings is a large static form (~2 ms, well under budget), gated like the
+            // rest so a regression that put blocking work on its re-nav would fail the budget.
+            for (name, route, gate) in [
+                ("Albums", Route::Albums, true),
+                ("Artists", Route::Artists, true),
+                ("Tracks", Route::Library, true),
+                ("Album", Route::Album, true),
+                ("Artist", Route::Artist, true),
+                ("Playlist", Route::Playlist, true),
+                ("Settings", Route::Settings, true),
+                ("Home", Route::Home, true),
             ] {
-                // COLD first visit: the first frame ALSO builds this page's memoized grouping +
-                // filter (a ONE-TIME, per-library cost, the diagnosis' secondary 2b / F3 territory)
-                // on top of mounting + laying out the page. Reported, not gated.
+                rt.update(move |s: &mut State, _tx: &mut Tx| setup_route(s, route, pid));
+                // COLD first visit: the first frame ALSO builds this page's memoized grouping /
+                // resolution (a ONE-TIME, per-library cost) on top of mounting + laying out the
+                // page. Reported, not gated. (The grid groupings are already warm once the loop
+                // reaches a detail route, so a detail COLD isolates its own build: scan model /
+                // playlist resolution / album page.)
                 rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
                 let t = Instant::now();
                 rt.frame(1.0);
@@ -8647,20 +9045,23 @@ mod tests {
                 rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
                 rt.frame(2.0);
                 let content_ready = t.elapsed();
-                // RE-NAV: leave to Home, then return. The grouping is now warm, so this isolates
-                // the COVER-INDEPENDENT first-paint F1 guarantees (the diagnosis' "re-nav stays
-                // instant, size-independent" case). This is the GATED figure: a blocking cover read
-                // creeping back onto the view build would blow it up regardless of cache warmth.
-                rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
-                rt.frame(3.0);
-                rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
-                let t = Instant::now();
-                rt.frame(4.0);
-                let renav = t.elapsed();
+                // RE-NAV: leave to Home, then return, repeated; the grouping is now warm, so this
+                // isolates the COVER-INDEPENDENT first paint (F1). GATED on the BEST of three
+                // samples, so a one-off scheduler hiccup does not flake CI while a real regression
+                // (blocking work back on the view build) still fails every sample.
+                let mut renav = std::time::Duration::MAX;
+                for _ in 0..3 {
+                    rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
+                    rt.frame(3.0);
+                    rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
+                    let t = Instant::now();
+                    rt.frame(4.0);
+                    renav = renav.min(t.elapsed());
+                }
                 eprintln!(
                     "[nav {label}] {name:<8} cold-first-paint {cold:>9.2?}   re-nav-first-paint {renav:>9.2?}   content-ready {content_ready:>9.2?}"
                 );
-                if let Some(budget) = budget_ms {
+                if let Some(budget) = budget_ms.filter(|_| gate) {
                     let ms = renav.as_secs_f64() * 1000.0;
                     // The budget is a RELEASE figure; a debug build is unoptimized (~50-100x
                     // slower), so gate the assert on release only and just report in debug. Run
@@ -8682,6 +9083,107 @@ mod tests {
                 }
                 rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
                 rt.frame(5.0);
+            }
+        }
+
+        /// Skeleton-first + pre-warmed measurement for the five cold-first-visit pages (F-P1),
+        /// including Home (the DEFAULT landing route, whose cold first paint builds BOTH the
+        /// album and artist groupings), with the warmer WIRED so the off-thread build path is
+        /// exercised. This is where a COLD Home landing is actually measured: the `run` loop
+        /// above mounts the chrome at `Route::Home` first (pre-warming it), so its re-nav "Home"
+        /// entry can never prove a cold Home fix; here Home is mounted on a neutral route and
+        /// navigated to cold, so a regression to a synchronous Home would redden its gate. Per
+        /// page it reports two figures:
+        ///
+        /// * `raw-cold` = the first frame at the page on a cold cache: the warmer has not
+        ///   landed, so the view paints a SKELETON (no O(library) build on the UI thread).
+        ///   Reported, not gated (it carries route-transition noise).
+        /// * `pre-warmed` = after the warmer (and covers) settle: the real page, windowed,
+        ///   covers cached. GATED (`<16` ms) on the synthetic layer; this is the steady state,
+        ///   the tripwire that reddens if the synchronous O(library) build returns to the view.
+        ///
+        /// The real library prints both as NON-gated baselines (`gated` = false).
+        fn run_prewarm(label: &str, make: impl Fn() -> State, gated: bool) {
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            for (name, route) in [
+                ("Albums", Route::Albums),
+                ("Artists", Route::Artists),
+                ("Album", Route::Album),
+                ("Playlist", Route::Playlist),
+                // Home is the DEFAULT landing route: its cold first paint builds BOTH the album
+                // and artist groupings, so gate it here (a synchronous Home would blow 16 ms).
+                ("Home", Route::Home),
+            ] {
+                let mut s = make();
+                s.media.wire(Arc::new(|| {}));
+                s.warmer.wire(); // the off-thread browse-model builder (F-P1)
+                let pid = seed_playlist(&mut s, 24);
+                // Targets for the detail routes WITHOUT warming the grid grouping: a manual
+                // album ref / artist name, so the cold cache below is genuinely cold.
+                if route == Route::Album {
+                    s.open_album = s.library.first().and_then(|t| {
+                        t.album.as_deref().map(|name| AlbumRef {
+                            key: t.album_key,
+                            name: name.to_string(),
+                            album: t.album_ref,
+                        })
+                    });
+                }
+                s.open_playlist = Some(pid);
+                // Mount the chrome on a NEUTRAL, light route (the Tracks list touches no album
+                // / artist grouping), so the grouping / resolution is still cold when we
+                // navigate to the page but the mount cost does not pollute the cold paint.
+                s.route = Route::Library;
+                let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+                rt.frame(0.0);
+                rt.frame(0.016);
+                // RAW COLD: first paint at the page, warmer not yet landed -> a skeleton.
+                rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
+                let t = Instant::now();
+                rt.frame(1.0);
+                let raw_cold = t.elapsed();
+                // Let the off-thread builds (grouping / resolution, then the scan model the
+                // real album frame kicks) and the covers settle, then measure the warm frame.
+                rt.update(|s: &mut State, _tx: &mut Tx| {
+                    s.settle_warm();
+                    s.media.settle();
+                });
+                rt.frame(1.5);
+                rt.update(|s: &mut State, _tx: &mut Tx| {
+                    s.settle_warm();
+                    s.media.settle();
+                });
+                // The warm steady-state paint, BEST of three (like the re-nav gate), so a
+                // one-off scheduler hiccup does not flake the budget while a real regression
+                // (synchronous build / blocking cover read) still fails every sample.
+                let mut prewarmed = std::time::Duration::MAX;
+                for i in 0..3 {
+                    rt.invalidate();
+                    let t = Instant::now();
+                    rt.frame(2.0 + i as f64);
+                    prewarmed = prewarmed.min(t.elapsed());
+                }
+                eprintln!(
+                    "[nav-prewarm {label}] {name:<8} raw-cold(skeleton) {raw_cold:>9.2?}   pre-warmed {prewarmed:>9.2?}"
+                );
+                // GATE the pre-warmed first-paint (the <16 ms steady state once the off-thread
+                // build + covers have landed): the tripwire that goes red if the synchronous
+                // O(library) build (or a blocking per-tile cover read) returns to the view. The
+                // raw-cold skeleton paint is REPORTED, not gated: it is subject to mount /
+                // route-transition noise, and the skeleton-first behaviour itself is pinned by
+                // the always-run `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`.
+                if gated && !cfg!(debug_assertions) {
+                    let pw = prewarmed.as_secs_f64() * 1000.0;
+                    assert!(
+                        pw < 16.0,
+                        "[nav-prewarm {label}] {name} pre-warmed first-paint {pw:.2} ms exceeds \
+                         16 ms: once the off-thread build has landed the page must paint within a \
+                         frame (did the synchronous O(library) build return to the view?)."
+                    );
+                }
             }
         }
 
@@ -8718,6 +9220,16 @@ mod tests {
             let budget = (n <= 2_047).then_some(16.0);
             run(&format!("synthetic n={n}"), s, budget);
         }
+        // Skeleton-first + pre-warmed gates (F-P1), gated at the Genshin-complaint scale.
+        run_prewarm(
+            "synthetic n=2047",
+            || {
+                let mut s = State::new(PlayerHandle::offline());
+                s.library = synth_lib(2_047);
+                s
+            },
+            true,
+        );
 
         // ---- B2: the REAL library (read-only), if present -------------------------------------
         let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
@@ -8732,6 +9244,20 @@ mod tests {
                         "[nav real] library {} -- {} tracks (real embedded covers, read-only)",
                         root.display(),
                         views.len()
+                    );
+                    // Pre-warmed/skeleton baselines on the REAL library (NON-gated: the real
+                    // one-time build cost stays visible without flaking CI). Clone the host +
+                    // views so each page gets a fresh, genuinely-cold State.
+                    let host_c = host.clone();
+                    let views_c = views.clone();
+                    run_prewarm(
+                        "real",
+                        move || {
+                            let mut s = State::new(host_c.clone());
+                            s.library = views_c.clone();
+                            s
+                        },
+                        false,
                     );
                     let mut s = State::new(host);
                     s.library = views;
@@ -21933,6 +22459,177 @@ mod tests {
         );
     }
 
+    /// The ASYNC scan model (the album-detail Scans gallery's off-thread path) re-validates its
+    /// side set off the UI thread on each VISIT (the F-P1 staleness fix): after a side-file-only
+    /// change (tracks, and so `library_fingerprint`, unchanged), a REVISIT rebuilds the model
+    /// instead of serving the stale cached one. The sync `scan_model` guards this for its own
+    /// path; this pins the async `scan_model_ready` path the album-detail VIEW actually uses.
+    #[test]
+    fn async_scan_model_rebuilds_on_a_side_set_change_across_a_revisit() {
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("async_scans_staleness");
+        // Embedded cover art, so `front.jpg` is a genuine scan (not the dropped header cover).
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+        host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+        let mut s = State::new(host);
+        s.warmer.wire(); // the async (off-thread) scan path, as the running app uses
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+
+        let ready_model = |sr: ScanReady| -> Option<std::rc::Rc<crate::scans::ScanModel>> {
+            match sr {
+                ScanReady::Ready(m) => m,
+                ScanReady::Pending => panic!("expected a Ready scan model, got Pending"),
+            }
+        };
+
+        // First visit: the model builds off the UI thread (Pending until it lands).
+        assert!(
+            matches!(s.scan_model_ready(&album), ScanReady::Pending),
+            "a cold first visit is Pending while the model builds off-thread"
+        );
+        s.settle_warm();
+        let m1 = ready_model(s.scan_model_ready(&album)).expect("one image scan (front.jpg)");
+        assert_eq!(
+            m1.items.len(),
+            1,
+            "front.jpg is the only scan on the first visit"
+        );
+
+        // A side-file-only change (add a booklet scan) with the SAME tracks: the library
+        // fingerprint must NOT move, so a fingerprint-keyed async cache would serve stale.
+        let fp_before = s.library_fingerprint();
+        test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+        s.host
+            .set_sources(&[(root, true)])
+            .expect("rescan picks up the added side file");
+        assert_eq!(
+            s.library_fingerprint(),
+            fp_before,
+            "a side-file-only change does not move the track-only library fingerprint"
+        );
+
+        // Same visit (not re-validated yet): the cached model is still served, unchanged.
+        assert_eq!(
+            ready_model(s.scan_model_ready(&album)).map(|m| m.items.len()),
+            Some(1),
+            "within one visit the cached model is served (staleness is bounded to the visit)"
+        );
+        s.settle_warm();
+
+        // A REVISIT (a navigation clears `scan_revalidated`): the side set is re-validated off
+        // the UI thread and the model is rebuilt to include the newly added scan.
+        s.scan_revalidated.set(false);
+        let _ = s.scan_model_ready(&album); // serves stale + schedules the off-thread re-validate
+        s.settle_warm();
+        let m2 = ready_model(s.scan_model_ready(&album)).expect("the album still has image scans");
+        assert_eq!(
+            m2.items.len(),
+            2,
+            "the revisit rebuilt the model with the added scan (not the stale one-image model)"
+        );
+    }
+
+    /// The album-detail Scans section streams in off the UI thread (F-P1): with the warmer wired
+    /// and the album grouping already warm, the first frame that reaches the section shows the
+    /// `scans-pending` placeholder and NO grid; once the scan model lands it flips to the real
+    /// `scans-section`. Asserts the skeleton-vs-real distinction and the real scan count.
+    #[test]
+    fn album_detail_scans_section_goes_pending_then_ready_off_thread() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_pending_ready");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+        test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+        host.set_sources(&[(root, true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.warmer.wire();
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+
+        // Placeholder on the first build (asserted at the STATE level so it is DETERMINISTIC):
+        // the async accessor reports `Pending` on the first visit, which the album-detail view
+        // renders as the `scans-pending` placeholder. (An offline scan build is near-instant, so
+        // a RENDERED Pending frame is racy: the worker's repaint poke lands the model within the
+        // same `rt.frame`. The state accessor pins the Pending branch without that race.)
+        assert!(
+            matches!(s.scan_model_ready(&album), ScanReady::Pending),
+            "the Scans section is Pending (placeholder) on the first visit, before the model builds"
+        );
+        s.settle_warm();
+        match s.scan_model_ready(&album) {
+            ScanReady::Ready(Some(m)) => assert_eq!(
+                m.items.len(),
+                2,
+                "both scans (front + booklet) resolve once the off-thread model settles"
+            ),
+            _ => panic!("expected a Ready scan model after the off-thread build settles"),
+        }
+
+        // Through the real album-detail VIEW: once the grouping warms, the real `scans-section`
+        // renders (the model is cached from above), never the pending placeholder. Ignore
+        // `exiting` elements (a replaced key lingers through its exit transition).
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+        let has = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+        };
+        rt.frame(0.0); // page-level skeleton while the album grouping builds off-thread
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(0.0); // grouping warm -> real page; second frame reads back the pane width
+        rt.frame(0.0);
+        assert!(
+            has(&rt, "scans-section"),
+            "the real Scans grid renders in the album-detail view once the model is warm"
+        );
+        assert!(
+            !has(&rt, "scans-pending"),
+            "no pending placeholder once the real grid paints"
+        );
+    }
+
     /// Encode a tiny solid-colour raster to in-memory bytes with real headers, so the
     /// indexer reads a format + dims and the media cache decodes a real texture.
     #[cfg(test)]
@@ -21966,7 +22663,10 @@ mod tests {
                 "TRACKNUMBER=1",
             ]),
         );
-        // A multi-format, multi-role side set: Front, Obi (JXL), two Booklets, Back.
+        // A multi-format, multi-role side set: Front, Obi (JXL), two Booklets, Back. Each raster
+        // has DISTINCT dimensions so the content-dedup (keyed on `(size, dims)` for a local scan
+        // with no content hash) keeps all five: same-size solid-color JPEGs/PNGs encode to the
+        // same byte length regardless of color, so equal-dimension fixtures would collapse to one.
         test_fixtures::put(
             &root,
             "Album/front.jpg",
@@ -21975,7 +22675,7 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
@@ -21985,7 +22685,7 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/booklet (2).png",
-            &scan_fixture_raster(40, 56, [60, 200, 120], image::ImageFormat::Png),
+            &scan_fixture_raster(42, 58, [60, 200, 120], image::ImageFormat::Png),
         );
         test_fixtures::put(&root, "Album/obi.jxl", include_bytes!("testdata/tiny.jxl"));
         host.set_sources(&[(root, true)]).expect("scan");
@@ -22304,10 +23004,13 @@ mod tests {
             "Album/booklet.png",
             &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
         );
+        // Distinct dimensions from the 60x60 `front.jpg` cover so the content-aware cover drop (which
+        // removes byte-identical COPIES of the header cover) keeps this genuinely-different Back scan:
+        // a solid-color JPEG of a given size encodes to the same byte length regardless of color.
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         host.set_sources(&[(root, true)]).expect("scan");
 
@@ -22420,10 +23123,14 @@ mod tests {
             "Album/booklet.png",
             &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
         );
+        // Distinct dimensions from `front.jpg` so the content-dedup (keyed on `(size, dims)` when
+        // the local scan computes no content hash) keeps this a separate scan: a solid-color JPEG
+        // of a given size encodes to the same byte length regardless of color, so two 60x60 JPEGs
+        // would otherwise collapse to one.
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         host.set_sources(&[(root, true)]).expect("scan");
         let mut s = State::new(host);
@@ -22756,31 +23463,59 @@ mod tests {
             .expect("scan the library");
         let mut s = State::new(host);
 
-        // The richest album: the one whose image-scan model has the most items (the Genshin
-        // Symphony (Live) gallery). Collect the distinct album refs first so each is scanned once.
+        // The album with the most RAW image side files (the Genshin Symphony (Live) gallery, whose
+        // disc-1 scans are byte-identical duplicates of its disc-0 scans). Selecting by the raw
+        // on-disk side count (not the de-duplicated model count) reliably targets that duplicate
+        // album, so the dedup-collapse assertion below has duplicates to collapse. Collect the
+        // distinct album refs first so each is scanned once.
         let mut refs: Vec<soul_player_host::AlbumUidRef> =
             s.library.iter().filter_map(|t| t.album_ref).collect();
         refs.sort_by_key(|a| (a.source_uid, a.album_uid));
         refs.dedup();
+        let raw_image_count = |a: &soul_player_host::AlbumUidRef| {
+            s.host
+                .album_side_views(*a)
+                .iter()
+                .filter(|v| v.kind == soul_player_host::SideKind::Image)
+                .count()
+        };
         let album = refs
             .iter()
             .copied()
             .filter(|a| s.scan_model(a).is_some())
-            .max_by_key(|a| s.scan_model(a).map_or(0, |m| m.items.len()))
+            .max_by_key(raw_image_count)
             .expect("at least one album resolves an image-bearing scan model");
         let model = s.scan_model(&album).expect("the album has image scans");
 
-        // (1) Exactly 71 image scans, role-ordered (Front is the de-facto cover, first),
-        // multi-disc (album-level disc 0 scans plus `Disc 1 - ...` prefixed disc 1 scans). The
-        // album's external Front cover side file is excluded as a duplicate of the album header
-        // (the scans-fix pass), so the count is 71 (was 72); it is a JPEG, so the JXL count is
-        // unchanged (verified on `E:\audio-library`: items=71, item[0]=Front, jxl=68).
+        // (1) The raw gallery lists 71 image side files (the external Front cover is already excluded
+        // as the album-header duplicate). On disk EVERY scan exists twice -- a plain name and a byte-
+        // identical `Disc 1 - ` prefixed copy -- so the host parses the prefixed set as "disc 1" and
+        // trips a FALSE multi-disc of the same pictures. The content de-duplication (Resp-D Fix 1)
+        // collapses each byte-identical pair to its lower-disc representative, and the content-aware
+        // cover drop removes the `Disc 1 - cover.jpg` copy of the header cover too, so the grid shows
+        // each unique scan ONCE, the false second disc is gone, and the model is SINGLE-disc and
+        // ~half the raw count. Role-ordered (Front leads). The raw side count is read from the host to
+        // prove the collapse (verified on `E:\audio-library`: raw=71, unique=35, jxl=34, multi_disc
+        // false).
+        let cover = s.host.album_cover_side_index(album);
+        let raw_images = s
+            .host
+            .album_side_views(album)
+            .iter()
+            .filter(|v| v.kind == soul_player_host::SideKind::Image && Some(v.index) != cover)
+            .count();
+        let unique = model.items.len();
         assert_eq!(
-            model.items.len(),
-            71,
-            "the richest album has 71 side images (68 JPEG XL + 3 JPEG; the external Front cover is \
-             excluded as the album-header duplicate); got {}",
-            model.items.len()
+            raw_images, 71,
+            "the raw gallery lists 71 image side files (pre-dedup); got {raw_images}"
+        );
+        assert_eq!(
+            unique, 35,
+            "content dedup collapses the byte-identical disc-1 duplicates to 35 unique scans; got {unique}"
+        );
+        assert!(
+            unique < raw_images,
+            "the duplicates really collapsed: {unique} unique < {raw_images} raw"
         );
         assert_eq!(
             model.items[0].role,
@@ -22788,15 +23523,16 @@ mod tests {
             "the grid leads with the Front cover"
         );
         assert!(
-            model.multi_disc,
-            "the album is multi-disc (disc-0 album scans + disc-1 `Disc 1 - ...` scans)"
+            !model.multi_disc,
+            "every disc-1 scan (including the cover copy) was a duplicate, so after dedup the album \
+             is single-disc"
         );
         let jxl = model
             .items
             .iter()
             .filter(|i| i.format == Some(soul_player_host::ImageFormat::Jxl))
             .count();
-        assert_eq!(jxl, 68, "68 of the scans are JPEG XL; got {jxl}");
+        assert_eq!(jxl, 34, "34 of the unique scans are JPEG XL; got {jxl}");
 
         // (2) Every scan decodes to a real texture or resolves to a placeholder, no panic. The
         // media pool decodes off the UI thread; schedule every thumb, `settle` until the pool
@@ -22830,8 +23566,8 @@ mod tests {
         let elapsed = t.elapsed();
         assert_eq!(
             decoded + placeholder + errored,
-            71,
-            "every scan resolves to a texture or a placeholder, none panics"
+            unique,
+            "every unique scan resolves to a texture or a placeholder, none panics"
         );
         assert_eq!(errored, 0, "no scan decodes to a texture error");
 
@@ -22863,11 +23599,11 @@ mod tests {
         );
 
         eprintln!(
-            "PASS real_library_scans_v1: richest album has {} scans ({jxl} JXL + {} other), \
-             decoded {decoded} / {placeholder} placeholder, multi_disc={}; library byte-for-byte \
-             unchanged ({} files scanned); thumb decode wall {elapsed:?}",
-            model.items.len(),
-            model.items.len() - jxl,
+            "PASS real_library_scans_v1: richest album {raw_images} raw scans -> {unique} unique \
+             after dedup ({jxl} JXL + {} other), decoded {decoded} / {placeholder} placeholder, \
+             multi_disc={}; library byte-for-byte unchanged ({} files scanned); thumb decode wall \
+             {elapsed:?}",
+            unique - jxl,
             model.multi_disc,
             before.len(),
         );
@@ -22959,10 +23695,14 @@ mod tests {
             "Album/front.jpg",
             &scan_fixture_raster(60, 60, [180, 120, 60], image::ImageFormat::Jpeg),
         );
+        // Each disc's scans carry DISTINCT dimensions so the content-dedup keeps them: this is a
+        // GENUINE multi-disc album (different pictures per disc), not the duplicate-file case the
+        // dedup collapses, and equal-size solid-color rasters would otherwise alias on `(size,
+        // dims)` (a local scan computes no content hash).
         test_fixtures::put(
             &root,
             "Album/Disc 1 - front.jpg",
-            &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [200, 60, 60], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
@@ -22972,12 +23712,12 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/Disc 2 - front.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(64, 64, [60, 60, 200], image::ImageFormat::Jpeg),
         );
         test_fixtures::put(
             &root,
             "Album/Disc 2 - back.jpg",
-            &scan_fixture_raster(60, 60, [200, 200, 60], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(66, 66, [200, 200, 60], image::ImageFormat::Jpeg),
         );
         host.set_sources(&[(root, true)]).expect("scan");
 
@@ -23111,8 +23851,9 @@ mod tests {
 
     /// The scans grid REFLOWS: rendered at a narrow (but still desktop) window it packs
     /// FEWER cells per row than at a wide one. Both widths render the SAME grid on the SAME
-    /// album page (not two different pages), so the column delta is the flow's own flex-wrap,
-    /// counted from the cells that share the top row's y.
+    /// album page (not two different pages), so the column delta is the virtualized grid's
+    /// own column chunking (`grid::columns` -> `flatten_rows`), counted from the cells that
+    /// share the top row's y.
     #[test]
     fn scans_grid_reflows_to_fewer_columns_at_a_narrower_width() {
         use rune::{Env, Runtime};
@@ -23141,13 +23882,16 @@ mod tests {
         test_fixtures::put(
             &root,
             "Album/back.jpg",
-            &scan_fixture_raster(60, 60, [60, 60, 200], image::ImageFormat::Jpeg),
+            &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
-        for i in 1..=10 {
+        // Each booklet gets a DISTINCT height so the content-dedup keeps all ten: byte-identical
+        // PNGs (same dims + color) collapse to one, which would leave too few cells to reflow. The
+        // small height spread does not change the fixed grid column width, only each cell's aspect.
+        for i in 1..=10u32 {
             test_fixtures::put(
                 &root,
                 &format!("Album/booklet ({i}).png"),
-                &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+                &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
             );
         }
         host.set_sources(&[(root, true)]).expect("scan");
@@ -23213,6 +23957,227 @@ mod tests {
         assert!(
             narrow < wide,
             "the grid reflows to FEWER columns as it narrows (wide={wide}, narrow={narrow})"
+        );
+    }
+
+    /// A tall scan set (28 scans, more than any one screenful) at a SHORT window for the
+    /// album detail page. Resp-E's TDD proof: the Scans grid is now ONE virtualized
+    /// `El::virtual_rows` list (`views::scans::section`), so the FIRST paint builds only the
+    /// on-screen window of cells -- and so schedules a decode (`State::media::scan_image`,
+    /// called once per built [`crate::views::scans::cell`]) for only those -- not every one
+    /// of the 28 scans unconditionally. Scrolling down then builds cells that were not
+    /// mounted a moment ago (the hard "scrolling reveals the rest" constraint); the media
+    /// pool itself is untouched (that is a separate task), only WHICH cells ask it to decode.
+    #[test]
+    fn scans_grid_virtualizes_builds_only_the_visible_window_and_more_on_scroll() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_virtualize");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        // 28 single-disc scans, each a DISTINCT height so the content-dedup (keyed on
+        // `(size, dims)` for a local scan with no content hash) keeps every one: more than
+        // any single screenful can show at once.
+        const N: u32 = 28;
+        for i in 1..=N {
+            test_fixtures::put(
+                &root,
+                &format!("Album/booklet ({i}).png"),
+                &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+            );
+        }
+        host.set_sources(&[(root, true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        let model = s.scan_model(&album).expect("the album has image scans");
+        assert_eq!(
+            model.items.len(),
+            N as usize,
+            "every distinct-height scan survives the content dedup"
+        );
+        assert!(!model.multi_disc, "a single folder of scans is single-disc");
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+
+        fn scan_cells(rt: &Runtime<State>) -> std::collections::HashSet<u32> {
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+                .collect()
+        }
+
+        // A SHORT window: the hero + one track + the grid overflow it, so the grid's own
+        // virtualized viewport only covers a few rows.
+        let mut rt = Runtime::new(s, view, (900.0, 220.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0); // the second frame reads back the measured content-pane width
+
+        let built_first_paint = scan_cells(&rt);
+        assert!(
+            !built_first_paint.is_empty(),
+            "at least the first row builds (non-vacuous)"
+        );
+        assert!(
+            built_first_paint.len() < N as usize,
+            "first paint builds only the on-screen window, not every one of the {N} scans \
+             (built {})",
+            built_first_paint.len()
+        );
+        assert!(
+            built_first_paint.len() <= 12,
+            "the window is a handful of rows, not a large fraction of the 28-scan grid \
+             (built {})",
+            built_first_paint.len()
+        );
+
+        // Scrolling down builds cells that were not there a moment ago.
+        rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 4000.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let built_after_scroll = scan_cells(&rt);
+        assert!(
+            built_after_scroll
+                .iter()
+                .any(|idx| !built_first_paint.contains(idx)),
+            "scrolling down builds scans that were off-screen a moment ago (first paint \
+             {built_first_paint:?}, after scroll {built_after_scroll:?})"
+        );
+    }
+
+    /// Resp-E's second TDD proof: a cell the virtualized grid only built AFTER scrolling to
+    /// it still opens the fullscreen viewer at its correct ABSOLUTE position in the
+    /// role-ordered `ScanModel::items` (the viewer's own index space), not a row-local or
+    /// chunk-relative index. Guards the exact bug a naive `positions.chunks(cols)` rewrite
+    /// could introduce: handing [`crate::views::scans::cell`] an index relative to its row or
+    /// chunk instead of the scan's true position in the model.
+    #[test]
+    fn scans_grid_virtualized_cell_opens_the_viewer_at_its_absolute_model_position() {
+        use rune::{Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        let host = PlayerHandle::offline();
+        let root = e2e_lib_dir("scans_virtualize_viewer_index");
+        test_fixtures::put(
+            &root,
+            "Album/01.flac",
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=A",
+                "ARTIST=B",
+                "TITLE=T",
+                "TRACKNUMBER=1",
+            ]),
+        );
+        const N: u32 = 28;
+        for i in 1..=N {
+            test_fixtures::put(
+                &root,
+                &format!("Album/booklet ({i}).png"),
+                &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+            );
+        }
+        host.set_sources(&[(root, true)]).expect("scan");
+
+        let mut s = State::new(host);
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        let model = s.scan_model(&album).expect("the album has image scans");
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (900.0, 500.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        fn mounted_scan_indices(rt: &Runtime<State>) -> std::collections::HashSet<u32> {
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+                .collect()
+        }
+        let before = mounted_scan_indices(&rt);
+
+        rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 4000.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Among the scans newly built by the scroll, click the one that is FULLY on-screen
+        // (its clipped `visible` rect, not the raw layout rect, which can extend past the
+        // viewport for a row only PARTIALLY revealed at the overscan edge -- clicking that
+        // row's unclipped center would miss the actual hit area and is not what a real
+        // pointer click could ever do).
+        let target = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+                (!before.contains(&idx) && (e.visible[3] - e.rect[3]).abs() < 0.5)
+                    .then_some((idx, e.visible))
+            })
+            .next()
+            .expect(
+                "scrolling revealed at least one FULLY on-screen scan that was not built before",
+            );
+        let (newly_visible, visible_rect) = target;
+
+        let expected_cur = model
+            .items
+            .iter()
+            .position(|it| it.index == newly_visible)
+            .expect("the clicked scan is one of the model's items");
+
+        let (x, y) = (
+            visible_rect[0] + visible_rect[2] * 0.5,
+            visible_rect[1] + visible_rect[3] * 0.5,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.scans_viewer.map(|v| v.cur),
+            Some(expected_cur),
+            "a virtualized cell (built only after scrolling to it) still opens the viewer at \
+             its ABSOLUTE position in the role-ordered model ({expected_cur} for scan index \
+             {newly_visible}), not a row-local or chunk-relative index"
         );
     }
 

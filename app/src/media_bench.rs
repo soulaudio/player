@@ -561,7 +561,7 @@ fn bench_scan_disk_hit() {
 ///     present as a byte-identical `Disc 1 - ` copy (the plain name parsed as disc 0, the prefixed
 ///     copy as disc 1), with no content hash and matching `(size, dims)` -- the real-library shape.
 ///     `build_scan_model` must collapse it to `N` single-disc survivors; that invariant is asserted
-///     RELEASE-gated (a debug build just prints, mirroring `bench_nav_first_paint`); and
+///     RELEASE-gated (a debug build just prints, mirroring `bench_pr_nav_first_paint`); and
 ///   * a REAL-library layer (self-skips when `SOUL_MEDIA_BENCH_LIB` is absent): the richest album's
 ///     raw image-scan count vs its unique count after dedup, `multi_disc` before/after, and the cold
 ///     scan-grid "all thumbs ready" wall-clock for the RAW set (decodes the duplicates too) vs the
@@ -829,7 +829,7 @@ fn bench_scan_fixture_dir(tag: &str) -> PathBuf {
 /// `bench_scan_grid_dedup`'s dual layers:
 ///   * a SYNTHETIC 40-scan single-disc album, ALWAYS runs: rendered through the REAL
 ///     top-level `view` (a `rune::Runtime`) in a SHORT window. GATES (release-only,
-///     mirroring `bench_nav_first_paint`/`bench_scan_grid_dedup`; a debug build just prints)
+///     mirroring `bench_pr_nav_first_paint`/`bench_scan_grid_dedup`; a debug build just prints)
 ///     that first paint builds strictly fewer `scan-*` cells than the full 40 -- the exact
 ///     regression this task exists to prevent is a return to building every scan
 ///     unconditionally. Deterministic (counts built elements, not a wall-clock), so it runs

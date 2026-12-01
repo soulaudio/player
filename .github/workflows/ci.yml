@@ -194,7 +194,7 @@ jobs:
           fi
 
       # Nav-instant latency gate (nav-latency-report B1): a RELEASE run of the #[ignore]
-      # `bench_nav_first_paint`, whose budget assert FAILS if a browse nav no longer paints
+      # `bench_pr_nav_first_paint`, whose budget assert FAILS if a browse nav no longer paints
       # within one 16 ms frame, i.e. if blocking cover I/O or un-memoized grouping creeps back
       # onto the view build. Release-only (debug is unoptimized, ~50-100x slower, so the assert
       # is release-gated); the synthetic B1 layer needs no real library, so it is deterministic.
@@ -202,7 +202,7 @@ jobs:
       # when SOUL_MEDIA_BENCH_LIB is absent.
       - name: Nav first-paint budget (release)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_nav_first_paint -- --ignored --nocapture
+        run: xvfb-run -a cargo test --release bench_pr_nav_first_paint -- --ignored --nocapture
 
       # Queue-instant latency gate (responsiveness-audit F-Q1): a RELEASE run of the #[ignore]
       # `bench_queue_op_latency`, whose budget assert FAILS if a queue op (add-album / add-track /

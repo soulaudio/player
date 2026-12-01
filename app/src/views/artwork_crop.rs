@@ -23,7 +23,7 @@ use rune::{
 use crate::State;
 use crate::media::{DisplaySize, MediaKey};
 use crate::theme::Palette;
-use crate::ui::{fx, radius, space, type_};
+use crate::ui::{fx, radius, space};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
 use crate::views::dialog;
 use crate::views::icons;
@@ -425,7 +425,9 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
     ]);
 
     // Content-sized (the crop frame sets the width), so build the card inline with
-    // the shared dialog tokens rather than the max-width `dialog::card`.
+    // the shared dialog tokens rather than the max-width `dialog::card`. Left-aligned
+    // like every other dialog (no `.center()`): the crop frame sets the width, so the
+    // shared `heading` + the footer sit flush to the padding edges, not centred.
     let panel = col()
         .key("artwork-crop-dialog")
         .focus_group()
@@ -434,17 +436,11 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
         .border(1.0, p.border)
         .padding(space::XL)
         .gap(space::LG)
-        .center()
-        .child(
-            text(t!("artwork.cropTitle").to_string())
-                .font(type_::HEADING)
-                .color(p.fg),
-        )
-        .child(
-            text(t!("artwork.cropHint").to_string())
-                .font(type_::CAPTION)
-                .color(p.text_secondary),
-        )
+        .child(dialog::heading(
+            t!("artwork.cropTitle").to_string(),
+            Some(t!("artwork.cropHint").to_string()),
+            p,
+        ))
         .child(crop_view(s, crop, p))
         .child(zoom_row)
         .child(footer);

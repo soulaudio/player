@@ -34,6 +34,11 @@
 #[path = "gen.rs"]
 pub(crate) mod generators;
 
+// Load composites (task 6): bigger-library / image-load-under-concurrency benches -- warm-vs-
+// cold cache-hit speedup, a concurrent decode-pool burst, cache boundedness under decode churn,
+// and a 1M-track Albums-grid scroll report. See `load`'s own module doc for the breakdown.
+pub(crate) mod load;
+
 // Decode benchmarks (migrated out of the old release-bench module, which is now deleted): the
 // PR-tier synthetic/tiny-fixture gates (`bench_pr_decode_*`, including the always-run parity
 // half of the old combined decoder-perf bench) and the real-library layer (`bench_real_decode_*`,

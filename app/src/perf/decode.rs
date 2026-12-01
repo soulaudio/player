@@ -9,7 +9,11 @@
 //!   `bench_pr_decode_parallel` -- plus `bench_pr_decode_parity`, the always-run HALF of the old
 //!   combined `bench_decoder_perf` (the tiny 2x2 `tiny.jxl` fixture's single-vs-parallel
 //!   byte-identical parity invariant, the pool-width-stays-2..=12 invariant, and the synthetic
-//!   per-format cold-decode cost table), split out from the real-library half below.
+//!   per-format cold-decode cost table), split out from the real-library half below. Task 5b adds
+//!   the NEW multi-format coverage on top: `bench_pr_decode_formats_parity` (JPEG/PNG/WebP/JXL
+//!   each decoded to a known dims + RGBA length + corner pixel, plus a routing/truncation smoke),
+//!   `bench_pr_decode_downsample` (the tiered decode-to-tier path never upscales, always lands in
+//!   tier), and `bench_pr_decode_alloc` (`alloc_probe` on one cold synthetic decode).
 //! * The real-library layer (`bench_real_decode_*`): self-skips (prints a SKIP line) when
 //!   `SOUL_MEDIA_BENCH_LIB` (default `E:\audio-library`) is absent. `bench_real_decode` and
 //!   `bench_real_decode_throughput` are the old `bench_real_decode`/`bench_real_throughput`
@@ -59,6 +63,53 @@ pub(crate) fn fixture_jpeg(px: u32) -> Vec<u8> {
 /// The checked-in tiny JXL fixture (2x2) used by `media::decode`'s JXL tests.
 pub(crate) fn fixture_jxl() -> Vec<u8> {
     include_bytes!("testdata/tiny.jxl").to_vec()
+}
+
+/// A `px`x`px` RGBA PNG, encoded in-memory (the [`quadrant_rgba`] pattern), for format-parity
+/// coverage (task 5b): generated at RUNTIME via the `image` crate's PNG encoder, exactly like
+/// [`fixture_jpeg`] above, so no binary blob is committed. PNG is lossless, so
+/// `bench_pr_decode_formats_parity` asserts its corner pixel EXACT.
+pub(crate) fn fixture_png(px: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(quadrant_rgba(px))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+/// A `px`x`px` RGBA WebP, encoded in-memory (the [`quadrant_rgba`] pattern), for format-parity
+/// coverage (task 5b): generated at RUNTIME via the `image` crate's WebP encoder, same as
+/// [`fixture_png`], no binary blob committed.
+///
+/// NOTE this build genuinely CAN encode WebP: `image` 0.25's `webp` Cargo feature (already on in
+/// `Cargo.toml`, enabled for DECODE) pulls in `image-webp`, which also ships a lossless VP8L
+/// encoder (`write_to(.., ImageFormat::WebP)` dispatches to `WebPEncoder::new_lossless`;
+/// confirmed by reading the vendored `image-0.25.9/src/codecs/webp/encoder.rs`). So the format-
+/// parity bench exercises a REAL WebP round-trip here, not just the `decode_kind` routing --
+/// unlike a build where `image`'s webp support really is decode-only, which would have to fall
+/// back to a routing-only check (see the bench's doc comment).
+pub(crate) fn fixture_webp(px: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(quadrant_rgba(px))
+        .write_to(&mut out, image::ImageFormat::WebP)
+        .expect("encode webp (lossless VP8L; the `webp` feature is already on for decode)");
+    out.into_inner()
+}
+
+/// The shared four-quadrant pattern [`fixture_png`]/[`fixture_webp`] encode: opaque RED top-left,
+/// GREEN top-right, BLUE bottom-left, YELLOW bottom-right -- the SAME four colors the committed
+/// `tiny.jxl` fixture decodes to (`media::decode::tests::EXPECTED_TINY_RGBA`), so one known
+/// corner-pixel expectation (opaque red at `(0, 0)`) reads identically across every lossless
+/// format `bench_pr_decode_formats_parity` checks. `px` should be even; an odd size just puts the
+/// extra center row/column on the bottom/right quadrant, which does not affect the corner pixel.
+fn quadrant_rgba(px: u32) -> image::RgbaImage {
+    let half = px / 2;
+    image::RgbaImage::from_fn(px, px, |x, y| match (x < half, y < half) {
+        (true, true) => image::Rgba([255, 0, 0, 255]),
+        (false, true) => image::Rgba([0, 255, 0, 255]),
+        (true, false) => image::Rgba([0, 0, 255, 255]),
+        (false, false) => image::Rgba([255, 255, 0, 255]),
+    })
 }
 
 /// Time `iters` runs of `f`, emit the per-iter mean + total ms as `PERF decode/<name>` lines
@@ -242,6 +293,181 @@ fn bench_pr_decode_parity() {
     time_ms("png_2048_full_res_decode", 10, || {
         let _ = std::hint::black_box(image::load_from_memory(&png).map(|i| i.to_rgba8()));
     });
+}
+
+/// PR gate (task 5b, NEW coverage): format-parity across every raster the `image` path supports
+/// (JPEG, PNG, WebP) plus JXL, decoded through the SAME entry points the other benches in this
+/// file use (`decode_image_rgba` for the `image`-crate formats, `crate::media::decode::
+/// decode_jxl_rgba` for JXL) -- not a second decode path. For each format this asserts, UNCONDI-
+/// TIONALLY (structural correctness invariants, never release-gated): the decoded dims match
+/// what was encoded, the RGBA buffer length is exactly `w*h*4`, and a KNOWN corner pixel -- EXACT
+/// for the three lossless formats (PNG/WebP/JXL, whose fixtures share one red/green/blue/yellow
+/// quadrant scheme, see [`quadrant_rgba`]), within a generous per-channel tolerance for JPEG
+/// (lossy DCT + 4:2:0 chroma subsampling shift individual pixel values even on `fixture_jpeg`'s
+/// smooth gradient; the tolerance only guards a catastrophic decode -- wrong channel order, a
+/// flat wrong color, a short buffer -- never a byte-exact regression a lossy codec cannot
+/// promise).
+///
+/// Then a LIGHT routing/truncation smoke, not a duplicate of `media::decode::tests`' own
+/// `decode_kind_routes_each_format_to_its_decoder` / `decode_jxl_rgba_errs_on_truncated_bytes_
+/// without_panicking` (which already assert those unconditionally at the unit level): AVIF/HEIC/
+/// unknown route to `Decode::Broken` and are never fetched (`is_decodable` is false), and a
+/// truncated `tiny.jxl` (`&bytes[..8]`) returns `Err`, never panics or hangs.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_pr_decode_formats_parity() {
+    use crate::media::decode::{Decode, decode_jxl_rgba, decode_kind, is_decodable};
+    use soul_player_host::ImageFormat;
+
+    const PX: u32 = 64;
+    // JPEG is lossy (DCT + 4:2:0 chroma subsampling): even `fixture_jpeg`'s smooth per-pixel
+    // gradient does not round-trip byte-exact. Generous enough to absorb that, tight enough to
+    // still catch a wrong-channel/garbage/flat-color decode.
+    const JPEG_TOL: u8 = 24;
+
+    // ---- JPEG: lossy, approximate corner pixel -------------------------------------------------
+    {
+        let bytes = fixture_jpeg(PX);
+        let (w, h, rgba) = decode_image_rgba(&bytes).expect("jpeg fixture decodes");
+        assert_eq!((w, h), (PX, PX), "jpeg decode preserves the encoded dims");
+        assert_eq!(rgba.len(), (w * h * 4) as usize, "rgba length == w*h*4");
+        let corner: [u8; 4] = rgba[..4].try_into().expect("at least 4 bytes");
+        let want = [0u8, 0, 128, 255]; // fixture_jpeg's pixel(0, 0) == Rgb([0, 0, 128])
+        for (i, (&got, &want)) in corner.iter().zip(want.iter()).enumerate() {
+            assert!(
+                got.abs_diff(want) <= JPEG_TOL,
+                "jpeg corner pixel channel {i}: got {got}, want ~{want} (+/-{JPEG_TOL}, lossy)"
+            );
+        }
+        crate::perf!("decode", "jpeg_parity", ok = 1.0);
+    }
+
+    // ---- PNG: lossless, exact corner pixel -----------------------------------------------------
+    {
+        let bytes = fixture_png(PX);
+        let (w, h, rgba) = decode_image_rgba(&bytes).expect("png fixture decodes");
+        assert_eq!((w, h), (PX, PX), "png decode preserves the encoded dims");
+        assert_eq!(rgba.len(), (w * h * 4) as usize, "rgba length == w*h*4");
+        let corner: [u8; 4] = rgba[..4].try_into().expect("at least 4 bytes");
+        assert_eq!(
+            corner,
+            [255, 0, 0, 255],
+            "png corner pixel is exact (lossless)"
+        );
+        crate::perf!("decode", "png_parity", ok = 1.0);
+    }
+
+    // ---- WebP: lossless (VP8L), exact corner pixel --------------------------------------------
+    {
+        let bytes = fixture_webp(PX);
+        let (w, h, rgba) = decode_image_rgba(&bytes).expect("webp fixture decodes");
+        assert_eq!((w, h), (PX, PX), "webp decode preserves the encoded dims");
+        assert_eq!(rgba.len(), (w * h * 4) as usize, "rgba length == w*h*4");
+        let corner: [u8; 4] = rgba[..4].try_into().expect("at least 4 bytes");
+        assert_eq!(
+            corner,
+            [255, 0, 0, 255],
+            "webp corner pixel is exact (lossless VP8L)"
+        );
+        crate::perf!("decode", "webp_parity", ok = 1.0);
+    }
+
+    // ---- JXL: the committed tiny fixture, lossless, pinned corner pixel ------------------------
+    {
+        let bytes = fixture_jxl();
+        let (w, h, rgba) = decode_jxl_rgba(&bytes).expect("jxl fixture decodes");
+        assert_eq!((w, h), (2, 2), "the tiny jxl fixture is 2x2");
+        assert_eq!(rgba.len(), (w * h * 4) as usize, "rgba length == w*h*4");
+        let corner: [u8; 4] = rgba[..4].try_into().expect("at least 4 bytes");
+        assert_eq!(
+            corner,
+            [255, 0, 0, 255],
+            "jxl corner pixel is exact (lossless; pinned in media::decode::tests)"
+        );
+        crate::perf!("decode", "jxl_parity", ok = 1.0);
+    }
+
+    // ---- Routing/truncation smoke (light; the unconditional unit coverage lives in media::decode) --
+    for fmt in [ImageFormat::Avif, ImageFormat::Heic] {
+        assert_eq!(
+            decode_kind(Some(fmt)),
+            Decode::Broken,
+            "{fmt:?} has no in-tree decoder; routes to the broken placeholder"
+        );
+        assert!(
+            !is_decodable(Some(fmt), None),
+            "{fmt:?} is never fetched/decoded"
+        );
+    }
+    assert_eq!(
+        decode_kind(None),
+        Decode::Broken,
+        "an unknown format routes to the broken placeholder"
+    );
+    let truncated = &fixture_jxl()[..8];
+    assert!(
+        decode_jxl_rgba(truncated).is_err(),
+        "a truncated jxl Errs, never panics or hangs"
+    );
+    crate::perf!("decode", "routing_truncation_smoke", ok = 1.0);
+}
+
+/// PR gate (task 5b, NEW coverage): the tiered decode-to-tier path (`crate::media::decode::
+/// decode_any_rgba`, the same unified entry `decode_any_downscales_a_jpeg_cover_to_tier` unit-
+/// tests and `bench_pr_decode_parity`'s `jpeg_2048_to_256_decoded_at_scale` times) NEVER upscales
+/// and ALWAYS lands within the requested tier: a LARGE synthetic JPEG decoded at a SMALL `max_px`
+/// tier comes back with its long edge `<= max_px` and never larger than the source in either
+/// dimension. Asserted UNCONDITIONALLY (a structural invariant, not a timing ratio).
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_pr_decode_downsample() {
+    use crate::media::decode::{Produced, decode_any_rgba};
+
+    const SRC: u32 = 2048;
+    const TIER: u32 = 256;
+    let jpeg = fixture_jpeg(SRC);
+    match decode_any_rgba(&jpeg, "image/jpeg", TIER) {
+        Produced::Rgba { w, h, rgba } => {
+            assert!(
+                w.max(h) <= TIER,
+                "downscaled to the {TIER}px tier, got {w}x{h}"
+            );
+            assert!(
+                w <= SRC && h <= SRC,
+                "a downscale never upscales past the source ({w}x{h} vs {SRC}x{SRC})"
+            );
+            assert_eq!(rgba.len(), (w * h * 4) as usize, "rgba length == w*h*4");
+            crate::perf!("decode", "downsample_out_px", px = f64::from(w.max(h)));
+        }
+        Produced::Encoded { .. } => panic!(
+            "expected Rgba, got Encoded (decode_any_rgba's re-encode path, never taken for a tier request)"
+        ),
+        Produced::Failed => panic!("expected the large synthetic jpeg to decode-at-scale"),
+    }
+}
+
+/// PR gate (task 5b, NEW coverage): `alloc_probe` on ONE cold decode (the same probe
+/// `bench_real_decode`'s `cover_decode_alloc`/`scan_jxl_decode_alloc` use against the real
+/// library), reported here against the synthetic `fixture_jpeg` so it runs with no library
+/// present. Print-only by default (allocation counts are not a sound cross-machine/version
+/// regression gate), plus one sanity assert that the probe is actually wired (a real decode must
+/// allocate at least once; a stuck-at-zero probe would silently stop measuring anything).
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_pr_decode_alloc() {
+    const PX: u32 = 512;
+    let bytes = fixture_jpeg(PX);
+    let (decoded, probe) = alloc_probe::measure(|| std::hint::black_box(decode_image_rgba(&bytes)));
+    assert!(
+        decoded.is_some(),
+        "the cold decode under measurement must succeed"
+    );
+    assert!(
+        probe.allocs > 0,
+        "a real cold decode allocates at least one buffer (sanity on the probe wiring)"
+    );
+    crate::perf!("decode", "cold_alloc", allocs = probe.allocs as f64);
+    crate::perf!("decode", "cold_alloc", mb = probe.bytes as f64 / 1e6);
 }
 
 // ---- Real-library helpers -----------------------------------------------------------------

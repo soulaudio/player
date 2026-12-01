@@ -131,287 +131,281 @@ fn bench_pr_nav_search_alloc() {
     }
 }
 
-/// NAV-INSTANT benchmark (nav-latency-report B1/B2): click -> first-paint and click ->
-/// content-ready for the browse pages, driving the REAL top-level [`crate::view`] through
-/// the `Runtime`. Per route it reports three figures:
+// Shared harness for the two nav first-paint benches below: the cold / re-nav /
+// content-ready pass over the browse routes (`run`), the skeleton-first + pre-warmed
+// pass (`run_prewarm`), and the fixtures they need (`seed_playlist`, `setup_route`).
+// Used by both the synthetic `bench_pr_nav_first_paint` and the real-library
+// `bench_real_nav_first_paint`, which is why they live at module scope, not nested.
+
+/// One cold / re-nav / content-ready pass over the browse routes for an already-built
+/// State. `budget_ms` gates the RE-NAV first-paint (where set); the cold first paint and
+/// content-ready are reported.
+/// Seed a playlist of the first `count` library tracks (fabricated locators so it
+/// is non-empty for the offline synthetic host too), for the Playlist route.
+fn seed_playlist(s: &mut State, count: usize) -> playlists::PlaylistId {
+    let pid = s.playlists.create("Bench Mix");
+    let ids: Vec<u32> = s.library.iter().take(count).map(|t| t.id).collect();
+    let entries: Vec<(soul_player_host::TrackLocator, _)> = ids
+        .iter()
+        .filter_map(|&id| {
+            let v = s.track(id)?;
+            let snapshot = v.snapshot();
+            let locator = s
+                .host
+                .locator_of(id)
+                .unwrap_or(soul_player_host::TrackLocator::Local {
+                    path: format!("/bench/{id}.flac"),
+                });
+            Some((locator, snapshot))
+        })
+        .collect();
+    for (locator, snapshot) in entries {
+        s.playlists.add_entry(
+            pid,
+            soul_player_host::PlaylistEntry {
+                locator,
+                snapshot,
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+        );
+    }
+    pid
+}
+
+/// Point `open_album` / `open_artist` / `open_playlist` at a real target for a
+/// detail route (the grid groupings are warm by the time the loop reaches a detail
+/// route, so reading them here is a cache hit, not a cold build).
+fn setup_route(s: &mut State, route: Route, pid: playlists::PlaylistId) {
+    match route {
+        Route::Album => s.open_album = s.grouped_albums().first().map(|a| a.open_ref()),
+        Route::Artist => {
+            s.open_artist = s.grouped_artists().first().map(|a| a.name.clone());
+        }
+        Route::Playlist => s.open_playlist = Some(pid),
+        _ => {}
+    }
+}
+
+fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
+    s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
+    // NOTE: the warmer is left UNWIRED here, so the `*_ready` accessors build
+    // synchronously: this keeps the cold-first-paint a faithful RAW baseline (the
+    // one-time O(library) build) and the re-nav the warm steady state. The
+    // skeleton-first + pre-warmed path is measured separately in `run_prewarm`.
+    let pid = seed_playlist(&mut s, 24);
+    s.route = Route::Home;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
+    rt.frame(0.0); // mount the chrome once so we time the NAV, not first startup
+    rt.frame(0.016);
+    let label_slug = label.replace([' ', '='], "_");
+    // `gate` = enforce the <16 ms re-nav budget on this route. Every route is gated:
+    // a re-nav paints a warm (or library-independent) page, which must land within a
+    // frame. Settings is a large static form (~2 ms, well under budget), gated like the
+    // rest so a regression that put blocking work on its re-nav would fail the budget.
+    for (name, route, gate) in [
+        ("Albums", Route::Albums, true),
+        ("Artists", Route::Artists, true),
+        ("Tracks", Route::Library, true),
+        ("Album", Route::Album, true),
+        ("Artist", Route::Artist, true),
+        ("Playlist", Route::Playlist, true),
+        ("Settings", Route::Settings, true),
+        ("Home", Route::Home, true),
+    ] {
+        rt.update(move |s: &mut State, _tx: &mut Tx| setup_route(s, route, pid));
+        // COLD first visit: the first frame ALSO builds this page's memoized grouping /
+        // resolution (a ONE-TIME, per-library cost) on top of mounting + laying out the
+        // page. Reported, not gated. (The grid groupings are already warm once the loop
+        // reaches a detail route, so a detail COLD isolates its own build: scan model /
+        // playlist resolution / album page.)
+        rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
+        let t = Instant::now();
+        rt.frame(1.0);
+        let cold = t.elapsed();
+        // content-ready: pump the visible covers (async decode on the pool) + one frame.
+        let t = Instant::now();
+        rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
+        rt.frame(2.0);
+        let content_ready = t.elapsed();
+        // RE-NAV: leave to Home, then return, repeated; the grouping is now warm, so this
+        // isolates the COVER-INDEPENDENT first paint (F1). GATED on the BEST of three
+        // samples, so a one-off scheduler hiccup does not flake CI while a real regression
+        // (blocking work back on the view build) still fails every sample.
+        let mut renav = std::time::Duration::MAX;
+        for _ in 0..3 {
+            rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
+            rt.frame(3.0);
+            rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
+            let t = Instant::now();
+            rt.frame(4.0);
+            renav = renav.min(t.elapsed());
+        }
+        let name_perf = format!("first_paint_{label_slug}_{}", name.to_lowercase());
+        crate::perf!("nav", &name_perf, cold_ms = cold.as_secs_f64() * 1000.0);
+        crate::perf!("nav", &name_perf, renav_ms = renav.as_secs_f64() * 1000.0);
+        crate::perf!(
+            "nav",
+            &name_perf,
+            ready_ms = content_ready.as_secs_f64() * 1000.0
+        );
+        if let Some(budget) = budget_ms.filter(|_| gate) {
+            let ms = renav.as_secs_f64() * 1000.0;
+            // The budget is a RELEASE figure; a debug build is unoptimized (~50-100x
+            // slower), so gate the assert on release only and just report in debug. Run
+            // `--release` to enforce it (the CI gate runs it in release).
+            if cfg!(debug_assertions) {
+                if ms >= budget {
+                    eprintln!(
+                        "    (debug build: re-nav {ms:.2} ms over the {budget:.0} ms RELEASE budget, expected; run --release to gate)"
+                    );
+                }
+            } else {
+                assert!(
+                    ms < budget,
+                    "[nav {label}] {name} re-nav first-paint {ms:.2} ms exceeds the \
+                     {budget:.0} ms budget: a re-nav must paint within a frame, so a \
+                     regression here means blocking work (cover I/O) crept back onto the view."
+                );
+            }
+        }
+        rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
+        rt.frame(5.0);
+    }
+}
+
+/// Skeleton-first + pre-warmed measurement for the five cold-first-visit pages (F-P1),
+/// including Home (the DEFAULT landing route, whose cold first paint builds BOTH the
+/// album and artist groupings), with the warmer WIRED so the off-thread build path is
+/// exercised. This is where a COLD Home landing is actually measured: the `run` loop
+/// above mounts the chrome at `Route::Home` first (pre-warming it), so its re-nav "Home"
+/// entry can never prove a cold Home fix; here Home is mounted on a neutral route and
+/// navigated to cold, so a regression to a synchronous Home would redden its gate. Per
+/// page it reports two figures:
 ///
-/// * cold-first-paint = the first `rt.frame()` after `s.route = route` on the FIRST visit. It
-///   additionally pays the ONE-TIME, per-library grouping cold-fill (the diagnosis' secondary
-///   2b / F3 cost) on top of mounting + laying out the page. Reported, not gated.
-/// * re-nav-first-paint = the same nav after the page has been visited once (grouping warm):
-///   this isolates the COVER-INDEPENDENT first paint F1 guarantees (the diagnosis' "re-nav
-///   stays instant, size-independent" case). GATED below. BEFORE the fix, this frame paid up to
-///   two blocking `host.art` reads PER visible tile (~30-40 USB-drive cover reads) = the
-///   "noticeable moment"; now the covers stream in async and the frame never touches disk.
-/// * content-ready = settle the decode pool (pump every scheduled cover) + one frame: how long
-///   the first screenful of covers takes to resolve on the 3..6-worker pool.
+/// * `raw-cold` = the first frame at the page on a cold cache: the warmer has not
+///   landed, so the view paints a SKELETON (no O(library) build on the UI thread).
+///   Reported, not gated (it carries route-transition noise).
+/// * `pre-warmed` = after the warmer (and covers) settle: the real page, windowed,
+///   covers cached. GATED (`<16` ms) on the synthetic layer; this is the steady state,
+///   the tripwire that reddens if the synchronous O(library) build returns to the view.
 ///
-/// B1 (synthetic, offline host): always runs. The offline host answers `host.art` instantly
-/// (None), so this layer measures the CPU mount/layout cost, NOT cover I/O (the real cover-I/O
-/// regression gate is the arch test + the F1 stamp test). The re-nav budget is gated at the
-/// Genshin-complaint scale (2047), where it is well under a frame. B2 (the REAL library,
-/// `SOUL_MEDIA_BENCH_LIB`, default `E:\audio-library`, READ-ONLY): opens the library through
-/// the host so `host.art` serves real embedded covers, and reports the real cold content-ready;
-/// skipped (printed) when the library is absent.
+/// The real library prints both as NON-gated baselines (`gated` = false).
+fn run_prewarm(label: &str, make: impl Fn() -> State, gated: bool) {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let label_slug = label.replace([' ', '='], "_");
+    for (name, route) in [
+        ("Albums", Route::Albums),
+        ("Artists", Route::Artists),
+        ("Album", Route::Album),
+        ("Playlist", Route::Playlist),
+        // Home is the DEFAULT landing route: its cold first paint builds BOTH the album
+        // and artist groupings, so gate it here (a synchronous Home would blow 16 ms).
+        ("Home", Route::Home),
+    ] {
+        let mut s = make();
+        s.media.wire(Arc::new(|| {}));
+        s.warmer.wire(); // the off-thread browse-model builder (F-P1)
+        let pid = seed_playlist(&mut s, 24);
+        // Targets for the detail routes WITHOUT warming the grid grouping: a manual
+        // album ref / artist name, so the cold cache below is genuinely cold.
+        if route == Route::Album {
+            s.open_album = s.library.first().and_then(|t| {
+                t.album.as_deref().map(|name| AlbumRef {
+                    key: t.album_key,
+                    name: name.to_string(),
+                    album: t.album_ref,
+                })
+            });
+        }
+        s.open_playlist = Some(pid);
+        // Mount the chrome on a NEUTRAL, light route (the Tracks list touches no album
+        // / artist grouping), so the grouping / resolution is still cold when we
+        // navigate to the page but the mount cost does not pollute the cold paint.
+        s.route = Route::Library;
+        let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        rt.frame(0.016);
+        // RAW COLD: first paint at the page, warmer not yet landed -> a skeleton.
+        rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
+        let t = Instant::now();
+        rt.frame(1.0);
+        let raw_cold = t.elapsed();
+        // Let the off-thread builds (grouping / resolution, then the scan model the
+        // real album frame kicks) and the covers settle, then measure the warm frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| {
+            s.settle_warm();
+            s.media.settle();
+        });
+        rt.frame(1.5);
+        rt.update(|s: &mut State, _tx: &mut Tx| {
+            s.settle_warm();
+            s.media.settle();
+        });
+        // The warm steady-state paint, BEST of three (like the re-nav gate), so a
+        // one-off scheduler hiccup does not flake the budget while a real regression
+        // (synchronous build / blocking cover read) still fails every sample.
+        let mut prewarmed = std::time::Duration::MAX;
+        for i in 0..3 {
+            rt.invalidate();
+            let t = Instant::now();
+            rt.frame(2.0 + i as f64);
+            prewarmed = prewarmed.min(t.elapsed());
+        }
+        let name_perf = format!("prewarm_{label_slug}_{}", name.to_lowercase());
+        crate::perf!(
+            "nav",
+            &name_perf,
+            raw_cold_ms = raw_cold.as_secs_f64() * 1000.0
+        );
+        crate::perf!(
+            "nav",
+            &name_perf,
+            prewarmed_ms = prewarmed.as_secs_f64() * 1000.0
+        );
+        // GATE the pre-warmed first-paint (the <16 ms steady state once the off-thread
+        // build + covers have landed): the tripwire that goes red if the synchronous
+        // O(library) build (or a blocking per-tile cover read) returns to the view. The
+        // raw-cold skeleton paint is REPORTED, not gated: it is subject to mount /
+        // route-transition noise, and the skeleton-first behaviour itself is pinned by
+        // the always-run `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`.
+        if gated && !cfg!(debug_assertions) {
+            let pw = prewarmed.as_secs_f64() * 1000.0;
+            assert!(
+                pw < 16.0,
+                "[nav-prewarm {label}] {name} pre-warmed first-paint {pw:.2} ms exceeds \
+                 16 ms: once the off-thread build has landed the page must paint within a \
+                 frame (did the synchronous O(library) build return to the view?)."
+            );
+        }
+    }
+}
+
+/// NAV-INSTANT PR gate (nav-latency-report B1): click -> first-paint / re-nav /
+/// content-ready over the browse pages, driving the REAL top-level [`crate::view`]
+/// through the `Runtime` on a purely SYNTHETIC offline-host library (no disk, no real
+/// covers), so it is deterministic and runner-independent. Per route it reports
+/// cold-first-paint, re-nav-first-paint, and content-ready; the re-nav paint is GATED
+/// against the 16 ms single-frame deadline at the Genshin-complaint scale (2047), where it
+/// must land within a frame (release-guarded, best-of-three). The offline host answers
+/// `host.art` instantly (None), so this measures CPU mount/layout, NOT cover I/O (the real
+/// cover-I/O layer is `bench_real_nav_first_paint`; the regression gate is the arch test +
+/// the F1 stamp test).
 ///
-/// `#[ignore]`, release: run with (note `--bin soul-player` avoids rebuilding the normal release
-/// bin, which may be running and locked):
+/// `#[ignore]`, release: run with (note `--bin soul-player` avoids rebuilding the normal
+/// release bin, which may be running and locked):
 ///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_nav_first_paint -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_nav_first_paint() {
-    /// One cold / re-nav / content-ready pass over the browse routes for an already-built
-    /// State. `budget_ms` gates the RE-NAV first-paint (where set); the cold first paint and
-    /// content-ready are reported.
-    /// Seed a playlist of the first `count` library tracks (fabricated locators so it
-    /// is non-empty for the offline synthetic host too), for the Playlist route.
-    fn seed_playlist(s: &mut State, count: usize) -> playlists::PlaylistId {
-        let pid = s.playlists.create("Bench Mix");
-        let ids: Vec<u32> = s.library.iter().take(count).map(|t| t.id).collect();
-        let entries: Vec<(soul_player_host::TrackLocator, _)> = ids
-            .iter()
-            .filter_map(|&id| {
-                let v = s.track(id)?;
-                let snapshot = v.snapshot();
-                let locator =
-                    s.host
-                        .locator_of(id)
-                        .unwrap_or(soul_player_host::TrackLocator::Local {
-                            path: format!("/bench/{id}.flac"),
-                        });
-                Some((locator, snapshot))
-            })
-            .collect();
-        for (locator, snapshot) in entries {
-            s.playlists.add_entry(
-                pid,
-                soul_player_host::PlaylistEntry {
-                    locator,
-                    snapshot,
-                    mbid: None,
-                    track_ref: None,
-                    audio_key: None,
-                },
-            );
-        }
-        pid
-    }
-
-    /// Point `open_album` / `open_artist` / `open_playlist` at a real target for a
-    /// detail route (the grid groupings are warm by the time the loop reaches a detail
-    /// route, so reading them here is a cache hit, not a cold build).
-    fn setup_route(s: &mut State, route: Route, pid: playlists::PlaylistId) {
-        match route {
-            Route::Album => s.open_album = s.grouped_albums().first().map(|a| a.open_ref()),
-            Route::Artist => {
-                s.open_artist = s.grouped_artists().first().map(|a| a.name.clone());
-            }
-            Route::Playlist => s.open_playlist = Some(pid),
-            _ => {}
-        }
-    }
-
-    fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
-        s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
-        // NOTE: the warmer is left UNWIRED here, so the `*_ready` accessors build
-        // synchronously: this keeps the cold-first-paint a faithful RAW baseline (the
-        // one-time O(library) build) and the re-nav the warm steady state. The
-        // skeleton-first + pre-warmed path is measured separately in `run_prewarm`.
-        let pid = seed_playlist(&mut s, 24);
-        s.route = Route::Home;
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
-        rt.frame(0.0); // mount the chrome once so we time the NAV, not first startup
-        rt.frame(0.016);
-        let label_slug = label.replace([' ', '='], "_");
-        // `gate` = enforce the <16 ms re-nav budget on this route. Every route is gated:
-        // a re-nav paints a warm (or library-independent) page, which must land within a
-        // frame. Settings is a large static form (~2 ms, well under budget), gated like the
-        // rest so a regression that put blocking work on its re-nav would fail the budget.
-        for (name, route, gate) in [
-            ("Albums", Route::Albums, true),
-            ("Artists", Route::Artists, true),
-            ("Tracks", Route::Library, true),
-            ("Album", Route::Album, true),
-            ("Artist", Route::Artist, true),
-            ("Playlist", Route::Playlist, true),
-            ("Settings", Route::Settings, true),
-            ("Home", Route::Home, true),
-        ] {
-            rt.update(move |s: &mut State, _tx: &mut Tx| setup_route(s, route, pid));
-            // COLD first visit: the first frame ALSO builds this page's memoized grouping /
-            // resolution (a ONE-TIME, per-library cost) on top of mounting + laying out the
-            // page. Reported, not gated. (The grid groupings are already warm once the loop
-            // reaches a detail route, so a detail COLD isolates its own build: scan model /
-            // playlist resolution / album page.)
-            rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
-            let t = Instant::now();
-            rt.frame(1.0);
-            let cold = t.elapsed();
-            // content-ready: pump the visible covers (async decode on the pool) + one frame.
-            let t = Instant::now();
-            rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
-            rt.frame(2.0);
-            let content_ready = t.elapsed();
-            // RE-NAV: leave to Home, then return, repeated; the grouping is now warm, so this
-            // isolates the COVER-INDEPENDENT first paint (F1). GATED on the BEST of three
-            // samples, so a one-off scheduler hiccup does not flake CI while a real regression
-            // (blocking work back on the view build) still fails every sample.
-            let mut renav = std::time::Duration::MAX;
-            for _ in 0..3 {
-                rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
-                rt.frame(3.0);
-                rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
-                let t = Instant::now();
-                rt.frame(4.0);
-                renav = renav.min(t.elapsed());
-            }
-            let name_perf = format!("first_paint_{label_slug}_{}", name.to_lowercase());
-            crate::perf!("nav", &name_perf, cold_ms = cold.as_secs_f64() * 1000.0);
-            crate::perf!("nav", &name_perf, renav_ms = renav.as_secs_f64() * 1000.0);
-            crate::perf!(
-                "nav",
-                &name_perf,
-                ready_ms = content_ready.as_secs_f64() * 1000.0
-            );
-            if let Some(budget) = budget_ms.filter(|_| gate) {
-                let ms = renav.as_secs_f64() * 1000.0;
-                // The budget is a RELEASE figure; a debug build is unoptimized (~50-100x
-                // slower), so gate the assert on release only and just report in debug. Run
-                // `--release` to enforce it (the CI gate runs it in release).
-                if cfg!(debug_assertions) {
-                    if ms >= budget {
-                        eprintln!(
-                            "    (debug build: re-nav {ms:.2} ms over the {budget:.0} ms RELEASE budget, expected; run --release to gate)"
-                        );
-                    }
-                } else {
-                    assert!(
-                        ms < budget,
-                        "[nav {label}] {name} re-nav first-paint {ms:.2} ms exceeds the \
-                         {budget:.0} ms budget: a re-nav must paint within a frame, so a \
-                         regression here means blocking work (cover I/O) crept back onto the view."
-                    );
-                }
-            }
-            rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
-            rt.frame(5.0);
-        }
-    }
-
-    /// Skeleton-first + pre-warmed measurement for the five cold-first-visit pages (F-P1),
-    /// including Home (the DEFAULT landing route, whose cold first paint builds BOTH the
-    /// album and artist groupings), with the warmer WIRED so the off-thread build path is
-    /// exercised. This is where a COLD Home landing is actually measured: the `run` loop
-    /// above mounts the chrome at `Route::Home` first (pre-warming it), so its re-nav "Home"
-    /// entry can never prove a cold Home fix; here Home is mounted on a neutral route and
-    /// navigated to cold, so a regression to a synchronous Home would redden its gate. Per
-    /// page it reports two figures:
-    ///
-    /// * `raw-cold` = the first frame at the page on a cold cache: the warmer has not
-    ///   landed, so the view paints a SKELETON (no O(library) build on the UI thread).
-    ///   Reported, not gated (it carries route-transition noise).
-    /// * `pre-warmed` = after the warmer (and covers) settle: the real page, windowed,
-    ///   covers cached. GATED (`<16` ms) on the synthetic layer; this is the steady state,
-    ///   the tripwire that reddens if the synchronous O(library) build returns to the view.
-    ///
-    /// The real library prints both as NON-gated baselines (`gated` = false).
-    fn run_prewarm(label: &str, make: impl Fn() -> State, gated: bool) {
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let label_slug = label.replace([' ', '='], "_");
-        for (name, route) in [
-            ("Albums", Route::Albums),
-            ("Artists", Route::Artists),
-            ("Album", Route::Album),
-            ("Playlist", Route::Playlist),
-            // Home is the DEFAULT landing route: its cold first paint builds BOTH the album
-            // and artist groupings, so gate it here (a synchronous Home would blow 16 ms).
-            ("Home", Route::Home),
-        ] {
-            let mut s = make();
-            s.media.wire(Arc::new(|| {}));
-            s.warmer.wire(); // the off-thread browse-model builder (F-P1)
-            let pid = seed_playlist(&mut s, 24);
-            // Targets for the detail routes WITHOUT warming the grid grouping: a manual
-            // album ref / artist name, so the cold cache below is genuinely cold.
-            if route == Route::Album {
-                s.open_album = s.library.first().and_then(|t| {
-                    t.album.as_deref().map(|name| AlbumRef {
-                        key: t.album_key,
-                        name: name.to_string(),
-                        album: t.album_ref,
-                    })
-                });
-            }
-            s.open_playlist = Some(pid);
-            // Mount the chrome on a NEUTRAL, light route (the Tracks list touches no album
-            // / artist grouping), so the grouping / resolution is still cold when we
-            // navigate to the page but the mount cost does not pollute the cold paint.
-            s.route = Route::Library;
-            let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
-            rt.frame(0.0);
-            rt.frame(0.016);
-            // RAW COLD: first paint at the page, warmer not yet landed -> a skeleton.
-            rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
-            let t = Instant::now();
-            rt.frame(1.0);
-            let raw_cold = t.elapsed();
-            // Let the off-thread builds (grouping / resolution, then the scan model the
-            // real album frame kicks) and the covers settle, then measure the warm frame.
-            rt.update(|s: &mut State, _tx: &mut Tx| {
-                s.settle_warm();
-                s.media.settle();
-            });
-            rt.frame(1.5);
-            rt.update(|s: &mut State, _tx: &mut Tx| {
-                s.settle_warm();
-                s.media.settle();
-            });
-            // The warm steady-state paint, BEST of three (like the re-nav gate), so a
-            // one-off scheduler hiccup does not flake the budget while a real regression
-            // (synchronous build / blocking cover read) still fails every sample.
-            let mut prewarmed = std::time::Duration::MAX;
-            for i in 0..3 {
-                rt.invalidate();
-                let t = Instant::now();
-                rt.frame(2.0 + i as f64);
-                prewarmed = prewarmed.min(t.elapsed());
-            }
-            let name_perf = format!("prewarm_{label_slug}_{}", name.to_lowercase());
-            crate::perf!(
-                "nav",
-                &name_perf,
-                raw_cold_ms = raw_cold.as_secs_f64() * 1000.0
-            );
-            crate::perf!(
-                "nav",
-                &name_perf,
-                prewarmed_ms = prewarmed.as_secs_f64() * 1000.0
-            );
-            // GATE the pre-warmed first-paint (the <16 ms steady state once the off-thread
-            // build + covers have landed): the tripwire that goes red if the synchronous
-            // O(library) build (or a blocking per-tile cover read) returns to the view. The
-            // raw-cold skeleton paint is REPORTED, not gated: it is subject to mount /
-            // route-transition noise, and the skeleton-first behaviour itself is pinned by
-            // the always-run `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`.
-            if gated && !cfg!(debug_assertions) {
-                let pw = prewarmed.as_secs_f64() * 1000.0;
-                assert!(
-                    pw < 16.0,
-                    "[nav-prewarm {label}] {name} pre-warmed first-paint {pw:.2} ms exceeds \
-                     16 ms: once the off-thread build has landed the page must paint within a \
-                     frame (did the synchronous O(library) build return to the view?)."
-                );
-            }
-        }
-    }
-
     // ---- B1: synthetic, offline host (always runs) ----------------------------------------
     // NOTE: the offline host answers `host.art` instantly (None), so this layer measures the
     // CPU mount/layout/grouping cost, NOT cover I/O (the real cover-I/O regression gate is the
@@ -436,7 +430,21 @@ fn bench_pr_nav_first_paint() {
         },
         true,
     );
+}
 
+/// NAV-INSTANT real-library layer (nav-latency-report B2): the same cold / re-nav /
+/// content-ready passes as `bench_pr_nav_first_paint`, but over the REAL library at
+/// `SOUL_MEDIA_BENCH_LIB` (default `E:/audio-library`, READ-ONLY), opened through the host
+/// so `host.art` serves real embedded covers and the cold content-ready reflects real cover
+/// I/O. This is a `bench_real_*` tier test (machine-specific, not runner-independent): it
+/// SELF-SKIPS (printing a SKIP line) when the library directory is absent, and its passes are
+/// NON-gated baselines (no budget assert), so it never flakes a CI that lacks the library.
+///
+/// `#[ignore]`, release: run with:
+///   `cargo test -p soul-player-rune --release --bin soul-player bench_real_nav_first_paint -- --ignored --nocapture`.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_real_nav_first_paint() {
     // ---- B2: the REAL library (read-only), if present -------------------------------------
     let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
         || std::path::PathBuf::from("E:/audio-library"),
@@ -608,7 +616,8 @@ fn bench_nightly_nav_cold_open() {
     let lib: Vec<TrackView> = synth_tracks(N);
     let mut s = State::new(PlayerHandle::offline());
     s.library = lib;
-    // Time an expression and report it as a `PERF nav/<name> ms=<ms> n=<n>` line.
+    // Time an expression and report it as a `PERF nav/<name> breakdown_ms=<ms> n=<n>` line
+    // (`breakdown_ms`: this is the cold-open-breakdown-by-method diagnostic's per-step time).
     macro_rules! timed {
         ($name:expr, $n:expr, $e:expr) => {{
             let t = Instant::now();
@@ -616,7 +625,7 @@ fn bench_nightly_nav_cold_open() {
             crate::perf!(
                 "nav",
                 $name,
-                ms = t.elapsed().as_secs_f64() * 1000.0,
+                breakdown_ms = t.elapsed().as_secs_f64() * 1000.0,
                 n = $n
             );
             v
@@ -655,7 +664,7 @@ fn bench_nightly_nav_cold_open() {
     crate::perf!(
         "nav",
         "frame_first_1m",
-        ms = first_frame.as_secs_f64() * 1000.0,
+        breakdown_ms = first_frame.as_secs_f64() * 1000.0,
         n = N
     );
     crate::perf!(

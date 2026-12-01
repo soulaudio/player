@@ -1087,7 +1087,7 @@ mod tests {
             ))
         };
 
-        let mut applied = shared.clone();
+        let mut applied = shared;
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
         let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);

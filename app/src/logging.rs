@@ -97,9 +97,7 @@ pub(crate) fn current_log_file() -> Option<PathBuf> {
 
 /// The last `max_lines` lines of the current log file (empty if there is none).
 pub(crate) fn read_recent_log(max_lines: usize) -> String {
-    current_log_file()
-        .map(|f| read_log_tail(&f, max_lines))
-        .unwrap_or_default()
+    current_log_file().map_or_default(|f| read_log_tail(&f, max_lines))
 }
 
 /// The per-OS directory for Soul Player's log files: `%LOCALAPPDATA%\soul-player\logs`

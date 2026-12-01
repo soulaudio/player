@@ -1,0 +1,9 @@
+# Ratchets cognitive_complexity (enabled at `warn` in the workspace lints) just
+# above the stable crates' worst case (a 130-complexity backend function). The
+# gate hard-fails NEW functions above this while existing ones are grandfathered;
+# lower it over time as the hot paths get simplified.
+#
+# This file governs the root service workspace, the host, and the auxiliary
+# workspaces (clippy reads it by directory ancestry). The Rune UI head has far
+# more complex code and gets its own, higher threshold in app/clippy.toml.
+cognitive-complexity-threshold = 135

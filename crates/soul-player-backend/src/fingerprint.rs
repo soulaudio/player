@@ -258,7 +258,7 @@ mod tests {
         std::fs::write(&path, tone_wav(440.0, 6.0, 44_100)).unwrap();
 
         // `OwnedDecoder` is large by value → run on a big stack, as the real job does.
-        let p = path.clone();
+        let p = path;
         let fp = std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || fingerprint_file(&p))

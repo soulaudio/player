@@ -42,11 +42,7 @@ const PLAYLIST_ROW_EST_H: f32 = 44.0;
 /// everything selected (typing replaces), and open the inline editor. Mirrors
 /// `start_dsp_rename`.
 fn start_playlist_rename(s: &mut State, id: PlaylistId) {
-    let current = s
-        .playlists
-        .get(id)
-        .map(|pl| pl.name.clone())
-        .unwrap_or_default();
+    let current = s.playlists.get(id).map_or_default(|pl| pl.name.clone());
     s.playlist_rename_buf = rune::TextEdit::new(current);
     s.playlist_rename_buf.focused = true;
     s.playlist_rename_buf.anchor = 0; // select-all: caret at end, anchor at start
@@ -412,9 +408,9 @@ fn entry_row(
     play_index: Option<usize>,
     scale: f32,
 ) -> El {
-    let track_el = resolved
-        .and_then(|tid| s.track(tid))
-        .map(|t| {
+    let track_el = resolved.and_then(|tid| s.track(tid)).map_or_else(
+        || unavailable_row(p, i, entry),
+        |t| {
             // The shared track row, re-keyed to `playlist-row-{i}`: its own `track-{id}`
             // key would collide for a track added to the playlist twice, so the entry's
             // position owns the key (the inner cells sit under this unique parent, so
@@ -438,8 +434,8 @@ fn entry_row(
             )
             .key(format!("playlist-row-{i}"))
             .grow(1.0)
-        })
-        .unwrap_or_else(|| unavailable_row(p, i, entry));
+        },
+    );
 
     let up_enabled = i > 0;
     let down_enabled = i < last;

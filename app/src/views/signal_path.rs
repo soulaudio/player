@@ -354,9 +354,7 @@ pub(crate) fn pipeline_rows(s: &State, p: &Palette) -> El {
         "sp-row-exclusive",
         &icons::SETTINGS,
         t!("player.signalPath.exclusive").to_string(),
-        s.signal_path
-            .map(|x| exclusive_value(&x))
-            .unwrap_or_default(),
+        s.signal_path.map_or_default(|x| exclusive_value(&x)),
         None,
         p.primary,
         excl_live.is_none(), // dim unless exclusive is actually active

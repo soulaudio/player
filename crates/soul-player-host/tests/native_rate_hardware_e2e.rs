@@ -84,13 +84,16 @@ fn native_rate_switch_engages_on_real_hardware() {
     // Phase 2: the card would not run 44.1 kHz. That is a real hardware limit, not a
     // code bug, but exclusive must still have engaged at whatever rate it chose, and
     // a track AT that rate must then pass through without resampling.
-    let device_rate = observed.map(|sp| sp.device_rate).unwrap_or_else(|| {
-        panic!(
-            "no exclusive signal path at all, exclusive never engaged on this \
-             hardware; status {:?}",
-            h.exclusive_status()
-        )
-    });
+    let device_rate = observed.map_or_else(
+        || {
+            panic!(
+                "no exclusive signal path at all, exclusive never engaged on this \
+                 hardware; status {:?}",
+                h.exclusive_status()
+            )
+        },
+        |sp| sp.device_rate,
+    );
     println!("card refused 44.1 kHz; retrying at its own {device_rate} Hz");
     let (matched, observed) = play_and_watch(&h, device_rate, &rx);
     assert!(

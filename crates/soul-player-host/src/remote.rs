@@ -1675,7 +1675,7 @@ mod tests {
     #[test]
     fn fetch_index_rejects_a_bad_token() {
         let server = start_server();
-        let remote = RemoteServer::new(server.url.clone(), "not-a-real-token".to_string());
+        let remote = RemoteServer::new(server.url, "not-a-real-token".to_string());
 
         assert!(fetch_index(&remote).is_err());
     }
@@ -1962,7 +1962,7 @@ mod tests {
         // (`access_token`), so an expired token is terminal for that reader.
         let server = start_server();
         let remote = Arc::new(RemoteServer::new(
-            server.url.clone(),
+            server.url,
             "not-a-valid-token".to_string(),
         ));
         assert!(
@@ -2929,7 +2929,7 @@ mod tests {
             dir: cache_dir.path().to_path_buf(),
         });
         let remote_lib = RemoteLibrary::build(
-            vec![(local_root.clone(), local_blob)],
+            vec![(local_root, local_blob)],
             vec![(Arc::clone(&remote_server), remote_blobs)],
             fetch,
         );
@@ -3156,7 +3156,7 @@ mod tests {
     #[test]
     fn login_full_flow_catches_loopback_redirect() {
         let server = start_server();
-        let server_url = server.url.clone();
+        let server_url = server.url;
 
         // The opener must return immediately (like `open::that`), so the
         // thread it spawns is handed back to the test via this slot rather
@@ -3269,7 +3269,7 @@ mod tests {
     #[test]
     fn login_tolerates_a_probe_before_the_callback() {
         let server = start_server();
-        let server_url = server.url.clone();
+        let server_url = server.url;
 
         let handle_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));

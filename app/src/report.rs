@@ -130,9 +130,7 @@ pub(crate) fn gather(audio_device: Option<String>) -> Diagnostics {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: format!("{} {}", os.os_type(), os.version()),
         arch: std::env::consts::ARCH.to_string(),
-        cpu_count: std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(0),
+        cpu_count: std::thread::available_parallelism().map_or(0, |n| n.get()),
         audio_device,
         log_path: crate::logging::log_dir().map(|p| p.display().to_string()),
     }
@@ -142,9 +140,7 @@ pub(crate) fn gather(audio_device: Option<String>) -> Diagnostics {
 /// GitHub issue URL, and open it in the browser for the user to review and submit.
 /// Does file I/O and spawns the browser, call it off the UI thread.
 pub(crate) fn open_issue(audio_device: Option<String>) {
-    let home = dirs::home_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let home = dirs::home_dir().map_or_default(|p| p.display().to_string());
     let tail = redact_home(&crate::logging::read_recent_log(40), &home);
     let mut diag = gather(audio_device);
     diag.log_path = diag.log_path.map(|p| redact_home(&p, &home));

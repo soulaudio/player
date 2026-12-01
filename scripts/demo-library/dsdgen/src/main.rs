@@ -13,7 +13,7 @@ fn piece(t: f64, f: f64, nps: f64, secs: f64, right: bool) -> f64 {
     let m = (n as i64).rem_euclid(8) as usize;
     let semi = [0.0, 4.0, 7.0, 12.0, 16.0, 12.0, 7.0, 4.0][m];
     let env = (tau * 300.0).min(1.0) * (-4.0 * tau).exp();
-    let fade = (t * 2.0).min(1.0) * ((secs - t) * 1.5).min(1.0).max(0.0);
+    let fade = (t * 2.0).min(1.0) * ((secs - t) * 1.5).clamp(0.0, 1.0);
     let note = env * (2.0 * PI * f * 2f64.powf((root + semi) / 12.0) * tau).sin();
     let bass = 0.12 * (2.0 * PI * f / 2.0 * 2f64.powf(root / 12.0) * t).sin();
     fade * ((if right { 0.22 } else { 0.30 }) * note + bass)
@@ -50,7 +50,11 @@ fn main() {
     // Bytes per channel; bit order decided at write time.
     let mut ch: [Vec<u8>; 2] = [vec![0u8; n_bytes], vec![0u8; n_bytes]];
     for (c, buf) in ch.iter_mut().enumerate() {
-        let mut sdm = Sdm { i1: 0.0, i2: 0.0, y: 0.0 };
+        let mut sdm = Sdm {
+            i1: 0.0,
+            i2: 0.0,
+            y: 0.0,
+        };
         for i in 0..n {
             let t = i as f64 / fs as f64;
             if sdm.step(piece(t, f, nps, secs, c == 1)) {
@@ -121,9 +125,9 @@ fn main() {
         w.write_all(b"DSD ").unwrap();
         w.write_all(&data_len.to_be_bytes()).unwrap();
         let mut inter = Vec::with_capacity(n_bytes * 2);
-        for i in 0..n_bytes {
-            inter.push(ch[0][i].reverse_bits());
-            inter.push(ch[1][i].reverse_bits());
+        for (&a, &b) in ch[0].iter().zip(&ch[1]) {
+            inter.push(a.reverse_bits());
+            inter.push(b.reverse_bits());
         }
         w.write_all(&inter).unwrap();
     }

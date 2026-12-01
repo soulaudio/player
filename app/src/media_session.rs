@@ -343,7 +343,7 @@ fn session_thread(
     };
     // OS -> app: forward each event to the main thread, where live State resolves
     // relative seeks and dispatches the command.
-    let handler_app = app.clone();
+    let handler_app = app;
     if let Err(e) = controls.attach(move |event| {
         handler_app.update(move |s, tx| crate::apply_media_event(s, tx, event));
     }) {

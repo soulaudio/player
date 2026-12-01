@@ -1055,8 +1055,7 @@ impl State {
         let profile_set = config::load_profiles();
         let dsp_units = profile_set
             .active_chain()
-            .map(|c| c.units.clone())
-            .unwrap_or_default();
+            .map_or_default(|c| c.units.clone());
         // One expand flag per unit; the first card starts open, the rest collapsed.
         let dsp_expanded: Vec<bool> = (0..dsp_units.len()).map(|i| i == 0).collect();
         // Band tables default open within an expanded card.
@@ -2755,7 +2754,7 @@ pub(crate) fn connect_remote_source(s: &mut State) {
             std::thread::spawn(move || {
                 let result = host.add_remote_source(&url);
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
-                    apply_remote_connect(s, &url_for_result, result)
+                    apply_remote_connect(s, &url_for_result, result);
                 });
             });
         }
@@ -3296,8 +3295,7 @@ fn load_active_profile_into_ui(s: &mut State) {
     s.dsp_units = s
         .profile_set
         .active_chain()
-        .map(|c| c.units.clone())
-        .unwrap_or_default();
+        .map_or_default(|c| c.units.clone());
     s.dsp_expanded = (0..s.dsp_units.len()).map(|k| k == 0).collect();
     s.eq_bands_expanded = vec![true; s.dsp_units.len()];
     clear_eq_editor(s);
@@ -3357,11 +3355,7 @@ pub(crate) fn rename_profile(s: &mut State, i: usize, name: String) {
 /// buffer from its name, focus + select-all). Mirrors [`start_dsp_rename`].
 pub(crate) fn start_profile_rename(s: &mut State) {
     commit_profile_rename(s);
-    let current = s
-        .profile_set
-        .active()
-        .map(|p| p.name.clone())
-        .unwrap_or_default();
+    let current = s.profile_set.active().map_or_default(|p| p.name.clone());
     s.profile_rename_buf = rune::TextEdit::new(current);
     s.profile_rename_buf.focused = true;
     s.profile_rename_buf.anchor = 0;
@@ -4547,7 +4541,7 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
         ),
     ]));
     Some(views::dialog::scrim("move", panel, |s: &mut State| {
-        s.move_offer = None
+        s.move_offer = None;
     }))
 }
 
@@ -4588,7 +4582,7 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             ),
         ]));
     Some(views::dialog::scrim("rosetta", panel, |s: &mut State| {
-        s.rosetta_offer = false
+        s.rosetta_offer = false;
     }))
 }
 
@@ -4656,7 +4650,7 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
         ),
     ]));
     Some(views::dialog::scrim("uninstall", panel, |s: &mut State| {
-        s.uninstall_confirm = false
+        s.uninstall_confirm = false;
     }))
 }
 
@@ -4978,8 +4972,7 @@ fn feed_media_session(s: &mut State) {
     };
     let since = s
         .media_last_push
-        .map(|t| t.elapsed())
-        .unwrap_or(std::time::Duration::from_secs(3600));
+        .map_or(std::time::Duration::from_secs(3600), |t| t.elapsed());
     let push = media_session::decide_push(&prev, &cur, since);
 
     if push == media_session::Push::TrackAndPlayback
@@ -6026,11 +6019,10 @@ fn scene_artwork_crop(s: &mut State) {
             key: 0,
             name: "Album".to_string(),
         });
-    let album = views::albums::resolve_album(&s.grouped_albums(), &open)
-        .map(|a| a.identity.clone())
-        .unwrap_or_else(|| {
-            covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name))
-        });
+    let album = views::albums::resolve_album(&s.grouped_albums(), &open).map_or_else(
+        || covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name)),
+        |a| a.identity.clone(),
+    );
     s.route = Route::Album;
     s.open_album = Some(open);
     let (w, h) = (480u32, 320u32);
@@ -6074,11 +6066,10 @@ fn scene_artwork_edit(s: &mut State) {
             key: 0,
             name: "Album".to_string(),
         });
-    let album = views::albums::resolve_album(&s.grouped_albums(), &open)
-        .map(|a| a.identity.clone())
-        .unwrap_or_else(|| {
-            covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name))
-        });
+    let album = views::albums::resolve_album(&s.grouped_albums(), &open).map_or_else(
+        || covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name)),
+        |a| a.identity.clone(),
+    );
     s.route = Route::Album;
     s.open_album = Some(open);
     s.artwork_edit = Some(ArtworkTarget::Album(album));
@@ -6135,8 +6126,8 @@ fn main() -> anyhow::Result<()> {
         pid = std::process::id(),
         os = %os,
         arch = std::env::consts::ARCH,
-        cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
-        exe = %std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+        cpus = std::thread::available_parallelism().map_or(0, |n| n.get()),
+        exe = %std::env::current_exe().map_or_default(|p| p.display().to_string()),
         rosetta = update::under_rosetta(),
         "Soul Player starting",
     );
@@ -6403,13 +6394,13 @@ fn main() -> anyhow::Result<()> {
         // Dedicated hardware media keys + OS "Now Playing" controls are a separate
         // integration (souvlaki), these are user-reachable chords in the meantime.
         .global_shortcut("ctrl+alt+space", |s: &mut State, _: &mut Tx| {
-            s.host.send(Command::TogglePlay)
+            s.host.send(Command::TogglePlay);
         })
         .global_shortcut("ctrl+alt+right", |s: &mut State, _: &mut Tx| {
-            s.host.send(Command::Next)
+            s.host.send(Command::Next);
         })
         .global_shortcut("ctrl+alt+left", |s: &mut State, _: &mut Tx| {
-            s.host.send(Command::Prev)
+            s.host.send(Command::Prev);
         })
         .init(move || {
             let mut s = State::new(init_host.clone());
@@ -6468,7 +6459,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 // Follow the OS taskbar theme live: swap the window icon and recreate
                 // the tray when the user flips light/dark (Windows only).
-                start_taskbar_icon_theming(hwnd, tray_host.clone(), ah.clone());
+                start_taskbar_icon_theming(hwnd, tray_host.clone(), ah);
             }
         })
         // Flush on the real exit paths: a window close (Windows/Linux → quit) and
@@ -8823,8 +8814,7 @@ mod tests {
         s.grouped_albums()
             .iter()
             .find(|a| a.name == name)
-            .map(|a| a.identity.clone())
-            .unwrap_or_else(|| panic!("no album named {name:?}"))
+            .map_or_else(|| panic!("no album named {name:?}"), |a| a.identity.clone())
     }
 
     /// Open an album detail page's "Edit Artwork", answer the file dialog with a
@@ -10066,7 +10056,7 @@ mod tests {
             .collect();
         assert_eq!(
             reordered,
-            vec![loc_c.clone(), loc_b.clone(), loc_a.clone()],
+            vec![loc_c, loc_b.clone(), loc_a.clone()],
             "the move-down button swaps the leading pair, and it persists"
         );
 
@@ -10195,7 +10185,7 @@ mod tests {
             reloaded.entries.iter().map(|e| e.locator.clone()).collect();
         assert_eq!(
             reloaded_locators,
-            vec![loc_b.clone(), loc_a.clone()],
+            vec![loc_b, loc_a],
             "the reordered, minus-removed track set survived the reload, in order"
         );
         assert!(
@@ -15582,7 +15572,7 @@ mod tests {
         let mut s = State::new(PlayerHandle::offline());
         let url = "http://unreachable-remote.invalid".to_string();
 
-        reconnect_remote_now(&mut s, url.clone());
+        reconnect_remote_now(&mut s, url);
 
         assert!(
             s.remote_reconnecting.is_empty(),
@@ -21241,7 +21231,7 @@ mod tests {
             "pressing a grip picks up that row"
         );
         assert!(
-            rt.state.queue_drag.map(|(_, to)| to).unwrap_or(0) >= 1,
+            rt.state.queue_drag.map_or(0, |(_, to)| to) >= 1,
             "dragging up advances the drop target"
         );
         assert!(

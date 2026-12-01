@@ -114,8 +114,7 @@ pub(crate) fn group_albums(library: &[TrackView]) -> Vec<Album> {
             let name = t
                 .album
                 .as_deref()
-                .map(str::to_string)
-                .unwrap_or_else(|| t!("library.unknown").to_string());
+                .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
             let artist = t
                 .album_artist
                 .as_deref()
@@ -290,8 +289,7 @@ pub(crate) fn albums_of_artist(
                 .artist
                 .as_deref()
                 .filter(|a| !a.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| t!("library.unknown").to_string());
+                .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
             a == artist
         })
         .cloned()
@@ -384,12 +382,12 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             press,
             move |st: &mut State, picked, _tx: &mut Tx| match picked {
                 Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids.clone(),
+                    ids: play_ids,
                     start: 0,
                 }),
-                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids.clone()),
+                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids),
                 Some("edit-artwork") if art_identity.is_located() => {
-                    st.artwork_edit = Some(ArtworkTarget::Album(art_identity.clone()));
+                    st.artwork_edit = Some(ArtworkTarget::Album(art_identity));
                 }
                 _ => {}
             },
@@ -425,7 +423,7 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Responsive grid (the old app's `grid-cols-2 sm:3 md:4 lg:5 xl:6 2xl:8`). Read
     // the page's laid-out width; the first frame has no prior layout, so fall back
     // to a sensible desktop width.
-    let pane = cx.layout_size("albums").map(|[w, _]| w).unwrap_or(820.0);
+    let pane = cx.layout_size("albums").map_or(820.0, |[w, _]| w);
 
     let search = crate::views::library::search_box(
         &s.album_search,
@@ -531,9 +529,9 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Virtualized grid: chunk the visible albums into rows of cards; only the
     // on-screen window is ever built. The build closure captures the memoized
     // grouping + the visible index list by `Rc`, so it borrows nothing from `s`.
-    let grouped_cards = grouped.clone();
+    let grouped_cards = grouped;
     let count = visible.len();
-    let vis_cards = visible.clone();
+    let vis_cards = visible;
     let pal = *p;
     let grid = grid::virtual_grid(
         "albums-grid",
@@ -1136,7 +1134,7 @@ mod tests {
         let c = Album {
             original_date: 0,
             release_date: 0,
-            ..a.clone()
+            ..a
         };
         assert_eq!(album_year(&c, Original), None);
     }

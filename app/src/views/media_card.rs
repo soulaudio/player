@@ -152,7 +152,7 @@ pub(crate) fn media_card(
                     .center()
                     .on_press(move |st: &mut State| {
                         st.host
-                            .send(card_play_command(st.now_playing_id, &overlay_ids))
+                            .send(card_play_command(st.now_playing_id, &overlay_ids));
                     })
                     .child(
                         icon(

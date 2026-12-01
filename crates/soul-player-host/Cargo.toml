@@ -15,6 +15,18 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
+# Curated complexity/smell lints at `warn` (gate's -D warnings promotes them);
+# matches the root workspace + soul-audio-core. cognitive_complexity ratcheted
+# via clippy.toml.
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+return_self_not_must_use = "warn"
 
 [dependencies]
 tracing = "0.1"
@@ -23,8 +35,6 @@ soul-audio-core = { git = "https://github.com/soulaudio/soul-audio-core", branch
 # Shared no_std streaming loudness analyzer: the DspSink runs its LiveLoudnessMeter on the
 # pre-chain signal for the UI's real-time loudness/peak meter.
 soul-audio-loudness = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-# Shared no_std parametric-EQ coefficient design (RBJ), reused by the DAP firmware.
-soul-audio-eq = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 # Shared no_std DSP-chain + audio-profile model (DspChain/DspUnit/EqUnit/ProfileSet),
 # reused by the DAP firmware. The `serde` feature carries the portable profile format
 # the desktop persists/exports and the DAP reads.

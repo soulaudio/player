@@ -2990,7 +2990,6 @@ dependencies = [
  "soul-audio-core",
  "soul-audio-desktop",
  "soul-audio-dsp",
- "soul-audio-eq",
  "soul-audio-loudness",
  "soul-audio-multicatalog",
  "soul-audio-organize",

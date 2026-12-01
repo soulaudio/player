@@ -175,8 +175,7 @@ fn free_backup_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let stem = p.file_stem().unwrap_or(name).to_string_lossy();
     let ext = p
         .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+        .map_or_default(|e| format!(".{}", e.to_string_lossy()));
     (2u32..)
         .map(|n| dir.join(format!("{stem} ({n}){ext}")))
         .find(|c| !c.exists())

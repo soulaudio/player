@@ -73,11 +73,10 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     let issuer = cfg.issuer();
     // The signing key lives next to the user db: both are the server's
     // persisted identity, and neither needs its own config knob yet.
-    let signer_dir = cfg
-        .db
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let signer_dir = cfg.db.parent().map_or_else(
+        || std::path::PathBuf::from("."),
+        std::path::Path::to_path_buf,
+    );
     let signer = Arc::new(Signer::load_or_create(&signer_dir, issuer.clone())?);
 
     let state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS);

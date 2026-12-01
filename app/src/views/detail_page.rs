@@ -132,6 +132,7 @@ fn hero_artwork(
                     DETAIL_COVER,
                     radius::MD,
                     p,
+                    rune::SurfaceFit::Fill,
                 )),
             p,
             radius::MD,

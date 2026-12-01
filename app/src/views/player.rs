@@ -223,17 +223,24 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
 /// else its instant ThumbHash placeholder (a ~32px blur-up, present on a disk hit / revisit),
 /// else the neutral skeleton tile. The view never blocks on a decode, so a browse grid paints its
 /// structure + skeleton tiles immediately and fills in as covers resolve off the pool (F4).
-pub(crate) fn image_el(frame: crate::media::MediaFrame, size: f32, corner: f32, p: &Palette) -> El {
-    let pixels = |img: &Image| {
+pub(crate) fn image_el(
+    frame: crate::media::MediaFrame,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    fit: SurfaceFit,
+) -> El {
+    // `fit` is `Fill` (aspect-fill + crop to a flush square) for cover TILES (grid cards, detail
+    // hero, playlist tiles) where the art should read 1:1, and `Fit` (whole art, letterboxed) for
+    // the small inline thumbnails (track rows, now playing, queue) where showing the complete
+    // cover matters more. Square art reads identically either way; the choice only bites
+    // non-square art (a landscape photo, a non-square embedded picture).
+    let pixels = move |img: &Image| {
         el().key("cover")
             .size(size, size)
-            // `Fill` (aspect-fill + crop) so the art covers the whole square 1:1, the way every
-            // cover tile reads. Album / track / generated art is already square, so this only
-            // bites a non-square custom cover (e.g. a landscape photo), which now fills the tile
-            // instead of sitting letterboxed in muted bars (what `Fit` did).
             .radius(corner)
             .fill(p.muted)
-            .pixels_fit(img.pixels(), SurfaceFit::Fill)
+            .pixels_fit(img.pixels(), fit)
     };
     if let Some(image) = frame.full.as_ref().filter(|i| i.error().is_none()) {
         return pixels(image);
@@ -268,23 +275,51 @@ pub fn artist_cover(
         s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
-/// A rounded cover box at `size` pt: the track's decoded art if ready, else its generated
-/// cover (album / artist seeded), else the placeholder. Shared by the now-playing panel (40 pt) and the queue rows
-/// (36 pt), matching the old app's `w-10` cover and `TrackItem` thumbnail.
+/// A rounded cover TILE at `size` pt: the track's decoded art if ready, else its generated
+/// cover (album / artist seeded), else the placeholder. Cover-crops to a flush 1:1 square
+/// (`Fill`), for the grid cards, detail hero and playlist tiles. For the small inline thumbnails
+/// (track rows, now playing, queue) use [`cover_inline`], which shows the WHOLE art instead.
 pub fn cover(s: &State, id: Option<u32>, size: f32, corner: f32, p: &Palette, scale: f32) -> El {
+    track_cover(s, id, size, corner, p, scale, SurfaceFit::Fill)
+}
+
+/// Like [`cover`] but draws the FULL art (`Fit`, letterboxed in the box) rather than
+/// cover-cropping to a square: the small inline thumbnails beside a track's text (the track rows,
+/// now playing, queue) show the complete cover, so a non-square embedded picture is never cropped
+/// to an unrecognizable centre square. Square art reads identically to [`cover`].
+pub fn cover_inline(
+    s: &State,
+    id: Option<u32>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    track_cover(s, id, size, corner, p, scale, SurfaceFit::Fit)
+}
+
+/// Shared body of [`cover`] / [`cover_inline`]: resolve the track's embedded cover (else its
+/// seeded generated fallback, else the placeholder) off the UI thread and draw it with `fit`.
+/// One request, no synchronous `has_art` probe (F1, nav-instant): the module returns the best
+/// tier instantly (a cached thumb / ThumbHash placeholder, else the neutral skeleton) and
+/// schedules the embedded-cover read on the worker; a track WITH art shows the skeleton while it
+/// decodes (never a gradient flash), an art-less track resolves to its seeded cover.
+fn track_cover(
+    s: &State,
+    id: Option<u32>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+    fit: SurfaceFit,
+) -> El {
     let Some(id) = id else {
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the module
-    // returns the best tier instantly (a cached thumb / ThumbHash placeholder, else the neutral
-    // skeleton via `image_el`) and schedules the embedded-cover read on the worker, falling back
-    // to the generated cover (album, else artist seeded) when the track carries no art. A track
-    // WITH art shows the skeleton while it decodes, never a gradient flash; an art-less track
-    // resolves to its seeded cover. First paint is immediate whether the cover is cold or warm.
     let frame = s.media.image(
         MediaKey::TrackEmbedded {
             id,
@@ -294,7 +329,7 @@ pub fn cover(s: &State, id: Option<u32>, size: f32, corner: f32, p: &Palette, sc
         s.app_handle.clone(),
         want,
     );
-    image_el(frame, size, corner, p)
+    image_el(frame, size, corner, p, fit)
 }
 
 /// A rounded cover box at `size` pt showing the generated gradient for `seed` (the deterministic
@@ -308,7 +343,7 @@ pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scal
         s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -329,7 +364,7 @@ pub fn cover_from_path(
         s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
@@ -359,7 +394,7 @@ pub fn remote_album_cover(
         s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a
@@ -507,7 +542,7 @@ fn now_playing_row(s: &State, now: Option<&TrackView>, p: &Palette, scale: f32) 
         .key("now-playing")
         .gap(space::COZY)
         .center_y()
-        .child(cover(s, Some(track.id), COVER_SIZE, radius::MD, p, scale).key("np-cover"))
+        .child(cover_inline(s, Some(track.id), COVER_SIZE, radius::MD, p, scale).key("np-cover"))
         .child(text_col)
         // A heart on the right (old app's `Heart` button): there is no
         // favourites/liked concept in this build, so it isn't a toggle with a

@@ -20,7 +20,7 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
-use crate::views::player::{QUEUE_COVER, cover};
+use crate::views::player::{QUEUE_COVER, cover_inline};
 use crate::views::scrollbar;
 
 thread_local! {
@@ -397,7 +397,10 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
         .radius(radius::SM)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .child(cover(s, Some(id), QUEUE_COVER, radius::XS, p, scale).key(format!("qcover-m-{i}")))
+        .child(
+            cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
+                .key(format!("qcover-m-{i}")),
+        )
         .child(row_text(s, p, id).pl(space::COZY).grow(1.0))
         .child(remove);
 
@@ -456,7 +459,10 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
         .radius(radius::SM)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .child(cover(s, Some(id), QUEUE_COVER, radius::XS, p, scale).key(format!("qcover-c-{k}")))
+        .child(
+            cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
+                .key(format!("qcover-c-{k}")),
+        )
         .child(row_text(s, p, id).pl(space::COZY).grow(1.0));
     let row_name = s
         .track(id)

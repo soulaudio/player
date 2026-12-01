@@ -172,9 +172,15 @@ jobs:
           done
           echo "::error::apt-get failed after 5 attempts"; exit 1
 
+      # `cargo xtask perf` (below) builds the ROOT workspace's `xtask` binary too (it is
+      # the root workspace's alias, `app` being its own independent workspace), so this
+      # caches both: `.` (xtask, stable toolchain) and `app` (the UI head + benches,
+      # nightly toolchain). Mirrors perf.yml's identical scoping.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          workspaces: app
+          workspaces: |
+            .
+            app
 
       # app/rust-toolchain.toml pins the nightly (rune uses unstable compiler
       # features); the first cargo invocation auto-installs it. fmt + clippy are
@@ -230,7 +236,7 @@ jobs:
             echo "| area/name | metric | value | n |"
             echo "|---|---|---|---|"
             if [ -f perf-pr.log ]; then
-              grep '^PERF ' perf-pr.log | while read -r _ area_name rest; do
+              grep -o 'PERF .*' perf-pr.log | while read -r _ area_name rest; do
                 metric=${rest%%=*}
                 value_n=${rest#*=}
                 value=${value_n%% n=*}

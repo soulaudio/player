@@ -91,7 +91,7 @@ jobs:
             echo "| area/name | metric | value | n |"
             echo "|---|---|---|---|"
             if [ -f perf-nightly.log ]; then
-              grep '^PERF ' perf-nightly.log | while read -r _ area_name rest; do
+              grep -o 'PERF .*' perf-nightly.log | while read -r _ area_name rest; do
                 metric=${rest%%=*}
                 value_n=${rest#*=}
                 value=${value_n%% n=*}
@@ -110,7 +110,7 @@ jobs:
             echo "{"
             if [ -f perf-nightly.log ]; then
               first=1
-              grep '^PERF ' perf-nightly.log | while read -r _ area_name rest; do
+              grep -o 'PERF .*' perf-nightly.log | while read -r _ area_name rest; do
                 metric=${rest%%=*}
                 value_n=${rest#*=}
                 value=${value_n%% n=*}

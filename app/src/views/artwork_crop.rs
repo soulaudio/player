@@ -44,9 +44,11 @@ const HALF: f32 = VIEW / 2.0;
 const HALF_FRAME: f32 = FRAME / 2.0;
 /// The deepest zoom-in, as a multiple of the cover (min) scale.
 const MAX_ZOOM: f32 = 6.0;
-/// The cropped cover is re-encoded at this side, in pixels, generous for the
-/// 176 pt detail hero and the grid cards while staying a small PNG.
-const OUTPUT_PX: u32 = 512;
+/// The cropped cover is re-encoded at this side, in pixels. 1024 stays a small
+/// PNG yet is sharp blown up in the full-screen cover viewer (`cover_viewer`),
+/// which draws up to ~1600 device px; 512 was crisp for the 176 pt hero and the
+/// grid cards but visibly soft once a cover could be opened full-screen.
+const OUTPUT_PX: u32 = 1024;
 /// The current-artwork preview side in the manage ('select') dialogue, in points.
 const MANAGE_PREVIEW: f32 = 140.0;
 

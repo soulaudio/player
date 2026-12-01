@@ -10771,6 +10771,93 @@ mod tests {
         );
     }
 
+    /// REPRO (user: "clicking shows the original cover, not the override"): a playlist with a
+    /// custom cover must (a) render the hero as the custom IMAGE and (b) open that SAME image
+    /// full-screen when the cover is pressed OFF the centered pencil, never the cover-track's
+    /// original art. Clicks near a corner so the press lands on the cover, not the pencil.
+    #[test]
+    fn clicking_a_playlist_hero_with_a_custom_cover_opens_the_override_not_the_original() {
+        use views::detail_page::HeroArt;
+        let _g = config::use_test_config_dir();
+        let _ = std::fs::remove_dir_all(playlists::playlist_store_path());
+
+        let mut s = populated_state();
+        let tid = s.library.first().map(|t| t.id).expect("a seed track");
+        let pid = s.playlists.create("Test");
+        let locator = s
+            .host
+            .locator_of(tid)
+            .expect("a scanned track has a locator");
+        let track = s.library.iter().find(|t| t.id == tid).unwrap().clone();
+        s.playlists.add_entry(
+            pid,
+            playlists::PlaylistEntry {
+                locator,
+                snapshot: soul_player_host::TrackSnapshot {
+                    title: track.title.clone().unwrap_or_default(),
+                    artist: track.artist.as_deref().unwrap_or_default().to_string(),
+                    album: track.album.as_deref().unwrap_or_default().to_string(),
+                    duration_secs: track.duration_secs.round() as u32,
+                    track_no: None,
+                    disc_no: None,
+                },
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+        );
+        assert!(
+            s.playlists.set_custom_cover(pid, &write_temp_real_png()),
+            "the custom cover applies"
+        );
+        assert!(
+            s.playlists.custom_cover_path(pid).is_some(),
+            "the override is detected after setting"
+        );
+
+        s.route = Route::Playlist;
+        s.open_playlist = Some(pid);
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // (a) The hero is the custom IMAGE, not the cover-track fallback.
+        assert!(
+            rt.find("playlist-hero-image").is_some(),
+            "the detail hero renders the custom override image"
+        );
+
+        // (b) Press the cover near its top-left CORNER (away from the centered pencil) and assert
+        // the full-screen viewer opened on the OVERRIDE image, not the original.
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("playlist-hero-image"))
+            .map(|e| e.rect)
+            .expect("the hero image element is laid out");
+        let [x, y, w, h] = rect;
+        let (px, py) = (x + w * 0.12, y + h * 0.12);
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        let got = match &rt.state.cover_viewer {
+            Some(HeroArt::Image { .. }) => "Image",
+            Some(HeroArt::Cover { .. }) => "Cover (the original, not the override)",
+            Some(HeroArt::Generated { .. }) => "Generated",
+            Some(HeroArt::Icon(_)) => "Icon",
+            None => "nothing (the press did not open the viewer)",
+        };
+        assert_eq!(
+            got, "Image",
+            "pressing the cover must open the override Image full-screen"
+        );
+    }
+
     /// Albums get the SAME Edit Artwork path as artists: hovering the square album
     /// hero reveals the pencil, and clicking it opens the manage dialogue (Change /
     /// Cancel). Guards that `album_detail` wires the artwork target like

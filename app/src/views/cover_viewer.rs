@@ -17,6 +17,13 @@ use crate::views::player::{cover, cover_from_path};
 /// cover always fits with a margin. A smaller source only decodes up to this.
 const MAX_COVER: f32 = 820.0;
 
+/// The device-pixel resolution the viewer asks the media cache to decode, independent of the
+/// fitted display size: the viewer always wants the SHARPEST tier, never the grid's thumbnail
+/// blown up. Driving the decode off the display size alone would drop to the Thumb tier on a
+/// small window at 1x (<= 512 px), so we force a Full-tier request this large instead (a source
+/// smaller than this just decodes to its own native size).
+const DECODE_PX: f32 = 1600.0;
+
 /// The full-screen cover overlay, or `None` when the viewer is closed. Only `Cover` / `Image`
 /// art ever reaches here (see [`crate::open_cover_viewer`]); generated / icon tiles never
 /// open full-screen.
@@ -27,9 +34,12 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
     // MAX_COVER so it never balloons past a usable size on a huge window.
     let [ww, wh] = cx.layout_size("overlay-root").unwrap_or([1000.0, 760.0]);
     let size = (ww.min(wh) - 2.0 * space::XL).clamp(160.0, MAX_COVER);
+    // `cover` / `cover_from_path` decode at `px * scale` device px, so pass the scale that lands
+    // the decode at DECODE_PX (never below the true DPI), while still drawing into the `size` box.
+    let decode_scale = (DECODE_PX / size).max(scale);
     let img = match art {
-        HeroArt::Cover { id, .. } => cover(s, Some(*id), size, radius::LG, p, scale),
-        HeroArt::Image { path, .. } => cover_from_path(s, path, size, radius::LG, p, scale),
+        HeroArt::Cover { id, .. } => cover(s, Some(*id), size, radius::LG, p, decode_scale),
+        HeroArt::Image { path, .. } => cover_from_path(s, path, size, radius::LG, p, decode_scale),
         // `open_cover_viewer` never stores these, but keep the match total.
         HeroArt::Generated { .. } | HeroArt::Icon(_) => return None,
     };

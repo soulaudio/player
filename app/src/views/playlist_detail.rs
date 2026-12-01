@@ -491,13 +491,17 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         },
         // The first playable track's cover (its embedded art, else a generated fallback, resolved
         // off the UI thread by the shared `cover` path): no synchronous `has_art` probe gates the
-        // hero (F1, nav-instant). An empty playlist still shows the music glyph.
+        // hero (F1, nav-instant). An empty playlist gets its OWN generated gradient, seeded by its
+        // name (the art-less album / artist fallback, now shared by playlists), not a blank glyph.
         None => match resolved.play_ids.first() {
             Some(&cid) => HeroArt::Cover {
                 id: cid,
                 circular: false,
             },
-            None => HeroArt::Icon(&icons::MUSIC),
+            None => match soul_player_host::generated_cover::playlist_seed(&playlist.name) {
+                Some(seed) => HeroArt::Generated { seed },
+                None => HeroArt::Icon(&icons::MUSIC),
+            },
         },
     };
 

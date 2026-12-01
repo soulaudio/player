@@ -227,9 +227,13 @@ pub(crate) fn image_el(frame: crate::media::MediaFrame, size: f32, corner: f32, 
     let pixels = |img: &Image| {
         el().key("cover")
             .size(size, size)
+            // `Fill` (aspect-fill + crop) so the art covers the whole square 1:1, the way every
+            // cover tile reads. Album / track / generated art is already square, so this only
+            // bites a non-square custom cover (e.g. a landscape photo), which now fills the tile
+            // instead of sitting letterboxed in muted bars (what `Fit` did).
             .radius(corner)
             .fill(p.muted)
-            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+            .pixels_fit(img.pixels(), SurfaceFit::Fill)
     };
     if let Some(image) = frame.full.as_ref().filter(|i| i.error().is_none()) {
         return pixels(image);
@@ -289,6 +293,20 @@ pub fn cover(s: &State, id: Option<u32>, size: f32, corner: f32, p: &Palette, sc
         &s.host,
         s.app_handle.clone(),
         want,
+    );
+    image_el(frame, size, corner, p)
+}
+
+/// A rounded cover box at `size` pt showing the generated gradient for `seed` (the deterministic
+/// art an art-less album / artist / playlist falls back to, seeded by its name). Decoded off the
+/// UI thread through the same pipeline as every other tile. Shared by the playlist grid + detail
+/// for an empty playlist, mirroring how an art-less album shows its generated cover.
+pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scale: f32) -> El {
+    let frame = s.media.image(
+        MediaKey::Generated(seed),
+        &s.host,
+        s.app_handle.clone(),
+        DisplaySize { px: size, scale },
     );
     image_el(frame, size, corner, p)
 }

@@ -83,11 +83,13 @@ fn playlist_cover_el(
     scale: f32,
     p: &Palette,
     key_prefix: &str,
+    seed: u64,
 ) -> El {
     match which {
-        PlaylistCover::Placeholder => {
-            cover(s, None, size, 0.0, p, scale).key(format!("{key_prefix}-placeholder"))
-        }
+        // No custom cover and no track art: a generated gradient seeded by the playlist name
+        // (the art-less album / artist fallback, now shared by playlists) instead of a blank tile.
+        PlaylistCover::Placeholder => crate::views::player::generated(s, seed, size, 0.0, p, scale)
+            .key(format!("{key_prefix}-placeholder")),
         PlaylistCover::Custom(path) => cover_from_path(s, Path::new(&path), size, 0.0, p, scale)
             .key(format!("{key_prefix}-custom")),
         PlaylistCover::Single(id) => {
@@ -127,6 +129,7 @@ fn playlist_cover_el(
 fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32, scale: f32) -> El {
     let id = summary.id;
     let which = playlist_cover(s, summary, card_w, scale);
+    let seed = soul_player_host::generated_cover::playlist_seed(&summary.name).unwrap_or(0);
     let key_prefix = format!("playlist-cover-{id}");
     let cover_area = el()
         .key(format!("{key_prefix}-area"))
@@ -136,7 +139,15 @@ fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32,
         // album card's cover tile does.
         .clip_rounded(radius::MD)
         .shadow(2.0, 8.0, Color::BLACK.alpha(0.15))
-        .child(playlist_cover_el(s, which, card_w, scale, p, &key_prefix));
+        .child(playlist_cover_el(
+            s,
+            which,
+            card_w,
+            scale,
+            p,
+            &key_prefix,
+            seed,
+        ));
     col()
         .key(format!("playlist-card-{id}"))
         .role("button")

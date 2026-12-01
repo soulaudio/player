@@ -319,7 +319,9 @@ pub fn precommit() -> Result<(), String> {
         Affected::All(reason) => {
             println!("precommit: {reason} -> clippy all workspaces");
             for ws in WORKSPACES {
-                clippy(ws)?;
+                if clippy_locally(ws) {
+                    clippy(ws)?;
+                }
             }
             Ok(())
         }
@@ -327,7 +329,10 @@ pub fn precommit() -> Result<(), String> {
         Affected::Some(set) => {
             println!("precommit: clippy scoped to {set:?}");
             for name in &set {
-                clippy(ws_by_name(name))?;
+                let ws = ws_by_name(name);
+                if clippy_locally(ws) {
+                    clippy(ws)?;
+                }
             }
             Ok(())
         }

@@ -1,0 +1,136 @@
+name: Performance suite (nightly)
+
+# The PR-tier gate lives in ci.yml's `rune` job (one `cargo xtask perf --tier pr` step,
+# reusing that job's existing checkout + toolchain + cache). This workflow is ONLY the
+# nightly tier: the bigger `bench_nightly_*` scale reports (1M-track browse, 10k-track
+# queue load, 2000-scan dedup, decode-churn, 1M-row scroll), which are too slow to gate
+# every PR on but are worth tracking over time. It runs on a schedule (and on demand via
+# workflow_dispatch) rather than on push/pull_request.
+on:
+  schedule:
+    # 03:17 UTC: off peak for both the US and EU workdays, and off the exact hour so it
+    # doesn't contend with every other repo's on-the-hour cron for runner capacity.
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  nightly:
+    name: nightly (perf suite, --tier all)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Copied verbatim from ci.yml's `rune (native UI head)` job: the UI head
+      # (wgpu + winit) still needs GPU/windowing libs + a software Vulkan adapter
+      # (Lavapipe via mesa-vulkan-drivers) under Xvfb to link/initialize headlessly,
+      # plus ALSA for the host's cpal, even though this job only runs `#[ignore]`
+      # perf benches rather than the interactive UI tests.
+      - name: GPU/windowing deps + software Vulkan (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          # Retry update+install so a transient Ubuntu apt-mirror stall
+          # (actions/runner-images#14823) self-heals rather than failing the job.
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update \
+              && sudo apt-get install -y -o Acquire::Retries=3 \
+                   libxkbcommon-x11-0 libxkbcommon-dev libwayland-dev libxcb1-dev \
+                   mesa-vulkan-drivers vulkan-tools libasound2-dev libdbus-1-dev libssl-dev pkg-config xvfb; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed, retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
+          echo "::error::apt-get failed after 5 attempts"; exit 1
+
+      # `cargo xtask perf` is a root-workspace binary that shells out into the `app`
+      # workspace for the actual benches, so both toolchains/workspaces are cached:
+      # the root (xtask, stable) and app (the benches, nightly).
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            .
+            app
+
+      # Nightly tier: every bench_pr_* AND bench_nightly_* test (see `tier_filters` in
+      # xtask/src/perf.rs). Same xtask entry point as the PR gate in ci.yml, so a local
+      # `cargo xtask perf --tier all` reproduces this run exactly. Still a hard gate (a
+      # failed invariant assert fails this job too), it just also runs the slower nightly
+      # scale reports the PR tier skips. `set -o pipefail` keeps a non-zero xtask exit
+      # failing the job even though its output is piped through `tee`.
+      - name: Performance suite (nightly tier, release)
+        run: |
+          set -o pipefail
+          xvfb-run -a cargo xtask perf --tier all 2>&1 | tee perf-nightly.log
+
+      # Always runs (even after the gate above fails, so a regression's numbers are still
+      # visible): scrapes the `PERF area/name metric=value [n=N]` lines into a markdown
+      # table in the step summary, AND into perf-baseline.json (a flat
+      # `{"<area>/<name> <metric>": value}` map) for the artifact upload below. This does
+      # NOT touch the committed perf-baseline.json at the repo root: writing the fresh
+      # numbers back to main needs a bot commit against branch protection and a token
+      # that can bypass it, which is a fragile thing to wire into a nightly cron for a
+      # benefit (an always-current baseline file in-tree) that an artifact already gives
+      # you. Comparing today's artifact against yesterday's (or against the committed
+      # seed) is left to whoever reads them; this step is informational, never a gate on
+      # drift.
+      - name: Performance suite summary + baseline (release)
+        if: always()
+        run: |
+          {
+            echo "### Performance suite (nightly, --tier all)"
+            echo
+            echo "| area/name | metric | value | n |"
+            echo "|---|---|---|---|"
+            if [ -f perf-nightly.log ]; then
+              grep '^PERF ' perf-nightly.log | while read -r _ area_name rest; do
+                metric=${rest%%=*}
+                value_n=${rest#*=}
+                value=${value_n%% n=*}
+                case "$value_n" in
+                  *" n="*) n=${value_n##* n=} ;;
+                  *) n="" ;;
+                esac
+                echo "| $area_name | $metric | $value | $n |"
+              done
+            else
+              echo "| (no perf-nightly.log found) | | | |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "{"
+            if [ -f perf-nightly.log ]; then
+              first=1
+              grep '^PERF ' perf-nightly.log | while read -r _ area_name rest; do
+                metric=${rest%%=*}
+                value_n=${rest#*=}
+                value=${value_n%% n=*}
+                if [ "$first" = 1 ]; then
+                  first=0
+                else
+                  echo ","
+                fi
+                printf '  "%s %s": %s' "$area_name" "$metric" "$value"
+              done
+            fi
+            echo
+            echo "}"
+          } > perf-baseline.json
+
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: perf-baseline
+          path: |
+            perf-baseline.json
+            perf-nightly.log
+          retention-days: 90

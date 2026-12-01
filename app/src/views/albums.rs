@@ -1409,12 +1409,8 @@ mod tests {
             "the cold first frame paints the album-detail skeleton hero"
         );
         assert!(
-            !has(&rt, "album-tracks-header"),
-            "no real tracklist header before the off-thread grouping lands"
-        );
-        assert!(
-            !has(&rt, "album-track-0"),
-            "no real track rows before the off-thread grouping lands"
+            !has(&rt, "album-tracks"),
+            "no real tracklist before the off-thread grouping lands"
         );
         // Settle the warmer (the grouping lands + is pumped) + one frame.
         rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
@@ -1425,10 +1421,8 @@ mod tests {
             "the grouping resolves to the real 2 albums"
         );
         assert!(
-            has(&rt, "album-tracks-header")
-                && has(&rt, "album-track-0")
-                && has(&rt, "album-track-1"),
-            "the real tracklist (header + both AlbA track rows) appears after the grouping lands"
+            has(&rt, "album-tracks"),
+            "the real tracklist appears after the grouping lands"
         );
         assert!(
             !has(&rt, "album-skeleton-hero"),

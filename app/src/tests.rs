@@ -10291,6 +10291,71 @@ fn a_scanning_local_source_shows_its_own_progress_line() {
     );
 }
 
+/// When MORE than one local root scans at once (a rescan-all, or startup), the single
+/// host-aggregated count is only truthful for whichever root it is currently on, so no
+/// row paints it: every scanning row shows an indeterminate "Scanning…" instead of a
+/// borrowed `done/total`. (With one root in flight the count IS that root's, so it shows,
+/// covered by `a_scanning_local_source_shows_its_own_progress_line`.)
+#[test]
+fn concurrent_source_scans_stay_indeterminate() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // A second local source row, so TWO roots are scanning together.
+    let second = PathBuf::from("D:\\Other Music");
+    s.sources.push(SourceStatus {
+        path: second.clone(),
+        enabled: true,
+        available: true,
+        track_count: 0,
+        kind: SourceKind::Local {
+            path: second.clone(),
+        },
+        remote: None,
+        index_skew: None,
+    });
+    s.scanning_sources = vec![s.sources[0].path.clone(), second];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 5,
+        total: 20,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Both roots render a Scanning line...
+    assert!(
+        rt.find("source-scanning-0").is_some(),
+        "the first concurrent scan renders its Scanning line"
+    );
+    assert!(
+        rt.find("source-scanning-1").is_some(),
+        "the second concurrent scan renders its Scanning line"
+    );
+    // ...but with NO digits in either label: the shared 5/20 is withheld from both
+    // rather than painted on a row it may not describe.
+    let scan_labels: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("source-scanning-label-"))
+        })
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert_eq!(scan_labels.len(), 2, "both scanning rows render a label");
+    assert!(
+        scan_labels
+            .iter()
+            .all(|t| !t.chars().any(|c| c.is_ascii_digit())),
+        "concurrent scans stay indeterminate (no borrowed count): {scan_labels:?}"
+    );
+}
+
 /// GAP A: a freshly added local source appears in the Sources card IMMEDIATELY (a
 /// provisional count-0 row, marked scanning), before its background scan returns the
 /// `WatchUpdate`. (`scan_in_background` is synchronous in tests, so the real bug, an

@@ -595,10 +595,11 @@ pub(crate) fn local_source_is_scanning(s: &State, status: &SourceStatus) -> bool
 }
 
 /// A LOCAL source's "Scanning…" line, the local mirror of [`remote_loading_line`]: a
-/// pulsing activity glyph plus the label, showing `done/total` from the shared scan
-/// progress once it has landed (the host aggregates one count across all scanning
-/// roots, so every scanning row shows the same overall figure) and a plain "Scanning…"
-/// until then. `count` is `(done, total)` or `None` when no determinate progress yet.
+/// pulsing activity glyph plus the label, showing `done/total` when the caller passes a
+/// determinate `count` and a plain "Scanning…" otherwise. The caller only supplies a
+/// count when this is the sole source scanning (the host aggregates one figure across
+/// all scanning roots, so it is only truthful for a single in-flight root); concurrent
+/// rescans stay indeterminate. `count` is `(done, total)` or `None`.
 pub(crate) fn source_scanning_line(
     index: usize,
     anim: f32,
@@ -807,7 +808,14 @@ pub(crate) fn live_source_row(s: &State, p: &Palette, status: &SourceStatus, ind
     // line with the running count, so each source surfaces its OWN progress, not just the
     // one global title-bar widget. A remote uses its "Connecting…/Syncing…" line below.
     if local_source_is_scanning(s, status) {
-        let count = s.scan_progress.as_ref().map(|pr| (pr.done, pr.total));
+        // The host aggregates ONE scan count across every scanning root (core scans
+        // roots sequentially, each resetting its own done/total), so the shared figure
+        // only truthfully describes THIS row when it is the sole source in flight. With
+        // more than one root scanning at once we drop to an indeterminate "Scanning…"
+        // rather than paint every row with whichever root the aggregate happens to be on.
+        let count = (s.scanning_sources.len() == 1)
+            .then(|| s.scan_progress.as_ref().map(|pr| (pr.done, pr.total)))
+            .flatten();
         identity = identity.child(source_scanning_line(index, s.scan_anim, count, p));
     }
     if let Some(health) = &status.remote {

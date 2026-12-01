@@ -8,10 +8,12 @@
 //! doctrine these benches follow).
 //!
 //! `bench_real_*` benches (which read a real on-disk library) are not part
-//! of any tier filter here; `--local` only governs whether the ambient
-//! `SOUL_MEDIA_BENCH_LIB` env var reaches the child process at all, so a
-//! future tier that does target `bench_real_*` behaves correctly without
-//! further plumbing.
+//! of any `--tier` mapping; `--local` adds a `"bench_real_"` filter on top
+//! of whichever tier was requested (and requires `SOUL_MEDIA_BENCH_LIB` to
+//! already be set, since those benches need a real library root). Without
+//! `--local`, `SOUL_MEDIA_BENCH_LIB` is stripped from the child env so an
+//! ambient value in the caller's shell can't leak into a tier run by
+//! accident.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -62,21 +64,31 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(Args { tier, local })
 }
 
-/// Counts `test <name> ... ok` / `test <name> ... FAILED` lines in a captured
-/// `cargo test` run. Pure so the parsing logic is unit-testable without
+/// Counts completed tests in a captured `cargo test -- --nocapture
+/// --test-threads=1` run. Pure so the parsing logic is unit-testable without
 /// spawning a process; a run that matched zero tests yields `(0, 0)`, which
 /// the caller treats as the empty-filter guard tripping.
+///
+/// Two line shapes both count, because `--test-threads=1 --nocapture`
+/// produces different output depending on whether the test printed
+/// anything: a silent test's status lands on the SAME line as its
+/// `test <name> ... ` header (`test ... ok`); a test that printed output
+/// (every bench here does, via `perf!`) has the header print immediately
+/// (before the test body runs), its own stdout interleave right after with
+/// no newline in between, and then a BARE `ok`/`FAILED` on its own line once
+/// the test returns (the harness never reprints the name). Assumes one
+/// `test result: ...` summary per run (true with `--test-threads=1`, since
+/// without it concurrent tests could interleave their header/body/status
+/// lines against each other).
 fn count_results(output: &str) -> (u64, u64) {
     let mut passed = 0u64;
     let mut failed = 0u64;
-    for line in output.lines() {
-        let line = line.trim_end();
-        if !line.starts_with("test ") {
-            continue;
-        }
-        if line.ends_with("... ok") {
+    for raw in output.lines() {
+        let line = raw.trim_end();
+        let bare = line.trim();
+        if (line.starts_with("test ") && line.ends_with("... ok")) || bare == "ok" {
             passed += 1;
-        } else if line.ends_with("... FAILED") {
+        } else if (line.starts_with("test ") && line.ends_with("... FAILED")) || bare == "FAILED" {
             failed += 1;
         }
     }
@@ -88,8 +100,11 @@ fn count_results(output: &str) -> (u64, u64) {
 /// accumulating it to parse the pass/fail/empty-match outcome once the child
 /// exits. `local` controls whether the ambient `SOUL_MEDIA_BENCH_LIB` reaches
 /// the child: passed through verbatim when true, explicitly stripped when
-/// false so `bench_real_*` (not matched by any filter here today, but a
-/// future one might) can't pick up an ambient library path by accident.
+/// false so `bench_real_*` can't pick up an ambient library path when it
+/// wasn't asked for. `--test-threads=1` serializes the run: these are
+/// wall-clock benchmarks (parallel runs would contend for CPU and skew every
+/// timing), and it guarantees one `test result: ...` summary line per run,
+/// which `count_results` relies on.
 fn run_filter(filter: &str, local: bool) -> Result<u64, String> {
     let ws = ws_by_name("app");
     let dir = gate::repo_root().join(ws.dir);
@@ -104,6 +119,7 @@ fn run_filter(filter: &str, local: bool) -> Result<u64, String> {
         "--",
         "--ignored",
         "--nocapture",
+        "--test-threads=1",
     ];
     println!("+ (app) cargo {}", args.join(" "));
     let mut cmd = Command::new(gate::cargo_shim());
@@ -154,7 +170,7 @@ fn run_filter(filter: &str, local: bool) -> Result<u64, String> {
 
 pub fn perf(args: &[String]) -> Result<(), String> {
     let parsed = parse_args(args)?;
-    let filters = tier_filters(&parsed.tier).ok_or_else(|| {
+    let mut filters = tier_filters(&parsed.tier).ok_or_else(|| {
         format!(
             "unknown --tier {:?} (expected pr, nightly, or all)\n{USAGE}",
             parsed.tier
@@ -168,6 +184,8 @@ pub fn perf(args: &[String]) -> Result<(), String> {
                 "--local given but SOUL_MEDIA_BENCH_LIB is unset; set it to a library root so bench_real_* benches can run".into(),
             );
         }
+        // --local additionally runs the real-library layer on top of the requested tier.
+        filters.push("bench_real_");
     }
 
     let mut total = 0u64;
@@ -216,5 +234,24 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out
 ";
         assert_eq!(count_results(output), (0, 0));
+    }
+
+    /// `--test-threads=1 --nocapture`'s real shape (observed running the actual suite): the
+    /// `test <name> ... ` header prints before the test body runs, the test's own `perf!`
+    /// output interleaves right after with no newline in between, and a BARE `ok`/`FAILED`
+    /// lands on its own line once the test returns.
+    #[test]
+    fn count_results_handles_single_threaded_nocapture_format() {
+        let output = "\
+running 2 tests
+test perf::decode::bench_pr_decode_alloc ... PERF decode/cold_alloc allocs=9
+PERF decode/cold_alloc mb=1.88378
+ok
+test perf::decode::bench_pr_decode_cover ... PERF decode/cover_decode_cold_fullres ms_per_iter=30.68
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.05s
+";
+        assert_eq!(count_results(output), (2, 0));
     }
 }

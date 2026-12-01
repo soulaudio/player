@@ -1,16 +1,23 @@
 //! Sidebar queue-rail scale benches, migrated out of `main.rs`'s `#[cfg(test)]
 //! mod tests` so every scale/profiling bench lives under the shared `perf`
-//! harness. Two tiers run here:
+//! harness. Three tiers run here:
 //!
 //! * PR-tier gates (`bench_pr_*`): `bench_pr_queue_op_latency` pins the
 //!   queue-op / steady-tick repaint budget (release-only timing, per the
 //!   suite's sanctioned 16 ms frame-deadline exception) plus two STRUCTURAL,
 //!   unconditional row-build-count invariants (a representative op touches
-//!   only O(window) rows, never O(context)); `bench_pr_queue_steady_tick_memo`
-//!   isolates the memo-holds claim on its own (a steady tick over an
-//!   unchanged, populated queue rebuilds ZERO rows), asserted unconditionally
-//!   since a rebuild-count equality is a runner-independent STRUCTURAL
-//!   invariant, not a timing figure.
+//!   only O(window) rows, never O(context)) -- purely SYNTHETIC, per the PR
+//!   tier's rule that `bench_pr_*` never touches a real on-disk library;
+//!   `bench_pr_queue_steady_tick_memo` isolates the memo-holds claim on its
+//!   own (a steady tick over an unchanged, populated queue rebuilds ZERO
+//!   rows), asserted unconditionally since a rebuild-count equality is a
+//!   runner-independent STRUCTURAL invariant, not a timing figure.
+//! * Real-library layer (`bench_real_*`): `bench_real_queue_op_latency` runs
+//!   the same op-latency / steady-tick checks as `bench_pr_queue_op_latency`
+//!   against a real on-disk library (`SOUL_MEDIA_BENCH_LIB`, default
+//!   `E:/audio-library`), self-skipping (printing a SKIP line) when it is
+//!   absent. Split out of the PR-tier bench (task 7 review fix) so the two
+//!   tiers' library sources stay cleanly separated.
 //! * Nightly-tier reports (`bench_nightly_*`): `bench_nightly_queue_load`
 //!   proves both invariants hold at HEAVY scale (10,000 context rows / 10,000
 //!   manual rows), where a memo or virtualization regression would actually
@@ -40,6 +47,146 @@ use crate::{Route, State};
 /// now the rail windows its rows (only the viewport's worth build) and a steady tick reuses
 /// every built row via its `memo`.
 ///
+/// Shared by both this (synthetic) bench and [`bench_real_queue_op_latency`] below (split out
+/// in a task 7 review fix so the PR-tier bench stays purely synthetic): [`queue_op_gate`],
+/// [`queue_measure_op`], [`queue_op_latency_run`].
+const QUEUE_OP_BUDGET_MS: f64 = 16.0;
+
+fn queue_op_gate(label: &str, name: &str, ms: f64) {
+    if cfg!(debug_assertions) {
+        if ms >= QUEUE_OP_BUDGET_MS {
+            eprintln!(
+                "    (debug build: {name} {ms:.2} ms over the {QUEUE_OP_BUDGET_MS:.0} ms RELEASE budget, expected; run --release to gate)"
+            );
+        }
+    } else {
+        assert!(
+            ms < QUEUE_OP_BUDGET_MS,
+            "[queue {label}] {name} {ms:.2} ms exceeds the {QUEUE_OP_BUDGET_MS:.0} ms frame budget: \
+             a queue op / steady tick must repaint within a frame (is the rail still \
+             virtualized + memoized?)"
+        );
+    }
+}
+
+fn queue_measure_op(
+    rt: &mut Runtime<State>,
+    label: &str,
+    name: &str,
+    t: f64,
+    mutate: impl FnOnce(&mut State),
+) {
+    rt.update(move |s: &mut State, _tx: &mut Tx| mutate(s));
+    let start = Instant::now();
+    rt.frame(t);
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    let label_slug = label.replace([' ', '='], "_");
+    let name_perf = format!("op_latency_{label_slug}_{}", name.replace('-', "_"));
+    crate::perf!("queue", &name_perf, ms = ms);
+    queue_op_gate(label, name, ms);
+}
+
+/// Runs the full op-latency / steady-tick check sequence against `s`'s library, whatever its
+/// source (synthetic, in [`bench_pr_queue_op_latency`]; real, in
+/// [`bench_real_queue_op_latency`]).
+fn queue_op_latency_run(label: &str, mut s: State) {
+    s.media.wire(Arc::new(|| {}));
+    s.sidebar_collapsed = false;
+    s.route = Route::Home; // isolate the rail (audit §1b)
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    assert!(ids.len() >= 20, "need a realistic library");
+    s.now_playing_id = ids.first().copied();
+    // A populated queue: 8 manual rows + a 1000-long context (the view caps the band at
+    // CONTEXT_CAP built rows; the model windows it).
+    s.up_next = ids.iter().skip(1).take(8).copied().collect();
+    s.context_ids = ids.iter().copied().cycle().take(1000).collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.016);
+    // Warm covers so a steady tick has no decode landing (the memo holds).
+    rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
+    rt.frame(0.02);
+    rt.frame(0.03);
+
+    let label_slug = label.replace([' ', '='], "_");
+
+    // Steady playback tick over the UNCHANGED queue: re-run the view (as a ~8 Hz tick
+    // does) and time the repaint; it must rebuild NO rows (the memo holds).
+    reset_row_builds();
+    rt.invalidate();
+    let start = Instant::now();
+    rt.frame(0.1);
+    let steady_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let steady_builds = row_builds();
+    let steady_name = format!("op_latency_{label_slug}_steady_tick");
+    crate::perf!("queue", &steady_name, ms = steady_ms);
+    crate::perf!("queue", &steady_name, rebuilds = steady_builds as f64);
+    queue_op_gate(label, "steady-tick", steady_ms);
+    // STRUCTURAL (unconditional): a rebuild-count equality is a runner-independent
+    // structural fact, not a timing figure (confirmed: `rebuilds=0` holds in a DEBUG build
+    // too, at all three layers here, not just release), so per the suite's assert-guard
+    // doctrine it is asserted in both debug and release, unlike `queue_op_gate`'s 16 ms budget
+    // above.
+    assert_eq!(
+        steady_builds, 0,
+        "[queue {label}] a steady tick rebuilt {steady_builds} rows: the rail's memo \
+         must hold over an unchanged queue"
+    );
+
+    // Each op mutates the queue; time the frame that repaints after it.
+    let album: Vec<u32> = ids.iter().copied().take(12).collect();
+    reset_row_builds();
+    queue_measure_op(&mut rt, label, "add-album", 1.0, move |s: &mut State| {
+        s.up_next.extend(album);
+    });
+    // STRUCTURAL (unconditional): `add-album` is the heaviest mutation here (it appends 12
+    // rows to the manual band); the rows it rebuilds must stay O(window) -- the handful the
+    // virtualized rail actually mounts -- never anything close to O(context) (the 1000-row
+    // context band backing this populated queue, 150 of which are built behind CONTEXT_CAP).
+    // A rebuild COUNT is a runner-independent structural fact, not a timing figure, so (per
+    // the suite's assert-guard doctrine) this holds in both debug and release.
+    let add_album_builds = row_builds();
+    crate::perf!(
+        "queue",
+        &format!("op_latency_{label_slug}_add_album"),
+        rebuild_rows = add_album_builds as f64
+    );
+    assert!(
+        add_album_builds <= 40,
+        "[queue {label}] add-album rebuilt {add_album_builds} rows: expected O(window) \
+         (<=40), not O(context) (1000) -- did the virtualized rail's memo degrade to \
+         rescanning the whole context band?"
+    );
+    queue_measure_op(&mut rt, label, "add-track", 2.0, |s: &mut State| {
+        let v = s.up_next.first().copied().unwrap_or(0);
+        s.up_next.push(v);
+    });
+    queue_measure_op(&mut rt, label, "play-next", 3.0, |s: &mut State| {
+        let v = s.up_next.first().copied().unwrap_or(0);
+        s.up_next.insert(0, v);
+    });
+    queue_measure_op(&mut rt, label, "reorder", 4.0, |s: &mut State| {
+        if s.up_next.len() >= 2 {
+            s.up_next.swap(0, 1);
+        }
+    });
+    queue_measure_op(&mut rt, label, "remove", 5.0, |s: &mut State| {
+        if !s.up_next.is_empty() {
+            s.up_next.remove(0);
+        }
+    });
+    queue_measure_op(&mut rt, label, "clear", 6.0, |s: &mut State| {
+        s.up_next.clear();
+    });
+}
+
+/// SYNTHETIC ONLY (Genshin scale and larger, offline host): the PR tier's rule is that
+/// `bench_pr_*` never touches a real on-disk library. The real-library layer is
+/// [`bench_real_queue_op_latency`] below (split out of this bench in a task 7 review fix).
 /// Routed on Home to isolate the sidebar rail. Covers are warmed (`media.settle`) so a steady
 /// tick has no pending decode and the memo holds. `#[ignore]`, release-gated (a debug build is
 /// ~50-100x slower, so it only REPORTS there); run with:
@@ -47,144 +194,23 @@ use crate::{Route, State};
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_queue_op_latency() {
-    const BUDGET_MS: f64 = 16.0;
-
-    fn gate(label: &str, name: &str, ms: f64) {
-        if cfg!(debug_assertions) {
-            if ms >= BUDGET_MS {
-                eprintln!(
-                    "    (debug build: {name} {ms:.2} ms over the {BUDGET_MS:.0} ms RELEASE budget, expected; run --release to gate)"
-                );
-            }
-        } else {
-            assert!(
-                ms < BUDGET_MS,
-                "[queue {label}] {name} {ms:.2} ms exceeds the {BUDGET_MS:.0} ms frame budget: \
-                 a queue op / steady tick must repaint within a frame (is the rail still \
-                 virtualized + memoized?)"
-            );
-        }
-    }
-
-    fn measure_op(
-        rt: &mut Runtime<State>,
-        label: &str,
-        name: &str,
-        t: f64,
-        mutate: impl FnOnce(&mut State),
-    ) {
-        rt.update(move |s: &mut State, _tx: &mut Tx| mutate(s));
-        let start = Instant::now();
-        rt.frame(t);
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let label_slug = label.replace([' ', '='], "_");
-        let name_perf = format!("op_latency_{label_slug}_{}", name.replace('-', "_"));
-        crate::perf!("queue", &name_perf, ms = ms);
-        gate(label, name, ms);
-    }
-
-    fn run(label: &str, mut s: State) {
-        s.media.wire(Arc::new(|| {}));
-        s.sidebar_collapsed = false;
-        s.route = Route::Home; // isolate the rail (audit §1b)
-        let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
-        assert!(ids.len() >= 20, "need a realistic library");
-        s.now_playing_id = ids.first().copied();
-        // A populated queue: 8 manual rows + a 1000-long context (the view caps the band at
-        // CONTEXT_CAP built rows; the model windows it).
-        s.up_next = ids.iter().skip(1).take(8).copied().collect();
-        s.context_ids = ids.iter().copied().cycle().take(1000).collect();
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
-        rt.frame(0.0);
-        rt.frame(0.016);
-        // Warm covers so a steady tick has no decode landing (the memo holds).
-        rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
-        rt.frame(0.02);
-        rt.frame(0.03);
-
-        let label_slug = label.replace([' ', '='], "_");
-
-        // Steady playback tick over the UNCHANGED queue: re-run the view (as a ~8 Hz tick
-        // does) and time the repaint; it must rebuild NO rows (the memo holds).
-        reset_row_builds();
-        rt.invalidate();
-        let start = Instant::now();
-        rt.frame(0.1);
-        let steady_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let steady_builds = row_builds();
-        let steady_name = format!("op_latency_{label_slug}_steady_tick");
-        crate::perf!("queue", &steady_name, ms = steady_ms);
-        crate::perf!("queue", &steady_name, rebuilds = steady_builds as f64);
-        gate(label, "steady-tick", steady_ms);
-        // STRUCTURAL (unconditional): a rebuild-count equality is a runner-independent
-        // structural fact, not a timing figure (confirmed: `rebuilds=0` holds in a DEBUG build
-        // too, at all three layers here, not just release), so per the suite's assert-guard
-        // doctrine it is asserted in both debug and release, unlike `gate`'s 16 ms budget above.
-        assert_eq!(
-            steady_builds, 0,
-            "[queue {label}] a steady tick rebuilt {steady_builds} rows: the rail's memo \
-             must hold over an unchanged queue"
-        );
-
-        // Each op mutates the queue; time the frame that repaints after it.
-        let album: Vec<u32> = ids.iter().copied().take(12).collect();
-        reset_row_builds();
-        measure_op(&mut rt, label, "add-album", 1.0, move |s: &mut State| {
-            s.up_next.extend(album);
-        });
-        // STRUCTURAL (unconditional): `add-album` is the heaviest mutation here (it appends 12
-        // rows to the manual band); the rows it rebuilds must stay O(window) -- the handful the
-        // virtualized rail actually mounts -- never anything close to O(context) (the 1000-row
-        // context band backing this populated queue, 150 of which are built behind CONTEXT_CAP).
-        // A rebuild COUNT is a runner-independent structural fact, not a timing figure, so (per
-        // the suite's assert-guard doctrine) this holds in both debug and release.
-        let add_album_builds = row_builds();
-        crate::perf!(
-            "queue",
-            &format!("op_latency_{label_slug}_add_album"),
-            rebuild_rows = add_album_builds as f64
-        );
-        assert!(
-            add_album_builds <= 40,
-            "[queue {label}] add-album rebuilt {add_album_builds} rows: expected O(window) \
-             (<=40), not O(context) (1000) -- did the virtualized rail's memo degrade to \
-             rescanning the whole context band?"
-        );
-        measure_op(&mut rt, label, "add-track", 2.0, |s: &mut State| {
-            let v = s.up_next.first().copied().unwrap_or(0);
-            s.up_next.push(v);
-        });
-        measure_op(&mut rt, label, "play-next", 3.0, |s: &mut State| {
-            let v = s.up_next.first().copied().unwrap_or(0);
-            s.up_next.insert(0, v);
-        });
-        measure_op(&mut rt, label, "reorder", 4.0, |s: &mut State| {
-            if s.up_next.len() >= 2 {
-                s.up_next.swap(0, 1);
-            }
-        });
-        measure_op(&mut rt, label, "remove", 5.0, |s: &mut State| {
-            if !s.up_next.is_empty() {
-                s.up_next.remove(0);
-            }
-        });
-        measure_op(&mut rt, label, "clear", 6.0, |s: &mut State| {
-            s.up_next.clear();
-        });
-    }
-
-    // B1: synthetic, offline host (always runs) at Genshin scale and larger.
     for &n in &[2_047u32, 50_000] {
         let mut s = State::new(PlayerHandle::offline());
         s.library = synth_tracks(n);
-        run(&format!("synthetic n={n}"), s);
+        queue_op_latency_run(&format!("synthetic n={n}"), s);
     }
+}
 
-    // B2: the REAL library (read-only), if present (real embedded covers on the rail).
+/// Real-library layer for the op-latency / steady-tick checks above: the same
+/// [`queue_op_latency_run`] sequence as `bench_pr_queue_op_latency`, but against a real
+/// on-disk library (real embedded covers on the rail), split out (task 7 review fix) so the
+/// PR-tier bench stays purely synthetic. Self-skips (printing a SKIP line) when
+/// `SOUL_MEDIA_BENCH_LIB` (default `E:/audio-library`) is absent. Run with
+/// `cargo xtask perf --tier pr --local`, or directly:
+/// `cargo test -p soul-player-rune --release --bin soul-player bench_real_queue_op_latency -- --ignored --nocapture`.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_real_queue_op_latency() {
     let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
         || std::path::PathBuf::from("E:/audio-library"),
         std::path::PathBuf::from,
@@ -201,7 +227,7 @@ fn bench_pr_queue_op_latency() {
             );
             let mut s = State::new(host);
             s.library = views;
-            run("real", s);
+            queue_op_latency_run("real", s);
         }
     } else {
         eprintln!("[queue real] SKIP: {} absent", root.display());

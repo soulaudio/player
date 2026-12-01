@@ -48,8 +48,6 @@ mod covers;
 mod i18n_tests;
 mod logging;
 mod media;
-#[cfg(test)]
-mod media_bench;
 #[cfg(unix)]
 mod signal_quit;
 mod uninstall;
@@ -21919,7 +21917,11 @@ mod tests {
             "Album/booklet (2).png",
             &scan_fixture_raster(42, 58, [60, 200, 120], image::ImageFormat::Png),
         );
-        test_fixtures::put(&root, "Album/obi.jxl", include_bytes!("testdata/tiny.jxl"));
+        test_fixtures::put(
+            &root,
+            "Album/obi.jxl",
+            include_bytes!("perf/testdata/tiny.jxl"),
+        );
         host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);

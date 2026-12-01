@@ -11,8 +11,9 @@
 //!   * `app/src/media/**` itself (the one decoder);
 //!   * any line carrying the marker `// arch-allow:` (the crop export encode/dimension read, the
 //!     systray one-shot icon, a test that decodes a pipeline's own output);
-//!   * whole test-only files (`#![cfg(test)]`): the release benchmarks (`media_bench.rs`) and this
-//!     file's own forbidden-token list are fixtures, not a second app decoder.
+//!   * whole test-only files (`#![cfg(test)]`): the release benchmarks (`perf/decode.rs` and the
+//!     rest of `perf/*.rs`) and this file's own forbidden-token list are fixtures, not a second
+//!     app decoder.
 //!
 //! Test-fixture ENCODERS (`image::RgbImage::new`, `.save(...)`) are not decode entry points and
 //! never match the forbidden list.

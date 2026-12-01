@@ -1,30 +1,46 @@
-//! RELEASE decode benchmarks for the unified media-loading slice (Task 1 baseline).
+//! Decode benchmarks, migrated out of the crate's old release-bench module so every
+//! scale/profiling bench lives under the shared `perf` harness (that old module is deleted by
+//! this migration). Mirrors the repo's `#[ignore]` + `alloc_probe` bench convention (there is no
+//! criterion). Build in release: an unoptimized debug decode is 10-100x off.
 //!
-//! Run with `--release -- --ignored --nocapture`. These never assert timings; they print
-//! per-source/tier numbers so a before/after comparison (Tasks 4/5/7) is reproducible.
-//! Mirrors the repo's `#[ignore]` + `alloc_probe` bench convention (there is no criterion).
-//! Build in release: an unoptimized debug decode is 10-100x off.
-//!
-//! Two layers:
-//!   * synthetic, fixture-only benches (`bench_jxl_decode`, `bench_cover_decode`,
-//!     `bench_parallel_decode`) that always run and whose helpers (`fixture_jpeg`,
-//!     `fixture_jxl`, `time_ms`) Tasks 4/5/7 reuse for their before/after variants; and
-//!   * real-library benches (`bench_real_decode`, `bench_real_throughput`) that read the
-//!     actual `E:\audio-library` (env `SOUL_MEDIA_BENCH_LIB`, default `E:\audio-library`)
-//!     and measure the ACTUAL pain: a full-res JPEG XL booklet (~4500x2700) decoded for a
-//!     256px scan thumb, and a cover decoded full-res for a tile.
+//! Two tiers run here:
+//! * PR-tier gates (`bench_pr_decode_*`): fast, synthetic/tiny-fixture benches that always run --
+//!   `bench_pr_decode_jxl`, `bench_pr_decode_cover`, `bench_pr_decode_cover_media`,
+//!   `bench_pr_decode_parallel` -- plus `bench_pr_decode_parity`, the always-run HALF of the old
+//!   combined `bench_decoder_perf` (the tiny 2x2 `tiny.jxl` fixture's single-vs-parallel
+//!   byte-identical parity invariant, the pool-width-stays-2..=12 invariant, and the synthetic
+//!   per-format cold-decode cost table), split out from the real-library half below.
+//! * The real-library layer (`bench_real_decode_*`): self-skips (prints a SKIP line) when
+//!   `SOUL_MEDIA_BENCH_LIB` (default `E:\audio-library`) is absent. `bench_real_decode` and
+//!   `bench_real_decode_throughput` are the old `bench_real_decode`/`bench_real_throughput`
+//!   renamed verbatim; `bench_real_decode_scan_disk_hit` is the old `bench_scan_disk_hit`
+//!   renamed (it reads the real library to find its largest JXL booklet, so it was never a
+//!   PR-tier synthetic bench); `bench_real_decode_fullres` is the real-library HALF of the old
+//!   combined `bench_decoder_perf` (the full-res JXL single-vs-rayon headline, the JPEG cover
+//!   full-res-vs-decoded-at-scale headline, and the pool-size sensitivity sweep), split out from
+//!   the synthetic parity half above.
 //!
 //! Decode is measured in isolation from any GPU upload: JPEG/PNG covers decode through the
 //! `image` crate (the same decoder Rune's `ImageCache` drives internally) and JPEG XL scans
 //! through `crate::media::decode::decode_jxl_rgba`, both pure-CPU, no window, no texture upload.
 //! The real-library benches only ever READ files; they create/modify nothing under the lib.
+//!
+//! ASSERT-GUARD (migration task, faithful port): every migrated bench's assertion/gating logic
+//! is preserved VERBATIM from the old module (including `bench_decoder_perf`'s split above). The
+//! only behavioral change in this migration is printed NUMERIC measurement output moving from
+//! `println!` to the [`crate::perf!`] macro (in the `PERF <area>/<name> <metric>=<value>
+//! [n=<n>]` line format every bench in this crate reports through, `area` = `"decode"`) plus the
+//! tier renames above; purely descriptive/diagnostic `println!` lines (SKIP notices, which file
+//! was picked, "no X found") are left exactly as they were. Convention-alignment to the rest of
+//! `perf/*` (e.g. the UNCONDITIONAL-vs-release-gated assert doctrine the other modules follow)
+//! is explicitly deferred to a later task.
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-// ---- Synthetic fixtures + timing (interface reused by Tasks 4/5/7) ------------------------
+// ---- Synthetic fixtures + timing (interface reused by later format-parity/alloc benches) -----
 
 /// A `px`x`px` RGB JPEG, encoded in-memory (deterministic gradient), for a cover-decode
 /// baseline that needs no on-disk fixture.
@@ -45,44 +61,45 @@ pub(crate) fn fixture_jxl() -> Vec<u8> {
     include_bytes!("testdata/tiny.jxl").to_vec()
 }
 
-/// Time `iters` runs of `f`, print the per-iter mean, return total ms.
-pub(crate) fn time_ms(label: &str, iters: u32, mut f: impl FnMut()) -> f64 {
+/// Time `iters` runs of `f`, emit the per-iter mean + total ms as `PERF decode/<name>` lines
+/// (via [`crate::perf!`]), and return the total ms. `name` must already be perf-line-safe (no
+/// whitespace): callers pass a short slug, not a free-form description.
+pub(crate) fn time_ms(name: &str, iters: u32, mut f: impl FnMut()) -> f64 {
     let t = Instant::now();
     for _ in 0..iters {
         f();
     }
     let ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "[bench] {label}: {iters} iters, {:.3} ms/iter, {ms:.1} ms total",
-        ms / iters as f64
+    crate::perf!(
+        "decode",
+        name,
+        ms_per_iter = ms / f64::from(iters),
+        n = u64::from(iters)
     );
+    crate::perf!("decode", name, total_ms = ms, n = u64::from(iters));
     ms
 }
 
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_jxl_decode() {
+fn bench_pr_decode_jxl() {
     let bytes = fixture_jxl();
-    time_ms(
-        "jxl_decode cold (media::decode::decode_jxl_rgba)",
-        50,
-        || {
-            let _ = std::hint::black_box(
-                crate::media::decode::decode_jxl_rgba(std::hint::black_box(&bytes)).unwrap(),
-            );
-        },
-    );
+    time_ms("jxl_decode_cold", 50, || {
+        let _ = std::hint::black_box(
+            crate::media::decode::decode_jxl_rgba(std::hint::black_box(&bytes)).unwrap(),
+        );
+    });
 }
 
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_cover_decode() {
+fn bench_pr_decode_cover() {
     // BASELINE of today's cover path: rune ImageCache::load_mime (PNG/JPEG only), full-res,
-    // no downscale. Tasks 4/7 re-run this after the module and compare.
+    // no downscale. Later format-parity/alloc work re-runs this after the module and compares.
     let waker: rune::Waker = std::sync::Arc::new(|| {});
     let cache = rune::ImageCache::new(waker);
     let jpeg = fixture_jpeg(1024);
-    time_ms("cover_decode cold (rune load_mime, full-res)", 50, || {
+    time_ms("cover_decode_cold_fullres", 50, || {
         let img = cache.load_mime(jpeg.clone(), "image/jpeg", 160.0, 2.0);
         let _ = std::hint::black_box(img.wait());
     });
@@ -90,10 +107,10 @@ fn bench_cover_decode() {
 
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_cover_decode_media() {
+fn bench_pr_decode_cover_media() {
     // AFTER: today's cover path routed through the media module. A `CustomCover` reads the
     // file and decodes it DOWN to the 320px tile (Thumb) on the priority pool, instead of the
-    // full-res rune `load_mime` the `bench_cover_decode` baseline above measures. Disk caching
+    // full-res rune `load_mime` the `bench_pr_decode_cover` baseline above measures. Disk caching
     // is off under `cfg(test)`, so "cold" is a pure decode; "warm" is a pure memory hit.
     // CAVEAT: the "cold" ms also includes a `forget_path` + `settle` (pump + thread yield) per
     // iter, a small fixed overhead on top of the decode, so treat it as an upper bound; the
@@ -113,7 +130,7 @@ fn bench_cover_decode_media() {
     media.wire(std::sync::Arc::new(|| {}));
     // Cold: `forget_path` drops the prior decode so each iter re-reads + re-decodes the 1024px
     // JPEG down to the 320px tile on the pool (one pool, reused, so no per-iter thread spawn).
-    time_ms("cover_decode cold (media module, tile-size)", 50, || {
+    time_ms("cover_decode_cold_tile", 50, || {
         media.forget_path(&path);
         let _ = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
         media.settle();
@@ -122,7 +139,7 @@ fn bench_cover_decode_media() {
     // Warm: decode once, then time pure memory hits (no file read, no decode).
     let _ = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
     media.settle();
-    time_ms("cover_decode warm (media memory hit)", 10_000, || {
+    time_ms("cover_decode_warm_memory_hit", 10_000, || {
         let f = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
         let _ = std::hint::black_box(f.full);
     });
@@ -131,12 +148,99 @@ fn bench_cover_decode_media() {
 
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_parallel_decode() {
-    // Throughput of N cold JXL decodes serialized vs the scan pool is measured in Task 5;
-    // here record the single-thread cold-decode cost as the parallel-throughput denominator.
+fn bench_pr_decode_parallel() {
+    // Throughput of N cold JXL decodes serialized vs the scan pool is measured by the real-
+    // library throughput bench below; here record the single-thread cold-decode cost as the
+    // parallel-throughput denominator.
     let bytes = fixture_jxl();
-    time_ms("jxl_decode x200 single-thread", 200, || {
+    time_ms("jxl_decode_single_thread_x200", 200, || {
         let _ = std::hint::black_box(crate::media::decode::decode_jxl_rgba(&bytes).unwrap());
+    });
+}
+
+/// PR gate: the always-run, synthetic HALF of the old combined `bench_decoder_perf` (decoder-
+/// perf Resp-F: "benchmark it all"). Gates (release-only, a debug build just prints) the stable
+/// invariants -- the rayon-parallel viewer decoder is byte-identical to the single-threaded grid
+/// decoder on the tiny 2x2 `tiny.jxl` fixture (pixels never depend on threading; Win 2), and the
+/// pool-width formula stays in 2..=12 (Win 1) -- plus a per-format cold-decode cost table on a
+/// large synthetic image (PNG, JPEG full-res via the image crate's zune-jpeg vs JPEG decoded-at-
+/// scale via jpeg-decoder; Win 3), reported as machine-variable baselines. The real-library
+/// headline (full-res JXL single-threaded vs rayon runner, the ~5-6x the decoder swap buys) is
+/// `bench_real_decode_fullres` below (self-skips when `SOUL_MEDIA_BENCH_LIB` is absent).
+///
+/// The per-scan JXL baseline BEFORE this decoder swap (jxl-oxide 0.12.6, single global-rayon
+/// decode) was ~480-600 ms on a 4072x2716 scan; AFTER, the single-threaded grid decode is ~a wash
+/// with that and the rayon viewer decode is ~90-110 ms (research
+/// `.superpowers/sdd/decoder-perf-research.md`). jxl-oxide is removed, so the "before" is that
+/// documented baseline, not a live reference; the numbers this bench and
+/// `bench_real_decode_fullres` report are the AFTER measurements on this machine.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_pr_decode_parity() {
+    use crate::media::decode::{decode_jxl_rgba, decode_jxl_rgba_parallel};
+
+    // ---- Synthetic invariants (always run) --------------------------------------------------
+    let tiny = fixture_jxl();
+    let single = decode_jxl_rgba(&tiny).expect("tiny fixture decodes single-threaded");
+    let parallel = decode_jxl_rgba_parallel(&tiny).expect("tiny fixture decodes parallel");
+    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
+    let pool = crate::media::pool::pool_size();
+    crate::perf!(
+        "decode",
+        "parity_single_bytes",
+        bytes = single.2.len() as f64
+    );
+    crate::perf!(
+        "decode",
+        "parity_parallel_bytes",
+        bytes = parallel.2.len() as f64
+    );
+    crate::perf!(
+        "decode",
+        "parity_equal",
+        equal = f64::from(single == parallel)
+    );
+    crate::perf!("decode", "pool_width", workers = pool as f64);
+    crate::perf!("decode", "pool_width", cores = cores as f64);
+    if cfg!(debug_assertions) {
+        if single != parallel {
+            println!("    (debug build: parity mismatch; run --release to gate)");
+        }
+    } else {
+        assert_eq!(
+            single, parallel,
+            "the rayon runner must not change the decoded pixels"
+        );
+        assert!(
+            (2..=12).contains(&pool),
+            "the pool width stays in 2..=12 (Win 1 formula)"
+        );
+    }
+
+    // ---- Synthetic per-format cold decode cost (always available) ---------------------------
+    const SYN: u32 = 2048;
+    let jpeg = fixture_jpeg(SYN);
+    time_ms("jpeg_2048_full_res_decode", 10, || {
+        let _ = std::hint::black_box(image::load_from_memory(&jpeg).map(|i| i.to_rgba8()));
+    });
+    time_ms("jpeg_2048_to_256_decoded_at_scale", 10, || {
+        let _ = std::hint::black_box(crate::media::decode::decode_any_rgba(
+            &jpeg,
+            "image/jpeg",
+            256,
+        ));
+    });
+    let mut png_img = image::RgbImage::new(SYN, SYN);
+    for (x, y, p) in png_img.enumerate_pixels_mut() {
+        *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, 70]);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(png_img)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode synthetic png");
+    let png = png.into_inner();
+    time_ms("png_2048_full_res_decode", 10, || {
+        let _ = std::hint::black_box(image::load_from_memory(&png).map(|i| i.to_rgba8()));
     });
 }
 
@@ -245,9 +349,11 @@ fn min_median(times: &[f64]) -> (f64, f64) {
     (min, med)
 }
 
-/// Run `f` (one cold decode, returning the decoded `(w, h, rgba_len)`) `runs` times and print
-/// min/median ms plus the decoded dimensions.
-fn bench_cold(label: &str, runs: u32, mut f: impl FnMut() -> Option<(u32, u32, usize)>) {
+/// Run `f` (one cold decode, returning the decoded `(w, h, rgba_len)`) `runs` times and emit
+/// `PERF decode/<name>` min/median-ms + decoded-size lines (via [`crate::perf!`]), plus a
+/// `println!` of the decoded `(w, h)` for human context. `name` must already be perf-line-safe
+/// (no whitespace).
+fn bench_cold(name: &str, runs: u32, mut f: impl FnMut() -> Option<(u32, u32, usize)>) {
     let mut times = Vec::with_capacity(runs as usize);
     let mut last = None;
     for _ in 0..runs {
@@ -259,29 +365,30 @@ fn bench_cold(label: &str, runs: u32, mut f: impl FnMut() -> Option<(u32, u32, u
     match last {
         Some((w, h, len)) => {
             let (min, med) = min_median(&times);
-            println!(
-                "[bench] {label}: {w}x{h} -> {} MB rgba | cold min {min:.1} ms, median {med:.1} ms ({runs} runs)",
-                len as f64 / 1e6
-            );
+            println!("[bench] {name}: {w}x{h} decoded");
+            crate::perf!("decode", name, mb = len as f64 / 1e6, n = u64::from(runs));
+            crate::perf!("decode", name, cold_min_ms = min, n = u64::from(runs));
+            crate::perf!("decode", name, cold_median_ms = med, n = u64::from(runs));
         }
-        None => println!("[bench] {label}: decode FAILED / no fixture"),
+        None => println!("[bench] {name}: decode FAILED / no fixture"),
     }
 }
 
 /// The warm in-memory hit: once a tier is decoded, a redraw serves the cached handle. Model
 /// it as an `Arc<[u8]>` clone out of a map (what the real byte-budgeted LRU does with a
-/// cheap `rune::Image` handle clone) to contrast cold-decode ms against warm-hit sub-us.
-fn bench_warm_hit(label: &str, rgba: &Arc<[u8]>) {
+/// cheap `rune::Image` handle clone) to contrast cold-decode ms against warm-hit sub-us, emitted
+/// as a `PERF decode/<name>` line (via [`crate::perf!`]). `name` must already be perf-line-safe.
+fn bench_warm_hit(name: &str, rgba: &Arc<[u8]>) {
     use std::collections::HashMap;
     let mut mem: HashMap<&str, Arc<[u8]>> = HashMap::new();
-    mem.insert(label, rgba.clone());
+    mem.insert(name, rgba.clone());
     let iters = 1_000_000u32;
     let t = Instant::now();
     for _ in 0..iters {
-        let _ = std::hint::black_box(mem.get(label).cloned());
+        let _ = std::hint::black_box(mem.get(name).cloned());
     }
-    let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
-    println!("[bench] {label} WARM in-memory hit: {us:.4} us/hit (handle clone, no decode)");
+    let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+    crate::perf!("decode", name, warm_us_per_hit = us, n = u64::from(iters));
 }
 
 // ---- Real-library benches -----------------------------------------------------------------
@@ -295,6 +402,7 @@ fn bench_warm_hit(label: &str, rgba: &Arc<[u8]>) {
 ///
 /// Each reports min/median over a few runs plus the decoded dimensions, the two headline pain
 /// points are called out explicitly, and `alloc_probe` records what one cold decode allocates.
+/// Self-skips (prints a SKIP line) when `SOUL_MEDIA_BENCH_LIB` is absent.
 #[test]
 #[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
 fn bench_real_decode() {
@@ -321,17 +429,18 @@ fn bench_real_decode() {
             cover.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
             bytes.len() as f64 / 1e6
         );
-        bench_cold("cover decode full-res (image crate)", RUNS, || {
+        bench_cold("cover_decode_full_res", RUNS, || {
             decode_image_rgba(&bytes).map(|(w, h, r)| (w, h, r.len()))
         });
         let (_, probe) = alloc_probe::measure(|| std::hint::black_box(decode_image_rgba(&bytes)));
-        println!(
-            "[bench] cover decode allocates {} ops, {:.1} MB",
-            probe.allocs,
-            probe.bytes as f64 / 1e6
+        crate::perf!("decode", "cover_decode_alloc", allocs = probe.allocs as f64);
+        crate::perf!(
+            "decode",
+            "cover_decode_alloc",
+            mb = probe.bytes as f64 / 1e6
         );
         if let Some((_, _, rgba)) = decode_image_rgba(&bytes) {
-            bench_warm_hit("cover", &Arc::from(rgba.into_boxed_slice()));
+            bench_warm_hit("cover_warm_hit", &Arc::from(rgba.into_boxed_slice()));
         }
     } else {
         println!("[bench] no cover-named raster found; skipping cover tier");
@@ -345,7 +454,7 @@ fn bench_real_decode() {
             "[bench] artist (generated avatar seed {seed:#x}): {:.1} KB png",
             png.len() as f64 / 1e3
         );
-        bench_cold("artist generated render+decode (256px)", RUNS, || {
+        bench_cold("artist_generated_render_decode_256", RUNS, || {
             let png = soul_player_host::generated_cover::render_png(seed, 256);
             decode_image_rgba(&png).map(|(w, h, r)| (w, h, r.len()))
         });
@@ -367,17 +476,17 @@ fn bench_real_decode() {
                 );
                 // The headline: jxl-oxide decodes the whole 4500x2700 image even for a 256px
                 // thumb (PR #505's reduced-res decode is unmerged), so this is the scan cost.
-                bench_cold("scan JXL decode-only (full source res)", RUNS, || {
+                bench_cold("scan_jxl_decode_full_source_res", RUNS, || {
                     crate::media::decode::decode_jxl_rgba(&bytes)
                         .ok()
                         .map(|(w, h, r)| (w, h, r.len()))
                 });
-                bench_cold("scan-thumb (JXL full-decode + downscale 256)", RUNS, || {
+                bench_cold("scan_thumb_full_decode_downscale_256", RUNS, || {
                     let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
                     let (tw, th, t) = downscale_to(w, h, rgba, 256);
                     Some((tw, th, t.len()))
                 });
-                bench_cold("scan-full (JXL full-decode + downscale 2048)", RUNS, || {
+                bench_cold("scan_full_decode_downscale_2048", RUNS, || {
                     let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
                     let (fw, fh, f) = downscale_to(w, h, rgba, 2048);
                     Some((fw, fh, f.len()))
@@ -385,14 +494,19 @@ fn bench_real_decode() {
                 let (_, probe) = alloc_probe::measure(|| {
                     std::hint::black_box(crate::media::decode::decode_jxl_rgba(&bytes).ok())
                 });
-                println!(
-                    "[bench] scan JXL decode allocates {} ops, {:.1} MB",
-                    probe.allocs,
-                    probe.bytes as f64 / 1e6
+                crate::perf!(
+                    "decode",
+                    "scan_jxl_decode_alloc",
+                    allocs = probe.allocs as f64
+                );
+                crate::perf!(
+                    "decode",
+                    "scan_jxl_decode_alloc",
+                    mb = probe.bytes as f64 / 1e6
                 );
                 if let Ok((w, h, rgba)) = crate::media::decode::decode_jxl_rgba(&bytes) {
                     let (_, _, t) = downscale_to(w, h, rgba, 256);
-                    bench_warm_hit("scan-thumb", &Arc::from(t.into_boxed_slice()));
+                    bench_warm_hit("scan_thumb_warm_hit", &Arc::from(t.into_boxed_slice()));
                 }
             }
             Err(e) => println!(
@@ -407,10 +521,11 @@ fn bench_real_decode() {
 
 /// Decode throughput at a few worker-pool sizes: a batch of real JXL booklets decoded on
 /// 1/2/4/6 pure-CPU workers (no GPU), reporting wall time, images/sec and the speedup over
-/// single-thread. This is the parallel denominator Task 5's priority pool improves on.
+/// single-thread. This is the parallel denominator `bench_pr_decode_parallel` is the single-
+/// thread half of. Self-skips (prints a SKIP line) when `SOUL_MEDIA_BENCH_LIB` is absent.
 #[test]
 #[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
-fn bench_real_throughput() {
+fn bench_real_decode_throughput() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let Some(root) = bench_lib_root() else {
@@ -440,7 +555,6 @@ fn bench_real_throughput() {
         batch.len()
     );
 
-    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
     let mut single_ms = 0.0_f64;
     for &workers in &[1usize, 2, 4, 6] {
         let next = AtomicUsize::new(0);
@@ -465,28 +579,43 @@ fn bench_real_throughput() {
         if workers == 1 {
             single_ms = ms;
         }
-        println!(
-            "[bench] pool={workers} ({} cores avail): {ms:.0} ms total, {:.1} ms/img, {:.1} img/s, {:.2}x vs single",
-            cores,
-            ms / batch.len() as f64,
-            batch.len() as f64 / (ms / 1000.0),
-            if ms > 0.0 { single_ms / ms } else { 0.0 }
+        let name = format!("throughput_pool{workers}");
+        crate::perf!("decode", &name, total_ms = ms, n = batch.len() as u64);
+        crate::perf!(
+            "decode",
+            &name,
+            ms_per_img = ms / batch.len() as f64,
+            n = batch.len() as u64
+        );
+        crate::perf!(
+            "decode",
+            &name,
+            img_per_s = batch.len() as f64 / (ms / 1000.0),
+            n = batch.len() as u64
+        );
+        crate::perf!(
+            "decode",
+            &name,
+            speedup_vs_single = if ms > 0.0 { single_ms / ms } else { 0.0 },
+            n = batch.len() as u64
         );
     }
 }
 
-/// The Task 5 headline, measured on the largest REAL JXL booklet: the scan-thumb path goes from a
-/// full-JXL decode on EVERY view to a one-time decode that writes the disk thumb cache, after which
-/// every later view and every restart is a sub-millisecond disk read + an instant ThumbHash
-/// placeholder. Decode once (writes disk), read forever. Reports three numbers through the REAL
-/// module primitives (`media::decode::decode_jxl_rgba`, `media::disk::DiskThumbCache`,
-/// `media::disk::thumbhash_of`/`placeholder_rgba`): the COLD full-JXL decode+downscale, the WARM
-/// disk read (the win), and the placeholder decode latency. Reads E: only; writes a tempdir thumb
-/// cache it deletes. The end-to-end "a fresh MediaCache serves disk without re-decoding" guarantee
-/// is asserted by the `media` unit test `disk_cache_survives_a_fresh_media_cache_and_skips_the_second_decode`.
+/// The scan-thumb disk-cache headline, measured on the largest REAL JXL booklet: the scan-thumb
+/// path goes from a full-JXL decode on EVERY view to a one-time decode that writes the disk thumb
+/// cache, after which every later view and every restart is a sub-millisecond disk read + an
+/// instant ThumbHash placeholder. Decode once (writes disk), read forever. Reports three numbers
+/// through the REAL module primitives (`media::decode::decode_jxl_rgba`,
+/// `media::disk::DiskThumbCache`, `media::disk::thumbhash_of`/`placeholder_rgba`): the COLD
+/// full-JXL decode+downscale, the WARM disk read (the win), and the placeholder decode latency.
+/// Reads E: only; writes a tempdir thumb cache it deletes. The end-to-end "a fresh MediaCache
+/// serves disk without re-decoding" guarantee is asserted by the `media` unit test
+/// `disk_cache_survives_a_fresh_media_cache_and_skips_the_second_decode`. Self-skips (prints a
+/// SKIP line) when `SOUL_MEDIA_BENCH_LIB` is absent.
 #[test]
 #[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
-fn bench_scan_disk_hit() {
+fn bench_real_decode_scan_disk_hit() {
     let Some(root) = bench_lib_root() else {
         return;
     };
@@ -508,15 +637,11 @@ fn bench_scan_disk_hit() {
         jxl.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
         bytes.len() as f64 / 1e6
     );
-    bench_cold(
-        "scan-thumb COLD (full JXL decode + downscale 256)",
-        RUNS,
-        || {
-            let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
-            let (tw, th, t) = crate::media::decode::downscale_rgba(w, h, rgba, THUMB_PX);
-            Some((tw, th, t.len()))
-        },
-    );
+    bench_cold("scan_thumb_cold_full_decode_downscale_256", RUNS, || {
+        let (w, h, rgba) = crate::media::decode::decode_jxl_rgba(&bytes).ok()?;
+        let (tw, th, t) = crate::media::decode::downscale_rgba(w, h, rgba, THUMB_PX);
+        Some((tw, th, t.len()))
+    });
 
     // Decode once to obtain the thumb + its ThumbHash sidecar, then write a REAL disk entry (what
     // the worker does on the first view in production).
@@ -536,14 +661,14 @@ fn bench_scan_disk_hit() {
 
     // (2) WARM: read the stored thumb back, exactly what `try_disk` does on a later view / restart
     // (a `std::fs::read` of the small thumb; no JXL decode). This is the lever.
-    bench_cold("scan-thumb WARM (disk read, no decode)", 50, || {
+    bench_cold("scan_thumb_warm_disk_read", 50, || {
         let (gw, gh, grgba, _hash) = disk.get(stamp)?;
         Some((gw, gh, grgba.len()))
     });
 
     // (3) Placeholder latency: the ThumbHash -> ~32px blurred RGBA shown instantly under a still
     // loading scan. Decoded from the disk sidecar, so it is available on the very first disk hit.
-    bench_cold("scan placeholder (thumbhash -> rgba)", 50, || {
+    bench_cold("scan_placeholder_thumbhash_to_rgba", 50, || {
         let (pw, ph, prgba) = crate::media::disk::placeholder_rgba(&hash)?;
         Some((pw, ph, prgba.len()))
     });
@@ -556,90 +681,19 @@ fn bench_scan_disk_hit() {
     let _ = std::fs::remove_dir_all(&disk_root);
 }
 
-/// Decoder performance overhaul (decoder-perf Resp-F): "benchmark it all". Measured two ways, like
-/// the other benches:
-///   * a SYNTHETIC layer that ALWAYS runs and GATES (release-only, a debug build just prints) the
-///     stable invariants - the rayon-parallel viewer decoder is byte-identical to the single-
-///     threaded grid decoder (pixels never depend on threading; Win 2), and the pool-width formula
-///     stays in 2..=12 (Win 1) - plus a per-format cold-decode cost table on a large synthetic
-///     image (PNG, JPEG full-res via the image crate's zune-jpeg vs JPEG decoded-at-scale via
-///     jpeg-decoder; Win 3), printed as machine-variable baselines; and
-///   * a REAL-library layer (self-skips when SOUL_MEDIA_BENCH_LIB is absent) that measures the
-///     headline on the ACTUAL pain: a full-res JXL scan decoded single-threaded (the grid path)
-///     vs with the rayon runner (the viewer path), the ~5-6x the decoder swap buys; the largest
-///     JPEG cover full-res vs decoded-at-scale; and the cold scan-grid fill at pool=6 vs pool=12
-///     (Win 1 pool-size sensitivity).
-///
-/// The per-scan JXL baseline BEFORE this task (jxl-oxide 0.12.6, single global-rayon decode) was
-/// ~480-600 ms on a 4072x2716 scan; AFTER, the single-threaded grid decode is ~a wash with that and
-/// the rayon viewer decode is ~90-110 ms (research `.superpowers/sdd/decoder-perf-research.md`).
-/// jxl-oxide is removed, so the "before" is that documented baseline, not a live reference; the
-/// numbers printed here are the AFTER measurements on this machine.
+/// The real-library HALF of the old combined `bench_decoder_perf` (decoder-perf Resp-F), split
+/// from the always-run synthetic parity half (`bench_pr_decode_parity` above): measures the
+/// headline on the ACTUAL pain -- a full-res JXL scan decoded single-threaded (the grid path) vs
+/// with the rayon runner (the viewer path), the ~5-6x the decoder swap buys; the largest JPEG
+/// cover full-res vs decoded-at-scale; and the cold scan-grid fill at pool=6 vs pool=12 (Win 1
+/// pool-size sensitivity). Self-skips (prints a SKIP line) when `SOUL_MEDIA_BENCH_LIB` is absent.
 #[test]
-#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_decoder_perf() {
+#[ignore = "release benchmark; needs E:\\audio-library; run with --release -- --ignored --nocapture"]
+fn bench_real_decode_fullres() {
     use crate::media::decode::{
         Produced, decode_any_rgba, decode_jxl_rgba, decode_jxl_rgba_parallel,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // ---- Synthetic invariants (always run) --------------------------------------------------
-    let tiny = fixture_jxl();
-    let single = decode_jxl_rgba(&tiny).expect("tiny fixture decodes single-threaded");
-    let parallel = decode_jxl_rgba_parallel(&tiny).expect("tiny fixture decodes parallel");
-    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
-    let pool = crate::media::pool::pool_size();
-    println!(
-        "[bench] decoder parity (tiny 2x2 fixture): single {} B, parallel {} B, equal {}",
-        single.2.len(),
-        parallel.2.len(),
-        single == parallel
-    );
-    println!("[bench] pool width (Win 1): {pool} workers on {cores} cores");
-    if cfg!(debug_assertions) {
-        if single != parallel {
-            println!("    (debug build: parity mismatch; run --release to gate)");
-        }
-    } else {
-        assert_eq!(
-            single, parallel,
-            "the rayon runner must not change the decoded pixels"
-        );
-        assert!(
-            (2..=12).contains(&pool),
-            "the pool width stays in 2..=12 (Win 1 formula)"
-        );
-    }
-
-    // ---- Synthetic per-format cold decode cost (always available) ---------------------------
-    const SYN: u32 = 2048;
-    let jpeg = fixture_jpeg(SYN);
-    time_ms("JPEG 2048 full-res decode (image/zune-jpeg)", 10, || {
-        let _ = std::hint::black_box(image::load_from_memory(&jpeg).map(|i| i.to_rgba8()));
-    });
-    time_ms(
-        "JPEG 2048 -> 256 decoded-at-scale (jpeg-decoder, Win 3)",
-        10,
-        || {
-            let _ = std::hint::black_box(decode_any_rgba(&jpeg, "image/jpeg", 256));
-        },
-    );
-    let mut png_img = image::RgbImage::new(SYN, SYN);
-    for (x, y, p) in png_img.enumerate_pixels_mut() {
-        *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, 70]);
-    }
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(png_img)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .expect("encode synthetic png");
-    let png = png.into_inner();
-    time_ms(
-        "PNG 2048 full-res decode (image, no reduced-res path)",
-        10,
-        || {
-            let _ = std::hint::black_box(image::load_from_memory(&png).map(|i| i.to_rgba8()));
-        },
-    );
 
     // The median-ms of `runs` cold decodes of `f` (house min/median style), for an explicit speedup.
     let median_ms = |runs: u32, f: &mut dyn FnMut()| -> f64 {
@@ -652,7 +706,6 @@ fn bench_decoder_perf() {
         min_median(&times).1
     };
 
-    // ---- Real-library layer (self-skips) ----------------------------------------------------
     let Some(root) = bench_lib_root() else {
         return;
     };
@@ -678,12 +731,12 @@ fn bench_decoder_perf() {
                     jxl.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
                     bytes.len() as f64 / 1e6
                 );
-                bench_cold("JXL scan single-threaded (grid path)", 5, || {
+                bench_cold("jxl_scan_single_threaded_grid", 5, || {
                     decode_jxl_rgba(&bytes)
                         .ok()
                         .map(|(w, h, r)| (w, h, r.len()))
                 });
-                bench_cold("JXL scan rayon runner (viewer path)", 5, || {
+                bench_cold("jxl_scan_rayon_runner_viewer", 5, || {
                     decode_jxl_rgba_parallel(&bytes)
                         .ok()
                         .map(|(w, h, r)| (w, h, r.len()))
@@ -694,9 +747,12 @@ fn bench_decoder_perf() {
                 let par = median_ms(5, &mut || {
                     let _ = std::hint::black_box(decode_jxl_rgba_parallel(&bytes));
                 });
-                println!(
-                    "[bench] JXL HEADLINE ({cores} cores): single-threaded {st:.1} ms (grid) -> rayon runner {par:.1} ms (viewer), {:.2}x faster per-image",
-                    st / par.max(f64::MIN_POSITIVE)
+                crate::perf!("decode", "jxl_headline_single_ms", ms = st);
+                crate::perf!("decode", "jxl_headline_rayon_ms", ms = par);
+                crate::perf!(
+                    "decode",
+                    "jxl_headline_speedup",
+                    ratio = st / par.max(f64::MIN_POSITIVE)
                 );
             }
             Err(e) => println!("[bench] largest JXL failed to decode: {e}"),
@@ -717,11 +773,11 @@ fn bench_decoder_perf() {
             cover.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
             bytes.len() as f64 / 1e6
         );
-        bench_cold("JPEG cover full-res (image/zune-jpeg)", 5, || {
+        bench_cold("jpeg_cover_full_res", 5, || {
             decode_image_rgba(&bytes).map(|(w, h, r)| (w, h, r.len()))
         });
         bench_cold(
-            "JPEG cover -> 256 decoded-at-scale (jpeg-decoder)",
+            "jpeg_cover_decoded_at_scale_256",
             5,
             || match decode_any_rgba(&bytes, "image/jpeg", 256) {
                 Produced::Rgba { w, h, rgba } => Some((w, h, rgba.len())),
@@ -734,9 +790,12 @@ fn bench_decoder_perf() {
         let scaled = median_ms(5, &mut || {
             let _ = std::hint::black_box(decode_any_rgba(&bytes, "image/jpeg", 256));
         });
-        println!(
-            "[bench] JPEG cover (Win 3): full-res {full:.1} ms -> decoded-at-scale {scaled:.1} ms, {:.2}x faster",
-            full / scaled.max(f64::MIN_POSITIVE)
+        crate::perf!("decode", "jpeg_cover_win3_full_ms", ms = full);
+        crate::perf!("decode", "jpeg_cover_win3_scaled_ms", ms = scaled);
+        crate::perf!(
+            "decode",
+            "jpeg_cover_win3_speedup",
+            ratio = full / scaled.max(f64::MIN_POSITIVE)
         );
     } else {
         println!("[bench] no JPEG cover found; skipping the JPEG decode-at-scale comparison");
@@ -782,9 +841,22 @@ fn bench_decoder_perf() {
     };
     let at6 = fill(6);
     let at12 = fill(12);
-    println!(
-        "[bench] pool-size sensitivity (Win 1): {} scans cold-fill, pool=6 {at6:?} -> pool=12 {at12:?}, {:.2}x faster grid throughput on this {cores}-core box",
-        batch.len(),
-        at6.as_secs_f64() / at12.as_secs_f64().max(f64::MIN_POSITIVE)
+    crate::perf!(
+        "decode",
+        "pool_sensitivity_pool6_ms",
+        ms = at6.as_secs_f64() * 1000.0,
+        n = batch.len() as u64
+    );
+    crate::perf!(
+        "decode",
+        "pool_sensitivity_pool12_ms",
+        ms = at12.as_secs_f64() * 1000.0,
+        n = batch.len() as u64
+    );
+    crate::perf!(
+        "decode",
+        "pool_sensitivity_speedup",
+        ratio = at6.as_secs_f64() / at12.as_secs_f64().max(f64::MIN_POSITIVE),
+        n = batch.len() as u64
     );
 }

@@ -1,4 +1,4 @@
-//! Scans-gallery scale benches, migrated out of `media_bench.rs` so every
+//! Scans-gallery scale benches, migrated out of the old release-bench module so every
 //! scale/profiling bench lives under the shared `perf` harness. Two invariants are
 //! gated here, each a STRUCTURAL, runner-independent fact (never a timing figure),
 //! so per the suite's assert-guard convention both are asserted UNCONDITIONALLY (in
@@ -24,7 +24,7 @@
 //! Every wall-clock or cell-count figure is reported through the [`crate::perf!`]
 //! macro in the `PERF <area>/<name> <metric>=<value> [n=<n>]` line format, never via
 //! an ad-hoc `println!`/`eprintln!` (the real-library layer, which only ever prints
-//! non-gated diagnostics, is the one exception, mirroring `media_bench.rs`'s own
+//! non-gated diagnostics, is the one exception, mirroring that old release-bench module's own
 //! convention). All benches are `#[test] #[ignore]`: run them on demand with
 //! `--ignored` (the release gate additionally wants `--release`).
 
@@ -39,7 +39,7 @@ use super::generators::synth_scan_album;
 
 /// A fresh temp library dir unique to this bench run (process id + an atomic
 /// counter), mirroring `main.rs`'s own (private, so not reusable here) `e2e_lib_dir`
-/// test helper. Moved verbatim from `media_bench.rs`'s old `bench_scan_grid_
+/// test helper. Moved verbatim from the old release-bench module's old `bench_scan_grid_
 /// virtualize_first_paint`, whose only caller this was.
 fn bench_scan_fixture_dir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,7 +60,7 @@ fn bench_scan_fixture_dir(tag: &str) -> PathBuf {
 /// caller can read off "when is the k-th-submitted item done" regardless of how many
 /// more are queued behind it. No `MediaCache` -- a raw decode read straight off disk
 /// through the host, so neither arm of a before/after comparison can be shortcut by
-/// the other's cache. Moved verbatim from `media_bench.rs`'s old `bench_scan_grid_
+/// the other's cache. Moved verbatim from the old release-bench module's old `bench_scan_grid_
 /// virtualize_first_paint`, whose only caller this was; now feeds `bench_real_
 /// scans_grid`'s virtualize layer.
 fn timed_decode_fill(

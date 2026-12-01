@@ -34,6 +34,12 @@
 #[path = "gen.rs"]
 pub(crate) mod generators;
 
+// Decode benchmarks (migrated out of the old release-bench module, which is now deleted): the
+// PR-tier synthetic/tiny-fixture gates (`bench_pr_decode_*`, including the always-run parity
+// half of the old combined decoder-perf bench) and the real-library layer (`bench_real_decode_*`,
+// self-skips).
+pub(crate) mod decode;
+
 // Navigation / library-browse scale benches (migrated out of `main.rs`): the
 // PR-tier gates (`bench_pr_*`) and the nightly 1M-track reports (`bench_nightly_*`).
 pub(crate) mod nav;
@@ -43,7 +49,7 @@ pub(crate) mod nav;
 // (`bench_nightly_*`).
 pub(crate) mod queue;
 
-// Scans-gallery scale benches (migrated out of `media_bench.rs`): the content-dedup
+// Scans-gallery scale benches (migrated out of the old release-bench module): the content-dedup
 // + grid-virtualization PR-tier gates (`bench_pr_*`), the bigger-scan nightly coverage
 // (`bench_nightly_*`), and the real-library layer (`bench_real_*`, self-skips).
 pub(crate) mod scans;

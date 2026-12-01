@@ -1792,7 +1792,7 @@ mod tests {
             let decodes = decodes.clone();
             move || {
                 decodes.fetch_add(1, Ordering::Relaxed);
-                match decode::decode_jxl_rgba(include_bytes!("../testdata/tiny.jxl")) {
+                match decode::decode_jxl_rgba(include_bytes!("../perf/testdata/tiny.jxl")) {
                     Ok((w, h, rgba)) => Produced::Rgba { w, h, rgba },
                     Err(_) => Produced::Failed,
                 }

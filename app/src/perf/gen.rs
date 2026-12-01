@@ -71,7 +71,7 @@ pub(crate) fn synth_library(n: u32) -> Vec<TrackView> {
 }
 
 /// A synthetic scan album's RAW `SideView` listing, the metadata shape
-/// `crate::scans::build_scan_model` consumes (lifted from `media_bench.rs`'s old
+/// `crate::scans::build_scan_model` consumes (lifted from the old release-bench module's old
 /// `bench_scan_grid_dedup`'s `mk` closure). Every scan shares the same `dims` (the
 /// realistic shape: a whole album's scans come off one scanner/camera at one
 /// resolution) but gets a DISTINCT `size` per `k` (`5_000_000 + k`), so no two

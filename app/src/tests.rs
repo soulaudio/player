@@ -460,9 +460,11 @@ fn every_page_is_responsive_across_widths_and_on_resize_down() {
             s.route = Route::Playlists;
         }),
         ("album-detail", scene_album_detail),
+        ("cover-viewer", scene_cover_viewer),
         ("artist-detail", scene_artist_detail),
         ("genre-detail", scene_demo_genre),
         ("playlist-detail", scene_playlist_detail),
+        ("playlist-edit", scene_playlist_edit),
         ("settings", |s| {
             s.route = Route::Settings;
         }),
@@ -2634,38 +2636,17 @@ fn e2e_new_playlist_add_tracks_then_play_all() {
     }
 }
 
-/// Write a tiny but real PNG (just the 8-byte file signature; it never needs
-/// to decode, only to exist as a `.png` file under the custom-cover size
-/// cap) to a fresh temp dir, unique per call so parallel tests in this
-/// binary never collide. Mirrors `playlist_detail.rs`'s own `write_temp_png`
-/// test helper, redone here since that one is private to its own module.
-fn write_temp_cover_png() -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-    let dir = std::env::temp_dir().join(format!(
-        "soul_rune_playlist_cover_e2e_{}_{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("source.png");
-    std::fs::write(&path, PNG_SIGNATURE).unwrap();
-    path
-}
-
-/// Capstone end-to-end for the custom-cover feature, driven through the
-/// real `Runtime`: create a playlist over two of the testdata library's
-/// tracks and open it, press **Set cover** and answer the scripted
-/// open-file dialog with a real temp PNG (the `playlist-set-cover` →
-/// `tx.open_file` → `PlaylistStore::set_custom_cover` handoff
-/// `playlist_detail.rs`'s own scripted-dialog test already covers in
-/// isolation), then assert the detail hero renders the custom image
-/// (`playlist-hero-image`) AND, back on the Playlists list, the row's own
-/// thumbnail does too (`playlist-cover-{id}-custom`,
-/// `views::playlists::playlist_cover_el`'s `Custom` branch) AND the cover
-/// file persisted on disk. Then press **Remove cover** and assert
-/// everything reverts: the hero image is gone, `custom_cover_path` is
-/// `None` again, and the file itself is deleted.
+/// Capstone end-to-end for the custom-cover feature, driven through the real
+/// `Runtime`: create a playlist over two of the testdata library's tracks and
+/// open it, open the hover pencil's manage dialogue, pick a real PNG and confirm
+/// the crop step (the shared album `playlist-edit-artwork` -> `artwork-edit-change`
+/// -> `artwork-crop-confirm` -> `PlaylistStore::set_custom_cover` flow), then
+/// assert the detail hero renders the custom image (`playlist-hero-image`) AND,
+/// back on the Playlists list, the row's own thumbnail does too
+/// (`playlist-cover-{id}-custom`, `views::playlists::playlist_cover_el`'s `Custom`
+/// branch) AND the cover file persisted on disk. Then remove it through the manage
+/// dialogue's delete action and assert everything reverts: the hero image is gone,
+/// `custom_cover_path` is `None` again, and the file itself is deleted.
 #[test]
 fn e2e_set_then_remove_a_custom_playlist_cover() {
     let _g = config::use_test_config_dir();
@@ -2717,15 +2698,22 @@ fn e2e_set_then_remove_a_custom_playlist_cover() {
         "no custom cover yet, so the hero falls back to its default"
     );
 
-    // Set cover: press the button, answer the scripted open-file dialog
-    // with a real temp PNG, mirroring `playlist_detail.rs`'s own
-    // scripted-dialog test and the EQ import/export e2e tests above.
-    click_key(&mut rt, "playlist-set-cover");
+    // Set cover: open the manage dialogue through the hover pencil, pick a
+    // real PNG, then confirm the crop step. Playlists now share the album's
+    // pencil -> manage -> Change -> crop -> confirm flow.
+    click_key(&mut rt, "playlist-edit-artwork");
     rt.frame(0.0);
-    let (kind, _opts) = rt.file_dialog().expect("Set cover opens a file dialog");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
     assert_eq!(kind, FileDialogKind::Open);
-    let picked = write_temp_cover_png();
-    rt.resolve_file_dialog(Some(picked)).unwrap();
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-crop-confirm");
     rt.frame(0.0);
 
     assert!(
@@ -2734,7 +2722,7 @@ fn e2e_set_then_remove_a_custom_playlist_cover() {
     );
     let cover_path = playlists::PlaylistStore::load()
         .custom_cover_path(pid)
-        .expect("the picked image persisted as the playlist's custom cover");
+        .expect("the confirmed crop persisted as the playlist's custom cover");
     assert!(cover_path.exists(), "the stored cover file exists on disk");
 
     // Back to the Playlists list: the row's own thumbnail picks up the
@@ -2750,12 +2738,17 @@ fn e2e_set_then_remove_a_custom_playlist_cover() {
         "the Playlists list row's thumbnail also renders the custom cover"
     );
 
-    // Back into the detail page (a fresh mid-session insert again):
-    // settle before pressing Remove cover.
+    // Back into the detail page (a fresh mid-session insert again): settle,
+    // then remove the cover through the same manage dialogue.
     click_key(&mut rt, &format!("playlist-card-{pid}"));
     rt.settle_all();
     rt.frame(0.0);
-    click_key(&mut rt, "playlist-remove-cover");
+    click_key(&mut rt, "playlist-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-delete");
+    rt.frame(0.0);
 
     assert!(
         rt.find("playlist-hero-image").is_none(),
@@ -2832,10 +2825,8 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
 }
 
 /// A REAL, decodable PNG (a tiny landscape gradient) written to a fresh temp
-/// dir, unique per call. Unlike `write_temp_cover_png` (which writes only the
-/// 8-byte PNG signature, enough for the cover store's extension/size check
-/// but NOT for `image::open`), the crop pipeline actually decodes + crops
-/// this one, so the crop e2e exercises the whole path.
+/// dir, unique per call. The crop pipeline actually decodes + crops this one
+/// (unlike an 8-byte signature stub), so the crop e2e exercises the whole path.
 fn write_temp_real_png() -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -5404,17 +5395,25 @@ fn e2e_playlist_full_lifecycle_journey() {
     rt.settle_all();
     rt.frame(0.0);
 
-    // ---- 6. Custom cover: set, then remove ----
+    // ---- 6. Custom cover: set (pencil -> manage -> Change -> crop ->
+    // confirm, the shared album flow), then remove (manage -> delete) ----
     assert!(
         rt.find("playlist-hero-image").is_none(),
         "no custom cover yet"
     );
-    click_key(&mut rt, "playlist-set-cover");
+    click_key(&mut rt, "playlist-edit-artwork");
     rt.frame(0.0);
-    let (kind, _opts) = rt.file_dialog().expect("Set cover opens a file dialog");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
     assert_eq!(kind, FileDialogKind::Open);
-    let picked = write_temp_cover_png();
-    rt.resolve_file_dialog(Some(picked)).unwrap();
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-crop-confirm");
     rt.frame(0.0);
     assert!(
         rt.find("playlist-hero-image").is_some(),
@@ -5422,12 +5421,17 @@ fn e2e_playlist_full_lifecycle_journey() {
     );
     let cover_path = playlists::PlaylistStore::load()
         .custom_cover_path(pid)
-        .expect("the picked image persisted as the playlist's custom cover");
+        .expect("the confirmed crop persisted as the playlist's custom cover");
     assert!(cover_path.exists(), "the stored cover file exists on disk");
 
     rt.settle_all();
     rt.frame(0.0);
-    click_key(&mut rt, "playlist-remove-cover");
+    click_key(&mut rt, "playlist-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-delete");
+    rt.frame(0.0);
     assert!(
         rt.find("playlist-hero-image").is_none(),
         "the hero reverts to its default once the cover is removed"
@@ -18033,6 +18037,7 @@ const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("now-playing", scene_now_playing),
     ("albums", scene_albums),
     ("album-detail", scene_album_detail),
+    ("cover-viewer", scene_cover_viewer),
     ("artists", scene_artists),
     ("artist-detail", scene_artist_detail),
     ("genres", scene_genres),
@@ -18060,6 +18065,7 @@ const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("playlists", scene_playlists),
     ("new-playlist", scene_new_playlist),
     ("playlist-detail", scene_playlist_detail),
+    ("playlist-edit", scene_playlist_edit),
     ("add-to-playlist-open", scene_add_to_playlist_open),
     ("artwork-crop", scene_artwork_crop),
     ("artwork-edit", scene_artwork_edit),

@@ -15,7 +15,7 @@ use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
 use crate::views::library::{fmt_dur, format_badge};
-use crate::views::player::{cover, remote_badge};
+use crate::views::player::{cover_inline, remote_badge};
 
 /// How much horizontal room the track list has, in three tiers driven by the
 /// content pane's own width (see `track_list`). Each tier reveals one more
@@ -214,14 +214,10 @@ pub(crate) fn track_row(
     // The cover thumbnail rides only when the caller asks for it (Tracks, Genre); the
     // Album / Artist detail hide it since the page already shows the album / artist cover.
     if spec.show_cover {
-        title_col = title_col.child(el().key(format!("track-cover-{}", t.id)).child(cover(
-            s,
-            Some(t.id),
-            32.0,
-            radius::MD,
-            p,
-            scale,
-        )));
+        title_col = title_col.child(
+            el().key(format!("track-cover-{}", t.id))
+                .child(cover_inline(s, Some(t.id), 32.0, radius::MD, p, scale)),
+        );
     }
     let title_col = title_col.child(title_block);
 

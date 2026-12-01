@@ -220,7 +220,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // so we fall back to `Standard` (no fold, no loudness).
     let width = cx
         .layout_size("library-page")
-        .map(|[w, _]| {
+        .map_or(RowWidth::Standard, |[w, _]| {
             // The compact boundary IS the app-wide mobile breakpoint, routed through
             // `Viewport` so the pane folds its columns on the same line the shell goes
             // single-pane (no second, drifting 640 literal). The wide-columns boundary
@@ -232,8 +232,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             } else {
                 RowWidth::Standard
             }
-        })
-        .unwrap_or(RowWidth::Standard);
+        });
     // The Tracks page shows the full row: cover thumbnail, running position, and the
     // artist/album columns (width-gated inside `track_row`). Album/Artist/Genre details
     // build their own `TrackRow` with different flags off the same component.
@@ -301,7 +300,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         let pal = *p;
         let count = visible.len();
         let (key_lib, key_vis) = (lib.clone(), visible.clone());
-        let (build_lib, build_vis, build_ids) = (lib.clone(), visible.clone(), ids.clone());
+        let (build_lib, build_vis, build_ids) = (lib, visible, ids);
         // `role("list")` announces the rows to assistive tech; each built row is a
         // focusable button Tab reaches and Space plays. Only built (windowed) rows
         // are in the element/a11y tree, which is how virtualization pays off.
@@ -400,7 +399,7 @@ fn sort_pill(
 /// One baked-axis sort choice; the active axis is filled with the primary color.
 fn sort_button(label: String, key: &str, axis: BrowseAxis, active: bool, p: &Palette) -> El {
     sort_pill(label, key, active, p, move |s: &mut State| {
-        crate::set_sort(s, axis)
+        crate::set_sort(s, axis);
     })
 }
 
@@ -414,7 +413,7 @@ fn loudness_sort_button(
     p: &Palette,
 ) -> El {
     sort_pill(label, key, active, p, move |s: &mut State| {
-        crate::set_loudness_sort(s, lkey)
+        crate::set_loudness_sort(s, lkey);
     })
 }
 

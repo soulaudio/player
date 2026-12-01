@@ -146,8 +146,7 @@ fn bench_parallel_decode() {
 /// is absent. `SOUL_MEDIA_BENCH_LIB` overrides the default `E:\audio-library`.
 fn bench_lib_root() -> Option<PathBuf> {
     let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
     if root.is_dir() {
         Some(root)
     } else {
@@ -208,7 +207,7 @@ fn walk_images(root: &Path) -> Vec<PathBuf> {
 }
 
 fn file_len(p: &Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
 /// Decode a built-in raster (JPEG/PNG/WebP/...) to RGBA8 via the `image` crate: the same
@@ -441,9 +440,7 @@ fn bench_real_throughput() {
         batch.len()
     );
 
-    let cores = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
+    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
     let mut single_ms = 0.0_f64;
     for &workers in &[1usize, 2, 4, 6] {
         let next = AtomicUsize::new(0);
@@ -643,8 +640,7 @@ fn bench_scan_grid_dedup() {
     };
     let _g = crate::config::use_test_config_dir();
     let host = PlayerHandle::offline();
-    host.set_sources(&[(root.clone(), true)])
-        .expect("scan the library");
+    host.set_sources(&[(root, true)]).expect("scan the library");
     let s = crate::State::new(host);
     let mut refs: Vec<AlbumUidRef> = s.library.iter().filter_map(|t| t.album_ref).collect();
     refs.sort_by_key(|a| (a.source_uid, a.album_uid));
@@ -956,8 +952,7 @@ fn bench_scan_grid_virtualize_first_paint() {
     };
     let _g = crate::config::use_test_config_dir();
     let host = PlayerHandle::offline();
-    host.set_sources(&[(root.clone(), true)])
-        .expect("scan the library");
+    host.set_sources(&[(root, true)]).expect("scan the library");
     let s = crate::State::new(host);
     let mut refs: Vec<AlbumUidRef> = s.library.iter().filter_map(|t| t.album_ref).collect();
     refs.sort_by_key(|a| (a.source_uid, a.album_uid));
@@ -1071,9 +1066,7 @@ fn bench_decoder_perf() {
     let tiny = fixture_jxl();
     let single = decode_jxl_rgba(&tiny).expect("tiny fixture decodes single-threaded");
     let parallel = decode_jxl_rgba_parallel(&tiny).expect("tiny fixture decodes parallel");
-    let cores = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
+    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
     let pool = crate::media::pool::pool_size();
     println!(
         "[bench] decoder parity (tiny 2x2 fixture): single {} B, parallel {} B, equal {}",

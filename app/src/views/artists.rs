@@ -52,8 +52,7 @@ pub(crate) fn group_artists(library: &[TrackView]) -> Vec<Artist> {
             .artist
             .as_deref()
             .filter(|a| !a.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| t!("library.unknown").to_string());
+            .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
         let i = *index.entry(name.clone()).or_insert_with(|| {
             artists.push(Artist {
                 name,
@@ -173,12 +172,12 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             press,
             move |st: &mut State, picked, _tx: &mut Tx| match picked {
                 Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids.clone(),
+                    ids: play_ids,
                     start: 0,
                 }),
-                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids.clone()),
+                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids),
                 Some("edit-artwork") => {
-                    st.artwork_edit = Some(ArtworkTarget::Artist(art_name.clone()));
+                    st.artwork_edit = Some(ArtworkTarget::Artist(art_name));
                 }
                 _ => {}
             },
@@ -228,7 +227,7 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let q = s.artist_search.text.to_lowercase();
     // Reuse the albums grid's responsive column rule; read this page's own pane
     // width (first frame has no prior layout → a sensible desktop fallback).
-    let pane = cx.layout_size("artists").map(|[w, _]| w).unwrap_or(820.0);
+    let pane = cx.layout_size("artists").map_or(820.0, |[w, _]| w);
     // Grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (F-P1):
     // paint a skeleton grid until it lands so the first visit never stalls on the
     // O(library) group. Search then narrows the ready grouping to a list of INDICES.
@@ -251,9 +250,9 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Virtualized grid: only the on-screen window of cards is built (see
     // `grid::virtual_grid`). The closure captures the memoized grouping + visible
     // indices by `Rc`.
-    let grouped_cards = grouped.clone();
+    let grouped_cards = grouped;
     let count = visible.len();
-    let vis_cards = visible.clone();
+    let vis_cards = visible;
     let pal = *p;
     let grid = grid::virtual_grid(
         "artists-grid",
@@ -415,8 +414,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // card grid (default) or a compact row list.
     let pane = cx
         .layout_size("artist-discography")
-        .map(|[w, _]| w)
-        .unwrap_or(820.0);
+        .map_or(820.0, |[w, _]| w);
     let card_w = grid::columns(pane, grid::MIN_CARD, space::GUTTER).1;
     let toggle = |key: &str, glyph: &'static rune::Icon, label: String, active: bool| {
         let want_list = key == "disc-toggle-list";

@@ -283,7 +283,7 @@ pub(crate) fn play_all_pill(key: &str, ids: Vec<u32>, p: &Palette) -> El {
             st.host.send(Command::PlayContext {
                 ids: ids.clone(),
                 start: 0,
-            })
+            });
         })
         .child(
             row()

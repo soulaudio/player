@@ -224,8 +224,7 @@ fn decode_jxl_inner(bytes: &[u8], parallel: bool) -> anyhow::Result<(u32, u32, V
     // The source's natural color type (the default pixel format is Grayscale or Rgb, never alpha).
     let grayscale = decoder
         .current_pixel_format()
-        .map(|pf| pf.color_type.is_grayscale())
-        .unwrap_or(false);
+        .is_some_and(|pf| pf.color_type.is_grayscale());
 
     // Force 8-bit output at the native color type; `channels` is 1/2/3/4 (gray/gray+a/rgb/rgba).
     // The library down-converts 16-bit/float sources to 8-bit, matching the old f32->u8 clamp.

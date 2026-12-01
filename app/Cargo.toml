@@ -30,6 +30,22 @@ resolver = "3"
 [lints.rust]
 unsafe_code = "forbid"
 
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+# Curated complexity/smell lints at `warn` (gate's -D warnings promotes them);
+# matches the root workspace + soul-audio-core. cognitive_complexity is ratcheted
+# via app/clippy.toml (the in-sync copy of the root ban config, plus the ratchet);
+# no app function exceeds that threshold today.
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+return_self_not_must_use = "warn"
+
 # Rune's dependency tree is enormous (wgpu + winit + parley + icu + resvg …);
 # with full dev debuginfo the MSVC linker overflows the program-database limit
 # (LNK1140). Drop debuginfo in dev, a GPU UI spike doesn't need line-level
@@ -107,7 +123,6 @@ sys-locale = "0.3"
 # Auto-update: checks GitHub Releases for a newer signed build and installs it.
 # The updater's own key (independent of OS code-signing) verifies each update.
 cargo-packager-updater = "0.2"
-semver = "1"
 # Structured logging to a rolling per-OS log file. The non-blocking writer moves
 # disk I/O off the calling thread so the audio/GPU hot paths never block on a log
 # write; panics are routed into the same file via a hook.

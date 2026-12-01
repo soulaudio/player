@@ -612,7 +612,7 @@ mod tests {
         let long_name_lower_index = ScanItem {
             index: 1,
             name: "abcdefgh.jpg".to_string(),
-            ..short_name_higher_index.clone()
+            ..short_name_higher_index
         };
         assert!(
             is_better_rep(&short_name_higher_index, &long_name_lower_index),
@@ -627,12 +627,12 @@ mod tests {
         let lower_index = ScanItem {
             index: 2,
             name: "abc.jpg".to_string(),
-            ..short_name_higher_index.clone()
+            ..short_name_higher_index
         };
         let higher_index = ScanItem {
             index: 7,
             name: "xyz.jpg".to_string(), // same length as "abc.jpg"
-            ..short_name_higher_index.clone()
+            ..short_name_higher_index
         };
         assert!(
             is_better_rep(&lower_index, &higher_index),

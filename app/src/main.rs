@@ -1308,8 +1308,7 @@ impl State {
         let profile_set = config::load_profiles();
         let dsp_units = profile_set
             .active_chain()
-            .map(|c| c.units.clone())
-            .unwrap_or_default();
+            .map_or_default(|c| c.units.clone());
         // One expand flag per unit; the first card starts open, the rest collapsed.
         let dsp_expanded: Vec<bool> = (0..dsp_units.len()).map(|i| i == 0).collect();
         // Band tables default open within an expanded card.
@@ -3368,7 +3367,7 @@ pub(crate) fn close_action(
 fn tray_present() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
-        TRAY.lock().map(|g| g.is_some()).unwrap_or(false)
+        TRAY.lock().is_ok_and(|g| g.is_some())
     }
     #[cfg(target_os = "macos")]
     {
@@ -3713,7 +3712,7 @@ pub(crate) fn connect_remote_source(s: &mut State) {
             std::thread::spawn(move || {
                 let result = host.add_remote_source(&url);
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
-                    apply_remote_connect(s, &url_for_result, result)
+                    apply_remote_connect(s, &url_for_result, result);
                 });
             });
         }
@@ -4254,8 +4253,7 @@ fn load_active_profile_into_ui(s: &mut State) {
     s.dsp_units = s
         .profile_set
         .active_chain()
-        .map(|c| c.units.clone())
-        .unwrap_or_default();
+        .map_or_default(|c| c.units.clone());
     s.dsp_expanded = (0..s.dsp_units.len()).map(|k| k == 0).collect();
     s.eq_bands_expanded = vec![true; s.dsp_units.len()];
     clear_eq_editor(s);
@@ -4315,11 +4313,7 @@ pub(crate) fn rename_profile(s: &mut State, i: usize, name: String) {
 /// buffer from its name, focus + select-all). Mirrors [`start_dsp_rename`].
 pub(crate) fn start_profile_rename(s: &mut State) {
     commit_profile_rename(s);
-    let current = s
-        .profile_set
-        .active()
-        .map(|p| p.name.clone())
-        .unwrap_or_default();
+    let current = s.profile_set.active().map_or_default(|p| p.name.clone());
     s.profile_rename_buf = rune::TextEdit::new(current);
     s.profile_rename_buf.focused = true;
     s.profile_rename_buf.anchor = 0;
@@ -5801,7 +5795,7 @@ fn move_overlay(s: &State, p: &theme::Palette) -> Option<El> {
         ),
     ]));
     Some(views::dialog::scrim("move", panel, |s: &mut State| {
-        s.move_offer = None
+        s.move_offer = None;
     }))
 }
 
@@ -5842,7 +5836,7 @@ fn rosetta_overlay(s: &State, p: &theme::Palette) -> Option<El> {
             ),
         ]));
     Some(views::dialog::scrim("rosetta", panel, |s: &mut State| {
-        s.rosetta_offer = false
+        s.rosetta_offer = false;
     }))
 }
 
@@ -5910,7 +5904,7 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
         ),
     ]));
     Some(views::dialog::scrim("uninstall", panel, |s: &mut State| {
-        s.uninstall_confirm = false
+        s.uninstall_confirm = false;
     }))
 }
 
@@ -6264,8 +6258,7 @@ fn feed_media_session(s: &mut State) {
     };
     let since = s
         .media_last_push
-        .map(|t| t.elapsed())
-        .unwrap_or(std::time::Duration::from_secs(3600));
+        .map_or(std::time::Duration::from_secs(3600), |t| t.elapsed());
     let push = media_session::decide_push(&prev, &cur, since);
 
     if push == media_session::Push::TrackAndPlayback
@@ -7633,11 +7626,10 @@ fn scene_artwork_crop(s: &mut State) {
             name: "Album".to_string(),
             album: None,
         });
-    let album = views::albums::resolve_album(&s.grouped_albums(), &open)
-        .map(|a| a.identity.clone())
-        .unwrap_or_else(|| {
-            covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name))
-        });
+    let album = views::albums::resolve_album(&s.grouped_albums(), &open).map_or_else(
+        || covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name)),
+        |a| a.identity.clone(),
+    );
     s.route = Route::Album;
     s.open_album = Some(open);
     let (w, h) = (480u32, 320u32);
@@ -7683,11 +7675,10 @@ fn scene_artwork_edit(s: &mut State) {
             name: "Album".to_string(),
             album: None,
         });
-    let album = views::albums::resolve_album(&s.grouped_albums(), &open)
-        .map(|a| a.identity.clone())
-        .unwrap_or_else(|| {
-            covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name))
-        });
+    let album = views::albums::resolve_album(&s.grouped_albums(), &open).map_or_else(
+        || covers::AlbumIdentity::new(soul_player_host::unlocated_album_identity_key(&open.name)),
+        |a| a.identity.clone(),
+    );
     s.route = Route::Album;
     s.open_album = Some(open);
     s.artwork_edit = Some(ArtworkTarget::Album(album));
@@ -7744,8 +7735,8 @@ fn main() -> anyhow::Result<()> {
         pid = std::process::id(),
         os = %os,
         arch = std::env::consts::ARCH,
-        cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
-        exe = %std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+        cpus = std::thread::available_parallelism().map_or(0, |n| n.get()),
+        exe = %std::env::current_exe().map_or_default(|p| p.display().to_string()),
         rosetta = update::under_rosetta(),
         "Soul Player starting",
     );
@@ -8049,13 +8040,13 @@ fn main() -> anyhow::Result<()> {
         // Dedicated hardware media keys + OS "Now Playing" controls are a separate
         // integration (souvlaki), these are user-reachable chords in the meantime.
         .global_shortcut("ctrl+alt+space", |s: &mut State, _: &mut Tx| {
-            s.host.send(Command::TogglePlay)
+            s.host.send(Command::TogglePlay);
         })
         .global_shortcut("ctrl+alt+right", |s: &mut State, _: &mut Tx| {
-            s.host.send(Command::Next)
+            s.host.send(Command::Next);
         })
         .global_shortcut("ctrl+alt+left", |s: &mut State, _: &mut Tx| {
-            s.host.send(Command::Prev)
+            s.host.send(Command::Prev);
         })
         .init(move || {
             let mut s = State::new(init_host.clone());
@@ -8122,7 +8113,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 // Follow the OS taskbar theme live: swap the window icon and recreate
                 // the tray when the user flips light/dark (Windows only).
-                start_taskbar_icon_theming(hwnd, tray_host.clone(), ah.clone());
+                start_taskbar_icon_theming(hwnd, tray_host.clone(), ah);
             }
         })
         // On a window close, hide to the tray or quit per the minimize-to-tray
@@ -9003,7 +8994,7 @@ mod tests {
             match route {
                 Route::Album => s.open_album = s.grouped_albums().first().map(|a| a.open_ref()),
                 Route::Artist => {
-                    s.open_artist = s.grouped_artists().first().map(|a| a.name.clone())
+                    s.open_artist = s.grouped_artists().first().map(|a| a.name.clone());
                 }
                 Route::Playlist => s.open_playlist = Some(pid),
                 _ => {}
@@ -9241,9 +9232,10 @@ mod tests {
         );
 
         // ---- B2: the REAL library (read-only), if present -------------------------------------
-        let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("E:/audio-library"));
+        let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
+            || std::path::PathBuf::from("E:/audio-library"),
+            std::path::PathBuf::from,
+        );
         if root.is_dir() {
             let host = PlayerHandle::offline();
             match host.open_folder(&root) {
@@ -9379,7 +9371,7 @@ mod tests {
             // Each op mutates the queue; time the frame that repaints after it.
             let album: Vec<u32> = ids.iter().copied().take(12).collect();
             measure_op(&mut rt, label, "add-album", 1.0, move |s: &mut State| {
-                s.up_next.extend(album)
+                s.up_next.extend(album);
             });
             measure_op(&mut rt, label, "add-track", 2.0, |s: &mut State| {
                 let v = s.up_next.first().copied().unwrap_or(0);
@@ -9400,7 +9392,7 @@ mod tests {
                 }
             });
             measure_op(&mut rt, label, "clear", 6.0, |s: &mut State| {
-                s.up_next.clear()
+                s.up_next.clear();
             });
         }
 
@@ -9412,9 +9404,10 @@ mod tests {
         }
 
         // B2: the REAL library (read-only), if present (real embedded covers on the rail).
-        let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("E:/audio-library"));
+        let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
+            || std::path::PathBuf::from("E:/audio-library"),
+            std::path::PathBuf::from,
+        );
         if root.is_dir() {
             let host = PlayerHandle::offline();
             if let Ok(views) = host.open_folder(&root)
@@ -11160,8 +11153,7 @@ mod tests {
         s.grouped_albums()
             .iter()
             .find(|a| a.name == name)
-            .map(|a| a.identity.clone())
-            .unwrap_or_else(|| panic!("no album named {name:?}"))
+            .map_or_else(|| panic!("no album named {name:?}"), |a| a.identity.clone())
     }
 
     /// Open an album detail page's "Edit Artwork", answer the file dialog with a
@@ -11744,8 +11736,7 @@ mod tests {
             .caches_snapshot()
             .iter()
             .find(|(k, _)| k.as_path() == root)
-            .map(|(_, c)| c.ghosts().iter().map(|g| g.uid).collect())
-            .unwrap_or_default()
+            .map_or_default(|(_, c)| c.ghosts().iter().map(|g| g.uid).collect())
     }
 
     /// Step 4: a custom album cover follows its album across an organize move. An
@@ -12054,7 +12045,7 @@ mod tests {
         // The move stays within A, so it is IN-ROOT (not cross-root).
         let a = PathBuf::from("/lib");
         let b = PathBuf::from("/lib/Organized");
-        let roots = vec![a.clone(), b.clone()];
+        let roots = vec![a, b.clone()];
         let src = PathBuf::from("/lib/Downloads/x.flac");
         let dst = PathBuf::from("/lib/Organized/Artist/x.flac");
         assert!(
@@ -12569,7 +12560,7 @@ mod tests {
         s2.host.seed_caches(config::load_scan_state());
         let up = s2
             .host
-            .set_sources(&[(root.clone(), true)])
+            .set_sources(&[(root, true)])
             .expect("warm second scan");
         apply_watch(&mut s2, up);
         assert_eq!(
@@ -12610,10 +12601,7 @@ mod tests {
         // runs the covers/loudness reconciliation.
         let mut s = State::new(e2e_host_with_persister());
         s.host.seed_caches(config::load_scan_state()); // triggers the v4 blob backup
-        let up = s
-            .host
-            .set_sources(&[(root.clone(), true)])
-            .expect("first scan");
+        let up = s.host.set_sources(&[(root, true)]).expect("first scan");
         apply_watch(&mut s, up);
 
         assert_eq!(
@@ -12637,8 +12625,7 @@ mod tests {
             .library_audio_keys()
             .into_iter()
             .find(|(p, _)| p == &track)
-            .map(|(_, k)| k)
-            .unwrap_or(0);
+            .map_or(0, |(_, k)| k);
         assert_ne!(
             key, 0,
             "a real-PCM track yields a content audio key (so the v2-migration path runs)"
@@ -12860,7 +12847,7 @@ mod tests {
             ]),
         );
         let mut s = State::new(PlayerHandle::offline());
-        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        let up = s.host.set_sources(&[(root, true)]).expect("scan");
         apply_watch(&mut s, up);
 
         match s.host.persistent_ref_of_path(&id3_path) {
@@ -12914,7 +12901,7 @@ mod tests {
         std::fs::copy(write_temp_real_png(), &legacy).unwrap();
 
         let mut s = State::new(PlayerHandle::offline());
-        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        let up = s.host.set_sources(&[(root, true)]).expect("scan");
         apply_watch(&mut s, up);
 
         let album = album_identity_named(&s, "Adoptable");
@@ -12976,7 +12963,7 @@ mod tests {
         // Phase 2: a fresh launch (the cover store reloads, seeing the legacy file)
         // scans and adopts the albumid- cover to the album's uid.
         let mut s = State::new(PlayerHandle::offline());
-        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        let up = s.host.set_sources(&[(root, true)]).expect("scan");
         apply_watch(&mut s, up);
         let album = album_identity_named(&s, "PathAdopt");
         assert!(
@@ -13033,8 +13020,7 @@ mod tests {
         // the rescan: this is what lets the scan keep the uid instead of ghosting it.
         assert!(
             std::fs::read_to_string(soul_player_host::journal::path(&root))
-                .map(|s| s.contains("old/01.flac\tnew/01.flac"))
-                .unwrap_or(false),
+                .is_ok_and(|s| s.contains("old/01.flac\tnew/01.flac")),
             "the move journal records the (old, new) pair before the rescan consumes it"
         );
         let up = s
@@ -13065,8 +13051,7 @@ mod tests {
         // The journal is truncated once the identity persisted (on a detached worker).
         assert!(
             e2e_wait_until(|| std::fs::read(soul_player_host::journal::path(&root))
-                .map(|b| b.is_empty())
-                .unwrap_or(true)),
+                .map_or(true, |b| b.is_empty())),
             "the move journal is truncated after the scan persisted the identity"
         );
     }
@@ -13666,7 +13651,7 @@ mod tests {
             .collect();
         assert_eq!(
             reordered,
-            vec![loc_c.clone(), loc_b.clone(), loc_a.clone()],
+            vec![loc_c, loc_b.clone(), loc_a.clone()],
             "the move-down button swaps the leading pair, and it persists"
         );
 
@@ -13795,7 +13780,7 @@ mod tests {
             reloaded.entries.iter().map(|e| e.locator.clone()).collect();
         assert_eq!(
             reloaded_locators,
-            vec![loc_b.clone(), loc_a.clone()],
+            vec![loc_b, loc_a],
             "the reordered, minus-removed track set survived the reload, in order"
         );
         assert!(
@@ -19307,7 +19292,7 @@ mod tests {
         let mut s = State::new(PlayerHandle::offline());
         let url = "http://unreachable-remote.invalid".to_string();
 
-        reconnect_remote_now(&mut s, url.clone());
+        reconnect_remote_now(&mut s, url);
 
         assert!(
             s.remote_reconnecting.is_empty(),
@@ -22400,7 +22385,7 @@ mod tests {
                 "TRACKNUMBER=1",
             ]),
         );
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
         let s = State::new(host);
         let album = s
             .library
@@ -22466,7 +22451,7 @@ mod tests {
         std::fs::remove_file(root.join("Album").join("front.jpg")).unwrap();
         std::fs::remove_file(root.join("Album").join("booklet.jpg")).unwrap();
         s.host
-            .set_sources(&[(root.clone(), true)])
+            .set_sources(&[(root, true)])
             .expect("rescan picks up the removals");
         assert!(
             s.scan_model(&album).is_none(),
@@ -22530,7 +22515,7 @@ mod tests {
         let fp_before = s.library_fingerprint();
         test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
         s.host
-            .set_sources(&[(root.clone(), true)])
+            .set_sources(&[(root, true)])
             .expect("rescan picks up the added side file");
         assert_eq!(
             s.library_fingerprint(),
@@ -22582,7 +22567,7 @@ mod tests {
         );
         test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
         test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -22703,7 +22688,7 @@ mod tests {
             &scan_fixture_raster(42, 58, [60, 200, 120], image::ImageFormat::Png),
         );
         test_fixtures::put(&root, "Album/obi.jxl", include_bytes!("testdata/tiny.jxl"));
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -22845,7 +22830,7 @@ mod tests {
             "Album/back.jpg",
             &scan_fixture_raster(40, 120, [60, 60, 200], image::ImageFormat::Jpeg),
         );
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -23027,7 +23012,7 @@ mod tests {
             "Album/back.jpg",
             &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let s = State::new(host);
         let album = s
@@ -23147,7 +23132,7 @@ mod tests {
             "Album/back.jpg",
             &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
         );
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
         let mut s = State::new(host);
         let album = s
             .library
@@ -23431,8 +23416,7 @@ mod tests {
         let _g = config::use_test_config_dir();
 
         let src = std::env::var_os("SOUL_PLAYER_FOLDER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+            .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
         if !src.is_dir() {
             eprintln!(
                 "SKIP real_library_scans_v1: {} is absent \
@@ -23644,7 +23628,7 @@ mod tests {
                 "TRACKNUMBER=1",
             ]),
         );
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -23735,7 +23719,7 @@ mod tests {
             "Album/Disc 2 - back.jpg",
             &scan_fixture_raster(66, 66, [200, 200, 60], image::ImageFormat::Jpeg),
         );
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -23910,7 +23894,7 @@ mod tests {
                 &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
             );
         }
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         // The cells sharing the top row's y, at one desktop window width.
         let top_row_cells = |window_w: f32| -> usize {
@@ -24012,7 +23996,7 @@ mod tests {
                 &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
             );
         }
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -24117,7 +24101,7 @@ mod tests {
                 &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
             );
         }
-        host.set_sources(&[(root.clone(), true)]).expect("scan");
+        host.set_sources(&[(root, true)]).expect("scan");
 
         let mut s = State::new(host);
         let album = s
@@ -26793,7 +26777,7 @@ mod tests {
             "pressing a grip picks up that row"
         );
         assert!(
-            rt.state.queue_drag.map(|(_, to)| to).unwrap_or(0) >= 1,
+            rt.state.queue_drag.map_or(0, |(_, to)| to) >= 1,
             "dragging up advances the drop target"
         );
         assert!(

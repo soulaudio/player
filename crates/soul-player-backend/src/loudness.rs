@@ -110,7 +110,7 @@ impl LoudnessCache {
                     &results,
                     &worker_paused,
                     &worker_shutdown,
-                )
+                );
             })
             .expect("spawn loudness worker thread");
         (
@@ -401,7 +401,7 @@ mod tests {
             "the full metrics are available for the readouts"
         );
         assert!(
-            !cache.enqueue(7, p.clone(), 0x2a),
+            !cache.enqueue(7, p, 0x2a),
             "an analyzed path is not re-enqueued"
         );
         assert!(
@@ -420,7 +420,7 @@ mod tests {
         complete(&cache, &p, None);
         assert_eq!(cache.lookup(&p), None, "no usable gain");
         assert!(
-            !cache.enqueue(1, p.clone(), 0),
+            !cache.enqueue(1, p, 0),
             "the None sentinel stops a forever-retry"
         );
         assert!(rx.try_recv().is_err());
@@ -439,10 +439,7 @@ mod tests {
         assert_eq!(cache.lookup(&a), Some(-6.0));
         assert_eq!(cache.lookup(&b), Some(2.5));
         // Seeded = analyzed → never scheduled; nothing was sent to the worker.
-        assert!(
-            !cache.enqueue(0, a.clone(), 0),
-            "a seeded path is not enqueued"
-        );
+        assert!(!cache.enqueue(0, a, 0), "a seeded path is not enqueued");
         assert!(rx.try_recv().is_err(), "seeding queues no jobs");
     }
 
@@ -475,7 +472,7 @@ mod tests {
         let a = PathBuf::from("/music/a.flac");
         let b = PathBuf::from("/music/b.flac");
         assert!(cache.enqueue(1, a.clone(), 0));
-        assert!(cache.enqueue(2, b.clone(), 0));
+        assert!(cache.enqueue(2, b, 0));
         let _ = (rx.try_recv(), rx.try_recv());
         assert_eq!(cache.pending(), 2, "two tracks queued");
 
@@ -486,7 +483,7 @@ mod tests {
 
         // A track that still exists re-enqueues cleanly (the stale mark no longer blocks it).
         assert!(
-            cache.enqueue(1, a.clone(), 0),
+            cache.enqueue(1, a, 0),
             "a surviving track re-enqueues after supersede"
         );
         assert_eq!(cache.pending(), 1);

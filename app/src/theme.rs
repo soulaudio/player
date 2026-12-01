@@ -311,9 +311,7 @@ pub fn resolve_palette(active: &str, customs: &[ThemeSpec], system_dark: bool) -
         id => customs
             .iter()
             .find(|s| s.id == id)
-            .map(Palette::from)
-            // A deleted theme still referenced: fall back to the system pair.
-            .unwrap_or_else(|| if system_dark { night() } else { day() }),
+            .map_or_else(|| if system_dark { night() } else { day() }, Palette::from),
     }
 }
 

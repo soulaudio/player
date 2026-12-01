@@ -761,7 +761,7 @@ mod tests {
 
         let ids_open = ids.clone();
         rt.update(move |st: &mut State, _tx| {
-            crate::open_add_to_playlist_many(st, ids_open.clone())
+            crate::open_add_to_playlist_many(st, ids_open);
         });
         rt.settle_all();
         rt.frame(0.0);

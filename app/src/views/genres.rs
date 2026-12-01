@@ -49,8 +49,7 @@ pub(crate) fn group_genres(library: &[TrackView]) -> Vec<Genre> {
             .genre
             .as_deref()
             .filter(|g| !g.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| t!("library.unknown").to_string());
+            .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
         let i = *index.entry(name.clone()).or_insert_with(|| {
             genres.push(Genre {
                 name,
@@ -164,7 +163,7 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
     let visible: Rc<[usize]> = s.visible_genres(&q);
     // Read this page's own pane width (first frame has no prior layout → a
     // sensible desktop fallback), same rule the Albums/Artists grids use.
-    let pane = cx.layout_size("genres").map(|[w, _]| w).unwrap_or(820.0);
+    let pane = cx.layout_size("genres").map_or(820.0, |[w, _]| w);
 
     let search = crate::views::library::search_box(
         &s.genre_search,
@@ -177,9 +176,9 @@ pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
 
     // Virtualized grid of cover-less tiles (cover_aspect 0.0); only the on-screen
     // window is built. The closure captures the memoized grouping + visible indices.
-    let grouped_cards = grouped.clone();
+    let grouped_cards = grouped;
     let count = visible.len();
-    let vis_cards = visible.clone();
+    let vis_cards = visible;
     let pal = *p;
     let grid = grid::virtual_grid(
         "genres-grid",
@@ -332,7 +331,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         let pal = *p;
         let count = idxs.len();
         let (key_lib, key_idxs) = (lib.clone(), idxs.clone());
-        let (build_lib, build_idxs, build_ids) = (lib.clone(), idxs.clone(), ids.clone());
+        let (build_lib, build_idxs, build_ids) = (lib, idxs, ids);
         col()
             .key("genre-tracks")
             .role("list")
@@ -572,7 +571,7 @@ mod tests {
         assert_eq!(tile_labels(&rt).len(), 3, "all genres show with no query");
 
         rt.update(|st: &mut State, _tx: &mut rune::Tx| {
-            st.genre_search = rune::TextEdit::new("jazz")
+            st.genre_search = rune::TextEdit::new("jazz");
         });
         rt.frame(0.0);
         let labels = tile_labels(&rt);

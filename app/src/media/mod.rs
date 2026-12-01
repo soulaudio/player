@@ -383,7 +383,7 @@ impl MediaCache {
         content: Option<u64>,
         disk_key: Option<u64>,
     ) -> MediaFrame {
-        let ck = (key.clone(), tier, bucket);
+        let ck = (key, tier, bucket);
         // Already scheduled: the disk was checked the frame it was first scheduled; don't
         // re-read it every frame while the decode runs. Just show the placeholder.
         if self.inflight.borrow().contains(&ck) {
@@ -471,8 +471,7 @@ impl MediaCache {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as u32)
-                    .unwrap_or(0);
+                    .map_or(0, |d| d.as_secs() as u32);
                 Some(key::mix_stamp(0, m.len(), mtime))
             }
             MediaKey::TrackEmbedded { id, .. } => Some(u64::from(*id)),
@@ -1038,7 +1037,7 @@ mod tests {
                     .flatten()
                     .flatten()
             })
-            .filter(|e| e.path().extension().map(|x| x == "thumb").unwrap_or(false))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "thumb"))
             .count()
     }
 
@@ -1105,7 +1104,7 @@ mod tests {
         let _ = media.image(key.clone(), &host, None, large);
         media.settle();
         let l = media
-            .image(key.clone(), &host, None, large)
+            .image(key, &host, None, large)
             .full
             .expect("large decoded");
         assert!(
@@ -1368,7 +1367,7 @@ mod tests {
             media
                 .failed
                 .borrow()
-                .get(&(key.clone(), Tier::Thumb, cache_bucket(Tier::Thumb, want())))
+                .get(&(key, Tier::Thumb, cache_bucket(Tier::Thumb, want())))
                 .is_some(),
             "a panicking decode is negatively cached, so it is recoverable not wedged"
         );
@@ -1412,7 +1411,7 @@ mod tests {
         // never actually decoded because the decode is hooked.
         let cover = tmp.path().join("cover.bin");
         std::fs::write(&cover, b"not-actually-decoded").unwrap();
-        let key = MediaKey::CustomCover(cover.clone());
+        let key = MediaKey::CustomCover(cover);
         let decodes = Arc::new(AtomicUsize::new(0));
 
         let rgba_hook = {
@@ -1456,9 +1455,9 @@ mod tests {
         {
             let mut media = MediaCache::new();
             media.wire(std::sync::Arc::new(|| {}));
-            media.set_disk_root_for_test(disk_root.clone());
-            media.set_decode_hook(Arc::new(rgba_hook.clone()));
-            let frame = media.image(key.clone(), &PlayerHandle::offline(), None, want());
+            media.set_disk_root_for_test(disk_root);
+            media.set_decode_hook(Arc::new(rgba_hook));
+            let frame = media.image(key, &PlayerHandle::offline(), None, want());
             assert!(frame.full.is_some(), "served from disk on a fresh cache");
             assert!(
                 frame.placeholder.is_some(),
@@ -1533,7 +1532,7 @@ mod tests {
         // Evict memory so the second size re-resolves through the (size-aware) disk key rather
         // than hitting the tier-keyed memory entry.
         media.evict_mem_for_test();
-        let _ = media.image(key.clone(), &host, None, large);
+        let _ = media.image(key, &host, None, large);
         media.settle();
 
         // Each size wrote its OWN disk entry: the small request can never be served the large
@@ -1578,7 +1577,7 @@ mod tests {
             .unwrap()
             .flatten()
             .flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().flatten())
-            .find(|e| e.path().extension().map(|x| x == "thumb").unwrap_or(false))
+            .find(|e| e.path().extension().is_some_and(|x| x == "thumb"))
             .map(|e| e.metadata().unwrap().len())
             .unwrap();
         media.set_disk_budget_for_test(entry_size);
@@ -1824,8 +1823,8 @@ mod tests {
         {
             let mut media = MediaCache::new();
             media.wire(std::sync::Arc::new(|| {}));
-            media.set_disk_root_for_test(disk_root.clone());
-            media.set_decode_hook(Arc::new(jxl_hook.clone()));
+            media.set_disk_root_for_test(disk_root);
+            media.set_decode_hook(Arc::new(jxl_hook));
             let frame = media.scan_image(&item, album, &PlayerHandle::offline(), None, want());
             assert!(frame.full.is_some(), "the scan thumb is served from disk");
             assert!(

@@ -47,9 +47,7 @@ pub(crate) struct PoolHandle {
 /// and `saturating_sub(2)` keeps a conservative audio/UI headroom on small/old hardware. The cap
 /// of 12 also bounds transient decode memory (~44 MB per 4072x2716 RGBA frame in flight).
 pub(crate) fn pool_size() -> usize {
-    let n = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
+    let n = std::thread::available_parallelism().map_or(4, |p| p.get());
     n.saturating_sub(2).clamp(2, 12)
 }
 

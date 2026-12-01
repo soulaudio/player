@@ -201,7 +201,7 @@ pub fn home_page(s: &State, p: &Palette, _cx: &Cx<State>, scale: f32) -> El {
                         st.host.send(Command::PlayContext {
                             ids: play_ids.to_vec(),
                             start: 0,
-                        })
+                        });
                     })
                     .child(
                         row()

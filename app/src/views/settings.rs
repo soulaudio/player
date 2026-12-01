@@ -78,9 +78,10 @@ const NAV_WIDTH: f32 = 184.0;
 const CONTENT_MAX_W: f32 = 860.0;
 
 fn basename(p: &std::path::Path) -> String {
-    p.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| p.to_string_lossy().into_owned())
+    p.file_name().map_or_else(
+        || p.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 // ── Card scaffolding ─────────────────────────────────────────────────────────
@@ -715,8 +716,7 @@ pub(crate) fn latency_text(latency_ms: Option<u64>) -> String {
 pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `then` (a [`RemoteHealth::last_checked_unix`]) as a short, localized
@@ -992,12 +992,7 @@ fn live_source_row(s: &State, p: &Palette, status: &SourceStatus, index: usize) 
             row()
                 .gap(space::XS)
                 .center_y()
-                .child(
-                    text(name.clone())
-                        .font(type_::ITEM)
-                        .color(name_color)
-                        .truncate(),
-                )
+                .child(text(name).font(type_::ITEM).color(name_color).truncate())
                 .child(source_kind_badge(index, &status.kind, p)),
         )
         .child(
@@ -1924,7 +1919,7 @@ fn theme_color_picker(
 
     // --- Hue bar (1D drag), a full-spectrum rainbow track.
     let hue_key = format!("theme-picker-hue-{raw}");
-    let hue_w = cx.layout_size(&hue_key).map(|wh| wh[0]).unwrap_or(248.0);
+    let hue_w = cx.layout_size(&hue_key).map_or(248.0, |wh| wh[0]);
     let hue_hx = (h / 360.0 * hue_w - hsize / 2.0).clamp(-hsize / 2.0, hue_w - hsize / 2.0);
     let rainbow = [
         (0.0, hsv_color([0.0, 1.0, 1.0])),
@@ -2319,7 +2314,7 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
 
     // Responsive: cap the dialog to the window width, so a narrow window still
     // fits (the colour grid reflows from three columns down to one).
-    let vw = cx.layout_size("app-root").map(|wh| wh[0]).unwrap_or(1100.0);
+    let vw = cx.layout_size("app-root").map_or(1100.0, |wh| wh[0]);
     let dialog_w = (vw - 96.0).clamp(300.0, 900.0);
 
     // Identity: name + dark toggle.
@@ -2338,7 +2333,7 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
         ));
     for (gi, indices) in TOKEN_GROUPS.iter().enumerate() {
         let mut rows = row().gap(space::MD).flex_wrap();
-        for &i in indices.iter() {
+        for &i in *indices {
             rows = rows.child(
                 col()
                     .min_w(240.0)
@@ -2371,7 +2366,7 @@ pub fn theme_editor_overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El
     let mut messages = col().key("theme-editor-messages").gap(space::XXS);
     if collides {
         messages = messages.child(
-            text(t!("settings.themeDuplicateName", name => draft.name.clone()).to_string())
+            text(t!("settings.themeDuplicateName", name => draft.name).to_string())
                 .key("theme-editor-dup-error")
                 .font(type_::CAPTION)
                 .color(p.danger)
@@ -2517,8 +2512,7 @@ fn current_language_label(s: &State) -> String {
     language_options()
         .into_iter()
         .find(|(id, _)| id == &s.locale_pref)
-        .map(|(_, title)| title)
-        .unwrap_or_else(|| t!("settings.langSystem").to_string())
+        .map_or_else(|| t!("settings.langSystem").to_string(), |(_, title)| title)
 }
 
 /// The language picker: the shared themed `dropdown` trigger (the original's
@@ -3792,15 +3786,11 @@ fn readout_card(
 fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> El {
     use crate::views::signal_path::{decode_value, resample_value, source_value};
     let nothing = || t!("player.nothingPlaying").to_string();
-    let source_v = s
-        .signal_path
-        .map(|x| format!("{}  →  {}", source_value(&x), decode_value(&x)))
-        .unwrap_or_else(nothing);
-    let resample_v = s
-        .signal_path
-        .map(|x| resample_value(&x))
-        .unwrap_or_else(nothing);
-    let rs_accent = if s.signal_path.map(|x| x.resampling).unwrap_or(false) {
+    let source_v = s.signal_path.map_or_else(nothing, |x| {
+        format!("{}  →  {}", source_value(&x), decode_value(&x))
+    });
+    let resample_v = s.signal_path.map_or_else(nothing, |x| resample_value(&x));
+    let rs_accent = if s.signal_path.is_some_and(|x| x.resampling) {
         p.accent
     } else {
         p.primary
@@ -3959,11 +3949,7 @@ fn profile_bar(s: &State, p: &Palette) -> El {
             .on_edit(|st: &mut State| &mut st.profile_rename_buf)
             .on_submit(|st: &mut State, _tx| commit_profile_rename(st))
     } else {
-        let name = s
-            .profile_set
-            .active()
-            .map(|pr| pr.name.clone())
-            .unwrap_or_default();
+        let name = s.profile_set.active().map_or_default(|pr| pr.name.clone());
         dropdown::trigger(
             PROFILE_PICKER,
             name,
@@ -4150,7 +4136,7 @@ fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> E
     let dragged = s.dsp_drag.map(|(from, _)| from) == Some(i);
     // Expand/collapse chevron (points down when open, right when collapsed).
     let chevron = expand_chevron(expanded, format!("dsp-expand-{i}"), p, move |st| {
-        toggle_dsp_expanded(st, i)
+        toggle_dsp_expanded(st, i);
     });
     // The unit title: "<name> (EQ)" when the user has named it, else just its type
     // ("EQ"). Double-click it to rename the unit; while renaming it becomes an inline
@@ -6304,7 +6290,7 @@ fn missing_group(s: &State, i: usize, g: &MissingGroup, p: &Palette) -> El {
                     s.missing.group_all_selected(i),
                     // The box toggles selection; its label says so (not "Forget"),
                     // so a screen reader does not announce a delete action.
-                    t!("settings.missingFiles.selectAllIn", album => album.clone()).to_string(),
+                    t!("settings.missingFiles.selectAllIn", album => album).to_string(),
                     p,
                     move |s: &mut State| toggle_missing_group(s, i),
                 ))
@@ -6395,7 +6381,7 @@ fn missing_file_row(
                 .grow(1.0)
                 .min_w(160.0)
                 .gap(space::XXS)
-                .child(text(title.clone()).font(type_::BODY).color(p.fg).truncate())
+                .child(text(title).font(type_::BODY).color(p.fg).truncate())
                 .child(
                     text(track.last_path.to_string_lossy().into_owned())
                         .font(type_::CAPTION)

@@ -15,3 +15,8 @@ RUST_MIN_STACK = "16777216"
 # CLI so it honours the ambient git config: proxies, mirrors, and SSH rewrites
 # that cargo's built-in fetcher doesn't see.
 git-fetch-with-cli = true
+
+[alias]
+# Repo automation lives in the `xtask` crate (root workspace). Git hooks call
+# `cargo xtask precommit|verify`; see lefthook.yml.
+xtask = "run --package xtask --"

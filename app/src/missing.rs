@@ -249,8 +249,7 @@ impl MissingFilesModel {
 /// name): where a "Locate…" dialog opens for a group.
 fn parent_folder(path: &Path) -> PathBuf {
     path.parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| path.to_path_buf())
+        .map_or_else(|| path.to_path_buf(), Path::to_path_buf)
 }
 
 /// Group a flat ghost list by `(root, album_uid)` and sort it: groups by most

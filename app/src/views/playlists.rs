@@ -45,15 +45,12 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32)
     // Index the memoized per-playlist cover ids (resolved ONCE per library/playlists
     // change) instead of rebuilding a full-catalog locator map per card per frame.
     let cover_ids = s.playlist_cover_ids();
-    let resolved: Vec<(u32, String)> = cover_ids
-        .get(&summary.id)
-        .map(|ids| {
-            ids.iter()
-                .enumerate()
-                .map(|(i, &id)| (id, i.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let resolved: Vec<(u32, String)> = cover_ids.get(&summary.id).map_or_default(|ids| {
+        ids.iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i.to_string()))
+            .collect()
+    });
     let custom = summary
         .custom_cover
         .clone()
@@ -229,7 +226,7 @@ pub fn new_playlist_overlay(s: &State, p: &Palette) -> Option<El> {
             ),
         ]));
     Some(dialog::scrim("new-playlist", panel, |st: &mut State| {
-        st.playlists_adding = false
+        st.playlists_adding = false;
     }))
 }
 
@@ -255,7 +252,7 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .collect();
     // Responsive grid, the same rule as the Albums grid: read this page's own pane
     // width (first frame has no prior layout → a sensible desktop fallback).
-    let pane = cx.layout_size("playlists").map(|[w, _]| w).unwrap_or(820.0);
+    let pane = cx.layout_size("playlists").map_or(820.0, |[w, _]| w);
 
     let search = crate::views::library::search_box(
         &s.playlist_search,
@@ -300,10 +297,10 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         // Virtualized grid: only the on-screen window of cards is built. The closure
         // captures the summaries + visible index list by `Rc`.
-        let sums = summaries.clone();
+        let sums = summaries;
         let visible: Rc<[usize]> = visible.into();
         let count = visible.len();
-        let vis_cards = visible.clone();
+        let vis_cards = visible;
         let pal = *p;
         grid::virtual_grid(
             "playlists-grid",

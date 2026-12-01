@@ -557,7 +557,7 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     // The key closure only needs the model's SHAPE (positions), so it borrows the shared `Rc`;
     // the build closure needs it too.
     let key_model = model.clone();
-    let build_model_rc = model.clone();
+    let build_model_rc = model;
 
     // One virtual list over the model: layout builds only the rows in (and just around) the
     // viewport, so a deep context no longer lays out ~150 rows every frame. `virtual_rows_version`

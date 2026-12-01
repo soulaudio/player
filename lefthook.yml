@@ -1,6 +1,11 @@
-# Git hooks for the Soul Audio desktop player (native Rune UI over
-# soul-player-backend / soul-player-host). Requires the lefthook binary; enable
-# per clone with `lefthook install`.
+# Git hooks for the Soul Audio desktop player. Requires the lefthook binary;
+# enable per clone with `lefthook install`.
+#
+# The heavy lifting lives in the pure-Rust `xtask` crate (`cargo xtask ...`), so
+# it behaves identically on every OS and scopes work to the CHANGED workspaces.
+# -ng is six separate cargo workspaces; the xtask routes each changed file to the
+# workspace that owns it and runs that workspace on its own toolchain (app/ is
+# nightly, the rest are stable).
 
 # Commit-message policy: Conventional Commits + a clean history (no AI /
 # attribution trailers). `{1}` is the commit-message file git passes in.
@@ -9,28 +14,25 @@ commit-msg:
     policy:
       run: sh scripts/commit-msg.sh {1}
 
-# Fast pre-commit: format-check + clippy the root service workspace. The Rune
-# head (`app/`) is its own nested workspace on a nightly toolchain and compiles
-# the whole GPU stack, so its fmt/clippy/tests run in CI, not here.
+# Fast pre-commit: fmt-check + cargo-machete across all workspaces (both quick),
+# then clippy the workspaces with STAGED changes. A repo-infra change (root
+# Cargo.toml, .github, xtask, lefthook, .cargo, clippy.toml, deny*) clippies all.
 pre-commit:
   parallel: true
   commands:
-    fmt-service:
+    checks:
       glob: "*.{rs,toml}"
-      run: cargo fmt --all -- --check
-    clippy-service:
-      glob: "*.{rs,toml}"
-      run: cargo clippy --all-targets -- -D warnings
-    # Prose style, and it is a grep, so it costs nothing. The repo was swept
-    # once and a later PR put em dashes straight back: a rule nothing checks
-    # is a rule that decays.
+      run: cargo xtask precommit
+    # Prose style: no em dashes. A cheap grep, kept separate from the Rust gate.
     em-dashes:
       run: sh scripts/check-em-dashes.sh
 
-# Thorough gate before pushing: service tests. The Rune head build + headless
-# tests run in CI (they need the nightly toolchain + a GPU / software Vulkan).
+# Thorough gate before pushing: fmt + offline cargo-deny (bans/licenses/sources,
+# no network), then clippy + tests for the changed workspaces, plus the always-on
+# backend architecture test. A repo-infra change runs the full local gate. CI is
+# the authoritative backstop (advisories, the full cross-platform matrix, jscpd,
+# gitleaks, and the app head's headless UI tests).
 pre-push:
-  parallel: true
   commands:
-    test-service:
-      run: cargo test
+    gate:
+      run: cargo xtask verify

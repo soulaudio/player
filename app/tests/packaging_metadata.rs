@@ -525,7 +525,7 @@ fn the_flathub_desktop_entry_matches_the_packaged_one() {
     let description = toml_string(section, "description").expect("packager description");
     assert_eq!(
         field(&desktop, "Comment="),
-        Some(description.clone()),
+        Some(description),
         "the desktop entry's Comment must be the packager's description"
     );
 
@@ -535,7 +535,7 @@ fn the_flathub_desktop_entry_matches_the_packaged_one() {
     let app_id = toml_string(&cargo, "identifier").expect("packager identifier");
     assert_eq!(
         field(&desktop, "Icon="),
-        Some(app_id.clone()),
+        Some(app_id),
         "inside Flatpak the icon must be named for the app id, not the binary"
     );
     assert_eq!(

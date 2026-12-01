@@ -1,0 +1,9 @@
+{
+  "threshold": 5,
+  "minTokens": 50,
+  "pattern": "**/*.rs",
+  "ignore": ["**/target/**", "**/*_tables.rs", "**/.claude/**"],
+  "reporters": ["console"],
+  "absolute": true,
+  "gitignore": true
+}

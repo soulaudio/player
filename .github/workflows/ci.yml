@@ -215,15 +215,19 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --release bench_pr_queue_op_latency -- --ignored --nocapture
 
-      # Scans de-duplication gate (Resp-D Fix 1): a RELEASE run of the #[ignore]
-      # `bench_scan_grid_dedup`, whose synthetic layer asserts `build_scan_model` collapses a
+      # Scans de-duplication gate (Resp-D Fix 1; migrated to perf/scans.rs): a RELEASE run of the
+      # #[ignore] `bench_pr_scans_dedup`, whose synthetic layer asserts `build_scan_model` collapses a
       # purely-duplicate "multi-disc" album (byte-identical `Disc 1 - ` copies) to its single-disc
-      # unique set, so a regression that stopped de-duplicating scans fails here. Release-only +
-      # deterministic (the synthetic layer needs no real library; the real-library layer self-skips
+      # unique set, AND that a genuinely distinct scan sharing an existing scan's (size, dims) but a
+      # different basename is never collapsed with it, so a regression that stopped de-duplicating
+      # scans (or started over-collapsing distinct ones) fails here. Both asserts are UNCONDITIONAL
+      # (structural, not timing), so this also passes in a debug build; release-only here only because
+      # the rest of the job's `--release` pass is where it is cheapest to run. Deterministic (the
+      # synthetic layer needs no real library; the real-library layer self-skips as `bench_real_scans_grid`
       # when SOUL_MEDIA_BENCH_LIB is absent and only prints before/after counts and fill wall-clock).
       - name: Scans dedup gate (release)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_scan_grid_dedup -- --ignored --nocapture
+        run: xvfb-run -a cargo test --release bench_pr_scans_dedup -- --ignored --nocapture
 
       # Decoder performance gate (decoder-perf Resp-F): a RELEASE run of the #[ignore]
       # `bench_decoder_perf`, whose synthetic layer asserts the rayon-parallel viewer JXL decoder is

@@ -43,6 +43,11 @@ pub(crate) mod nav;
 // (`bench_nightly_*`).
 pub(crate) mod queue;
 
+// Scans-gallery scale benches (migrated out of `media_bench.rs`): the content-dedup
+// + grid-virtualization PR-tier gates (`bench_pr_*`), the bigger-scan nightly coverage
+// (`bench_nightly_*`), and the real-library layer (`bench_real_*`, self-skips).
+pub(crate) mod scans;
+
 /// Formats one `PERF` line: the hard line-format contract later CI parsing
 /// depends on. Kept as a pure function (no I/O) so it is unit-testable
 /// without capturing stdout; [`perf!`] only adds the `println!` around it.

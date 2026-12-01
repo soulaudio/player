@@ -22,6 +22,16 @@ use crate::views::track_row::detail_is_mobile;
 const COVER_DESKTOP: f32 = 460.0;
 const COVER_MOBILE: f32 = 300.0;
 
+/// Generous padding around the whole page so the cover and queue breathe (this
+/// is a focused destination, not a dense list), and the max width the
+/// side-by-side group centres within: past it the group gains side margins
+/// instead of stretching the cover to one edge and the queue to the other.
+const PAGE_PAD: f32 = 48.0;
+/// The queue column caps here so the side-by-side pair stays a centred group on a
+/// wide pane instead of the queue stretching all the way to the right edge; the
+/// leftover width becomes side margins via `justify_center`.
+const QUEUE_MAX: f32 = 420.0;
+
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue.
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
@@ -32,23 +42,28 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let hero = cover_hero(s, p, scale, mobile);
     let queue = queue_panel(s, p, scale);
     if mobile {
+        // Stacked: the cover centred over the queue, generous padding around.
         col()
             .key("now-playing-page")
             .grow(1.0)
             .min_h(0.0)
-            .padding(space::PANE)
+            .padding(PAGE_PAD)
             .gap(space::SECTION)
-            .child(hero)
-            .child(queue)
+            .child(row().key("np-hero-row").justify_center().child(hero))
+            .child(queue.grow(1.0))
     } else {
+        // Side by side, centred as one group: the cover keeps its size, the queue
+        // grows only to QUEUE_MAX, and `justify_center` splits the leftover pane
+        // width into side margins so the pair sits in the middle with room around.
         row()
             .key("now-playing-page")
             .grow(1.0)
             .min_h(0.0)
-            .padding(space::PANE)
+            .padding(PAGE_PAD)
             .gap(space::SECTION)
+            .justify_center()
             .child(hero)
-            .child(queue)
+            .child(queue.grow(1.0).max_w(QUEUE_MAX).min_w(0.0))
     }
 }
 
@@ -83,12 +98,19 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, mobile: bool) -> El {
         );
     }
 
-    col()
+    let hero = col()
         .key("np-hero")
         .w(side)
         .gap(space::LG)
         .child(cover(s, id, side, radius::XL, p, scale))
-        .child(info)
+        .child(info);
+    if mobile {
+        hero
+    } else {
+        // Beside the full-height queue, centre the cover + text vertically so the
+        // column sits balanced rather than pinned to the top with dead space below.
+        hero.justify_center()
+    }
 }
 
 /// The live play queue: the shared `queue_section` (`up_next` + `context_ids`),
@@ -99,10 +121,10 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, mobile: bool) -> El {
 /// section's own root key is "queue") and the grow/min sizing that lets the
 /// virtualized list fill the column.
 fn queue_panel(s: &State, p: &Palette, scale: f32) -> El {
+    // No grow / width here: the caller sizes it per layout (a capped, growing
+    // column beside the cover on desktop; a full-width block when stacked).
     col()
         .key("np-queue")
-        .grow(1.0)
-        .min_w(0.0)
         .min_h(0.0)
         .child(crate::views::queue::queue_section(s, p, scale))
 }

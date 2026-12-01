@@ -120,13 +120,15 @@ fn bench_pr_queue_op_latency() {
         crate::perf!("queue", &steady_name, ms = steady_ms);
         crate::perf!("queue", &steady_name, rebuilds = steady_builds as f64);
         gate(label, "steady-tick", steady_ms);
-        if !cfg!(debug_assertions) {
-            assert_eq!(
-                steady_builds, 0,
-                "[queue {label}] a steady tick rebuilt {steady_builds} rows: the rail's memo \
-                 must hold over an unchanged queue"
-            );
-        }
+        // STRUCTURAL (unconditional): a rebuild-count equality is a runner-independent
+        // structural fact, not a timing figure (confirmed: `rebuilds=0` holds in a DEBUG build
+        // too, at all three layers here, not just release), so per the suite's assert-guard
+        // doctrine it is asserted in both debug and release, unlike `gate`'s 16 ms budget above.
+        assert_eq!(
+            steady_builds, 0,
+            "[queue {label}] a steady tick rebuilt {steady_builds} rows: the rail's memo \
+             must hold over an unchanged queue"
+        );
 
         // Each op mutates the queue; time the frame that repaints after it.
         let album: Vec<u32> = ids.iter().copied().take(12).collect();
@@ -277,13 +279,18 @@ fn bench_pr_queue_steady_tick_memo() {
 ///
 /// 1. A STEADY tick over the unchanged 10k/10k queue rebuilds ZERO rows (the memo-holds claim,
 ///    now proven at scale, not just at a modest queue). Asserted UNCONDITIONALLY.
-/// 2. A single queue op (`up_next.push`, the simplest mutation) rebuilds a MEASURED, BOUNDED
-///    row count -- the window the virtualized rail actually mounts, never anything close to
-///    O(10,000). The bound below is the OBSERVED count at this scale (see the module's
-///    perf-run report for the measured number), not a guessed constant; it is asserted
-///    UNCONDITIONALLY too (it is a row count, not a timing figure). Per-op WALL-CLOCK is only
-///    PRINTED via `perf!`, never asserted here (only the migrated `bench_pr_queue_op_latency`
-///    keeps the sanctioned 16 ms budget assert).
+/// 2. A single queue op (`up_next.insert(0, v)`, inserting the new SOONEST-to-play manual row)
+///    rebuilds a MEASURED, BOUNDED row count -- the window the virtualized rail actually
+///    mounts, never anything close to O(10,000). `insert(0, ..)` (not `push`, which appends at
+///    the FURTHEST-future end of the manual band -- outside the bottom-anchored
+///    (`stick_bottom`) default viewport, see `views/queue.rs:130-144` + `:604`) shifts every
+///    EXISTING manual row's backend index by one, so every row the viewport actually has
+///    mounted (keyed `queue-manual-{i}`) gets a new key and must rebuild: this genuinely
+///    exercises the window instead of landing outside it. The bound below is the OBSERVED count
+///    at this scale (see the module's perf-run report for the measured number), not a guessed
+///    constant; it is asserted UNCONDITIONALLY too (it is a row count, not a timing figure).
+///    Per-op WALL-CLOCK is only PRINTED via `perf!`, never asserted here (only the migrated
+///    `bench_pr_queue_op_latency` keeps the sanctioned 16 ms budget assert).
 ///
 /// `#[ignore]` (slow: builds a 10k/10k queue); run with:
 ///   `cargo test -p soul-player-rune --release --bin soul-player bench_nightly_queue_load -- --ignored --nocapture`.
@@ -313,13 +320,16 @@ fn bench_nightly_queue_load() {
          memo must hold at scale too, not just for a modest queue"
     );
 
-    // 2. One op's rebuild count stays O(window), not O(N). `up_next.push` appends one manual
-    // row (the simplest mutation): the backend indices/keys of every EXISTING row are
-    // unchanged, so only the window actually mounting the new row (if any) should rebuild.
+    // 2. One op's rebuild count stays O(window), not O(N). `up_next.insert(0, v)` inserts the
+    // new SOONEST-to-play manual row (NOT `up_next.push`, which appends at the furthest-future
+    // end -- the TOP of the manual band, outside the bottom-anchored default viewport, so it
+    // would never touch anything built and the gate could never fail). Inserting at the FRONT
+    // shifts every OTHER manual row's backend index by one, so every row the viewport currently
+    // has mounted (keyed `queue-manual-{i}`) gets a new key -- a cache miss -- and rebuilds.
     reset_row_builds();
     rt.update(|s: &mut State, _tx: &mut Tx| {
         let v = s.up_next.first().copied().unwrap_or(0);
-        s.up_next.push(v);
+        s.up_next.insert(0, v);
     });
     let t = Instant::now();
     rt.frame(2.0);
@@ -332,17 +342,20 @@ fn bench_nightly_queue_load() {
         rebuilds = op_rebuilds as f64,
         n = N as u64
     );
-    // MEASURED bound, not a guessed constant: at N=10_000/10_000, `up_next.push` appends the
-    // new manual row right after the 150-row (CONTEXT_CAP) context window the viewport is
-    // scrolled to by default, so the pushed row never enters the built viewport at all --
-    // observed op_rebuilds is exactly 0 on this harness. 16 is used as the asserted bound
-    // (rather than hard-coding the exact observed 0) so a little viewport/overscan variance
-    // does not flake this, while still firmly separating "touches the window" from anything
-    // resembling O(N=10_000) (a regression that lost virtualization would rebuild thousands).
+    // MEASURED bound, not a guessed constant: at N=10_000/10_000, inserting at the front of the
+    // manual band observed 31 rebuilt rows on this harness (the mounted window's worth of
+    // visible manual rows, every one of which got a new `queue-manual-{i}` key -- a genuine,
+    // NON-ZERO exercise of the window, unlike the vacuous `push` this replaced). 60 is used as
+    // the asserted bound (roughly double the observed 31, mirroring how `add_album_builds`
+    // uses a margin over its own observed 23 -> 40 in `bench_pr_queue_op_latency`), so a little
+    // viewport/overscan variance does not flake this, while still firmly separating "touches
+    // the window" (tens of rows) from anything resembling O(N=10_000) (a regression that lost
+    // virtualization would rebuild thousands).
     assert!(
-        op_rebuilds <= 16,
-        "[queue load] a single queue op at N={N} rebuilt {op_rebuilds} rows: expected O(window) \
-         (<=16; observed 0 on this harness), not O(N) -- did the virtualized rail's memo \
-         degrade to scanning the whole queue?"
+        op_rebuilds > 0 && op_rebuilds <= 60,
+        "[queue load] a single queue op at N={N} rebuilt {op_rebuilds} rows: expected a \
+         NON-ZERO, O(window) count (observed 31 on this harness; bound <=60), not O(N) -- \
+         either the op landed outside the mounted window again (0 proves nothing) or the \
+         virtualized rail's memo degraded to scanning the whole queue"
     );
 }

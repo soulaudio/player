@@ -38,6 +38,11 @@ pub(crate) mod generators;
 // PR-tier gates (`bench_pr_*`) and the nightly 1M-track reports (`bench_nightly_*`).
 pub(crate) mod nav;
 
+// Sidebar queue-rail scale benches (migrated out of `main.rs`): the op-latency /
+// memo-holds PR-tier gates (`bench_pr_*`) and the 10k-scale nightly load report
+// (`bench_nightly_*`).
+pub(crate) mod queue;
+
 /// Formats one `PERF` line: the hard line-format contract later CI parsing
 /// depends on. Kept as a pure function (no I/O) so it is unit-testable
 /// without capturing stdout; [`perf!`] only adds the `println!` around it.

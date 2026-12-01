@@ -205,7 +205,7 @@ jobs:
         run: xvfb-run -a cargo test --release bench_pr_nav_first_paint -- --ignored --nocapture
 
       # Queue-instant latency gate (responsiveness-audit F-Q1): a RELEASE run of the #[ignore]
-      # `bench_queue_op_latency`, whose budget assert FAILS if a queue op (add-album / add-track /
+      # `bench_pr_queue_op_latency`, whose budget assert FAILS if a queue op (add-album / add-track /
       # play-next / reorder / remove / clear) or a steady playback tick over a populated queue no
       # longer repaints within one 16 ms frame, i.e. if the sidebar rail stops windowing +
       # memoizing its rows and goes back to rebuilding ~150 context rows every frame. It also
@@ -213,7 +213,7 @@ jobs:
       # like the nav bench; the real-library layer self-skips when SOUL_MEDIA_BENCH_LIB is absent.
       - name: Queue op latency budget (release)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_queue_op_latency -- --ignored --nocapture
+        run: xvfb-run -a cargo test --release bench_pr_queue_op_latency -- --ignored --nocapture
 
       # Scans de-duplication gate (Resp-D Fix 1): a RELEASE run of the #[ignore]
       # `bench_scan_grid_dedup`, whose synthetic layer asserts `build_scan_model` collapses a

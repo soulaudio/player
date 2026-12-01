@@ -92,17 +92,17 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, mobile: bool) -> El {
 }
 
 /// The live play queue: the shared `queue_section` (`up_next` + `context_ids`),
-/// the exact same queue the sidebar rail shows, so the now-playing track
-/// highlights and scrolling stays consistent. No header of its own: the section
+/// the same queue the sidebar rail shows on other routes (the rail hides itself
+/// here, so only this instance renders). No header of its own: the section
 /// already labels its bands ("Up Next" / "Next in queue"), so an outer title
 /// would just repeat "Up Next". The `np-queue` wrapper carries a unique key (the
-/// section's own root key, "queue", also renders in the sidebar) and the
-/// grow/min sizing that lets the virtualized list fill the column.
+/// section's own root key is "queue") and the grow/min sizing that lets the
+/// virtualized list fill the column.
 fn queue_panel(s: &State, p: &Palette, scale: f32) -> El {
     col()
         .key("np-queue")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .child(crate::views::queue::queue_section(s, p, scale, "np-"))
+        .child(crate::views::queue::queue_section(s, p, scale))
 }

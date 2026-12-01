@@ -181,7 +181,6 @@ fn build_row(
     scale: f32,
     media_gen: u64,
     theme: (u32, u32, u32),
-    scope: &'static str,
 ) -> El {
     match row {
         Row::ContextHeader => {
@@ -192,7 +191,7 @@ fn build_row(
             let (id, k) = (*id, *k);
             let pal = *p;
             memo(
-                format!("{scope}queue-context-{k}"),
+                format!("queue-context-{k}"),
                 (id, theme, media_gen, scale.to_bits()),
                 move || {
                     note_row_build();
@@ -215,7 +214,7 @@ fn build_row(
             let (i, id, k, dragged) = (*i, *id, *k, *dragged);
             let pal = *p;
             memo(
-                format!("{scope}queue-manual-{i}"),
+                format!("queue-manual-{i}"),
                 (id, dragged, theme, media_gen, scale.to_bits()),
                 move || {
                     note_row_build();
@@ -542,11 +541,11 @@ fn empty_state(p: &Palette) -> El {
 /// The sidebar queue: the manual "Next in queue" band over the "Next from
 /// <context>" band, both projected from the player, in a scroll viewport between
 /// the nav and the now-playing panel. Empty when nothing is queued or upcoming.
-/// `scope` prefixes this instance's row `memo` ids so two queue sections can
-/// render in the same frame without colliding in the global memo registry: the
-/// sidebar rail passes `""` (the original ids) and the Now Playing page passes
-/// `"np-"`. Element keys are already path-scoped, so only the memo ids need it.
-pub fn queue_section(s: &State, p: &Palette, scale: f32, scope: &'static str) -> El {
+/// Rendered in exactly one place at a time: the sidebar rail on every route
+/// except Now Playing, and the Now Playing page on that route (the sidebar hides
+/// its rail there). Keeping it single-instance avoids colliding row `memo` ids in
+/// rune's global memo registry.
+pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     if s.up_next.is_empty() && s.context_ids.is_empty() {
         return col()
             .key("queue")
@@ -586,7 +585,7 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, scope: &'static str) ->
             QUEUE_ROW_EST_H,
             move |_s: &State, i: usize| row_key(&key_model[i]),
             move |st: &State, i: usize| {
-                build_row(st, &build_model_rc[i], &pal, scale, media_gen, theme, scope)
+                build_row(st, &build_model_rc[i], &pal, scale, media_gen, theme)
             },
         )
         .virtual_rows_version((

@@ -937,6 +937,14 @@ pub(crate) fn scene_queue(s: &mut State) {
     }
 }
 
+/// The full-page Now Playing route with a live track and queue (seeded by
+/// `scene_queue`), so `--snap --scene now-playing` and the a11y sweep capture
+/// the large-cover-plus-queue layout.
+pub(crate) fn scene_now_playing(s: &mut State) {
+    scene_queue(s);
+    s.route = Route::NowPlaying;
+}
+
 /// Now-playing with a signal path (DSD64 decoded to 44.1 kHz, resampled to a
 /// 48 kHz device, ReplayGain on) so `--snap` can capture the collapsed
 /// signal-path line under the artist.

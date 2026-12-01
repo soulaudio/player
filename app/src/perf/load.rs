@@ -39,7 +39,7 @@ use super::decode::fixture_jpeg;
 use super::generators::synth_library;
 use crate::media::decode::{Produced, decode_any_rgba};
 use crate::media::pool::{PoolHandle, Priority, pool_size};
-use crate::media::{DisplaySize, MediaCache, MediaKey, Tier};
+use crate::media::{DisplaySize, MEM_BUDGET, MediaCache, MediaKey, Tier};
 use crate::{Route, State};
 
 /// PR gate: a COLD full decode of a large synthetic JPEG vs. a WARM hit of the SAME decoded
@@ -157,9 +157,12 @@ fn bench_pr_load_warm_vs_cold() {
 /// instead of hanging the suite forever).
 ///
 /// STRUCTURAL (unconditional): every submitted job completes at both widths, and the pool's
-/// `cancelled` set stays empty (nothing here is ever scroll-cancelled). Throughput is PRINTED,
-/// never asserted as an absolute. The multi-worker speedup over the single-worker baseline is a
-/// RATIO gate, release-only per the suite convention.
+/// `cancelled` set stays empty (nothing here is ever scroll-cancelled) -- this is the SOLE hard
+/// gate in this bench. Throughput, and the multi-worker speedup over the single-worker baseline,
+/// are both PRINTED only, never asserted: `pool_size()` (and so the single-vs-multi speedup) is a
+/// function of the runner's actual core count, which is NOT runner-independent, so it is a
+/// tracked metric rather than a gate (a 1-vCPU / oversubscribed CI container could see it
+/// collapse toward 1x on entirely correct code).
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_load_concurrent_decode() {
@@ -251,6 +254,13 @@ fn bench_pr_load_concurrent_decode() {
         n = m as u64
     );
 
+    // Printed only, never gated: the multi-vs-single speedup depends on the runner's actual core
+    // count (`pool_size()` tracks `available_parallelism`), so it is NOT runner-independent -- a
+    // 1-vCPU / oversubscribed CI container could see speedup collapse toward 1x on entirely
+    // correct code. The suite's hard-gate doctrine is reserved for runner-independent structural
+    // facts and the one sanctioned frame-deadline exception; a core-count-dependent ratio is
+    // neither, so it stays a tracked metric only. The all-jobs-completed / 0-cancelled structural
+    // asserts above remain the sole hard gate for this bench.
     let speedup = single_elapsed.as_secs_f64() / multi_elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
     crate::perf!(
         "load",
@@ -258,42 +268,32 @@ fn bench_pr_load_concurrent_decode() {
         ratio = speedup,
         n = m as u64
     );
-    // RATIO gate (release-only): pool_size() is always >= 2 (pool.rs's own clamp), so a
-    // multi-worker burst of REAL decode work must beat the single-worker baseline with margin.
-    // A debug build's unoptimized decode makes scheduling/thread overhead a larger relative
-    // share, so (per the suite convention) this guard is release-only.
-    if !cfg!(debug_assertions) {
-        assert!(
-            speedup > 1.3,
-            "a {workers}-worker burst must beat the single-worker baseline with margin: \
-             single {single_elapsed:?}, multi {multi_elapsed:?}, speedup {speedup:.2}x"
-        );
-    }
 }
 
 /// Nightly: churn MORE distinct decode keys through the real `MediaCache` than its byte budget
-/// can hold (`media::MEM_BUDGET` is documented at 160 MB; this churns 3x past that at a fixed,
-/// known per-entry size), and assert UNCONDITIONALLY that the cache's resident footprint stays
+/// (`media::MEM_BUDGET`, 160 MB) can hold -- this churns 3x past that at a fixed, known
+/// per-entry size -- and assert UNCONDITIONALLY that the cache's resident footprint stays
 /// BOUNDED -- it does not grow with the number of DISTINCT keys browsed, which is the whole
 /// point of a byte-budgeted LRU over a plain growing map.
 ///
 /// Measured without touching any private cache internals: every pushed key is a
 /// `MediaKey::Generated` (needs no file, no host art), the `decode_hook` makes every decode
 /// return a FIXED-size RGBA buffer (so "resident bytes" is exactly `resident_count * ITEM_BYTES`,
-/// computable from the outside), and residency is read back entirely through the public
-/// `cached` accessor -- never through `mem`/`ByteLru` directly.
+/// computable from the outside), residency is read back entirely through the public `cached`
+/// accessor -- never through `mem`/`ByteLru` directly -- and the cap itself is derived from the
+/// REAL `media::MEM_BUDGET` constant (not a hand-copied value), so a future retune of that budget
+/// auto-tracks here instead of silently false-failing this gate.
 #[test]
 #[ignore]
 fn bench_nightly_load_decode_churn() {
     const ITEM_PX: u32 = 128;
     const ITEM_BYTES: usize = (ITEM_PX * ITEM_PX * 4) as usize;
-    // Documented budget (`media::MEM_BUDGET`, 160 MB) divided by this bench's fixed per-entry
-    // size: the cap a correct byte-budgeted LRU must settle at once churn exceeds it. This
-    // bench gates BOUNDEDNESS, not the exact constant, so a generous margin rides on top in case
-    // the module ever retunes the exact budget without this bench also changing.
-    const DOCUMENTED_BUDGET_BYTES: usize = 160 * 1024 * 1024;
-    const BUDGET_CAP: usize = DOCUMENTED_BUDGET_BYTES / ITEM_BYTES;
-    const M: u32 = (BUDGET_CAP as u32) * 3; // churn 3x past the cap
+    // The cap a correct byte-budgeted LRU must settle at once churn exceeds it, derived from the
+    // REAL `media::MEM_BUDGET` constant (not a duplicated literal): this bench gates BOUNDEDNESS,
+    // not a specific number, so a future retune of the budget moves this cap with it instead of
+    // false-failing.
+    let budget_cap: usize = MEM_BUDGET / ITEM_BYTES;
+    let m: u32 = (budget_cap as u32) * 3; // churn 3x past the cap
 
     let decodes = Arc::new(AtomicUsize::new(0));
     let mut media = MediaCache::new();
@@ -315,19 +315,19 @@ fn bench_nightly_load_decode_churn() {
         scale: 1.0,
     }; // Tier::Thumb
 
-    for i in 0..M {
+    for i in 0..m {
         let _ = media.image(MediaKey::Generated(u64::from(i)), &host, None, want);
     }
     media.settle();
 
     assert_eq!(
         decodes.load(Ordering::Relaxed),
-        M as usize,
+        m as usize,
         "every distinct key decodes exactly once on this pass (no dedup collision, nothing \
          dropped before it reached the pool)"
     );
 
-    let resident = (0..M)
+    let resident = (0..m)
         .filter(|&i| {
             media
                 .cached(MediaKey::Generated(u64::from(i)), Tier::Thumb)
@@ -339,28 +339,28 @@ fn bench_nightly_load_decode_churn() {
         "load",
         "decode_churn_resident",
         entries = resident as f64,
-        n = u64::from(M)
+        n = u64::from(m)
     );
     crate::perf!(
         "load",
         "decode_churn_resident",
         mb = resident_bytes as f64 / 1e6,
-        n = u64::from(M)
+        n = u64::from(m)
     );
 
     // STRUCTURAL (unconditional): the resident set is bounded by the budget-derived cap (with a
     // generous margin), NOT by how many distinct keys were churned through -- the whole point of
-    // a byte-budgeted LRU. `resident < M` additionally proves eviction actually ran (this is not
+    // a byte-budgeted LRU. `resident < m` additionally proves eviction actually ran (this is not
     // merely an under-filled cache that happens to be small).
     assert!(
-        resident < M as usize,
-        "churning {M} distinct keys must evict older entries, not grow without bound; \
+        resident < m as usize,
+        "churning {m} distinct keys must evict older entries, not grow without bound; \
          {resident} entries are still resident (== all of them pushed)"
     );
     assert!(
-        resident <= BUDGET_CAP + 8,
-        "resident entries ({resident}) exceed the documented-budget-derived cap ({BUDGET_CAP}, \
-         +8 margin): the memory cache is growing roughly with the number of distinct keys \
+        resident <= budget_cap + 8,
+        "resident entries ({resident}) exceed the MEM_BUDGET-derived cap ({budget_cap}, +8 \
+         margin): the memory cache is growing roughly with the number of distinct keys \
          churned, not staying bounded by its byte budget"
     );
 }

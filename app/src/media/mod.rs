@@ -30,8 +30,10 @@ use key::{disk_stamp, mix_stamp, size_bucket, target_px, tier_for};
 use pool::{PoolHandle, Priority, pool_size};
 
 /// Memory budget for decoded textures (bytes). 160 MB generously covers a scroll window of
-/// downscaled thumbs plus a few viewer-size pages.
-const MEM_BUDGET: usize = 160 * 1024 * 1024;
+/// downscaled thumbs plus a few viewer-size pages. `pub(crate)` so the perf suite's churn bench
+/// (`perf::load::bench_nightly_load_decode_churn`) can derive its budget-cap assertion from the
+/// real constant instead of duplicating its value by hand.
+pub(crate) const MEM_BUDGET: usize = 160 * 1024 * 1024;
 const FAILED_CAP: usize = 2048;
 /// Decoded ThumbHash placeholder textures, one per source key. Tiny (~32px), so a generous
 /// count bound is cheap; separate from `mem` so a placeholder outlives the thumb's eviction.

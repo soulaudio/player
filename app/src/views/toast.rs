@@ -270,7 +270,7 @@ mod tests {
         s.update.status = UpdateStatus::Downloading(found.clone());
         assert!(!ids(&s).contains(&ToastId::Update));
         // Ready -> toast again.
-        s.update.status = UpdateStatus::Ready(found.clone());
+        s.update.status = UpdateStatus::Ready(found);
         assert!(ids(&s).contains(&ToastId::Update));
         // Dismissing this version suppresses it...
         dismiss(&mut s, ToastId::Update);

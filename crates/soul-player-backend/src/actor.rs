@@ -153,7 +153,7 @@ impl AudioPlayer {
                     cmd_rx,
                     loader_lib,
                     on_event,
-                )
+                );
             })
             .expect("spawn pump thread");
 
@@ -786,9 +786,7 @@ fn resolve_rg_info(
     if mode == ReplayGainMode::Off {
         return tags;
     }
-    let tagged = tags
-        .map(|i| i.track_gain_db.is_some() || i.album_gain_db.is_some())
-        .unwrap_or(false);
+    let tagged = tags.is_some_and(|i| i.track_gain_db.is_some() || i.album_gain_db.is_some());
     if tagged {
         return tags;
     }

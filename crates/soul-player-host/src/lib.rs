@@ -1189,6 +1189,7 @@ impl PlayerHandle {
     /// `config::FileScanState`, the server's own, or a test double) in place of the
     /// default no-op. Set it once, at startup, before the first scan, so every
     /// rescan persists identity before publishing its bake.
+    #[must_use]
     pub fn with_persister(self, persister: Arc<dyn ScanStatePersister>) -> Self {
         *self.inner.persister.lock().expect("persister mutex") = persister;
         self
@@ -1502,8 +1503,7 @@ impl PlayerHandle {
                     counts
                         .iter()
                         .find(|(r, _)| *r == f.path)
-                        .map(|(_, n)| *n)
-                        .unwrap_or(0)
+                        .map_or(0, |(_, n)| *n)
                 } else {
                     0
                 };
@@ -1832,8 +1832,7 @@ impl PlayerHandle {
                 let enabled = prev
                     .iter()
                     .find(|f| same_root(&f.path, r))
-                    .map(|f| f.enabled)
-                    .unwrap_or(true);
+                    .is_none_or(|f| f.enabled);
                 set.push(FolderConfig {
                     path: r.clone(),
                     enabled,
@@ -1975,16 +1974,13 @@ impl PlayerHandle {
                 // `remote:{url}#i` by `RemoteLibrary::build`, sum every
                 // source whose root falls in that server's namespace.
                 let prefix = format!("remote:{}#", server.url);
-                let track_count = source_counts
-                    .as_ref()
-                    .map(|counts| {
-                        counts
-                            .iter()
-                            .filter(|(root, _)| root.to_string_lossy().starts_with(&prefix))
-                            .map(|(_, n)| *n)
-                            .sum()
-                    })
-                    .unwrap_or(0);
+                let track_count = source_counts.as_ref().map_or(0, |counts| {
+                    counts
+                        .iter()
+                        .filter(|(root, _)| root.to_string_lossy().starts_with(&prefix))
+                        .map(|(_, n)| *n)
+                        .sum()
+                });
                 let health = health_cache
                     .get(&server.url)
                     .cloned()
@@ -2035,6 +2031,10 @@ impl PlayerHandle {
         // `remote_statuses()` on the UI thread never wait on a probe. (Bounded fan-out:
         // at most MAX_SOURCES remotes.)
         let probed: Vec<(String, RemoteHealth)> = std::thread::scope(|scope| {
+            // The collect is load-bearing: it spawns ALL probe threads before any
+            // join below, so the health probes run in parallel. A lazy iterator
+            // would interleave spawn and join and serialize them.
+            #[allow(clippy::needless_collect)]
             let handles: Vec<_> = servers
                 .iter()
                 .map(|server| {
@@ -2589,7 +2589,7 @@ impl PlayerHandle {
     /// Raw cover art for a track id (bytes + mime), or `None`.
     pub fn art(&self, id: u32) -> Option<Cover> {
         let lib = self.inner.library.lock().expect("library mutex").clone()?;
-        let path = lib.path_of(id)?.to_owned();
+        let path = lib.path_of(id)?;
         cover_bytes(&path)
     }
 
@@ -4342,7 +4342,7 @@ mod tests {
         let loc = h.locator_of(id).expect("locator for a scanned track");
         match &loc {
             TrackLocator::Local { path } => {
-                assert!(path.ends_with("a.wav") || path.ends_with("b.wav"))
+                assert!(path.ends_with("a.wav") || path.ends_with("b.wav"));
             }
             TrackLocator::Remote { .. } => panic!("a local scan must yield a Local locator"),
         }
@@ -4901,7 +4901,7 @@ mod tests {
             h.views().is_empty(),
             "configure_sources does NOT scan, the library stays empty until rescan"
         );
-        assert_eq!(h.watched_folders(), vec![aroot.clone()]);
+        assert_eq!(h.watched_folders(), vec![aroot]);
 
         // The deferred (off-thread) scan then folds in the real tracks + counts.
         let up = h.rescan_sources().expect("rescan");
@@ -4917,7 +4917,7 @@ mod tests {
         let h = PlayerHandle::offline();
         // Duplicate path (second disabled) must not create a second entry; first wins.
         h.configure_sources(&[(aroot.clone(), true), (aroot.clone(), false)]);
-        assert_eq!(h.watched_folders(), vec![aroot.clone()]);
+        assert_eq!(h.watched_folders(), vec![aroot]);
         let srcs = h.sources();
         assert_eq!(srcs.len(), 1);
         assert!(srcs[0].enabled, "first occurrence wins the enabled flag");
@@ -4955,7 +4955,7 @@ mod tests {
         use super::affected_roots;
         let r1 = PathBuf::from("/music/rock");
         let r2 = PathBuf::from("/music/jazz");
-        let roots = vec![r1.clone(), r2.clone()];
+        let roots = vec![r1.clone(), r2];
         // A change under rock affects only rock.
         assert_eq!(
             affected_roots(&[PathBuf::from("/music/rock/album/x.flac")], &roots),
@@ -5029,7 +5029,7 @@ mod tests {
         );
         // Per-source counts match a full rescan of the same trees.
         let full = PlayerHandle::offline();
-        let up_full = full.set_folders(&[aroot.clone(), broot.clone()]).unwrap();
+        let up_full = full.set_folders(&[aroot, broot]).unwrap();
         assert_eq!(
             scoped.views.len(),
             up_full.views.len(),
@@ -5303,8 +5303,7 @@ mod tests {
         sources
             .iter()
             .find(|s| s.path == *root)
-            .map(|s| s.track_count)
-            .unwrap_or(0)
+            .map_or(0, |s| s.track_count)
     }
 
     /// A cross-root rename (a file dragged from root A into root B) reaches the
@@ -5457,7 +5456,7 @@ mod tests {
         });
         assert_eq!(
             moved,
-            vec![(aroot.clone(), 1)],
+            vec![(aroot, 1)],
             "the move is reported via matching, not via the (absent) hint"
         );
         assert!(missing.is_empty(), "no file was lost: {missing:?}");
@@ -5856,7 +5855,7 @@ mod tests {
         }
 
         // A synchronous cold scan: progress fires on this thread during the call.
-        h.set_sources(&[(root.clone(), true)]).unwrap();
+        h.set_sources(&[(root, true)]).unwrap();
         assert_eq!(h.views().len(), 3, "three tracks scanned");
 
         let ticks = ticks.lock().expect("ticks mutex");
@@ -6134,10 +6133,7 @@ mod tests {
         let second = ids[1];
         // Start at index 1 → play the source-b track: the actor's loader must
         // resolve its compound id back to source b's root and decode the file.
-        h.send(Command::PlayContext {
-            ids: ids.clone(),
-            start: 1,
-        });
+        h.send(Command::PlayContext { ids, start: 1 });
 
         let deadline = Duration::from_secs(5);
         let mut saw = false;
@@ -6724,8 +6720,7 @@ mod tests {
         use std::time::{Instant, SystemTime};
 
         let lib_dir = std::env::var_os("SOUL_PLAYER_FOLDER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+            .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
         if !lib_dir.is_dir() {
             eprintln!(
                 "SKIP real_library_v9_cold_then_warm: {} is absent \

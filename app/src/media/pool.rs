@@ -32,17 +32,23 @@ impl Queue {
 
 /// Bounded priority decode pool: Visible (grid/now-playing tiles) ahead of Idle (background
 /// upkeep, e.g. the startup disk-cache prune), with cancellation of scrolled-away work. Size =
-/// clamp(available_parallelism - 1, 2..=6), leaving a core for UI + audio (rune runs its own
-/// pool for its built-in formats).
+/// clamp(available_parallelism - 2, 2..=12), leaving several cores for UI + audio (rune runs its
+/// own pool for its built-in formats).
 pub(crate) struct PoolHandle {
     shared: Arc<(Mutex<Queue>, Condvar)>,
 }
 
+/// The pool width: one decode worker per core, less a couple reserved for the UI + audio threads,
+/// capped at 12. The pool provides GRID throughput (many different scans decoding at once = the
+/// cold grid fill): a single lone image is unchanged by this (see the viewer-tier rayon runner in
+/// `decode::decode_jxl_rgba_parallel`). The flat ceiling of 6 used here previously wasted ~10 cores
+/// on a 16-core box during a grid fill; growing it to 12 roughly doubles grid throughput there
+/// while still leaving >=4 cores free. Small boxes are ~unchanged (a 4-core box: 2, an 8-core: 6),
+/// and `saturating_sub(2)` keeps a conservative audio/UI headroom on small/old hardware. The cap
+/// of 12 also bounds transient decode memory (~44 MB per 4072x2716 RGBA frame in flight).
 pub(crate) fn pool_size() -> usize {
-    let n = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
-    n.saturating_sub(1).clamp(2, 6)
+    let n = std::thread::available_parallelism().map_or(4, |p| p.get());
+    n.saturating_sub(2).clamp(2, 12)
 }
 
 impl PoolHandle {
@@ -141,7 +147,35 @@ mod tests {
 
     #[test]
     fn pool_size_is_clamped() {
-        assert!((2..=6).contains(&pool_size()));
+        assert!((2..=12).contains(&pool_size()));
+    }
+
+    /// The pool-size formula: `clamp(available_parallelism - 2, 2..=12)`. Pinned on representative
+    /// core counts so the "grow the ceiling with the machine, keep small boxes conservative"
+    /// intent (decoder-perf Win 1) cannot silently regress. Small boxes (2-8 cores) stay at or
+    /// below the old flat ceiling of 6; big boxes grow to the new ceiling of 12 (leaving >=4 cores
+    /// for audio/UI), instead of wasting them on the old hard cap of 6.
+    #[test]
+    fn pool_size_formula_grows_the_ceiling_with_the_machine() {
+        let sized = |n: usize| n.saturating_sub(2).clamp(2, 12);
+        assert_eq!(sized(1), 2, "a 1-core box floors at 2");
+        assert_eq!(sized(2), 2, "a 2-core box floors at 2");
+        assert_eq!(sized(4), 2, "a 4-core box stays conservative for audio/UI");
+        assert_eq!(
+            sized(8),
+            6,
+            "an 8-core box is unchanged from the old ceiling"
+        );
+        assert_eq!(
+            sized(16),
+            12,
+            "a 16-core box doubles to the new ceiling of 12"
+        );
+        assert_eq!(
+            sized(64),
+            12,
+            "a huge box is capped at 12 (memory + diminishing returns)"
+        );
     }
 
     #[test]

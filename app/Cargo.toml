@@ -30,6 +30,22 @@ resolver = "3"
 [lints.rust]
 unsafe_code = "forbid"
 
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+# Curated complexity/smell lints at `warn` (gate's -D warnings promotes them);
+# matches the root workspace + soul-audio-core. cognitive_complexity is ratcheted
+# via app/clippy.toml (the in-sync copy of the root ban config, plus the ratchet);
+# no app function exceeds that threshold today.
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+return_self_not_must_use = "warn"
+
 # Rune's dependency tree is enormous (wgpu + winit + parley + icu + resvg …);
 # with full dev debuginfo the MSVC linker overflows the program-database limit
 # (LNK1140). Drop debuginfo in dev, a GPU UI spike doesn't need line-level
@@ -61,7 +77,15 @@ opt-level = 3
 # so a debug run is representative enough to iterate on (release is still the bench target).
 [profile.dev.package.image]
 opt-level = 3
-[profile.dev.package.jxl-oxide]
+# The JPEG XL decoder + its SIMD kernels: pathological unoptimized, so opt them
+# even in dev (release stays the bench target). `jxl` pulls jxl_simd/jxl_transforms.
+[profile.dev.package.jxl]
+opt-level = 3
+[profile.dev.package.jxl_simd]
+opt-level = 3
+[profile.dev.package.jxl_transforms]
+opt-level = 3
+[profile.dev.package.jpeg-decoder]
 opt-level = 3
 [profile.dev.package.rune]
 opt-level = 3
@@ -99,7 +123,6 @@ sys-locale = "0.3"
 # Auto-update: checks GitHub Releases for a newer signed build and installs it.
 # The updater's own key (independent of OS code-signing) verifies each update.
 cargo-packager-updater = "0.2"
-semver = "1"
 # Structured logging to a rolling per-OS log file. The non-blocking writer moves
 # disk I/O off the calling thread so the audio/GPU hot paths never block on a log
 # write; panics are routed into the same file via a hook.
@@ -126,10 +149,26 @@ raw-window-handle = "0.6"
 # side-image formats through this crate rather than relying on transitive features.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff", "bmp"] }
 # JPEG XL decode for album scan side images, pure-Rust (no C/FFI, keeps the head
-# `#![forbid(unsafe_code)]`-friendly), MIT OR Apache-2.0, from crates.io, so it
-# clears `deny.app.toml`'s licence/source/ban gates with no extra allow entry.
-# `image` has no JXL feature, so this is the only decoder for the format.
-jxl-oxide = "0.12"
+# `#![forbid(unsafe_code)]`-friendly). The official JPEG XL project's decoder
+# (`jxl`, repo libjxl/jxl-rs, the one Chrome/Firefox ship), BSD-3-Clause and
+# `#![deny(unsafe_code)]`, so it clears `deny.app.toml`'s licence/source/ban
+# gates with no extra allow entry. `image` has no JXL feature, so this is the
+# only decoder for the format. Replaced `jxl-oxide 0.12` (a per-scan ~5-6x cold
+# win once fed a real rayon `JxlParallelRunner`; see `media/decode.rs`).
+jxl = "0.8"
+# The rayon-backed `JxlParallelRunner` for `jxl` (the lower-level `process()`
+# loop takes a parallel runner; feeding it rayon is what turns a ~470 ms single-
+# threaded scan decode into ~90-110 ms). Already transitive via the old
+# jxl-oxide/jxl-render graph, so no new supply-chain surface; made direct here.
+# MIT OR Apache-2.0, clears the policy gate.
+rayon = "1"
+# libjpeg-style scaled JPEG decode (1/8,1/4,1/2 IDCT) for the JPEG cover/scan
+# path: `image`'s `zune-jpeg` backend has no reduced-res decode, so a cover
+# decoded for a small tile pays a full-res IDCT. Same org as `image`
+# (image-rs), MIT OR Apache-2.0, clears the policy gate. Used only by
+# `media/decode.rs`'s JPEG-at-scale path; `image` stays the decoder for
+# every other format.
+jpeg-decoder = "0.3"
 # ThumbHash: a ~23-byte perceptual hash computed from a decoded thumbnail, decoded
 # back to a ~32px blurred RGBA placeholder shown instantly under a still-loading
 # image (the blur-up crossfade lands in a later task). Pure Rust, ZERO dependencies,
@@ -154,6 +193,8 @@ alloc-probe = { path = "../crates/alloc-probe" }
 # under the linux-only block below, so the cache round-trip / prune / corrupt-file
 # tests also build and run on the Windows dev host.
 tempfile = "3"
+zune-core = "0.5.4"
+zune-jpegxl = "0.5.3"
 
 # The Linux session E2E test (`tests/linux_session_e2e.rs`) spawns the REAL
 # binary and inspects the MPRIS session it publishes, so it needs a D-Bus

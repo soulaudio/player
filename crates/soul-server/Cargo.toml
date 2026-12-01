@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 
+[package.metadata.cargo-machete]
+# `rand` is declared for feature unification (OsRng via argon2's rand_core), not
+# used in code, so machete cannot see it. See the comment on the dep.
+ignored = ["rand"]
+
 [dependencies]
 anyhow = "1"
 argon2 = "0.5"
@@ -22,6 +27,8 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 jsonwebtoken = "9"
 postcard = { version = "1", features = ["use-std"] }
+# Not used in code directly (machete flags it), but required: it enables the
+# `rand_core` OsRng feature that `argon2::password_hash::rand_core::OsRng` needs.
 rand = "0.8"
 ring = "0.17"
 rpassword = "7"

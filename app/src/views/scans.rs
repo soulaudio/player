@@ -1,15 +1,21 @@
-//! Renders the album "Scans" gallery (a role-ordered, reflowing thumbnail grid) and its
-//! fullscreen [`overlay`] viewer from the pure `scans::ScanModel`. Visualization only:
-//! ordering/counts live in `app/src/scans.rs`, decode/caching in the `app/src/media` module, and
-//! the open/close, prefetch and keyboard driving (`viewer_key`) in `app/src/main.rs`. Each
-//! grid cell asks `State.media` for its thumb; while that decodes the cell is a muted
-//! placeholder box, and an undecodable scan (an unsupported format or a decode failure) draws
-//! the broken-image icon. Clicking a cell calls `open_scans_viewer`; [`overlay`] then draws
-//! the chosen scan fit to the viewport over a dimmed modal backdrop, with Close / Previous /
-//! Next controls, a caption, a focus trap and keyboard navigation.
+//! Renders the album "Scans" gallery (a role-ordered, VIRTUALIZED thumbnail grid, Resp-E)
+//! and its fullscreen [`overlay`] viewer from the pure `scans::ScanModel`. Visualization
+//! only: ordering/counts live in `app/src/scans.rs`, decode/caching in the `app/src/media`
+//! module, and the open/close, prefetch and keyboard driving (`viewer_key`) in
+//! `app/src/main.rs`. The whole section (header, disc captions and every grid row) is ONE
+//! `El::virtual_rows` list ([`section`]), so only the on-screen window of cells is ever
+//! built; each BUILT cell asks `State.media` for its thumb (an off-screen cell schedules no
+//! decode at all), and while that decodes the cell is a muted placeholder box, an
+//! undecodable scan (an unsupported format or a decode failure) draws the broken-image
+//! icon. Clicking a cell calls `open_scans_viewer`; [`overlay`] then draws the chosen scan
+//! fit to the viewport over a dimmed modal backdrop, with Close / Previous / Next controls,
+//! a caption, a focus trap and keyboard navigation.
 #![forbid(unsafe_code)]
 
-use rune::{Color, Cursor, El, SurfaceFit, col, el, icon, row, text};
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use rune::{Color, Cursor, El, GrowthSpec, SurfaceFit, col, el, icon, row, text};
 use soul_player_host::{ImageFormat, SideRole};
 
 use crate::State;
@@ -81,7 +87,9 @@ fn cell_kind(has_image: bool, image_errored: bool, format: Option<ImageFormat>) 
 /// requesting its thumb from the cache and drawing the texture, a decoding placeholder,
 /// or the broken-image icon. A press opens the fullscreen viewer at this scan, where
 /// `idx` is this scan's position in the FULL role-ordered `model.items` (the viewer's
-/// index space, Task 5), handed down by [`flow`] so no per-cell rescan is needed.
+/// index space, Task 5), handed down by [`scan_row`] so no per-cell rescan is needed.
+/// Only called for a cell the virtualized grid actually builds (Resp-E): an off-screen
+/// scan schedules no decode at all, not even a cancelled one.
 fn cell(
     s: &State,
     p: &Palette,
@@ -110,16 +118,18 @@ fn cell(
     }
     let host = s.host.clone();
     let app = s.app_handle.clone();
-    let image = s
-        .media
-        .scan_image(
-            item,
-            model.album,
-            &host,
-            app,
-            DisplaySize { px: CELL, scale },
-        )
-        .full;
+    let frame = s.media.scan_image(
+        item,
+        model.album,
+        &host,
+        app,
+        DisplaySize { px: CELL, scale },
+    );
+    let image = frame.full;
+    // The ThumbHash placeholder (a tiny blurred preview) the media slice already returned; drawn
+    // while the sharp thumb is still decoding so a revisit fills instantly instead of flashing a
+    // muted box. Reading the already-returned frame does no I/O or decode (the arch boundary).
+    let placeholder = frame.placeholder;
     let album = model.album;
     let label = t!(role_key(item.role)).to_string();
     let base = el()
@@ -142,55 +152,58 @@ fn cell(
         CellKind::Broken => base
             .center()
             .child(icon(&icons::IMAGE_OFF, (cell_w * 0.35).round()).color(p.text_secondary)),
-        // Decoding: the muted box is the placeholder (no child).
-        CellKind::Decoding => base,
+        // Decoding: paint the blurred ThumbHash placeholder when one is cached (a revisit, where
+        // the disk sidecar already produced it) so the cell fills instantly and refines to the
+        // sharp thumb; fall back to the muted box when no placeholder exists yet.
+        CellKind::Decoding => match placeholder {
+            Some(ph) => base.pixels_fit(ph.pixels(), SurfaceFit::Fit),
+            None => base,
+        },
     }
 }
 
-/// A reflowing row of cells: the cell width fills `pane_w` evenly ([`grid::columns`]),
-/// and `flex_wrap` wraps to fewer columns as the real container narrows. Each entry is
-/// `(full-list position, scan)`, so the cell carries the viewer index without rescanning.
-fn flow(
-    s: &State,
-    p: &Palette,
-    scale: f32,
-    model: &ScanModel,
-    items: &[(usize, &ScanItem)],
-    pane_w: f32,
-) -> El {
-    let (_cols, cell_w) = grid::columns(pane_w, CELL, space::GUTTER);
-    let mut r = row()
-        .key("scan-grid")
-        .w_full()
-        .flex_wrap()
-        .gap(space::GUTTER);
-    for &(idx, it) in items {
-        r = r.child(cell(s, p, scale, model, it, idx, cell_w));
-    }
-    r
+/// One flattened virtual row of the Scans section: the counted eyebrow header, a disc
+/// caption (multi-disc only, carrying that disc GROUP's own scan count for the
+/// whole-album caption's plural), or a row of up to `cols` cells. A `Cells` row holds
+/// each cell's ABSOLUTE position in the role-ordered `ScanModel::items` (the viewer's
+/// own index space), not a row-local index, so opening any cell -- windowed or not --
+/// still opens the right scan (Resp-E).
+///
+/// The whole section (header + every disc's caption + every grid row) is ONE
+/// `El::virtual_rows` list over this model, so layout builds only the on-screen window
+/// of rows, which is the ONLY reason [`cell`] -- and so `State::media::scan_image` -- is
+/// ever called for an off-screen scan: before this, [`section`] built an `El` (and so
+/// scheduled a decode) for every scan unconditionally on first paint, however many were
+/// actually visible. Pure: the row math is unit-tested without a Rune runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScanRow {
+    /// The counted eyebrow ("12 scans").
+    Header,
+    /// `(disc, that group's own scan count)`. Disc 0 = whole-album scans, captioned
+    /// through the plural family; a real disc names itself ("Disc 1").
+    Caption(u8, usize),
+    /// Up to `cols` cells, each the ABSOLUTE position of its [`ScanItem`] in
+    /// `ScanModel::items`.
+    Cells(Vec<usize>),
 }
 
-/// The album "Scans" section: a counted eyebrow over a reflowing thumbnail grid, split
-/// into per-disc captioned rows for a multi-disc album. An empty model renders nothing
-/// (its caller only invokes this for `Some(model)`, but guard anyway).
-pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &ScanModel) -> El {
-    if model.items.is_empty() {
-        return el().key("scans-empty");
+/// Chunk `positions` (already in the model's display order) into [`ScanRow::Cells`] rows
+/// of up to `cols` each, appended to `out`. `cols` is clamped to at least 1 so a
+/// degenerate pane width can't divide by zero or chunk into nothing.
+fn push_cell_rows(out: &mut Vec<ScanRow>, positions: &[usize], cols: usize) {
+    for chunk in positions.chunks(cols.max(1)) {
+        out.push(ScanRow::Cells(chunk.to_vec()));
     }
-    let pane_w = s.content_pane_w();
-    let mut out = col()
-        .key("scans-section")
-        .w_full()
-        .gap(space::GUTTER)
-        .pt(space::SECTION)
-        // Breathing room below the last grid row so it never butts against the window
-        // bottom (the scroll viewport's own padding does not extend past the last child).
-        .pb(space::SECTION)
-        .child(
-            text(crate::plural::tn("album.scans", model.items.len()))
-                .font(type_::SECTION)
-                .color(p.text_secondary),
-        );
+}
+
+/// Flatten `model` into the virtual row list [`section`] windows: the header, then
+/// either one flat run of cell rows (the common single-disc case, after Task D's dedup)
+/// or, for a GENUINE multi-disc album, each disc's caption followed by its own cell
+/// rows, in disc order (mirrors the old per-disc `group_by_disc` loop, just flattened
+/// into rows instead of separate sibling grids). Pure so the row math is tested
+/// headlessly; `cols` is the current column count ([`grid::columns`]).
+fn flatten_rows(model: &ScanModel, cols: usize) -> Vec<ScanRow> {
+    let mut rows = vec![ScanRow::Header];
     if model.multi_disc {
         // The viewer indexes the FULL role-ordered list, so each grouped scan keeps its
         // absolute position. One pass builds the index -> position lookup (O(n) total).
@@ -201,29 +214,103 @@ pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &ScanModel) -> 
             .map(|(i, it)| (it.index, i))
             .collect();
         for (disc, items) in group_by_disc(model) {
-            let caption = if disc == 0 {
-                // Disc 0 = whole-album scans (not tied to a disc): the generic count,
-                // rendered through the plural family so "1 scan" is not "1 scans".
-                crate::plural::tn("album.scans", items.len())
-            } else {
-                t!("album.disc", n => disc).to_string()
-            };
-            let positioned: Vec<(usize, &ScanItem)> =
-                items.iter().map(|&it| (pos[&it.index], it)).collect();
-            out = out
-                .child(
-                    text(caption)
-                        .key(format!("scans-disc-{disc}"))
-                        .font(type_::SECTION)
-                        .color(p.text_secondary),
-                )
-                .child(flow(s, p, scale, model, &positioned, pane_w));
+            rows.push(ScanRow::Caption(disc, items.len()));
+            let positions: Vec<usize> = items.iter().map(|it| pos[&it.index]).collect();
+            push_cell_rows(&mut rows, &positions, cols);
         }
     } else {
-        let all: Vec<(usize, &ScanItem)> = model.items.iter().enumerate().collect();
-        out = out.child(flow(s, p, scale, model, &all, pane_w));
+        let positions: Vec<usize> = (0..model.items.len()).collect();
+        push_cell_rows(&mut rows, &positions, cols);
     }
-    out
+    rows
+}
+
+/// Build one [`ScanRow`]'s element: the counted eyebrow, a disc caption (nested under a
+/// plain wrapper so its OWN `scans-disc-{disc}` key survives the virtual list's row
+/// wrapper, which `El::virtual_rows` rekeys positionally), or a row of up to `cols`
+/// cells at the shared `cell_w`.
+fn scan_row(
+    s: &State,
+    p: &Palette,
+    scale: f32,
+    model: &ScanModel,
+    row_data: &ScanRow,
+    cell_w: f32,
+) -> El {
+    match row_data {
+        ScanRow::Header => text(crate::plural::tn("album.scans", model.items.len()))
+            .font(type_::SECTION)
+            .color(p.text_secondary),
+        ScanRow::Caption(disc, group_count) => {
+            let caption = if *disc == 0 {
+                // Disc 0 = whole-album scans (not tied to a disc): the generic count,
+                // rendered through the plural family so "1 scan" is not "1 scans".
+                crate::plural::tn("album.scans", *group_count)
+            } else {
+                t!("album.disc", n => *disc).to_string()
+            };
+            col().w_full().child(
+                text(caption)
+                    .key(format!("scans-disc-{disc}"))
+                    .font(type_::SECTION)
+                    .color(p.text_secondary),
+            )
+        }
+        ScanRow::Cells(positions) => {
+            let mut r = row().w_full().gap(space::GUTTER);
+            for &pos in positions {
+                r = r.child(cell(s, p, scale, model, &model.items[pos], pos, cell_w));
+            }
+            r
+        }
+    }
+}
+
+/// The album "Scans" section: a counted eyebrow over a VIRTUALIZED thumbnail grid
+/// (Resp-E), split into per-disc captioned rows for a multi-disc album. An empty model
+/// renders nothing (its caller only invokes this for `Some(model)`, but guard anyway).
+///
+/// The whole section -- header, captions and every grid row -- is ONE
+/// `El::virtual_rows` list, so only the rows in (and just around) the album page's
+/// scroll viewport are ever built: only a BUILT cell calls `State::media::scan_image`,
+/// so an off-screen scan schedules no decode until it is scrolled near. Grid rows are a
+/// VARIABLE height (`cell_w * aspect`, Task 4's clamp), unlike a browse grid's fixed
+/// square card, so there is no single exact row stride to window by; `cell_w` (a
+/// square-ish estimate) stands in for every row -- including the much shorter header
+/// and caption text rows -- same as the Tracks list and the queue rail already accept
+/// an estimated row height. Rows near the top (the header, and a multi-disc album's
+/// first caption) measure and self-correct within the first frame or two; the hard
+/// constraint is "first paint builds only the on-screen window", not "windowed rows
+/// never jitter an estimate".
+pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &Rc<ScanModel>) -> El {
+    if model.items.is_empty() {
+        return el().key("scans-empty");
+    }
+    let pane_w = s.content_pane_w();
+    let (cols, cell_w) = grid::columns(pane_w, CELL, space::GUTTER);
+    let rows: Rc<[ScanRow]> = flatten_rows(model, cols).into();
+    let count = rows.len();
+    let build_model = Rc::clone(model);
+    let pal = *p;
+    col()
+        .key("scans-section")
+        .w_full()
+        .gap(space::GUTTER)
+        .pt(space::SECTION)
+        // Breathing room below the last grid row so it never butts against the window
+        // bottom (the scroll viewport's own padding does not extend past the last child).
+        .pb(space::SECTION)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            cell_w,
+            // Purely positional (no per-row memo, content rebuilt fresh each commit): a
+            // constant version lets a re-commit skip the per-row key call, O(window)
+            // instead of O(scan count).
+            move |_s: &State, r: usize| Cow::Owned(format!("scans-row-{r}")),
+            move |st: &State, r: usize| scan_row(st, &pal, scale, &build_model, &rows[r], cell_w),
+        )
+        .virtual_rows_version(0u8)
 }
 
 /// The viewer stage's image aspect ratio (width / height) and its native-size caps in
@@ -426,6 +513,95 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal `ScanItem` fixture: only `index` and `disc` matter to [`flatten_rows`]
+    /// (it never reads format/dims/name for the row math).
+    fn item(index: u32, disc: u8) -> ScanItem {
+        ScanItem {
+            index,
+            role: SideRole::Booklet,
+            disc,
+            format: None,
+            dims: None,
+            name: String::new(),
+            content_key: 0,
+            size: 0,
+            mtime_s: 0,
+        }
+    }
+
+    fn model(items: Vec<ScanItem>, multi_disc: bool) -> ScanModel {
+        ScanModel {
+            album: soul_player_host::AlbumUidRef {
+                source_uid: 0,
+                album_uid: 0,
+            },
+            items,
+            multi_disc,
+        }
+    }
+
+    #[test]
+    fn flatten_rows_chunks_a_single_disc_album_into_a_header_then_cell_rows() {
+        let m = model((0..10).map(|i| item(i, 0)).collect(), false);
+        let rows = flatten_rows(&m, 4);
+        assert_eq!(rows.len(), 4, "header + ceil(10/4)=3 cell rows");
+        assert_eq!(rows[0], ScanRow::Header);
+        assert_eq!(rows[1], ScanRow::Cells(vec![0, 1, 2, 3]));
+        assert_eq!(rows[2], ScanRow::Cells(vec![4, 5, 6, 7]));
+        assert_eq!(
+            rows[3],
+            ScanRow::Cells(vec![8, 9]),
+            "the last row is a short partial chunk, not padded or dropped"
+        );
+    }
+
+    #[test]
+    fn flatten_rows_interleaves_disc_captions_with_their_own_cell_rows_in_disc_order() {
+        // A shuffled item order (not disc-ascending), so the function's own disc-ascending
+        // GROUPING (not mere insertion order) is what is under test. Positions below are each
+        // item's index INTO THIS VEC (the viewer's own index space): item(10,1) sits at
+        // position 0, item(0,0) at position 1, item(11,1) at position 2, and so on.
+        let items = vec![
+            item(10, 1),
+            item(0, 0),
+            item(11, 1),
+            item(20, 2),
+            item(21, 2),
+        ];
+        let m = model(items, true);
+        let rows = flatten_rows(&m, 10); // wide enough: one cell row per disc group
+        assert_eq!(
+            rows,
+            vec![
+                ScanRow::Header,
+                ScanRow::Caption(0, 1),
+                ScanRow::Cells(vec![1]), // disc 0's one item, at its model position
+                ScanRow::Caption(1, 2),
+                ScanRow::Cells(vec![0, 2]), // disc 1's two items, in ASCENDING position order
+                ScanRow::Caption(2, 2),
+                ScanRow::Cells(vec![3, 4]),
+            ],
+            "captions and their own cells interleave in disc order (0, 1, 2), each cell row \
+             carrying ABSOLUTE positions into the model"
+        );
+    }
+
+    #[test]
+    fn flatten_rows_clamps_a_degenerate_zero_column_count_to_one_cell_per_row() {
+        let m = model((0..3).map(|i| item(i, 0)).collect(), false);
+        let rows = flatten_rows(&m, 0);
+        assert_eq!(
+            rows,
+            vec![
+                ScanRow::Header,
+                ScanRow::Cells(vec![0]),
+                ScanRow::Cells(vec![1]),
+                ScanRow::Cells(vec![2]),
+            ],
+            "cols=0 never panics or chunks to nothing; it clamps to 1 cell per row"
+        );
+    }
 
     #[test]
     fn role_key_maps_every_side_role_to_its_i18n_key() {

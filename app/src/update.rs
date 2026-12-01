@@ -201,8 +201,7 @@ pub fn interval() -> Duration {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&s| s > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_INTERVAL)
+        .map_or(DEFAULT_INTERVAL, Duration::from_secs)
 }
 
 /// How long to wait before the next scheduled check. `jitter` ∈ [0, 1) spreads
@@ -237,8 +236,7 @@ pub fn interval_overridden() -> bool {
 pub fn jitter() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| f64::from(d.subsec_nanos()) / 1e9)
-        .unwrap_or(0.5)
+        .map_or(0.5, |d| f64::from(d.subsec_nanos()) / 1e9)
 }
 
 // ── Check ────────────────────────────────────────────────────────────────────

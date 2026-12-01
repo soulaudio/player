@@ -45,11 +45,7 @@ const PLAYLIST_ROW_EST_H: f32 = 44.0;
 /// description + cover). Seeds the name buffer (focused, select-all so typing
 /// replaces) and the description buffer from the playlist's current values.
 fn start_playlist_rename(s: &mut State, id: PlaylistId) {
-    let current = s
-        .playlists
-        .get(id)
-        .map(|pl| pl.name.clone())
-        .unwrap_or_default();
+    let current = s.playlists.get(id).map_or_default(|pl| pl.name.clone());
     s.playlist_rename_buf = rune::TextEdit::new(current);
     s.playlist_rename_buf.focused = true;
     s.playlist_rename_buf.anchor = 0; // select-all: caret at end, anchor at start
@@ -90,11 +86,7 @@ fn cancel_playlist_rename(s: &mut State) {
 /// description buffers live in `State`, so that sub-flow never loses an edit.
 pub(crate) fn edit_details_overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let id = s.playlist_renaming?;
-    let name = s
-        .playlists
-        .get(id)
-        .map(|pl| pl.name.clone())
-        .unwrap_or_default();
+    let name = s.playlists.get(id).map_or_default(|pl| pl.name.clone());
 
     // Cover thumbnail: the custom cover if set, else the playlist's generated gradient (seeded by
     // name), with a hover "change" scrim. Pressing it opens the shared artwork manage dialogue.
@@ -386,7 +378,7 @@ fn empty_playlist(p: &Palette) -> El {
                 .child(text(t!("playlists.addFromLibrary").to_string()).color(p.bg)),
         )
         .on_press(|st: &mut State| {
-            crate::navigate_to(st, crate::Route::Library, None, None, None, None)
+            crate::navigate_to(st, crate::Route::Library, None, None, None, None);
         });
     col()
         .key("playlist-empty")
@@ -471,9 +463,9 @@ fn entry_row(
     play_index: Option<usize>,
     scale: f32,
 ) -> El {
-    let track_el = resolved
-        .and_then(|tid| s.track(tid))
-        .map(|t| {
+    let track_el = resolved.and_then(|tid| s.track(tid)).map_or_else(
+        || unavailable_row(p, i, entry),
+        |t| {
             // The shared track row, re-keyed to `playlist-row-{i}`: its own `track-{id}`
             // key would collide for a track added to the playlist twice, so the entry's
             // position owns the key (the inner cells sit under this unique parent, so
@@ -497,8 +489,8 @@ fn entry_row(
             )
             .key(format!("playlist-row-{i}"))
             .grow(1.0)
-        })
-        .unwrap_or_else(|| unavailable_row(p, i, entry));
+        },
+    );
 
     let up_enabled = i > 0;
     let down_enabled = i < last;
@@ -610,6 +602,45 @@ fn missing_playlist() -> El {
 /// looked up in `State::playlists`; its entries' durable locators are
 /// resolved against the live library ONCE per render via
 /// `host.resolve_locators`.
+/// Placeholder entry rows shown while a playlist's resolution builds off the UI thread
+/// (F-P1). Same `playlist-tracks` key, `playlist-entry-{i}` row keys, and row stride as
+/// the real virtualized list, so the scroll viewport and height are identical across the
+/// swap; each row is a muted cover + title bar (no data, no cover request).
+fn playlist_skeleton_rows(p: &Palette, count: usize) -> El {
+    let fill = p.muted;
+    col()
+        .key("playlist-tracks")
+        .role("list")
+        .gap(space::XXS)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            PLAYLIST_ROW_EST_H,
+            move |_s: &State, i: usize| Cow::Owned(format!("playlist-entry-{i}")),
+            move |_s: &State, i: usize| {
+                row()
+                    .key(format!("playlist-entry-{i}"))
+                    .center_y()
+                    .gap(space::MD)
+                    .py(space::SM)
+                    .child(
+                        el().key("skeleton-cover")
+                            .size(36.0, 36.0)
+                            .radius(radius::SM)
+                            .fill(fill),
+                    )
+                    .child(
+                        el().key("skeleton-line")
+                            .h(12.0)
+                            .w(240.0)
+                            .radius(radius::SM)
+                            .fill(fill),
+                    )
+            },
+        )
+        .virtual_rows_version(0u8)
+}
+
 pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
     let Some(id) = s.open_playlist else {
         return missing_playlist();
@@ -619,18 +650,23 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         None => return missing_playlist(),
     };
 
-    // Resolve the playlist against the live library ONCE (memoized by the library
-    // + playlist fingerprints), NOT per frame: resolving rebuilds a whole-catalog
-    // locator map, so a big playlist was re-paying that every frame. The shared
-    // view-model carries per-entry availability, the available play/enqueue context
-    // (unavailable entries skipped) + its index map, and the total duration.
-    let resolved = s.resolved_playlist(id);
+    // Resolve the playlist against the live library (memoized by the library + playlist
+    // fingerprints), built OFF the UI thread on a cold first visit (F-P1): resolving
+    // rebuilds a whole-catalog locator map (O(library)), which would stall the first
+    // paint. Until it lands, `resolved_opt` is `None` and the page paints the hero +
+    // placeholder rows (a DATA gate, not a layout one: the list is already virtualized).
+    let resolved_opt = s.resolved_playlist_ready(id);
 
-    let meta = format!(
-        "{} · {}",
-        crate::views::library::tracks_label(playlist.entries.len()),
-        fmt_total_dur(resolved.total_secs)
-    );
+    // Duration needs the resolution; show the track count (always known) alone until it
+    // lands, rather than a misleading 0:00.
+    let meta = match &resolved_opt {
+        Some(resolved) => format!(
+            "{} · {}",
+            crate::views::library::tracks_label(playlist.entries.len()),
+            fmt_total_dur(resolved.total_secs)
+        ),
+        None => crate::views::library::tracks_label(playlist.entries.len()),
+    };
 
     // A user-set custom cover always wins over the cover-track/icon fallback,
     // matching the Playlists list page's own precedence (`playlists::playlist_cover`).
@@ -641,10 +677,14 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         },
         // The first playable track's cover (its embedded art, else a generated fallback, resolved
         // off the UI thread by the shared `cover` path): no synchronous `has_art` probe gates the
-        // hero (F1, nav-instant). An empty playlist gets its OWN generated gradient, seeded by its
-        // name (the art-less album / artist fallback, now shared by playlists), not a blank glyph.
-        None => match resolved.play_ids.first() {
-            Some(&cid) => HeroArt::Cover {
+        // hero (F1, nav-instant). An empty (or not-yet-resolved) playlist gets its OWN generated
+        // gradient, seeded by its name (the art-less album / artist fallback, now shared by
+        // playlists), not a blank glyph.
+        None => match resolved_opt
+            .as_ref()
+            .and_then(|r| r.play_ids.first().copied())
+        {
+            Some(cid) => HeroArt::Cover {
                 id: cid,
                 circular: false,
             },
@@ -655,6 +695,9 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         },
     };
 
+    // Play/enqueue act on the resolved context; empty until it lands (the hero's actions
+    // then stream in with the rows).
+    let play_ids = resolved_opt.as_ref().map_or_default(|r| r.play_ids.clone());
     let hero = detail_hero(
         s,
         p,
@@ -667,7 +710,7 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         s.playlists.description(id), // subtitle: the user's description (Spotify-style)
         meta,
         Some(&crate::views::icons::CLOCK),
-        hero_actions(s, p, id, resolved.play_ids.clone()),
+        hero_actions(s, p, id, play_ids),
         // Edit the playlist cover through the SAME hover-pencil + crop dialog as albums.
         Some(ArtworkTarget::Playlist(id)),
         vp.is_mobile(),
@@ -683,50 +726,55 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         .padding(space::PANE)
         .child(hero);
 
-    let body: El = if playlist.entries.is_empty() {
-        empty_playlist(p)
-    } else {
-        let count = playlist.entries.len();
-        let last = count - 1;
-        let pal = *p;
-        let build_resolved = resolved.clone();
-        // One shared play context for every row (the resolution's Vec copied once).
-        let build_play: std::rc::Rc<[u32]> = resolved.play_ids.as_slice().into();
-        col()
-            .key("playlist-tracks")
-            .role("list")
-            .gap(space::XXS)
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                PLAYLIST_ROW_EST_H,
-                // Key each row the SAME as `entry_row`'s own wrapper key
-                // (`playlist-entry-{i}`), so the drag hit-test's pick-parsing and
-                // every finder keep resolving a row by its entry index, and the row
-                // doesn't collide with its inner `playlist-row-{i}` track element.
-                move |_s: &State, i: usize| Cow::Owned(format!("playlist-entry-{i}")),
-                move |s: &State, i: usize| {
-                    let Some(pl) = s.playlists.get(id) else {
-                        return el().key(format!("playlist-entry-{i}"));
-                    };
-                    entry_row(
-                        s,
-                        &pal,
-                        id,
-                        i,
-                        last,
-                        &pl.entries[i],
-                        build_resolved.resolved[i],
-                        &build_play,
-                        build_resolved.play_index_of[i],
-                        scale,
-                    )
-                },
-            )
-            // Positional keys (`playlist-entry-{i}`), no per-row memo, content rebuilt
-            // each commit: a constant version lets a re-commit skip the per-row key
-            // call, O(window) instead of O(playlist length).
-            .virtual_rows_version(0u8)
+    let body: El = match &resolved_opt {
+        // Resolution still building off the UI thread (F-P1): placeholder rows, same key
+        // + stride as the real list so the scroll viewport is identical across the swap.
+        None => playlist_skeleton_rows(p, playlist.entries.len()),
+        // An empty playlist gets the friendly empty state (not a blank pane), Spotify-style.
+        Some(_) if playlist.entries.is_empty() => empty_playlist(p),
+        Some(resolved) => {
+            let count = playlist.entries.len();
+            let last = count - 1;
+            let pal = *p;
+            let build_resolved = resolved.clone();
+            // One shared play context for every row (the resolution's Vec copied once).
+            let build_play: std::rc::Rc<[u32]> = resolved.play_ids.as_slice().into();
+            col()
+                .key("playlist-tracks")
+                .role("list")
+                .gap(space::XXS)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    PLAYLIST_ROW_EST_H,
+                    // Key each row the SAME as `entry_row`'s own wrapper key
+                    // (`playlist-entry-{i}`), so the drag hit-test's pick-parsing and
+                    // every finder keep resolving a row by its entry index, and the row
+                    // doesn't collide with its inner `playlist-row-{i}` track element.
+                    move |_s: &State, i: usize| Cow::Owned(format!("playlist-entry-{i}")),
+                    move |s: &State, i: usize| {
+                        let Some(pl) = s.playlists.get(id) else {
+                            return el().key(format!("playlist-entry-{i}"));
+                        };
+                        entry_row(
+                            s,
+                            &pal,
+                            id,
+                            i,
+                            last,
+                            &pl.entries[i],
+                            build_resolved.resolved[i],
+                            &build_play,
+                            build_resolved.play_index_of[i],
+                            scale,
+                        )
+                    },
+                )
+                // Positional keys (`playlist-entry-{i}`), no per-row memo, content rebuilt
+                // each commit: a constant version lets a re-commit skip the per-row key
+                // call, O(window) instead of O(playlist length).
+                .virtual_rows_version(0u8)
+        }
     };
 
     col()
@@ -861,6 +909,71 @@ mod tests {
         let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
         rt.frame(0.0);
         (rt, id)
+    }
+
+    /// Skeleton-first with the OFF-THREAD whole-catalog resolution wired (F-P1): the cold first
+    /// frame paints placeholder entry rows (muted covers, NOT playable); once the warmer
+    /// settles, the rows resolve to real, playable entries and the real resolved count. Asserts
+    /// the skeleton-vs-real distinction and the real count (not `is_some`). The Playlist detail's
+    /// analogue of the browse grids' always-run skeleton tests.
+    #[test]
+    fn playlist_detail_shows_a_skeleton_until_the_off_thread_resolution_lands() {
+        let _cfg = config::use_test_config_dir();
+        let host = PlayerHandle::recording();
+        let views = host.open_folder(&testdata_dir()).expect("scan testdata/");
+        let loc_a = host.locator_of(views[0].id).expect("a resolves");
+        let loc_b = host.locator_of(views[1].id).expect("b resolves");
+        let mut store = PlaylistStore::load();
+        let id = store.create("Mix");
+        store.add_entry(id, entry_from(&views[0], loc_a));
+        store.add_entry(id, entry_from(&views[1], loc_b));
+
+        let mut s = State::new(host);
+        s.warmer.wire(); // the whole-catalog resolution now builds off the UI thread
+        s.route = Route::Playlist;
+        s.open_playlist = Some(id);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+
+        let skeleton_covers = |rt: &Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("skeleton-cover"))
+                .count()
+        };
+        // Cold: the resolution has not landed -> placeholder rows (muted covers). The real,
+        // playable `playlist-row-0` track element is absent (a skeleton row is keyed
+        // `playlist-entry-0` only, with no inner playable element).
+        rt.frame(0.0);
+        assert!(
+            skeleton_covers(&rt) > 0,
+            "the cold first frame paints placeholder entry rows"
+        );
+        assert!(
+            !row_is_playable(&rt, "playlist-row-0"),
+            "no real, playable track row before the resolution lands"
+        );
+
+        // Settle the warmer (the resolution lands + is pumped) + one frame.
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            skeleton_covers(&rt),
+            0,
+            "the placeholder rows are gone once the resolution lands"
+        );
+        assert!(
+            row_is_playable(&rt, "playlist-row-0"),
+            "the real rows resolve to playable track entries once the resolution lands"
+        );
+        assert_eq!(
+            rt.state
+                .resolved_playlist_ready(id)
+                .expect("resolved after settle")
+                .play_ids
+                .len(),
+            2,
+            "both entries resolve in the real model"
+        );
     }
 
     /// A playlist holding exactly one entry whose locator never resolves,

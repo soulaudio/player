@@ -52,8 +52,7 @@ pub(crate) fn group_artists(library: &[TrackView]) -> Vec<Artist> {
             .artist
             .as_deref()
             .filter(|a| !a.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| t!("library.unknown").to_string());
+            .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
         let i = *index.entry(name.clone()).or_insert_with(|| {
             artists.push(Artist {
                 name,
@@ -173,12 +172,12 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             press,
             move |st: &mut State, picked, _tx: &mut Tx| match picked {
                 Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids.clone(),
+                    ids: play_ids,
                     start: 0,
                 }),
-                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids.clone()),
+                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids),
                 Some("edit-artwork") => {
-                    st.artwork_edit = Some(ArtworkTarget::Artist(art_name.clone()));
+                    st.artwork_edit = Some(ArtworkTarget::Artist(art_name));
                 }
                 _ => {}
             },
@@ -193,17 +192,51 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
 /// An artist card's non-cover height (name + "{n} albums · {n} tracks").
 const ARTIST_CAPTION_H: f32 = 48.0;
 
+/// The Artists page's cold-first-visit SKELETON (F-P1): the search bar over a neutral
+/// placeholder grid (circular tiles), shown while the artist grouping builds off the UI
+/// thread. Mirrors the real page's layout keys so the scroll viewport carries over.
+fn artists_skeleton(s: &State, p: &Palette, pane: f32) -> El {
+    let search = crate::views::library::search_box(
+        &s.artist_search,
+        "artists-search",
+        t!("artists.searchPlaceholder", count => 0).to_string(),
+        p,
+        |st: &mut State| &mut st.artist_search,
+    );
+    let search_bar = crate::views::library::page_search_bar("artists", search, None);
+    let grid = grid::skeleton_grid("artists-grid", pane, true, ARTIST_CAPTION_H, p);
+    col()
+        .key("artists")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(search_bar)
+        .child(
+            col()
+                .key("artists-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .child(grid),
+        )
+}
+
 pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let q = s.artist_search.text.to_lowercase();
-    // Grouping is MEMOIZED (see `State::grouped_artists`); search narrows it to a
-    // list of INDICES, never cloning the (potentially huge) artist list per frame.
-    let grouped = s.grouped_artists();
+    // Reuse the albums grid's responsive column rule; read this page's own pane
+    // width (first frame has no prior layout → a sensible desktop fallback).
+    let pane = cx.layout_size("artists").map_or(820.0, |[w, _]| w);
+    // Grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (F-P1):
+    // paint a skeleton grid until it lands so the first visit never stalls on the
+    // O(library) group. Search then narrows the ready grouping to a list of INDICES.
+    let Some(grouped) = s.grouped_artists_ready() else {
+        return artists_skeleton(s, p, pane);
+    };
     // Memoized on the State (see `State::visible_artists`): the search filter runs
     // only when the library or the query changes, not every frame.
     let visible: Rc<[usize]> = s.visible_artists(&q);
-    // Reuse the albums grid's responsive column rule; read this page's own pane
-    // width (first frame has no prior layout → a sensible desktop fallback).
-    let pane = cx.layout_size("artists").map(|[w, _]| w).unwrap_or(820.0);
 
     let search = crate::views::library::search_box(
         &s.artist_search,
@@ -217,9 +250,9 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Virtualized grid: only the on-screen window of cards is built (see
     // `grid::virtual_grid`). The closure captures the memoized grouping + visible
     // indices by `Rc`.
-    let grouped_cards = grouped.clone();
+    let grouped_cards = grouped;
     let count = visible.len();
-    let vis_cards = visible.clone();
+    let vis_cards = visible;
     let pal = *p;
     let grid = grid::virtual_grid(
         "artists-grid",
@@ -381,8 +414,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // card grid (default) or a compact row list.
     let pane = cx
         .layout_size("artist-discography")
-        .map(|[w, _]| w)
-        .unwrap_or(820.0);
+        .map_or(820.0, |[w, _]| w);
     let card_w = grid::columns(pane, grid::MIN_CARD, space::GUTTER).1;
     let toggle = |key: &str, glyph: &'static rune::Icon, label: String, active: bool| {
         let want_list = key == "disc-toggle-list";
@@ -919,6 +951,77 @@ mod tests {
         assert!(
             !Rc::ptr_eq(&a, &c),
             "a changed year source must invalidate the cache"
+        );
+    }
+
+    /// Skeleton-first with the OFF-THREAD builder wired (F-P1): the cold first frame paints
+    /// placeholder tiles and NO real artist cards (the O(library) grouping has not landed);
+    /// once the warmer settles, the real cards appear with the real artist count. The Artists
+    /// grid's analogue of `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`, so the
+    /// Artists cold first visit never blocks its first paint on the grouping either.
+    #[test]
+    fn artists_shows_a_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            artists_page(s, &p, cx, cx.env().scale)
+        }
+        // Real artist cards are keyed `artist-{n}`; the silhouette glyph is also keyed
+        // `artist-glyph`, so count only the digit-suffixed CARD keys (not `is_some`).
+        let real_cards = |rt: &mut Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("artist-"))
+                        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .count()
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![tv(1, "Bach"), tv(2, "Satie"), tv(3, "Ravel")]; // 3 artists
+        s.warmer.wire(); // the grouping now builds off the UI thread -> skeleton first
+        s.route = crate::Route::Artists;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // cold: grouping not landed -> skeleton tiles, NO real cards
+        let skeleton_tiles = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+            .count();
+        assert!(
+            skeleton_tiles > 0,
+            "the cold first frame paints skeleton tiles, got {skeleton_tiles}"
+        );
+        assert_eq!(
+            real_cards(&mut rt),
+            0,
+            "no real artist cards appear before the off-thread grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped into the cache) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.grouped_artists().len(),
+            3,
+            "the grouping resolves to the real 3 artists"
+        );
+        assert!(
+            real_cards(&mut rt) > 0,
+            "the real artist cards appear after the grouping lands"
+        );
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+                .count(),
+            0,
+            "the skeleton tiles are gone once the real grid paints"
         );
     }
 }

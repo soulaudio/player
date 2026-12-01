@@ -237,7 +237,7 @@ mod tests {
             "a completed identity is cached"
         );
         assert!(
-            !cache.enqueue(7, p.clone()),
+            !cache.enqueue(7, p),
             "an identified path is not re-enqueued"
         );
         assert!(
@@ -256,7 +256,7 @@ mod tests {
         complete(&cache, &p, None);
         assert_eq!(cache.lookup(&p), None, "no usable identity");
         assert!(
-            !cache.enqueue(1, p.clone()),
+            !cache.enqueue(1, p),
             "the None sentinel stops a forever-retry"
         );
         assert!(rx.try_recv().is_err());
@@ -275,10 +275,7 @@ mod tests {
         assert_eq!(cache.lookup(&a), Some(some_id()));
         assert_eq!(cache.lookup(&b), Some(id_b));
         // Seeded = identified → never scheduled; nothing was sent to the worker.
-        assert!(
-            !cache.enqueue(0, a.clone()),
-            "a seeded path is not enqueued"
-        );
+        assert!(!cache.enqueue(0, a), "a seeded path is not enqueued");
         assert!(rx.try_recv().is_err(), "seeding queues no jobs");
     }
 
@@ -347,10 +344,7 @@ mod tests {
         );
         // The identity is cached and the path is no longer re-enqueueable.
         assert_eq!(cache.lookup(&path), Some(id));
-        assert!(
-            !cache.enqueue(1, path.clone()),
-            "identified path is terminal"
-        );
+        assert!(!cache.enqueue(1, path), "identified path is terminal");
 
         drop(cache);
         worker.join().expect("worker shuts down cleanly");

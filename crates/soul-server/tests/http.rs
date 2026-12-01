@@ -1179,15 +1179,15 @@ async fn thumb_size_snapping_and_cache_hit() {
 
     // The snapped size (256) is in the on-disk cache file name.
     let thumbs = fx.state_dir.as_ref().unwrap().join("thumbs");
-    let cached: Vec<_> = walk_files(&thumbs)
+    let cached = walk_files(&thumbs)
         .into_iter()
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.contains("-256-") && n.ends_with(".jpg"))
         })
-        .collect();
-    assert_eq!(cached.len(), 1, "exactly one 256px thumbnail is cached");
+        .count();
+    assert_eq!(cached, 1, "exactly one 256px thumbnail is cached");
 
     // A second request is a cache hit, byte-identical.
     let second = body_bytes(

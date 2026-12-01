@@ -525,7 +525,7 @@ fn now_playing_row(s: &State, now: Option<&TrackView>, p: &Palette, scale: f32) 
         );
     }
     if album.is_some() {
-        let a11y_label = album.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+        let a11y_label = album.as_ref().map_or_default(|r| r.name.clone());
         text_col = text_col
             .role("button")
             .label(a11y_label)

@@ -633,10 +633,7 @@ fn migrate_legacy() -> Option<Config> {
         if let Some(w) = lines.next().and_then(|l| l.trim().parse::<f32>().ok()) {
             cfg.sidebar_width = w.clamp(MIN_WIDTH, MAX_WIDTH);
         }
-        cfg.sidebar_collapsed = lines
-            .next()
-            .map(|l| l.trim() == "collapsed")
-            .unwrap_or(false);
+        cfg.sidebar_collapsed = lines.next().is_some_and(|l| l.trim() == "collapsed");
         found = true;
     }
     found.then(|| {
@@ -1070,10 +1067,7 @@ fn managed_from(cfg: &Config) -> (Option<PathBuf>, String, String) {
 /// stores an empty path = unset, rather than corrupting the file). The write core
 /// of [`save_managed_library`].
 fn apply_managed(cfg: &mut Config, dest: Option<&Path>, template_id: &str, strategy: &str) {
-    cfg.managed_library_path = dest
-        .and_then(|p| p.to_str())
-        .map(String::from)
-        .unwrap_or_default();
+    cfg.managed_library_path = dest.and_then(|p| p.to_str()).map_or_default(String::from);
     cfg.managed_library_template = template_id.to_string();
     cfg.managed_library_strategy = strategy.to_string();
 }
@@ -1153,9 +1147,7 @@ pub fn output_exclusive_path() -> Option<PathBuf> {
 
 /// Whether exclusive output is requested (default `false` if missing / unreadable).
 pub fn load_output_exclusive() -> bool {
-    output_exclusive_path()
-        .map(|p| load_exclusive_from(&p))
-        .unwrap_or(false)
+    output_exclusive_path().is_some_and(|p| load_exclusive_from(&p))
 }
 
 /// Persist the exclusive-output choice (best-effort, a failed write never breaks
@@ -1169,9 +1161,7 @@ pub fn save_output_exclusive(on: bool) {
 /// Read the exclusive flag from `path` (the testable core): a trimmed `"1"` is on,
 /// anything else / missing is off.
 fn load_exclusive_from(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+    std::fs::read_to_string(path).is_ok_and(|s| s.trim() == "1")
 }
 
 /// Write the exclusive flag to `path`, creating the parent dir. The testable core
@@ -1193,9 +1183,7 @@ pub fn output_exclusive_strict_path() -> Option<PathBuf> {
 /// Whether strict exclusive is requested (default `false`). Reuses the same `"1"`
 /// semantics as [`load_output_exclusive`].
 pub fn load_output_exclusive_strict() -> bool {
-    output_exclusive_strict_path()
-        .map(|p| load_exclusive_from(&p))
-        .unwrap_or(false)
+    output_exclusive_strict_path().is_some_and(|p| load_exclusive_from(&p))
 }
 
 /// Persist the strict-exclusive choice (best-effort).
@@ -1217,9 +1205,7 @@ pub fn replaygain_path() -> Option<PathBuf> {
 
 /// The saved `(mode, preamp_db)`, defaulting to `(Off, 0.0)`.
 pub fn load_replaygain() -> (ReplayGainMode, f32) {
-    replaygain_path()
-        .map(|p| load_rg_from(&p))
-        .unwrap_or((ReplayGainMode::Off, 0.0))
+    replaygain_path().map_or((ReplayGainMode::Off, 0.0), |p| load_rg_from(&p))
 }
 
 /// Persist the ReplayGain choice (best-effort, a failed write never breaks the UI).
@@ -1318,8 +1304,7 @@ pub fn save_profiles(set: &ProfileSet) {
     cfg.active_profile = set.active_index();
     cfg.eq_units = set
         .active_chain()
-        .map(|c| c.units.iter().map(DspUnitCfg::from).collect())
-        .unwrap_or_default();
+        .map_or_default(|c| c.units.iter().map(DspUnitCfg::from).collect());
     save(&cfg);
 }
 
@@ -1347,10 +1332,7 @@ fn load_rg_from(path: &Path) -> (ReplayGainMode, f32) {
     match std::fs::read_to_string(path) {
         Ok(s) => {
             let mut lines = s.lines();
-            let mode = lines
-                .next()
-                .map(mode_from_str)
-                .unwrap_or(ReplayGainMode::Off);
+            let mode = lines.next().map_or(ReplayGainMode::Off, mode_from_str);
             let preamp = lines
                 .next()
                 .and_then(|l| l.trim().parse::<f32>().ok())
@@ -1386,9 +1368,7 @@ pub fn loudness_cache_path() -> Option<PathBuf> {
 /// / unreadable). Each is validated against the file's CURRENT mtime+size; stale
 /// or vanished files are skipped.
 pub fn load_loudness_cache() -> Vec<(PathBuf, TrackLoudness)> {
-    loudness_cache_path()
-        .map(|p| load_loudness_from(&p))
-        .unwrap_or_default()
+    loudness_cache_path().map_or_default(|p| load_loudness_from(&p))
 }
 
 /// Record a freshly-computed metric set for `audio_path` (best-effort, a failed
@@ -1540,9 +1520,7 @@ pub fn loudness_v2_path() -> Option<PathBuf> {
 /// unreadable). No per-file validation: the key is content-derived, so an entry
 /// stays valid as long as some track still carries that audio key.
 pub fn load_loudness_v2() -> Vec<(u64, TrackLoudness)> {
-    loudness_v2_path()
-        .map(|p| load_loudness_v2_from(&p))
-        .unwrap_or_default()
+    loudness_v2_path().map_or_default(|p| load_loudness_v2_from(&p))
 }
 
 /// Record a freshly-computed metric set under its `audio_key` (best-effort; a failed
@@ -1909,8 +1887,7 @@ fn decode_identity_or_quarantine(path: &Path) -> Option<Identity> {
         Err(e) => {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+                .map_or(0, |d| d.as_secs());
             let mut dest = path.as_os_str().to_owned();
             dest.push(format!(".corrupt-{ts}"));
             let _ = std::fs::rename(path, PathBuf::from(dest));
@@ -1942,9 +1919,7 @@ fn load_metadata(path: &Path) -> Metadata {
 /// corrupt is absent (a cold scan that mints a fresh namespace).
 #[must_use]
 pub fn load_scan_state() -> HashMap<PathBuf, ScanCache> {
-    soul_player_dir()
-        .map(|sp| load_scan_state_in(&sp))
-        .unwrap_or_default()
+    soul_player_dir().map_or_default(|sp| load_scan_state_in(&sp))
 }
 
 /// [`load_scan_state`] rooted under an explicit `config_root` (the parent of
@@ -2106,7 +2081,7 @@ mod tests {
             "second, longer content"
         );
 
-        let mut tmp = path.clone().into_os_string();
+        let mut tmp = path.into_os_string();
         tmp.push(".tmp");
         assert!(
             !PathBuf::from(tmp).exists(),
@@ -2486,7 +2461,7 @@ mod tests {
         );
 
         // An out-of-range active index clamps to the last profile.
-        save_profiles(&ProfileSet::new(vec![studio.clone()], 9));
+        save_profiles(&ProfileSet::new(vec![studio], 9));
         assert_eq!(
             load_profiles().active_index(),
             0,
@@ -3283,7 +3258,7 @@ mod tests {
         body.push_str("\nthis-is-not-a-valid-loudness-line");
         std::fs::write(&legacy, &body).unwrap();
 
-        let live = vec![(fresh.clone(), 0xB2u64)];
+        let live = vec![(fresh, 0xB2u64)];
         migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
 
         // The fresh line converted; the corrupt line survives in the backup.
@@ -3466,7 +3441,7 @@ mod tests {
         let root = Path::new("E:/lib/a");
         let cache = fixture_scan_cache_with_uids();
         let st = FileScanState::at(cfg.path());
-        let (identity, metadata) = cache.clone().into_parts();
+        let (identity, metadata) = cache.into_parts();
         st.persist_identity(root, &identity).unwrap();
         st.persist_metadata(root, &metadata);
         let loaded = load_scan_state_at(cfg.path());

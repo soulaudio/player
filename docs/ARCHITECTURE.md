@@ -189,12 +189,16 @@ renders a prepared model.
 
 - **Decoders.** Built-in formats (JPEG, PNG, WebP, GIF, BMP, TIFF) go through the
   `image` 0.25 crate on Rune's own worker pool via `ImageCache::load_mime`. JPEG
-  XL is decoded by the pure-Rust `jxl-oxide` crate (MIT OR Apache-2.0, pinned
-  `0.11`) on a serialized app worker to straight-alpha sRGB RGBA8 and handed over
-  as `ImageCache::rgba`; the decoder gates on the header's declared dimensions
-  first, so a decompression-bomb is an `Err`, never an OOM. AVIF and HEIC (and any
-  unknown format) are classified `Decode::Broken` and never fetched, the grid
-  draws the `IMAGE_OFF` placeholder for them.
+  XL is decoded by the pure-Rust `jxl` crate (jxl-rs `0.8`, BSD-3-Clause) to
+  straight-alpha sRGB RGBA8 and handed over as `ImageCache::rgba`; the decoder
+  gates on the header's declared dimensions first, so a decompression-bomb is an
+  `Err`, never an OOM. Grid thumbs decode single-threaded on the media pool
+  (whose width provides grid throughput); the latency-critical, usually-alone
+  viewer page drives a rayon `JxlParallelRunner` on its own dedicated pool,
+  capped to the same headroom the media pool reserves for audio/UI, for a ~3x
+  single-image win without the two levers composing into oversubscription. AVIF
+  and HEIC (and any unknown format) are classified `Decode::Broken` and never
+  fetched, the grid draws the `IMAGE_OFF` placeholder for them.
 
 - **Cache.** `ScanArtCache` is in-memory, two-tier (a large bound of small grid
   *thumbs* and a few full-size *viewer* pages) and bounded (a FIFO

@@ -2752,7 +2752,7 @@ mod tests {
         let root = tmpdir("loud_bake");
         std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
         std::fs::write(root.join("b.wav"), wav(48_000, 24_000)).unwrap();
-        let roots = vec![root.clone()];
+        let roots = vec![root];
 
         // A first scan (no loudness) to learn a.wav's content key.
         let probe = Library::scan_many_incremental(
@@ -2953,7 +2953,7 @@ mod tests {
         std::fs::create_dir_all(root.join("y")).unwrap();
         std::fs::write(root.join("x/a.wav"), &bytes).unwrap();
         std::fs::write(root.join("y/a.wav"), &bytes).unwrap();
-        let roots = vec![root.clone()];
+        let roots = vec![root];
 
         let probe = Library::scan_many_incremental(
             &roots,
@@ -3074,7 +3074,7 @@ mod tests {
         let b = tmpdir("scoped_b");
         std::fs::write(b.join("b1.wav"), wav(48_000, 48_000)).unwrap();
         std::fs::write(b.join("b2.wav"), wav(48_000, 24_000)).unwrap();
-        let roots = vec![a.clone(), b.clone()];
+        let roots = vec![a.clone(), b];
         let ids = |l: &Library| l.views().into_iter().map(|v| v.id).collect::<Vec<_>>();
         let cold = || [ScanCache::default(), ScanCache::default()];
 
@@ -3144,7 +3144,7 @@ mod tests {
         std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
         std::fs::write(root.join("b.wav"), wav(48_000, 48_000)).unwrap();
         std::fs::write(root.join("c.wav"), wav(48_000, 48_000)).unwrap();
-        let roots = vec![root.clone()];
+        let roots = vec![root];
 
         let mut ticks: Vec<ScanProgress> = Vec::new();
         let build = Library::scan_many_incremental(

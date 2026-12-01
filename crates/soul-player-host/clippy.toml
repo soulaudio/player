@@ -12,3 +12,8 @@ disallowed-methods = [
   { path = "soul_audio_import::purge_ghosts", reason = "mutate the catalog through soul-audio-library LibraryStore::purge_ghosts, not the raw importer op" },
   { path = "soul_audio_import::relink", reason = "mutate the catalog through soul-audio-library LibraryStore::relink, not the raw importer op" },
 ]
+
+# Ratchets cognitive_complexity (enabled at `warn` in the workspace lints) just
+# above the stable crates' worst (a 130-complexity backend function); NEW
+# functions above it fail the gate, existing ones are grandfathered.
+cognitive-complexity-threshold = 135

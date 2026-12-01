@@ -146,8 +146,7 @@ fn bench_parallel_decode() {
 /// is absent. `SOUL_MEDIA_BENCH_LIB` overrides the default `E:\audio-library`.
 fn bench_lib_root() -> Option<PathBuf> {
     let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("E:/audio-library"));
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
     if root.is_dir() {
         Some(root)
     } else {
@@ -208,7 +207,7 @@ fn walk_images(root: &Path) -> Vec<PathBuf> {
 }
 
 fn file_len(p: &Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
 /// Decode a built-in raster (JPEG/PNG/WebP/...) to RGBA8 via the `image` crate: the same
@@ -441,9 +440,7 @@ fn bench_real_throughput() {
         batch.len()
     );
 
-    let cores = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4);
+    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
     let mut single_ms = 0.0_f64;
     for &workers in &[1usize, 2, 4, 6] {
         let next = AtomicUsize::new(0);
@@ -557,4 +554,716 @@ fn bench_scan_disk_hit() {
          ThumbHash placeholder available instantly"
     );
     let _ = std::fs::remove_dir_all(&disk_root);
+}
+
+/// The scans de-duplication win (Resp-D Fix 1), measured two ways:
+///   * a SYNTHETIC Genshin-shaped duplicate album that ALWAYS runs: `N` unique scans each also
+///     present as a byte-identical `Disc 1 - ` copy (the plain name parsed as disc 0, the prefixed
+///     copy as disc 1), with no content hash and matching `(size, dims)` -- the real-library shape.
+///     `build_scan_model` must collapse it to `N` single-disc survivors; that invariant is asserted
+///     RELEASE-gated (a debug build just prints, mirroring `bench_nav_first_paint`); and
+///   * a REAL-library layer (self-skips when `SOUL_MEDIA_BENCH_LIB` is absent): the richest album's
+///     raw image-scan count vs its unique count after dedup, `multi_disc` before/after, and the cold
+///     scan-grid "all thumbs ready" wall-clock for the RAW set (decodes the duplicates too) vs the
+///     DEDUPED set, on the decode pool. The per-scan cold JXL decode is unchanged (jxl-oxide 0.12.6
+///     exposes no reduced-resolution decode; see `bench_scan_disk_hit` for the per-scan number), so
+///     the grid-fill win is entirely the duplicate decodes the dedup removes (~2x for this album).
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_scan_grid_dedup() {
+    use soul_player_host::{AlbumUidRef, ImageFormat, PlayerHandle, SideKind, SideRole, SideView};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // ---- Synthetic layer: a purely-duplicate "multi-disc" album (always runs) ------------------
+    const N: u32 = 35;
+    let mk = |index: u32, disc: u8, name: String, w: u16, h: u16, size: u64| SideView {
+        index,
+        kind: SideKind::Image,
+        role: SideRole::Booklet,
+        disc,
+        format: Some(ImageFormat::Jxl),
+        width: w,
+        height: h,
+        name,
+        content_key: 0, // a local scan computes none; dedup falls back to (size, dims)
+        size,
+        mtime_s: 0,
+    };
+    let mut views: Vec<SideView> = Vec::new();
+    for k in 0..N {
+        // Distinct dims + size per UNIQUE scan (distinct pictures never alias); the `Disc 1 - `
+        // copy is byte-identical to its plain sibling (same size + dims), so it collapses.
+        let (w, h) = (4000 + u16::try_from(k).unwrap(), 2700);
+        let size = 5_000_000 + u64::from(k);
+        views.push(mk(2 * k, 0, format!("booklet ({k}).jxl"), w, h, size));
+        views.push(mk(
+            2 * k + 1,
+            1,
+            format!("Disc 1 - booklet ({k}).jxl"),
+            w,
+            h,
+            size,
+        ));
+    }
+    let album = AlbumUidRef {
+        source_uid: 1,
+        album_uid: 1,
+    };
+    let model = crate::scans::build_scan_model(&views, album, None);
+    let raw = views.len();
+    let unique = model.items.len();
+    println!(
+        "[bench] synthetic dedup: {raw} raw sides -> {unique} unique, multi_disc {}",
+        model.multi_disc
+    );
+    if cfg!(debug_assertions) {
+        if unique != N as usize || model.multi_disc {
+            println!(
+                "    (debug build: got {unique} unique / multi_disc {}, expected {N} / false; run --release to gate)",
+                model.multi_disc
+            );
+        }
+    } else {
+        assert_eq!(
+            unique, N as usize,
+            "every byte-identical duplicate collapses to one representative"
+        );
+        assert!(
+            !model.multi_disc,
+            "an album whose only second disc was duplicate files is single-disc"
+        );
+    }
+
+    // ---- Real-library layer (self-skips when the library is absent) ----------------------------
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let _g = crate::config::use_test_config_dir();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(root, true)]).expect("scan the library");
+    let s = crate::State::new(host);
+    let mut refs: Vec<AlbumUidRef> = s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let raw_image_count = |a: &AlbumUidRef| {
+        s.host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == SideKind::Image)
+            .count()
+    };
+    let Some(album) = refs.iter().copied().max_by_key(raw_image_count) else {
+        println!("[bench] no album with image sides; skipping real dedup");
+        return;
+    };
+    let views = s.host.album_side_views(album);
+    let cover = s.host.album_cover_side_index(album);
+    // Raw image sides shown in the grid today (every image side minus the header cover file).
+    let raw_sides: Vec<(u32, Option<ImageFormat>)> = views
+        .iter()
+        .filter(|v| v.kind == SideKind::Image && Some(v.index) != cover)
+        .map(|v| (v.index, v.format))
+        .collect();
+    let model = crate::scans::build_scan_model(&views, album, cover);
+    let unique_sides: Vec<(u32, Option<ImageFormat>)> =
+        model.items.iter().map(|i| (i.index, i.format)).collect();
+    let raw = raw_sides.len();
+    let unique = unique_sides.len();
+    println!(
+        "[bench] REAL scan dedup: richest album {raw} grid scans -> {unique} unique ({} duplicates collapsed), multi_disc {}",
+        raw.saturating_sub(unique),
+        model.multi_disc
+    );
+
+    // Cold scan-grid fill: decode each side at the 256px grid thumb tier on a worker pool (full JXL
+    // decode + downscale, the fallback path), read-only. The dups decode identically, so the RAW
+    // set is the "before" wall-clock and the deduped set the "after".
+    const THUMB_PX: u32 = 256;
+    let workers = crate::media::pool::pool_size();
+    let fill = |sides: &[(u32, Option<ImageFormat>)]| -> std::time::Duration {
+        let next = AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                let host = s.host.clone();
+                let next = &next;
+                sc.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= sides.len() {
+                            break;
+                        }
+                        let (index, format) = sides[i];
+                        let Ok(side) = host.side_bytes(album, index) else {
+                            continue;
+                        };
+                        if side.bytes.len() as u64 > crate::media::decode::MAX_DECODE_BYTES {
+                            continue;
+                        }
+                        match crate::media::decode::decode_kind(format) {
+                            crate::media::decode::Decode::Jxl => {
+                                if let Ok((w, h, rgba)) =
+                                    crate::media::decode::decode_jxl_rgba(&side.bytes)
+                                {
+                                    let _ = std::hint::black_box(
+                                        crate::media::decode::downscale_rgba(w, h, rgba, THUMB_PX),
+                                    );
+                                }
+                            }
+                            crate::media::decode::Decode::ImageCrate => {
+                                let _ =
+                                    std::hint::black_box(crate::media::decode::decode_any_rgba(
+                                        &side.bytes,
+                                        &side.mime,
+                                        THUMB_PX,
+                                    ));
+                            }
+                            crate::media::decode::Decode::Broken => {}
+                        }
+                    }
+                });
+            }
+        });
+        t.elapsed()
+    };
+    let raw_fill = fill(&raw_sides);
+    let deduped_fill = fill(&unique_sides);
+    let speedup = raw_fill.as_secs_f64() / deduped_fill.as_secs_f64().max(f64::MIN_POSITIVE);
+    println!(
+        "[bench] cold scan-grid fill ({workers} workers): RAW {raw} scans {raw_fill:?} -> DEDUPED {unique} scans {deduped_fill:?} ({speedup:.2}x faster)"
+    );
+    println!(
+        "[bench] scan-grid HEADLINE: content dedup shows each scan once ({raw} -> {unique}) and the \
+         cold grid decodes only the unique scans; the per-scan cold JXL decode is unchanged \
+         (jxl-oxide 0.12.6 has no reduced-resolution decode)."
+    );
+}
+
+/// `n` cold decodes of `sides` (as `media::decode` does for a scan thumb), spread over
+/// `workers` threads pulling a shared index in submission order (mirrors
+/// `bench_scan_grid_dedup`'s own `fill` helper, duplicated here so a per-item completion
+/// time is recorded too): returns each item's elapsed time SINCE THE BATCH STARTED, in its
+/// original `sides` order, so a caller can read off "when is the k-th-submitted item done"
+/// regardless of how many more are queued behind it. No `MediaCache` -- a raw decode read
+/// straight off disk through the host, so neither arm of a before/after comparison can be
+/// shortcut by the other's cache.
+fn timed_decode_fill(
+    host: &soul_player_host::PlayerHandle,
+    album: soul_player_host::AlbumUidRef,
+    sides: &[(u32, Option<soul_player_host::ImageFormat>)],
+    workers: usize,
+    thumb_px: u32,
+) -> Vec<std::time::Duration> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<Option<std::time::Duration>>> = Mutex::new(vec![None; sides.len()]);
+    let t = Instant::now();
+    std::thread::scope(|sc| {
+        for _ in 0..workers.max(1) {
+            let host = host.clone();
+            let next = &next;
+            let done = &done;
+            sc.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= sides.len() {
+                        break;
+                    }
+                    let (index, format) = sides[i];
+                    if let Ok(side) = host.side_bytes(album, index)
+                        && side.bytes.len() as u64 <= crate::media::decode::MAX_DECODE_BYTES
+                    {
+                        match crate::media::decode::decode_kind(format) {
+                            crate::media::decode::Decode::Jxl => {
+                                if let Ok((w, h, rgba)) =
+                                    crate::media::decode::decode_jxl_rgba(&side.bytes)
+                                {
+                                    let _ = std::hint::black_box(
+                                        crate::media::decode::downscale_rgba(w, h, rgba, thumb_px),
+                                    );
+                                }
+                            }
+                            crate::media::decode::Decode::ImageCrate => {
+                                let _ =
+                                    std::hint::black_box(crate::media::decode::decode_any_rgba(
+                                        &side.bytes,
+                                        &side.mime,
+                                        thumb_px,
+                                    ));
+                            }
+                            crate::media::decode::Decode::Broken => {}
+                        }
+                    }
+                    done.lock().unwrap()[i] = Some(t.elapsed());
+                }
+            });
+        }
+    });
+    done.into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|o| o.unwrap_or_default())
+        .collect()
+}
+
+/// A fresh temp library dir unique to this bench run (process id + an atomic counter),
+/// mirroring `main.rs`'s own (private, so not reusable here) `e2e_lib_dir` test helper.
+fn bench_scan_fixture_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "soul_bench_scans_{tag}_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the bench fixture root");
+    dir
+}
+
+/// Resp-E (decode scans visible-first): the Scans grid is now ONE virtualized
+/// `El::virtual_rows` list (`views::scans::section`), so first paint builds only the
+/// on-screen window of cells -- and so schedules a decode (`State::media::scan_image`) only
+/// for those -- instead of every scan unconditionally. Measured two ways, mirroring
+/// `bench_scan_grid_dedup`'s dual layers:
+///   * a SYNTHETIC 40-scan single-disc album, ALWAYS runs: rendered through the REAL
+///     top-level `view` (a `rune::Runtime`) in a SHORT window. GATES (release-only,
+///     mirroring `bench_nav_first_paint`/`bench_scan_grid_dedup`; a debug build just prints)
+///     that first paint builds strictly fewer `scan-*` cells than the full 40 -- the exact
+///     regression this task exists to prevent is a return to building every scan
+///     unconditionally. Deterministic (counts built elements, not a wall-clock), so it runs
+///     in CI with no real library; and
+///   * a REAL-library layer (self-skips when `SOUL_MEDIA_BENCH_LIB` is absent): the richest
+///     album's cells-built-on-first-paint (the same Runtime technique) as a fraction of its
+///     total scans, then the POOL-level "time to first row ready" BEFORE (every scan
+///     scheduled at once, as the old unconditional grid did) vs AFTER (only the measured
+///     first-paint window scheduled), plus the full-grid cold fill PRINTED as the baseline
+///     (unchanged by this task -- see `bench_scan_grid_dedup` / `bench_scan_disk_hit` for the
+///     per-scan decode cost, which this task does not touch).
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_scan_grid_virtualize_first_paint() {
+    use rune::{Env, Runtime};
+    use soul_player_host::{AlbumUidRef, PlayerHandle, SideKind};
+    use std::collections::HashSet;
+
+    /// `scan-*`-keyed elements mounted after two frames (the second reads back the measured
+    /// content-pane width, the same convention every `views::scans` Runtime test uses).
+    fn built_scan_cells(rt: &mut Runtime<crate::State>) -> HashSet<u32> {
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+            .collect()
+    }
+
+    // ---- Synthetic layer: a 40-scan single-disc album, ALWAYS runs -----------------------------
+    const SYN_N: u32 = 40;
+    let _cfg = crate::config::use_test_config_dir();
+    let host = PlayerHandle::offline();
+    let root = bench_scan_fixture_dir("virtualize");
+    crate::test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &crate::test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    for i in 1..=SYN_N {
+        // Distinct WIDTH per scan (height fixed) so the content-dedup (keyed on `(size,
+        // dims)` for a local scan with no content hash) keeps every one, and each cell is
+        // near-square (unlike an extreme aspect, which could make even ONE row taller than a
+        // short bench window).
+        let img = image::RgbImage::from_pixel(160 + i, 160, image::Rgb([60, 200, 60]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("encode the synthetic scan fixture");
+        crate::test_fixtures::put(
+            &root,
+            &format!("Album/booklet ({i}).png"),
+            &buf.into_inner(),
+        );
+    }
+    host.set_sources(&[(root.clone(), true)])
+        .expect("scan the synthetic bench library");
+    let mut s = crate::State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the synthetic album has a durable ref");
+    let syn_total = s
+        .scan_model(&album)
+        .expect("the synthetic album has image scans")
+        .items
+        .len();
+    assert_eq!(
+        syn_total, SYN_N as usize,
+        "every distinct-width synthetic scan survives the content dedup"
+    );
+    s.media.wire(Arc::new(|| {}));
+    s.open_album = Some(crate::AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = crate::Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, crate::view, (900.0, 220.0), env);
+    rt.set_live_waker(Arc::new(|| {}));
+    let built = built_scan_cells(&mut rt);
+    println!(
+        "[bench] scan-grid virtualize SYNTHETIC: {syn_total} scans, first paint built {} cells",
+        built.len()
+    );
+    if cfg!(debug_assertions) {
+        if built.len() >= syn_total {
+            println!(
+                "    (debug build: built {} of {syn_total}; run --release to gate)",
+                built.len()
+            );
+        }
+    } else {
+        assert!(
+            !built.is_empty(),
+            "first paint must build at least the on-screen window (non-vacuous)"
+        );
+        assert!(
+            built.len() < syn_total,
+            "first paint must build only the on-screen window, not every one of the \
+             {syn_total} synthetic scans (built {})",
+            built.len()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    // ---- Real-library layer (self-skips when the library is absent) ----------------------------
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let _g = crate::config::use_test_config_dir();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(root, true)]).expect("scan the library");
+    let s = crate::State::new(host);
+    let mut refs: Vec<AlbumUidRef> = s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let raw_image_count = |a: &AlbumUidRef| {
+        s.host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == SideKind::Image)
+            .count()
+    };
+    let Some(album) = refs.iter().copied().max_by_key(raw_image_count) else {
+        println!("[bench] no album with image sides; skipping scan-grid virtualize real layer");
+        return;
+    };
+    let views = s.host.album_side_views(album);
+    let cover = s.host.album_cover_side_index(album);
+    let model = crate::scans::build_scan_model(&views, album, cover);
+    let n = model.items.len();
+    if n == 0 {
+        println!("[bench] richest album has no scans; skipping scan-grid virtualize real layer");
+        return;
+    }
+    let host_for_decode = s.host.clone();
+
+    let mut s = s;
+    s.media.wire(Arc::new(|| {}));
+    s.open_album = Some(crate::AlbumRef {
+        key: 0,
+        name: "richest".into(),
+        album: Some(album),
+    });
+    s.route = crate::Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, crate::view, (1100.0, 500.0), env);
+    rt.set_live_waker(Arc::new(|| {}));
+    let built = built_scan_cells(&mut rt);
+    let first_row = built.len().clamp(1, n);
+    println!(
+        "[bench] scan-grid virtualize REAL: richest album {n} scans, first paint built {} cells \
+         ({:.0}% of the grid)",
+        built.len(),
+        100.0 * built.len() as f64 / n as f64
+    );
+
+    // Pool-level "time to first row ready": BEFORE (every scan competing on the pool, exactly
+    // as the old unconditional grid scheduled them) vs AFTER (only the measured first-paint
+    // window scheduled). The per-scan decode cost is UNCHANGED by this task (a separate
+    // follow-up); only which scans compete for the pool differs.
+    let sides: Vec<(u32, Option<soul_player_host::ImageFormat>)> =
+        model.items.iter().map(|i| (i.index, i.format)).collect();
+    const THUMB_PX: u32 = 256;
+    let workers = crate::media::pool::pool_size();
+    let before_times = timed_decode_fill(&host_for_decode, album, &sides, workers, THUMB_PX);
+    let before_first_row_ready = before_times[..first_row]
+        .iter()
+        .max()
+        .copied()
+        .unwrap_or_default();
+    let before_full_fill = before_times.iter().max().copied().unwrap_or_default();
+    let after_times = timed_decode_fill(
+        &host_for_decode,
+        album,
+        &sides[..first_row],
+        workers,
+        THUMB_PX,
+    );
+    let after_first_row_ready = after_times.iter().max().copied().unwrap_or_default();
+
+    println!(
+        "[bench] scan-grid HEADLINE ({workers} workers): BEFORE (eager) built all {n} cells, \
+         scheduled all {n} decodes, first-{first_row}-ready {before_first_row_ready:?} (full \
+         {n}-scan cold fill {before_full_fill:?}, printed as the baseline) -> AFTER \
+         (virtualized) built {} cells, scheduled {first_row} decodes, first-{first_row}-ready \
+         {after_first_row_ready:?}",
+        built.len()
+    );
+}
+
+/// Decoder performance overhaul (decoder-perf Resp-F): "benchmark it all". Measured two ways, like
+/// the other benches:
+///   * a SYNTHETIC layer that ALWAYS runs and GATES (release-only, a debug build just prints) the
+///     stable invariants - the rayon-parallel viewer decoder is byte-identical to the single-
+///     threaded grid decoder (pixels never depend on threading; Win 2), and the pool-width formula
+///     stays in 2..=12 (Win 1) - plus a per-format cold-decode cost table on a large synthetic
+///     image (PNG, JPEG full-res via the image crate's zune-jpeg vs JPEG decoded-at-scale via
+///     jpeg-decoder; Win 3), printed as machine-variable baselines; and
+///   * a REAL-library layer (self-skips when SOUL_MEDIA_BENCH_LIB is absent) that measures the
+///     headline on the ACTUAL pain: a full-res JXL scan decoded single-threaded (the grid path)
+///     vs with the rayon runner (the viewer path), the ~5-6x the decoder swap buys; the largest
+///     JPEG cover full-res vs decoded-at-scale; and the cold scan-grid fill at pool=6 vs pool=12
+///     (Win 1 pool-size sensitivity).
+///
+/// The per-scan JXL baseline BEFORE this task (jxl-oxide 0.12.6, single global-rayon decode) was
+/// ~480-600 ms on a 4072x2716 scan; AFTER, the single-threaded grid decode is ~a wash with that and
+/// the rayon viewer decode is ~90-110 ms (research `.superpowers/sdd/decoder-perf-research.md`).
+/// jxl-oxide is removed, so the "before" is that documented baseline, not a live reference; the
+/// numbers printed here are the AFTER measurements on this machine.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_decoder_perf() {
+    use crate::media::decode::{
+        Produced, decode_any_rgba, decode_jxl_rgba, decode_jxl_rgba_parallel,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // ---- Synthetic invariants (always run) --------------------------------------------------
+    let tiny = fixture_jxl();
+    let single = decode_jxl_rgba(&tiny).expect("tiny fixture decodes single-threaded");
+    let parallel = decode_jxl_rgba_parallel(&tiny).expect("tiny fixture decodes parallel");
+    let cores = std::thread::available_parallelism().map_or(4, |p| p.get());
+    let pool = crate::media::pool::pool_size();
+    println!(
+        "[bench] decoder parity (tiny 2x2 fixture): single {} B, parallel {} B, equal {}",
+        single.2.len(),
+        parallel.2.len(),
+        single == parallel
+    );
+    println!("[bench] pool width (Win 1): {pool} workers on {cores} cores");
+    if cfg!(debug_assertions) {
+        if single != parallel {
+            println!("    (debug build: parity mismatch; run --release to gate)");
+        }
+    } else {
+        assert_eq!(
+            single, parallel,
+            "the rayon runner must not change the decoded pixels"
+        );
+        assert!(
+            (2..=12).contains(&pool),
+            "the pool width stays in 2..=12 (Win 1 formula)"
+        );
+    }
+
+    // ---- Synthetic per-format cold decode cost (always available) ---------------------------
+    const SYN: u32 = 2048;
+    let jpeg = fixture_jpeg(SYN);
+    time_ms("JPEG 2048 full-res decode (image/zune-jpeg)", 10, || {
+        let _ = std::hint::black_box(image::load_from_memory(&jpeg).map(|i| i.to_rgba8()));
+    });
+    time_ms(
+        "JPEG 2048 -> 256 decoded-at-scale (jpeg-decoder, Win 3)",
+        10,
+        || {
+            let _ = std::hint::black_box(decode_any_rgba(&jpeg, "image/jpeg", 256));
+        },
+    );
+    let mut png_img = image::RgbImage::new(SYN, SYN);
+    for (x, y, p) in png_img.enumerate_pixels_mut() {
+        *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, 70]);
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(png_img)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode synthetic png");
+    let png = png.into_inner();
+    time_ms(
+        "PNG 2048 full-res decode (image, no reduced-res path)",
+        10,
+        || {
+            let _ = std::hint::black_box(image::load_from_memory(&png).map(|i| i.to_rgba8()));
+        },
+    );
+
+    // The median-ms of `runs` cold decodes of `f` (house min/median style), for an explicit speedup.
+    let median_ms = |runs: u32, f: &mut dyn FnMut()| -> f64 {
+        let mut times = Vec::with_capacity(runs as usize);
+        for _ in 0..runs {
+            let t = Instant::now();
+            f();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        min_median(&times).1
+    };
+
+    // ---- Real-library layer (self-skips) ----------------------------------------------------
+    let Some(root) = bench_lib_root() else {
+        return;
+    };
+    let images = walk_images(&root);
+    println!(
+        "[bench] library {} -- {} image files",
+        root.display(),
+        images.len()
+    );
+
+    // The headline: a full-res JXL scan decoded single-threaded (grid) vs with the rayon runner
+    // (viewer). This is the ~5-6x the jxl-oxide -> jxl swap + runner buys on one image.
+    if let Some(jxl) = images
+        .iter()
+        .filter(|p| is_jxl(p))
+        .max_by_key(|p| file_len(p))
+    {
+        let bytes = std::fs::read(jxl).unwrap_or_default();
+        match decode_jxl_rgba(&bytes) {
+            Ok((w, h, _)) => {
+                println!(
+                    "[bench] PAIN JXL scan: {} -- {w}x{h} source, {:.1} MB on disk",
+                    jxl.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                    bytes.len() as f64 / 1e6
+                );
+                bench_cold("JXL scan single-threaded (grid path)", 5, || {
+                    decode_jxl_rgba(&bytes)
+                        .ok()
+                        .map(|(w, h, r)| (w, h, r.len()))
+                });
+                bench_cold("JXL scan rayon runner (viewer path)", 5, || {
+                    decode_jxl_rgba_parallel(&bytes)
+                        .ok()
+                        .map(|(w, h, r)| (w, h, r.len()))
+                });
+                let st = median_ms(5, &mut || {
+                    let _ = std::hint::black_box(decode_jxl_rgba(&bytes));
+                });
+                let par = median_ms(5, &mut || {
+                    let _ = std::hint::black_box(decode_jxl_rgba_parallel(&bytes));
+                });
+                println!(
+                    "[bench] JXL HEADLINE ({cores} cores): single-threaded {st:.1} ms (grid) -> rayon runner {par:.1} ms (viewer), {:.2}x faster per-image",
+                    st / par.max(f64::MIN_POSITIVE)
+                );
+            }
+            Err(e) => println!("[bench] largest JXL failed to decode: {e}"),
+        }
+    } else {
+        println!("[bench] no JXL scan found; skipping the JXL headline");
+    }
+
+    // JPEG cover: full-res (image/zune-jpeg) vs decoded-at-scale to a 256px tile (Win 3).
+    if let Some(cover) = images
+        .iter()
+        .filter(|p| is_cover(p) && ext_lower(p).starts_with("jp"))
+        .max_by_key(|p| file_len(p))
+    {
+        let bytes = std::fs::read(cover).unwrap_or_default();
+        println!(
+            "[bench] JPEG cover: {} ({:.1} MB on disk)",
+            cover.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+            bytes.len() as f64 / 1e6
+        );
+        bench_cold("JPEG cover full-res (image/zune-jpeg)", 5, || {
+            decode_image_rgba(&bytes).map(|(w, h, r)| (w, h, r.len()))
+        });
+        bench_cold(
+            "JPEG cover -> 256 decoded-at-scale (jpeg-decoder)",
+            5,
+            || match decode_any_rgba(&bytes, "image/jpeg", 256) {
+                Produced::Rgba { w, h, rgba } => Some((w, h, rgba.len())),
+                _ => None,
+            },
+        );
+        let full = median_ms(5, &mut || {
+            let _ = std::hint::black_box(decode_image_rgba(&bytes));
+        });
+        let scaled = median_ms(5, &mut || {
+            let _ = std::hint::black_box(decode_any_rgba(&bytes, "image/jpeg", 256));
+        });
+        println!(
+            "[bench] JPEG cover (Win 3): full-res {full:.1} ms -> decoded-at-scale {scaled:.1} ms, {:.2}x faster",
+            full / scaled.max(f64::MIN_POSITIVE)
+        );
+    } else {
+        println!("[bench] no JPEG cover found; skipping the JPEG decode-at-scale comparison");
+    }
+
+    // Pool-size sensitivity (Win 1): the richest JXL batch cold-filled single-threaded per worker,
+    // at the OLD flat ceiling (pool=6) vs the NEW one (pool=12). Each decode is single-threaded, so
+    // this isolates the throughput the extra pool workers buy on a grid of different scans.
+    let mut jxls: Vec<PathBuf> = images.iter().filter(|p| is_jxl(p)).cloned().collect();
+    jxls.sort_by_key(|b| std::cmp::Reverse(file_len(b)));
+    jxls.truncate(24);
+    if jxls.is_empty() {
+        println!("[bench] no JXL batch for the pool-size sensitivity sweep");
+        return;
+    }
+    let batch: Vec<Arc<[u8]>> = jxls
+        .iter()
+        .filter_map(|p| {
+            std::fs::read(p)
+                .ok()
+                .map(|b| Arc::from(b.into_boxed_slice()))
+        })
+        .collect();
+    let fill = |workers: usize| -> std::time::Duration {
+        let next = AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let batch = &batch;
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= batch.len() {
+                            break;
+                        }
+                        let _ = std::hint::black_box(decode_jxl_rgba(&batch[i]));
+                    }
+                });
+            }
+        });
+        t.elapsed()
+    };
+    let at6 = fill(6);
+    let at12 = fill(12);
+    println!(
+        "[bench] pool-size sensitivity (Win 1): {} scans cold-fill, pool=6 {at6:?} -> pool=12 {at12:?}, {:.2}x faster grid throughput on this {cores}-core box",
+        batch.len(),
+        at6.as_secs_f64() / at12.as_secs_f64().max(f64::MIN_POSITIVE)
+    );
 }

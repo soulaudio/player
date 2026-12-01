@@ -370,7 +370,7 @@ fn choose_image_button(target: ArtworkTarget, p: &Palette) -> El {
                     };
                     let scale = FRAME / (src_w.min(src_h).max(1) as f32);
                     s.artwork_crop = Some(ArtworkCrop {
-                        target: target.clone(),
+                        target,
                         source: path,
                         src_w,
                         src_h,

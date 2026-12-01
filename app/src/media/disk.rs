@@ -306,7 +306,7 @@ mod tests {
         let leftover: Vec<_> = std::fs::read_dir(shard)
             .unwrap()
             .flatten()
-            .filter(|e| e.path().extension().map(|x| x == "tmp").unwrap_or(false))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
             .collect();
         assert!(leftover.is_empty(), "temp file renamed away");
     }
@@ -398,7 +398,7 @@ mod tests {
             .unwrap()
             .flatten()
             .flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().flatten())
-            .filter(|e| e.path().extension().map(|x| x == "thumb").unwrap_or(false))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "thumb"))
             .count();
         assert_eq!(
             remaining, 1,

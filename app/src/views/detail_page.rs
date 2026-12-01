@@ -73,7 +73,7 @@ fn hero_artwork(
                     .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| {
-                        crate::open_cover_viewer(s, HeroArt::Cover { id, circular })
+                        crate::open_cover_viewer(s, HeroArt::Cover { id, circular });
                     })
                     .child(cover(s, Some(id), DETAIL_COVER, corner, p, scale)),
                 p,
@@ -105,7 +105,7 @@ fn hero_artwork(
                                 path: viewer_path.clone(),
                                 circular,
                             },
-                        )
+                        );
                     })
                     .child(cover_from_path(s, &path, DETAIL_COVER, corner, p, scale)),
                 p,
@@ -310,7 +310,7 @@ pub(crate) fn play_all_pill(key: &str, ids: Vec<u32>, p: &Palette) -> El {
             st.host.send(Command::PlayContext {
                 ids: ids.clone(),
                 start: 0,
-            })
+            });
         })
         .child(
             row()

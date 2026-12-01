@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/soul-player-backend", "crates/soul-server"]
+members = ["crates/soul-player-backend", "crates/soul-server", "xtask"]
 # `alloc-probe` is a standalone leaf crate with its own `[workspace]` (a dev-only
 # allocation probe). The backend dev-depends on it by path for the
 # `bench_data_pipeline_at_scale` profiling run; since it lives inside this
@@ -27,3 +27,17 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+# Curated complexity/smell lints at `warn`; the gate's `clippy -- -D warnings`
+# promotes them to errors. Matches soul-audio-core. cognitive_complexity is
+# ratcheted via clippy.toml. Deliberately NOT enabled: too_many_lines (not
+# configurable), needless_pass_by_value / unnecessary_wraps (signature churn),
+# manual_let_else / match_same_arms (not machine-fixable).
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+return_self_not_must_use = "warn"

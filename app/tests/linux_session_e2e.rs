@@ -361,14 +361,15 @@ fn publishes_cover_art_that_resolves_and_stays_bounded() {
         app.signal_and_wait("TERM"),
         "the app should exit on SIGTERM"
     );
-    let covers: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
+    let covers: Vec<String> = std::fs::read_dir(&dir).map_or_else(
+        |_| Vec::new(),
+        |rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .filter(|n| n.starts_with("cover-"))
                 .collect()
-        })
-        .unwrap_or_default();
+        },
+    );
     // Count, not name: `staged_library` stages enough copies to play for
     // `PLAYING_SECONDS`, so the player legitimately advances past the track whose
     // artUrl was captured above, and the one surviving cover is a LATER track's.

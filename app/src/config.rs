@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use soul_player_host::{
-    Band, BandKind, DspChain, DspUnit, EqUnit, MAX_BANDS, Profile, ProfileSet, ReplayGainMode,
-    SCAN_CACHE_VERSION, ScanCache, TrackLoudness, default_bands,
+    Band, BandKind, DspChain, DspUnit, EqUnit, Identity, MAX_BANDS, Metadata, Profile, ProfileSet,
+    ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, TrackLoudness,
+    default_bands,
 };
 // The persisted profile/chain exchange format now lives in the shared `soul-audio-dsp`
 // crate (re-exported through the host), so the DAP reads the identical shapes. This
@@ -253,6 +254,15 @@ struct Config {
     /// defaults still take effect; a config from before rebinding loads this as empty.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     keybinds: HashMap<String, String>,
+    /// Settings → Behavior: when the window is closed, keep Soul Player running in
+    /// the system tray (still playing) instead of quitting. Opt-in (default off), so a
+    /// config from before this setting keeps the long-standing "close quits" behaviour.
+    #[serde(default)]
+    minimize_to_tray: bool,
+    /// Whether the one-time "still running in the tray" hint has been shown. Set the
+    /// first time the window hides to the tray so the hint never repeats. Default off.
+    #[serde(default)]
+    tray_hint_seen: bool,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
@@ -423,6 +433,8 @@ impl Default for Config {
             update_auto_install: false,
             move_prompt_kept: None,
             keybinds: HashMap::new(),
+            minimize_to_tray: false,
+            tray_hint_seen: false,
         }
     }
 }
@@ -476,6 +488,77 @@ fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Write `bytes` to `path` **durably**: write a sibling temp file, `fsync` it, then
+/// atomically rename it over the target and run the post-rename durability barrier
+/// ([`fsync_target_and_parent`]). Stronger than [`atomic_write`], which only
+/// guarantees a reader never sees a torn file: a crash right after the rename can
+/// still drop the new contents, or the rename's directory entry, from the OS
+/// write-back cache. This is for the one piece of state that must never be lost
+/// once something depending on it has happened, the per-root library [`Identity`]:
+/// a bake carrying freshly minted uids is published only after
+/// [`persist_identity`](FileScanState::persist_identity) returns `Ok`. So **every**
+/// durability step's error is propagated, including the barrier's: a failed barrier
+/// fails the write, and the host then holds the bake rather than hand out uids whose
+/// identity may not survive a crash (which would let the next scan re-mint and
+/// reuse them in the SAME namespace, a true uid reuse, not the safe fresh-namespace
+/// reset). On unix the barrier fsyncs the parent directory so the rename's directory
+/// entry is durable; on Windows there is no portable directory fsync, so the
+/// rename's durability rests on NTFS write ordering and the barrier re-fsyncs the
+/// file. The temp is removed on any failure. The caller ensures the parent dir
+/// exists.
+pub fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    durable_write_barriered(path, bytes, fsync_target_and_parent)
+}
+
+/// [`durable_write`] with the post-rename durability barrier injected, so a test can
+/// make the barrier fail and assert its error is propagated (never swallowed).
+fn durable_write_barriered(
+    path: &Path,
+    bytes: &[u8],
+    barrier: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // Write + fsync the whole contents to the temp file before renaming it into
+    // place, so the rename can only ever expose complete, on-disk bytes.
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename's directory entry (and, belt-and-braces, the file) is not durable
+    // until the barrier returns. Its error is PROPAGATED, not swallowed: a failed
+    // barrier means the write may not survive a crash, so the caller must treat the
+    // identity as unpersisted and hold the bake.
+    barrier(path)
+}
+
+/// The post-rename durability barrier: re-fsync the renamed target, and on unix
+/// fsync the parent directory so the rename's directory entry is durable. The file
+/// is reopened with write access so `FlushFileBuffers` is permitted on Windows (a
+/// read-only handle refuses it). Windows has no portable directory fsync, so the
+/// rename's durability there rests on NTFS write ordering.
+fn fsync_target_and_parent(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Write the config as pretty TOML (best-effort).
@@ -758,6 +841,30 @@ pub fn load_show_loudness_columns() -> bool {
 pub fn save_show_loudness_columns(show: bool) {
     let mut cfg = load();
     cfg.show_loudness_columns = show;
+    save(&cfg);
+}
+
+/// Settings → Behavior: keep running in the tray when the window is closed. Default `false`.
+pub fn load_minimize_to_tray() -> bool {
+    load().minimize_to_tray
+}
+
+/// Persist the minimize-to-tray preference.
+pub fn save_minimize_to_tray(on: bool) {
+    let mut cfg = load();
+    cfg.minimize_to_tray = on;
+    save(&cfg);
+}
+
+/// Whether the one-time "still running in the tray" hint has already been shown.
+pub fn load_tray_hint_seen() -> bool {
+    load().tray_hint_seen
+}
+
+/// Persist that the tray hint has been shown, so it never repeats.
+pub fn save_tray_hint_seen(seen: bool) {
+    let mut cfg = load();
+    cfg.tray_hint_seen = seen;
     save(&cfg);
 }
 
@@ -1285,54 +1392,48 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((mtime, m.len()))
 }
 
+/// Parse one 8-field legacy `loudness_cache.txt` line into `(metrics, mtime, size,
+/// path)`, or `None` if it is malformed (an older 4-field gain-only line parses as
+/// `None`). The path (the last field) may itself contain tabs.
+fn parse_legacy_loudness_line(line: &str) -> Option<(TrackLoudness, u64, u64, String)> {
+    let mut it = line.splitn(8, '\t');
+    let integrated_lufs = it.next()?.parse::<f32>().ok()?;
+    let lra = it.next()?.parse::<f32>().ok()?;
+    let true_peak_dbtp = it.next()?.parse::<f32>().ok()?;
+    let plr = it.next()?.parse::<f32>().ok()?;
+    let dr = it.next()?.parse::<f32>().ok()?;
+    let mtime = it.next()?.parse::<u64>().ok()?;
+    let size = it.next()?.parse::<u64>().ok()?;
+    let path = it.next()?.to_string();
+    Some((
+        TrackLoudness {
+            integrated_lufs,
+            lra,
+            true_peak_dbtp,
+            plr,
+            dr,
+        },
+        mtime,
+        size,
+        path,
+    ))
+}
+
 /// Read + validate the cache from `path` (the testable core). A line parses as the
-/// 8 tab-separated fields above (the path, the last field, may itself contain
-/// tabs), and is kept only when the file still matches the recorded mtime+size.
+/// 8 tab-separated fields above, and is kept only when the file still matches the
+/// recorded mtime+size.
 fn load_loudness_from(path: &Path) -> Vec<(PathBuf, TrackLoudness)> {
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for line in body.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut it = line.splitn(8, '\t');
-        let (Some(int), Some(lra), Some(tp), Some(plr), Some(dr), Some(mtime), Some(size), Some(p)) = (
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-        ) else {
-            continue;
-        };
-        let (Ok(int), Ok(lra), Ok(tp), Ok(plr), Ok(dr), Ok(mtime), Ok(size)) = (
-            int.parse::<f32>(),
-            lra.parse::<f32>(),
-            tp.parse::<f32>(),
-            plr.parse::<f32>(),
-            dr.parse::<f32>(),
-            mtime.parse::<u64>(),
-            size.parse::<u64>(),
-        ) else {
+        let Some((metrics, mtime, size, p)) = parse_legacy_loudness_line(line) else {
             continue;
         };
         let audio = PathBuf::from(p);
         if file_stamp(&audio) == Some((mtime, size)) {
-            out.push((
-                audio,
-                TrackLoudness {
-                    integrated_lufs: int,
-                    lra,
-                    true_peak_dbtp: tp,
-                    plr,
-                    dr,
-                },
-            ));
+            out.push((audio, metrics));
         }
     }
     out
@@ -1398,70 +1499,561 @@ fn record_loudness_to(
     atomic_write(cache_path, body)
 }
 
-// --- per-source scan cache (warm startup) ---
+// --- v2 loudness cache, keyed by the retag-stable audio content key ---
+//
+// `loudness.v2.tsv` keys metrics on `Catalog::audio_key` (the content-derived u64),
+// so a measured loudness survives a file move/rename and a metadata-only retag: the
+// key is the same as long as the audio payload is. The key itself is the freshness
+// stamp (a changed payload has a different key), so unlike the path-keyed
+// `loudness_cache.txt` above there is no mtime/size to validate. A track with no
+// content key (`audio_key == 0`, e.g. an ephemeral library) keeps using the
+// path-keyed side cache. The legacy cache is migrated in losslessly after a scan
+// (see [`migrate_legacy_loudness`]).
 
-/// The on-disk scan cache: the host's per-source [`ScanCache`] map plus the
-/// importer's [`SCAN_CACHE_VERSION`] it was written with. A load whose stored
-/// version doesn't match the running importer discards the whole cache (a cold
-/// re-scan) so no stale, differently-extracted field is ever reused.
-#[derive(Serialize, Deserialize)]
-struct PersistedCaches {
-    version: u32,
-    caches: HashMap<PathBuf, ScanCache>,
+/// `<config>/soul-player/loudness.v2.tsv`. One line per entry:
+/// `"<audio key:016x>\t<integrated>\t<lra>\t<true_peak>\t<plr>\t<dr>"`.
+pub fn loudness_v2_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("loudness.v2.tsv"))
 }
 
-/// `<config>/soul-player/scan_caches.bin`: the per-source scan caches, stored in
-/// postcard (binary): the map is path-keyed and the stamps are `u128`, neither of
-/// which TOML carries cleanly, and the cache is large enough that a compact format
-/// matters.
-pub fn scan_caches_path() -> Option<PathBuf> {
-    Some(soul_player_dir()?.join("scan_caches.bin"))
+/// The saved `(audio_key, metrics)` entries (empty if the file is missing /
+/// unreadable). No per-file validation: the key is content-derived, so an entry
+/// stays valid as long as some track still carries that audio key.
+pub fn load_loudness_v2() -> Vec<(u64, TrackLoudness)> {
+    loudness_v2_path().map_or_default(|p| load_loudness_v2_from(&p))
 }
 
-/// The persisted per-source scan caches (empty if the file is missing / unreadable
-/// / corrupt / written by an incompatible importer version). Seed the host with
-/// this at startup, **before** `set_sources`, so the first scan is a warm diff.
-pub fn load_scan_caches() -> HashMap<PathBuf, ScanCache> {
-    scan_caches_path().map_or_default(|p| load_scan_caches_from(&p))
-}
-
-/// Persist the host's current per-source scan caches (best-effort, a failed write
-/// never breaks the UI). Call after a scan so the next launch is warm.
-pub fn save_scan_caches(caches: &HashMap<PathBuf, ScanCache>) {
-    if let Some(p) = scan_caches_path() {
-        let _ = save_scan_caches_to(&p, caches);
+/// Record a freshly-computed metric set under its `audio_key` (best-effort; a failed
+/// write never breaks the UI). Upserts by key and rewrites the file, so the cache
+/// dedups rather than growing without bound.
+pub fn record_loudness_v2(audio_key: u64, loudness: &TrackLoudness) {
+    if let Some(p) = loudness_v2_path() {
+        let _ = record_loudness_v2_to(&p, audio_key, loudness);
     }
 }
 
-/// Read + version-check the cache from `path` (the testable core). A missing /
-/// unreadable / malformed file, or one whose stored version != the running
-/// [`SCAN_CACHE_VERSION`], yields an empty map (a cold start).
-fn load_scan_caches_from(path: &Path) -> HashMap<PathBuf, ScanCache> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return HashMap::new();
+/// Format one v2 line (no trailing newline).
+fn loudness_v2_line(audio_key: u64, loudness: &TrackLoudness) -> String {
+    let TrackLoudness {
+        integrated_lufs,
+        lra,
+        true_peak_dbtp,
+        plr,
+        dr,
+    } = *loudness;
+    format!("{audio_key:016x}\t{integrated_lufs}\t{lra}\t{true_peak_dbtp}\t{plr}\t{dr}")
+}
+
+/// Parse one `"<hex>\t<int>\t<lra>\t<tp>\t<plr>\t<dr>"` line, or `None` if malformed.
+fn parse_loudness_v2_line(line: &str) -> Option<(u64, TrackLoudness)> {
+    let mut it = line.split('\t');
+    let audio_key = u64::from_str_radix(it.next()?.trim(), 16).ok()?;
+    let integrated_lufs = it.next()?.parse::<f32>().ok()?;
+    let lra = it.next()?.parse::<f32>().ok()?;
+    let true_peak_dbtp = it.next()?.parse::<f32>().ok()?;
+    let plr = it.next()?.parse::<f32>().ok()?;
+    let dr = it.next()?.parse::<f32>().ok()?;
+    Some((
+        audio_key,
+        TrackLoudness {
+            integrated_lufs,
+            lra,
+            true_peak_dbtp,
+            plr,
+            dr,
+        },
+    ))
+}
+
+/// Read the v2 cache from `path` (the testable core).
+fn load_loudness_v2_from(path: &Path) -> Vec<(u64, TrackLoudness)> {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return Vec::new();
     };
-    match postcard::from_bytes::<PersistedCaches>(&bytes) {
-        Ok(p) if p.version == SCAN_CACHE_VERSION => p.caches,
-        _ => HashMap::new(),
-    }
+    body.lines().filter_map(parse_loudness_v2_line).collect()
 }
 
-/// Serialize `caches` (stamped with the current [`SCAN_CACHE_VERSION`]) to `path`
-/// in postcard (the testable core of [`save_scan_caches`]), creating the parent
-/// dir as needed.
-fn save_scan_caches_to(path: &Path, caches: &HashMap<PathBuf, ScanCache>) -> std::io::Result<()> {
+/// Upsert `(audio_key, metrics)` into the v2 cache at `path` and rewrite it (the
+/// testable core of [`record_loudness_v2`]). Existing lines reload verbatim (keyed
+/// by the audio key) so the upsert dedups.
+fn record_loudness_v2_to(
+    path: &Path,
+    audio_key: u64,
+    loudness: &TrackLoudness,
+) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let payload = PersistedCaches {
-        version: SCAN_CACHE_VERSION,
-        // Clone is unavoidable here (we borrow the host's live map); the cache is
-        // written once per scan, so the cost is immaterial.
-        caches: caches.clone(),
+    // (optional key, raw line): an unrecognized existing line is kept verbatim (keyless) so
+    // the upsert rewrite never silently drops it.
+    let mut lines: Vec<(Option<u64>, String)> = Vec::new();
+    if let Ok(body) = std::fs::read_to_string(path) {
+        for line in body.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let key = parse_loudness_v2_line(line).map(|(k, _)| k);
+            lines.push((key, line.to_string()));
+        }
+    }
+    let fresh = loudness_v2_line(audio_key, loudness);
+    let mut replaced = false;
+    for entry in &mut lines {
+        if entry.0 == Some(audio_key) {
+            entry.1 = fresh.clone();
+            replaced = true;
+        }
+    }
+    if !replaced {
+        lines.push((Some(audio_key), fresh));
+    }
+    let body = lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    atomic_write(path, body)
+}
+
+/// Migrate the legacy path-keyed `loudness_cache.txt` into the audio-key
+/// `loudness.v2.tsv`, losslessly. Call after each successful scan with the current
+/// library's live `(path, audio_key)` pairs. See
+/// [`migrate_legacy_loudness_between`] for the rules.
+pub fn migrate_legacy_loudness(live: &[(PathBuf, u64)]) {
+    let (Some(legacy), Some(v2)) = (loudness_cache_path(), loudness_v2_path()) else {
+        return;
     };
-    let bytes = postcard::to_allocvec(&payload)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    atomic_write(path, bytes)
+    let _ = migrate_legacy_loudness_between(&legacy, &v2, live);
+}
+
+/// The testable core of [`migrate_legacy_loudness`] over explicit paths. A legacy
+/// line whose path is a **live** track (in `live`) AND whose recorded mtime+size
+/// still match the file on disk is converted to that track's audio key and written
+/// to v2 (unless v2 already holds that key: the existing v2 entry wins, keeping a
+/// repeat run a no-op); a converted line and a **provably-stale** one (the file is
+/// present but its stamp differs) are dropped; every other line (an absent/offline
+/// file, or a present file that is not a live track) is kept. The legacy file is
+/// rewritten with the kept lines only when something changed, and deleted once
+/// empty.
+fn migrate_legacy_loudness_between(
+    legacy: &Path,
+    v2: &Path,
+    live: &[(PathBuf, u64)],
+) -> std::io::Result<()> {
+    let Ok(body) = std::fs::read_to_string(legacy) else {
+        return Ok(()); // no legacy file → nothing to migrate
+    };
+    let live_keys: HashMap<&Path, u64> = live.iter().map(|(p, k)| (p.as_path(), *k)).collect();
+    let mut v2_entries = load_loudness_v2_from(v2);
+    let mut v2_keys: std::collections::HashSet<u64> = v2_entries.iter().map(|(k, _)| *k).collect();
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut new_v2: Vec<(u64, TrackLoudness)> = Vec::new();
+    let mut legacy_changed = false;
+    for line in body.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((metrics, mtime, size, path)) = parse_legacy_loudness_line(line) else {
+            // An unrecognized line carries no convertible data, but it is never silently
+            // dropped: keep it verbatim in the backup (lossless migration).
+            kept.push(line);
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let live_key = live_keys.get(path.as_path()).copied();
+        let stamp = file_stamp(&path);
+        match (live_key, stamp) {
+            (Some(key), Some(st)) if st == (mtime, size) => {
+                // Live + fresh: convert (existing v2 key wins) and drop the legacy line.
+                if v2_keys.insert(key) {
+                    new_v2.push((key, metrics));
+                }
+                legacy_changed = true;
+            }
+            (_, Some(st)) if st != (mtime, size) => {
+                // Present but the audio payload changed since → provably stale → drop.
+                legacy_changed = true;
+            }
+            _ => kept.push(line), // absent/offline, or present-but-not-a-live-track → keep
+        }
+    }
+    if !new_v2.is_empty() {
+        v2_entries.extend(new_v2);
+        let out = v2_entries
+            .iter()
+            .map(|(k, m)| loudness_v2_line(*k, m))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(dir) = v2.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        atomic_write(v2, out)?;
+    }
+    if !legacy_changed {
+        return Ok(()); // leave the legacy file byte-identical (idempotent)
+    }
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(legacy);
+    } else {
+        atomic_write(legacy, kept.join("\n"))?;
+    }
+    Ok(())
+}
+
+// --- per-root durable scan state (v9: identity + metadata side files) ---
+//
+// Layout under `<config>/soul-player/scan/`:
+//   roots.toml                      { "<root path>" = { key, source_uid } }
+//   <key>.identity                  `Identity::encode()` bytes (durable: fsync'd)
+//   <key>.metadata                  postcard `{ version, Metadata }` (best-effort)
+//   retired/<key>.identity          a de-configured root's identity, kept for re-add
+//   <key>.identity.corrupt-<ts>     a quarantined, undecodable identity
+//
+// The two halves are persisted and versioned separately (`IDENTITY_VERSION` vs
+// `SCAN_CACHE_VERSION`): the identity is the one piece of state that must never be
+// lost or misread (user data hangs off its uids), so it is written durably and
+// *before* the bake that mints its uids is published; the metadata is
+// re-extractable, so a version mismatch or a lost write just costs a re-read.
+
+/// FNV-1a over bytes (the 64-bit variant), the stable hash behind a per-root file
+/// `key` and the skip-if-unchanged identity check. Matches the reference vectors.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A root's canonical string form for hashing: components joined with `/`, ASCII
+/// case-folded on Windows (whose filesystem is case-insensitive, matching the
+/// host's `same_root`), so `E:/Lib` and `e:/lib` resolve to the same `key`.
+fn normalized_root(root: &Path) -> String {
+    let mut s = String::new();
+    for (i, c) in root.components().enumerate() {
+        if i > 0 {
+            s.push('/');
+        }
+        let part = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            s.push_str(&part.to_ascii_lowercase());
+        } else {
+            s.push_str(&part);
+        }
+    }
+    s
+}
+
+/// The per-root file stem: a 16-hex FNV-1a of the [`normalized_root`], short and
+/// filesystem-safe (a raw path is not a legal file name). Deterministic across
+/// launches, so re-persisting a root overwrites its own side files.
+fn root_key(root: &Path) -> String {
+    format!("{:016x}", fnv1a64(normalized_root(root).as_bytes()))
+}
+
+/// One `roots.toml` entry: the per-root file `key` plus the library `source_uid`
+/// (stored as 16-hex because a random `u64` exceeds TOML's i64 integer range).
+#[derive(Serialize, Deserialize, Clone)]
+struct RootEntry {
+    key: String,
+    source_uid: String,
+}
+
+/// The on-disk metadata side file: the re-extractable [`Metadata`] half plus the
+/// [`SCAN_CACHE_VERSION`] it was written with. A load whose stored version differs
+/// discards just the metadata (a re-read), never the identity.
+#[derive(Serialize, Deserialize)]
+struct PersistedMetadata {
+    version: u32,
+    metadata: Metadata,
+}
+
+/// The app's filesystem-backed [`ScanStatePersister`]: writes each library root's
+/// durable [`Identity`] and disposable [`Metadata`] under `<config>/soul-player/scan/`.
+/// Injected into the host so the host itself stays free of config-path knowledge.
+pub struct FileScanState {
+    /// The `<config>/soul-player` dir (contains `scan/`). In production this is
+    /// [`soul_player_dir`]; [`at`](Self::at) roots it under a test config dir.
+    base: PathBuf,
+    /// The FNV-1a of the last identity bytes persisted per root, so an unchanged
+    /// identity is not rewritten on every scan (kept in memory; a fresh process
+    /// re-persists once).
+    persisted: std::sync::Mutex<HashMap<PathBuf, u64>>,
+    /// Serializes the `roots.toml` read-modify-write so two concurrent rescans
+    /// (which the host already allows) can never lost-update, clobbering a healthy
+    /// root's entry and losing its warm state + `(source_uid, uid)` refs to a pure
+    /// race.
+    roots_lock: std::sync::Mutex<()>,
+}
+
+impl FileScanState {
+    /// Production: rooted at the real `<config>/soul-player` dir (`None` if the OS
+    /// config dir cannot be resolved).
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Some(Self::in_dir(soul_player_dir()?))
+    }
+
+    /// Test / explicit root: `config_root` is the parent of `soul-player/` (the OS
+    /// config dir), mirroring [`load_scan_state_at`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn at(config_root: &Path) -> Self {
+        Self::in_dir(config_root.join("soul-player"))
+    }
+
+    fn in_dir(base: PathBuf) -> Self {
+        Self {
+            base,
+            persisted: std::sync::Mutex::new(HashMap::new()),
+            roots_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn scan_dir(&self) -> PathBuf {
+        self.base.join("scan")
+    }
+    fn retired_dir(&self) -> PathBuf {
+        self.scan_dir().join("retired")
+    }
+    fn roots_toml(&self) -> PathBuf {
+        self.scan_dir().join("roots.toml")
+    }
+    fn identity_path(&self, key: &str) -> PathBuf {
+        self.scan_dir().join(format!("{key}.identity"))
+    }
+    fn metadata_path(&self, key: &str) -> PathBuf {
+        self.scan_dir().join(format!("{key}.metadata"))
+    }
+
+    /// Record (or refresh) `root`'s `roots.toml` entry, best-effort. The whole
+    /// read-modify-write is serialized by [`roots_lock`](Self::roots_lock) so a
+    /// concurrent rescan's update is never lost.
+    fn upsert_root(&self, root: &Path, key: &str, source_uid: u64) {
+        let _guard = self.roots_lock.lock().expect("roots lock");
+        let mut map = read_roots(&self.roots_toml());
+        map.insert(
+            root.to_string_lossy().into_owned(),
+            RootEntry {
+                key: key.to_owned(),
+                source_uid: format!("{source_uid:016x}"),
+            },
+        );
+        write_roots(&self.roots_toml(), &map);
+    }
+
+    /// Drop `root`'s `roots.toml` entry (de-configured / retired), best-effort. The
+    /// read-modify-write is serialized by [`roots_lock`](Self::roots_lock) (same
+    /// reason as [`upsert_root`](Self::upsert_root)).
+    fn remove_root(&self, root: &Path) {
+        let _guard = self.roots_lock.lock().expect("roots lock");
+        let path = self.roots_toml();
+        let mut map = read_roots(&path);
+        if map.remove(&root.to_string_lossy().into_owned()).is_some() {
+            write_roots(&path, &map);
+        }
+    }
+}
+
+/// Read `roots.toml` into its root-path -> entry map (empty if missing / malformed).
+fn read_roots(path: &Path) -> std::collections::BTreeMap<String, RootEntry> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Write the `roots.toml` map (best-effort, atomic), creating `scan/` as needed.
+fn write_roots(path: &Path, map: &std::collections::BTreeMap<String, RootEntry>) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(body) = toml::to_string(map) {
+        let _ = atomic_write(path, body);
+    }
+}
+
+/// Decode an identity file, or quarantine it and return `None`. A file that does
+/// not decode (corrupt, or written by a newer build) is **never** patched from
+/// other state: it is renamed aside (`<name>.corrupt-<unix-seconds>`, kept for
+/// diagnosis / a future build) and the root is treated as gone (a cold scan that
+/// mints a fresh namespace), so stale bytes can never be read as live uids.
+fn decode_identity_or_quarantine(path: &Path) -> Option<Identity> {
+    let bytes = std::fs::read(path).ok()?;
+    match Identity::decode(&bytes) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut dest = path.as_os_str().to_owned();
+            dest.push(format!(".corrupt-{ts}"));
+            let _ = std::fs::rename(path, PathBuf::from(dest));
+            tracing::warn!(
+                ?path,
+                "library identity could not be decoded ({e}); quarantined"
+            );
+            None
+        }
+    }
+}
+
+/// Load a root's metadata side file, version-checked. A missing / unreadable /
+/// malformed file, or one written with a different [`SCAN_CACHE_VERSION`], yields
+/// [`Metadata::default`] (a re-read), never an error: the metadata is disposable.
+fn load_metadata(path: &Path) -> Metadata {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Metadata::default();
+    };
+    match postcard::from_bytes::<PersistedMetadata>(&bytes) {
+        Ok(p) if p.version == SCAN_CACHE_VERSION => p.metadata,
+        _ => Metadata::default(),
+    }
+}
+
+/// The persisted per-root scan state (production): one [`ScanCache`] per root with
+/// a durable identity. Seed the host with this at startup, **before** restoring the
+/// sources, so the first scan is a warm diff. A root whose identity is missing /
+/// corrupt is absent (a cold scan that mints a fresh namespace).
+#[must_use]
+pub fn load_scan_state() -> HashMap<PathBuf, ScanCache> {
+    soul_player_dir().map_or_default(|sp| load_scan_state_in(&sp))
+}
+
+/// [`load_scan_state`] rooted under an explicit `config_root` (the parent of
+/// `soul-player/`), for tests.
+#[cfg(test)]
+#[must_use]
+pub fn load_scan_state_at(config_root: &Path) -> HashMap<PathBuf, ScanCache> {
+    load_scan_state_in(&config_root.join("soul-player"))
+}
+
+/// The scan-state loader over the `<config>/soul-player` dir `sp`.
+fn load_scan_state_in(sp: &Path) -> HashMap<PathBuf, ScanCache> {
+    // First v9 launch: a pre-v9 single-blob `scan_caches.bin` (any version) carried
+    // no durable identity, so it cannot be migrated, read it as a cold start. Rename
+    // it aside (never delete, never decode) so nothing is silently lost, then clean
+    // the backup up once every recorded root has a persisted identity (below).
+    let blob = sp.join("scan_caches.bin");
+    let backup = sp.join("scan_caches.v4.bak");
+    if blob.exists() {
+        let _ = std::fs::rename(&blob, &backup);
+    }
+
+    let scan = sp.join("scan");
+    let roots = read_roots(&scan.join("roots.toml"));
+    let mut out = HashMap::new();
+    let mut all_present = !roots.is_empty();
+    for (root, entry) in &roots {
+        match decode_identity_or_quarantine(&scan.join(format!("{}.identity", entry.key))) {
+            Some(identity) => {
+                let metadata = load_metadata(&scan.join(format!("{}.metadata", entry.key)));
+                out.insert(
+                    PathBuf::from(root),
+                    ScanCache::from_parts(identity, metadata),
+                );
+            }
+            None => all_present = false,
+        }
+    }
+    // The v4 backup is kept until every recorded root has a durable identity; once
+    // they all do, the pre-v9 cache is provably redundant, so drop it.
+    if backup.exists() && all_present {
+        let _ = std::fs::remove_file(&backup);
+    }
+    out
+}
+
+impl ScanStatePersister for FileScanState {
+    fn persist_identity(&self, root: &Path, identity: &Identity) -> std::io::Result<()> {
+        let encoded = identity.encode();
+        let hash = fnv1a64(&encoded);
+        // Skip the write when this identity is byte-for-byte what we last persisted
+        // for this root (the encoding is deterministic): an unchanged library must
+        // not rewrite (and re-fsync) its identity on every rescan.
+        if self
+            .persisted
+            .lock()
+            .expect("persisted mutex")
+            .get(root)
+            .copied()
+            == Some(hash)
+        {
+            return Ok(());
+        }
+        let key = root_key(root);
+        let path = self.identity_path(&key);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        durable_write(&path, &encoded)?;
+        self.upsert_root(root, &key, identity.source_uid());
+        self.persisted
+            .lock()
+            .expect("persisted mutex")
+            .insert(root.to_path_buf(), hash);
+        Ok(())
+    }
+
+    fn persist_metadata(&self, root: &Path, metadata: &Metadata) {
+        let key = root_key(root);
+        let path = self.metadata_path(&key);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let payload = PersistedMetadata {
+            version: SCAN_CACHE_VERSION,
+            metadata: metadata.clone(),
+        };
+        if let Ok(bytes) = postcard::to_allocvec(&payload) {
+            let _ = atomic_write(&path, bytes);
+        }
+    }
+
+    fn retire(&self, root: &Path) {
+        let key = root_key(root);
+        let retired = self.retired_dir();
+        let _ = std::fs::create_dir_all(&retired);
+        // Keep the identity (so a re-add resumes the same uids), drop the disposable
+        // metadata, and forget the root so a re-persist after a restore writes.
+        let _ = std::fs::rename(
+            self.identity_path(&key),
+            retired.join(format!("{key}.identity")),
+        );
+        let _ = std::fs::remove_file(self.metadata_path(&key));
+        self.remove_root(root);
+        self.persisted.lock().expect("persisted mutex").remove(root);
+    }
+
+    fn load_prior(&self, root: &Path) -> Option<ScanCache> {
+        let key = root_key(root);
+        let live = self.identity_path(&key);
+        let retired = self.retired_dir().join(format!("{key}.identity"));
+        // Restore a retired identity on re-add: move it back into `scan/`.
+        if !live.exists() && retired.exists() {
+            if let Some(dir) = live.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::rename(&retired, &live);
+        }
+        let identity = decode_identity_or_quarantine(&live)?;
+        // A restored root re-appears in `roots.toml` so a plain load finds it too.
+        self.upsert_root(root, &key, identity.source_uid());
+        let metadata = load_metadata(&self.metadata_path(&key));
+        Some(ScanCache::from_parts(identity, metadata))
+    }
+
+    fn recorded_source_uid(&self, root: &Path) -> Option<u64> {
+        // The `source_uid` last written to `roots.toml` for this root (16-hex, as
+        // `upsert_root` stores it). The host compares it against the scan's fresh
+        // uid to spot an identity reset: a quarantined / lost identity leaves the
+        // `roots.toml` entry in place (only the `.identity` file is renamed aside),
+        // so the stale uid is still here while a cold scan mints a new one.
+        let entry = read_roots(&self.roots_toml()).remove(&root.to_string_lossy().into_owned())?;
+        u64::from_str_radix(&entry.source_uid, 16).ok()
+    }
 }
 
 #[cfg(test)]
@@ -1705,6 +2297,8 @@ mod tests {
             update_auto_install: true,
             move_prompt_kept: Some("/Users/me/Downloads/Soul Player.app".into()),
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
+            minimize_to_tray: true,
+            tray_hint_seen: true,
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
@@ -1731,6 +2325,10 @@ mod tests {
         assert_eq!(back.album_year_source, AlbumYearSource::Release);
         assert!(!back.show_loudness_columns);
         assert!(!back.update_auto_check && back.update_auto_install);
+        assert!(
+            back.minimize_to_tray && back.tray_hint_seen,
+            "tray prefs round-trip"
+        );
     }
 
     #[test]
@@ -1749,6 +2347,32 @@ mod tests {
         assert!(!load_show_loudness_columns());
         save_show_loudness_columns(true);
         assert!(load_show_loudness_columns());
+    }
+
+    #[test]
+    fn minimize_to_tray_round_trips_and_defaults_to_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_minimize_to_tray(), "off by default"); // opt-in
+        save_minimize_to_tray(true);
+        assert!(load_minimize_to_tray());
+        save_minimize_to_tray(false);
+        assert!(!load_minimize_to_tray());
+    }
+
+    #[test]
+    fn tray_hint_seen_round_trips_and_defaults_to_unseen() {
+        let _g = use_test_config_dir();
+        assert!(!load_tray_hint_seen(), "unseen by default");
+        save_tray_hint_seen(true);
+        assert!(load_tray_hint_seen());
+    }
+
+    #[test]
+    fn a_config_written_before_minimize_to_tray_loads_as_off() {
+        // Older configs / the e2e harness write no `minimize_to_tray` key: it must
+        // deserialize to `false` (close still quits), not surprise users.
+        let back: Config = toml::from_str("theme = 'dark'\n").unwrap();
+        assert!(!back.minimize_to_tray && !back.tray_hint_seen);
     }
 
     #[test]
@@ -2499,114 +3123,465 @@ mod tests {
         );
     }
 
-    // --- scan cache (warm startup) ---
-
-    /// A minimal valid stereo PCM WAV (silence), enough for the importer to scan
-    /// it into one cached track.
-    fn tiny_wav() -> Vec<u8> {
-        let (rate, frames, channels, bits): (u32, u32, u16, u16) = (48_000, 4_800, 2, 16);
-        let block_align = channels * bits / 8;
-        let data_len = frames * u32::from(block_align);
-        let mut v = Vec::new();
-        v.extend_from_slice(b"RIFF");
-        v.extend_from_slice(&(36 + data_len).to_le_bytes());
-        v.extend_from_slice(b"WAVE");
-        v.extend_from_slice(b"fmt ");
-        v.extend_from_slice(&16u32.to_le_bytes());
-        v.extend_from_slice(&1u16.to_le_bytes());
-        v.extend_from_slice(&channels.to_le_bytes());
-        v.extend_from_slice(&rate.to_le_bytes());
-        v.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
-        v.extend_from_slice(&block_align.to_le_bytes());
-        v.extend_from_slice(&bits.to_le_bytes());
-        v.extend_from_slice(b"data");
-        v.extend_from_slice(&data_len.to_le_bytes());
-        v.resize(v.len() + data_len as usize, 0);
-        v
-    }
-
     #[test]
-    fn scan_caches_roundtrip_a_populated_cache() {
-        use soul_player_host::PlayerHandle;
-        let dir = std::env::temp_dir().join(format!("soul_rune_scancache_{}", std::process::id()));
+    fn loudness_v2_roundtrips_by_audio_key() {
+        // The v2 cache is keyed by the retag-stable audio content key (u64, hex), not the
+        // path, so a line is "<16 hex>\t<integrated>\t<lra>\t<true_peak>\t<plr>\t<dr>".
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.wav"), tiny_wav()).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
 
-        // Produce a *populated* cache via a real host scan, then persist + reload it,
-        // proving a non-empty ScanCache survives the on-disk binary format
-        // (entry fidelity, not just the map shell).
-        let h = PlayerHandle::offline();
-        h.set_sources(&[(dir.clone(), true)]).unwrap();
-        let snap = h.caches_snapshot();
-        assert_eq!(
-            snap.get(&dir).map(ScanCache::len),
-            Some(1),
-            "the host cached the scanned file"
+        let key: u64 = 0x8000_0000_dead_beef; // bit63 set, FLAC-MD5-style key
+        record_loudness_v2_to(&v2, key, &tl(-9.0)).unwrap();
+        let body = std::fs::read_to_string(&v2).unwrap();
+        assert_eq!(body.lines().filter(|l| !l.is_empty()).count(), 1);
+        assert!(
+            body.starts_with("80000000deadbeef\t"),
+            "the key is zero-padded lowercase hex: {body:?}"
         );
 
-        let file = dir.join("scan_caches.bin");
-        save_scan_caches_to(&file, &snap).unwrap();
-        let loaded = load_scan_caches_from(&file);
+        let loaded = load_loudness_v2_from(&v2);
         assert_eq!(
-            loaded.get(&dir).map(ScanCache::len),
-            Some(1),
-            "a populated cache round-trips through the on-disk binary format"
+            loaded,
+            vec![(key, tl(-9.0))],
+            "the entry reloads by audio key"
+        );
+
+        // Upsert the same key → one entry, the newer metrics win (dedup).
+        record_loudness_v2_to(&v2, key, &tl(2.0)).unwrap();
+        let loaded = load_loudness_v2_from(&v2);
+        assert_eq!(loaded.len(), 1, "an upsert dedups by audio key");
+        assert_eq!(loaded[0].1, tl(2.0), "the newer metrics win");
+
+        // A different key coexists.
+        record_loudness_v2_to(&v2, 0x1234, &tl(-3.0)).unwrap();
+        let mut loaded = load_loudness_v2_from(&v2);
+        loaded.sort_by_key(|(k, _)| *k);
+        assert_eq!(loaded, vec![(0x1234, tl(-3.0)), (key, tl(2.0))]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_loudness_migrates_live_fresh_drops_stale_keeps_unseen_and_is_a_noop_second_run() {
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("loudness_cache.txt");
+        let v2 = dir.join("loudness.v2.tsv");
+
+        // Live + fresh: on disk, its recorded stamp still matches, and it is a live track.
+        let fresh = dir.join("fresh.flac");
+        std::fs::write(&fresh, b"fresh audio bytes").unwrap();
+        record_loudness_to(&legacy, &fresh, &tl(-7.0)).unwrap();
+
+        // Stale: present on disk, but edited after the loudness was recorded (stamp differs).
+        let stale = dir.join("stale.flac");
+        std::fs::write(&stale, b"stale audio bytes v1").unwrap();
+        record_loudness_to(&legacy, &stale, &tl(-5.0)).unwrap();
+        std::fs::write(&stale, b"stale audio bytes v2 (edited, now longer)").unwrap();
+
+        // Unseen/offline: a recorded line whose file is now absent (an unplugged source).
+        let unseen = dir.join("unseen.flac");
+        std::fs::write(&unseen, b"will go offline").unwrap();
+        record_loudness_to(&legacy, &unseen, &tl(-3.0)).unwrap();
+        std::fs::remove_file(&unseen).unwrap();
+
+        // Only `fresh` is a live track (audio key 0xA1); `stale`/`unseen` are not offered.
+        let live = vec![(fresh.clone(), 0xA1u64)];
+        migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
+
+        // v2 carries ONLY the live, fresh entry (keyed by its audio key).
+        assert_eq!(
+            load_loudness_v2_from(&v2),
+            vec![(0xA1u64, tl(-7.0))],
+            "only the live, fresh line migrated"
+        );
+
+        // Legacy keeps only the offline line; fresh (converted) and stale (dropped) are gone.
+        let body = std::fs::read_to_string(&legacy).unwrap_or_default();
+        let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 1, "only the offline line survives: {lines:?}");
+        assert!(
+            lines[0].contains("unseen.flac"),
+            "the kept line is the offline one"
+        );
+        assert!(!body.contains("fresh.flac"), "a converted line is dropped");
+        assert!(
+            !body.contains("stale.flac"),
+            "a provably-stale line is dropped"
+        );
+
+        // Second run is a no-op: neither file changes.
+        let v2_before = std::fs::read_to_string(&v2).unwrap();
+        let legacy_before = std::fs::read_to_string(&legacy).unwrap_or_default();
+        migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&v2).unwrap(),
+            v2_before,
+            "v2 unchanged on a second run (existing key wins)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap_or_default(),
+            legacy_before,
+            "legacy unchanged on a second run"
+        );
+
+        // Delete-when-empty: a legacy file with only convertible lines is removed entirely.
+        let legacy2 = dir.join("loudness_cache2.txt");
+        let v2b = dir.join("loudness2.v2.tsv");
+        record_loudness_to(&legacy2, &fresh, &tl(-7.0)).unwrap();
+        migrate_legacy_loudness_between(&legacy2, &v2b, &live).unwrap();
+        assert!(!legacy2.exists(), "a fully-migrated legacy file is deleted");
+        assert_eq!(load_loudness_v2_from(&v2b), vec![(0xA1u64, tl(-7.0))]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_keeps_an_unparseable_legacy_line_when_a_sibling_converts() {
+        // Losslessness: a corrupt/unrecognized legacy line must never be silently dropped,
+        // even when a SIBLING line converts (which triggers the rewrite). It is kept in the
+        // backup for inspection.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_keep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("loudness_cache.txt");
+        let v2 = dir.join("loudness.v2.tsv");
+
+        let fresh = dir.join("fresh.flac");
+        std::fs::write(&fresh, b"fresh audio bytes").unwrap();
+        record_loudness_to(&legacy, &fresh, &tl(-7.0)).unwrap();
+        // Append a corrupt, unparseable line.
+        let mut body = std::fs::read_to_string(&legacy).unwrap();
+        body.push_str("\nthis-is-not-a-valid-loudness-line");
+        std::fs::write(&legacy, &body).unwrap();
+
+        let live = vec![(fresh, 0xB2u64)];
+        migrate_legacy_loudness_between(&legacy, &v2, &live).unwrap();
+
+        // The fresh line converted; the corrupt line survives in the backup.
+        assert_eq!(load_loudness_v2_from(&v2), vec![(0xB2u64, tl(-7.0))]);
+        let remaining = std::fs::read_to_string(&legacy).unwrap();
+        assert!(
+            remaining.contains("this-is-not-a-valid-loudness-line"),
+            "an unparseable line is never silently dropped: {remaining:?}"
+        );
+        assert!(
+            !remaining.contains("fresh.flac"),
+            "the converted line is dropped"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn load_scan_caches_discards_a_stale_version() {
+    fn record_loudness_v2_preserves_an_unparseable_existing_line() {
+        // An upsert rewrites the whole file; a corrupt existing line must be kept verbatim,
+        // not silently dropped.
         let dir =
-            std::env::temp_dir().join(format!("soul_rune_scancache_stale_{}", std::process::id()));
+            std::env::temp_dir().join(format!("soul_rune_loud_v2keep_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("scan_caches.bin");
+        let v2 = dir.join("loudness.v2.tsv");
+        std::fs::write(
+            &v2,
+            "garbage-not-a-v2-line\n0000000000000005\t-5\t1\t-1\t2\t3",
+        )
+        .unwrap();
 
-        // A file stamped with an incompatible importer version must be discarded
-        // (treated as a cold start) rather than reused with stale fields.
-        let stale = PersistedCaches {
+        record_loudness_v2_to(&v2, 0xC3, &tl(-2.0)).unwrap();
+        let body = std::fs::read_to_string(&v2).unwrap();
+        assert!(
+            body.contains("garbage-not-a-v2-line"),
+            "a corrupt existing line is preserved on upsert: {body:?}"
+        );
+        assert_eq!(
+            load_loudness_v2_from(&v2).len(),
+            2,
+            "both the pre-existing key and the new one load"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_loudness_v2_skips_a_malformed_line() {
+        // A malformed v2 line is tolerated on load (skipped), and the rest load.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2mal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        std::fs::write(
+            &v2,
+            "not-hex\t-1\t2\t3\t4\t5\n000000000000000a\t-6\t2\t-1\t3\t4\nshort\tline",
+        )
+        .unwrap();
+        assert_eq!(
+            load_loudness_v2_from(&v2),
+            vec![(
+                0xA,
+                TrackLoudness {
+                    integrated_lufs: -6.0,
+                    lra: 2.0,
+                    true_peak_dbtp: -1.0,
+                    plr: 3.0,
+                    dr: 4.0,
+                }
+            )],
+            "only the well-formed line loads; malformed lines are skipped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- per-root durable scan state (warm startup) ---
+
+    /// A unique throwaway dir for a test, removed when the guard drops. This repo
+    /// avoids the `tempfile` crate off Linux (see `organize_job.rs`), so the scan
+    /// tests roll their own: `.path()` mirrors `tempfile::TempDir` so the test
+    /// bodies read the same.
+    struct TmpDir(PathBuf);
+    impl TmpDir {
+        fn new() -> Self {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "soul-scan-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A non-ephemeral [`ScanCache`] with a real `source_uid`, so it carries an
+    /// identity that round-trips through `Identity::encode`/`decode`.
+    fn fixture_scan_cache_with_uids() -> ScanCache {
+        ScanCache::with_source_uid(0xdead_beef_0000_0001)
+    }
+
+    /// The single `*.identity` file under a test config root's `scan/` dir.
+    fn only_identity_file(config_root: &Path) -> PathBuf {
+        let scan = config_root.join("soul-player/scan");
+        std::fs::read_dir(&scan)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("identity"))
+            .expect("an .identity file was written")
+    }
+
+    #[test]
+    fn durable_write_replaces_atomically_and_round_trips() {
+        let dir = TmpDir::new();
+        let f = dir.path().join("x.identity");
+        durable_write(&f, b"v1").unwrap();
+        durable_write(&f, b"v2").unwrap(); // overwrite
+        assert_eq!(std::fs::read(&f).unwrap(), b"v2");
+        assert!(
+            !dir.path().join("x.identity.tmp").exists(),
+            "temp cleaned up"
+        );
+    }
+
+    #[test]
+    fn durable_write_propagates_a_barrier_failure() {
+        // The post-rename durability barrier's error must FAIL the write (never be
+        // swallowed): that is what makes persist_identity fail so the host holds the
+        // bake rather than publish uids whose identity may not survive a crash.
+        let dir = TmpDir::new();
+        let f = dir.path().join("x.identity");
+        let err =
+            durable_write_barriered(&f, b"v1", |_| Err(std::io::Error::other("barrier failed")))
+                .unwrap_err();
+        assert_eq!(err.to_string(), "barrier failed");
+    }
+
+    #[test]
+    fn concurrent_upserts_of_different_roots_do_not_lose_updates() {
+        // Two rescans updating roots.toml at once must not lost-update: without a
+        // lock across the read-modify-write, one thread's entries are clobbered.
+        let cfg = TmpDir::new();
+        let st = std::sync::Arc::new(FileScanState::at(cfg.path()));
+        let spawn = |st: std::sync::Arc<FileScanState>, tag: char| {
+            std::thread::spawn(move || {
+                for i in 0..100u64 {
+                    st.upsert_root(
+                        &PathBuf::from(format!("E:/{tag}/{i}")),
+                        &format!("{tag}{i:04x}"),
+                        i,
+                    );
+                }
+            })
+        };
+        let a = spawn(std::sync::Arc::clone(&st), 'a');
+        let b = spawn(std::sync::Arc::clone(&st), 'b');
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(
+            read_roots(&st.roots_toml()).len(),
+            200,
+            "no roots.toml entry lost to a concurrent read-modify-write"
+        );
+    }
+
+    #[test]
+    fn identity_and_metadata_persist_and_reload_per_root() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let cache = fixture_scan_cache_with_uids();
+        let st = FileScanState::at(cfg.path());
+        let (identity, metadata) = cache.into_parts();
+        st.persist_identity(root, &identity).unwrap();
+        st.persist_metadata(root, &metadata);
+        let loaded = load_scan_state_at(cfg.path());
+        assert_eq!(loaded[root].identity(), &identity);
+    }
+
+    #[test]
+    fn metadata_version_mismatch_keeps_the_identity() {
+        // The two independent version checks: `IDENTITY_VERSION` (owned by
+        // `Identity::decode`) and `SCAN_CACHE_VERSION` (the metadata side file). A
+        // metadata written with a different `SCAN_CACHE_VERSION` is discarded (a
+        // re-read) WITHOUT disturbing the identity half.
+        assert_eq!(
+            soul_player_host::IDENTITY_VERSION,
+            1,
+            "core v9 identity version"
+        );
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        // Overwrite the metadata side file with a mismatched version.
+        let key = root_key(root);
+        let meta_file = cfg.path().join(format!("soul-player/scan/{key}.metadata"));
+        let stale = PersistedMetadata {
             version: SCAN_CACHE_VERSION.wrapping_add(1),
-            caches: HashMap::new(),
+            metadata: Metadata::default(),
         };
-        std::fs::write(&file, postcard::to_allocvec(&stale).unwrap()).unwrap();
+        std::fs::write(&meta_file, postcard::to_allocvec(&stale).unwrap()).unwrap();
+        let loaded = load_scan_state_at(cfg.path());
+        assert_eq!(loaded[root].identity(), &identity, "identity intact");
         assert!(
-            load_scan_caches_from(&file).is_empty(),
-            "a mismatched-version cache is discarded"
+            loaded[root].metadata().is_empty(),
+            "mismatched metadata is discarded (default), not reused"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_pre_multi_disc_v3_scan_cache_is_discarded() {
-        // The multi-disc importer bumped the cache to v4 (RawTrack gained disc
-        // total/subtitle/MB release id); a v3 file must cold-start, not decode stale.
-        assert_eq!(SCAN_CACHE_VERSION, 4, "core multi-disc importer is v4");
-        let dir =
-            std::env::temp_dir().join(format!("soul_rune_scancache_v3_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("scan_caches.bin");
-        let v3 = PersistedCaches {
-            version: 3,
-            caches: HashMap::new(),
-        };
-        std::fs::write(&file, postcard::to_allocvec(&v3).unwrap()).unwrap();
+    fn a_corrupt_identity_is_renamed_and_treated_as_gone() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        // Garbage the identity bytes on disk.
+        let id_file = only_identity_file(cfg.path());
+        std::fs::write(&id_file, b"not an identity").unwrap();
+        let loaded = load_scan_state_at(cfg.path());
         assert!(
-            load_scan_caches_from(&file).is_empty(),
-            "a v3 cache is discarded"
+            !loaded.contains_key(root),
+            "a corrupt identity is treated as gone, never patched from other state"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!id_file.exists(), "the corrupt file was renamed aside");
+        let scan = cfg.path().join("soul-player/scan");
+        let has_quarantine = std::fs::read_dir(&scan)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(has_quarantine, "a .corrupt-<ts> quarantine file exists");
     }
 
     #[test]
-    fn load_missing_scan_caches_is_empty() {
+    fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
+        assert_eq!(SCAN_CACHE_VERSION, 6, "core v9 metadata version");
+        let cfg = TmpDir::new();
+        std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
+        std::fs::write(
+            cfg.path().join("soul-player/scan_caches.bin"),
+            b"any-old-blob",
+        )
+        .unwrap();
+        let loaded = load_scan_state_at(cfg.path());
         assert!(
-            load_scan_caches_from(Path::new("/no/such/soul-player/scan_caches.bin")).is_empty(),
-            "a missing cache file loads as an empty (cold) cache"
+            loaded.is_empty(),
+            "no identity-bearing data pre-v9, so cold scan"
+        );
+        assert!(
+            cfg.path().join("soul-player/scan_caches.v4.bak").exists(),
+            "blob renamed, not decoded"
+        );
+        assert!(
+            !cfg.path().join("soul-player/scan_caches.bin").exists(),
+            "the original blob is gone (renamed aside)"
+        );
+    }
+
+    #[test]
+    fn retired_identity_is_restored_when_the_same_root_is_re_added() {
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        st.retire(root);
+        assert!(
+            !load_scan_state_at(cfg.path()).contains_key(root),
+            "a retired root is not loaded"
+        );
+        let restored = st
+            .load_prior(root)
+            .expect("re-adding the root restores its retired identity");
+        assert_eq!(
+            restored.identity(),
+            &identity,
+            "the same uids after restore"
+        );
+        assert_eq!(
+            load_scan_state_at(cfg.path())[root].identity(),
+            &identity,
+            "and a plain load finds it again"
+        );
+    }
+
+    #[test]
+    fn second_launch_with_no_changes_writes_no_identity_bytes() {
+        // This exercises the IN-PROCESS skip only (the same `FileScanState`): the
+        // skip hash is kept in memory, so a genuinely new process re-persists once.
+        let cfg = TmpDir::new();
+        let root = Path::new("E:/lib/a");
+        let (identity, _) = fixture_scan_cache_with_uids().into_parts();
+        let st = FileScanState::at(cfg.path());
+        st.persist_identity(root, &identity).unwrap();
+        // Tamper the identity file: a skip-if-unchanged persist must NOT rewrite it.
+        let id_file = only_identity_file(cfg.path());
+        std::fs::write(&id_file, b"TAMPER").unwrap();
+        st.persist_identity(root, &identity).unwrap();
+        assert_eq!(
+            std::fs::read(&id_file).unwrap(),
+            b"TAMPER",
+            "an unchanged identity is not rewritten"
+        );
+    }
+
+    #[test]
+    fn missing_scan_state_is_empty() {
+        let cfg = TmpDir::new();
+        assert!(
+            load_scan_state_at(cfg.path()).is_empty(),
+            "no scan dir loads as an empty (cold) state"
         );
     }
 

@@ -126,6 +126,20 @@ pub fn external_cover(track_path: &Path) -> Option<PathBuf> {
     best.map(|(_, _, p)| p)
 }
 
+/// The external cover-image PATH the album's displayed cover resolves to, but
+/// only when no embedded picture wins first, so this is the file actually shown
+/// as the cover (mirrors [`cover_bytes`]: embedded wins, else the external file).
+/// `None` when an embedded picture is present, or there is no external cover. Lets
+/// a caller match the displayed cover to one of the album's side files (so the
+/// Scans gallery can drop the duplicate), without re-reading the picture bytes.
+#[must_use]
+pub fn displayed_external_cover(track_path: &Path) -> Option<PathBuf> {
+    if embedded_cover(track_path).is_some() {
+        return None;
+    }
+    external_cover(track_path)
+}
+
 fn read_external(path: PathBuf) -> Option<Cover> {
     let meta = std::fs::metadata(&path).ok()?;
     if meta.len() > MAX_ART_BYTES {

@@ -779,6 +779,566 @@ fn post_authorize_from_ip(body: String, ip: &str) -> Request<Body> {
     req
 }
 
+// ---------------------------------------------------------------------------
+// /v0/side and /v0/thumb (v9: side files + thumbnails, decision D7)
+// ---------------------------------------------------------------------------
+
+/// A valid 1×1 RGBA PNG (the scanner reads its IHDR as Png; the `image` crate
+/// decodes it). Used as an album cover + image side file in the fixtures.
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+/// A JPEG XL codestream header (`FF 0A …`): the scanner classifies it as
+/// `ImageFormat::Jxl`, which the thumbnailer declines (415). Not a cover
+/// candidate (jxl is not a cover extension).
+const JXL_MAGIC: &[u8] = &[0xFF, 0x0A, 0x07, 0x0E];
+
+/// A library root with one album (audio + an image/cover, a large text side
+/// file, and a JXL image), plus a router over it and the handles tests assert
+/// through. The temp dirs are kept alive by the returned guard.
+struct AlbumFixture {
+    router: Router,
+    services: Arc<AppServices>,
+    source_uid: u64,
+    album_uid: u32,
+    album_dir: PathBuf,
+    state_dir: Option<PathBuf>,
+    _root: tempfile::TempDir,
+    _aux: tempfile::TempDir,
+}
+
+/// Build an [`AlbumFixture`]. With `with_state`, the index persists its identity
+/// under `<aux>/state` (needed for the thumbnail disk cache), using
+/// [`CoreIndex::scan_with_state`]; otherwise the stateless [`CoreIndex::scan`].
+fn album_fixture(with_state: bool) -> AlbumFixture {
+    let root = tempfile::tempdir().unwrap();
+    let aux = tempfile::tempdir().unwrap();
+    let album_dir = root.path().join("The Album");
+    std::fs::create_dir_all(&album_dir).unwrap();
+    std::fs::copy(testdata_dir().join("tone.flac"), album_dir.join("01.flac")).unwrap();
+    std::fs::write(album_dir.join("cover.png"), PNG_1X1).unwrap();
+    std::fs::write(album_dir.join("notes.txt"), vec![b'a'; 200_000]).unwrap();
+    std::fs::write(album_dir.join("art.jxl"), JXL_MAGIC).unwrap();
+
+    let roots = vec![root.path().to_path_buf()];
+    let state_dir = with_state.then(|| aux.path().join("state"));
+    let index = match &state_dir {
+        Some(dir) => CoreIndex::scan_with_state(roots, dir).expect("scan with state"),
+        None => CoreIndex::scan(roots).expect("scan"),
+    };
+    let source_uid = index
+        .source_uid_of(root.path())
+        .expect("a source_uid for the root");
+    let album_uid = index
+        .album_refs()
+        .into_iter()
+        .find(|&(s, _)| s == source_uid)
+        .expect("one album in the fixture")
+        .1;
+
+    let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
+    users.add_user("u", "p").expect("seed test user");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &aux.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let state = AppState::new(
+        services.clone(),
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+    );
+    AlbumFixture {
+        router: native::router(state),
+        services,
+        source_uid,
+        album_uid,
+        album_dir,
+        state_dir,
+        _root: root,
+        _aux: aux,
+    }
+}
+
+impl AlbumFixture {
+    /// The `/v0/side` (or `/v0/thumb`) path prefix for this fixture's album.
+    fn side_path(&self, n: u32) -> String {
+        format!("/v0/side/{:016x}/{}/{}", self.source_uid, self.album_uid, n)
+    }
+    fn thumb_path(&self, slot: &str) -> String {
+        format!(
+            "/v0/thumb/{:016x}/{}/{}",
+            self.source_uid, self.album_uid, slot
+        )
+    }
+    /// The number of side files (probe `/v0/side` until a 404).
+    async fn side_count(&self, token: &str) -> u32 {
+        let mut n = 0;
+        loop {
+            let resp = self.get(&self.side_path(n), token).await;
+            if resp.status() == StatusCode::NOT_FOUND {
+                return n;
+            }
+            n += 1;
+        }
+    }
+    /// The first side-file index whose `Content-Type` starts with `prefix`.
+    async fn side_index_of(&self, token: &str, prefix: &str) -> u32 {
+        for n in 0..self.side_count(token).await {
+            let resp = self.get(&self.side_path(n), token).await;
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if ct.starts_with(prefix) {
+                return n;
+            }
+        }
+        panic!("no side file with content-type {prefix}");
+    }
+    async fn get(&self, uri: &str, token: &str) -> axum::response::Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+    fn index_version(&self) -> u64 {
+        self.services.index.version().0
+    }
+}
+
+#[tokio::test]
+async fn side_auth_401_without_token() {
+    let fx = album_fixture(false);
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(0))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn side_serves_bytes_content_type_and_index_version() {
+    let fx = album_fixture(false);
+    let token = login(&fx.router).await;
+    let n = fx.side_index_of(&token, "image/png").await;
+
+    let resp = fx.get(&fx.side_path(n), &token).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-soul-index-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(fx.index_version().to_string().as_str()),
+    );
+    let body = body_bytes(resp).await;
+    assert_eq!(body, PNG_1X1, "the served bytes are the cover.png on disk");
+}
+
+#[tokio::test]
+async fn side_404s_and_path_escape() {
+    let fx = album_fixture(false);
+    let token = login(&fx.router).await;
+    let count = fx.side_count(&token).await;
+
+    // Unknown source_uid, unknown album_uid, and out-of-range n all → 404.
+    let unknown_source = format!("/v0/side/{:016x}/{}/0", 0xdead_beef_u64, fx.album_uid);
+    assert_eq!(
+        fx.get(&unknown_source, &token).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let unknown_album = format!(
+        "/v0/side/{:016x}/{}/0",
+        fx.source_uid,
+        fx.album_uid ^ 0x5555
+    );
+    assert_eq!(
+        fx.get(&unknown_album, &token).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fx.get(&fx.side_path(count), &token).await.status(),
+        StatusCode::NOT_FOUND,
+        "n past the last side file is a 404"
+    );
+
+    // A side file deleted from disk after the scan → 404 (the canonicalize +
+    // under-root guard rejects a path that no longer resolves; the same guard
+    // rejects a `..`/symlink escape, which a real scan never produces).
+    let png_n = fx.side_index_of(&token, "image/png").await;
+    std::fs::remove_file(fx.album_dir.join("cover.png")).unwrap();
+    assert_eq!(
+        fx.get(&fx.side_path(png_n), &token).await.status(),
+        StatusCode::NOT_FOUND,
+        "a vanished side file is a 404, not a 500"
+    );
+}
+
+#[tokio::test]
+async fn side_range_206_416_suffix() {
+    let fx = album_fixture(false);
+    let token = login(&fx.router).await;
+    let n = fx.side_index_of(&token, "text/plain").await;
+    let file = std::fs::read(fx.album_dir.join("notes.txt")).unwrap();
+    let len = file.len() as u64;
+
+    // A normal window spanning multiple 64 KiB stream chunks → 206.
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(n))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::RANGE, "bytes=100-199")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 100-199/{len}").as_str())
+    );
+    assert_eq!(body_bytes(resp).await, &file[100..=199]);
+
+    // A suffix range → the last N bytes.
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(n))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::RANGE, "bytes=-50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body_bytes(resp).await, &file[(file.len() - 50)..]);
+
+    // A start past the end → 416 with `Content-Range: bytes */len`.
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(n))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::RANGE, format!("bytes={}-{}", len + 10, len + 20))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes */{len}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn side_etag_304() {
+    let fx = album_fixture(false);
+    let token = login(&fx.router).await;
+    let n = fx.side_index_of(&token, "image/png").await;
+
+    let resp = fx.get(&fx.side_path(n), &token).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .expect("a side file carries an ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let not_modified = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(n))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::IF_NONE_MATCH, etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn side_409_on_index_version_mismatch() {
+    let fx = album_fixture(false);
+    let token = login(&fx.router).await;
+    let n = fx.side_index_of(&token, "image/png").await;
+    let current = fx.index_version();
+
+    // A client that baked against a different index version gets a clean 409
+    // (refetch /v0/index + retry), never a wrong image, plus the current version.
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(n))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-soul-index-version", (current + 1).to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        resp.headers()
+            .get("x-soul-index-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(current.to_string().as_str()),
+    );
+
+    // The matching version is served normally.
+    let ok = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(fx.side_path(n))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-soul-index-version", current.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn thumb_size_snapping_and_cache_hit() {
+    let fx = album_fixture(true);
+    let token = login(&fx.router).await;
+
+    // size=200 snaps to 256; the album's chosen cover (cover.png) thumbnails.
+    let resp = fx
+        .get(&format!("{}?size=200", fx.thumb_path("cover")), &token)
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
+    let first = body_bytes(resp).await;
+    assert_eq!(
+        &first[..2],
+        &[0xFF, 0xD8],
+        "a JPEG starts with the SOI marker"
+    );
+
+    // The snapped size (256) is in the on-disk cache file name.
+    let thumbs = fx.state_dir.as_ref().unwrap().join("thumbs");
+    let cached = walk_files(&thumbs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("-256-") && n.ends_with(".jpg"))
+        })
+        .count();
+    assert_eq!(cached, 1, "exactly one 256px thumbnail is cached");
+
+    // A second request is a cache hit, byte-identical.
+    let second = body_bytes(
+        fx.get(&format!("{}?size=200", fx.thumb_path("cover")), &token)
+            .await,
+    )
+    .await;
+    assert_eq!(first, second, "the cache hit serves the same JPEG");
+}
+
+/// An over-size side-file image is rejected with `415` by the stat-before-read
+/// guard, WITHOUT the whole file ever being read into memory (the guard fires on
+/// `media.len()` before any bulk read or decode permit). Uses a sparse 64 MiB+1
+/// `.png` (set_len, no bulk write) so the test stays cheap.
+#[tokio::test]
+async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
+    const THUMB_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+    let root = tempfile::tempdir().unwrap();
+    let aux = tempfile::tempdir().unwrap();
+    let album = root.path().join("Album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::copy(testdata_dir().join("tone.flac"), album.join("01.flac")).unwrap();
+    // A sparse "image" one byte over the input cap: its header reads as zeros
+    // (not a valid image), but the size guard rejects it before that matters.
+    let big = std::fs::File::create(album.join("big.png")).unwrap();
+    big.set_len(THUMB_MAX_INPUT_BYTES + 1).unwrap();
+    drop(big);
+
+    let index = CoreIndex::scan(vec![root.path().to_path_buf()]).expect("scan");
+    let source_uid = index.source_uid_of(root.path()).unwrap();
+    let album_uid = index
+        .album_refs()
+        .into_iter()
+        .find(|&(s, _)| s == source_uid)
+        .unwrap()
+        .1;
+    let users = FileUsers::open(&aux.path().join("users.json")).unwrap();
+    users.add_user("u", "p").unwrap();
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &aux.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .unwrap(),
+    );
+    let router = native::router(AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+    ));
+    let token = login(&router).await;
+
+    // big.png is the album's only side file (n = 0).
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v0/thumb/{source_uid:016x}/{album_uid}/0"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "an over-size image is rejected with 415 before being read"
+    );
+}
+
+#[tokio::test]
+async fn thumb_415_for_jxl() {
+    let fx = album_fixture(false);
+    let token = login(&fx.router).await;
+    let jxl_n = fx.side_index_of(&token, "image/jxl").await;
+
+    let resp = fx.get(&fx.thumb_path(&jxl_n.to_string()), &token).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "a JXL side file cannot be thumbnailed → 415"
+    );
+}
+
+#[tokio::test]
+async fn art_is_retired_with_410_gone() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v0/art/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::GONE);
+}
+
+/// Every regular file under `dir` (recursively).
+fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk_files(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// A suffix `Range: bytes=-N` returns exactly the last N bytes (exercised on a
+/// track, so it needs no side-file fixture; `ranged_body` is shared).
+#[tokio::test]
+async fn suffix_range_returns_the_last_n_bytes() {
+    let (router, _dir, services, _signer) = test_router();
+    let token = login(&router).await;
+    let (id, path, size) = largest_track(&services);
+    let file = std::fs::read(&path).unwrap();
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v0/track/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::RANGE, "bytes=-128")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes {}-{}/{size}", size - 128, size - 1).as_str())
+    );
+    assert_eq!(body_bytes(resp).await, &file[(file.len() - 128)..]);
+}
+
 /// Repeated failed logins from one IP are throttled (429) once past the cap,
 /// while a different IP is unaffected (no cross-IP lockout).
 #[tokio::test]

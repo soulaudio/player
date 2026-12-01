@@ -1,0 +1,286 @@
+//! Architecture test: image DECODE is meant to flow through `app/src/media`. This source-walking
+//! `#[test]` catches the direct and accidental ways a second decoder creeps back in: an `image::`
+//! decode entry point, a `jxl_oxide` use, a `rune::ImageCache` construction, or an aliased / glob
+//! `use image` / `use jxl_oxide` import (which would let a renamed `img::open` dodge the literal
+//! `image::` check) anywhere OUTSIDE `app/src/media`. It is a textual guard, not a full
+//! symbol-resolution pass: a determined author could still reach a decoder through fully dynamic
+//! dispatch, so the human review gate remains the backstop. In practice it makes the single-
+//! implementation rule hard to break by accident and loud to break on purpose.
+//!
+//! Allowlist (stated so the boundary is auditable):
+//!   * `app/src/media/**` itself (the one decoder);
+//!   * any line carrying the marker `// arch-allow:` (the crop export encode/dimension read, the
+//!     systray one-shot icon, a test that decodes a pipeline's own output);
+//!   * whole test-only files (`#![cfg(test)]`): the release benchmarks (`media_bench.rs`) and this
+//!     file's own forbidden-token list are fixtures, not a second app decoder.
+//!
+//! Test-fixture ENCODERS (`image::RgbImage::new`, `.save(...)`) are not decode entry points and
+//! never match the forbidden list.
+#![cfg(test)]
+
+/// Decode/construct entry points, and the aliasable crate imports, we forbid outside the media
+/// module. The `use image::` / `use image as` entries close the rename-the-crate evasion: an
+/// `use image as img; img::open(..)` has no `image::` literal at the call site, so we flag the
+/// import instead.
+const FORBIDDEN: &[&str] = &[
+    "image::open",
+    "image::load_from_memory",
+    "image::image_dimensions",
+    "ImageReader",
+    "RgbaImage::from_raw",
+    "imageops::thumbnail",
+    "jxl_oxide",
+    "ImageCache",
+    // Aliasable crate imports: catch `use image as img;` / `use image::{..}` / `use image::X as Y`
+    // so a renamed decoder (`img::open(..)`) cannot slip past the literal `image::` checks above.
+    "use image as",
+    "use image::",
+];
+
+/// The first forbidden token appearing in `code` (a source line with any trailing `//` comment
+/// already stripped), or `None`. Exposed so a unit test can pin the matching rules.
+fn offending_token(code: &str) -> Option<&'static str> {
+    FORBIDDEN.iter().copied().find(|pat| code.contains(pat))
+}
+
+fn rust_sources(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+    for entry in std::fs::read_dir(dir)
+        .expect("read the source dir")
+        .flatten()
+    {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push((
+                path.clone(),
+                std::fs::read_to_string(&path).expect("read a source file"),
+            ));
+        }
+    }
+}
+
+#[test]
+fn image_decode_is_confined_to_the_media_module() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let media = src.join("media");
+    let mut files = Vec::new();
+    rust_sources(&src, &mut files);
+
+    let mut offenders = Vec::new();
+    for (path, text) in &files {
+        if path.starts_with(&media) {
+            continue; // the module itself is the one allowed decoder
+        }
+        // A test-only file (`#![cfg(test)]`) holds fixtures and benchmarks, not a second app
+        // decoder: the release benches decode fixtures, and this very file lists the forbidden
+        // tokens as strings. Skip those wholesale (an inline test decode in a non-test file
+        // still needs an explicit `// arch-allow:`).
+        if text
+            .lines()
+            .any(|l| l.trim_start().starts_with("#![cfg(test)]"))
+        {
+            continue;
+        }
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("//") && line.contains("arch-allow:") {
+                continue; // explicitly allowlisted (crop encode/save, systray icon, test output)
+            }
+            // Ignore doc/line comments that merely mention a token.
+            let code = line.split("//").next().unwrap_or(line);
+            if let Some(pat) = offending_token(code) {
+                offenders.push(format!("  {}:{} -> {}", path.display(), n + 1, pat));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "image decode must live in app/src/media; move these or mark `// arch-allow:`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The matcher flags the direct call AND the aliased / glob import evasions, without false
+/// positives on unrelated identifiers or the host's own `ImageFormat` enum.
+#[test]
+fn the_walker_flags_aliased_and_glob_image_imports() {
+    assert!(offending_token("let i = image::open(p);").is_some());
+    assert!(
+        offending_token("use image as img;").is_some(),
+        "an aliased crate import (`use image as img;`) lets `img::open` dodge the literal check"
+    );
+    assert!(offending_token("use image::{open, load_from_memory};").is_some());
+    assert!(offending_token("use image::open as decode_it;").is_some());
+    assert!(offending_token("use jxl_oxide::JxlImage;").is_some());
+    // No false positives.
+    assert!(offending_token("let n = images.len();").is_none());
+    assert!(offending_token("use soul_player_host::ImageFormat;").is_none());
+}
+
+// ============================================================================================
+// RULE: no blocking media/file I/O on the UI thread, in the VIEW layer (`app/src/views/**`).
+//
+// The nav-latency fix (nav-instant-report / nav-latency-report F1) moved every cover byte/tag
+// read off the UI thread into `app/src/media` (which schedules decodes on worker threads). A
+// `view()` render builds the whole tree every commit (a playback tick re-runs it ~8x/s), per
+// visible tile; a single blocking `host.art(id)` (opens the audio file + extracts the embedded
+// PICTURE block), `host.side_bytes`/`side_thumb`, a raw file read/stat on a media path, a tag
+// parse, or the synchronous `media.has_art(..)` art probe inside `view()` stalls first paint by
+// up to two full embedded-cover reads PER TILE (~30-40 USB-drive reads on a first nav frame).
+//
+// This source-walking `#[test]` FAILS the build if any file in the view layer references one of
+// those blocking primitives directly. Media/texture requests must route through
+// `crate::media::MediaCache` (`image` / `scan_image`), which returns the best cached tier
+// instantly and resolves the rest async on the pool.
+//
+// Allowlist (so the boundary is auditable):
+//   * `app/src/media/**` is NOT scanned (it is the one place that fetches bytes, on workers);
+//   * `#[cfg(test)]` / `#[test]` items and whole `#![cfg(test)]` files (fixtures legitimately
+//     call `host.art` / read files to build inputs and assert on them);
+//   * any line carrying the marker `// arch-allow:` (an audited non-UI-thread use).
+//
+// It is a textual guard, not a symbol-resolution pass (the human review gate remains the
+// backstop); in practice it makes the "no blocking media/file I/O in a view" rule hard to break
+// by accident and loud to break on purpose.
+// ============================================================================================
+
+/// Blocking media/file-I/O entry points forbidden in the view layer. Each represents a UI-thread
+/// stall a `view()` render would pay per visible tile; the fix routes them through `crate::media`.
+const FORBIDDEN_VIEW_IO: &[&str] = &[
+    // The expensive host cover/scan byte fetches (open file + extract/transcode): decode input,
+    // already worker territory inside `crate::media`.
+    "host.art(",
+    "host.side_bytes(",
+    "host.side_thumb(",
+    // The synchronous art-presence probe through the cache (today a full `host.art` read to get a
+    // bool). Folded into `media::image` so a view no longer gates a tile on a blocking tag read.
+    ".has_art(",
+    // Direct file reads / stats on the render path (a cover path, a media file). `fs::read(` does
+    // not match `fs::read_to_string(` / `fs::read_dir(`; a legitimate non-media read is rare in a
+    // view and takes an explicit `// arch-allow:`.
+    "File::open(",
+    "fs::read(",
+    "fs::metadata(",
+    ".is_file(",
+    // A tag read on the UI thread (cover bytes, metadata): belongs behind the async module.
+    "soul_audio_tags",
+];
+
+/// The first forbidden view-I/O token in `code` (a source line with any trailing `//` comment
+/// already stripped), or `None`. Exposed so a unit test can pin the matching rules.
+fn offending_view_io(code: &str) -> Option<&'static str> {
+    FORBIDDEN_VIEW_IO
+        .iter()
+        .copied()
+        .find(|pat| code.contains(pat))
+}
+
+/// 0-based line indices that fall inside a `#[cfg(test)]` / `#[test]` item, found by brace
+/// matching from the attribute's opening brace to its close. Lets the view walker honor the
+/// `#[cfg(test)]` allowance (test fixtures legitimately call `host.art` / read files) without a
+/// full parser. Brace-counting is a heuristic (like the rest of this guard); an edge case takes
+/// a `// arch-allow:`.
+fn test_region_lines(text: &str) -> std::collections::HashSet<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut test = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[test]") {
+            let mut depth: i32 = 0;
+            let mut opened = false;
+            let mut j = i;
+            while j < lines.len() {
+                for ch in lines[j].chars() {
+                    match ch {
+                        '{' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                test.insert(j);
+                if opened && depth <= 0 {
+                    break;
+                }
+                j += 1;
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    test
+}
+
+#[test]
+fn no_blocking_media_or_file_io_on_the_ui_thread_in_views() {
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("views");
+    let mut files = Vec::new();
+    rust_sources(&views, &mut files);
+
+    let mut offenders = Vec::new();
+    for (path, text) in &files {
+        // A whole test-only file is fixtures, not a view render path.
+        if text
+            .lines()
+            .any(|l| l.trim_start().starts_with("#![cfg(test)]"))
+        {
+            continue;
+        }
+        let test_lines = test_region_lines(text);
+        for (n, line) in text.lines().enumerate() {
+            if test_lines.contains(&n) {
+                continue; // a `#[cfg(test)]` / `#[test]` item: fixtures may read files / tags
+            }
+            if line.contains("//") && line.contains("arch-allow:") {
+                continue; // an audited non-UI-thread use
+            }
+            // Ignore doc/line comments that merely mention a token.
+            let code = line.split("//").next().unwrap_or(line);
+            if let Some(pat) = offending_view_io(code) {
+                offenders.push(format!("  {}:{} -> {}", path.display(), n + 1, pat));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "no blocking media/file I/O belongs on the UI thread in a view; route these through \
+         crate::media (image/scan_image) or mark `// arch-allow:`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The view-I/O matcher flags each blocking primitive and the synchronous art probe, without
+/// false positives on the async module entry points a view SHOULD use.
+#[test]
+fn the_view_io_walker_flags_blocking_media_and_file_calls() {
+    assert!(
+        offending_view_io("if s.media.has_art(&s.host, id) {").is_some(),
+        "the synchronous has_art probe is a blocking tag read on the UI thread"
+    );
+    assert!(offending_view_io("let c = s.host.art(id);").is_some());
+    assert!(offending_view_io("host.side_thumb(album, index, px)").is_some());
+    assert!(offending_view_io("host.side_bytes(album, index)").is_some());
+    assert!(offending_view_io("let f = std::fs::File::open(p)?;").is_some());
+    assert!(offending_view_io("let b = std::fs::read(path)?;").is_some());
+    assert!(offending_view_io("if p.is_file() {").is_some());
+    assert!(offending_view_io("let m = std::fs::metadata(path)?;").is_some());
+    assert!(offending_view_io("use soul_audio_tags::read;").is_some());
+    // No false positives: the ASYNC module entry points a view is meant to call, and unrelated
+    // file helpers that are not raw media reads.
+    assert!(
+        offending_view_io("let frame = s.media.image(key, &s.host, app, want);").is_none(),
+        "routing through the async media module is the correct pattern, not a violation"
+    );
+    assert!(
+        offending_view_io("let _ = s.media.scan_image(item, album, &s.host, app, want);").is_none()
+    );
+    assert!(offending_view_io("let s = std::fs::read_to_string(path)?;").is_none());
+    assert!(offending_view_io("for e in std::fs::read_dir(dir)? {").is_none());
+    assert!(offending_view_io("let n = tracks.len();").is_none());
+}

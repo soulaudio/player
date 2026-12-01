@@ -300,7 +300,7 @@ fn pump_thread<K, Mk, Pk, Ev>(
     //     the loader's decoder results) so this pump, the one event source,
     //     emits the `TrackLoudnessAnalyzed` event. The cache is read synchronously
     //     at the RG gate below.
-    let (loud_res_tx, loud_res_rx) = mpsc::channel::<(PathBuf, crate::TrackLoudness)>();
+    let (loud_res_tx, loud_res_rx) = mpsc::channel::<(PathBuf, crate::TrackLoudness, u64)>();
     let (loudness, analyzer) = LoudnessCache::spawn(loud_res_tx);
     // How the background loudness sweep runs (Settings): Off suppresses enqueues, Throttled
     // pauses the worker while a track plays, Full runs flat-out. Re-evaluated each tick.
@@ -392,9 +392,14 @@ fn pump_thread<K, Mk, Pk, Ev>(
                                 // Each batch is a fresh sweep: supersede the previous one so a
                                 // rescan stops analyzing tracks it may have removed (the worker
                                 // skips the now-stale queued jobs), then enqueue the current set.
+                                // Snapshot the source once (clone-and-release, like
+                                // `resolve_source_path`) to tag each job with its retag-stable
+                                // audio key, which rides through to the persisted result.
                                 loudness.clear_pending();
+                                let src = library.lock().expect("library mutex").clone();
                                 for (id, path) in entries {
-                                    loudness.enqueue(*id, path.clone());
+                                    let audio_key = src.audio_key(*id).unwrap_or(0);
+                                    loudness.enqueue(*id, path.clone(), audio_key);
                                 }
                             }
                         }
@@ -656,8 +661,12 @@ fn pump_thread<K, Mk, Pk, Ev>(
         //     emitting one event per newly-computed gain so the app can persist
         //     it. The worker already wrote the cache, so the gain is usable below
         //     and on the NEXT play of that track.
-        while let Ok((path, loudness)) = loud_res_rx.try_recv() {
-            on_event(Event::TrackLoudnessAnalyzed { path, loudness });
+        while let Ok((path, loudness, audio_key)) = loud_res_rx.try_recv() {
+            on_event(Event::TrackLoudnessAnalyzed {
+                path,
+                loudness,
+                audio_key,
+            });
         }
 
         // 3c. Re-apply ReplayGain when the current track changes, or when the
@@ -790,10 +799,20 @@ fn resolve_rg_info(
         })
     } else {
         // Not analyzed yet: kick off a single-flight job (no-op if already
-        // queued / analyzed) and play preamp-only this time.
-        loudness.enqueue(id, path);
+        // queued / analyzed), tagged with the track's audio key so the persisted
+        // result survives a later move/retag, and play preamp-only this time.
+        let audio_key = resolve_audio_key(library, id).unwrap_or(0);
+        loudness.enqueue(id, path, audio_key);
         tags
     }
+}
+
+/// Resolve track `id`'s retag-stable audio content key without holding the library
+/// mutex across the trait call (snapshot the `Arc`, release the lock, then call),
+/// mirroring [`resolve_source_path`]. `None` when the source has no key for it.
+fn resolve_audio_key(library: &Arc<Mutex<Arc<dyn TrackSource>>>, id: u32) -> Option<u64> {
+    let source = library.lock().expect("library mutex").clone();
+    source.audio_key(id)
 }
 
 /// Resolve track `id` to a playable path WITHOUT holding the library mutex across the
@@ -1517,7 +1536,7 @@ mod tests {
         }
     }
 
-    /// Guards the folder-switch / loader race the retired Tauri e2e test
+    /// Guards the folder-switch / loader race the retired e2e test
     /// (`folder_switch_loads_the_new_library`, #2) covered flakily: after the library
     /// is swapped mid-playback, a play against the NEW library's ids must resolve and
     /// play the NEW track. The loader reads the shared library fresh on every request
@@ -1654,7 +1673,7 @@ mod tests {
 
         // A cache seeded (as `SeedLoudness` would) with a computed gain for the
         // untagged WAV at id 0, no worker interaction needed to observe the fold.
-        let (res_tx, _res_rx) = mpsc::channel::<(PathBuf, crate::TrackLoudness)>();
+        let (res_tx, _res_rx) = mpsc::channel::<(PathBuf, crate::TrackLoudness, u64)>();
         let (loudness, _worker) = LoudnessCache::spawn(res_tx);
         let path0 = library.lock().unwrap().path_of(0).unwrap();
         // integrated −10.5 LUFS → derived RG gain −7.5 dB (to the −18 target).
@@ -1724,7 +1743,7 @@ mod tests {
         let ts: Arc<dyn TrackSource> = lib;
         let library = Arc::new(Mutex::new(ts));
 
-        let (res_tx, _res_rx) = mpsc::channel::<(PathBuf, crate::TrackLoudness)>();
+        let (res_tx, _res_rx) = mpsc::channel::<(PathBuf, crate::TrackLoudness, u64)>();
         let (loudness, _worker) = LoudnessCache::spawn(res_tx);
         let rg_tags: BTreeMap<u32, RgInfo> = BTreeMap::new();
 

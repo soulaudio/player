@@ -5,7 +5,7 @@
 //! Layout:
 //! ```text
 //! <store>/
-//!   index.toml            { next_id, playlists: [{ id, slug, order, name, count, cover }] }
+//!   index.toml            { next_id, playlists: [{ id, slug, order, name, count, cover, cover_refs }] }
 //!   <slug>-<id>/playlist.toml   (or just <id>/playlist.toml when the slug is empty)
 //! ```
 //!
@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use soul_player_host::TrackLocator;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use soul_player_host::{HexU64, TrackLocator, TrackRef};
 
 use super::cover::first_distinct_album_indices;
 use super::model::{Playlist, PlaylistEntry, PlaylistId, slugify};
@@ -45,15 +45,33 @@ const CUSTOM_COVER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// playlist order. Albums are told apart by their durable identity
 /// ([`soul_player_host::album_identity_key`]: album folder + title), so two
 /// editions sharing a title get their own tiles and a `CD1`/`CD2` album gets one.
-fn manifest_cover(entries: &[PlaylistEntry]) -> Vec<TrackLocator> {
+fn manifest_cover_indices(entries: &[PlaylistEntry]) -> Vec<usize> {
     let keys: Vec<String> = entries
         .iter()
         .map(|e| soul_player_host::album_identity_key(&e.locator, &e.snapshot.album))
         .collect();
     first_distinct_album_indices(&keys, MANIFEST_COVER_LIMIT, |_| true, |k| k.as_str())
+}
+
+fn manifest_cover(entries: &[PlaylistEntry]) -> Vec<TrackLocator> {
+    manifest_cover_indices(entries)
         .into_iter()
         .map(|i| entries[i].locator.clone())
         .collect()
+}
+
+/// The manifest cover preview as parallel `(locator, ref)` columns: the same
+/// leading distinct-album entries [`manifest_cover`] selects, each paired with
+/// its stable [`TrackRef`] (`None` for a pre-v9 or ephemeral-source entry). The
+/// two vecs are the same length and order, so `cover_refs[j]` is `cover[j]`'s ref.
+fn manifest_cover_with_refs(entries: &[PlaylistEntry]) -> (Vec<TrackLocator>, Vec<CoverRef>) {
+    let idxs = manifest_cover_indices(entries);
+    let cover = idxs.iter().map(|&i| entries[i].locator.clone()).collect();
+    let cover_refs = idxs
+        .iter()
+        .map(|&i| CoverRef(entries[i].track_ref))
+        .collect();
+    (cover, cover_refs)
 }
 
 /// Where playlists live on disk: `<managed-library-root>/.soul/playlists`
@@ -90,6 +108,46 @@ struct ManifestEntry {
     count: usize,
     #[serde(default)]
     cover: Vec<TrackLocator>,
+    /// The stable [`TrackRef`] of each `cover` track (parallel, same order), so
+    /// the manifest's cover preview can re-resolve by identity after a rescan or
+    /// move the same way the detail page does, not only by locator. An element is
+    /// absent (`None`) for a cover whose entry predates v9 or sits on an ephemeral
+    /// source; it is then healed once the entry gains a ref. Skipped when empty so a
+    /// pre-v9 manifest (populated `cover`, no `cover_refs`) stays byte-identical on
+    /// re-save; any consumer pairing it with `cover` must index it with `.get(j)`,
+    /// never `cover_refs[j]`, since an older manifest can carry fewer (zero) refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cover_refs: Vec<CoverRef>,
+}
+
+/// A manifest `cover_refs` element: the stable [`TrackRef`] of a cover track, or
+/// `None` when that cover entry has no ref yet. Serialized as a **string** so it
+/// round-trips in TOML (which cannot hold a `null` inside an array): the empty
+/// string denotes `None`, any other value is the `TrackRef` text form
+/// (`"<16 hex>:<uid>"`), which is never empty. Read leniently, so one malformed
+/// value reads as `None` rather than failing the whole manifest (which would then
+/// rebuild from the folders).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CoverRef(Option<TrackRef>);
+
+impl Serialize for CoverRef {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Some(r) => s.collect_str(r),
+            None => s.serialize_str(""),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CoverRef {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.is_empty() {
+            Ok(CoverRef(None))
+        } else {
+            Ok(CoverRef(s.parse().ok()))
+        }
+    }
 }
 
 /// A playlist as the store tracks it in memory: the literal folder name it
@@ -116,6 +174,19 @@ pub struct PlaylistSummary {
     pub count: usize,
     pub cover: Vec<TrackLocator>,
     pub custom_cover: Option<PathBuf>,
+}
+
+/// One healed playlist entry: rewrite the entry at `index` up to the stable
+/// `track_ref` of the track it resolved to, carrying that track's `audio_key`
+/// and current `locator` so a later rescan finds it by ref directly. A head
+/// builds these from a resolved playlist's `healable(i)` entries and applies
+/// them through [`PlaylistStore::heal`].
+#[derive(Debug, Clone)]
+pub struct EntryFix {
+    pub index: usize,
+    pub track_ref: TrackRef,
+    pub audio_key: Option<HexU64>,
+    pub locator: TrackLocator,
 }
 
 /// The folder name a `(slug, id)` pair maps to: `<slug>-<id>`, or just the
@@ -284,13 +355,15 @@ impl PlaylistStore {
             .enumerate()
             .filter_map(|(order, id)| {
                 let loaded = self.playlists.get(id)?;
+                let (cover, cover_refs) = manifest_cover_with_refs(&loaded.playlist.entries);
                 Some(ManifestEntry {
                     id: *id,
                     slug: slug_of_folder(&loaded.folder, *id),
                     order,
                     name: loaded.playlist.name.clone(),
                     count: loaded.playlist.entries.len(),
-                    cover: manifest_cover(&loaded.playlist.entries),
+                    cover,
+                    cover_refs,
                 })
             })
             .collect();
@@ -399,6 +472,80 @@ impl PlaylistStore {
         self.mutate(id, |p| {
             p.move_entry(from, to);
         });
+    }
+
+    /// Rewrite the entries named by `fixes` in playlist `id` up to their resolved
+    /// [`TrackRef`] (plus the matched track's `audio_key` and `locator`), so the
+    /// next resolution matches by ref instead of a weaker fallback (locator, audio
+    /// key, MBID). The playlist's `playlist.toml` is written **once**, and only if
+    /// a fix actually changed an entry: an empty `fixes`, an unknown `id`, or fixes
+    /// that all match what the entries already hold write nothing, so re-healing an
+    /// already-healed playlist is idempotent and leaves the file byte-identical.
+    ///
+    /// A head computes `fixes` from a [`ResolvedPlaylist`](soul_player_host::ResolvedPlaylist):
+    /// for each `healable(i)` entry, the current `(track_ref, audio_key, locator)`
+    /// of the track it resolved to. An entry that resolved by its ref, by nothing
+    /// (snapshot), or ambiguously is never in `fixes`, so it stays untouched.
+    pub fn heal(&mut self, id: PlaylistId, fixes: Vec<EntryFix>) {
+        if fixes.is_empty() {
+            return;
+        }
+        let dir = playlist_store_path();
+        let Some(loaded) = self.playlists.get_mut(&id) else {
+            return;
+        };
+        let mut changed = false;
+        for fix in fixes {
+            let Some(entry) = loaded.playlist.entries.get_mut(fix.index) else {
+                continue;
+            };
+            let new_ref = Some(fix.track_ref);
+            if entry.track_ref != new_ref
+                || entry.audio_key != fix.audio_key
+                || entry.locator != fix.locator
+            {
+                entry.track_ref = new_ref;
+                entry.audio_key = fix.audio_key;
+                entry.locator = fix.locator;
+                changed = true;
+            }
+        }
+        if changed {
+            write_playlist_file(&dir, &loaded.folder, &loaded.playlist);
+            self.persist_manifest();
+        }
+    }
+
+    /// Repoint every entry across all playlists whose `track_ref` is `from` to
+    /// `to`, persisting each playlist whose entries changed. For an organizer
+    /// cross-root move (Task 8), where a track gains a fresh identity under the
+    /// destination root: the playlists keep pointing at the same song. A no-op
+    /// (no write) for any playlist no entry of which referenced `from`.
+    pub fn rekey(&mut self, from: TrackRef, to: TrackRef) {
+        // An unchanged ref (a Move that kept the same identity) touches nothing, so
+        // it must not force every referencing playlist to be rewritten.
+        if from == to {
+            return;
+        }
+        let dir = playlist_store_path();
+        let (from, to) = (Some(from), Some(to));
+        let mut any = false;
+        for loaded in self.playlists.values_mut() {
+            let mut changed = false;
+            for entry in &mut loaded.playlist.entries {
+                if entry.track_ref == from {
+                    entry.track_ref = to;
+                    changed = true;
+                }
+            }
+            if changed {
+                write_playlist_file(&dir, &loaded.folder, &loaded.playlist);
+                any = true;
+            }
+        }
+        if any {
+            self.persist_manifest();
+        }
     }
 
     /// The full, live playlist for `id`, or `None` if it isn't loaded.
@@ -529,6 +676,8 @@ mod tests {
                 disc_no: None,
             },
             mbid: None,
+            track_ref: None,
+            audio_key: None,
         }
     }
 
@@ -692,6 +841,7 @@ mod tests {
             name: "Ghost".into(),
             count: 0,
             cover: Vec::new(),
+            cover_refs: Vec::new(),
         });
         fs::write(dir.join("index.toml"), toml::to_string(&manifest).unwrap()).unwrap();
 
@@ -957,6 +1107,248 @@ mod tests {
                 "D:/music/d.flac",
                 "D:/music/e.flac",
             ]
+        );
+    }
+
+    // A playlist written before v9 (only locator/snapshot/mbid, no track_ref or
+    // audio_key) must re-serialize BYTE-IDENTICAL when untouched: the v9 fields are
+    // `Option` + `skip_serializing_if`, so an entry without them writes the old shape.
+    #[test]
+    fn an_old_playlist_toml_round_trips_byte_identical() {
+        let old = include_str!("testdata/playlist-v0.toml");
+        let p: soul_player_host::Playlist = toml::from_str(old).unwrap();
+        assert_eq!(
+            toml::to_string_pretty(&p).unwrap(),
+            old,
+            "an untouched pre-v9 playlist must stay byte-identical"
+        );
+    }
+
+    // TOML integers are i64, but a library's random `source_uid` (and a FLAC audio
+    // key, bit 63 set) routinely exceeds i64::MAX, so both must serialize as strings.
+    #[test]
+    fn a_track_ref_with_source_uid_above_i64_max_round_trips_as_a_string() {
+        let r = TrackRef {
+            source_uid: 0xfeed_0000_0000_0001,
+            uid: 42,
+        };
+        let key = HexU64(0x8000_0000_0000_00ff);
+        let mut p = Playlist {
+            id: 1,
+            name: "P".into(),
+            custom_cover: None,
+            entries: vec![entry("song")],
+        };
+        p.entries[0].track_ref = Some(r);
+        p.entries[0].audio_key = Some(key);
+        let body = toml::to_string_pretty(&p).unwrap();
+        assert!(
+            body.contains(r#"track_ref = "feed000000000001:42""#),
+            "ref is a string, not an i64-overflowing number: {body}"
+        );
+        assert!(
+            body.contains(r#"audio_key = "80000000000000ff""#),
+            "audio key is a 16-hex string: {body}"
+        );
+        let back: Playlist = toml::from_str(&body).unwrap();
+        assert_eq!(back.entries[0].track_ref, Some(r));
+        assert_eq!(back.entries[0].audio_key, Some(key));
+    }
+
+    // Heal rewrites a weakly-matched entry up to its resolved ref, writing the file
+    // ONCE; a re-heal (or an empty fix set) is a no-op, and an entry resolving
+    // nowhere is left untouched.
+    #[test]
+    fn heal_writes_once_and_is_idempotent() {
+        let _g = config::use_test_config_dir();
+        reset();
+        let mut s = PlaylistStore::load();
+        let id = s.create("P");
+        s.add_entry(id, entry_at("D:/music/old/a.flac", "A")); // healable
+        s.add_entry(id, entry_at("D:/music/gone/b.flac", "B")); // resolves nowhere
+        let file = playlist_file_of(id);
+
+        let r = TrackRef {
+            source_uid: 0xfeed_0000_0000_0001,
+            uid: 7,
+        };
+        let fix = EntryFix {
+            index: 0,
+            track_ref: r,
+            audio_key: Some(HexU64(0x1234)),
+            locator: TrackLocator::Local {
+                path: "D:/music/new/a.flac".into(),
+            },
+        };
+        s.heal(id, vec![fix.clone()]);
+
+        let healed = PlaylistStore::load();
+        let e0 = &healed.get(id).unwrap().entries[0];
+        assert_eq!(e0.track_ref, Some(r), "the weak match heals up to the ref");
+        assert_eq!(e0.audio_key, Some(HexU64(0x1234)));
+        assert!(
+            matches!(&e0.locator, TrackLocator::Local { path } if path == "D:/music/new/a.flac"),
+            "the stale locator is rewritten to the matched track's: {:?}",
+            e0.locator
+        );
+        assert_eq!(
+            healed.get(id).unwrap().entries[1].track_ref,
+            None,
+            "an entry resolving nowhere is not in the fixes, so it stays"
+        );
+
+        // Idempotent: re-healing with the same (now-matching) fix writes nothing.
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        s.heal(id, vec![fix]);
+        assert_eq!(
+            fs::metadata(&file).unwrap().modified().unwrap(),
+            mtime,
+            "re-healing an already-healed entry must not rewrite the file"
+        );
+        s.heal(id, Vec::new()); // empty fixes: a no-op too
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    }
+
+    // `rekey` repoints every entry carrying a given ref, across all playlists.
+    #[test]
+    fn rekey_repoints_matching_entry_refs_across_playlists() {
+        let _g = config::use_test_config_dir();
+        reset();
+        let mut s = PlaylistStore::load();
+        let from = TrackRef {
+            source_uid: 0xaaaa_0000_0000_0001,
+            uid: 3,
+        };
+        let to = TrackRef {
+            source_uid: 0xbbbb_0000_0000_0002,
+            uid: 9,
+        };
+        let a = s.create("A");
+        let mut e = entry("x");
+        e.track_ref = Some(from);
+        s.add_entry(a, e);
+        s.add_entry(a, entry("y")); // no ref: untouched
+        let b = s.create("B");
+        let mut e2 = entry("z");
+        e2.track_ref = Some(from);
+        s.add_entry(b, e2);
+
+        s.rekey(from, to);
+
+        let reloaded = PlaylistStore::load();
+        assert_eq!(reloaded.get(a).unwrap().entries[0].track_ref, Some(to));
+        assert_eq!(reloaded.get(a).unwrap().entries[1].track_ref, None);
+        assert_eq!(
+            reloaded.get(b).unwrap().entries[0].track_ref,
+            Some(to),
+            "rekey spans every playlist"
+        );
+    }
+
+    // A `rekey` whose from == to changes nothing, so it must not rewrite any
+    // playlist (the guard folded in from the Task 5 review). Observed by deleting
+    // the on-disk file: a real rewrite would recreate it, a no-op leaves it gone.
+    #[test]
+    fn rekey_to_the_same_ref_writes_nothing() {
+        let _g = config::use_test_config_dir();
+        reset();
+        let mut s = PlaylistStore::load();
+        let r = TrackRef {
+            source_uid: 0xaaaa_0000_0000_0001,
+            uid: 3,
+        };
+        let id = s.create("A");
+        let mut e = entry("x");
+        e.track_ref = Some(r);
+        s.add_entry(id, e);
+        let file = playlist_file_of(id);
+        fs::remove_file(&file).unwrap();
+        s.rekey(r, r);
+        assert!(
+            !file.exists(),
+            "a from == to rekey must not rewrite the playlist"
+        );
+    }
+
+    // The manifest's `cover_refs` column is parallel to `cover` (same length and
+    // order), a ref-less cover serializes as the empty-string `None` sentinel, and
+    // the whole manifest round-trips through TOML.
+    #[test]
+    fn manifest_cover_refs_parallel_the_cover_locators_and_round_trip() {
+        let _g = config::use_test_config_dir();
+        reset();
+        let mut s = PlaylistStore::load();
+        let id = s.create("Mix");
+        let r = TrackRef {
+            source_uid: 0xfeed_0000_0000_0001,
+            uid: 1,
+        };
+        let mut e1 = entry_at("D:/m/A/01.flac", "A");
+        e1.track_ref = Some(r);
+        s.add_entry(id, e1);
+        // A second, distinct album with no ref (pre-v9 / ephemeral).
+        s.add_entry(id, entry_at("D:/m/B/01.flac", "B"));
+
+        let dir = playlist_store_path();
+        let manifest = read_manifest(&dir).expect("manifest written");
+        let me = manifest.playlists.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(me.cover.len(), 2);
+        assert_eq!(me.cover_refs.len(), 2, "cover_refs parallels cover");
+        assert_eq!(me.cover_refs[0], CoverRef(Some(r)));
+        assert_eq!(
+            me.cover_refs[1],
+            CoverRef(None),
+            "a ref-less cover is empty"
+        );
+
+        let body = toml::to_string_pretty(&manifest).unwrap();
+        assert!(
+            body.contains(r#""feed000000000001:1""#) && body.contains("cover_refs"),
+            "the ref and an empty-string None sentinel are written: {body}"
+        );
+        let back: Manifest = toml::from_str(&body).unwrap();
+        let bme = back.playlists.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(bme.cover_refs, me.cover_refs, "cover_refs round-trips");
+        assert_eq!(
+            bme.cover_refs[1],
+            CoverRef(None),
+            "the empty-string sentinel parses back to None"
+        );
+    }
+
+    // `cover_refs` is skipped when empty (skip_serializing_if, folded in from the
+    // Task 5 review), so a pre-v9 manifest (populated `cover`, absent `cover_refs`)
+    // re-serializes without inventing the key, and round-trips byte-identical.
+    #[test]
+    fn an_empty_cover_refs_is_not_serialized_and_round_trips() {
+        let me = ManifestEntry {
+            id: 7,
+            slug: "mix".into(),
+            order: 0,
+            name: "Mix".into(),
+            count: 1,
+            cover: vec![TrackLocator::Local {
+                path: "D:/m/a.flac".into(),
+            }],
+            cover_refs: Vec::new(),
+        };
+        let body = toml::to_string(&me).unwrap();
+        assert!(body.contains("D:/m/a.flac"), "the cover column is written");
+        assert!(
+            !body.contains("cover_refs"),
+            "an empty cover_refs is skipped: {body}"
+        );
+        // A pre-v9 entry (cover present, no cover_refs) parses with an empty
+        // cover_refs and re-serializes identically.
+        let back: ManifestEntry = toml::from_str(&body).unwrap();
+        assert!(
+            back.cover_refs.is_empty(),
+            "an absent cover_refs defaults to empty"
+        );
+        assert_eq!(
+            toml::to_string(&back).unwrap(),
+            body,
+            "the pre-v9 manifest entry round-trips byte-identical"
         );
     }
 }

@@ -22,6 +22,14 @@ pub struct Config {
     /// clients reach `bind` directly.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Where the server keeps its durable per-root scan state (library
+    /// `Identity` + re-extractable metadata) and the thumbnail disk cache.
+    /// Persisting the identity here makes each root's `source_uid` and uids
+    /// **stable across restarts** (without it the server mints a fresh library
+    /// namespace every launch, breaking remote playlist refs). Unset defaults to
+    /// `<db parent>/state` (see [`state_dir`](Self::state_dir)).
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -36,6 +44,24 @@ impl Config {
         match &self.public_url {
             Some(url) => url.trim_end_matches('/').to_string(),
             None => format!("http://{}", self.bind),
+        }
+    }
+
+    /// The directory the server persists durable scan state and thumbnails
+    /// under: the configured [`state_dir`](Self::state_dir), else `<db parent>/state`
+    /// (the db file's directory, where the signing key and user store already
+    /// live). The db has no parent component (a bare file name) only for a cwd-
+    /// relative db, which resolves to `./state`.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        match &self.state_dir {
+            Some(dir) => dir.clone(),
+            None => self
+                .db
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("state"),
         }
     }
 }
@@ -105,6 +131,32 @@ public_url = "https://music.example.com/"
         );
 
         assert_eq!(config.issuer(), "https://music.example.com");
+    }
+
+    /// Unset `state_dir` defaults to `<db parent>/state`; an explicit value wins.
+    #[test]
+    fn state_dir_defaults_next_to_the_db_and_is_overridable() {
+        let default = parse(
+            r#"
+bind = "127.0.0.1:0"
+roots = ["/music"]
+db = "/var/lib/soul-server/users.json"
+"#,
+        );
+        assert_eq!(
+            default.state_dir(),
+            PathBuf::from("/var/lib/soul-server/state")
+        );
+
+        let explicit = parse(
+            r#"
+bind = "127.0.0.1:0"
+roots = ["/music"]
+db = "/var/lib/soul-server/users.json"
+state_dir = "/data/soul-state"
+"#,
+        );
+        assert_eq!(explicit.state_dir(), PathBuf::from("/data/soul-state"));
     }
 
     fn parse(text: &str) -> super::Config {

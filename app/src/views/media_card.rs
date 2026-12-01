@@ -6,14 +6,16 @@
 #![forbid(unsafe_code)]
 
 use rune::{Align, Color, Cursor, El, col, el, icon, row, text};
-use soul_player_host::Command;
+use soul_player_host::{AlbumUidRef, Command};
 
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
 use crate::views::grid;
 use crate::views::icons;
-use crate::views::player::{artist_cover, cover, cover_from_path, remote_badge_for};
+use crate::views::player::{
+    artist_cover, cover, cover_from_path, remote_album_cover, remote_badge_for,
+};
 
 /// The hover play-overlay button, the old app's `w-14 h-14 rounded-xl` (56 px).
 const PLAY_BTN: f32 = 56.0;
@@ -48,6 +50,12 @@ pub(crate) struct CardSpec {
     pub(crate) subtitle: Option<String>,
     /// A member track id to draw the cover from.
     pub(crate) cover_id: u32,
+    /// `Some(ref)` for an album card whose album has a durable `(source_uid, album_uid)`.
+    /// A REMOTE album card (this plus `remote_source`) draws the server-rendered cover
+    /// thumbnail (`MediaKey::AlbumCover`) instead of the `cover_id`-embedded path, since a
+    /// remote track has no local file for `host.art` to read. `None` for an artist card, or
+    /// an album with no durable ref (an ephemeral source), which keep the `cover_id` path.
+    pub(crate) album: Option<AlbumUidRef>,
     /// A user-uploaded custom cover file (the old app's "Edit Artwork"), which
     /// wins over the `cover_id`-derived art when set: the album/artist's own
     /// custom image is drawn instead (see `crate::covers::CoverStore`). `None`
@@ -104,6 +112,11 @@ pub(crate) fn media_card(
         // artist cards blur the art behind the glyph). Sigma scales with the
         // card so the look is consistent at every grid density.
         artist_cover(s, spec.cover_id, &spec.title, card_w, corner, p, scale).blur(card_w * 0.05)
+    } else if let Some(album) = spec.album.filter(|_| spec.remote_source.is_some()) {
+        // A REMOTE album card: `host.art` has no local file to read for a remote track, so
+        // the server renders the album's cover thumbnail, resolved through the same async
+        // module (off the UI thread) as every other tile.
+        remote_album_cover(s, album, card_w, corner, p, scale)
     } else {
         cover(s, Some(spec.cover_id), card_w, corner, p, scale)
     };

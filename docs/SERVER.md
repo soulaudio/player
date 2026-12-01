@@ -37,6 +37,7 @@ db = "/var/lib/soul-server/users.json"
 | `roots` | Library directories to index and serve. Read-only. |
 | `db` | Users, hashed credentials, and refresh tokens (a JSON file written atomically). The JWT signing key, `jwt_key.der`, is created next to it. |
 | `public_url` | The base URL clients reach the server on, when that differs from `bind`. See [Behind a reverse proxy](#behind-a-reverse-proxy). |
+| `state_dir` | Where the server keeps durable scan state (library identity + metadata) and the thumbnail cache. Defaults to `<db parent>/state`. Persisting the identity here keeps each library's `source_uid` stable across restarts, so clients' remote references stay valid. |
 
 ## Add a user
 
@@ -163,7 +164,9 @@ Useful if you want to write another client. `/v0/*` requires
 | `GET /v0/ping` | Health, server version, library version/etag. Unauthenticated. |
 | `GET /v0/index` | The library `.soulidx`. Sends `ETag`; honours `If-None-Match` with `304`. |
 | `GET /v0/track/{id}` | The original file bytes. Supports `Range` (`206`), `Content-Type` from the codec, no transcode. |
-| `GET /v0/art/{album_id}` | Cover-art bytes; `404` when the album has none. |
+| `GET /v0/side/{source_uid}/{album_uid}/{n}` | Side-file bytes (booklet/cover/log/lyrics…): side file `n` of the album, `Content-Type` from the file kind, `ETag` + `If-None-Match` (`304`), `Range` (`206`/`416`). Carries `X-Soul-Index-Version`. |
+| `GET /v0/thumb/{source_uid}/{album_uid}/{n\|cover}?size=S` | A JPEG thumbnail of side-file image `n`, or the album's chosen `cover`. `size` snaps to `{128,256,512,1024}` (default 256). JXL/AVIF/HEIC → `415`. Carries `X-Soul-Index-Version`. |
+| `GET /v0/art/{album_id}` | **Retired** → `410 Gone` (superseded by `/v0/thumb`). |
 | `GET /.well-known/openid-configuration` | OIDC discovery: where the endpoints below live. |
 | `GET /jwks` | The JSON Web Key Set for verifying access tokens. |
 | `GET`/`POST /authorize` | Authorization Code + PKCE login (RFC 8252 loopback redirect). |
@@ -171,8 +174,31 @@ Useful if you want to write another client. `/v0/*` requires
 | `POST /revoke` | Revoke a refresh token. |
 
 The index is the same `.soulidx` the desktop bakes, so a server and its clients must run the
-same index format version. Since the multi-disc release the format is **v8**; a v7 client reading
-a v8 server (or the reverse) sees an empty remote library until both are updated.
+same index format version. The format is **v9** (per-source identity + side files); a client on a
+different format version reading this server (or the reverse) sees an empty remote library until
+both are updated.
+
+### Addressing side files and thumbnails (`X-Soul-Index-Version`, `409`)
+
+`/v0/side` and `/v0/thumb` address a file by `source_uid` + `album_uid` (both stable across rebakes)
+plus the side-file **index `n`** within that album. The `n → file` mapping is read from the
+`.soulidx` the client already fetched, and it can shift when the server rebakes its library (a new
+side file inserted ahead of `n`). Every side/thumb response therefore carries
+`X-Soul-Index-Version: <v>`, the index version it was resolved against. A client that baked its
+catalog at version `v` may echo `X-Soul-Index-Version: <v>` on the request; if it no longer matches
+the server's current version the server replies `409 Conflict` (with the current version header)
+rather than risk serving the wrong image. On a `409` the client refetches `/v0/index` and retries
+with the fresh `n`. A client that sends no version header is always served against the current index.
+
+Both endpoints support HTTP `Range` (including the suffix form `bytes=-N` for the last `N` bytes):
+a satisfiable range returns `206 Partial Content` with `Content-Range`, an unsatisfiable one
+`416 Range Not Satisfiable` with `Content-Range: bytes */<len>`. `ETag`/`If-None-Match` yields `304`
+for an unchanged side file. The `source_uid` is written as 16 lowercase hex digits.
+
+`/v0/thumb` decodes under tight limits (≤ 64 MB input, ≤ 100 Mpx) on a bounded pool (at most two
+concurrent decodes) and disk-caches the JPEG under the server's `state_dir`. The server's library
+identity (and so each `source_uid`) is itself persisted durably under `state_dir`, so it is stable
+across restarts and a client's remote references keep resolving.
 
 Access tokens are EdDSA (Ed25519) JWTs, audience `soul-player`, scope `library`, valid
 one hour. Refresh tokens rotate on every use: redeeming one invalidates it, so a leaked

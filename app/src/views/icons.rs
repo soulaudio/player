@@ -211,6 +211,12 @@ pub static STAR: Icon = stroke_icon!(
 /// lucide `chevron-down`: the disclosure caret on the language dropdown.
 pub static CHEVRON_DOWN: Icon = stroke_icon!("chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);
 
+/// lucide `chevron-left`: the scans viewer's "previous scan" control.
+pub static CHEVRON_LEFT: Icon = stroke_icon!("chevron-left", r#"<path d="m15 18-6-6 6-6"/>"#);
+
+/// lucide `chevron-right`: the scans viewer's "next scan" control.
+pub static CHEVRON_RIGHT: Icon = stroke_icon!("chevron-right", r#"<path d="m9 18 6-6-6-6"/>"#);
+
 /// lucide `check`: marks the selected row in the dropdown panel.
 pub static CHECK: Icon = stroke_icon!("check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 pub static REFRESH: Icon = stroke_icon!(
@@ -324,3 +330,12 @@ pub static PAUSE: Icon = Icon {
     view: 24.0,
     body: r#"<rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor"/>"#,
 };
+
+/// Lucide "image-off": a framed picture struck through by a corner-to-corner
+/// slash, the broken-image placeholder a scan cell draws when its bytes cannot
+/// be decoded (an unsupported format, or a decode failure). Source:
+/// lucide.dev/icons/image-off.
+pub static IMAGE_OFF: Icon = stroke_icon!(
+    "image-off",
+    r#"<path d="M10.41 10.41a2 2 0 1 1-2.83-2.83 M13.5 13.5 6 21 M3.59 3.59A2 2 0 0 0 3 5v14a2 2 0 0 0 2 2h14a2 2 0 0 0 1.4-.59 M21 15V5a2 2 0 0 0-2-2H9 M2 2 l20 20"/>"#
+);

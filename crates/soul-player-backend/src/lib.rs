@@ -55,15 +55,26 @@ pub use driver::{
 };
 pub use fingerprint::{Fingerprint, fingerprint_file, fingerprint_pcm};
 pub use identify::{AcousticId, IdentifyCache};
-pub use library::{IncrementalBuild, IndexBlob, Library};
-pub use soul_audio_catalog::BrowseAxis;
+pub use library::{
+    AlbumEntry, IdRemap, IncrementalBuild, IndexBlob, Library, NoopPersister, RootScan,
+    ScanStatePersister, SideFileLocation, SideImage, SideLookup, SideView, empty_index_blob,
+};
+pub use soul_audio_catalog::{BrowseAxis, GhostReason, ImageFormat, SideKind, SideRole, TrackRef};
 /// The importer's reusable scan cache + its version tag, surfaced so the host can
-/// persist it (warm startup) through the one backend contract.
+/// persist it (warm startup) through the one backend contract. `Identity` /
+/// `Metadata` are the two halves a head persists separately (each with its own
+/// version), and `journal` the move-journal the host truncates after persisting.
+/// `Ghost`/`RelinkError` are the missing-files surface the host exposes to a head
+/// (list vanished tracks, relink one to a user-picked file, forget it for good) -
+/// but the relink/purge OPERATIONS now live on `soul_audio_library::LibraryStore`
+/// (reached via the host's `relink_ghost`/`purge_ghosts`), not as raw importer
+/// free functions handed out here.
 pub use soul_audio_import::{
-    SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, SkipReason, SkippedGroup,
+    CoverChoice, Ghost, IDENTITY_VERSION, Identity, Metadata, RelinkError, SCAN_CACHE_VERSION,
+    ScanCache, ScanPhase, ScanProgress, SkipReason, SkippedGroup, journal, load_covers,
 };
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{
-    Command, Event, LoudnessAnalysisMode, PlayState, QueueState, RepeatMode, ReplayGainMode,
-    SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackView,
+    AlbumUidRef, Command, Event, LoudnessAnalysisMode, PlayState, QueueState, RepeatMode,
+    ReplayGainMode, SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackView,
 };

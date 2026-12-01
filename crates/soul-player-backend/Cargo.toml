@@ -27,7 +27,11 @@ soul-audio-loudness = { git = "https://github.com/soulaudio/soul-audio-core", br
 # The shared data layer (new): the scan/model/index the de-fork consumes, now
 # that the desktop and the DAP read the one catalog/index built in core.
 soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-index = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["build"] }
+# The sanctioned std library data-access layer (v2): owns Repository<MultiCatalog>
+# + the scan/rescan unit-of-work + id/locator plumbing. `Library` delegates to it
+# so the backend never constructs a raw reader or bakes directly. Path dep: not
+# yet on the core crate's git main.
+soul-audio-library = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
 # Portable no_std playlist model (durable locators + snapshots, editable
 # playlists, cover selection), shared with the DAP firmware; `types.rs`
@@ -53,6 +57,11 @@ base64 = "0.22"
 
 [dev-dependencies]
 serde_json = "1"
+# Only the test helpers (`synth_catalog_input`, the two index-version tests, and
+# the `#[ignore]`d data-pipeline bench) bake raw `.soulidx` bytes directly;
+# production reads route through `soul-audio-library` / `soul-audio-repository`
+# and never construct a raw `IndexReader`, so this is dev-only here.
+soul-audio-index = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["build"] }
 # The counting pass-through allocator, for the `#[ignore]`d data-pipeline profiling run
 # (bench_data_pipeline_at_scale): measures allocations during bake / load / views. A
 # SAFE `#[global_allocator]` declaration, so the crate stays `forbid(unsafe_code)`.

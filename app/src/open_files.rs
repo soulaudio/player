@@ -16,7 +16,7 @@ use crate::State;
 
 /// Extensions the player decodes (soul-audio-core + the desktop container dispatch). No
 /// `.aac`: AAC decode is deliberately off (patent licensing); `.m4a` stays for ALAC.
-const AUDIO_EXTS: &[&str] = &[
+pub(crate) const AUDIO_EXTS: &[&str] = &[
     "flac", "wav", "wave", "aif", "aiff", "aifc", "caf", "mp3", "mp1", "mp2", "m4a", "mp4", "alac",
     "ogg", "oga", "opus", "wv", "dsf", "dff", "mka", "webm",
 ];

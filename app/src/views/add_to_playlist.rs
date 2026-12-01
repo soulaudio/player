@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use rune::{Cursor, El, col, el, icon, row, text, text_input};
+use soul_player_host::HexU64;
 
 use crate::State;
 use crate::playlists::{PlaylistEntry, PlaylistId, PlaylistSummary};
@@ -29,6 +30,14 @@ use crate::views::icons;
 const MEMBER_BOX_PX: f32 = 18.0;
 /// The check glyph's size inside [`MEMBER_BOX_PX`].
 const MEMBER_CHECK_PX: f32 = 12.0;
+
+/// The audio key to store for a playlist entry: the track's content key, or
+/// `None` for the `0` sentinel (an unkeyable / untagged file). Drops the sentinel
+/// the same way the backend's `catalog_track` does, so the entry falls back to its
+/// locator rather than matching every other keyless track by key `0`.
+fn entry_audio_key(key: Option<u64>) -> Option<HexU64> {
+    key.filter(|&k| k != 0).map(HexU64)
+}
 
 /// Build the `PlaylistEntry` for `track_id` from its durable locator (via
 /// `host.locator_of`) and the on-screen `TrackView` for that id in
@@ -54,7 +63,14 @@ pub(crate) fn add_track_to_playlist(s: &mut State, track_id: u32, playlist_id: P
         PlaylistEntry {
             locator,
             snapshot,
-            mbid: None,
+            // The v9 stable identity, captured AT ADD TIME so the entry survives a
+            // rescan or a move: the `(source_uid, uid)` ref resolves first, the audio
+            // key is the content fallback after the locator, and the MBID the last
+            // resort. All `None` on an ephemeral source (no stable identity) or an
+            // untagged file, which simply keeps the entry resolving by its locator.
+            mbid: s.host.mbid(track_id),
+            track_ref: s.host.persistent_ref(track_id),
+            audio_key: entry_audio_key(s.host.audio_key(track_id)),
         },
     );
 }
@@ -472,6 +488,60 @@ mod tests {
         rt
     }
 
+    /// Like [`runtime_over_library`] but builds the library through `set_folders`
+    /// (the uid-minting incremental scan the real app uses), so each track has a
+    /// stable `(source_uid, uid)` and `host.persistent_ref` resolves. The
+    /// single-folder `open_folder` is ephemeral (`source_uid == 0`) and mints no
+    /// uids, so it can't exercise the add-entry ref capture.
+    fn runtime_over_minted_library(names: &[&str]) -> Runtime<State> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "soul_rune_add_minted_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), tiny_wav()).unwrap();
+        }
+        let host = PlayerHandle::recording();
+        host.set_folders(&[dir]).expect("scan the temp library");
+        let s = State::new(host);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Add-entry captures the track's stable `(source_uid, uid)` ref and content
+    /// audio key AT ADD TIME (plan Task 5), so the entry later resolves by identity
+    /// after a rescan or move, not only by its locator.
+    #[test]
+    fn add_entry_captures_the_track_ref_and_audio_key() {
+        let _g = config::use_test_config_dir();
+        let mut rt = runtime_over_minted_library(&["a.wav"]);
+        let pid = rt.state.playlists.create("Target");
+        let tid = rt.state.library[0].id;
+        // The minted library must actually give this track a ref (else the test is vacuous).
+        assert!(
+            rt.state.host.persistent_ref(tid).is_some(),
+            "the uid-minting scan must give the track a stable ref"
+        );
+
+        add_track_to_playlist(&mut rt.state, tid, pid);
+
+        let loaded = PlaylistStore::load();
+        let entry = &loaded.get(pid).unwrap().entries[0];
+        assert!(
+            entry.track_ref.is_some(),
+            "the new entry captured the stable TrackRef at add time"
+        );
+        assert!(
+            entry.audio_key.is_some(),
+            "the new entry captured the content audio key at add time"
+        );
+    }
+
     #[test]
     fn toggling_adds_then_removes_and_persists() {
         let _g = config::use_test_config_dir();
@@ -503,6 +573,17 @@ mod tests {
 
         remove_track_from_playlist(&mut rt.state, tid, pid); // never added
         assert_eq!(PlaylistStore::load().get(pid).unwrap().entries.len(), 0);
+    }
+
+    // A stored entry drops the `0` audio-key sentinel (an unkeyable / untagged
+    // file) rather than persisting it as a 16-zero hex key, so it later resolves by
+    // locator instead of matching every other keyless track by key `0`. (Guards the
+    // Task 5 review minor; a real key is kept, `None` stays `None`.)
+    #[test]
+    fn entry_audio_key_drops_the_zero_sentinel() {
+        assert_eq!(entry_audio_key(Some(0)), None, "the 0 sentinel is dropped");
+        assert_eq!(entry_audio_key(Some(0x1234)), Some(HexU64(0x1234)));
+        assert_eq!(entry_audio_key(None), None);
     }
 
     #[test]

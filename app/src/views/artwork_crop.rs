@@ -21,6 +21,7 @@ use rune::{
 };
 
 use crate::State;
+use crate::media::{DisplaySize, MediaKey};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
@@ -113,7 +114,7 @@ fn delete_cover(s: &mut State, target: &ArtworkTarget) {
     let old = target.cover_path(s);
     target.clear_cover(s);
     if let Some(old) = old {
-        s.art.forget_path(&old);
+        s.media.forget_path(&old);
     }
     crate::close_artwork_edit(s);
 }
@@ -165,9 +166,20 @@ fn image_layer(s: &State, crop: &ArtworkCrop, key: &str, left: f32, top: f32, p:
         .key(key.to_string())
         .size(disp_w, disp_h)
         .absolute(left, top);
-    // `scale` is irrelevant for a raster cover (the cache decodes full-res and
-    // ignores it; covers are never SVG), so a fixed hint is fine here.
-    match s.art.image_for_path(&crop.source, 2.0) {
+    // Request the FULL tier so the crop preview stays sharp as the user zooms in: a device
+    // width past the Thumb ceiling forces `tier_for` to Full, which decodes the source at (up
+    // to) its native resolution and is not disk-cached, matching the old full-res preview.
+    let want = DisplaySize {
+        px: crop.src_w.max(crop.src_h).max(513) as f32,
+        scale: 1.0,
+    };
+    let frame = s.media.image(
+        MediaKey::CustomCover(crop.source.clone()),
+        &s.host,
+        s.app_handle.clone(),
+        want,
+    );
+    match frame.full {
         Some(image) if image.error().is_none() => base.pixels_fit(image.pixels(), SurfaceFit::Fill),
         _ => base.fill(p.muted),
     }
@@ -350,7 +362,8 @@ fn choose_image_button(target: ArtworkTarget, p: &Palette) -> El {
                         return;
                     };
                     // Header-only size read; a file we can't measure isn't croppable.
-                    let Ok((src_w, src_h)) = image::image_dimensions(&path) else {
+                    let dims = image::image_dimensions(&path); // arch-allow: crop export header dimensions read, not a display decode
+                    let Ok((src_w, src_h)) = dims else {
                         return;
                     };
                     let scale = FRAME / (src_w.min(src_h).max(1) as f32);
@@ -459,10 +472,10 @@ fn confirm(s: &mut State) {
         let old = target.cover_path(s);
         if target.set_cover(s, &tmp) {
             if let Some(old) = old {
-                s.art.forget_path(&old);
+                s.media.forget_path(&old);
             }
             if let Some(new) = target.cover_path(s) {
-                s.art.forget_path(&new);
+                s.media.forget_path(&new);
             }
         }
     }
@@ -513,11 +526,11 @@ fn crop_to_temp_png(
         return None;
     }
 
-    let img = image::open(source).ok()?;
+    let img = image::open(source).ok()?; // arch-allow: crop export decode-to-re-encode, not a display decode
     let cropped = img.crop_imm(sx, sy, side, side);
-    let out = cropped.resize_exact(OUTPUT_PX, OUTPUT_PX, image::imageops::FilterType::Lanczos3);
+    let out = cropped.resize_exact(OUTPUT_PX, OUTPUT_PX, image::imageops::FilterType::Lanczos3); // arch-allow: crop export resize
     let tmp = temp_png_path();
-    out.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+    out.save_with_format(&tmp, image::ImageFormat::Png).ok()?; // arch-allow: crop export encode
     Some(tmp)
 }
 
@@ -632,7 +645,7 @@ mod tests {
         let out = crop_to_temp_png(&src, 400, 300, FRAME / 300.0, (0.0, 0.0))
             .expect("the crop pipeline decodes + crops + encodes");
         assert_eq!(out.extension().unwrap(), "png");
-        let decoded = image::open(&out).expect("the output PNG decodes");
+        let decoded = image::open(&out).expect("the output PNG decodes"); // arch-allow: test decodes the crop output to assert it
         assert_eq!(
             (decoded.width(), decoded.height()),
             (OUTPUT_PX, OUTPUT_PX),

@@ -36,12 +36,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
-use soul_player_backend::library::TrackSource;
-use soul_player_backend::{
-    AudioPlayer, IncrementalBuild, IndexBlob, Library, OutputConfig, cover_bytes,
+use notify_debouncer_full::notify::event::{EventKind, ModifyKind, RenameMode};
+use notify_debouncer_full::notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::{
+    DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache, new_debouncer,
 };
+use soul_audio_library::{LibraryStore, RescanOutcome, StoreWriteError};
+use soul_player_backend::library::TrackSource;
+use soul_player_backend::{AudioPlayer, IndexBlob, Library, OutputConfig, cover_bytes};
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
 
 use remote::{DownloadCache, MediaFetch, RemoteLibrary, RemoteServer, TokenStore};
@@ -70,15 +72,18 @@ pub use soul_audio_organize as organize;
 /// (see `types.rs`), so this is the one `TrackLocator`/`Playlist` identity
 /// shared by backend, host and app.
 pub use soul_audio_playlist::{
-    Playlist, PlaylistCover, PlaylistEntry, PlaylistId, ResolvedPlaylist, TrackLocator,
+    HexU64, Playlist, PlaylistCover, PlaylistEntry, PlaylistId, ResolvedPlaylist, TrackLocator,
     TrackSnapshot, choose_playlist_cover, entries_fingerprint, first_distinct_album_indices,
     select_cover, slugify,
 };
+use soul_player_backend::RelinkError;
 pub use soul_player_backend::{
-    BrowseAxis, Command, Cover, DiscSection, Event, LoudnessAnalysisMode, PlayState, QueueState,
-    RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, SignalPath,
-    SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackView,
-    album_identity_key, album_tracklist, disc_track_key, is_unlocated_album_identity_key,
+    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
+    IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState,
+    QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
+    ScanStatePersister, SideKind, SideRole, SideView, SignalPath, SkipReason, SkippedGroup,
+    SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef, TrackView, album_identity_key,
+    album_tracklist, disc_track_key, is_unlocated_album_identity_key, journal,
     unlocated_album_identity_key,
 };
 
@@ -120,54 +125,6 @@ fn fan_out<T: Clone>(subs: &Subscribers<T>, payload: T) {
     }
 }
 
-/// Interleave freshly-baked bytes (re-scanned roots) with cached bytes (reused roots), in
-/// `to_scan` order, for the scoped-rescan rebuild. `rescan_mask[i]` is `true` when `to_scan[i]`
-/// was freshly scanned (bytes come from `fresh_bytes`, in order) and `false` when it is reused
-/// (bytes come from `cached`).
-///
-/// A reused root whose cached bytes have **vanished** is OMITTED rather than panicked on: a
-/// concurrent rescan can prune `source_bytes` (its own `retain`) between when this rescan's
-/// reuse set was computed and when we read the bytes here, so the "mask is false only when
-/// bytes exist" invariant can race. Dropping the root keeps the returned roots/bytes aligned
-/// for [`Library::from_source_bytes`]; the concurrent rescan produces the authoritative library
-/// a moment later.
-///
-/// Returns `(roots, bytes)` aligned 1:1 for `from_source_bytes`, plus the `(root, bytes)` pairs
-/// to persist for the freshly re-scanned roots.
-#[allow(clippy::type_complexity)]
-fn merge_scoped_bytes(
-    to_scan: &[PathBuf],
-    rescan_mask: &[bool],
-    fresh_bytes: Vec<IndexBlob>,
-    cached: &HashMap<PathBuf, IndexBlob>,
-) -> (Vec<PathBuf>, Vec<IndexBlob>, Vec<(PathBuf, IndexBlob)>) {
-    let mut fresh_iter = fresh_bytes.into_iter();
-    let mut roots: Vec<PathBuf> = Vec::with_capacity(to_scan.len());
-    let mut merged: Vec<IndexBlob> = Vec::with_capacity(to_scan.len());
-    let mut store: Vec<(PathBuf, IndexBlob)> = Vec::new();
-    for (root, &scanned_here) in to_scan.iter().zip(rescan_mask) {
-        if scanned_here {
-            let b = fresh_iter.next().expect("fresh bytes per re-scanned root");
-            store.push((root.clone(), b.clone()));
-            roots.push(root.clone());
-            merged.push(b);
-        } else if let Some(b) = cached.get(root).cloned() {
-            roots.push(root.clone());
-            merged.push(b);
-        } else {
-            tracing::debug!(
-                ?root,
-                "a reused root's cached bytes vanished mid-rescan (concurrent rescan pruned \
-                 them); omitting it from this rebuild"
-            );
-        }
-    }
-    (roots, merged, store)
-}
-
-/// Deletions from one rescan: `(root, removed file paths)` for each root that lost
-/// files since its prior cache.
-type Deletions = Vec<(PathBuf, Vec<PathBuf>)>;
 /// Files one rescan walked past without importing: `(root, groups)` for each root
 /// that skipped any, counted per extension with the reason.
 type Skips = Vec<(PathBuf, Vec<SkippedGroup>)>;
@@ -181,9 +138,158 @@ type Skips = Vec<(PathBuf, Vec<SkippedGroup>)>;
 /// `(_, _, _)` at four call sites makes that ordering contract easy to get wrong.
 struct ScanReport {
     update: WatchUpdate,
-    removed: Deletions,
+    scan_events: Vec<RootScanEvents>,
     skipped: Skips,
 }
+
+/// The per-root reconciliation deltas a committed scan found against its prior
+/// cache, for the missing / moved / relinked notices. Built only for roots whose
+/// scan **committed** (its identity persisted), so a held-back root never reports
+/// a change its published library doesn't reflect.
+struct RootScanEvents {
+    /// The source root these deltas are for.
+    root: PathBuf,
+    /// Tracks whose files vanished and could not be matched to a new path (newly
+    /// ghosted) this scan; drives [`Event::TracksMissing`].
+    missing: usize,
+    /// Files that moved to a new path within the root (uid carried); drives
+    /// [`Event::TracksMoved`].
+    moved: usize,
+    /// Ghosts matched to a path again this scan; drives [`Event::TracksRelinked`].
+    relinked: usize,
+}
+
+/// A vanished track (a "ghost") a head renders in its Missing files view: a
+/// snapshot of what the file was, its last known path, and the stable identity a
+/// relink/purge addresses it by. Flattened from a root's [`ScanCache::ghosts`]
+/// with the root + its `source_uid` attached, so one list spans every source and
+/// each row knows which cache it belongs to. Pure data (no core types leak), so
+/// the app's [`missing`](../../app) model can be unit-tested without a library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostView {
+    /// The source root whose cache holds this ghost (the root a relink/purge
+    /// targets).
+    pub root: PathBuf,
+    /// That root's random library id, so a head can key user data on the full
+    /// `(source_uid, uid)` [`TrackRef`] exactly as a live track's.
+    pub source_uid: u64,
+    /// The ghost's stable per-source uid (the key a relink keeps and a purge
+    /// forgets).
+    pub uid: u32,
+    /// The album uid the track belonged to (for grouping ghosts by album).
+    pub album_uid: u32,
+    /// The last-known title tag, so the row reads like the track did even though
+    /// the file is gone.
+    pub title: String,
+    /// The last-known artist tag.
+    pub artist: String,
+    /// The last-known album tag (also groups ghosts by release).
+    pub album: String,
+    /// The track's last absolute path (where it was before it vanished): the
+    /// folder a "Locate…" dialog opens in and the text the row shows.
+    pub last_path: PathBuf,
+    /// Unix seconds of the scan that first found it missing (not when it was last
+    /// played): the "missing since" the row renders.
+    pub missing_since_s: u32,
+    /// Why it became a ghost ([`GhostReason::Missing`] = the file is gone,
+    /// [`GhostReason::Unreadable`] = present but could not be read).
+    pub reason: GhostReason,
+}
+
+/// What a successful [`relink_ghost`](PlayerHandle::relink_ghost) did: the live
+/// file now carries the ghost's `uid`, and (if the file already held a different
+/// identity) the uid that identity was displaced to, as a fresh ghost at that
+/// path. A head can note "one missing track was resolved" without re-reading the
+/// list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelinkOutcome {
+    /// The uid the chosen file now carries (the relinked ghost's uid).
+    pub uid: u32,
+    /// `Some(old)` when the chosen file already held a *different* live identity,
+    /// now displaced to a new ghost at that path (it can be relinked elsewhere or
+    /// purged); `None` when the file held no prior identity.
+    pub displaced: Option<u32>,
+}
+
+/// Why a [`relink_ghost`](PlayerHandle::relink_ghost) was refused. The core
+/// [`RelinkError`] cases plus the two the host enforces before calling core (the
+/// file must be a live track inside the same source root) and the persistence
+/// failure that rolls the relink back. A head maps each to a localized message;
+/// none of these panic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelinkFailure {
+    /// No ghost with this uid lives in the root anymore (already relinked or
+    /// purged, or the list the head holds is stale).
+    UnknownGhost(u32),
+    /// The chosen file is not a live, whole-file track at that path (it is
+    /// missing, could not be read, or is a cue/image container): nothing to give
+    /// the ghost's identity to.
+    UnknownPath(PathBuf),
+    /// A live track elsewhere already carries the ghost's uid, so relinking would
+    /// duplicate it; carries that track's path.
+    UidInUse(PathBuf),
+    /// The chosen file is not under this source root (a relink only re-points a
+    /// ghost at a file the same source already owns).
+    OutsideRoot(PathBuf),
+    /// No scan cache exists for this root (it is not a configured, scanned
+    /// source).
+    UnknownRoot(PathBuf),
+    /// The relink was applied in memory but its identity could not be persisted
+    /// durably, so it was rolled back (the on-disk state is unchanged); carries
+    /// the I/O error text. [`purge_ghosts`](PlayerHandle::purge_ghosts) reuses it
+    /// for the same rollback contract.
+    NotSaved(String),
+    /// The relink was durably persisted, but the follow-up rebake could not
+    /// republish the library, so the file is not yet live in the open library
+    /// (the next rescan will publish it); carries the error text. The on-disk
+    /// relink stands, it is only the in-memory view that is stale.
+    NotPublished(String),
+}
+
+impl From<RelinkError> for RelinkFailure {
+    fn from(e: RelinkError) -> Self {
+        match e {
+            RelinkError::UnknownGhost(uid) => RelinkFailure::UnknownGhost(uid),
+            RelinkError::UnknownPath(path) => RelinkFailure::UnknownPath(path),
+            RelinkError::UidInUse(path) => RelinkFailure::UidInUse(path),
+        }
+    }
+}
+
+/// Map a [`soul_audio_library::StoreWriteError`] (the store's write-side failure) to
+/// the host's [`RelinkFailure`], the UI-facing refusal both `relink_ghost` and
+/// `purge_ghosts` report. One-to-one across the shared variants; the store's
+/// [`StoreWriteError::NotPublished`] carries no text, so this supplies the same
+/// message the host used when its own rebake could not republish.
+fn map_store_err(e: StoreWriteError) -> RelinkFailure {
+    match e {
+        StoreWriteError::UnknownGhost(uid) => RelinkFailure::UnknownGhost(uid),
+        StoreWriteError::UnknownPath(path) => RelinkFailure::UnknownPath(path),
+        StoreWriteError::UidInUse(path) => RelinkFailure::UidInUse(path),
+        StoreWriteError::UnknownRoot(path) => RelinkFailure::UnknownRoot(path),
+        StoreWriteError::NotSaved(err) => RelinkFailure::NotSaved(err),
+        StoreWriteError::NotPublished => {
+            RelinkFailure::NotPublished("the library could not be republished".to_string())
+        }
+    }
+}
+
+/// Whether `path` lies inside `root`, compared on the same normalized key the
+/// catalog bakes a locator by (forward slashes, case-insensitive), so a Windows
+/// file dialog's back-slashed, differently-cased path still matches the walked
+/// root. A relink only re-points a ghost at a file the same source already owns.
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let mut s = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+    let (root, path) = (norm(root), norm(path));
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
 /// Remote sources added so far: each authenticated server alongside its
 /// last-fetched per-root index blobs (see [`Inner::remotes`]).
 type RemoteSources = Vec<(Arc<RemoteServer>, Vec<IndexBlob>)>;
@@ -322,6 +428,76 @@ fn affected_roots(paths: &[PathBuf], roots: &[PathBuf]) -> std::collections::Has
     set
 }
 
+/// A hint distilled from ONE debounced watcher burst (see [`distill_burst`]), used
+/// only to scope and calm the reconciling rescan, NEVER to mutate the library
+/// itself (decision D6). The rescan's identity reconciliation stays the single
+/// source of truth: a hint never writes the move journal nor re-keys user data on
+/// its own. It only (a) widens the rescan scope across roots (both ends of a rename
+/// are folded into the burst's changed paths), (b) lets a rename-only burst the
+/// rescan then matched fully (no ghost) suppress its move/missing notice, and (c)
+/// carries the paired `(old, new)` candidates the rescan may use when it agrees.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct RenameHint {
+    /// The `(old, new)` path pairs the debouncer stitched within this burst
+    /// (Windows `RENAMED_OLD/NEW_NAME`, Linux inotify cookies, macOS file-id). Both
+    /// ends also appear in the burst's changed paths, so a cross-root rename scopes
+    /// both roots. Pre-selected cross-root re-key candidates for the rescan; the
+    /// rescan applies a re-key only when its own identity match agrees.
+    pairs: Vec<(PathBuf, PathBuf)>,
+    /// Whether every substantive (non-noise) event in the burst was a paired
+    /// rename: no creates, removes, or content edits. A rename-only burst the
+    /// rescan then matches fully is a non-event for the user, so its move/missing
+    /// notice is suppressed. A burst with no rename pair is never rename-only.
+    rename_only: bool,
+}
+
+/// Distill one debounced watcher burst into (the non-noise paths that changed, a
+/// [`RenameHint`]). A paired rename (`Modify(Name(Both))` carrying `[from, to]`)
+/// contributes BOTH ends to the changed set, so a cross-root rename scopes both
+/// roots, plus one `(from, to)` pair to the hint. The burst is `rename_only` when
+/// it carried at least one such pair and every other non-noise event was one too.
+/// [`is_noise`] paths are dropped from the changed set (they can't change the
+/// library) but a noise-only event never, on its own, makes a burst not
+/// rename-only.
+fn distill_burst(events: &[DebouncedEvent]) -> (Vec<PathBuf>, RenameHint) {
+    let mut changed: Vec<PathBuf> = Vec::new();
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut saw_rename = false;
+    let mut only_renames = true;
+    for ev in events {
+        let paired_rename = matches!(
+            ev.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+        ) && ev.paths.len() == 2;
+        if paired_rename {
+            saw_rename = true;
+            let (from, to) = (ev.paths[0].clone(), ev.paths[1].clone());
+            if !is_noise(&from) {
+                changed.push(from.clone());
+            }
+            if !is_noise(&to) {
+                changed.push(to.clone());
+            }
+            pairs.push((from, to));
+        } else {
+            for p in &ev.paths {
+                if is_noise(p) {
+                    continue; // noise alone never disqualifies a rename-only burst
+                }
+                only_renames = false; // a create / remove / edit is not a rename
+                changed.push(p.clone());
+            }
+        }
+    }
+    (
+        changed,
+        RenameHint {
+            pairs,
+            rename_only: saw_rename && only_renames,
+        },
+    )
+}
+
 /// What kind of source a [`SourceStatus`] describes, a local folder root, or
 /// a remote `soul-server` identified by its base URL. Lets a UI head render
 /// the two kinds distinctly (a Local/Remote badge) without inferring it from
@@ -457,6 +633,65 @@ pub struct WatchUpdate {
     pub views: Vec<TrackView>,
     /// Per-source status for the full configured set, in configured order.
     pub sources: Vec<SourceStatus>,
+    /// The [`IdRemap`] for this swap (old generation → new), `Some` when a rescan
+    /// renumbered ids. A UI folds it into any `TrackId`s it still holds (now-playing,
+    /// selection, routes) so they keep pointing at the same songs after the swap;
+    /// `None` for the first scan or when nothing was renumbered.
+    pub remap: Option<IdRemap>,
+}
+
+/// The state behind an active [`hold_rescans`](PlayerHandle::hold_rescans): the
+/// roots the operation touches and the set the live watcher reported as changed
+/// while the hold was up (deferred instead of rescanned).
+#[derive(Default)]
+struct RescanHoldState {
+    /// The roots the held operation declared it will touch (the suppression scope,
+    /// kept for diagnostics / a future scoped drop).
+    roots: Vec<PathBuf>,
+    /// Roots the watcher saw change while held and could not rescan; the guard's
+    /// drop reconciles them in one scoped rescan. Cleared by any committed rescan
+    /// that already covered them (so a direct rescan the operation runs itself is
+    /// not duplicated on drop).
+    dirty: std::collections::HashSet<PathBuf>,
+}
+
+/// An RAII guard from [`hold_rescans`](PlayerHandle::hold_rescans): while it is
+/// alive, watcher-triggered library rescans are **deferred** (their changed roots
+/// are collected, not scanned), so no scan ever observes a half-applied move the
+/// organizer is in the middle of. On drop it runs **one** scoped rescan over any
+/// roots the watcher reported meanwhile, unless a committed rescan already covered
+/// them (the common case: the organizer runs its own `add_folder` reconcile before
+/// the guard drops). Dropping it also lets the watcher resume.
+#[must_use = "dropping the guard immediately resumes rescans; bind it for the operation's duration"]
+pub struct RescanHold {
+    handle: PlayerHandle,
+}
+
+impl Drop for RescanHold {
+    fn drop(&mut self) {
+        // Take the hold out so the watcher resumes, and recover the roots it saw
+        // change while we held it. Nothing collected -> nothing to reconcile.
+        let dirty = {
+            let mut guard = self
+                .handle
+                .inner
+                .rescan_hold
+                .lock()
+                .expect("rescan_hold mutex");
+            guard.take().map(|s| s.dirty).unwrap_or_default()
+        };
+        if dirty.is_empty() {
+            return;
+        }
+        // One scoped rescan reconciles everything the watcher saw while suppressed,
+        // then fan it out exactly as the live watcher would (library refresh first,
+        // then the reconciliation notices).
+        if let Ok(report) = self.handle.rescan_scoped(&dirty) {
+            self.handle.broadcast_watch(report.update);
+            self.handle.emit_scan_events(report.scan_events);
+            self.handle.emit_skips(report.skipped);
+        }
+    }
 }
 
 /// How hard the library scanner may work, the user-facing "indexing speed"
@@ -622,6 +857,16 @@ struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
     library: Mutex<Option<Arc<Library>>>,
+    /// The [`IdRemap`] from the most recent library swap (old generation -> new),
+    /// or `None` when no swap has renumbered ids yet. Built in
+    /// [`set_library`](PlayerHandle::set_library) and read by
+    /// [`remap_ids`](PlayerHandle::remap_ids) so a UI can translate the ids it holds
+    /// across the swap; also carried on the swap's [`WatchUpdate`]. Holds ONLY the
+    /// newest generation's remap (a later swap overwrites it), so `remap_ids` relies
+    /// on the UI applying each `WatchUpdate` in order before the next swap lands; a
+    /// consumer that must survive coalescing uses the remap carried on its own
+    /// `WatchUpdate` instead.
+    last_remap: Mutex<Option<IdRemap>>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// The configured sources (deduped, in order) with their enabled flags,
     /// including any that are currently disabled or unavailable, so a source is
@@ -633,20 +878,16 @@ struct Inner {
     /// reports the true counts from the last aggregation instead of a 0
     /// placeholder, keeping the Sources list in step with the loaded library.
     last_sources: Mutex<Vec<SourceStatus>>,
-    /// The per-source incremental scan caches, keyed by root path. A rescan reuses
-    /// each root's cache (re-reading only new/changed files) and refreshes it; the
-    /// app persists this map at exit and seeds it at startup
-    /// ([`seed_caches`](PlayerHandle::seed_caches)) so a launch is a warm diff, not
-    /// a cold full read. A configured-but-unscanned root (disabled / offline) keeps
-    /// its cache for when it returns; a de-configured root's cache is pruned.
-    caches: Mutex<HashMap<PathBuf, ScanCache>>,
-    /// The per-source baked `.soulidx` bytes, keyed by root path, the last build's
-    /// output per root. A scoped (watcher-triggered) rescan re-scans only the roots
-    /// whose files changed and reuses the cached bytes of the rest verbatim (each
-    /// root bakes independently, so the result is byte-identical to a full rescan).
-    /// Kept in lock-step with `caches`: refreshed for re-scanned roots, pruned for
-    /// de-configured ones.
-    source_bytes: Mutex<HashMap<PathBuf, IndexBlob>>,
+    /// The sanctioned catalog-write owner ([`soul_audio_library::LibraryStore`]): the
+    /// host delegates its whole write lifecycle to it (rescan, purge, relink). The
+    /// store owns each configured source's incremental [`ScanCache`] (identity +
+    /// metadata, carried across rescans) and the last `.soulidx` bytes baked for it,
+    /// and rebuilds the published snapshot from whichever sources are currently
+    /// published. Seeded at startup ([`seed_caches`](PlayerHandle::seed_caches)) so a
+    /// launch is a warm diff, not a cold full read; a configured-but-unscanned root
+    /// (disabled / offline) keeps its cache for when it returns, a de-configured
+    /// root's is pruned. Held behind a `Mutex` so a scan and a relink never race.
+    store: Mutex<LibraryStore>,
     /// Remote sources added via [`add_remote_source`](PlayerHandle::add_remote_source),
     /// each authenticated server alongside its last-fetched per-root index
     /// blobs, the v0 remote state: not threaded through `folders` /
@@ -700,7 +941,16 @@ struct Inner {
     /// The live filesystem watcher ([`start_watching`](PlayerHandle::start_watching)),
     /// kept alive here so its debounce thread runs; `None` until started. Replaced
     /// (re-armed over the new root set) whenever the configured sources change.
-    watcher: Mutex<Option<Debouncer<RecommendedWatcher>>>,
+    watcher: Mutex<Option<Debouncer<RecommendedWatcher, RecommendedCache>>>,
+    /// An active [`hold_rescans`](PlayerHandle::hold_rescans) guard, if any. While
+    /// `Some`, a watcher-triggered rescan is deferred (its affected roots recorded
+    /// in [`RescanHoldState::dirty`]) instead of running mid-operation, so no scan
+    /// ever sees a half-applied organizer move; the guard's drop reconciles them in
+    /// one scoped rescan. A committed [`rescan_build`](PlayerHandle::rescan_build)
+    /// clears `dirty` (it already covered those roots), so a direct rescan the
+    /// held operation runs itself (e.g. the organizer's `add_folder`) makes the
+    /// drop a no-op rather than a redundant second scan.
+    rescan_hold: Mutex<Option<RescanHoldState>>,
     /// The library-scan "indexing speed" mode, resolved to a thread count each scan
     /// (so [`IndexingMode::Automatic`] follows live CPU load). Defaults to
     /// [`Maximum`](IndexingMode::Maximum) here, no CPU sampling until the app sets
@@ -733,22 +983,29 @@ struct Inner {
     /// moment it starts, and a change applies to the live actor immediately. See
     /// [`set_loudness_analysis_mode`](PlayerHandle::set_loudness_analysis_mode).
     loudness_mode: Mutex<LoudnessAnalysisMode>,
-    /// The app's persisted loudness cache (`(path, computed track_gain_db)`),
-    /// supplied once at startup by [`seed_loudness`](PlayerHandle::seed_loudness).
-    /// Banked so a lazily- (or re-) spawned actor is re-seeded on spawn, the
-    /// hybrid-ReplayGain cache for previously-untagged tracks survives the actor's
-    /// lazy start just like the ReplayGain choice does.
-    loudness_seed: Mutex<Vec<(PathBuf, TrackLoudness)>>,
-    /// The live per-track loudness map, keyed by absolute path: seeded at startup and
-    /// accumulated from every `Event::TrackLoudnessAnalyzed` the actor emits (snooped in
-    /// the event forwarder). Joined onto the `TrackView` list (`mark_loudness`) for the
-    /// library loudness/DR column, and stamped into the baked `.soulidx` on a scan.
+    /// The app's persisted loudness cache (`path -> metrics`), supplied by
+    /// [`seed_loudness`](PlayerHandle::seed_loudness) at startup and refreshed by the
+    /// app's after-scan reconcile. Banked so a lazily- (or re-) spawned actor is
+    /// re-seeded on spawn, the hybrid-ReplayGain cache for previously-untagged tracks
+    /// survives the actor's lazy start just like the ReplayGain choice does. Keyed by
+    /// path (a `HashMap`) so a reconcile MERGES (upserts) into it rather than replacing
+    /// it, an entry for an offline / not-yet-scanned track is never dropped by a later
+    /// reseed, so a mid-session respawn still re-seeds the whole known set.
+    loudness_seed: Mutex<HashMap<PathBuf, TrackLoudness>>,
+    /// The live per-track loudness map, keyed by the retag-stable AUDIO KEY
+    /// (`Catalog::audio_key`): seeded at startup from `loudness.v2.tsv`
+    /// ([`seed_loudness_v2`](PlayerHandle::seed_loudness_v2)) and accumulated from every
+    /// `Event::TrackLoudnessAnalyzed` the actor emits (snooped in the event forwarder).
+    /// Joined onto the `TrackView` list (`mark_loudness`) for the library loudness/DR
+    /// column, and stamped into the baked `.soulidx` on a scan. Keying on the content
+    /// key (not the path) means a measured loudness survives a file move/rename and a
+    /// metadata-only retag.
     ///
     /// Held behind an `Arc` so a rescan can snapshot it for the bake with an O(1)
-    /// refcount bump (`.lock().clone()`) instead of an O(n) deep copy of every
-    /// `(PathBuf, TrackLoudness)` on every rescan; inserts copy-on-write via
-    /// `Arc::make_mut` (at most one real copy per snapshot generation).
-    loudness_map: Mutex<Arc<HashMap<PathBuf, TrackLoudness>>>,
+    /// refcount bump (`.lock().clone()`) instead of an O(n) deep copy of every entry on
+    /// every rescan; inserts copy-on-write via `Arc::make_mut` (at most one real copy
+    /// per snapshot generation).
+    loudness_map: Mutex<Arc<HashMap<u64, TrackLoudness>>>,
     /// Test-support: when `Some`, [`send`](PlayerHandle::send) records commands
     /// here instead of driving the actor, so a head's command wiring can be
     /// asserted headlessly. `None` (the default) in every real handle.
@@ -764,7 +1021,27 @@ struct Inner {
     /// The latest live-loudness snapshot (momentary/short-term LUFS + peak), written by the
     /// sink's meter (pump thread) and polled by the UI. Same `Arc` across respawns.
     live_loudness: LiveLoudnessShared,
+    /// Durable scan-state persistence (v9). A rescan writes each root's
+    /// [`Identity`] through this seam **before** publishing its bake (persist
+    /// before publish), so no uid is ever handed out without a durable record.
+    /// The app injects a filesystem-backed `config::FileScanState`, the server its
+    /// own, tests an in-memory or failing one; the default
+    /// [`NoopPersister`] persists nothing (offline / headless), publishing bakes as
+    /// before. Replaceable once, at construction, via
+    /// [`with_persister`](PlayerHandle::with_persister).
+    persister: Mutex<Arc<dyn ScanStatePersister>>,
+    /// When the disposable metadata half was last flushed to the persister. The
+    /// metadata persist after a publish is coalesced to at most once per
+    /// [`METADATA_COALESCE`] while scans keep coming (a lost metadata write only
+    /// costs a re-read); [`flush_scan_state`](PlayerHandle::flush_scan_state)
+    /// forces a final write on exit.
+    last_metadata_flush: Mutex<Option<std::time::Instant>>,
 }
+
+/// How often the disposable metadata half is flushed to the persister while scans
+/// keep coming (identity is always written synchronously before a publish; this
+/// only throttles the re-extractable metadata).
+const METADATA_COALESCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The one UI contract both heads bind to. Owns the backend actor (spawned lazily
 /// on first playback), the current library, and an event fan-out.
@@ -775,6 +1052,60 @@ struct Inner {
 #[derive(Clone)]
 pub struct PlayerHandle {
     inner: Arc<Inner>,
+}
+
+/// Raw side-file bytes for the scans gallery: the full-size image plus its mime and
+/// the stamps a decode cache keys on. Produced by [`PlayerHandle::side_bytes`].
+#[derive(Clone, Debug)]
+pub struct SideBytes {
+    /// The wire `Content-Type` (`image/jpeg`, `image/png`, …) of the side file.
+    pub mime: String,
+    /// The side file's full bytes.
+    pub bytes: Vec<u8>,
+    /// XXH3-64 of the bytes from the index, `0` when not computed.
+    pub content_key: u64,
+    /// Unused by design: always `0`. It was meant to stamp the server's index version
+    /// for the remote 409 contract, but Task 7 landed an error-driven skew retry instead
+    /// (the side/thumb fetchers carry no `X-Soul-Index-Version` header and nothing reads
+    /// this field; the decode cache keys on `content_key`/size/mtime). Revisit together
+    /// with [`with_index_skew_retry`](PlayerHandle::with_index_skew_retry) if a future
+    /// server-rescan feature makes the index version meaningful.
+    pub index_version: u64,
+}
+
+/// Full-size cap for a side file (booklet scans run larger than cover art's 40 MiB).
+/// A side file whose index-recorded size exceeds this is rejected before any read, so a
+/// hostile or corrupt index cannot make a head pull a huge file into memory.
+pub const MAX_SIDE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Best-effort image MIME from a buffer's magic bytes, covering the raster formats the
+/// scans gallery decodes. The remote `/v0/side` endpoint hands back a side file's
+/// original bytes without a usable `Content-Type` on this path, so the decode worker
+/// sniffs the container here; `None` for anything unrecognized (the caller falls back to
+/// `application/octet-stream`).
+fn mime_from_bytes(bytes: &[u8]) -> Option<String> {
+    let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        "image/tiff"
+    } else if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20])
+    {
+        "image/jxl"
+    } else {
+        return None;
+    };
+    Some(mime.to_string())
 }
 
 impl Default for PlayerHandle {
@@ -824,11 +1155,11 @@ impl PlayerHandle {
                 mode,
                 player: Mutex::new(None),
                 library: Mutex::new(None),
+                last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
                 last_sources: Mutex::new(Vec::new()),
-                caches: Mutex::new(HashMap::new()),
-                source_bytes: Mutex::new(HashMap::new()),
+                store: Mutex::new(LibraryStore::new()),
                 remotes: Mutex::new(Vec::new()),
                 remote_enabled: Mutex::new(HashMap::new()),
                 remote_library: Mutex::new(None),
@@ -836,19 +1167,32 @@ impl PlayerHandle {
                 watch_subscribers: Mutex::new(Vec::new()),
                 scan_progress_subscribers: Mutex::new(Vec::new()),
                 watcher: Mutex::new(None),
+                rescan_hold: Mutex::new(None),
                 indexing_mode: Mutex::new(IndexingMode::Maximum),
                 output_config: Arc::new(Mutex::new(OutputConfig::default())),
                 exclusive_status: Arc::new(Mutex::new(ExclusiveStatus::Shared)),
                 replay_gain: Mutex::new((ReplayGainMode::Off, 0.0)),
                 loudness_mode: Mutex::new(LoudnessAnalysisMode::default()),
-                loudness_seed: Mutex::new(Vec::new()),
+                loudness_seed: Mutex::new(HashMap::new()),
                 loudness_map: Mutex::new(Arc::new(HashMap::new())),
                 recorder: Mutex::new(None),
                 dsp: Arc::new(Mutex::new(DspChain::default())),
                 spectrum: Arc::new(Mutex::new(SpectrumFrame::default())),
                 live_loudness: Arc::new(Mutex::new(LiveLoudnessFrame::default())),
+                persister: Mutex::new(Arc::new(NoopPersister)),
+                last_metadata_flush: Mutex::new(None),
             }),
         }
+    }
+
+    /// Inject the durable scan-state [`persister`](Inner::persister) (the app's
+    /// `config::FileScanState`, the server's own, or a test double) in place of the
+    /// default no-op. Set it once, at startup, before the first scan, so every
+    /// rescan persists identity before publishing its bake.
+    #[must_use]
+    pub fn with_persister(self, persister: Arc<dyn ScanStatePersister>) -> Self {
+        *self.inner.persister.lock().expect("persister mutex") = persister;
+        self
     }
 
     /// Scan `dir` into a `Library`, swap it in, and start playing from track 0.
@@ -884,18 +1228,13 @@ impl PlayerHandle {
     fn rescan(&self) -> anyhow::Result<WatchUpdate> {
         let report = self.rescan_compute()?;
         let up = report.update;
-        // Warn about genuine deletions after the scan: each scanned (hence
-        // available) root reports files gone since its prior cache. An offline root
-        // was never scanned, so it contributes nothing (no mass-removal when a drive
-        // is unplugged). The live watcher emits these AFTER broadcasting the library
-        // refresh (see [`start_watching`]), so the deletion warning always lands
-        // once the list already reflects the removal.
-        for (root, gone) in &report.removed {
-            self.emit(Event::TracksRemoved {
-                root: root.clone(),
-                count: gone.len(),
-            });
-        }
+        // Surface this scan's reconciliation deltas (missing / moved / relinked),
+        // once per affected root. Each scanned (hence available) root reports against
+        // its prior cache; an offline root was never scanned, so a drive unplugged
+        // never mass-reports its tracks. The live watcher emits these AFTER
+        // broadcasting the library refresh (see [`start_watching`]), so a notice
+        // always lands once the list already reflects the change.
+        self.emit_scan_events(report.scan_events);
         self.emit_skips(report.skipped);
         // A user source change (set_sources / set_folders / toggle) funnels through
         // here; re-arm the live watcher over the new root set if it is running. The
@@ -927,6 +1266,34 @@ impl PlayerHandle {
     fn emit_skips(&self, skipped: Skips) {
         for (root, groups) in skipped {
             self.emit(Event::TracksSkipped { root, groups });
+        }
+    }
+
+    /// Fan out one scan's reconciliation deltas as events, one per affected root:
+    /// moves first (informational: nothing is lost), then newly-missing files, then
+    /// relinks. Never emits a zero count. Shared by the synchronous rescan path and
+    /// the live watcher so both order the same way (after the library refresh).
+    fn emit_scan_events(&self, events: Vec<RootScanEvents>) {
+        for ev in events {
+            if ev.moved > 0 {
+                tracing::info!(root = ?ev.root, count = ev.moved, "tracks moved within a source");
+                self.emit(Event::TracksMoved {
+                    root: ev.root.clone(),
+                    count: ev.moved,
+                });
+            }
+            if ev.missing > 0 {
+                self.emit(Event::TracksMissing {
+                    root: ev.root.clone(),
+                    count: ev.missing,
+                });
+            }
+            if ev.relinked > 0 {
+                self.emit(Event::TracksRelinked {
+                    root: ev.root,
+                    count: ev.relinked,
+                });
+            }
         }
     }
 
@@ -964,39 +1331,16 @@ impl PlayerHandle {
         affected: Option<&std::collections::HashSet<PathBuf>>,
     ) -> anyhow::Result<ScanReport> {
         use std::collections::HashSet;
+        // The enabled + reachable subset of the configured set, in configured order:
+        // what the store actually re-reads (it decides scoped-vs-full reuse itself).
         let to_scan: Vec<PathBuf> = cfg
             .iter()
             .filter(|f| f.enabled && f.path.is_dir())
             .map(|f| f.path.clone())
             .collect();
-        // Which of `to_scan` do we actually re-read? All of them for a full rescan;
-        // for a scoped one, only the affected roots plus any that have no cached bytes
-        // to reuse. The rest are rebuilt from their cached baked bytes.
-        let rescan_mask: Vec<bool> = {
-            let bytes = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            to_scan
-                .iter()
-                .map(|r| match affected {
-                    None => true,
-                    Some(set) => set.contains(r) || !bytes.contains_key(r),
-                })
-                .collect()
-        };
-        let rescan_roots: Vec<PathBuf> = to_scan
-            .iter()
-            .zip(&rescan_mask)
-            .filter(|(_, m)| **m)
-            .map(|(r, _)| r.clone())
-            .collect();
-        // Warm priors for the roots we scan: each root's cached scan state (empty =
-        // a cold scan), so only new/changed files are re-read.
-        let priors: Vec<ScanCache> = {
-            let caches = self.inner.caches.lock().expect("caches mutex");
-            rescan_roots
-                .iter()
-                .map(|r| caches.get(r).cloned().unwrap_or_default())
-                .collect()
-        };
+        // The FULL configured set (disabled / offline roots included): the store keeps
+        // a configured-but-unscanned root's cache warm and retires only the rest.
+        let configured: HashSet<PathBuf> = cfg.iter().map(|f| f.path.clone()).collect();
         // Resolve the extraction parallelism for the current indexing mode. Copy the
         // mode out of the lock first: the initial sample can sleep ~200 ms and we
         // don't want to block a concurrent mode change.
@@ -1014,96 +1358,141 @@ impl PlayerHandle {
         let sampler = matches!(mode, IndexingMode::Automatic)
             .then(|| LoadSampler::spawn(Arc::clone(&target), ceiling));
         // Snapshot the live loudness map so the bake stamps any known per-track loudness
-        // into the `.soulidx` (DAP + rebake-persistent column); fresh sweep results fill in
-        // afterwards via the live map on the next rebake.
+        // into the `.soulidx` (DAP + rebake-persistent column); fresh sweep results fill
+        // in afterwards via the live map on the next rebake. The store takes the catalog's
+        // on-disk `LoudnessRec`, so convert the host's `TrackLoudness` map into it.
         let loud_snapshot = self
             .inner
             .loudness_map
             .lock()
             .expect("loudness map mutex")
             .clone();
-        let build = Library::scan_many_incremental(
-            &rescan_roots,
-            &priors,
-            ceiling,
-            &target,
-            &mut |p| self.broadcast_scan_progress(Some(p)),
-            &loud_snapshot,
-        );
+        let loud: HashMap<u64, soul_audio_catalog::LoudnessRec> = loud_snapshot
+            .iter()
+            .map(|(k, v)| (*k, (*v).into()))
+            .collect();
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        // The scan is stale if the configured set changed since `cfg` was snapshotted:
+        // the store checks this right before it mutates and discards the scan if so (a
+        // source was added / removed / toggled since, triggering its OWN authoritative
+        // rescan; committing this one could resurrect a just-removed source).
+        let still_current = || *self.inner.folders.lock().expect("folders mutex") == cfg;
+        // Delegate the whole unit of work to the store: the scoped-vs-full reuse
+        // decision, scan + bake, persist-identity-before-publish (holding a
+        // persist-failed root to its prior bytes), retire de-configured roots, and the
+        // one snapshot rebuild. The progress ticks fan out live on the scanning thread.
+        let outcome = {
+            let mut store = self.inner.store.lock().expect("store mutex");
+            store.rescan(
+                &to_scan,
+                &configured,
+                affected,
+                &loud,
+                ceiling,
+                &target,
+                &mut |p| self.broadcast_scan_progress(Some(p)),
+                &still_current,
+                &*persister,
+            )
+        };
         // Terminal tick: the scan is over (whether it succeeded or errored), so retire
         // any progress indicator. Emitted on this same ordered stream *after* every
         // `Some` tick, so the UI's show→hide can't be left stuck.
         self.broadcast_scan_progress(None);
-        let IncrementalBuild {
-            library: scanned,
-            caches: fresh,
-            removed,
-            skipped,
-            bytes: fresh_bytes,
-        } = build?;
         drop(sampler); // stop the sampler as soon as the scan is done
-
-        // Assemble the final library + the per-root bytes to cache. A full rescan IS
-        // the scanned library; a scoped one interleaves the freshly-baked bytes of the
-        // re-scanned roots with the cached bytes of the reused ones, in `to_scan`
-        // order, and rebuilds the aggregate from them.
-        let (library, store_bytes): (Library, Vec<(PathBuf, IndexBlob)>) = if affected.is_none() {
-            let store = to_scan
-                .iter()
-                .cloned()
-                .zip(fresh_bytes.iter().cloned())
-                .collect();
-            (scanned, store)
-        } else {
-            let cached = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            let (roots, merged, store) =
-                merge_scoped_bytes(&to_scan, &rescan_mask, fresh_bytes, &cached);
-            drop(cached);
-            (Library::from_source_bytes(&roots, merged), store)
-        };
-
-        // If the configured folder set changed WHILE this scan ran, this result is
-        // stale: a source was added / removed / toggled since `cfg` was snapshotted,
-        // and that change triggered its OWN fresh rescan which owns the authoritative
-        // commit. Committing this stale scan would clobber that and could resurrect a
-        // just-removed source (library / source_bytes / last_sources would show it
-        // while `folders` already says it is gone). Bail without touching any shared
-        // state and report the current committed view; the config-change rescan has
-        // it right. (The common case, no concurrent config change, compares equal and
-        // falls straight through.)
-        if *self.inner.folders.lock().expect("folders mutex") != cfg {
+        let RescanOutcome {
+            snapshot,
+            committed,
+            not_saved,
+            // The store surfaces removals as `removed`; the host does not emit a
+            // per-removal event (the missing/moved deltas on `committed` cover it).
+            removed: _removed,
+            skipped,
+            truncate_marks,
+            metadata,
+            stale,
+        } = outcome?;
+        // Stale: the store detected a concurrent config change and committed nothing
+        // (the authoritative rescan owns the publish), so discard this result. It
+        // neither renumbered the published library nor has committed deltas to report.
+        if stale {
             return Ok(ScanReport {
                 update: WatchUpdate {
                     views: self.views(),
                     sources: self.sources(),
+                    remap: None,
                 },
-                removed,
+                scan_events: Vec::new(),
                 skipped,
             });
         }
-
-        let configured: HashSet<&PathBuf> = cfg.iter().map(|f| &f.path).collect();
-        // Refresh the re-scanned roots' caches; keep configured-but-unscanned roots
-        // warm (a disabled / offline source re-aggregates when it returns); prune
-        // caches for roots no longer configured.
-        {
-            let mut caches = self.inner.caches.lock().expect("caches mutex");
-            for (root, cache) in rescan_roots.iter().zip(fresh) {
-                caches.insert(root.clone(), cache);
+        // Surface each committed root's reconciliation. Only committed (durably
+        // persisted, published) roots are reported: a held-back root publishes its
+        // prior bytes, so re-attaching or reporting deltas against a library it does
+        // not carry would be premature. An identity reset re-attaches user data by
+        // path; the missing / moved / relinked deltas become the after-the-fact notices.
+        let mut scan_events: Vec<RootScanEvents> = Vec::new();
+        for c in &committed {
+            if c.identity_reset {
+                tracing::warn!(
+                    root = ?c.root,
+                    source_uid = c.source_uid,
+                    "library identity was rebuilt (a fresh namespace was minted); \
+                     re-attaching playlists and covers by file path"
+                );
+                self.emit(Event::LibraryIdentityRebuilt {
+                    root: c.root.clone(),
+                });
             }
-            caches.retain(|p, _| configured.contains(p));
-        }
-        // Same bookkeeping for the baked-bytes cache (refresh re-scanned, prune gone).
-        {
-            let mut bytes = self.inner.source_bytes.lock().expect("source_bytes mutex");
-            for (root, b) in store_bytes {
-                bytes.insert(root, b);
+            if c.missing != 0 || c.moved != 0 || c.relinked != 0 {
+                scan_events.push(RootScanEvents {
+                    root: c.root.clone(),
+                    missing: c.missing,
+                    moved: c.moved,
+                    relinked: c.relinked,
+                });
             }
-            bytes.retain(|p, _| configured.contains(p));
         }
-        let lib = Arc::new(library);
-        let counts = lib.source_counts(); // (root, n) for the scanned roots only
+        // A root whose identity could not be persisted held its last saved state;
+        // warn the UI so it can show the library is not durable for that root.
+        for (root, err) in &not_saved {
+            tracing::error!(
+                root = ?root,
+                error = %err,
+                "scan state not persisted; holding the last saved state for this root"
+            );
+            self.emit(Event::LibraryStateNotSaved {
+                root: root.clone(),
+                error: err.clone(),
+            });
+        }
+        // Publish the store's fresh snapshot (wrap the core snapshot in the app shell).
+        let lib = Arc::new(Library::from_core(snapshot));
+        let counts = lib.source_counts(); // (root, n) for the published roots only
         self.set_library(lib);
+        // This committed rescan already reconciled every root it covered, so a
+        // `hold_rescans` guard need not re-scan them on drop: clear its dirty set
+        // (the organizer's own `add_folder` reconcile runs through here, making the
+        // guard drop a no-op instead of a redundant second scan).
+        if let Some(state) = self
+            .inner
+            .rescan_hold
+            .lock()
+            .expect("rescan_hold mutex")
+            .as_mut()
+        {
+            state.dirty.clear();
+        }
+        // The identity of every committed root is now durable, so it is safe to drop
+        // the move-journal lines this scan consumed (off the UI thread, with a short
+        // retry) and to flush the disposable metadata half (coalesced).
+        Self::truncate_journals(truncate_marks);
+        self.persist_metadata_coalesced(metadata);
         // Status for the FULL configured set, disabled / unavailable sources are
         // listed too, with 0 tracks, so the caller can render and re-enable them.
         let local_sources: Vec<SourceStatus> = cfg
@@ -1166,11 +1555,124 @@ impl PlayerHandle {
         // The library changed; (re)enqueue it for background loudness analysis so new tracks
         // get a loudness/DR value. No-op if no actor is running yet (single-flight when it is).
         self.start_library_analysis();
+        // The swap's id remap (built + stored by `set_library` above): carry it on the
+        // update so the UI can translate any `TrackId`s it still holds.
+        let remap = self
+            .inner
+            .last_remap
+            .lock()
+            .expect("last_remap mutex")
+            .clone();
         Ok(ScanReport {
-            update: WatchUpdate { views, sources },
-            removed,
+            update: WatchUpdate {
+                views,
+                sources,
+                remap,
+            },
+            scan_events,
             skipped,
         })
+    }
+
+    /// Drop the move-journal lines each committed scan consumed, now the identity
+    /// that recorded them is durable (the journal-truncation contract: persist,
+    /// then truncate). Runs on a detached worker so a locked / slow journal never
+    /// stalls the scan, with a short backoff (50 ms / 200 ms / 1 s) because the
+    /// journal lock may be briefly held by a concurrent recorder; a final failure
+    /// is only logged, the next scan re-reads and re-truncates the same lines
+    /// harmlessly (already-applied moves report as ignored).
+    fn truncate_journals(marks: Vec<(PathBuf, journal::Mark)>) {
+        if marks.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for (root, mark) in marks {
+                let mut last_err = match journal::truncate(&root, &mark) {
+                    Ok(_) => continue,
+                    Err(e) => e,
+                };
+                let mut done = false;
+                for backoff_ms in [50u64, 200, 1000] {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    match journal::truncate(&root, &mark) {
+                        Ok(_) => {
+                            done = true;
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                if !done {
+                    tracing::warn!(
+                        ?root,
+                        error = %last_err,
+                        "move journal truncate failed after retries; next scan re-reads it"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Flush the disposable metadata half of each committed root after a publish,
+    /// coalesced to at most once per [`METADATA_COALESCE`] while scans keep coming:
+    /// metadata is re-extractable, so a skipped write only costs a later re-read,
+    /// and a tight burst of watcher rescans must not thrash the disk. Runs on a
+    /// detached worker (the write can be large). A final write on exit is forced by
+    /// [`flush_scan_state`](Self::flush_scan_state).
+    fn persist_metadata_coalesced(&self, roots_meta: Vec<(PathBuf, Metadata)>) {
+        if roots_meta.is_empty() {
+            return;
+        }
+        {
+            let mut last = self
+                .inner
+                .last_metadata_flush
+                .lock()
+                .expect("metadata flush mutex");
+            let now = std::time::Instant::now();
+            match *last {
+                Some(t) if now.duration_since(t) < METADATA_COALESCE => return,
+                _ => *last = Some(now),
+            }
+        }
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        std::thread::spawn(move || {
+            for (root, meta) in roots_meta {
+                persister.persist_metadata(&root, &meta);
+            }
+        });
+    }
+
+    /// Force a final flush of every warm root's disposable metadata half to the
+    /// persister, bypassing the coalesce window. The identity half is already
+    /// durable (written before every publish); this only saves a re-read next
+    /// launch, so the app calls it once on exit.
+    pub fn flush_scan_state(&self) {
+        let caches = self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .caches_snapshot();
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        *self
+            .inner
+            .last_metadata_flush
+            .lock()
+            .expect("metadata flush mutex") = Some(std::time::Instant::now());
+        for (root, cache) in &caches {
+            persister.persist_metadata(root, cache.metadata());
+        }
     }
 
     /// Seed the configured-source set from `(path, enabled)` pairs, replacing any
@@ -1218,8 +1720,9 @@ impl PlayerHandle {
     /// Rescan the already-configured source set and return the refreshed
     /// [`WatchUpdate`], the public entry the app's deferred startup scan (and a
     /// manual Rescan) runs off the main thread. Same as the internal post-mutation
-    /// rescan but without changing the configured set. Emits `TracksRemoved` for any
-    /// deletions and re-arms the watcher if it is running.
+    /// rescan but without changing the configured set. Emits the missing / moved /
+    /// relinked notices for any reconciled changes and re-arms the watcher if it is
+    /// running.
     pub fn rescan_sources(&self) -> anyhow::Result<WatchUpdate> {
         self.rescan()
     }
@@ -1232,7 +1735,11 @@ impl PlayerHandle {
     /// stored version against [`SCAN_CACHE_VERSION`]) before seeding. Replaces any
     /// current cache map.
     pub fn seed_caches(&self, caches: HashMap<PathBuf, ScanCache>) {
-        *self.inner.caches.lock().expect("caches mutex") = caches;
+        self.inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .seed_caches(caches);
     }
 
     /// The current per-source scan caches, keyed by root path, persist this (with
@@ -1241,7 +1748,11 @@ impl PlayerHandle {
     /// root that has been scanned; de-configured roots are already pruned.
     #[must_use]
     pub fn caches_snapshot(&self) -> HashMap<PathBuf, ScanCache> {
-        self.inner.caches.lock().expect("caches mutex").clone()
+        self.inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .caches_snapshot()
     }
 
     /// Set the library-scan [`IndexingMode`] (the "indexing speed" the user picks in
@@ -1746,23 +2257,60 @@ impl PlayerHandle {
     /// away if one is already running. Like [`set_replay_gain`](Self::set_replay_gain),
     /// it never spawns an actor just to seed.
     pub fn seed_loudness(&self, entries: Vec<(PathBuf, TrackLoudness)>) {
-        // Mirror the seed into the live map so the column + bake have prior-session loudness
-        // immediately, before any fresh analysis.
         {
-            let mut guard = self.inner.loudness_map.lock().expect("loudness map mutex");
-            let map = Arc::make_mut(&mut guard);
+            // Merge (upsert by path): the after-scan reconcile reseeds the current library
+            // each time, and merging keeps entries for offline / not-yet-scanned tracks
+            // banked instead of dropping them, so a mid-session respawn still re-seeds the
+            // whole known set.
+            let mut bank = self
+                .inner
+                .loudness_seed
+                .lock()
+                .expect("loudness seed mutex");
             for (path, m) in &entries {
-                map.insert(path.clone(), *m);
+                bank.insert(path.clone(), *m);
             }
         }
-        *self
-            .inner
-            .loudness_seed
-            .lock()
-            .expect("loudness seed mutex") = entries.clone();
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
             actor.send(Command::SeedLoudness(entries));
         }
+    }
+
+    /// Seed the host's live loudness map from the app's persisted `loudness.v2.tsv`
+    /// `(audio_key, metrics)` pairs, so the library loudness/DR column and the next
+    /// scan's bake carry prior-session loudness immediately (keyed by the retag-stable
+    /// audio key, so they land on the right track even after a move/retag). Does not
+    /// spawn an actor (it is a plain map seed, not a transport call). Existing live
+    /// entries (a result that already arrived this session) win over a seed.
+    pub fn seed_loudness_v2(&self, entries: Vec<(u64, TrackLoudness)>) {
+        let mut guard = self.inner.loudness_map.lock().expect("loudness map mutex");
+        let map = Arc::make_mut(&mut guard);
+        for (audio_key, m) in entries {
+            if audio_key != 0 {
+                map.entry(audio_key).or_insert(m);
+            }
+        }
+    }
+
+    /// `(absolute path, audio key)` for every live local track in the current library
+    /// that carries a content key, the input the app's one-time
+    /// `loudness_cache.txt` → `loudness.v2.tsv` migration joins path-keyed legacy
+    /// entries against. Empty when no library is open. One library lock for the batch.
+    pub fn library_audio_keys(&self) -> Vec<(PathBuf, u64)> {
+        let guard = self.inner.library.lock().expect("library mutex");
+        let Some(lib) = guard.as_ref() else {
+            return Vec::new();
+        };
+        lib.views()
+            .iter()
+            .filter_map(|v| {
+                let key = lib.audio_key(v.id)?;
+                if key == 0 {
+                    return None;
+                }
+                Some((lib.path_of(v.id)?, key))
+            })
+            .collect()
     }
 
     /// Register an event handler. Called on every backend event (Tick ~8 Hz +
@@ -1778,7 +2326,7 @@ impl PlayerHandle {
 
     /// Fan one event out to every current subscriber, the host's own path to the
     /// same fan-out the actor's forwarder uses, for events the host originates
-    /// (e.g. a rescan's [`Event::TracksRemoved`] deletion warning) rather than the
+    /// (e.g. a rescan's [`Event::TracksMissing`] notice) rather than the
     /// playing actor. Holds only the subscribers lock, briefly.
     fn emit(&self, ev: Event) {
         fan_out(&self.inner.subscribers, ev);
@@ -1819,6 +2367,56 @@ impl PlayerHandle {
         fan_out(&self.inner.scan_progress_subscribers, p);
     }
 
+    /// React to one debounced watcher burst, already distilled into its changed
+    /// `paths` and a [`RenameHint`] (see [`distill_burst`]): scope the rescan to the
+    /// roots those paths touch (a cross-root rename scopes both), defer if an
+    /// organizer [`hold_rescans`](Self::hold_rescans) is up, run it, broadcast the
+    /// library refresh, then emit the reconciliation notices.
+    ///
+    /// Split out of [`start_watching`](Self::start_watching)'s callback so the burst
+    /// reaction is unit-testable without the OS watcher: a test hands it the same
+    /// `(paths, hint)` the debouncer would.
+    fn on_watch_burst(&self, paths: &[PathBuf], hint: &RenameHint) {
+        // Re-read only the roots the burst actually touched; reuse the rest from
+        // their cached bytes. If nothing maps to a root (shouldn't happen under a
+        // recursive watch), fall back to a full rescan: correctness over cleverness.
+        let affected = affected_roots(paths, &self.enabled_reachable_roots());
+        // A `hold_rescans` guard is up (the organizer is applying a plan): do NOT
+        // rescan into a half-applied move. Record the touched roots so the guard's
+        // drop reconciles them in one scoped rescan (unless the organizer's own
+        // reconciling rescan clears them first).
+        if self.defer_watch_if_held(&affected) {
+            return;
+        }
+        let result = if affected.is_empty() {
+            self.rescan_compute()
+        } else {
+            self.rescan_scoped(&affected)
+        };
+        // Broadcast the library refresh BEFORE any notice, so the list already
+        // reflects the change when a notice lands.
+        if let Ok(report) = result {
+            self.broadcast_watch(report.update);
+            // A rename-only burst the rescan reconciled FULLY (every scanned root
+            // came back with no new ghost) needs no missing/moved/found notice: the
+            // files were not lost, only renamed, and the library already followed
+            // them, so spamming a notice would be noise. A genuine delete (a ghost
+            // remains) or any burst that was not purely renames still reports
+            // normally. This is a TOAST-only calm (D6): the rescan did the real
+            // identity reconciliation either way; the hint never re-keys or journals.
+            let fully_matched = report.scan_events.iter().all(|e| e.missing == 0);
+            if hint.rename_only && fully_matched {
+                tracing::debug!(
+                    pairs = ?hint.pairs,
+                    "rename-only burst reconciled with no ghost; suppressing the move/missing notice"
+                );
+            } else {
+                self.emit_scan_events(report.scan_events);
+            }
+            self.emit_skips(report.skipped);
+        }
+    }
+
     /// Start, or re-arm, the live filesystem watcher over the currently enabled
     /// and reachable roots. A debounced change (an album copy coalesces to one
     /// callback) triggers a background rescan; its [`WatchUpdate`] is broadcast to
@@ -1835,57 +2433,40 @@ impl PlayerHandle {
     pub fn start_watching(&self) {
         let roots: Vec<PathBuf> = self.enabled_reachable_roots();
         let weak = Arc::downgrade(&self.inner);
-        let mut debouncer = match new_debouncer(WATCH_DEBOUNCE, move |res: DebounceEventResult| {
-            let Ok(events) = res else {
-                return; // watch-backend hiccup, ignore; the next event re-triggers
-            };
-            let Some(inner) = weak.upgrade() else {
-                return; // the handle (and app) is gone
-            };
-            let handle = PlayerHandle { inner };
-            // Drop a pure-noise burst, it can't change the library, so don't pay for
-            // a rescan (nor make the activity widget flicker) on editor/OS churn.
-            let changed: Vec<PathBuf> = events
-                .into_iter()
-                .map(|e| e.path)
-                .filter(|p| !is_noise(p))
-                .collect();
-            if changed.is_empty() {
-                return;
-            }
-            // Re-read only the roots a change actually touched; reuse the rest from
-            // their cached bytes. If nothing maps to a root (shouldn't happen under a
-            // recursive watch), fall back to a full rescan, correctness over cleverness.
-            let affected = affected_roots(&changed, &handle.enabled_reachable_roots());
-            let result = if affected.is_empty() {
-                handle.rescan_compute()
-            } else {
-                handle.rescan_scoped(&affected)
-            };
-            // Broadcast the library refresh BEFORE the deletion warning, so the list
-            // already reflects the removal when the "N removed" notice arrives.
-            if let Ok(report) = result {
-                handle.broadcast_watch(report.update);
-                for (root, gone) in report.removed {
-                    handle.emit(Event::TracksRemoved {
-                        root,
-                        count: gone.len(),
-                    });
+        let mut debouncer = match new_debouncer(
+            WATCH_DEBOUNCE,
+            None, // tick_rate: let the debouncer pick one (1/4 of the timeout)
+            move |res: DebounceEventResult| {
+                let Ok(events) = res else {
+                    return; // watch-backend hiccup, ignore; the next event re-triggers
+                };
+                let Some(inner) = weak.upgrade() else {
+                    return; // the handle (and app) is gone
+                };
+                let handle = PlayerHandle { inner };
+                // Distill the burst into its non-noise changed paths + a rename hint.
+                // Both ends of a paired rename fold into `changed`, so a cross-root
+                // rename scopes both roots. A pure-noise burst changes nothing, so skip
+                // the rescan (and the activity-widget flicker) on editor/OS churn.
+                let (changed, hint) = distill_burst(&events);
+                if changed.is_empty() {
+                    return;
                 }
-                handle.emit_skips(report.skipped);
-            }
-        }) {
+                handle.on_watch_burst(&changed, &hint);
+            },
+        ) {
             Ok(d) => d,
             Err(_) => return, // no watcher backend available → no live reindex
         };
         for root in &roots {
-            let _ = debouncer.watcher().watch(root, RecursiveMode::Recursive);
+            let _ = debouncer.watch(root, RecursiveMode::Recursive);
         }
         // Install the new debouncer and take the old one OUT of the mutex, then drop it
-        // AFTER the guard is released. `Debouncer`'s `Drop` joins its debounce thread,
-        // and a scoped rescan may be in flight on that thread, so dropping the old one
-        // while still holding the `watcher` lock would stall any concurrent
-        // `rearm_watcher`/`start_watching` for the length of that scan.
+        // AFTER the guard is released. notify-debouncer-full's `Drop` only signals its
+        // debounce thread to stop (non-blocking), but a scoped rescan it kicked off may
+        // still be finishing on that thread, so dropping the old one outside the
+        // `watcher` lock keeps a concurrent `rearm_watcher`/`start_watching` from
+        // contending with the teardown.
         let previous = self
             .inner
             .watcher
@@ -1985,10 +2566,10 @@ impl PlayerHandle {
     }
 
     /// Overrides [`TrackView::loudness`] from the host's live analysis map (seeded +
-    /// accumulated from `Event::TrackLoudnessAnalyzed`), keyed by the track's path. This is
-    /// fresher than the baked value `Library::views_by` emits, so a track analyzed this
-    /// session lights up its column cell without waiting for a rebake. One library lock for
-    /// the whole batch (like [`resolve_locators`](Self::resolve_locators)).
+    /// accumulated from `Event::TrackLoudnessAnalyzed`), keyed by the track's retag-stable
+    /// audio key. This is fresher than the baked value `Library::views_by` emits, so a
+    /// track analyzed this session lights up its column cell without waiting for a rebake.
+    /// One library lock for the whole batch (like [`resolve_locators`](Self::resolve_locators)).
     fn mark_loudness(&self, views: &mut [TrackView]) {
         let map = self.inner.loudness_map.lock().expect("loudness map mutex");
         if map.is_empty() {
@@ -1997,10 +2578,10 @@ impl PlayerHandle {
         let guard = self.inner.library.lock().expect("library mutex");
         let Some(lib) = guard.as_ref() else { return };
         for view in views {
-            if let Some(path) = lib.path_of(view.id) {
-                if let Some(m) = map.get(&path) {
-                    view.loudness = Some(*m);
-                }
+            if let Some(key) = lib.audio_key(view.id)
+                && let Some(m) = map.get(&key)
+            {
+                view.loudness = Some(*m);
             }
         }
     }
@@ -2012,6 +2593,254 @@ impl PlayerHandle {
         cover_bytes(&path)
     }
 
+    /// The album's side-file listing (roles, dims, names), resolved under the library
+    /// lock, so a head can list an album's scans without touching the catalog. Empty
+    /// when no library is open or the album is unknown. Structure only; the bytes come
+    /// from [`side_bytes`](Self::side_bytes). Works for a remote album too: its side
+    /// table is baked into the index the client already holds.
+    pub fn album_side_views(&self, album: AlbumUidRef) -> Vec<SideView> {
+        let Some(lib) = self.inner.library.lock().expect("library mutex").clone() else {
+            return Vec::new();
+        };
+        let Some(album_id) = self.resolve_album_id(&lib, album) else {
+            return Vec::new();
+        };
+        lib.album_side_views(album_id)
+    }
+
+    /// The side-file index that is this album's DISPLAYED cover, when that cover is an
+    /// external side-file image (not an embedded picture) also listed in the album's
+    /// side files. `None` when the cover is embedded, absent, not a listed side file, or
+    /// the album is REMOTE (its cover + side files come from the server, nothing on disk
+    /// to match). Lets the Scans gallery drop the one image the album header already
+    /// shows, so a side-file cover is not seen twice.
+    pub fn album_cover_side_index(&self, album: AlbumUidRef) -> Option<u32> {
+        // A remote album serves both its header cover and its side files from the
+        // server; there is no local on-disk file to match, so nothing is dropped.
+        if self.remote_server_for(album).ok().flatten().is_some() {
+            return None;
+        }
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        let album_id = self.resolve_album_id(&lib, album)?;
+        lib.album_cover_side_index(album_id)
+    }
+
+    /// The volatile catalog album id (`AlbumId`, a `u32` alias) for `album`'s stable
+    /// `(source_uid, album_uid)` in `lib`'s current bake, or `None` if no album
+    /// matches (an unknown ref, or a ref into a source that has since dropped out).
+    /// Shared by [`album_side_views`](Self::album_side_views) and the local arm of
+    /// [`side_bytes`](Self::side_bytes), which both address a side file by album id.
+    fn resolve_album_id(&self, lib: &Library, album: AlbumUidRef) -> Option<u32> {
+        lib.album_entries()
+            .into_iter()
+            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
+            .map(|e| e.album_id)
+    }
+
+    /// The remote server backing `album`, or `None` when `album` is LOCAL (or no
+    /// remotes are active). Maps the album to its aggregate source index (via
+    /// `album_entries`) and reads that source's resolver from the live
+    /// [`RemoteLibrary`]. `Err` only when remotes are active but no album matches
+    /// the ref (so the caller surfaces it rather than silently falling through to
+    /// the local reader, which would then fail the same way).
+    fn remote_server_for(&self, album: AlbumUidRef) -> anyhow::Result<Option<Arc<RemoteServer>>> {
+        // Clone-and-drop the remote_library guard BEFORE locking `library`, so the
+        // two are never held together (the same library-then-remote discipline
+        // `set_remote_library` keeps). No remotes active -> every album is local.
+        let Some(remote_lib) = self
+            .inner
+            .remote_library
+            .lock()
+            .expect("remote_library mutex")
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let lib = self
+            .inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no library loaded"))?;
+        let source = lib
+            .album_entries()
+            .into_iter()
+            .find(|e| e.source_uid == album.source_uid && e.album_uid == album.album_uid)
+            .map(|e| e.source)
+            .ok_or_else(|| anyhow::anyhow!("unknown album {album:?}"))?;
+        Ok(remote_lib.server_for_source(source))
+    }
+
+    /// Run `f` (a remote side/thumb fetch); on ANY error refetch that server's
+    /// `/v0/index` once, rebuild the aggregate, and retry `f` EXACTLY once. A
+    /// non-2xx from the server (a `409` index-version skew, or a `404` for a side
+    /// index `n` that shifted when the server rebaked) collapses to an `Err` that
+    /// is indistinguishable here, so the one-shot refetch+retry covers both. A
+    /// still-`Err` second attempt surfaces to the caller, which draws the
+    /// broken-image placeholder, never an infinite loop, never a wrong image (an
+    /// `Err` yields no bytes).
+    ///
+    /// What this recovers, precisely: the retry re-invokes the SAME captured `f` with
+    /// the SAME side index `n` (it does NOT re-resolve `n` from the just-refreshed
+    /// model), so it recovers a TRANSIENT error or a still-missing side (both `Err` ->
+    /// placeholder), NOT a content-shifted index where the server now serves a different
+    /// image at the same `n`.
+    ///
+    /// KNOWN GAP, revisit when a server-rescan feature lands: this is ERROR-DRIVEN only.
+    /// The client's `fetch_side`/`fetch_thumb` send NO `X-Soul-Index-Version` header, and
+    /// today the server's index version is dormant at `1` (nothing triggers a server
+    /// rescan yet), so no skew ever occurs in practice. Once a rescan CAN bump the server
+    /// index, a silent rebake would return `200` with DIFFERENT bytes at the same `n`
+    /// (not a `409`), which this retry cannot detect, since an `Ok` never triggers a refetch.
+    /// Closing it then means: (1) send the client's baked version on both fetchers so the
+    /// server answers `409` on skew, and (2) on that `409`, re-resolve `n` from the
+    /// refreshed model before retrying, not just re-run the captured `f`.
+    fn with_index_skew_retry<T>(
+        &self,
+        server: &Arc<RemoteServer>,
+        f: impl Fn() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match f() {
+            Ok(value) => Ok(value),
+            Err(_first) => {
+                // Best-effort: a refetch failure (server briefly offline) must not
+                // swallow the retry; the retry re-reads the freshest state we have.
+                let _ = self.refetch_remote_index(server);
+                f()
+            }
+        }
+    }
+
+    /// Refetch one remote server's `/v0/index`, swap its cached blobs in place, and
+    /// rebuild the aggregate, so a subsequent fetch addresses the server's CURRENT
+    /// side-file table. A no-op (beyond the rebuild) if `server` is not a retained
+    /// remote. Errors only if the index fetch itself fails.
+    fn refetch_remote_index(&self, server: &Arc<RemoteServer>) -> anyhow::Result<()> {
+        let blobs = remote::fetch_index(server)?;
+        {
+            let mut remotes = self.inner.remotes.lock().expect("remotes mutex");
+            for (existing, existing_blobs) in remotes.iter_mut() {
+                if existing.url == server.url {
+                    *existing_blobs = blobs;
+                    break;
+                }
+            }
+        }
+        self.rebuild_remote_library();
+        Ok(())
+    }
+
+    /// Full-size bytes of side file `index` of `album`, read off the UI thread (call
+    /// from a decode worker, never a view). A LOCAL album reads the guarded, under-root
+    /// on-disk path (the [`MAX_SIDE_BYTES`] cap is enforced on the index-recorded size
+    /// before any read, so an out-of-range, escaping, or oversized side file is a clean
+    /// `Err`). A REMOTE album pulls the original bytes from its server's `/v0/side`
+    /// endpoint, with a one-shot index-skew refetch+retry
+    /// ([`with_index_skew_retry`](Self::with_index_skew_retry)).
+    pub fn side_bytes(&self, album: AlbumUidRef, index: u32) -> anyhow::Result<SideBytes> {
+        use anyhow::{Context, anyhow, bail};
+        if let Some(server) = self.remote_server_for(album)? {
+            let bytes = self.with_index_skew_retry(&server, || {
+                remote::fetch_side(&server, album.source_uid, album.album_uid, index)
+            })?;
+            return Ok(SideBytes {
+                // `/v0/side` returns the original bytes; sniff the mime so the decode
+                // worker can pick the right built-in decoder.
+                mime: mime_from_bytes(&bytes).unwrap_or_else(|| "application/octet-stream".into()),
+                bytes,
+                content_key: 0,
+                index_version: 0,
+            });
+        }
+        let lib = self
+            .inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .ok_or_else(|| anyhow!("no library loaded"))?;
+        let album_id = self
+            .resolve_album_id(&lib, album)
+            .ok_or_else(|| anyhow!("unknown album {album:?}"))?;
+        match lib.side_file_at(album_id, index) {
+            soul_player_backend::library::SideLookup::Found(loc) => {
+                if loc.size > MAX_SIDE_BYTES {
+                    bail!("side file {index} too large: {} bytes", loc.size);
+                }
+                let bytes = std::fs::read(&loc.path)
+                    .with_context(|| format!("reading side file {}", loc.path.display()))?;
+                Ok(SideBytes {
+                    mime: loc.content_type.to_string(),
+                    bytes,
+                    content_key: loc.content_key,
+                    index_version: 0, // local reads carry no server index version
+                })
+            }
+            soul_player_backend::library::SideLookup::Unknown => {
+                bail!("side file {index} not found for {album:?}")
+            }
+            soul_player_backend::library::SideLookup::Escape => {
+                bail!("side file {index} path escapes the source root")
+            }
+        }
+    }
+
+    /// A server-rendered JPEG thumbnail of side `index` of a REMOTE `album`, at about
+    /// `px` pixels (the server snaps to `{128,256,512,1024}`), for the grid's Thumb
+    /// tier: far less bandwidth than the original, and already a built-in format Rune's
+    /// pool decodes. Remote-only, a local album has no server to render it, so this is
+    /// an `Err` (the decode worker falls back to [`side_bytes`](Self::side_bytes) + a
+    /// local decode). Same one-shot index-skew refetch+retry as `side_bytes`.
+    pub fn side_thumb(&self, album: AlbumUidRef, index: u32, px: u32) -> anyhow::Result<SideBytes> {
+        let server = self
+            .remote_server_for(album)?
+            .ok_or_else(|| anyhow::anyhow!("side_thumb is remote-only"))?;
+        let bytes = self.with_index_skew_retry(&server, || {
+            remote::fetch_thumb(
+                &server,
+                album.source_uid,
+                album.album_uid,
+                remote::ThumbSlot::Side(index),
+                px,
+            )
+        })?;
+        Ok(SideBytes {
+            mime: "image/jpeg".into(),
+            bytes,
+            content_key: 0,
+            index_version: 0,
+        })
+    }
+
+    /// A server-rendered JPEG thumbnail of REMOTE `album`'s chosen COVER, at about `px`
+    /// pixels (snapped server-side to `{128,256,512,1024}`), for the album grid's Thumb
+    /// tier: the server renders the cover far cheaper than downloading a track to extract
+    /// its embedded picture, and it is already a built-in format Rune's pool decodes.
+    /// Remote-only: a LOCAL album's cover comes from [`art`](Self::art) / a folder image,
+    /// not a server, so this is an `Err` (the album card then falls back to the embedded /
+    /// generated cover). Same one-shot index-skew refetch+retry as [`side_thumb`](Self::side_thumb).
+    pub fn cover_thumb(&self, album: AlbumUidRef, px: u32) -> anyhow::Result<SideBytes> {
+        let server = self
+            .remote_server_for(album)?
+            .ok_or_else(|| anyhow::anyhow!("cover_thumb is remote-only"))?;
+        let bytes = self.with_index_skew_retry(&server, || {
+            remote::fetch_thumb(
+                &server,
+                album.source_uid,
+                album.album_uid,
+                remote::ThumbSlot::Cover,
+                px,
+            )
+        })?;
+        Ok(SideBytes {
+            mime: "image/jpeg".into(),
+            bytes,
+            content_key: 0,
+            index_version: 0,
+        })
+    }
+
     /// A durable [`TrackLocator`] for track `id`, or `None` if no library is
     /// open yet or the id doesn't resolve. Delegates to
     /// [`Library::locator_of`]; playlists store this instead of the volatile
@@ -2019,6 +2848,49 @@ impl PlayerHandle {
     pub fn locator_of(&self, id: u32) -> Option<TrackLocator> {
         let lib = self.inner.library.lock().expect("library mutex").clone()?;
         lib.locator_of(id)
+    }
+
+    /// The stable `(source_uid, uid)` [`TrackRef`] for track `id`, or `None` (no
+    /// library open, an id that doesn't resolve, or an ephemeral source that mints
+    /// no uids). A playlist entry captures this at add time so it survives rescans
+    /// and moves; [`resolve_playlist`](Self::resolve_playlist) resolves by it first.
+    pub fn persistent_ref(&self, id: u32) -> Option<TrackRef> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.persistent_ref(id)
+    }
+
+    /// The stable [`TrackRef`] for the local file at `path`, or `None` (no library
+    /// open, the path isn't a live track, or an ephemeral source that mints no
+    /// uids). Resolves the path through the same locator key the catalog bakes
+    /// (separator- and case-insensitive), then reads its persistent ref. The
+    /// organizer uses it to capture a moved file's source identity before the move
+    /// and to look up its destination identity after the rescan.
+    pub fn persistent_ref_of_path(&self, path: &Path) -> Option<TrackRef> {
+        let loc = TrackLocator::Local {
+            path: path.to_string_lossy().replace('\\', "/"),
+        };
+        let id = self
+            .resolve_locators(std::slice::from_ref(&loc))
+            .into_iter()
+            .next()
+            .flatten()?;
+        self.persistent_ref(id)
+    }
+
+    /// The retag-stable audio content key for track `id`, or `None` (no library
+    /// open, or unknown). A playlist entry stores this (as [`HexU64`]) so a moved
+    /// or re-rooted file still matches by content after its locator goes stale.
+    pub fn audio_key(&self, id: u32) -> Option<u64> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.audio_key(id)
+    }
+
+    /// Track `id`'s MusicBrainz recording id (lower-case hyphenated text), or
+    /// `None` (no library open, or the file carries none). A playlist entry stores
+    /// it as the last-resort content match after the ref, locator and audio key.
+    pub fn mbid(&self, id: u32) -> Option<String> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.mbid(id)
     }
 
     /// Durable album identities ([`album_identity_key`]) for `(representative
@@ -2055,6 +2927,205 @@ impl PlayerHandle {
         }
     }
 
+    /// Hold off every **watcher-triggered** library rescan for the lifetime of the
+    /// returned [`RescanHold`] guard, so a bulk filesystem operation (the organizer
+    /// applying a plan) is never observed half-done: a scan racing the moves would
+    /// see files gone from their old path but not yet at the new one and churn uids
+    /// into ghosts. Changes the live watcher sees meanwhile are collected and
+    /// reconciled in one scoped rescan when the guard drops (unless the caller ran
+    /// its own reconciling rescan first, which clears them). Direct rescans the
+    /// caller makes (`rescan_sources`, `add_folder`) are **not** held, only the
+    /// watcher's background ones. `roots` is the set the operation will touch.
+    pub fn hold_rescans(&self, roots: &[PathBuf]) -> RescanHold {
+        *self.inner.rescan_hold.lock().expect("rescan_hold mutex") = Some(RescanHoldState {
+            roots: roots.to_vec(),
+            dirty: std::collections::HashSet::new(),
+        });
+        RescanHold {
+            handle: self.clone(),
+        }
+    }
+
+    /// If a [`hold_rescans`](Self::hold_rescans) guard is active, record that
+    /// `affected` changed (so the guard's drop reconciles them) and return `true`
+    /// to tell the watcher to skip its rescan; `false` (not held) lets the watcher
+    /// proceed. An empty `affected` (a full-rescan fallback the watcher could not
+    /// attribute to a root) marks every held root dirty.
+    fn defer_watch_if_held(&self, affected: &std::collections::HashSet<PathBuf>) -> bool {
+        let mut guard = self.inner.rescan_hold.lock().expect("rescan_hold mutex");
+        match guard.as_mut() {
+            Some(state) => {
+                if affected.is_empty() {
+                    state.dirty.extend(state.roots.iter().cloned());
+                } else {
+                    state.dirty.extend(affected.iter().cloned());
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forget specific ghosts (vanished tracks) in `root`'s scan cache for good,
+    /// returning how many were dropped. The Missing files view calls it when the
+    /// user confirms "Forget…"; the organizer calls it after a cross-root move to
+    /// auto-purge **exactly** the source-root ghosts left by the files it moved
+    /// away (their uid now lives under the destination); no other ghost is ever
+    /// touched. Purges the warm in-memory cache, then persists the shrunken
+    /// identity **durably** under the same discipline as
+    /// [`relink_ghost`](Self::relink_ghost): a failed write rolls the cache back to
+    /// the pre-purge clone and returns [`RelinkFailure::NotSaved`], so a user who
+    /// confirmed a Forget never sees the row silently reappear next scan with no
+    /// signal. A `root` with no cache, or no matching ghost, is `Ok(0)`.
+    ///
+    /// # Errors
+    /// [`RelinkFailure::NotSaved`] when the shrunken identity cannot be persisted
+    /// (the purge is rolled back; the on-disk state is unchanged).
+    pub fn purge_ghosts(&self, root: &Path, uids: &[u32]) -> Result<usize, RelinkFailure> {
+        // The store owns the forget: it mutates the retained cache, persists the
+        // shrunken identity, and rolls back (cache unchanged) on a persist failure.
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        match self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .purge_ghosts(root, uids, &*persister)
+        {
+            Ok(n) => Ok(n),
+            // Host contract: forgetting from a root the store does not know is a no-op,
+            // not an error (the list the head holds can name a de-configured root).
+            Err(StoreWriteError::UnknownRoot(_)) => Ok(0),
+            Err(StoreWriteError::NotSaved(e)) => Err(RelinkFailure::NotSaved(e)),
+            Err(other) => Err(map_store_err(other)),
+        }
+    }
+
+    /// Every vanished track across all scanned sources, as [`GhostView`]s (the
+    /// snapshot a head renders in Missing files): each root's
+    /// [`ScanCache::ghosts`] flattened with the root + its `source_uid` attached,
+    /// sorted by `(root, uid)` for a stable list. Reads the warm in-memory caches,
+    /// so a relink/purge is reflected on the next call without a rescan. Empty when
+    /// no source has a ghost.
+    #[must_use]
+    pub fn ghosts(&self) -> Vec<GhostView> {
+        let mut out: Vec<GhostView> = self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .ghosts()
+            .into_iter()
+            .map(|g| GhostView {
+                root: g.root,
+                source_uid: g.source_uid,
+                uid: g.ghost.uid,
+                album_uid: g.ghost.album_uid,
+                title: g.ghost.title,
+                artist: g.ghost.artist,
+                album: g.ghost.album,
+                last_path: g.ghost.path,
+                missing_since_s: g.ghost.missing_since_s,
+                reason: g.ghost.reason,
+            })
+            .collect();
+        out.sort_by(|a, b| a.root.cmp(&b.root).then(a.uid.cmp(&b.uid)));
+        out
+    }
+
+    /// Give the live file at `path` the identity of ghost `uid` in `root` (the user
+    /// says a missing track is really this file, after relocating / re-encoding it),
+    /// then rebake and publish so the file is live under the ghost's uid and every
+    /// playlist / cover keyed on it resolves again.
+    ///
+    /// The file must be a live, whole-file track **inside** `root`: a path outside
+    /// the root is refused ([`RelinkFailure::OutsideRoot`]); a path the cache has
+    /// not seen yet (a copy the watcher has not picked up) triggers one scoped
+    /// rescan of the root first so core has a live track to relink against. The
+    /// edited identity is persisted **before** its bake is published; a failed
+    /// write rolls the cache back and returns [`RelinkFailure::NotSaved`], so the
+    /// in-memory and on-disk state never diverge. The rebake re-reads no tags (the
+    /// file is already scanned) and the purged ghost's uid, like a purged one, is
+    /// never reissued.
+    ///
+    /// # Errors
+    /// See [`RelinkFailure`]; nothing is published on any error.
+    pub fn relink_ghost(
+        &self,
+        root: &Path,
+        uid: u32,
+        path: &Path,
+    ) -> Result<RelinkOutcome, RelinkFailure> {
+        // The chosen file must belong to the same source as the ghost.
+        if !path_is_under(path, root) {
+            return Err(RelinkFailure::OutsideRoot(path.to_path_buf()));
+        }
+        let persister = self
+            .inner
+            .persister
+            .lock()
+            .expect("persister mutex")
+            .clone();
+        // The store owns the cache edit + persist-before-publish + rebake: it mutates
+        // the retained cache, persists the edited identity (rolling back on failure),
+        // rebakes just this source, and rebuilds the published snapshot.
+        let do_relink = |p: &Arc<dyn ScanStatePersister>| {
+            self.inner
+                .store
+                .lock()
+                .expect("store mutex")
+                .relink(root, uid, path, &**p)
+        };
+        let out = match do_relink(&persister) {
+            Ok(o) => o,
+            Err(StoreWriteError::UnknownRoot(_)) => {
+                return Err(RelinkFailure::UnknownRoot(root.to_path_buf()));
+            }
+            // A file the store has not seen yet (never scanned) is scanned in once so
+            // there is a live track to relink against, then retried; a file already
+            // present took the `Ok` arm above and never reaches here.
+            Err(StoreWriteError::UnknownPath(_)) if path.is_file() => {
+                let mut one = std::collections::HashSet::new();
+                one.insert(root.to_path_buf());
+                self.rescan_scoped(&one)
+                    .map_err(|_| RelinkFailure::UnknownPath(path.to_path_buf()))?;
+                do_relink(&persister).map_err(map_store_err)?
+            }
+            Err(e) => return Err(map_store_err(e)),
+        };
+        // Publish the store's rebuilt snapshot (the relinked file is now live under
+        // the ghost's uid) and broadcast the refresh so the UI reflects it.
+        let lib = Arc::new(Library::from_core(out.snapshot.clone()));
+        self.set_library(lib);
+        // `set_library` cleared the remote-aware aggregate (its compound ids no
+        // longer match the fresh local snapshot); rebuild it from the fresh local
+        // bytes plus every retained remote, exactly as `rescan_build` does, so a
+        // relink while a remote is connected keeps the remote tracks in the
+        // published library instead of dropping them until the next rescan.
+        if !self.inner.remotes.lock().expect("remotes mutex").is_empty() {
+            self.rebuild_remote_library();
+        }
+        self.broadcast_watch(WatchUpdate {
+            views: self.views(),
+            sources: self.sources(),
+            remap: self
+                .inner
+                .last_remap
+                .lock()
+                .expect("last_remap mutex")
+                .clone(),
+        });
+        Ok(RelinkOutcome {
+            uid: out.uid,
+            displaced: out.displaced,
+        })
+    }
+
     /// Resolve a playlist's `entries` into the shared [`ResolvedPlaylist`] view-model
     /// (per-entry availability, the available play context + its index map, and the
     /// total duration) against whatever library is open. Delegates to
@@ -2089,6 +3160,25 @@ impl PlayerHandle {
         }
     }
 
+    /// Translate a set of `TrackId`s the UI still holds (now-playing, selection,
+    /// routes) across the most recent library swap, through its [`IdRemap`]. Returns
+    /// the `old -> new` id for each input that still resolves to a live track;
+    /// inputs that are unchanged, that mapped to a ghost, or that predate any swap
+    /// are omitted (the caller keeps whatever it had). Taken under a single lock, so
+    /// translating a whole held set is one critical section. The same remap rides on
+    /// the swap's [`WatchUpdate::remap`] for a caller that needs ghost-vs-unchanged
+    /// precision (a `None` there means the track is gone).
+    #[must_use]
+    pub fn remap_ids(&self, ids: &[u32]) -> HashMap<u32, u32> {
+        let guard = self.inner.last_remap.lock().expect("last_remap mutex");
+        let Some(remap) = guard.as_ref() else {
+            return HashMap::new();
+        };
+        ids.iter()
+            .filter_map(|&id| remap.get(id).filter(|&new| new != id).map(|new| (id, new)))
+            .collect()
+    }
+
     /// If `SOUL_PLAYER_FOLDER` is set, load it as the watched source set, the
     /// shared launch harness for both heads. Uses `set_folders`, not
     /// `open_folder`, so the library populates WITHOUT autoplaying (an app
@@ -2117,17 +3207,42 @@ impl PlayerHandle {
     /// [`add_remote_source_with_tokens`](Self::add_remote_source_with_tokens)'s
     /// doc comment).
     fn set_library(&self, lib: Arc<Library>) {
-        {
-            *self.inner.library.lock().expect("library mutex") = Some(Arc::clone(&lib));
-        }
+        // Capture the generation being replaced so a swap can be remapped: every
+        // volatile `TrackId` the old library minted maps, through its stable
+        // `TrackRef`, to the new library's id for the same song (see [`IdRemap`]).
+        let prev = {
+            let mut guard = self.inner.library.lock().expect("library mutex");
+            guard.replace(Arc::clone(&lib))
+        };
         *self
             .inner
             .remote_library
             .lock()
             .expect("remote_library mutex") = None;
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
-            actor.set_library(lib);
+            let ts: Arc<dyn TrackSource> = lib.clone();
+            actor.set_library(ts);
         }
+        // Build the remap for this swap and store it for `remap_ids` / the WatchUpdate.
+        // There is nothing to remap on the very first load (no `prev`).
+        let remap = prev.map(|prev| IdRemap::new(prev, Arc::clone(&lib)));
+        // Rewrite the live play queue / now-playing / preloads through it, but only
+        // when there is actually a queue to fix: a running actor (real playback) or a
+        // recording test handle. Sending it otherwise would spin up the actor just to
+        // remap an empty queue.
+        if let Some(remap) = remap.clone() {
+            let has_queue = self.inner.player.lock().expect("player mutex").is_some()
+                || self
+                    .inner
+                    .recorder
+                    .lock()
+                    .expect("recorder mutex")
+                    .is_some();
+            if has_queue {
+                self.send(Command::RemapIds(remap));
+            }
+        }
+        *self.inner.last_remap.lock().expect("last_remap mutex") = remap;
     }
 
     /// Swap in a remote-aware aggregate: like [`set_library`](Self::set_library)
@@ -2329,19 +3444,26 @@ impl PlayerHandle {
     /// [`reconnect_remote_source`](Self::reconnect_remote_source).
     fn rebuild_remote_library(&self) {
         let folders = self.inner.folders.lock().expect("folders mutex").clone();
-        let bytes = self.inner.source_bytes.lock().expect("source_bytes mutex");
-        // Configured-source order (not the `HashMap`'s arbitrary one) so the
-        // aggregate's local source indices are stable and match what a plain
-        // rescan would have produced.
+        // The store's current per-root baked bytes, keyed for a configured-order lookup.
+        let have: HashMap<PathBuf, IndexBlob> = self
+            .inner
+            .store
+            .lock()
+            .expect("store mutex")
+            .source_bytes()
+            .into_iter()
+            .collect();
+        // Configured-source order (not the map's arbitrary one) so the aggregate's
+        // local source indices are stable and match what a plain rescan would have
+        // produced.
         let local: Vec<(PathBuf, IndexBlob)> = folders
             .iter()
             // Same gate as a plain rescan (enabled + reachable), so the aggregate's
             // local sources match what a rescan would produce, a disabled/offline
             // folder with stale cached bytes must not leak back in.
             .filter(|f| f.enabled && f.path.is_dir())
-            .filter_map(|f| bytes.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
+            .filter_map(|f| have.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
             .collect();
-        drop(bytes);
 
         let remotes = self.inner.remotes.lock().expect("remotes mutex").clone();
         // A disabled remote stays retained (so it keeps listing in `sources()`,
@@ -2407,10 +3529,18 @@ impl PlayerHandle {
         let forward = move |ev: Event| {
             let Some(inner) = weak.upgrade() else { return };
             // Snoop analysis results into the live loudness map (for the library column +
-            // the next scan's bake) before fanning the event out to the app's subscribers.
-            if let Event::TrackLoudnessAnalyzed { path, loudness } = &ev {
+            // the next scan's bake), keyed by the retag-stable audio key, before fanning the
+            // event out to the app's subscribers. A keyless track (`audio_key == 0`, an
+            // ephemeral build) is not mapped (the app persists it path-keyed instead).
+            if let Event::TrackLoudnessAnalyzed {
+                loudness,
+                audio_key,
+                ..
+            } = &ev
+                && *audio_key != 0
+            {
                 let mut guard = inner.loudness_map.lock().expect("loudness map mutex");
-                Arc::make_mut(&mut guard).insert(path.clone(), *loudness);
+                Arc::make_mut(&mut guard).insert(*audio_key, *loudness);
             }
             fan_out(&inner.subscribers, ev);
         };
@@ -2429,12 +3559,14 @@ impl PlayerHandle {
         let (rg_mode, rg_preamp) = *self.inner.replay_gain.lock().expect("replay_gain mutex");
         // Snapshot the persisted loudness cache the same way, to re-seed the fresh
         // actor so previously-analyzed untagged tracks are normalized immediately.
-        let loudness_seed = self
+        let loudness_seed: Vec<(PathBuf, TrackLoudness)> = self
             .inner
             .loudness_seed
             .lock()
             .expect("loudness seed mutex")
-            .clone();
+            .iter()
+            .map(|(p, m)| (p.clone(), *m))
+            .collect();
         let loudness_mode = *self
             .inner
             .loudness_mode
@@ -2625,40 +3757,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn merge_scoped_bytes_omits_a_reused_root_whose_cache_raced_away() {
-        let to_scan = vec![
-            PathBuf::from("/a"),
-            PathBuf::from("/b"),
-            PathBuf::from("/c"),
-        ];
-        // /a was re-scanned; /b and /c are "reused" (mask false).
-        let rescan_mask = vec![true, false, false];
-        let ib = |b: &[u8]| -> IndexBlob { b.into() };
-        let fresh = vec![ib(b"A")];
-        let mut cached: HashMap<PathBuf, IndexBlob> = HashMap::new();
-        cached.insert(PathBuf::from("/b"), ib(b"B"));
-        // /c's cached bytes are MISSING: a concurrent rescan pruned them after this rescan's
-        // reuse set was computed. The old code `.expect`'d here and panicked the scan thread.
-        let (roots, merged, store) = merge_scoped_bytes(&to_scan, &rescan_mask, fresh, &cached);
-        assert_eq!(
-            roots,
-            vec![PathBuf::from("/a"), PathBuf::from("/b")],
-            "the raced-away /c is omitted, not panicked on"
-        );
-        assert_eq!(merged, vec![ib(b"A"), ib(b"B")]);
-        assert_eq!(
-            roots.len(),
-            merged.len(),
-            "roots and bytes stay aligned 1:1 for from_source_bytes"
-        );
-        assert_eq!(
-            store,
-            vec![(PathBuf::from("/a"), ib(b"A"))],
-            "only the freshly re-scanned root is persisted"
-        );
-    }
-
     /// Memory constraint (via the alloc-probe counting allocator): the baked `.soulidx`
     /// blobs a rebuild gathers out of `source_bytes` are shared [`IndexBlob`]s, so
     /// cloning them, which `rebuild_remote_library` does for EVERY local source (and
@@ -2750,17 +3848,17 @@ mod tests {
     /// Memory constraint (via the alloc-probe counting allocator): a rescan snapshots
     /// the live loudness map for the bake with `loudness_map.lock().clone()`. With the
     /// map held behind an `Arc` that is an O(1) refcount bump, NOT an O(n) deep copy of
-    /// every `(PathBuf, TrackLoudness)` on EVERY rescan. At a million analyzed tracks the
-    /// old deep clone was ~1M `PathBuf` allocations per rescan.
+    /// every entry on EVERY rescan. At a million analyzed tracks the old deep clone was
+    /// ~1M allocations per rescan.
     #[test]
     fn snapshotting_the_loudness_map_does_not_deep_clone_it() {
         let h = PlayerHandle::offline();
         {
             let mut guard = h.inner.loudness_map.lock().expect("loudness map mutex");
             let map = Arc::make_mut(&mut guard);
-            for i in 0..5000 {
+            for i in 0..5000u64 {
                 map.insert(
-                    std::path::PathBuf::from(format!("/music/track{i}.flac")),
+                    i,
                     TrackLoudness {
                         integrated_lufs: -14.0,
                         lra: 6.0,
@@ -3027,18 +4125,25 @@ mod tests {
     }
 
     #[test]
-    fn seed_loudness_populates_the_live_map() {
-        // The seed mirrors into the live loudness map (not only the seed buffer), so the
-        // library loudness/DR column + the next scan's bake see prior-session loudness
-        // immediately, without spawning an actor (no device stream before playback).
+    fn seed_loudness_v2_populates_the_live_map_by_audio_key() {
+        // The v2 seed lands in the live loudness map keyed by the audio key, so the library
+        // loudness/DR column + the next scan's bake see prior-session loudness immediately,
+        // without spawning an actor (no device stream before playback). A `0` key (no
+        // content key) is ignored.
         let h = PlayerHandle::offline();
-        let p = PathBuf::from("/music/a.flac");
-        h.seed_loudness(vec![(p.clone(), test_loudness(-14.0))]);
-        assert_eq!(
-            h.inner.loudness_map.lock().unwrap().get(&p),
-            Some(&test_loudness(-14.0)),
-            "seed landed in the live map"
-        );
+        h.seed_loudness_v2(vec![
+            (0xA1, test_loudness(-14.0)),
+            (0, test_loudness(-3.0)), // keyless → not mapped
+        ]);
+        {
+            let map = h.inner.loudness_map.lock().unwrap();
+            assert_eq!(
+                map.get(&0xA1),
+                Some(&test_loudness(-14.0)),
+                "seed landed by key"
+            );
+            assert!(!map.contains_key(&0), "a keyless seed is ignored");
+        }
         assert!(
             h.inner.player.lock().unwrap().is_none(),
             "seeding does not spawn an actor"
@@ -3073,6 +4178,32 @@ mod tests {
             h.inner.player.lock().unwrap().is_none(),
             "no actor is spawned just to seed the cache"
         );
+    }
+
+    #[test]
+    fn seed_loudness_merges_so_an_offline_entry_survives_a_reseed() {
+        // reconcile_loudness re-seeds the bank after every scan; it MERGES (not replaces), so
+        // a banked entry for an offline / not-yet-scanned track is not lost. Warm start: a
+        // mid-session actor respawn then still re-seeds the whole known set, as before this task.
+        let h = PlayerHandle::offline();
+        let offline = PathBuf::from("/music/offline.flac");
+        h.seed_loudness(vec![(offline.clone(), test_loudness(-5.0))]);
+        // Two later reconcile-style reseeds of a different (live) set.
+        h.seed_loudness(vec![(
+            PathBuf::from("/music/live1.flac"),
+            test_loudness(-9.0),
+        )]);
+        h.seed_loudness(vec![(
+            PathBuf::from("/music/live2.flac"),
+            test_loudness(-8.0),
+        )]);
+        let bank = h.inner.loudness_seed.lock().unwrap();
+        assert_eq!(
+            bank.get(&offline),
+            Some(&test_loudness(-5.0)),
+            "an offline entry stays banked across reseeds (merge, not replace)"
+        );
+        assert_eq!(bank.len(), 3, "all three distinct entries are banked");
     }
 
     /// Minimal stereo-16-bit WAV (mirrors the backend actor tests' writer).
@@ -3472,6 +4603,172 @@ mod tests {
         assert_eq!(h.views().len(), 3, "views() reflects the union");
     }
 
+    #[test]
+    fn album_side_views_returns_the_front_image_for_a_staged_album() {
+        let dir = tempfile::Builder::new()
+            .prefix("host_side_views")
+            .tempdir()
+            .unwrap();
+        // The album lives in a SUBfolder of the scan root (a side file at the scan
+        // root itself is never attributed).
+        let album = dir.path().join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("front.jpg"), b"jpeg").unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(dir.path().to_path_buf(), true)]).unwrap();
+        let album_ref = h
+            .views()
+            .into_iter()
+            .find_map(|v| v.album_ref)
+            .expect("the staged album has a durable ref");
+
+        let views = h.album_side_views(album_ref);
+        let front = views
+            .iter()
+            .find(|v| v.role == SideRole::Front)
+            .expect("front image");
+        assert_eq!(front.kind, SideKind::Image);
+        assert!(front.name.ends_with("front.jpg"));
+    }
+
+    /// Stage a temp library whose one album holds a tiny `front.jpg` and `back.png`
+    /// (beside a track so the scan attributes them as side files). Returns the live
+    /// handle, the album ref, and the `TempDir` kept alive so the on-disk side files
+    /// survive a later byte read.
+    fn host_with_one_album_and_a_front_image() -> (PlayerHandle, AlbumUidRef, tempfile::TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix("host_side_bytes")
+            .tempdir()
+            .unwrap();
+        let album = dir.path().join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(album.join("front.jpg"), b"\xff\xd8\xff\xe0 tiny jpeg").unwrap();
+        std::fs::write(album.join("back.png"), b"\x89PNG tiny png").unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(dir.path().to_path_buf(), true)]).unwrap();
+        let album_ref = h
+            .views()
+            .into_iter()
+            .find_map(|v| v.album_ref)
+            .expect("the staged album has a durable ref");
+        (h, album_ref, dir)
+    }
+
+    #[test]
+    fn side_bytes_reads_a_local_side_image_and_reports_its_mime() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        let views = host.album_side_views(album);
+        let front = views
+            .iter()
+            .find(|v| v.name.ends_with("front.jpg"))
+            .expect("front.jpg is listed");
+
+        let got = host
+            .side_bytes(album, front.index)
+            .expect("front image bytes");
+        assert_eq!(got.mime, "image/jpeg");
+        assert!(!got.bytes.is_empty());
+        assert_eq!(
+            got.bytes, b"\xff\xd8\xff\xe0 tiny jpeg",
+            "the exact on-disk bytes are returned"
+        );
+
+        // The mime hint tracks the side file's container (here, its extension).
+        let back = views
+            .iter()
+            .find(|v| v.name.ends_with("back.png"))
+            .expect("back.png is listed");
+        assert_eq!(
+            host.side_bytes(album, back.index).unwrap().mime,
+            "image/png"
+        );
+    }
+
+    #[test]
+    fn side_bytes_errs_for_an_out_of_range_index() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        assert!(host.side_bytes(album, 999).is_err());
+    }
+
+    #[test]
+    fn side_thumb_is_remote_only_for_a_local_album() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        let views = host.album_side_views(album);
+        let front = views
+            .iter()
+            .find(|v| v.name.ends_with("front.jpg"))
+            .expect("front.jpg is listed");
+        // A local album has no server to render a thumbnail: side_thumb is a clean Err,
+        // so the decode worker falls back to side_bytes + a local decode.
+        let err = host
+            .side_thumb(album, front.index, 256)
+            .expect_err("side_thumb has no local source");
+        assert!(
+            format!("{err:#}").contains("remote-only"),
+            "rejected as remote-only, got: {err:#}"
+        );
+        // The local byte reader still works for the same side (no regression).
+        assert!(host.side_bytes(album, front.index).is_ok());
+    }
+
+    #[test]
+    fn cover_thumb_is_remote_only_for_a_local_album() {
+        let (host, album, _dir) = host_with_one_album_and_a_front_image();
+        // A local album's cover is read from the file / a folder image, not a server:
+        // cover_thumb is a clean Err, so the album card falls back to the embedded /
+        // generated cover path.
+        let err = host
+            .cover_thumb(album, 256)
+            .expect_err("cover_thumb has no local source");
+        assert!(
+            format!("{err:#}").contains("remote-only"),
+            "rejected as remote-only, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn side_bytes_errs_when_a_side_file_exceeds_the_cap_without_reading_it() {
+        let dir = tempfile::Builder::new()
+            .prefix("host_side_cap")
+            .tempdir()
+            .unwrap();
+        let album = dir.path().join("Album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("a.wav"), wav(48_000, 48_000)).unwrap();
+        // An oversized side file: its logical size is set just past the cap via
+        // `set_len`, so the test writes no gigabytes, and `side_bytes` must reject it
+        // on the index-recorded size BEFORE ever reading the bytes.
+        let big = std::fs::File::create(album.join("big.jpg")).unwrap();
+        big.set_len(MAX_SIDE_BYTES + 1).unwrap();
+        drop(big);
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(dir.path().to_path_buf(), true)]).unwrap();
+        let album_ref = h
+            .views()
+            .into_iter()
+            .find_map(|v| v.album_ref)
+            .expect("the staged album has a durable ref");
+        let idx = h
+            .album_side_views(album_ref)
+            .into_iter()
+            .find(|v| v.name.ends_with("big.jpg"))
+            .expect("big.jpg is listed")
+            .index;
+
+        let err = h
+            .side_bytes(album_ref, idx)
+            .expect_err("an over-cap side file is rejected");
+        assert!(
+            format!("{err:#}").contains("too large"),
+            "rejected by the size cap, not a read error: {err:#}"
+        );
+    }
+
     /// A rescan whose `cfg` snapshot is stale (a source was removed after the scan
     /// started, so the live `folders` no longer match) must NOT commit its result,
     /// or it would resurrect the removed source. The config-change rescan owns the
@@ -3720,13 +5017,16 @@ mod tests {
         std::fs::write(aroot.join("a2.wav"), wav(48_000, 96_000)).unwrap();
         let affected: std::collections::HashSet<PathBuf> = std::iter::once(aroot.clone()).collect();
         let report = h.rescan_scoped(&affected).expect("scoped rescan");
-        let (scoped, removed) = (report.update, report.removed);
+        let (scoped, scan_events) = (report.update, report.scan_events);
         assert_eq!(
             scoped.views.len(),
             4,
             "A's new a2 folds in AND B's two tracks are kept (reused, not dropped)"
         );
-        assert!(removed.is_empty(), "nothing deleted");
+        assert!(
+            scan_events.is_empty(),
+            "nothing deleted, moved, or relinked"
+        );
         // Per-source counts match a full rescan of the same trees.
         let full = PlayerHandle::offline();
         let up_full = full.set_folders(&[aroot, broot]).unwrap();
@@ -3854,8 +5154,22 @@ mod tests {
         );
     }
 
+    /// Collect every `(root, count)` for one `Event` variant from the capture.
+    fn events_of(
+        events: &Arc<Mutex<Vec<Event>>>,
+        pick: impl Fn(&Event) -> Option<(PathBuf, usize)>,
+    ) -> Vec<(PathBuf, usize)> {
+        events
+            .lock()
+            .expect("ev mutex")
+            .iter()
+            .filter_map(pick)
+            .collect()
+    }
+
     #[test]
-    fn rescan_warns_about_deleted_tracks_on_an_available_root() {
+    #[allow(non_snake_case, reason = "the test name mirrors the Event variant")]
+    fn a_delete_emits_TracksMissing() {
         let a = folder_with("warn_del", &["a.wav", "b.wav"]);
         let aroot = a.path().to_path_buf();
         let h = PlayerHandle::offline();
@@ -3865,33 +5179,666 @@ mod tests {
             h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
         }
 
-        // A cold first scan caches both files and warns about nothing.
+        // A cold first scan caches both files and reports nothing missing.
         h.set_sources(&[(aroot.clone(), true)]).unwrap();
         assert!(
             events
                 .lock()
                 .expect("ev mutex")
                 .iter()
-                .all(|e| !matches!(e, Event::TracksRemoved { .. })),
-            "a cold first scan (no prior cache) warns about no deletions"
+                .all(|e| !matches!(e, Event::TracksMissing { .. })),
+            "a cold first scan (no prior cache) reports nothing missing"
         );
 
-        // Delete one file, rescan warm → exactly one TracksRemoved for the root.
+        // Delete one file, rescan warm → exactly one TracksMissing for the root.
         std::fs::remove_file(a.path().join("a.wav")).unwrap();
         h.set_sources(&[(aroot.clone(), true)]).unwrap();
-        let removals: Vec<(PathBuf, usize)> = events
-            .lock()
-            .expect("ev mutex")
+        let missing = events_of(&events, |e| match e {
+            Event::TracksMissing { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            missing,
+            vec![(aroot, 1)],
+            "exactly one missing-files notice, carrying the right root and count"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case, reason = "the test name mirrors the Event variant")]
+    fn a_rename_emits_TracksMoved_not_TracksMissing() {
+        let a = folder_with("warn_move", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        // Rename a file in place: same content, new path → a MOVE (uid carried), not
+        // a deletion. The scan matches it by content and keeps its uid.
+        std::fs::rename(a.path().join("a.wav"), a.path().join("renamed.wav")).unwrap();
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        let moved = events_of(&events, |e| match e {
+            Event::TracksMoved { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            moved,
+            vec![(aroot, 1)],
+            "the rename is reported as one move"
+        );
+        assert!(
+            events
+                .lock()
+                .expect("ev mutex")
+                .iter()
+                .all(|e| !matches!(e, Event::TracksMissing { .. })),
+            "a rename must NOT report the file as missing"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case, reason = "the test name mirrors the Event variant")]
+    fn a_restore_emits_TracksRelinked() {
+        let a = folder_with("warn_relink", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let bytes = std::fs::read(a.path().join("a.wav")).unwrap();
+        let h = PlayerHandle::offline();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        // Scan, delete a.wav (it ghosts), scan again.
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        std::fs::remove_file(a.path().join("a.wav")).unwrap();
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        // Restore the SAME file (same content) and rescan → the ghost is relinked.
+        std::fs::write(a.path().join("a.wav"), &bytes).unwrap();
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        let relinked = events_of(&events, |e| match e {
+            Event::TracksRelinked { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            relinked,
+            vec![(aroot, 1)],
+            "the restored file relinks its ghost"
+        );
+    }
+
+    /// Build the paired-rename debounced event a `notify-debouncer-full` backend
+    /// emits for a move it could stitch (Windows `RENAMED_OLD/NEW_NAME`, inotify
+    /// cookie, macOS file-id): one `Modify(Name(Both))` carrying `[from, to]`.
+    fn rename_both(from: &Path, to: &Path) -> DebouncedEvent {
+        let ev = notify_debouncer_full::notify::Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both,
+        )))
+        .add_path(from.to_path_buf())
+        .add_path(to.to_path_buf());
+        DebouncedEvent::new(ev, std::time::Instant::now())
+    }
+
+    /// Build the bare remove / create a watcher backend WITHOUT rename stitching
+    /// reports for the two halves of a move (no `Both` event to pair them).
+    fn fs_remove(path: &Path) -> DebouncedEvent {
+        let ev = notify_debouncer_full::notify::Event::new(EventKind::Remove(
+            notify_debouncer_full::notify::event::RemoveKind::File,
+        ))
+        .add_path(path.to_path_buf());
+        DebouncedEvent::new(ev, std::time::Instant::now())
+    }
+    fn fs_create(path: &Path) -> DebouncedEvent {
+        let ev = notify_debouncer_full::notify::Event::new(EventKind::Create(
+            notify_debouncer_full::notify::event::CreateKind::File,
+        ))
+        .add_path(path.to_path_buf());
+        DebouncedEvent::new(ev, std::time::Instant::now())
+    }
+
+    /// Live track count a `sources()` snapshot reports for one configured root.
+    fn count_in(sources: &[SourceStatus], root: &Path) -> usize {
+        sources
             .iter()
-            .filter_map(|e| match e {
-                Event::TracksRemoved { root, count } => Some((root.clone(), *count)),
+            .find(|s| s.path == *root)
+            .map_or(0, |s| s.track_count)
+    }
+
+    /// A cross-root rename (a file dragged from root A into root B) reaches the
+    /// debouncer as ONE `Modify(Name(Both))` carrying both paths. Distilling it must
+    /// fold EACH end into the changed set so the scoped rescan re-reads A (which
+    /// loses the file) AND B (which gains it); a hint that kept only one end would
+    /// leave the other root stale.
+    #[test]
+    fn a_cross_root_rename_burst_scopes_both_roots() {
+        let a = folder_with("xroot_a", &["a1.wav"]);
+        let b = folder_with("xroot_b", &["b1.wav"]);
+        let (aroot, broot) = (a.path().to_path_buf(), b.path().to_path_buf());
+        let h = PlayerHandle::offline();
+        h.set_folders(&[aroot.clone(), broot.clone()]).unwrap();
+        let before = h.sources();
+        assert_eq!(count_in(&before, &aroot), 1, "A starts with a1");
+        assert_eq!(count_in(&before, &broot), 1, "B starts with b1");
+
+        // Move a1 from A into B on disk, then hand the watcher the paired rename.
+        let to = broot.join("a1.wav");
+        std::fs::rename(aroot.join("a1.wav"), &to).unwrap();
+        let events = [rename_both(&aroot.join("a1.wav"), &to)];
+        let (changed, hint) = distill_burst(&events);
+
+        // Distilling keeps BOTH ends and records the pair, so the scope spans A + B.
+        assert!(
+            changed.iter().any(|p| path_under(p, &aroot)),
+            "the A end of the rename is in the changed set"
+        );
+        assert!(
+            changed.iter().any(|p| path_under(p, &broot)),
+            "the B end of the rename is in the changed set"
+        );
+        assert_eq!(hint.pairs.len(), 1, "one rename pair recorded");
+        let want: std::collections::HashSet<PathBuf> =
+            [aroot.clone(), broot.clone()].into_iter().collect();
+        assert_eq!(
+            affected_roots(&changed, &[aroot.clone(), broot.clone()]),
+            want,
+            "a cross-root rename scopes BOTH roots"
+        );
+
+        // Reacting to the burst rescans both: A drops the file, B picks it up.
+        h.on_watch_burst(&changed, &hint);
+        let after = h.sources();
+        assert_eq!(count_in(&after, &aroot), 0, "A was rescanned: a1 left it");
+        assert_eq!(count_in(&after, &broot), 2, "B was rescanned: it gained a1");
+    }
+
+    /// A rename WITHIN a root the rescan reconciles as a move (its ghost set comes
+    /// back empty) is a non-event for the user: the library quietly follows the
+    /// file, so the move/missing notice is suppressed. The suppression is a
+    /// hint-driven calm on the TOAST only; the rescan still ran its full identity
+    /// reconciliation (no file is lost, no ghost left behind).
+    #[test]
+    fn a_rename_only_burst_fully_matched_suppresses_the_missing_toast() {
+        let a = folder_with("rename_calm", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&log);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+
+        // Rename a.wav -> renamed.wav in place; hand the watcher the paired rename.
+        let from = aroot.join("a.wav");
+        let to = aroot.join("renamed.wav");
+        std::fs::rename(&from, &to).unwrap();
+        let burst = [rename_both(&from, &to)];
+        let (changed, hint) = distill_burst(&burst);
+        assert!(hint.rename_only, "a pure rename burst is rename-only");
+        h.on_watch_burst(&changed, &hint);
+
+        // The rescan matched the rename fully: no ghost, library still two tracks.
+        assert!(h.ghosts().is_empty(), "the rename left no ghost");
+        assert_eq!(
+            h.views().len(),
+            2,
+            "the track followed its rename, none lost"
+        );
+        // ...and because it matched fully, neither a moved nor a missing notice fired.
+        let moved = events_of(&log, |e| match e {
+            Event::TracksMoved { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        let missing = events_of(&log, |e| match e {
+            Event::TracksMissing { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert!(
+            moved.is_empty(),
+            "a fully-matched rename raises no moved notice: {moved:?}"
+        );
+        assert!(
+            missing.is_empty(),
+            "a rename is not a loss, so no missing notice: {missing:?}"
+        );
+    }
+
+    /// Without rename pairing from the watcher backend (the two halves of a move
+    /// arrive as a bare remove + create, no `Both` event), the burst is not
+    /// rename-only, so nothing is suppressed and correctness falls to the rescan's
+    /// identity matching: it still recognizes the move (uid carried, reported once,
+    /// nothing missing). The hint is an optimization, never the source of truth.
+    #[test]
+    fn without_rename_support_everything_still_works_via_matching() {
+        let a = folder_with("no_rename_support", &["a.wav", "b.wav"]);
+        let aroot = a.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&log);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+        h.set_sources(&[(aroot.clone(), true)]).unwrap();
+
+        let from = aroot.join("a.wav");
+        let to = aroot.join("renamed.wav");
+        std::fs::rename(&from, &to).unwrap();
+        // No `Both` event: a backend without rename stitching reports a bare remove
+        // + create, which carries no rename hint.
+        let burst = [fs_remove(&from), fs_create(&to)];
+        let (changed, hint) = distill_burst(&burst);
+        assert!(
+            !hint.rename_only,
+            "an unpaired remove + create is not a rename hint"
+        );
+        assert!(
+            hint.pairs.is_empty(),
+            "no pair to record without a Both event"
+        );
+        h.on_watch_burst(&changed, &hint);
+
+        // The rescan still matched the move by content: one moved notice, nothing
+        // missing, no ghost, both tracks still present.
+        assert!(
+            h.ghosts().is_empty(),
+            "matching recovered the move, no ghost"
+        );
+        assert_eq!(h.views().len(), 2, "no track lost");
+        let moved = events_of(&log, |e| match e {
+            Event::TracksMoved { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        let missing = events_of(&log, |e| match e {
+            Event::TracksMissing { root, count } => Some((root.clone(), *count)),
+            _ => None,
+        });
+        assert_eq!(
+            moved,
+            vec![(aroot, 1)],
+            "the move is reported via matching, not via the (absent) hint"
+        );
+        assert!(missing.is_empty(), "no file was lost: {missing:?}");
+    }
+
+    /// Scan `root`, note the single track, then add a file that sorts before it so
+    /// the next scan renumbers its id; returns `(handle, old_id, new_id)` for the
+    /// SAME track (matched by its stable uid across the two bakes).
+    fn renumbered_single_track(h: &PlayerHandle, root: &Path) -> (u32, u32) {
+        std::fs::write(root.join("m.wav"), wav(48_000, 48_000)).unwrap();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap();
+        let before = h.views();
+        assert_eq!(before.len(), 1, "one track to start");
+        let (old_id, old_uid) = (before[0].id, before[0].uid.expect("a stable uid"));
+        // A file that sorts before "m.wav" renumbers m's volatile id.
+        std::fs::write(root.join("a.wav"), wav(48_000, 24_000)).unwrap();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap();
+        let new_id = h
+            .views()
+            .iter()
+            .find(|v| v.uid == Some(old_uid))
+            .expect("m is still present")
+            .id;
+        assert_ne!(new_id, old_id, "the insert must renumber m");
+        (old_id, new_id)
+    }
+
+    #[test]
+    fn a_library_swap_sends_a_remap_that_follows_the_song() {
+        let dir = tempfile::Builder::new()
+            .prefix("remap_wire")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        // A recording handle captures the commands the swap sends (no live actor).
+        let h = PlayerHandle::recording();
+        let (old_id, new_id) = renumbered_single_track(&h, &root);
+        let remap = h
+            .recorded_commands()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::RemapIds(r) => Some(r),
                 _ => None,
             })
-            .collect();
+            .expect("the swap sent a RemapIds command");
         assert_eq!(
-            removals,
-            vec![(aroot, 1)],
-            "exactly one deletion warning, carrying the right root and count"
+            remap.get(old_id),
+            Some(new_id),
+            "the remap follows the song, not the stale id"
+        );
+    }
+
+    #[test]
+    fn remap_ids_translates_held_ids_across_a_swap() {
+        let dir = tempfile::Builder::new()
+            .prefix("remap_ids")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        let (old_id, new_id) = renumbered_single_track(&h, &root);
+        let map = h.remap_ids(&[old_id]);
+        assert_eq!(
+            map.get(&old_id),
+            Some(&new_id),
+            "remap_ids translates a held id to the new one for the same song"
+        );
+    }
+
+    /// A [`ScanStatePersister`] whose identity write ALWAYS fails, to exercise
+    /// persist-before-publish: a bake that could not have its identity durably
+    /// saved must not be published.
+    struct FailingPersister;
+    impl ScanStatePersister for FailingPersister {
+        fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full (test)"))
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+    }
+
+    /// The number of tracks the published library exposes: a published bake carries
+    /// its tracks, a suppressed one shows empty.
+    fn library_track_count(h: &PlayerHandle) -> usize {
+        h.views().len()
+    }
+
+    /// Whether `root`'s move journal still holds lines (not truncated).
+    fn journal_has_pending_lines(root: &Path) -> bool {
+        std::fs::read(journal::path(root))
+            .map(|b| !b.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Whether `root`'s move journal records the `old/01.wav -> new/01.wav` pair.
+    fn journal_records_the_move(root: &Path) -> bool {
+        std::fs::read_to_string(journal::path(root))
+            .map(|s| s.contains("old/01.wav\tnew/01.wav"))
+            .unwrap_or(false)
+    }
+
+    /// A one-track library staged for an organizer in-root move: `old/01.wav`
+    /// scanned into its own warm cache (so a uid is minted and preserved across the
+    /// move). Returns the handle and the live tempdir (kept for the test's life).
+    fn staged_library() -> (PlayerHandle, tempfile::TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix("staged_lib")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        std::fs::write(root.join("old/01.wav"), wav(48_000, 96_000)).unwrap();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+        (h, dir)
+    }
+
+    /// Simulate the app's organizer applying an in-root move of `old/01.wav` to
+    /// `new/01.wav`: hold the watcher's rescans for the duration, rename on disk,
+    /// and record the move in the journal BEFORE the next scan reconciles it.
+    fn organize_move_within_root(host: &PlayerHandle, root: &Path) {
+        let roots = host.watched_folders();
+        let _hold = host.hold_rescans(&roots);
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        std::fs::rename(root.join("old/01.wav"), root.join("new/01.wav")).unwrap();
+        journal::record(root, &[("old/01.wav", "new/01.wav")]).unwrap();
+        // `_hold` drops here: no watcher is armed in this test, so it collected
+        // nothing and the drop is a no-op (the explicit rescan below reconciles).
+    }
+
+    /// Poll `cond` for up to ~2 s (the journal truncate runs on a detached worker).
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    /// An in-root organizer move records the journal, and the next scan reconciles
+    /// it so the track keeps its uid (no ghost + new uid churn), then truncates the
+    /// journal once the identity is durable.
+    #[test]
+    fn an_in_root_move_records_the_journal_then_truncates_and_keeps_the_uid() {
+        let (host, dir) = staged_library();
+        let root = dir.path().to_path_buf();
+        let uid = host
+            .persistent_ref_of_path(&root.join("old/01.wav"))
+            .expect("the staged track has a uid");
+
+        organize_move_within_root(&host, &root);
+        assert!(
+            journal_records_the_move(&root),
+            "the journal records (old, new) before the rescan"
+        );
+
+        host.rescan_sources().unwrap(); // consumes the journal + truncates it
+
+        assert_eq!(
+            host.persistent_ref_of_path(&root.join("new/01.wav")),
+            Some(uid),
+            "the moved track keeps its uid (journal reconciliation, not a fresh ghost+uid)"
+        );
+        assert!(
+            host.persistent_ref_of_path(&root.join("old/01.wav"))
+                .is_none(),
+            "the old path no longer resolves"
+        );
+        assert!(
+            wait_until(|| !journal_has_pending_lines(&root)),
+            "the journal is truncated once the identity is persisted"
+        );
+    }
+
+    /// Whether the active hold's dirty set holds `root`.
+    fn hold_dirty_has(h: &PlayerHandle, root: &Path) -> bool {
+        h.inner
+            .rescan_hold
+            .lock()
+            .expect("rescan_hold mutex")
+            .as_ref()
+            .is_some_and(|s| s.dirty.contains(root))
+    }
+
+    /// Whether the active hold's dirty set is empty.
+    fn hold_dirty_empty(h: &PlayerHandle) -> bool {
+        h.inner
+            .rescan_hold
+            .lock()
+            .expect("rescan_hold mutex")
+            .as_ref()
+            .is_some_and(|s| s.dirty.is_empty())
+    }
+
+    /// The core guarantee of [`PlayerHandle::hold_rescans`]: while held, a
+    /// watcher-triggered rescan is DEFERRED (recorded as dirty, not run), and the
+    /// guard's drop reconciles the deferred roots in exactly ONE scoped rescan,
+    /// unless a committed rescan already cleared them (then the drop is a no-op).
+    #[test]
+    fn hold_rescans_defers_watcher_rescans_and_reconciles_once_on_drop() {
+        let dir = folder_with("hold_rescans", &["a.wav"]);
+        let root = dir.path().to_path_buf();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+
+        // Count the background-rescan broadcasts the drop fans out (as the watcher
+        // would), so "exactly one scoped rescan on drop" is observable.
+        let broadcasts = Arc::new(AtomicUsize::new(0));
+        {
+            let b = Arc::clone(&broadcasts);
+            h.on_watch_update(move |_up| {
+                b.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let affected: std::collections::HashSet<PathBuf> = std::iter::once(root.clone()).collect();
+
+        // A hold is up: a watcher event is deferred (recorded dirty), not rescanned.
+        {
+            let _hold = h.hold_rescans(std::slice::from_ref(&root));
+            assert!(
+                h.defer_watch_if_held(&affected),
+                "a watcher rescan is deferred while held"
+            );
+            assert!(
+                hold_dirty_has(&h, &root),
+                "the deferred root is recorded as dirty"
+            );
+            assert_eq!(
+                broadcasts.load(Ordering::SeqCst),
+                0,
+                "nothing is rescanned or broadcast while held"
+            );
+        } // drop reconciles
+        assert_eq!(
+            broadcasts.load(Ordering::SeqCst),
+            1,
+            "the guard's drop runs exactly one scoped rescan for the deferred root"
+        );
+
+        // A committed rescan WHILE held clears the dirty set, so the drop is a no-op
+        // (the organizer's own add_folder reconcile takes this path).
+        let before = broadcasts.load(Ordering::SeqCst);
+        {
+            let _hold = h.hold_rescans(std::slice::from_ref(&root));
+            assert!(h.defer_watch_if_held(&affected));
+            assert!(hold_dirty_has(&h, &root), "deferred before the commit");
+            h.rescan_sources().unwrap(); // a committed rescan_build clears dirty
+            assert!(
+                hold_dirty_empty(&h),
+                "a committed rescan clears the hold's dirty set"
+            );
+        } // drop sees nothing dirty
+        assert_eq!(
+            broadcasts.load(Ordering::SeqCst),
+            before,
+            "with the dirty set cleared, the drop runs no redundant second rescan"
+        );
+    }
+
+    #[test]
+    fn a_failing_persister_keeps_old_bytes_and_leaves_the_journal() {
+        let a = folder_with("persist_fail", &["a.wav"]);
+        let root = a.path().to_path_buf();
+        let h = PlayerHandle::offline().with_persister(Arc::new(FailingPersister));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+
+        // A move was recorded in the journal (as the organizer would), so the scan
+        // reads it and produces a non-empty mark to (conditionally) truncate.
+        journal::record(&root, &[("old/01.wav", "new/01.wav")]).unwrap();
+
+        // First scan: the bake carries a's track + freshly minted uids, but the
+        // identity write fails, so it is NOT published, the root shows empty.
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let before = library_track_count(&h);
+        assert_eq!(
+            before, 0,
+            "a failed-persist first scan publishes empty, not the unpersisted bake"
+        );
+
+        // Add another file and rescan: the identity write fails again.
+        std::fs::write(root.join("b.wav"), wav(48_000, 96_000)).unwrap();
+        h.rescan_sources().unwrap();
+
+        assert_eq!(
+            library_track_count(&h),
+            before,
+            "a bake carrying unpersisted uids is NOT published"
+        );
+        assert!(
+            events
+                .lock()
+                .expect("ev mutex")
+                .iter()
+                .any(|e| matches!(e, Event::LibraryStateNotSaved { .. })),
+            "the UI is warned that the library state was not saved"
+        );
+        assert!(
+            journal_has_pending_lines(&root),
+            "the move journal is not truncated while the identity is unsaved"
+        );
+    }
+
+    /// A [`ScanStatePersister`] that models an identity reset: a root is on record
+    /// with a stale `source_uid` (as `roots.toml` keeps it after its `.identity`
+    /// file is quarantined), but no durable identity remains ([`load_prior`] is the
+    /// default `None`), so the host cold-scans it into a fresh namespace. Once a
+    /// scan persists, it records that root's new uid, so a later (warm) rescan with
+    /// the same uid is NOT a reset, exactly as the real `FileScanState` behaves via
+    /// `roots.toml`.
+    #[derive(Default)]
+    struct ResetPersister {
+        stale: u64,
+        recorded: Mutex<std::collections::HashMap<PathBuf, u64>>,
+    }
+    impl ScanStatePersister for ResetPersister {
+        fn persist_identity(&self, root: &Path, identity: &Identity) -> std::io::Result<()> {
+            self.recorded
+                .lock()
+                .expect("recorded mutex")
+                .insert(root.to_path_buf(), identity.source_uid());
+            Ok(())
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+        fn recorded_source_uid(&self, root: &Path) -> Option<u64> {
+            Some(
+                self.recorded
+                    .lock()
+                    .expect("recorded mutex")
+                    .get(root)
+                    .copied()
+                    .unwrap_or(self.stale),
+            )
+        }
+    }
+
+    #[test]
+    fn a_changed_source_uid_for_a_known_root_is_detected() {
+        let a = folder_with("identity_reset", &["a.wav"]);
+        let root = a.path().to_path_buf();
+        // The persister still records an OLD source_uid for this root (its
+        // `roots.toml` entry survived the identity being quarantined), but a cold
+        // scan mints a fresh one.
+        let h = PlayerHandle::offline().with_persister(Arc::new(ResetPersister {
+            stale: 0xABCD_0000_0000_0001,
+            ..Default::default()
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ev = Arc::clone(&events);
+            h.subscribe(move |e| ev.lock().expect("ev mutex").push(e));
+        }
+
+        // Cold scan: the fresh source_uid differs from the one on record -> reset.
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let rebuilt = |events: &Arc<Mutex<Vec<Event>>>| -> usize {
+            events
+                .lock()
+                .expect("ev mutex")
+                .iter()
+                .filter(|e| matches!(e, Event::LibraryIdentityRebuilt { root: r } if *r == root))
+                .count()
+        };
+        assert_eq!(
+            rebuilt(&events),
+            1,
+            "a scan whose source_uid differs from the record emits LibraryIdentityRebuilt"
+        );
+
+        // A plain warm rescan (the record now holds the fresh uid, so the scan's
+        // uid matches it) is NOT a reset: no second notice.
+        std::fs::write(root.join("b.wav"), wav(48_000, 96_000)).unwrap();
+        h.rescan_sources().unwrap();
+        assert_eq!(
+            rebuilt(&events),
+            1,
+            "a normal rescan with an unchanged source_uid fires no further rebuild"
         );
     }
 
@@ -4384,27 +6331,28 @@ mod tests {
     #[test]
     fn views_overlay_live_seeded_loudness_onto_the_track_rows() {
         // mark_loudness: a loudness value seeded/analyzed THIS session (keyed by the
-        // track's path) must surface on views()/views_by() without waiting for a rebake,
-        // the library DR/LUFS column lighting up for a just-analyzed track.
-        // `seed_loudness_populates_the_live_map` proves the seed lands in the map; this
-        // proves views() actually overlays it onto the row (the path_of join).
+        // track's retag-stable AUDIO KEY) must surface on views()/views_by() without
+        // waiting for a rebake, the library DR/LUFS column lighting up for a
+        // just-analyzed track. `seed_loudness_v2_populates_the_live_map_by_audio_key`
+        // proves the seed lands in the map; this proves views() actually overlays it
+        // onto the row (the audio_key join).
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.wav"), wav(48_000, 96_000)).unwrap();
 
         let h = PlayerHandle::offline();
         h.open_folder(dir.path()).expect("open_folder");
-        let id = h.views()[0].id;
         assert!(
             h.views()[0].loudness.is_none(),
             "an untagged WAV has no loudness before any analysis"
         );
 
-        // Seed loudness for this exact track's path (derived from its durable locator, so
-        // it matches `path_of` on every platform, the locator is built from path_of).
-        let TrackLocator::Local { path } = h.locator_of(id).expect("local locator") else {
-            panic!("a local scan yields a Local locator");
-        };
-        h.seed_loudness(vec![(PathBuf::from(path), test_loudness(-9.5))]);
+        // Seed loudness for this track's AUDIO KEY (content-derived, so it overlays the
+        // right row even if the file were later moved/renamed).
+        let keys = h.library_audio_keys();
+        assert_eq!(keys.len(), 1, "one live, keyed track");
+        let key = keys[0].1;
+        assert_ne!(key, 0, "a full scan gives the track a content key");
+        h.seed_loudness_v2(vec![(key, test_loudness(-9.5))]);
 
         // views() overlays the live-seeded loudness onto the row, fresher than the bake.
         assert_eq!(
@@ -4417,6 +6365,561 @@ mod tests {
             h.views_by(BrowseAxis::ArtistAlbumTrack)[0].loudness,
             Some(test_loudness(-9.5)),
             "views_by() overlays loudness too"
+        );
+    }
+
+    // ---- Missing files: ghosts / relink / purge (Task 9) ----
+
+    /// A durable one-source handle over `root` holding two tracks of distinct
+    /// content (`keep.wav`, `gone.wav`); `gone.wav` is deleted and the source
+    /// rescanned so it becomes a ghost. Returns the handle and `gone.wav`'s uid.
+    fn handle_with_one_ghost(root: &Path) -> (PlayerHandle, u32) {
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone.wav has a uid before it vanishes")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        h.set_sources(&[(root.to_path_buf(), true)]).unwrap(); // rescan → it ghosts
+        (h, gone_uid)
+    }
+
+    /// A [`ScanStatePersister`] whose identity write can be switched to fail at
+    /// runtime: it succeeds during setup scans, then fails to exercise the
+    /// relink rollback.
+    struct TogglePersister {
+        fail: Arc<AtomicBool>,
+    }
+    impl ScanStatePersister for TogglePersister {
+        fn persist_identity(&self, _root: &Path, _identity: &Identity) -> std::io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("disk full (test)"))
+            } else {
+                Ok(())
+            }
+        }
+        fn persist_metadata(&self, _root: &Path, _metadata: &Metadata) {}
+    }
+
+    #[test]
+    fn ghosts_lists_vanished_tracks_with_their_root_and_snapshot() {
+        let dir = tempfile::Builder::new()
+            .prefix("ghost_list")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        let ghosts = h.ghosts();
+        assert_eq!(ghosts.len(), 1, "exactly the deleted track is a ghost");
+        let g = &ghosts[0];
+        assert_eq!(
+            g.uid, gone_uid,
+            "the ghost carries the vanished track's uid"
+        );
+        assert_eq!(g.root, root, "tagged with the source root it belongs to");
+        assert_eq!(
+            g.last_path,
+            root.join("gone.wav"),
+            "the ghost remembers its last absolute path"
+        );
+        assert_eq!(
+            g.reason,
+            GhostReason::Missing,
+            "a deleted file reads as Missing"
+        );
+        assert_ne!(g.source_uid, 0, "a durable source stamps a real source_uid");
+    }
+
+    #[test]
+    fn relink_ghost_rebakes_so_the_chosen_file_is_live_under_the_ghost_uid() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_ok")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        // The user locates the track as a DIFFERENTLY encoded file (distinct
+        // content, so core's automatic reconcile does not claim it) and it scans in
+        // as a fresh, separate track.
+        std::fs::write(root.join("found.wav"), wav(32_000, 70_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let found_fresh = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found.wav scanned in");
+        assert_ne!(
+            found_fresh.uid, gone_uid,
+            "auto-scan gave it its own uid, not the ghost's"
+        );
+
+        let outcome = h
+            .relink_ghost(&root, gone_uid, &root.join("found.wav"))
+            .expect("relink succeeds");
+        assert_eq!(
+            outcome.uid, gone_uid,
+            "the file now carries the ghost's uid"
+        );
+        assert_eq!(
+            outcome.displaced,
+            Some(found_fresh.uid),
+            "the file's own prior identity was displaced to a new ghost"
+        );
+
+        // Published: the file resolves live under the GHOST's uid, and the ghost is
+        // gone from the list.
+        let now = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("still live after the rebake");
+        assert_eq!(
+            now.uid, gone_uid,
+            "the relinked file is published under the ghost's uid"
+        );
+        assert!(
+            !h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "the relinked ghost left the missing list"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_scans_an_unscanned_target_before_relinking() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_prescan")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        // A file the watcher has NOT scanned (no rescan after writing it).
+        std::fs::write(root.join("fresh.wav"), wav(22_050, 60_000)).unwrap();
+        assert!(
+            h.persistent_ref_of_path(&root.join("fresh.wav")).is_none(),
+            "the new file is not in the library yet"
+        );
+
+        let outcome = h
+            .relink_ghost(&root, gone_uid, &root.join("fresh.wav"))
+            .expect("relink scans the file in, then succeeds");
+        assert_eq!(outcome.uid, gone_uid);
+        let now = h
+            .persistent_ref_of_path(&root.join("fresh.wav"))
+            .expect("now live");
+        assert_eq!(
+            now.uid, gone_uid,
+            "the unscanned target was scanned in, then relinked"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_rolls_back_to_the_pre_clone_when_the_identity_is_not_saved() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_notsaved")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let fail = Arc::new(AtomicBool::new(false));
+        let h = PlayerHandle::offline().with_persister(Arc::new(TogglePersister {
+            fail: Arc::clone(&fail),
+        }));
+        // Setup (persister succeeds): two tracks, one ghost, plus a located file.
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone uid")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        std::fs::write(root.join("found.wav"), wav(32_000, 70_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let found_fresh = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found uid");
+
+        // Now the identity write fails: the relink must roll back.
+        fail.store(true, Ordering::SeqCst);
+        let err = h
+            .relink_ghost(&root, gone_uid, &root.join("found.wav"))
+            .expect_err("a failed persist is reported, not applied");
+        assert!(
+            matches!(err, RelinkFailure::NotSaved(_)),
+            "a persist failure maps to NotSaved, got {err:?}"
+        );
+        assert!(
+            h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "the ghost is restored (cache rolled back) after a failed save"
+        );
+        let still = h
+            .persistent_ref_of_path(&root.join("found.wav"))
+            .expect("found.wav still live");
+        assert_eq!(
+            still.uid, found_fresh.uid,
+            "found.wav keeps its own uid; the un-saved relink did not take"
+        );
+    }
+
+    #[test]
+    fn relink_ghost_refuses_an_unknown_ghost_an_outside_file_and_a_dead_path() {
+        let dir = tempfile::Builder::new()
+            .prefix("relink_errs")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (h, gone_uid) = handle_with_one_ghost(&root);
+
+        // No such ghost (the list the UI held is stale).
+        let e = h
+            .relink_ghost(&root, gone_uid.wrapping_add(777), &root.join("keep.wav"))
+            .expect_err("unknown ghost");
+        assert!(matches!(e, RelinkFailure::UnknownGhost(_)), "got {e:?}");
+
+        // A file outside the source root.
+        let outside = tempfile::Builder::new()
+            .prefix("relink_outside")
+            .tempdir()
+            .unwrap();
+        std::fs::write(outside.path().join("x.wav"), wav(48_000, 50_000)).unwrap();
+        let e = h
+            .relink_ghost(&root, gone_uid, &outside.path().join("x.wav"))
+            .expect_err("outside the root");
+        assert!(matches!(e, RelinkFailure::OutsideRoot(_)), "got {e:?}");
+
+        // A path under the root that is not (and never was) a live track.
+        let e = h
+            .relink_ghost(&root, gone_uid, &root.join("nope.wav"))
+            .expect_err("no live track there");
+        assert!(matches!(e, RelinkFailure::UnknownPath(_)), "got {e:?}");
+
+        // None of the above touched the ghost.
+        assert!(
+            h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "a refused relink leaves the ghost listed"
+        );
+    }
+
+    #[test]
+    fn purge_ghosts_forgets_only_the_selected_ghosts() {
+        let dir = tempfile::Builder::new()
+            .prefix("purge_sel")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("g1.wav"), wav(44_100, 90_000)).unwrap();
+        std::fs::write(root.join("g2.wav"), wav(32_000, 70_000)).unwrap();
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let g1 = h
+            .persistent_ref_of_path(&root.join("g1.wav"))
+            .expect("g1 uid")
+            .uid;
+        let g2 = h
+            .persistent_ref_of_path(&root.join("g2.wav"))
+            .expect("g2 uid")
+            .uid;
+        std::fs::remove_file(root.join("g1.wav")).unwrap();
+        std::fs::remove_file(root.join("g2.wav")).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap(); // both ghost
+        assert_eq!(h.ghosts().len(), 2, "both deleted tracks are ghosts");
+
+        let purged = h.purge_ghosts(&root, &[g1]).expect("purge persists");
+        assert_eq!(purged, 1, "exactly the selected ghost is forgotten");
+        let remaining: Vec<u32> = h.ghosts().iter().map(|g| g.uid).collect();
+        assert_eq!(remaining, vec![g2], "only the unselected ghost remains");
+    }
+
+    #[test]
+    fn purge_ghosts_rolls_back_and_reports_when_the_identity_is_not_saved() {
+        let dir = tempfile::Builder::new()
+            .prefix("purge_notsaved")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let fail = Arc::new(AtomicBool::new(false));
+        let h = PlayerHandle::offline().with_persister(Arc::new(TogglePersister {
+            fail: Arc::clone(&fail),
+        }));
+        // Setup (persister succeeds): one track, deleted, so it ghosts.
+        std::fs::write(root.join("keep.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("gone.wav"), wav(44_100, 90_000)).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let gone_uid = h
+            .persistent_ref_of_path(&root.join("gone.wav"))
+            .expect("gone uid")
+            .uid;
+        std::fs::remove_file(root.join("gone.wav")).unwrap();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        assert_eq!(h.ghosts().len(), 1, "the deleted track is a ghost");
+
+        // Now the identity write fails: the purge must roll back and report it.
+        fail.store(true, Ordering::SeqCst);
+        let err = h
+            .purge_ghosts(&root, &[gone_uid])
+            .expect_err("a failed persist is reported, not applied");
+        assert!(
+            matches!(err, RelinkFailure::NotSaved(_)),
+            "a purge persist failure maps to NotSaved, got {err:?}"
+        );
+        assert!(
+            h.ghosts().iter().any(|g| g.uid == gone_uid),
+            "the ghost is restored (cache rolled back) after a failed save, not silently forgotten"
+        );
+    }
+
+    #[test]
+    fn relink_failure_maps_core_relink_errors() {
+        // The exact conversion `relink_ghost` performs via `?`. `UidInUse` cannot be
+        // produced through the public scan/relink flow (relink consumes the ghost and
+        // uids stay unique; core's own test crafts the private identity directly), so
+        // its wiring is verified here on the conversion the host relies on.
+        let p = PathBuf::from("/music/x.flac");
+        assert_eq!(
+            RelinkFailure::from(RelinkError::UnknownGhost(7)),
+            RelinkFailure::UnknownGhost(7)
+        );
+        assert_eq!(
+            RelinkFailure::from(RelinkError::UnknownPath(p.clone())),
+            RelinkFailure::UnknownPath(p.clone())
+        );
+        assert_eq!(
+            RelinkFailure::from(RelinkError::UidInUse(p.clone())),
+            RelinkFailure::UidInUse(p)
+        );
+    }
+
+    /// READ-ONLY end-to-end check against a real on-disk library. `#[ignore]`d; run
+    /// manually with (default root `E:\audio-library`, override via the env var):
+    ///
+    /// ```text
+    /// SOUL_PLAYER_FOLDER=E:/audio-library \
+    ///   CARGO_TARGET_DIR=E:/cargo-target/ng-phase0b CARGO_BUILD_JOBS=4 \
+    ///   cargo test --manifest-path crates/soul-player-host/Cargo.toml \
+    ///     real_library_v9_cold_then_warm -- --ignored --nocapture
+    /// ```
+    ///
+    /// Drives the real backend scan + bake path the host runs internally (the
+    /// persist-identity-before-publish sequence), using the backend `Library` for the
+    /// aggregate (so the stack's catalog, not just a raw outcome, is exercised) and the
+    /// core scan directly for the warm `files_opened` stat the `PlayerHandle` boundary
+    /// does not surface. It asserts:
+    ///  - the library comes up (2047 tracks, 52 albums),
+    ///  - a warm rescan opens **0** files and reissues no uid (identical `Identity`),
+    ///  - the identity encodes to bytes that live in the (temp) config dir, not the library,
+    ///  - and the library is **byte-for-byte unchanged** (no path / size / mtime change,
+    ///    and no `.soulidx/` lock or journal appears, since nothing is recorded).
+    ///
+    /// It never writes under the library root. Cold / warm timing is printed, not gated.
+    #[test]
+    #[ignore]
+    fn real_library_v9_cold_then_warm() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Instant, SystemTime};
+
+        let lib_dir = std::env::var_os("SOUL_PLAYER_FOLDER")
+            .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+        if !lib_dir.is_dir() {
+            eprintln!(
+                "SKIP real_library_v9_cold_then_warm: {} is absent \
+                 (set SOUL_PLAYER_FOLDER to a real library to run it)",
+                lib_dir.display()
+            );
+            return;
+        }
+
+        // A recursive snapshot of the library tree: path -> (len, mtime). Deterministic
+        // (BTreeMap), so `before == after` is a byte-for-byte unchanged assertion.
+        fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
+            let mut out = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(md) = e.metadata() else { continue };
+                    if md.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.insert(p, (md.len(), md.modified().ok()));
+                    }
+                }
+            }
+            out
+        }
+
+        let before = snapshot(&lib_dir);
+        assert!(!before.is_empty(), "the library snapshot is non-empty");
+        let soulidx_before = lib_dir.join(soul_audio_import::INDEX_DIR).exists();
+
+        // A temp config dir stands in for the app's config dir: the identity bytes are
+        // written here, never under the library.
+        let cfg = tempfile::Builder::new()
+            .prefix("real_lib_cfg")
+            .tempdir()
+            .unwrap();
+
+        let roots = vec![lib_dir.clone()];
+        let no_loudness: HashMap<u64, TrackLoudness> = HashMap::new();
+        let target = AtomicUsize::new(4);
+        let mut noprog = |_p: ScanProgress| {};
+
+        // --- COLD scan + bake through the backend Library (the host's scan engine) ---
+        let t = Instant::now();
+        let cold = Library::scan_many_incremental(
+            &roots,
+            &[ScanCache::default()],
+            4,
+            &target,
+            &mut noprog,
+            &no_loudness,
+        )
+        .expect("cold scan+bake of the real library");
+        let cold_elapsed = t.elapsed();
+
+        let tracks = cold.library.len();
+        let albums: BTreeSet<(u64, u32)> = cold
+            .library
+            .views_by(BrowseAxis::Album)
+            .iter()
+            .filter_map(|v| v.album_ref.as_ref().map(|a| (a.source_uid, a.album_uid)))
+            .collect();
+        let album_count = albums.len();
+        let album_cover_candidates = cold.roots[0]
+            .covers
+            .iter()
+            .filter(|c| !c.is_empty())
+            .count();
+        eprintln!(
+            "cold: {tracks} tracks, {album_count} albums, {album_cover_candidates} albums with a \
+             cover/side candidate, in {cold_elapsed:?}"
+        );
+        assert_eq!(tracks, 2047, "expected real-library track count");
+        assert_eq!(album_count, 52, "expected real-library album count");
+        assert_eq!(
+            album_cover_candidates, 52,
+            "every album has a cover/side candidate attributed from the scan"
+        );
+
+        // Every track resolves to a durable ref (the stable uid namespace).
+        let cold_refs: BTreeSet<(u64, u32)> = cold
+            .library
+            .all_track_ids()
+            .into_iter()
+            .filter_map(|id| {
+                cold.library
+                    .persistent_ref(id)
+                    .map(|r| (r.source_uid, r.uid))
+            })
+            .collect();
+        assert_eq!(
+            cold_refs.len(),
+            tracks,
+            "every track has a persistent (source_uid, uid) ref"
+        );
+
+        // persist-identity-before-publish: the identity is encoded and written to the
+        // CONFIG dir (what `ScanStatePersister::persist_identity` does), never under the
+        // library. Record its size.
+        let cold_identity = cold.roots[0].cache.identity().clone();
+        let identity_bytes = cold_identity.encode();
+        let id_path = cfg.path().join("root-0.identity");
+        std::fs::write(&id_path, &identity_bytes).unwrap();
+        let identity_size = std::fs::metadata(&id_path).unwrap().len();
+        eprintln!(
+            "identity: {identity_size} bytes at {} (source_uid {:#018x})",
+            id_path.display(),
+            cold_identity.source_uid()
+        );
+        assert!(identity_size > 0, "the identity encodes to non-empty bytes");
+        assert!(
+            std::fs::read(&id_path).unwrap() == identity_bytes,
+            "the identity round-trips from the config dir"
+        );
+
+        // --- WARM rescan (the warm cache as prior; nothing changed on disk) ---
+        let warm_prior = cold.caches[0].clone();
+        let t = Instant::now();
+        let warm = soul_audio_import::scan_incremental_throttled(
+            &lib_dir,
+            &warm_prior,
+            4,
+            &target,
+            &mut noprog,
+        )
+        .expect("warm rescan of the real library");
+        let warm_elapsed = t.elapsed();
+        eprintln!(
+            "warm: files_opened={}, side_headers_read={}, dirs_listed={}, \
+             added={}, changed={}, removed={} in {warm_elapsed:?}",
+            warm.stats.files_opened,
+            warm.stats.side_headers_read,
+            warm.stats.dirs_listed,
+            warm.added.len(),
+            warm.changed.len(),
+            warm.removed.len(),
+        );
+        assert_eq!(
+            warm.stats.files_opened, 0,
+            "a warm rescan of an unchanged library opens no files"
+        );
+        assert!(
+            warm.added.is_empty() && warm.changed.is_empty() && warm.removed.is_empty(),
+            "a warm rescan reconciles nothing (no added/changed/removed)"
+        );
+        assert!(
+            warm.ghosts.is_empty() && warm.moves.is_empty() && warm.relinked.is_empty(),
+            "a warm rescan ghosts/moves/relinks nothing"
+        );
+        // The warm scan reissues no uid: its identity equals the cold one (order-
+        // independent `PartialEq`, stronger than a raw byte compare).
+        assert_eq!(
+            cold_identity,
+            *warm.cache.identity(),
+            "the warm rescan reuses the exact uid namespace (no reissue)"
+        );
+        assert!(
+            warm.journal_mark.is_empty(),
+            "no journal was read, so nothing would be truncated (an empty mark)"
+        );
+
+        // --- The library is byte-for-byte unchanged, and no scan-state leaked into it ---
+        let after = snapshot(&lib_dir);
+        let created_or_changed: Vec<&PathBuf> = after
+            .iter()
+            .filter(|(p, m)| before.get(*p) != Some(*m))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(
+            created_or_changed.is_empty(),
+            "paths were created or modified under the read-only library: {created_or_changed:?}"
+        );
+        let removed: Vec<&PathBuf> = before.keys().filter(|p| !after.contains_key(*p)).collect();
+        assert!(
+            removed.is_empty(),
+            "paths disappeared from the read-only library: {removed:?}"
+        );
+        assert_eq!(before, after, "the library is byte-for-byte unchanged");
+        // No `.soulidx/` lock or journal appeared (identity/scan state is the app's, in
+        // the config dir): either it was already there, or (the normal case) it is absent.
+        let soulidx_after = lib_dir.join(soul_audio_import::INDEX_DIR).exists();
+        assert_eq!(
+            soulidx_before, soulidx_after,
+            "a .soulidx scan-state artifact must not appear under the library (none is recorded)"
+        );
+        assert!(
+            !soulidx_after,
+            "the read-only library has no .soulidx directory (scan state lives in the config dir)"
+        );
+
+        eprintln!(
+            "PASS real_library_v9_cold_then_warm: {tracks} tracks / {album_count} albums; \
+             warm files_opened=0; identity {identity_size} B in the config dir; library unchanged. \
+             cold {cold_elapsed:?}, warm {warm_elapsed:?}"
         );
     }
 }

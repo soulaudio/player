@@ -119,15 +119,37 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Run `cargo <args>` inside workspace `ws`. We invoke the `cargo` PATH shim
-/// (not env!("CARGO"), which pins one toolchain) with the workspace dir as CWD,
-/// so rustup picks that workspace's pinned toolchain: `app/` is nightly, root
-/// and host are stable.
+/// The rustup proxy ("shim"): the one cargo that honours each workspace's
+/// rust-toolchain.toml. When cargo runs this xtask it prepends the active
+/// toolchain's bin to PATH and exports CARGO/RUSTC/RUSTUP_TOOLCHAIN, so a bare
+/// `cargo` would be the concrete root toolchain (1.93.1) and ignore `app/`'s
+/// nightly pin. We invoke the shim with those vars cleared instead.
+fn cargo_shim() -> PathBuf {
+    let base = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")))
+        .unwrap_or_default();
+    let exe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    let shim = base.join("bin").join(exe);
+    if shim.is_file() {
+        shim
+    } else {
+        PathBuf::from("cargo")
+    }
+}
+
+/// Run `cargo <args>` inside workspace `ws` on that workspace's own toolchain
+/// (`app/` is nightly; the rest inherit the root's stable pin by ancestry).
 fn cargo_in(ws: &Ws, args: &[&str]) -> Result<(), String> {
     let dir = repo_root().join(ws.dir);
     println!("+ ({}) cargo {}", ws.name, args.join(" "));
-    let status = Command::new("cargo")
+    let status = Command::new(cargo_shim())
         .current_dir(&dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .env_remove("RUSTDOC")
+        .env_remove("CARGO")
         .args(args)
         .status()
         .map_err(|e| format!("spawning cargo in {}: {e}", ws.name))?;
@@ -189,9 +211,9 @@ fn git(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// app/rune clippy compiles the whole nightly GPU stack. Whether the local gate
-/// runs it (vs leaving it to CI) is decided by the warm-incremental measurement
-/// in plan task B9. Default on; flip to `false` if the measurement is too slow.
+/// app/rune clippy compiles the whole nightly GPU stack. Measured warm-
+/// incremental cost is ~13s (well under the ~20s cutoff), so the local pre-push
+/// gate runs it when `app/` changes; flip to `false` if that regresses.
 const LOCAL_APP_CLIPPY: bool = true;
 
 fn clippy_locally(ws: &Ws) -> bool {

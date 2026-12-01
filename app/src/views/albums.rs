@@ -961,6 +961,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perf::r#gen::{atv, synth_library};
 
     fn ktv(id: u32, album: &str, key: u32, disc: u16, track: u16) -> TrackView {
         TrackView {
@@ -1100,24 +1101,6 @@ mod tests {
         rt.frame(0.0);
     }
 
-    fn atv(id: u32, artist: &str, album: &str) -> TrackView {
-        TrackView {
-            id,
-            title: Some(format!("T{id}")),
-            artist: Some(artist.into()),
-            album: Some(album.into()),
-            genre: Some("Rock".into()),
-            duration_secs: 1.0,
-            remote_source: None,
-            original_date: 0,
-            release_date: 0,
-            loudness: None,
-            format: None,
-            album_key: crate::views::albums::test_album_key(Some(album)),
-            ..Default::default()
-        }
-    }
-
     /// The Albums page's per-frame filter and genre-chip scan are memoized on the
     /// State: repeated calls at unchanged inputs return the SAME `Rc` (a cache hit,
     /// not a recompute), and a changed input busts the cache.
@@ -1183,22 +1166,6 @@ mod tests {
         let a3 = s.visible_artists("can");
         assert!(!Rc::ptr_eq(&a1, &a3), "a changed query recomputes artists");
         assert_eq!(a3.len(), 1, "the query narrows to the matching artist");
-    }
-
-    /// A realistic library of `n` tracks: ~12 tracks per album, ~8 albums per
-    /// artist, so grouping produces a believable album/artist fan-out.
-    fn synth_library(n: u32) -> Vec<TrackView> {
-        (0..n)
-            .map(|i| {
-                let album_idx = i / 12;
-                let artist_idx = album_idx / 8;
-                atv(
-                    i,
-                    &format!("Artist {artist_idx}"),
-                    &format!("Album {album_idx}"),
-                )
-            })
-            .collect()
     }
 
     /// Benchmark: how long per-render grouping + filtering takes as the library

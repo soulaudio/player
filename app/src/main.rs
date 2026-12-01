@@ -62,6 +62,8 @@ mod missing;
 mod notify;
 mod open_files;
 mod organize_job;
+#[cfg(test)]
+mod perf;
 mod playlists;
 mod plural;
 mod report;
@@ -8353,34 +8355,9 @@ mod tests {
     use super::*;
     // The profile model types are only used by the profile tests (production code
     // reaches them through `soul_player_host::` full paths).
+    use crate::perf::r#gen::synth_tracks;
     use crate::views::sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, STRIP_WIDTH};
     use soul_player_host::{DspChain, Profile, ProfileSet};
-
-    /// `n` synthetic tracks with a realistic fan-out (~12 tracks/album, ~8 albums/
-    /// artist, 10 genres), the library shape the scale profiling and guard tests build on.
-    fn synth_tracks(n: u32) -> Vec<TrackView> {
-        (0..n)
-            .map(|i| {
-                let album = i / 12;
-                let artist = album / 8;
-                TrackView {
-                    id: i,
-                    title: Some(format!("Track {i}")),
-                    artist: Some(std::sync::Arc::from(format!("Artist {artist}"))),
-                    album: Some(std::sync::Arc::from(format!("Album {album}"))),
-                    genre: Some(std::sync::Arc::from(format!("Genre {}", artist % 10))),
-                    duration_secs: 180.0,
-                    remote_source: None,
-                    original_date: 0,
-                    release_date: 0,
-                    loudness: None,
-                    format: None,
-                    album_key: album,
-                    ..Default::default()
-                }
-            })
-            .collect()
-    }
 
     /// Regression guard (CI-run, NOT `#[ignore]`'d) for the `virtual_rows_version` fix:
     /// a COMMITTING frame on the tracks list, the view re-running, which a playback tick

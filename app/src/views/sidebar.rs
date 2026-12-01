@@ -296,7 +296,15 @@ pub fn sidebar(
             }
             nav
         })
-        .child(queue_section(s, p, scale))
+        .child(if s.route == Route::NowPlaying {
+            // The Now Playing page shows the full queue in the main pane, so the
+            // rail would be a redundant second copy (and a second queue_section
+            // rendering in the same frame as the page's). Hold its space with a
+            // grow spacer so the player panel stays pinned at the bottom.
+            el().key("queue").grow(1.0)
+        } else {
+            queue_section(s, p, scale)
+        })
         .child(player_panel(s, p, cx, scale))
         .child(settings_footer(s, p, mode))
 }

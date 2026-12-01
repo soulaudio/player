@@ -121,6 +121,70 @@ fn shrinking_the_window_reflows_the_album_grid_and_keeps_the_controls_in_view() 
     );
 }
 
+/// The Now Playing page lays the big cover and the live queue side by side on a
+/// wide pane and stacks them (cover above the queue) on a narrow one, the
+/// responsive two-column layout the feature is built around. Both windows stay
+/// at/above the 640pt app mobile threshold so the sidebar stays put; the page's
+/// own pane width (not the window's) decides the split, so the narrow window still
+/// folds it. Rects are `[x, y, w, h]`.
+#[test]
+fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+
+    let present = |window_w: f32| -> ([f32; 4], [f32; 4]) {
+        let mut s = State::new(PlayerHandle::offline());
+        s.sidebar_width = 240.0; // deterministic pane width (window - 240)
+        s.sidebar_collapsed = false;
+        seed_demo_library(&mut s);
+        scene_now_playing(&mut s); // seeds now-playing + queue, route = NowPlaying
+        let mut rt = Runtime::new(s, view, (window_w, 900.0), env);
+        rt.frame(0.0); // first frame measures the page pane width
+        rt.frame(0.0); // second frame picks desktop/mobile from that width
+        let (hero, hop) = rt.presented("np-hero").expect("the cover hero renders");
+        let (queue, qop) = rt.presented("np-queue").expect("the queue panel renders");
+        assert!(
+            hop > 0.01 && qop > 0.01,
+            "both the cover hero and the queue panel are visible"
+        );
+        (hero, queue)
+    };
+
+    // Wide window (1600pt -> ~1360pt pane, well above 640): the cover column sits
+    // to the LEFT of the queue, at its desktop width.
+    let (hero, queue) = present(1600.0);
+    assert!(
+        hero[0] + hero[2] <= queue[0] + 1.0,
+        "wide: the cover hero (ends at {}) must sit left of the queue (starts at {})",
+        hero[0] + hero[2],
+        queue[0]
+    );
+    assert!(
+        (hero[2] - 460.0).abs() < 2.0,
+        "wide: the cover hero should be its desktop width (460pt), got {}",
+        hero[2]
+    );
+
+    // Narrow window (760pt -> ~520pt pane, below 640 but the window is still above
+    // the app mobile threshold so the sidebar stays): the cover stacks ABOVE the
+    // queue, at its mobile width.
+    let (hero, queue) = present(760.0);
+    assert!(
+        hero[1] + hero[3] <= queue[1] + 1.0,
+        "narrow: the cover hero (bottom at {}) must stack above the queue (top at {})",
+        hero[1] + hero[3],
+        queue[1]
+    );
+    assert!(
+        (hero[2] - 300.0).abs() < 2.0,
+        "narrow: the cover hero should be its mobile width (300pt), got {}",
+        hero[2]
+    );
+}
+
 /// Repro for "the artists grid is glitchy and constantly moving". The same missing
 /// `min_w(0)` lets the grid's own width feed back into the width it is measured at,
 /// so the layout never converges and the cards jitter frame to frame. At a FIXED
@@ -17970,6 +18034,7 @@ fn a11y_base() -> State {
 #[allow(clippy::type_complexity)]
 const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("home", scene_home),
+    ("now-playing", scene_now_playing),
     ("albums", scene_albums),
     ("album-detail", scene_album_detail),
     ("cover-viewer", scene_cover_viewer),

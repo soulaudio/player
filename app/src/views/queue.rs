@@ -541,6 +541,10 @@ fn empty_state(p: &Palette) -> El {
 /// The sidebar queue: the manual "Next in queue" band over the "Next from
 /// <context>" band, both projected from the player, in a scroll viewport between
 /// the nav and the now-playing panel. Empty when nothing is queued or upcoming.
+/// Rendered in exactly one place at a time: the sidebar rail on every route
+/// except Now Playing, and the Now Playing page on that route (the sidebar hides
+/// its rail there). Keeping it single-instance avoids colliding row `memo` ids in
+/// rune's global memo registry.
 pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     if s.up_next.is_empty() && s.context_ids.is_empty() {
         return col()

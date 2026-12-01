@@ -1311,7 +1311,7 @@ mod tests {
     fn albums_shows_a_skeleton_until_the_off_thread_grouping_lands() {
         use rune::{Env, Runtime};
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
+            let p = crate::current_palette(s, cx.system_dark());
             albums_page(s, &p, cx, cx.env().scale)
         }
         let real_cards = |rt: &mut Runtime<State>| {
@@ -1378,8 +1378,8 @@ mod tests {
     fn album_detail_shows_a_page_skeleton_until_the_off_thread_grouping_lands() {
         use rune::{Env, Runtime};
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
-            let p = crate::theme::palette(crate::is_dark(s.theme_pref, cx.system_dark()));
-            album_detail(s, &p, cx.env().scale)
+            let p = crate::current_palette(s, cx.system_dark());
+            album_detail(s, &p, cx, cx.env().scale)
         }
         let has = |rt: &Runtime<State>, key: &str| {
             rt.elements().iter().any(|e| e.key.as_deref() == Some(key))

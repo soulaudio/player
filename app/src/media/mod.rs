@@ -664,22 +664,6 @@ impl MediaCache {
         lock_art(&self.art_present).insert(id, present);
     }
 
-    /// Test-only: the content-addressed id of a cached custom-cover texture (whichever tier /
-    /// size is cached), or `None`. Lets a call-site test assert `forget_path` ran, by checking a
-    /// re-decode of a replaced file yields a DIFFERENT id (ids are content-addressed).
-    #[cfg(test)]
-    pub(crate) fn cached_path_id(&self, path: &Path) -> Option<rune::ImageId> {
-        let key = MediaKey::CustomCover(path.to_path_buf());
-        for tier in [Tier::Full, Tier::Thumb] {
-            for &bucket in &BUCKETS {
-                if let Some(img) = self.mem.borrow_mut().get(&(key.clone(), tier, bucket)) {
-                    return Some(img.id());
-                }
-            }
-        }
-        None
-    }
-
     /// Test-only: point the disk cache at a tempdir (production wires the app cache dir).
     #[cfg(test)]
     pub(crate) fn set_disk_root_for_test(&mut self, root: std::path::PathBuf) {

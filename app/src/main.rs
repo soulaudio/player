@@ -208,6 +208,21 @@ pub(crate) fn close_scans_viewer(s: &mut State) {
     s.scans_viewer = None;
 }
 
+/// Open the full-screen cover viewer showing `art` (a press on a real album/artist/playlist
+/// cover, the pencil opens the editor instead). Ignores non-image art (generated/icon tiles,
+/// e.g. the genre hero) so only actual covers go full-screen.
+pub(crate) fn open_cover_viewer(s: &mut State, art: views::detail_page::HeroArt) {
+    use views::detail_page::HeroArt;
+    if matches!(art, HeroArt::Cover { .. } | HeroArt::Image { .. }) {
+        s.cover_viewer = Some(art);
+    }
+}
+
+/// Close the full-screen cover viewer.
+pub(crate) fn close_cover_viewer(s: &mut State) {
+    s.cover_viewer = None;
+}
+
 /// Warm the full-size textures around the viewer's current page: the shown scan and its two
 /// immediate neighbours, so Previous/Next (and the keyboard, Task 6) land on a decoded image
 /// without a wait. A no-op when the viewer is closed or the album has no scan model. The
@@ -1161,6 +1176,10 @@ struct State {
     /// reads it until the Task 5 overlay composites from it.
     #[allow(dead_code)] // read by the Task 5 fullscreen viewer overlay
     scans_viewer: Option<ScansViewer>,
+    /// The hero cover shown FULL-SCREEN (`views::cover_viewer`), set by a press on a real
+    /// album/artist/playlist cover; `None` = closed. Holds the same `HeroArt` the hero
+    /// drew, re-rendered large over a dim backdrop.
+    cover_viewer: Option<views::detail_page::HeroArt>,
     /// The content pane's laid-out device-independent width, cached each frame from
     /// `cx.layout_size("content")` so render-only sections off the `cx` path (the album
     /// Scans grid, via [`State::content_pane_w`]) can size their responsive flow without
@@ -1454,6 +1473,7 @@ impl State {
             notify_last_id: None,
             media: media::MediaCache::new(),
             scans_viewer: None,
+            cover_viewer: None,
             // A sane desktop default until the first layout measures the real pane.
             content_pane_w_px: std::cell::Cell::new(900.0),
             update: updater::UpdateUi::load(),
@@ -5246,6 +5266,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
     overlays.extend(views::scans::overlay(s, &p, scale));
+    overlays.extend(views::cover_viewer::overlay(s, &p, cx));
     overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
     overlays.extend(views::playlists::new_playlist_overlay(s, &p));
@@ -6964,6 +6985,18 @@ fn scene_album_detail(s: &mut State) {
     s.now_playing_id = s.library.first().map(|t| t.id);
     s.playing = true;
 }
+/// The full-screen cover viewer open over an album, so `--snap` captures the lightbox and
+/// the a11y sweep checks it (its backdrop + image panel).
+fn scene_cover_viewer(s: &mut State) {
+    scene_album_detail(s);
+    s.cover_viewer = s
+        .library
+        .first()
+        .map(|t| views::detail_page::HeroArt::Cover {
+            id: t.id,
+            circular: false,
+        });
+}
 /// Headless `--scene` helper: schedule one album scan's texture through the media cache and block
 /// (pumping the decode pool via `settle`) until it lands, so `--snap` captures real pixels instead
 /// of the decoding placeholder. A scene runs in `into_parts` BEFORE `runtime_for` calls
@@ -7615,6 +7648,7 @@ fn main() -> anyhow::Result<()> {
             ("albums", scene_albums),
             ("albums-mixed", scene_albums_mixed),
             ("album-detail", scene_album_detail),
+            ("cover-viewer", scene_cover_viewer),
             ("album-scans", scene_album_scans),
             ("album-scans-viewer", scene_album_scans_viewer),
             ("album-scans-viewer-next", scene_album_scans_viewer_next),
@@ -8416,6 +8450,7 @@ mod tests {
                 s.route = Route::Playlists;
             }),
             ("album-detail", scene_album_detail),
+            ("cover-viewer", scene_cover_viewer),
             ("artist-detail", scene_artist_detail),
             ("genre-detail", scene_demo_genre),
             ("playlist-detail", scene_playlist_detail),
@@ -10400,38 +10435,19 @@ mod tests {
         }
     }
 
-    /// Write a tiny but real PNG (just the 8-byte file signature; it never needs
-    /// to decode, only to exist as a `.png` file under the custom-cover size
-    /// cap) to a fresh temp dir, unique per call so parallel tests in this
-    /// binary never collide. Mirrors `playlist_detail.rs`'s own `write_temp_png`
-    /// test helper, redone here since that one is private to its own module.
-    fn write_temp_cover_png() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-        let dir = std::env::temp_dir().join(format!(
-            "soul_rune_playlist_cover_e2e_{}_{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("source.png");
-        std::fs::write(&path, PNG_SIGNATURE).unwrap();
-        path
-    }
-
     /// Capstone end-to-end for the custom-cover feature, driven through the
     /// real `Runtime`: create a playlist over two of the testdata library's
-    /// tracks and open it, press **Set cover** and answer the scripted
-    /// open-file dialog with a real temp PNG (the `playlist-set-cover` →
-    /// `tx.open_file` → `PlaylistStore::set_custom_cover` handoff
-    /// `playlist_detail.rs`'s own scripted-dialog test already covers in
-    /// isolation), then assert the detail hero renders the custom image
-    /// (`playlist-hero-image`) AND, back on the Playlists list, the row's own
-    /// thumbnail does too (`playlist-cover-{id}-custom`,
-    /// `views::playlists::playlist_cover_el`'s `Custom` branch) AND the cover
-    /// file persisted on disk. Then press **Remove cover** and assert
-    /// everything reverts: the hero image is gone, `custom_cover_path` is
-    /// `None` again, and the file itself is deleted.
+    /// tracks and open it, open the hover pencil's manage dialogue, pick a real
+    /// PNG and confirm the crop step (the shared album `playlist-edit-artwork` →
+    /// `artwork-edit-change` → `artwork-crop-confirm` →
+    /// `PlaylistStore::set_custom_cover` flow), then assert the detail hero
+    /// renders the custom image (`playlist-hero-image`) AND, back on the
+    /// Playlists list, the row's own thumbnail does too
+    /// (`playlist-cover-{id}-custom`, `views::playlists::playlist_cover_el`'s
+    /// `Custom` branch) AND the cover file persisted on disk. Then remove it
+    /// through the manage dialogue's delete action and assert everything
+    /// reverts: the hero image is gone, `custom_cover_path` is `None` again,
+    /// and the file itself is deleted.
     #[test]
     fn e2e_set_then_remove_a_custom_playlist_cover() {
         let _g = config::use_test_config_dir();
@@ -10483,15 +10499,24 @@ mod tests {
             "no custom cover yet, so the hero falls back to its default"
         );
 
-        // Set cover: press the button, answer the scripted open-file dialog
-        // with a real temp PNG, mirroring `playlist_detail.rs`'s own
-        // scripted-dialog test and the EQ import/export e2e tests above.
-        click_key(&mut rt, "playlist-set-cover");
+        // Set cover: open the manage dialogue through the hover pencil, pick a
+        // real PNG, then confirm the crop step. Playlists now share the album's
+        // pencil -> manage -> Change -> crop -> confirm flow; the pick -> crop
+        // handoff is covered in isolation by the album crop e2e above.
+        click_key(&mut rt, "playlist-edit-artwork");
         rt.frame(0.0);
-        let (kind, _opts) = rt.file_dialog().expect("Set cover opens a file dialog");
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, "artwork-edit-change");
+        rt.frame(0.0);
+        let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
         assert_eq!(kind, FileDialogKind::Open);
-        let picked = write_temp_cover_png();
-        rt.resolve_file_dialog(Some(picked)).unwrap();
+        rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+        rt.frame(0.0);
+        // The crop modal is a fresh mid-session insert: settle before confirming.
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, "artwork-crop-confirm");
         rt.frame(0.0);
 
         assert!(
@@ -10500,7 +10525,7 @@ mod tests {
         );
         let cover_path = playlists::PlaylistStore::load()
             .custom_cover_path(pid)
-            .expect("the picked image persisted as the playlist's custom cover");
+            .expect("the confirmed crop persisted as the playlist's custom cover");
         assert!(cover_path.exists(), "the stored cover file exists on disk");
 
         // Back to the Playlists list: the row's own thumbnail picks up the
@@ -10516,12 +10541,18 @@ mod tests {
             "the Playlists list row's thumbnail also renders the custom cover"
         );
 
-        // Back into the detail page (a fresh mid-session insert again):
-        // settle before pressing Remove cover.
+        // Back into the detail page (a fresh mid-session insert again): settle,
+        // then remove the cover through the same manage dialogue. Its delete
+        // action appears only once a cover is set.
         click_key(&mut rt, &format!("playlist-card-{pid}"));
         rt.settle_all();
         rt.frame(0.0);
-        click_key(&mut rt, "playlist-remove-cover");
+        click_key(&mut rt, "playlist-edit-artwork");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, "artwork-edit-delete");
+        rt.frame(0.0);
 
         assert!(
             rt.find("playlist-hero-image").is_none(),
@@ -13179,17 +13210,25 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
 
-        // ---- 6. Custom cover: set, then remove ----
+        // ---- 6. Custom cover: set (pencil -> manage -> Change -> crop ->
+        // confirm, the shared album flow), then remove (manage -> delete) ----
         assert!(
             rt.find("playlist-hero-image").is_none(),
             "no custom cover yet"
         );
-        click_key(&mut rt, "playlist-set-cover");
+        click_key(&mut rt, "playlist-edit-artwork");
         rt.frame(0.0);
-        let (kind, _opts) = rt.file_dialog().expect("Set cover opens a file dialog");
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, "artwork-edit-change");
+        rt.frame(0.0);
+        let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
         assert_eq!(kind, FileDialogKind::Open);
-        let picked = write_temp_cover_png();
-        rt.resolve_file_dialog(Some(picked)).unwrap();
+        rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, "artwork-crop-confirm");
         rt.frame(0.0);
         assert!(
             rt.find("playlist-hero-image").is_some(),
@@ -13197,12 +13236,17 @@ mod tests {
         );
         let cover_path = playlists::PlaylistStore::load()
             .custom_cover_path(pid)
-            .expect("the picked image persisted as the playlist's custom cover");
+            .expect("the confirmed crop persisted as the playlist's custom cover");
         assert!(cover_path.exists(), "the stored cover file exists on disk");
 
         rt.settle_all();
         rt.frame(0.0);
-        click_key(&mut rt, "playlist-remove-cover");
+        click_key(&mut rt, "playlist-edit-artwork");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, "artwork-edit-delete");
+        rt.frame(0.0);
         assert!(
             rt.find("playlist-hero-image").is_none(),
             "the hero reverts to its default once the cover is removed"
@@ -25394,6 +25438,7 @@ mod tests {
         ("home", scene_home),
         ("albums", scene_albums),
         ("album-detail", scene_album_detail),
+        ("cover-viewer", scene_cover_viewer),
         ("artists", scene_artists),
         ("artist-detail", scene_artist_detail),
         ("genres", scene_genres),

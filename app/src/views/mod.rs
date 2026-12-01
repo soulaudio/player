@@ -5,6 +5,7 @@ pub mod add_to_playlist;
 pub mod albums;
 pub mod artists;
 pub mod artwork_crop;
+pub mod cover_viewer;
 pub mod detail_page;
 pub mod dialog;
 pub mod dropdown;

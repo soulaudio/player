@@ -571,27 +571,6 @@ playlists.unavailable:
   zh: '不可用'
   cs: 'Nedostupné'
   ja: '利用不可'
-playlists.setCover:
-  en: 'Set cover'
-  de: 'Cover festlegen'
-  es: 'Establecer portada'
-  zh: '设置封面'
-  cs: 'Nastavit obálku'
-  ja: 'カバーを設定'
-playlists.removeCover:
-  en: 'Remove cover'
-  de: 'Cover entfernen'
-  es: 'Quitar portada'
-  zh: '移除封面'
-  cs: 'Odstranit obálku'
-  ja: 'カバーを削除'
-playlists.setCoverDialog:
-  en: 'Choose a cover image'
-  de: 'Cover-Bild auswählen'
-  es: 'Elige una imagen de portada'
-  zh: '选择封面图片'
-  cs: 'Vybrat obrázek obálky'
-  ja: 'カバー画像を選択'
 artwork.edit:
   en: 'Edit Artwork'
   de: 'Cover bearbeiten'
@@ -634,6 +613,13 @@ artwork.cropHint:
   zh: '拖动以调整位置，缩放以取景'
   cs: 'Táhnutím posuňte, přiblížením zarámujte'
   ja: 'ドラッグで移動、ズームで調整'
+artwork.viewCover:
+  en: 'View cover'
+  de: 'Cover ansehen'
+  es: 'Ver portada'
+  zh: '查看封面'
+  cs: 'Zobrazit obálku'
+  ja: 'カバーを表示'
 artwork.setCover:
   en: 'Set as cover'
   de: 'Als Cover festlegen'

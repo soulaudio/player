@@ -11,8 +11,8 @@
 use std::borrow::Cow;
 
 use rune::{
-    Color, Cursor, Drag, El, FileDialogOptions, GrowthSpec, Icon, Phase, Picked, ScrollSpec, Tx,
-    col, el, icon, row, text, text_input,
+    Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, Picked, ScrollSpec, Tx, col, el, icon, row,
+    text, text_input,
 };
 #[cfg(test)]
 use soul_player_host::TrackLocator;
@@ -22,7 +22,9 @@ use crate::playlists::{Playlist, PlaylistEntry, PlaylistId};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::albums::fmt_total_dur;
-use crate::views::detail_page::{HeroArt, detail_hero, enqueue_all_button, play_all_pill};
+use crate::views::detail_page::{
+    ArtworkTarget, HeroArt, detail_hero, enqueue_all_button, play_all_pill,
+};
 use crate::views::icons;
 use crate::views::track_row::{RowWidth, TrackNumber, TrackRow, track_row};
 
@@ -158,97 +160,6 @@ fn icon_ctrl(
     )
 }
 
-/// Like [`icon_ctrl`], but routed through [`Tx`] rather than a plain
-/// `&mut State` closure: the one control here that needs it ("Set cover",
-/// which opens a file dialog). Always enabled; unlike `icon_ctrl`, there's no
-/// disabled case to represent.
-fn icon_ctrl_tx(
-    key: String,
-    glyph: &'static Icon,
-    label: String,
-    p: &Palette,
-    on: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .size(CTRL_BTN, CTRL_BTN)
-        .center()
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS))
-        .child(icon(glyph, CTRL_ICON).color(p.text_secondary))
-        .on_press_tx(move |st: &mut State, tx: &mut Tx| on(st, tx))
-}
-
-/// The "Set cover" control: opens an image-file dialog (jpg/jpeg/png/webp/gif)
-/// and, if the user picks one, applies it as playlist `id`'s custom cover via
-/// `PlaylistStore::set_custom_cover`. A set cover always wins over the
-/// cover-track/icon fallback (see `page`'s `art` match), so from here on the
-/// hero shows exactly what was picked.
-fn set_cover_control(p: &Palette, id: PlaylistId) -> El {
-    icon_ctrl_tx(
-        "playlist-set-cover".to_string(),
-        &icons::UPLOAD,
-        t!("playlists.setCover").to_string(),
-        p,
-        move |_s: &mut State, tx: &mut Tx| {
-            tx.open_file(
-                FileDialogOptions {
-                    title: t!("playlists.setCoverDialog").to_string(),
-                    ..Default::default()
-                }
-                .filter(
-                    "Images (*.jpg, *.jpeg, *.png, *.webp, *.gif)",
-                    &["jpg", "jpeg", "png", "webp", "gif"],
-                ),
-                move |s: &mut State, result, _tx| {
-                    if let Ok(Some(path)) = result {
-                        // A replaced cover overwrites `cover.<ext>` in place
-                        // when the extension is unchanged, so the media cache's
-                        // path-keyed memo (`media::MediaCache`) must be dropped
-                        // for both the old and new path, otherwise the hero and
-                        // the Playlists-list thumbnail keep showing the stale
-                        // decode until restart.
-                        let old = s.playlists.custom_cover_path(id);
-                        if s.playlists.set_custom_cover(id, &path) {
-                            if let Some(old) = old {
-                                s.media.forget_path(&old);
-                            }
-                            if let Some(new) = s.playlists.custom_cover_path(id) {
-                                s.media.forget_path(&new);
-                            }
-                        }
-                    }
-                },
-            );
-        },
-    )
-}
-
-/// The "Remove cover" control: clears playlist `id`'s custom cover, falling
-/// the hero back to its cover-track/icon default. Only rendered when a
-/// custom cover is actually set (see `hero_actions`); there is nothing to
-/// remove otherwise.
-fn remove_cover_control(p: &Palette, id: PlaylistId) -> El {
-    icon_ctrl(
-        "playlist-remove-cover".to_string(),
-        &icons::X,
-        t!("playlists.removeCover").to_string(),
-        true,
-        p,
-        move |st: &mut State| {
-            let old = st.playlists.custom_cover_path(id);
-            st.playlists.clear_custom_cover(id);
-            if let Some(old) = old {
-                st.media.forget_path(&old);
-            }
-        },
-    )
-}
-
 /// The hero's action row: Play All (omitted entirely when nothing in the
 /// playlist is playable, so a Play All click can never fire an empty
 /// `PlayContext`), then either the Rename/Delete icon pair (itself preceded
@@ -327,10 +238,8 @@ fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> E
                 cancel_playlist_delete,
             ));
     } else {
-        r = r.child(set_cover_control(p, id));
-        if s.playlists.custom_cover_path(id).is_some() {
-            r = r.child(remove_cover_control(p, id));
-        }
+        // The cover is set/changed/removed through the hover PENCIL on the hero art (the
+        // shared Edit-Artwork dialog, same as albums), not standalone controls here.
         r = r
             .child(el().w(1.0).h(16.0).radius(radius::FULL).fill(p.border))
             .child(icon_ctrl(
@@ -605,7 +514,8 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         meta,
         Some(&crate::views::icons::CLOCK),
         hero_actions(s, p, id, resolved.play_ids.clone()),
-        None, // playlists manage their cover via their own hero actions
+        // Edit the playlist cover through the SAME hover-pencil + crop dialog as albums.
+        Some(ArtworkTarget::Playlist(id)),
         vp.is_mobile(),
     );
 
@@ -688,7 +598,7 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
 mod tests {
     use std::path::PathBuf;
 
-    use rune::{Cx, Env, FileDialogKind, Ime, Key, KeyEvent, Mods, Runtime};
+    use rune::{Cx, Env, Ime, Key, KeyEvent, Mods, Runtime};
     use soul_player_host::{Command, PlayerHandle, TrackSnapshot, TrackView};
 
     use super::*;
@@ -854,26 +764,6 @@ mod tests {
         const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         let path = temp_source_dir().join("source.png");
         std::fs::write(&path, PNG_SIGNATURE).unwrap();
-        path
-    }
-
-    /// A real, decodable `w`x`h` RGB PNG with a per-call tint, written to a fresh
-    /// temp dir. Unlike [`write_temp_png`]'s signature stub, the media cache can
-    /// actually decode this, so a call-site test can observe that a replaced cover
-    /// re-decodes to a DIFFERENT content-addressed id. Different dimensions per call
-    /// also give the custom-cover file a different size, so the size+mtime disk stamp
-    /// differs and never serves a stale thumb.
-    fn write_real_cover_png(w: u32, h: u32, tint: u8) -> PathBuf {
-        let mut img = image::RgbImage::new(w, h);
-        for (x, y, px) in img.enumerate_pixels_mut() {
-            *px = image::Rgb([
-                (x as u8).wrapping_add(tint),
-                (y as u8).wrapping_add(tint),
-                tint,
-            ]);
-        }
-        let path = temp_source_dir().join("source.png");
-        img.save(&path).unwrap();
         path
     }
 
@@ -1392,145 +1282,5 @@ mod tests {
                 r.available_count()
             );
         }
-    }
-
-    /// End-to-end: pressing **Set cover** opens an open-file dialog; answering
-    /// it with a picked image applies it as the playlist's custom cover.
-    /// Exercises the real `playlist-set-cover` button → `tx.open_file` → the
-    /// runtime's scripted dialog → `PlaylistStore::set_custom_cover`, mirroring
-    /// `main.rs`'s `e2e_importing_an_autoeq_profile_through_the_button`.
-    #[test]
-    fn set_cover_through_the_scripted_file_dialog_applies_the_picked_image() {
-        let _g = config::use_test_config_dir();
-        let (mut rt, id) = runtime_playlist_over_library();
-        assert!(
-            rt.state.playlists.custom_cover_path(id).is_none(),
-            "no custom cover yet"
-        );
-
-        click(&mut rt, "playlist-set-cover");
-        rt.frame(0.0);
-        let (kind, _opts) = rt.file_dialog().expect("Set cover opens a file dialog");
-        assert_eq!(kind, FileDialogKind::Open);
-
-        let picked = write_temp_png();
-        rt.resolve_file_dialog(Some(picked)).unwrap();
-        rt.frame(0.0);
-
-        let cover = rt
-            .state
-            .playlists
-            .custom_cover_path(id)
-            .expect("the picked image applied as the custom cover");
-        assert!(cover.exists(), "the stored cover file exists on disk");
-    }
-
-    /// **Remove cover** is absent before any custom cover is set, appears once
-    /// one is, and pressing it clears the cover again (falling the hero back
-    /// to its cover-track/icon default).
-    #[test]
-    fn remove_cover_control_is_absent_then_present_then_clears_the_cover() {
-        let _g = config::use_test_config_dir();
-        let (mut rt, id) = runtime_playlist_over_library();
-        assert!(
-            rt.find("playlist-remove-cover").is_none(),
-            "no remove-cover control before any cover is set"
-        );
-
-        assert!(rt.state.playlists.set_custom_cover(id, &write_temp_png()));
-        rt.invalidate();
-        rt.frame(0.0);
-        assert!(
-            rt.find("playlist-remove-cover").is_some(),
-            "the control appears once a custom cover is set"
-        );
-        // A brand-new subtree (it just appeared), so it enter-animates from
-        // opacity 0; settle instantly so it's pickable (matches the
-        // settle_all pattern the delete-confirm test above uses).
-        rt.settle_all();
-        rt.frame(0.0);
-
-        click(&mut rt, "playlist-remove-cover");
-        assert!(
-            rt.state.playlists.custom_cover_path(id).is_none(),
-            "pressing it clears the cover"
-        );
-        assert!(
-            rt.find("playlist-remove-cover").is_none(),
-            "and the control disappears again"
-        );
-    }
-
-    /// Replacing a custom cover with a DIFFERENT image saved under the SAME
-    /// extension (`.png` -> `.png`) overwrites `cover.png` in place
-    /// (`PlaylistStore::set_custom_cover`), so the destination `PathBuf` is
-    /// identical before and after. `media::MediaCache` memoizes the decoded
-    /// texture by that path (keyed by path, not content), so the "Set cover"
-    /// callback must `forget_path` it; otherwise the hero (and the
-    /// Playlists-list thumbnail) would keep showing the first cover's decode
-    /// until restart.
-    ///
-    /// `rune::Image`'s id is content-addressed (`rune::ImageId`), so a real
-    /// decode of two DIFFERENT source images produces two DIFFERENT ids. If the
-    /// stale path were never forgotten, the second render would serve the memory
-    /// entry keyed by the unchanged path (the first id). The two fixtures differ
-    /// in dimensions, so the disk thumb stamp (size+mtime) differs too and never
-    /// serves a stale cached thumb.
-    #[test]
-    fn set_cover_control_forgets_the_stale_path_on_same_extension_replace() {
-        let _g = config::use_test_config_dir();
-        let (mut rt, id) = runtime_playlist_over_library();
-        // `Runtime::new` doesn't run `AppSpec::setup` (only the real app does),
-        // so wire the media cache here, mirroring `player::tests`.
-        rt.state.media.wire(std::sync::Arc::new(|| {}));
-
-        // First Set cover with a real, decodable PNG.
-        click(&mut rt, "playlist-set-cover");
-        rt.frame(0.0);
-        rt.file_dialog().expect("Set cover opens a file dialog");
-        rt.resolve_file_dialog(Some(write_real_cover_png(4, 4, 0x20)))
-            .unwrap();
-        // Render so the hero's `cover_from_path` schedules the decode on the
-        // pool, then settle it into the cache (headless: no app handle to pump).
-        rt.frame(0.0);
-        rt.state.media.settle();
-        let cover_path = rt.state.playlists.custom_cover_path(id).expect("cover set");
-        let first_id = rt
-            .state
-            .media
-            .cached_path_id(&cover_path)
-            .expect("rendering the hero after Set cover decodes the cover");
-
-        // Replace with a DIFFERENT image under the same extension: the store
-        // overwrites `cover.png` in place, so the destination path is
-        // unchanged (the bug's exact repro case).
-        click(&mut rt, "playlist-set-cover");
-        rt.frame(0.0);
-        rt.file_dialog()
-            .expect("Set cover opens a file dialog again");
-        rt.resolve_file_dialog(Some(write_real_cover_png(6, 6, 0x80)))
-            .unwrap();
-        rt.frame(0.0);
-        rt.state.media.settle();
-
-        let cover_path_after = rt
-            .state
-            .playlists
-            .custom_cover_path(id)
-            .expect("cover is still set after the replace");
-        assert_eq!(
-            cover_path, cover_path_after,
-            "a same-extension replace overwrites the identical destination path"
-        );
-        let second_id = rt
-            .state
-            .media
-            .cached_path_id(&cover_path)
-            .expect("rendering the hero after the replace re-decodes the cover");
-        assert_ne!(
-            first_id, second_id,
-            "the call site must forget the old path so the replaced file's different bytes \
-             produce a different content-addressed id, not the first cover's stale one"
-        );
     }
 }

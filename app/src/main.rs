@@ -209,6 +209,21 @@ pub(crate) fn close_scans_viewer(s: &mut State) {
     s.scans_viewer = None;
 }
 
+/// Open the full-screen cover viewer showing `art` (a press on a real album/artist/playlist
+/// cover, the pencil opens the editor instead). Ignores non-image art (generated/icon tiles,
+/// e.g. the genre hero) so only actual covers go full-screen.
+pub(crate) fn open_cover_viewer(s: &mut State, art: views::detail_page::HeroArt) {
+    use views::detail_page::HeroArt;
+    if matches!(art, HeroArt::Cover { .. } | HeroArt::Image { .. }) {
+        s.cover_viewer = Some(art);
+    }
+}
+
+/// Close the full-screen cover viewer.
+pub(crate) fn close_cover_viewer(s: &mut State) {
+    s.cover_viewer = None;
+}
+
 /// Warm the full-size textures around the viewer's current page: the shown scan and its two
 /// immediate neighbours, so Previous/Next (and the keyboard, Task 6) land on a decoded image
 /// without a wait. A no-op when the viewer is closed or the album has no scan model. The
@@ -363,6 +378,7 @@ pub(crate) fn navigate_to(
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
+    s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
 }
 
@@ -383,6 +399,7 @@ pub(crate) fn go_back(s: &mut State) {
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
+    s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
     if let Some(prev) = s.nav_history.pop() {
         s.route = prev.route;
@@ -676,16 +693,21 @@ struct State {
     /// reset on nav like `playlist_new_buf`; confirming a new playlist navigates
     /// away, which clears it.
     playlists_adding: bool,
-    /// Which playlist's inline rename field (on its detail page) is open, or
-    /// `None`. Mirrors `dsp_rename`; its buffer is `playlist_rename_buf`. Reset
-    /// (not committed) on cancel and whenever `navigate_to`/`go_back` leaves the
-    /// current location, so a stale buffer never resurfaces on the next visit
-    /// (the same page-scoped reset `playlist_new_buf` gets).
+    /// Which playlist's "Edit details" dialog (Spotify-style name, description,
+    /// and cover) is open, or `None`. Its name buffer is `playlist_rename_buf`
+    /// and its description buffer is `playlist_desc_buf`. Reset (not committed)
+    /// on cancel and whenever `navigate_to`/`go_back` leaves the current
+    /// location, so a stale buffer never resurfaces on the next visit (the same
+    /// page-scoped reset `playlist_new_buf` gets).
     playlist_renaming: Option<playlists::PlaylistId>,
-    /// The text buffer the inline playlist-rename editor draws. Seeded from the
-    /// playlist's current name when a rename opens; ignored while
+    /// The name buffer the "Edit details" dialog draws. Seeded from the
+    /// playlist's current name when the dialog opens; ignored while
     /// `playlist_renaming` is `None`.
     playlist_rename_buf: rune::TextEdit,
+    /// The description buffer the "Edit details" dialog draws. Seeded from the
+    /// playlist's current description when the dialog opens; ignored while
+    /// `playlist_renaming` is `None`.
+    playlist_desc_buf: rune::TextEdit,
     /// Which playlist's delete action is pending the confirm step (its detail
     /// page shows "Delete this playlist?" plus Delete/Cancel in place of the
     /// Rename/Delete icons), or `None`. A single stray click never deletes.
@@ -1206,6 +1228,10 @@ struct State {
     /// reads it until the Task 5 overlay composites from it.
     #[allow(dead_code)] // read by the Task 5 fullscreen viewer overlay
     scans_viewer: Option<ScansViewer>,
+    /// The hero cover shown FULL-SCREEN (`views::cover_viewer`), set by a press on a real
+    /// album/artist/playlist cover; `None` = closed. Holds the same `HeroArt` the hero
+    /// drew, re-rendered large over a dim backdrop.
+    cover_viewer: Option<views::detail_page::HeroArt>,
     /// The content pane's laid-out device-independent width, cached each frame from
     /// `cx.layout_size("content")` so render-only sections off the `cx` path (the album
     /// Scans grid, via [`State::content_pane_w`]) can size their responsive flow without
@@ -1358,6 +1384,7 @@ impl State {
             playlists_adding: false,
             playlist_renaming: None,
             playlist_rename_buf: rune::TextEdit::new(""),
+            playlist_desc_buf: rune::TextEdit::new(""),
             playlist_delete_confirm: None,
             add_to_playlist_for: Vec::new(),
             track_menu: None,
@@ -1502,6 +1529,7 @@ impl State {
             notify_last_id: None,
             media: media::MediaCache::new(),
             scans_viewer: None,
+            cover_viewer: None,
             // A sane desktop default until the first layout measures the real pane.
             content_pane_w_px: std::cell::Cell::new(900.0),
             update: updater::UpdateUi::load(),
@@ -4195,7 +4223,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
+    // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
+    // flow layered ABOVE this dialog (and returns to it on dismiss).
+    overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
     overlays.extend(views::scans::overlay(s, &p, scale));
+    overlays.extend(views::cover_viewer::overlay(s, &p, cx));
     overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
     overlays.extend(views::playlists::new_playlist_overlay(s, &p));
@@ -5413,6 +5445,7 @@ fn main() -> anyhow::Result<()> {
             ("albums", scene_albums),
             ("albums-mixed", scene_albums_mixed),
             ("album-detail", scene_album_detail),
+            ("cover-viewer", scene_cover_viewer),
             ("album-scans", scene_album_scans),
             ("album-scans-viewer", scene_album_scans_viewer),
             ("album-scans-viewer-next", scene_album_scans_viewer_next),
@@ -5451,6 +5484,7 @@ fn main() -> anyhow::Result<()> {
             ("playlists", scene_playlists),
             ("new-playlist", scene_new_playlist),
             ("playlist-detail", scene_playlist_detail),
+            ("playlist-edit", scene_playlist_edit),
             ("add-to-playlist-open", scene_add_to_playlist_open),
             ("artwork-crop", scene_artwork_crop),
             ("artwork-edit", scene_artwork_edit),

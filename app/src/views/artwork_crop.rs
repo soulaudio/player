@@ -23,7 +23,7 @@ use rune::{
 use crate::State;
 use crate::media::{DisplaySize, MediaKey};
 use crate::theme::Palette;
-use crate::ui::{fx, radius, space, type_};
+use crate::ui::{fx, radius, space};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
 use crate::views::dialog;
 use crate::views::icons;
@@ -44,9 +44,11 @@ const HALF: f32 = VIEW / 2.0;
 const HALF_FRAME: f32 = FRAME / 2.0;
 /// The deepest zoom-in, as a multiple of the cover (min) scale.
 const MAX_ZOOM: f32 = 6.0;
-/// The cropped cover is re-encoded at this side, in pixels, generous for the
-/// 176 pt detail hero and the grid cards while staying a small PNG.
-const OUTPUT_PX: u32 = 512;
+/// The cropped cover is re-encoded at this side, in pixels. 1024 stays a small
+/// PNG yet is sharp blown up in the full-screen cover viewer (`cover_viewer`),
+/// which draws up to ~1600 device px; 512 was crisp for the 176 pt hero and the
+/// grid cards but visibly soft once a cover could be opened full-screen.
+const OUTPUT_PX: u32 = 1024;
 /// The current-artwork preview side in the manage ('select') dialogue, in points.
 const MANAGE_PREVIEW: f32 = 140.0;
 
@@ -425,7 +427,9 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
     ]);
 
     // Content-sized (the crop frame sets the width), so build the card inline with
-    // the shared dialog tokens rather than the max-width `dialog::card`.
+    // the shared dialog tokens rather than the max-width `dialog::card`. Left-aligned
+    // like every other dialog (no `.center()`): the crop frame sets the width, so the
+    // shared `heading` + the footer sit flush to the padding edges, not centred.
     let panel = col()
         .key("artwork-crop-dialog")
         .focus_group()
@@ -434,17 +438,11 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
         .border(1.0, p.border)
         .padding(space::XL)
         .gap(space::LG)
-        .center()
-        .child(
-            text(t!("artwork.cropTitle").to_string())
-                .font(type_::HEADING)
-                .color(p.fg),
-        )
-        .child(
-            text(t!("artwork.cropHint").to_string())
-                .font(type_::CAPTION)
-                .color(p.text_secondary),
-        )
+        .child(dialog::heading(
+            t!("artwork.cropTitle").to_string(),
+            Some(t!("artwork.cropHint").to_string()),
+            p,
+        ))
         .child(crop_view(s, crop, p))
         .child(zoom_row)
         .child(footer);

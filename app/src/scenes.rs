@@ -745,6 +745,18 @@ pub(crate) fn scene_album_detail(s: &mut State) {
     s.now_playing_id = s.library.first().map(|t| t.id);
     s.playing = true;
 }
+/// The full-screen cover viewer open over an album, so `--snap` captures the lightbox and
+/// the a11y sweep checks it (its backdrop + image panel).
+pub(crate) fn scene_cover_viewer(s: &mut State) {
+    scene_album_detail(s);
+    s.cover_viewer = s
+        .library
+        .first()
+        .map(|t| views::detail_page::HeroArt::Cover {
+            id: t.id,
+            circular: false,
+        });
+}
 /// Headless `--scene` helper: schedule one album scan's texture through the media cache and block
 /// (pumping the decode pool via `settle`) until it lands, so `--snap` captures real pixels instead
 /// of the decoding placeholder. A scene runs in `into_parts` BEFORE `runtime_for` calls
@@ -1045,6 +1057,18 @@ pub(crate) fn scene_playlist_detail(s: &mut State) {
     let pid = a11y_seed_playlists(s);
     s.route = Route::Playlist;
     s.open_playlist = Some(pid);
+}
+
+/// The "Edit details" dialog (name + description + cover) open over a playlist's
+/// detail page, for `--snap` + the a11y sweep of its field/cover/buttons.
+pub(crate) fn scene_playlist_edit(s: &mut State) {
+    let pid = a11y_seed_playlists(s);
+    s.route = Route::Playlist;
+    s.open_playlist = Some(pid);
+    s.playlist_rename_buf =
+        rune::TextEdit::new(s.playlists.get(pid).map_or_default(|p| p.name.clone()));
+    s.playlist_desc_buf = rune::TextEdit::new("A few late-night favourites".to_string());
+    s.playlist_renaming = Some(pid);
 }
 
 /// The add-to-playlist overlay (pick rows + the new-playlist field) over the

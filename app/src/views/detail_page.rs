@@ -23,7 +23,9 @@ const ICON_TILE: f32 = 120.0;
 
 /// A hero's artwork: a square album cover, a circular artist avatar, an
 /// on-disk image file (a playlist's custom cover), or a muted icon tile
-/// (genres carry no art).
+/// (genres carry no art). `Clone` so a cover click can stash the art in
+/// `State::cover_viewer` to re-render it full-screen (see `views::cover_viewer`).
+#[derive(Clone)]
 pub(crate) enum HeroArt {
     /// A cover drawn from a member track id; `circular` clips it to a circle.
     Cover { id: u32, circular: bool },
@@ -58,11 +60,21 @@ fn hero_artwork(
                 radius::MD
             };
             with_artwork_overlay(
+                // Pressing the cover opens it full-screen (`cover_viewer`); the hover PENCIL,
+                // a nested button, still opens the editor since rune hit-tests the innermost
+                // target. Labeled/focusable so the a11y sweep and keyboard users reach it.
                 el().key(format!("{prefix}-cover"))
+                    .role("button")
+                    .label(t!("artwork.viewCover").to_string())
+                    .focusable(true)
                     .size(DETAIL_COVER, DETAIL_COVER)
                     .radius(corner)
                     .clip_rounded(corner)
                     .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| {
+                        crate::open_cover_viewer(s, HeroArt::Cover { id, circular });
+                    })
                     .child(cover(s, Some(id), DETAIL_COVER, corner, p, scale)),
                 p,
                 corner,
@@ -75,12 +87,26 @@ fn hero_artwork(
             } else {
                 radius::MD
             };
+            let viewer_path = path.clone();
             with_artwork_overlay(
                 el().key(format!("{prefix}-hero-image"))
+                    .role("button")
+                    .label(t!("artwork.viewCover").to_string())
+                    .focusable(true)
                     .size(DETAIL_COVER, DETAIL_COVER)
                     .radius(corner)
                     .clip_rounded(corner)
                     .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| {
+                        crate::open_cover_viewer(
+                            s,
+                            HeroArt::Image {
+                                path: viewer_path.clone(),
+                                circular,
+                            },
+                        );
+                    })
                     .child(cover_from_path(s, &path, DETAIL_COVER, corner, p, scale)),
                 p,
                 corner,
@@ -106,6 +132,7 @@ fn hero_artwork(
                     DETAIL_COVER,
                     radius::MD,
                     p,
+                    rune::SurfaceFit::Fill,
                 )),
             p,
             radius::MD,
@@ -357,6 +384,9 @@ const ARTWORK_BTN: f32 = ENQUEUE_ALL_BTN;
 pub(crate) enum ArtworkTarget {
     Album(crate::covers::AlbumIdentity),
     Artist(String),
+    /// A playlist's custom cover, stored by the `PlaylistStore` (not the `CoverStore`), so
+    /// a playlist edits its artwork through the same hover-pencil + crop flow as an album.
+    Playlist(crate::playlists::PlaylistId),
 }
 
 impl ArtworkTarget {
@@ -369,6 +399,7 @@ impl ArtworkTarget {
         match self {
             ArtworkTarget::Album(id) => s.covers.album_cover_path(id),
             ArtworkTarget::Artist(name) => s.covers.artist_cover_path(name),
+            ArtworkTarget::Playlist(id) => s.playlists.custom_cover_path(*id),
         }
     }
 
@@ -379,6 +410,7 @@ impl ArtworkTarget {
         match self {
             ArtworkTarget::Album(id) => s.covers.set_album_cover(id, src),
             ArtworkTarget::Artist(name) => s.covers.set_artist_cover(name, src),
+            ArtworkTarget::Playlist(id) => s.playlists.set_custom_cover(*id, src),
         }
     }
 
@@ -387,15 +419,17 @@ impl ArtworkTarget {
         match self {
             ArtworkTarget::Album(id) => s.covers.clear_album_cover(id),
             ArtworkTarget::Artist(name) => s.covers.clear_artist_cover(name),
+            ArtworkTarget::Playlist(id) => s.playlists.clear_custom_cover(*id),
         }
     }
 
-    /// The element-key prefix (`"album"`/`"artist"`) its controls key under,
+    /// The element-key prefix (`"album"`/`"artist"`/`"playlist"`) its controls key under,
     /// so each page keeps a stable key (`album-edit-artwork`, …).
     fn key_prefix(&self) -> &'static str {
         match self {
             ArtworkTarget::Album(_) => "album",
             ArtworkTarget::Artist(_) => "artist",
+            ArtworkTarget::Playlist(_) => "playlist",
         }
     }
 

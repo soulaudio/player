@@ -489,7 +489,16 @@ fn now_playing_row(s: &State, now: Option<&TrackView>, p: &Palette, scale: f32) 
         .key("now-playing")
         .gap(space::COZY)
         .center_y()
-        .child(cover(s, Some(track.id), COVER_SIZE, radius::MD, p, scale).key("np-cover"))
+        .child(
+            cover(s, Some(track.id), COVER_SIZE, radius::MD, p, scale)
+                .key("np-cover")
+                .role("button")
+                .label(t!("player.nowPlaying").to_string())
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut State| {
+                    crate::navigate_to(st, crate::Route::NowPlaying, None, None, None, None);
+                }),
+        )
         .child(text_col)
         // A heart on the right (old app's `Heart` button): there is no
         // favourites/liked concept in this build, so it isn't a toggle with a

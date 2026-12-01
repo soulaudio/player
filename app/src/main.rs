@@ -153,6 +153,9 @@ pub(crate) enum Route {
         reason = "constructed by tests until Task 8/9 wires a playlist row's click"
     )]
     Playlist,
+    /// The full-page Now Playing view (large cover + the live play queue),
+    /// reached by clicking the now-playing row in the player panel.
+    NowPlaying,
     Settings,
 }
 
@@ -4303,6 +4306,7 @@ fn content_pane(
         Route::Genre => views::genres::genre_detail(s, p, cx, scale).grow(1.0),
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
         Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
+        Route::NowPlaying => views::now_playing::page(s, p, cx, scale).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
@@ -5363,6 +5367,7 @@ fn main() -> anyhow::Result<()> {
         scenes: &[
             ("settings", scene_settings),
             ("home", scene_home),
+            ("now-playing", scene_now_playing),
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-keyboard", scene_settings_keyboard),

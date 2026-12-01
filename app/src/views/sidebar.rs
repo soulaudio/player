@@ -296,7 +296,7 @@ pub fn sidebar(
             }
             nav
         })
-        .child(queue_section(s, p, scale))
+        .child(queue_section(s, p, scale, ""))
         .child(player_panel(s, p, cx, scale))
         .child(settings_footer(s, p, mode))
 }

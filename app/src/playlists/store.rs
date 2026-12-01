@@ -385,6 +385,7 @@ impl PlaylistStore {
         let playlist = Playlist {
             id,
             name: name.to_string(),
+            description: None,
             custom_cover: None,
             entries: Vec::new(),
         };
@@ -408,6 +409,7 @@ impl PlaylistStore {
             let playlist = Playlist {
                 id,
                 name: name.to_string(),
+                description: None,
                 custom_cover: None,
                 entries,
             };
@@ -427,6 +429,23 @@ impl PlaylistStore {
         loaded.playlist.name = name.to_string();
         write_playlist_file(&dir, &loaded.folder, &loaded.playlist);
         self.persist_manifest();
+    }
+
+    /// Playlist `id`'s free-text description, if set and non-empty.
+    pub fn description(&self, id: PlaylistId) -> Option<String> {
+        self.playlists
+            .get(&id)
+            .and_then(|l| l.playlist.description.clone())
+            .filter(|d| !d.is_empty())
+    }
+
+    /// Set (or clear) playlist `id`'s description. A blank/whitespace-only value
+    /// clears it (stored as `None`, so it round-trips as absent). A no-op if
+    /// `id` isn't loaded.
+    pub fn set_description(&mut self, id: PlaylistId, description: &str) {
+        let trimmed = description.trim();
+        let value = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.mutate(id, |p| p.description = value);
     }
 
     /// Delete playlist `id` and its whole folder. A no-op if `id` isn't
@@ -746,6 +765,7 @@ mod tests {
         let playlist = Playlist {
             id: 1,
             name: "Road Trip".to_string(),
+            description: None,
             custom_cover: None,
             entries: vec![entry("song one")],
         };
@@ -1136,6 +1156,7 @@ mod tests {
         let mut p = Playlist {
             id: 1,
             name: "P".into(),
+            description: None,
             custom_cover: None,
             entries: vec![entry("song")],
         };

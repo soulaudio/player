@@ -25,6 +25,7 @@ use crate::views::albums::fmt_total_dur;
 use crate::views::detail_page::{
     ArtworkTarget, HeroArt, detail_hero, enqueue_all_button, play_all_pill,
 };
+use crate::views::dialog;
 use crate::views::icons;
 use crate::views::track_row::{RowWidth, TrackNumber, TrackRow, track_row};
 
@@ -40,9 +41,9 @@ const CTRL_ICON: f32 = 16.0;
 /// taller than a plain detail row.
 const PLAYLIST_ROW_EST_H: f32 = 44.0;
 
-/// Seed the rename buffer from playlist `id`'s current name, focus it with
-/// everything selected (typing replaces), and open the inline editor. Mirrors
-/// `start_dsp_rename`.
+/// Open the "Edit details" dialog for playlist `id` (Spotify-style: name +
+/// description + cover). Seeds the name buffer (focused, select-all so typing
+/// replaces) and the description buffer from the playlist's current values.
 fn start_playlist_rename(s: &mut State, id: PlaylistId) {
     let current = s
         .playlists
@@ -52,12 +53,13 @@ fn start_playlist_rename(s: &mut State, id: PlaylistId) {
     s.playlist_rename_buf = rune::TextEdit::new(current);
     s.playlist_rename_buf.focused = true;
     s.playlist_rename_buf.anchor = 0; // select-all: caret at end, anchor at start
+    s.playlist_desc_buf = rune::TextEdit::new(s.playlists.description(id).unwrap_or_default());
     s.playlist_renaming = Some(id);
 }
 
-/// Commit the open rename: a blank/whitespace-only buffer is a no-op (the
-/// playlist keeps its current name) rather than clearing it. Closes the
-/// editor either way.
+/// Save the open "Edit details" dialog: commit the name (a blank/whitespace-only
+/// name is a no-op, the playlist keeps its current name rather than clearing it)
+/// and the description (blank clears it). Closes the dialog either way.
 fn commit_playlist_rename(s: &mut State) {
     let Some(id) = s.playlist_renaming.take() else {
         return;
@@ -66,13 +68,140 @@ fn commit_playlist_rename(s: &mut State) {
     if !name.is_empty() {
         s.playlists.rename(id, &name);
     }
+    let description = s.playlist_desc_buf.text.clone();
+    s.playlists.set_description(id, &description);
     s.playlist_rename_buf = rune::TextEdit::new("");
+    s.playlist_desc_buf = rune::TextEdit::new("");
 }
 
-/// Close the rename editor without writing anything.
+/// Close the "Edit details" dialog without writing anything.
 fn cancel_playlist_rename(s: &mut State) {
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
+    s.playlist_desc_buf = rune::TextEdit::new("");
+}
+
+/// The Spotify-style "Edit details" dialog (cover + name + description), open when
+/// `State::playlist_renaming` is set. Mounted in `main.rs`'s overlay layer. The
+/// name/confirm/cancel keys (`playlist-rename-input` / `playlist-rename-confirm` /
+/// `playlist-rename-cancel`) carry over from the old inline editor so finders and
+/// tests keep resolving. Pressing the cover opens the SAME manage/crop flow the
+/// hero pencil uses (`State::artwork_edit`), layered over this dialog; the name and
+/// description buffers live in `State`, so that sub-flow never loses an edit.
+pub(crate) fn edit_details_overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
+    let id = s.playlist_renaming?;
+    let name = s
+        .playlists
+        .get(id)
+        .map(|pl| pl.name.clone())
+        .unwrap_or_default();
+
+    // Cover thumbnail: the custom cover if set, else the playlist's generated gradient (seeded by
+    // name), with a hover "change" scrim. Pressing it opens the shared artwork manage dialogue.
+    let cover_px = 104.0;
+    let art = match s.playlists.custom_cover_path(id) {
+        Some(path) => {
+            crate::views::player::cover_from_path(s, &path, cover_px, radius::MD, p, scale)
+        }
+        None => {
+            let seed = soul_player_host::generated_cover::playlist_seed(&name).unwrap_or(0);
+            crate::views::player::generated(s, seed, cover_px, radius::MD, p, scale)
+        }
+    };
+    let cover = el()
+        .key("playlist-edit-cover")
+        .role("button")
+        .label(t!("artwork.change").to_string())
+        .focusable(true)
+        .size(cover_px, cover_px)
+        .radius(radius::MD)
+        .clip_rounded(radius::MD)
+        .cursor(Cursor::Pointer)
+        .hover_group()
+        .child(art)
+        .child(
+            el().key("playlist-edit-cover-scrim")
+                .absolute(0.0, 0.0)
+                .size(cover_px, cover_px)
+                .fill(Color::BLACK.alpha(0.5))
+                .group_opacity(0.0, 1.0)
+                .center()
+                .child(icon(&icons::PENCIL, 22.0).color(Color::WHITE)),
+        )
+        .on_press(move |st: &mut State| {
+            st.artwork_edit = Some(ArtworkTarget::Playlist(id));
+        });
+
+    let name_field = dialog::labeled_field(
+        t!("playlists.name").to_string(),
+        text_input(&s.playlist_rename_buf, type_::ITEM)
+            .key("playlist-rename-input")
+            .label(t!("playlists.name").to_string())
+            .single_line()
+            .on_edit(|st: &mut State| &mut st.playlist_rename_buf)
+            .on_submit(|st: &mut State, _tx| commit_playlist_rename(st)),
+        p,
+    );
+    let desc_field = dialog::labeled_field(
+        t!("playlists.description").to_string(),
+        text_input(&s.playlist_desc_buf, type_::ITEM)
+            .key("playlist-desc-input")
+            .label(t!("playlists.description").to_string())
+            .placeholder(
+                t!("playlists.descriptionPlaceholder").to_string(),
+                p.text_secondary,
+            )
+            .min_h(76.0)
+            .on_edit(|st: &mut State| &mut st.playlist_desc_buf),
+        p,
+    );
+
+    let header = row()
+        .w_full()
+        .gap(space::LG)
+        .items_start()
+        .flex_wrap()
+        .child(cover)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(space::MD)
+                .child(name_field)
+                .child(desc_field),
+        );
+
+    let named = !s.playlist_rename_buf.text.trim().is_empty();
+    let panel = dialog::card("playlist-edit-dialog", dialog::W_MD, p)
+        .child(dialog::heading(
+            t!("playlists.editDetails").to_string(),
+            None,
+            p,
+        ))
+        .child(header)
+        .child(dialog::footer(vec![
+            dialog::button(
+                "playlist-rename-cancel",
+                t!("common.cancel").to_string(),
+                false,
+                true,
+                p,
+                cancel_playlist_rename,
+            ),
+            dialog::button(
+                "playlist-rename-confirm",
+                t!("playlists.save").to_string(),
+                true,
+                named,
+                p,
+                commit_playlist_rename,
+            ),
+        ]));
+    Some(dialog::scrim(
+        "playlist-edit",
+        panel,
+        cancel_playlist_rename,
+    ))
 }
 
 /// Open the delete-confirm step for playlist `id` (the Rename/Delete icons
@@ -183,38 +312,7 @@ fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> E
             .child(enqueue_all_button("detail-enqueue-all", play_ids, p));
     }
 
-    if s.playlist_renaming == Some(id) {
-        r = r
-            .child(
-                text_input(&s.playlist_rename_buf, type_::ITEM)
-                    .key("playlist-rename-input")
-                    .label(t!("playlists.rename").to_string())
-                    .single_line()
-                    .px(space::SM)
-                    .py(space::XS)
-                    .radius(radius::SM)
-                    .fill(p.muted)
-                    .color(p.fg)
-                    .on_edit(|st: &mut State| &mut st.playlist_rename_buf)
-                    .on_submit(|st: &mut State, _tx| commit_playlist_rename(st)),
-            )
-            .child(icon_ctrl(
-                "playlist-rename-confirm".to_string(),
-                &icons::CHECK,
-                t!("settings.confirm").to_string(),
-                true,
-                p,
-                commit_playlist_rename,
-            ))
-            .child(icon_ctrl(
-                "playlist-rename-cancel".to_string(),
-                &icons::X,
-                t!("settings.cancel").to_string(),
-                true,
-                p,
-                cancel_playlist_rename,
-            ));
-    } else if s.playlist_delete_confirm == Some(id) {
+    if s.playlist_delete_confirm == Some(id) {
         r = r
             .child(
                 text(t!("playlists.deleteConfirm").to_string())
@@ -238,14 +336,15 @@ fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> E
                 cancel_playlist_delete,
             ));
     } else {
-        // The cover is set/changed/removed through the hover PENCIL on the hero art (the
-        // shared Edit-Artwork dialog, same as albums), not standalone controls here.
+        // The pencil opens the "Edit details" dialog (name + description + cover),
+        // like Spotify. The cover can also be changed through the hover pencil on the
+        // hero art (the shared Edit-Artwork dialog, same as albums).
         r = r
             .child(el().w(1.0).h(16.0).radius(radius::FULL).fill(p.border))
             .child(icon_ctrl(
                 "playlist-rename".to_string(),
                 &icons::PENCIL,
-                t!("playlists.rename").to_string(),
+                t!("playlists.editDetails").to_string(),
                 true,
                 p,
                 move |st: &mut State| start_playlist_rename(st, id),
@@ -260,6 +359,57 @@ fn hero_actions(s: &State, p: &Palette, id: PlaylistId, play_ids: Vec<u32>) -> E
             ));
     }
     r
+}
+
+/// The empty-playlist state, shown where the track list would be when a playlist
+/// has no entries: a friendly prompt and a call to action to add songs from the
+/// library. We are local-first (no streaming recommendations), so the CTA jumps
+/// to the Tracks page, where any row's "Add to playlist" menu fills the playlist.
+fn empty_playlist(p: &Palette) -> El {
+    let add = el()
+        .key("playlist-empty-add")
+        .role("button")
+        .label(t!("playlists.addFromLibrary").to_string())
+        .focusable(true)
+        .px(space::XL)
+        .py(space::MD)
+        .radius(radius::FULL)
+        .fill(p.primary)
+        .cursor(Cursor::Pointer)
+        .hover(p.bg.alpha(fx::HOVER_FILL))
+        .press(p.bg.alpha(fx::PRESS_FILL))
+        .child(
+            row()
+                .gap(space::SM)
+                .center_y()
+                .child(icon(&icons::PLUS, 18.0).color(p.bg))
+                .child(text(t!("playlists.addFromLibrary").to_string()).color(p.bg)),
+        )
+        .on_press(|st: &mut State| {
+            crate::navigate_to(st, crate::Route::Library, None, None, None, None)
+        });
+    col()
+        .key("playlist-empty")
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(space::MD)
+        .px(space::PANE)
+        .py(space::SECTION)
+        .child(icon(&icons::MUSIC, 56.0).color(p.text_secondary))
+        .child(
+            text(t!("playlists.detailEmpty").to_string())
+                .font(type_::HEADING)
+                .color(p.fg),
+        )
+        .child(
+            text(t!("playlists.emptyHint").to_string())
+                .font(type_::BODY)
+                .color(p.text_secondary)
+                .wrap()
+                .max_w(360.0),
+        )
+        .child(add)
 }
 
 /// A playlist row whose locator no longer resolves: greyed out, built from
@@ -514,7 +664,7 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         t!("playlists.eyebrow").to_uppercase(),
         playlist.name.clone(),
         None, // remote_source: a playlist spans sources, never one remote host
-        None, // subtitle
+        s.playlists.description(id), // subtitle: the user's description (Spotify-style)
         meta,
         Some(&crate::views::icons::CLOCK),
         hero_actions(s, p, id, resolved.play_ids.clone()),
@@ -534,7 +684,7 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         .child(hero);
 
     let body: El = if playlist.entries.is_empty() {
-        col().key("playlist-tracks").px(space::PANE).py(space::SM)
+        empty_playlist(p)
     } else {
         let count = playlist.entries.len();
         let last = count - 1;
@@ -624,7 +774,18 @@ mod tests {
             .map(|[w, _]| w)
             .filter(|w| *w > 0.0)
             .unwrap_or(1100.0);
-        page(s, &p, scale, crate::ui::Viewport::from_width(w))
+        let page_el = page(s, &p, scale, crate::ui::Viewport::from_width(w));
+        // The real app mounts the "Edit details" dialog in `main.rs`'s overlay layer; include
+        // it here so a test that opens it (the pencil) can drive its field + buttons.
+        let mut root = col()
+            .key("playlist-test-root")
+            .w_full()
+            .h_full()
+            .child(page_el.grow(1.0));
+        if let Some(overlay) = edit_details_overlay(s, &p, scale) {
+            root = root.child(overlay);
+        }
+        root
     }
 
     fn env() -> Env {
@@ -1166,6 +1327,60 @@ mod tests {
         click(&mut rt, "playlist-rename-cancel");
         assert_eq!(rt.state.playlist_renaming, None);
         assert_eq!(rt.state.playlists.get(id).unwrap().name, "Mix");
+    }
+
+    /// The "Edit details" dialog saves the description through the store, and
+    /// it then shows as the hero subtitle.
+    #[test]
+    fn edit_details_saves_the_description() {
+        let _g = config::use_test_config_dir();
+        let (mut rt, id) = runtime_playlist_over_library();
+        click(&mut rt, "playlist-rename");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.find("playlist-edit-dialog").is_some(),
+            "the pencil opens the Edit details dialog"
+        );
+        // As if the user typed into the description field, then pressed Save.
+        rt.state.playlist_desc_buf = rune::TextEdit::new("Chill late-night vibes".to_string());
+        click(&mut rt, "playlist-rename-confirm");
+        assert_eq!(rt.state.playlist_renaming, None, "Save closes the dialog");
+        assert_eq!(
+            PlaylistStore::load().description(id).as_deref(),
+            Some("Chill late-night vibes"),
+            "the description persisted to disk"
+        );
+        // It now renders as the hero subtitle.
+        rt.frame(0.0);
+        assert!(
+            shows(&rt, "Chill late-night vibes"),
+            "the saved description shows on the detail header"
+        );
+    }
+
+    /// An empty playlist shows the empty state (not a blank list) with a
+    /// call-to-action to add songs from the library.
+    #[test]
+    fn empty_playlist_shows_the_empty_state_with_an_add_button() {
+        let _g = config::use_test_config_dir();
+        let host = PlayerHandle::recording();
+        host.open_folder(&testdata_dir()).expect("scan testdata/");
+        let mut store = PlaylistStore::load();
+        let id = store.create("Fresh");
+        let mut s = State::new(host);
+        s.route = Route::Playlist;
+        s.open_playlist = Some(id);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("playlist-empty").is_some(),
+            "an empty playlist shows the empty state"
+        );
+        assert!(
+            rt.find("playlist-empty-add").is_some(),
+            "the empty state offers an Add-from-library button"
+        );
     }
 
     /// A playlist with a custom cover set renders the hero as

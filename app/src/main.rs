@@ -374,6 +374,7 @@ pub(crate) fn navigate_to(
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
+    s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
 }
 
@@ -392,6 +393,7 @@ pub(crate) fn go_back(s: &mut State) {
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
+    s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
     if let Some(prev) = s.nav_history.pop() {
         s.route = prev.route;
@@ -646,16 +648,21 @@ struct State {
     /// reset on nav like `playlist_new_buf`; confirming a new playlist navigates
     /// away, which clears it.
     playlists_adding: bool,
-    /// Which playlist's inline rename field (on its detail page) is open, or
-    /// `None`. Mirrors `dsp_rename`; its buffer is `playlist_rename_buf`. Reset
-    /// (not committed) on cancel and whenever `navigate_to`/`go_back` leaves the
-    /// current location, so a stale buffer never resurfaces on the next visit
-    /// (the same page-scoped reset `playlist_new_buf` gets).
+    /// Which playlist's "Edit details" dialog (Spotify-style name, description,
+    /// and cover) is open, or `None`. Its name buffer is `playlist_rename_buf`
+    /// and its description buffer is `playlist_desc_buf`. Reset (not committed)
+    /// on cancel and whenever `navigate_to`/`go_back` leaves the current
+    /// location, so a stale buffer never resurfaces on the next visit (the same
+    /// page-scoped reset `playlist_new_buf` gets).
     playlist_renaming: Option<playlists::PlaylistId>,
-    /// The text buffer the inline playlist-rename editor draws. Seeded from the
-    /// playlist's current name when a rename opens; ignored while
+    /// The name buffer the "Edit details" dialog draws. Seeded from the
+    /// playlist's current name when the dialog opens; ignored while
     /// `playlist_renaming` is `None`.
     playlist_rename_buf: rune::TextEdit,
+    /// The description buffer the "Edit details" dialog draws. Seeded from the
+    /// playlist's current description when the dialog opens; ignored while
+    /// `playlist_renaming` is `None`.
+    playlist_desc_buf: rune::TextEdit,
     /// Which playlist's delete action is pending the confirm step (its detail
     /// page shows "Delete this playlist?" plus Delete/Cancel in place of the
     /// Rename/Delete icons), or `None`. A single stray click never deletes.
@@ -1329,6 +1336,7 @@ impl State {
             playlists_adding: false,
             playlist_renaming: None,
             playlist_rename_buf: rune::TextEdit::new(""),
+            playlist_desc_buf: rune::TextEdit::new(""),
             playlist_delete_confirm: None,
             add_to_playlist_for: Vec::new(),
             track_menu: None,
@@ -5265,6 +5273,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
+    // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
+    // flow layered ABOVE this dialog (and returns to it on dismiss).
+    overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
     overlays.extend(views::scans::overlay(s, &p, scale));
     overlays.extend(views::cover_viewer::overlay(s, &p, cx));
     overlays.extend(views::track_menu::overlay(s, &p));
@@ -7299,6 +7310,22 @@ fn scene_playlist_detail(s: &mut State) {
     s.open_playlist = Some(pid);
 }
 
+/// The "Edit details" dialog (name + description + cover) open over a playlist's
+/// detail page, for `--snap` + the a11y sweep of its field/cover/buttons.
+fn scene_playlist_edit(s: &mut State) {
+    let pid = a11y_seed_playlists(s);
+    s.route = Route::Playlist;
+    s.open_playlist = Some(pid);
+    s.playlist_rename_buf = rune::TextEdit::new(
+        s.playlists
+            .get(pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_default(),
+    );
+    s.playlist_desc_buf = rune::TextEdit::new("A few late-night favourites".to_string());
+    s.playlist_renaming = Some(pid);
+}
+
 /// The add-to-playlist overlay (pick rows + the new-playlist field) over the
 /// now-playing track.
 fn scene_add_to_playlist_open(s: &mut State) {
@@ -7687,6 +7714,7 @@ fn main() -> anyhow::Result<()> {
             ("playlists", scene_playlists),
             ("new-playlist", scene_new_playlist),
             ("playlist-detail", scene_playlist_detail),
+            ("playlist-edit", scene_playlist_edit),
             ("add-to-playlist-open", scene_add_to_playlist_open),
             ("artwork-crop", scene_artwork_crop),
             ("artwork-edit", scene_artwork_edit),
@@ -8454,6 +8482,7 @@ mod tests {
             ("artist-detail", scene_artist_detail),
             ("genre-detail", scene_demo_genre),
             ("playlist-detail", scene_playlist_detail),
+            ("playlist-edit", scene_playlist_edit),
             ("settings", |s| {
                 s.route = Route::Settings;
             }),
@@ -25553,6 +25582,7 @@ mod tests {
         ("playlists", scene_playlists),
         ("new-playlist", scene_new_playlist),
         ("playlist-detail", scene_playlist_detail),
+        ("playlist-edit", scene_playlist_edit),
         ("add-to-playlist-open", scene_add_to_playlist_open),
         ("artwork-crop", scene_artwork_crop),
         ("artwork-edit", scene_artwork_edit),

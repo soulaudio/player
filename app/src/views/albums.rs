@@ -429,28 +429,63 @@ const ALBUM_CAPTION_H: f32 = space::SM
     + space::XXS
     + type_::CARD_SUBTITLE.line_height;
 
+/// The Albums page's cold-first-visit SKELETON (F-P1): the search bar over a neutral
+/// placeholder grid, shown while the album grouping builds off the UI thread. Mirrors the
+/// real page's structure + layout keys (`albums` / `albums-scroll` / `albums-grid`) so the
+/// scroll viewport it establishes carries straight over to the real grid, which replaces
+/// it the frame the grouping lands.
+fn albums_skeleton(s: &State, p: &Palette, pane: f32) -> El {
+    let search = crate::views::library::search_box(
+        &s.album_search,
+        "albums-search",
+        t!("albums.searchPlaceholder", count => 0).to_string(),
+        p,
+        |st: &mut State| &mut st.album_search,
+    );
+    let search_bar = crate::views::library::page_search_bar("albums", search, None);
+    let grid = grid::skeleton_grid("albums-grid", pane, false, ALBUM_CAPTION_H, p);
+    col()
+        .key("albums")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(search_bar)
+        .child(
+            col()
+                .key("albums-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .child(grid),
+        )
+}
+
 /// The Albums page: an always-visible search box above a responsive grid of
 /// album cards, scrolled vertically. Mirrors the original soul-player's
 /// per-page search (and the genre-detail page's own search box, which this
 /// copies the styling of).
 pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let q = s.album_search.text.to_lowercase();
-    // The grouping is MEMOIZED (recomputed only when the library changes, not every
-    // frame, see `State::grouped_albums`, which turned a ~2 s/frame cost at 1M
-    // tracks into a cache hit). Genre Filters + search then narrow it to a list of
-    // INDICES into that shared grouping, never cloning the (up to hundreds of
-    // thousands of) albums per frame. An album matches a genre filter when any of
-    // its tracks is in a selected genre (its `genres` set, resolved at group time).
-    let grouped = s.grouped_albums();
+    // Responsive grid (the old app's `grid-cols-2 sm:3 md:4 lg:5 xl:6 2xl:8`). Read
+    // the page's laid-out width; the first frame has no prior layout, so fall back
+    // to a sensible desktop width.
+    let pane = cx.layout_size("albums").map(|[w, _]| w).unwrap_or(820.0);
+    // The grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (the
+    // group + identity stamp is O(library); on the real library it stalls the first
+    // paint ~100-500 ms if built synchronously, see F-P1). Until it lands, paint a
+    // skeleton grid so the page appears instantly and fills in a frame or two later.
+    // Genre Filters + search then narrow the ready grouping to a list of INDICES, never
+    // cloning the (up to hundreds of thousands of) albums per frame.
+    let Some(grouped) = s.grouped_albums_ready() else {
+        return albums_skeleton(s, p, pane);
+    };
     // The visible-album filter (genre chips + search) is MEMOIZED on the State by
     // (library fingerprint, query, genre filter): see `State::visible_albums`. It
     // otherwise allocated a lowercased `String` per album every frame over the whole
     // grouping (hundreds of thousands at scale).
     let visible: Rc<[usize]> = s.visible_albums(&q);
-    // Responsive grid (the old app's `grid-cols-2 sm:3 md:4 lg:5 xl:6 2xl:8`). Read
-    // the page's laid-out width; the first frame has no prior layout, so fall back
-    // to a sensible desktop width.
-    let pane = cx.layout_size("albums").map(|[w, _]| w).unwrap_or(820.0);
 
     let search = crate::views::library::search_box(
         &s.album_search,
@@ -714,14 +749,74 @@ fn disc_header(d: &soul_player_host::DiscSection, p: &Palette) -> El {
 /// and a Play-All pill, over the album's numbered track list. The album is
 /// `State::open_album`, re-derived from the current library; if it has vanished we
 /// just offer the way back.
+/// The album detail page's cold-first-visit SKELETON (F-P1): a neutral hero (square
+/// cover placeholder + two muted title lines) over a few placeholder track rows, shown in
+/// the rare case the album grouping is not yet warm when an album opens. Reuses the muted
+/// fill only, so no new copy. Replaced by the real page the frame the grouping lands.
+fn album_detail_skeleton(p: &Palette) -> El {
+    let bar = |w: f32, h: f32| {
+        el().key("skeleton-line")
+            .h(h)
+            .w(w)
+            .radius(radius::SM)
+            .fill(p.muted)
+    };
+    let mut rows = col()
+        .key("album-skeleton-rows")
+        .gap(space::SM)
+        .pt(space::MD);
+    for i in 0..6 {
+        rows = rows.child(bar(if i % 2 == 0 { 420.0 } else { 360.0 }, 14.0));
+    }
+    col().key("album-detail").grow(1.0).min_h(0.0).child(
+        col()
+            .key("album-detail-content")
+            .padding(space::PANE)
+            .child(
+                row()
+                    .key("album-skeleton-hero")
+                    .gap(space::LG)
+                    .child(
+                        el().key("cover-area")
+                            .size(176.0, 176.0)
+                            .radius(radius::MD)
+                            .fill(p.muted),
+                    )
+                    .child(
+                        col()
+                            .key("album-skeleton-meta")
+                            .gap(space::SM)
+                            .center_y()
+                            .child(bar(260.0, 22.0))
+                            .child(bar(180.0, 16.0)),
+                    ),
+            )
+            .child(rows),
+    )
+}
+
 pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
-    // The page content is memoized per (library, album) (see `State::album_page`).
-    let Some(page) = s.open_album.as_ref().and_then(|r| s.album_page(r)) else {
-        return col()
+    let way_back = || {
+        col()
             .key("album-detail")
             .grow(1.0)
             .min_h(0.0)
-            .padding(space::PANE);
+            .padding(space::PANE)
+    };
+    let Some(r) = s.open_album.as_ref() else {
+        return way_back();
+    };
+    // The album grouping builds OFF the UI thread on a cold first visit (F-P1); until it
+    // lands, paint a neutral hero skeleton rather than stall on the O(library) group. It
+    // is usually already warm here (the user arrived from a grid / Home that warmed it).
+    // The gate also warms the cache, so the `album_page` call below is a cache hit.
+    if s.grouped_albums_ready().is_none() {
+        return album_detail_skeleton(p);
+    }
+    // The page content (members, disc sections, play list) is memoized per (library,
+    // album) (see `State::album_page`); the grouping it reads is now warm.
+    let Some(page) = s.album_page(r) else {
+        return way_back();
     };
     let album = &page.album;
     let total = page.total_secs;
@@ -829,25 +924,33 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .child(hero)
             .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
             .child(list)
-            // The album's side-image "Scans" gallery below the tracklist. Rendered only
-            // when the open album has image scans (the memo returns `None` otherwise, so
-            // an album with no scans shows no section).
-            .child(
-                match s
-                    .open_album
-                    .as_ref()
-                    .and_then(|a| a.album)
-                    .and_then(|a| s.scan_model(&a))
-                {
-                    // Keep the grid mounted whether or not the viewer is open, so the album
-                    // page's content height (and thus its scroll offset) never collapses when
-                    // the viewer opens and then jumps to the top. The cells self-suppress their
-                    // GPU image surfaces while the viewer is open (see `scans::cell`), so nothing
-                    // bleeds through the viewer's dimmed scrim.
-                    Some(model) => crate::views::scans::section(s, p, scale, &model),
-                    None => el().key("scans-none"),
+            // The album's side-image "Scans" gallery below the tracklist. Its model
+            // (`host.album_side_views` + build) is resolved OFF the UI thread (F-P1), so
+            // the tracklist paints instantly and the gallery streams in a frame or two
+            // later. Rendered only when the album has image scans (`Ready(None)` = none);
+            // `Pending` shows nothing until the model lands.
+            .child(match s.open_album.as_ref().and_then(|a| a.album) {
+                // Keep the grid mounted whether or not the viewer is open, so the album
+                // page's content height (and thus its scroll offset) never collapses when
+                // the viewer opens and then jumps to the top. The cells self-suppress their
+                // GPU image surfaces while the viewer is open (see `scans::cell`), so nothing
+                // bleeds through the viewer's dimmed scrim.
+                Some(a) => match s.scan_model_ready(&a) {
+                    crate::ScanReady::Ready(Some(model)) => {
+                        crate::views::scans::section(s, p, scale, &model)
+                    }
+                    crate::ScanReady::Ready(None) => el().key("scans-none"),
+                    // A stride-matched placeholder (section pad + ~one cell row) while the
+                    // model builds off-thread, so the tracklist above does not jump when the
+                    // gallery streams in on an album's first visit (F5). No fill: reserved
+                    // space, not a gray slab below the tracklist.
+                    crate::ScanReady::Pending => el()
+                        .key("scans-pending")
+                        .w_full()
+                        .h(space::SECTION + crate::views::scans::CELL),
                 },
-            )
+                None => el().key("scans-none"),
+            })
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -1196,6 +1299,134 @@ mod tests {
         assert!(
             cover_tiles > 0,
             "every visible card shows a skeleton/placeholder cover tile on the first frame, got {cover_tiles}"
+        );
+    }
+
+    /// Skeleton-first with the OFF-THREAD builder wired (F-P1): the cold first frame paints
+    /// placeholder tiles and NO real album cards (the O(library) grouping has not landed);
+    /// once the warmer settles, the real cards appear with the real album count. Proves the
+    /// grid never blocks the first paint on the grouping, and that it resolves to the real
+    /// data (asserting real counts, not `is_some`).
+    #[test]
+    fn albums_shows_a_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            albums_page(s, &p, cx, cx.env().scale)
+        }
+        let real_cards = |rt: &mut Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("album-") && k != "album-detail")
+                })
+                .count()
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = synth_library(240); // 20 albums
+        s.warmer.wire(); // the grouping now builds off the UI thread -> skeleton first
+        s.route = crate::Route::Albums;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // cold: grouping not landed -> skeleton tiles, NO real cards
+        let skeleton_tiles = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+            .count();
+        assert!(
+            skeleton_tiles > 0,
+            "the cold first frame paints skeleton tiles, got {skeleton_tiles}"
+        );
+        assert_eq!(
+            real_cards(&mut rt),
+            0,
+            "no real album cards appear before the off-thread grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped into the cache) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.grouped_albums().len(),
+            20,
+            "the grouping resolves to the real 20 albums"
+        );
+        assert!(
+            real_cards(&mut rt) > 0,
+            "the real album cards appear after the grouping lands"
+        );
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+                .count(),
+            0,
+            "the skeleton tiles are gone once the real grid paints"
+        );
+    }
+
+    /// Skeleton-first for the album DETAIL page (F-P1): with the off-thread grouping wired, the
+    /// cold first frame at an open album paints the neutral hero SKELETON (no real tracklist),
+    /// and once the warmer settles the real page appears with its real track rows. Asserts the
+    /// skeleton-vs-real distinction (and the real track-row count), not `is_some`.
+    #[test]
+    fn album_detail_shows_a_page_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            album_detail(s, &p, cx, cx.env().scale)
+        }
+        let has = |rt: &Runtime<State>, key: &str| {
+            rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        // AlbA has two tracks (so the real tracklist has `album-track-0` and `-1`), AlbB one.
+        s.library = vec![
+            atv(1, "Artist", "AlbA"),
+            atv(2, "Artist", "AlbA"),
+            atv(3, "Artist", "AlbB"),
+        ];
+        s.warmer.wire(); // the grouping now builds off the UI thread -> page skeleton first
+        s.open_album = Some(crate::AlbumRef {
+            key: crate::views::albums::test_album_key(Some("AlbA")),
+            name: "AlbA".into(),
+            album: None,
+        });
+        s.route = crate::Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // cold: grouping not landed -> the album-detail page skeleton
+        assert!(
+            has(&rt, "album-skeleton-hero"),
+            "the cold first frame paints the album-detail skeleton hero"
+        );
+        assert!(
+            !has(&rt, "album-tracks"),
+            "no real tracklist before the off-thread grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.grouped_albums().len(),
+            2,
+            "the grouping resolves to the real 2 albums"
+        );
+        assert!(
+            has(&rt, "album-tracks"),
+            "the real tracklist appears after the grouping lands"
+        );
+        assert!(
+            !has(&rt, "album-skeleton-hero"),
+            "the skeleton hero is gone once the real page paints"
         );
     }
 

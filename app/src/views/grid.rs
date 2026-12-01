@@ -7,10 +7,11 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, col, row};
+use rune::{El, GrowthSpec, col, el, row};
 
 use crate::State;
-use crate::ui::space;
+use crate::theme::Palette;
+use crate::ui::{radius, space};
 
 /// The per-card builder a [`virtual_grid`] caller supplies: `(state, item_index,
 /// card_width) -> card element`. Boxed so the grid helper stays generic over the
@@ -109,6 +110,56 @@ pub(crate) fn virtual_grid(
         // the per-row key call, so the grid commits in time independent of its length
         // (a playback tick re-running the view otherwise re-keyed every grid row).
         .virtual_rows_version(0u8)
+}
+
+/// A neutral SKELETON grid, shown while the off-thread album/artist grouping is still
+/// building (F-P1): the same column rule + virtualization as [`virtual_grid`], but every
+/// cell is a muted placeholder tile (no data, no cover request). Painted on the cold
+/// first visit so the page appears instantly and establishes the scroll viewport; the
+/// real grid replaces it the frame the grouping lands. `circular` rounds the tile for the
+/// artists avatar; `caption_h` matches the real card's so the row stride (and thus the
+/// scroll height) is identical across the swap.
+pub(crate) fn skeleton_grid(
+    key: &'static str,
+    pane_w: f32,
+    circular: bool,
+    caption_h: f32,
+    p: &Palette,
+) -> El {
+    // Enough tiles to over-fill a tall viewport; `virtual_rows` builds only the on-screen
+    // window, so the surplus costs nothing.
+    let (cols, _) = responsive_grid(pane_w, MIN_CARD, space::GUTTER);
+    let count = cols.max(1) * 8;
+    let fill = p.muted;
+    virtual_grid(
+        key,
+        pane_w,
+        count,
+        1.0,
+        caption_h,
+        Rc::new(move |_s: &State, _pos: usize, card_w: f32| {
+            let corner = if circular { card_w * 0.5 } else { radius::MD };
+            col()
+                .key("skeleton-card")
+                .gap(space::SM)
+                .min_w(MIN_CARD)
+                .max_w(card_w + FILL_SLOP)
+                .grow(1.0)
+                .child(
+                    el().key("cover-area")
+                        .size(card_w, card_w)
+                        .radius(corner)
+                        .fill(fill),
+                )
+                .child(
+                    el().key("skeleton-line")
+                        .h(10.0)
+                        .w(card_w * 0.6)
+                        .radius(radius::SM)
+                        .fill(fill),
+                )
+        }),
+    )
 }
 
 #[cfg(test)]

@@ -15054,7 +15054,12 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     // cache assertions.
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(s.scans_viewer.unwrap().cur, 1);
-    s.media_v2.settle();
+    // Pump until the three scheduled decodes LAND (not a single `settle`, whose quiet-pump
+    // early-exit can return before a load-starved pool starts them - the residual flake source).
+    s.media_v2.settle_until_warmed(
+        &[scan_req(0), scan_req(1), scan_req(2)],
+        std::time::Duration::from_secs(10),
+    );
     for i in 0..3 {
         assert!(is_warm(&s, i), "a step warms neighbour {i}");
     }
@@ -15063,7 +15068,10 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     // page and its left neighbour.
     assert!(viewer_key(&mut s, &Key::End, false));
     assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
-    s.media_v2.settle();
+    s.media_v2.settle_until_warmed(
+        &[scan_req(len - 2), scan_req(len - 1)],
+        std::time::Duration::from_secs(10),
+    );
     assert!(is_warm(&s, len - 1), "the last page is warm");
     assert!(
         is_warm(&s, len - 2),

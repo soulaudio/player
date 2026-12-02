@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
@@ -235,13 +237,16 @@ pub(crate) struct MediaCache {
     /// the id's cover has decoded once. Populated from `pump`'s `MediaFrame::is_real_art`.
     /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
     art_present: RefCell<HashMap<u32, bool>>,
-    /// The in-memory presence set: which entities (by on-disk stem) currently have a custom
-    /// cover. Core exposes NO public "is there a custom cover?" query (`MediaStore::get` on a
-    /// `Custom` request with nothing set resolves to `Failed`, not derived art), so this is the
-    /// ONLY non-blocking custom-vs-derived signal the app has. Seeded by `reload_custom_presence`
-    /// (called from `rebind_library`) and kept in sync by every `set_custom`/`clear_custom`/
-    /// `rekey_custom`/`copy_custom`.
-    present_custom_stems: RefCell<HashSet<String>>,
+    /// The in-memory custom-cover index: on-disk stem -> the cover file's full path. Core exposes
+    /// NO public "is there a custom cover?" query (`MediaStore::get` on a `Custom` request with
+    /// nothing set resolves to `Failed`, not derived art), so this is the ONLY non-blocking
+    /// custom-vs-derived signal the app has. Storing the PATH (not just the stem) keeps
+    /// `custom_path` an O(1) lookup: the app calls it per visible custom-covered card per frame,
+    /// so it must not scan `custom_dir` each time (the old `CoverStore` was likewise a pure
+    /// in-memory map with no per-call stat). Seeded by `reload_custom_presence` (from
+    /// `rebind_library`) and kept in sync by every `set_custom`/`clear_custom`/`rekey_custom`/
+    /// `copy_custom` (which scan for the stem's path ONCE, on that rare write, not per frame).
+    present_custom: RefCell<HashMap<String, PathBuf>>,
     /// Uploaded textures for arbitrary local-file images (a playlist custom cover, a file-path
     /// detail hero, the crop preview), keyed by `path_key`. NOT routed through `MediaStore`
     /// (core keys custom art by entity, and these are raw paths with no entity); this is the
@@ -274,7 +279,7 @@ impl MediaCache {
             app_handle: None,
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
-            present_custom_stems: RefCell::new(HashSet::new()),
+            present_custom: RefCell::new(HashMap::new()),
             path_tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
             #[cfg(test)]
             warmed: RefCell::new(HashSet::new()),
@@ -536,10 +541,10 @@ impl MediaCache {
         self.art_present.borrow_mut().insert(id, present);
     }
 
-    /// Scan `custom_dir` for present cover stems (called by `rebind_library`). Mirrors core's
-    /// `CustomStore::open` scan but records only stems (never recurses, skips index.tsv/partials).
+    /// Scan `custom_dir` for present cover stems -> paths (called by `rebind_library`). Mirrors
+    /// core's `CustomStore::open` scan (never recurses, skips index.tsv/partials/non-cover exts).
     fn reload_custom_presence(&self) {
-        let mut present = HashSet::new();
+        let mut present = HashMap::new();
         if let Ok(read) = std::fs::read_dir(Self::custom_dir()) {
             for entry in read.flatten() {
                 let path = entry.path();
@@ -553,36 +558,46 @@ impl MediaCache {
                     continue;
                 }
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    present.insert(stem.to_string());
+                    present.insert(stem.to_string(), path.clone());
                 }
             }
         }
-        *self.present_custom_stems.borrow_mut() = present;
+        *self.present_custom.borrow_mut() = present;
+    }
+
+    /// Find the on-disk cover file for `stem` in `custom_dir` (any extension), if present. The
+    /// ONE place that scans the directory for a stem; it runs only on the rare write paths
+    /// (`set_custom`/`rekey_custom`/`copy_custom`) and the full `reload_custom_presence` rebind,
+    /// never per frame - the per-frame `custom_path` reads the recorded path from `present_custom`.
+    fn scan_stem_path(stem: &str) -> Option<PathBuf> {
+        std::fs::read_dir(Self::custom_dir())
+            .ok()?
+            .flatten()
+            .find_map(|e| {
+                let p = e.path();
+                (p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem)).then_some(p)
+            })
     }
 
     /// Whether a custom cover is set for `entity` (an in-memory lookup, no per-frame I/O). The
     /// app uses this to decide custom-vs-derived art per card (core returns `Failed` for a
     /// `Custom` request with nothing set, so the caller MUST gate on this first).
     pub(crate) fn has_custom(&self, entity: &MediaEntity) -> bool {
-        self.present_custom_stems
+        self.present_custom
             .borrow()
-            .contains(&custom_stem(entity))
+            .contains_key(&custom_stem(entity))
     }
 
-    /// The stored custom cover file path for `entity`, if set (scans `custom_dir` for the stem).
+    /// The stored custom cover file path for `entity`, if set. An O(1) in-memory lookup, NO
+    /// per-frame directory scan: the path was recorded in `present_custom` by the last
+    /// `reload_custom_presence`/`set_custom`/`rekey_custom`/`copy_custom`. This is called per
+    /// visible custom-covered card per frame, so it must not touch the filesystem (the old
+    /// `CoverStore::cover_path` was likewise a pure map lookup).
     pub(crate) fn custom_path(&self, entity: &MediaEntity) -> Option<PathBuf> {
-        if !self.has_custom(entity) {
-            return None;
-        }
-        let stem = custom_stem(entity);
-        std::fs::read_dir(Self::custom_dir())
-            .ok()?
-            .flatten()
-            .find_map(|e| {
-                let p = e.path();
-                (p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
-                    .then_some(p)
-            })
+        self.present_custom
+            .borrow()
+            .get(&custom_stem(entity))
+            .cloned()
     }
 
     /// Set `entity`'s custom cover from `src`. Delegates file storage to the core store (which
@@ -595,9 +610,11 @@ impl MediaCache {
         };
         let ok = store.set_custom(entity.clone(), src).is_ok();
         if ok {
-            self.present_custom_stems
-                .borrow_mut()
-                .insert(custom_stem(&entity));
+            let stem = custom_stem(&entity);
+            // Core just wrote the file; record its path once so `custom_path` stays O(1).
+            if let Some(path) = Self::scan_stem_path(&stem) {
+                self.present_custom.borrow_mut().insert(stem, path);
+            }
             self.forget(&MediaRequest::Custom(entity));
         }
         ok
@@ -610,7 +627,7 @@ impl MediaCache {
         if let Some(store) = self.store.as_ref() {
             let _ = store.clear_custom(entity.clone());
         }
-        self.present_custom_stems
+        self.present_custom
             .borrow_mut()
             .remove(&custom_stem(&entity));
         self.forget(&MediaRequest::Custom(entity));
@@ -625,9 +642,15 @@ impl MediaCache {
             .as_ref()
             .is_some_and(|s| s.rekey_custom(old.clone(), new.clone()).unwrap_or(false));
         if moved {
-            let mut p = self.present_custom_stems.borrow_mut();
-            p.remove(&custom_stem(&old));
-            p.insert(custom_stem(&new));
+            let old_stem = custom_stem(&old);
+            let new_stem = custom_stem(&new);
+            // The file now lives under `new_stem`; scan once for its path (rare rekey path).
+            let new_path = Self::scan_stem_path(&new_stem);
+            let mut p = self.present_custom.borrow_mut();
+            p.remove(&old_stem);
+            if let Some(path) = new_path {
+                p.insert(new_stem, path);
+            }
         }
         self.forget(&MediaRequest::Custom(old));
         self.forget(&MediaRequest::Custom(new));
@@ -643,9 +666,11 @@ impl MediaCache {
             .as_ref()
             .is_some_and(|s| s.copy_custom(old.clone(), new.clone()).unwrap_or(false));
         if copied {
-            self.present_custom_stems
-                .borrow_mut()
-                .insert(custom_stem(&new));
+            let new_stem = custom_stem(&new);
+            // A copy left a new file under `new_stem`; scan once for its path (rare copy path).
+            if let Some(path) = Self::scan_stem_path(&new_stem) {
+                self.present_custom.borrow_mut().insert(new_stem, path);
+            }
         }
         self.forget(&MediaRequest::Custom(old));
         self.forget(&MediaRequest::Custom(new));
@@ -719,7 +744,10 @@ impl MediaCache {
 
     #[cfg(test)]
     pub(crate) fn note_present_for_test(&self, stem: String) {
-        self.present_custom_stems.borrow_mut().insert(stem);
+        // Record the real file's path if the test wrote one (so `custom_path` resolves it), else
+        // a bare stem path (a has_custom-only fixture that never renders).
+        let path = Self::scan_stem_path(&stem).unwrap_or_else(|| Self::custom_dir().join(&stem));
+        self.present_custom.borrow_mut().insert(stem, path);
     }
 
     /// Test-only, NON-SCHEDULING warmth probe: has `req`'s `full` decode landed via `pump`/
@@ -729,6 +757,35 @@ impl MediaCache {
     #[cfg(test)]
     pub(crate) fn warmed_for_test(&self, req: &MediaRequest) -> bool {
         self.warmed.borrow().contains(req)
+    }
+
+    /// Test-only: pump the store until every request in `reqs` has a landed `full` decode
+    /// (recorded in `land` -> `warmed`), or `timeout` elapses. `settle` early-exits after three
+    /// quiet pumps, so under full-suite parallel load it can return before a CPU-starved pool has
+    /// even STARTED the already-scheduled decodes; this instead waits for the SPECIFIC expected
+    /// set, so a prefetch test asserts the decodes LAND without flaking on pool scheduling
+    /// latency. Non-scheduling: it issues no `get` (a prefetch that scheduled nothing can never
+    /// satisfy it - it just waits out the deadline and the caller's assertion fails), it only
+    /// drains completions.
+    #[cfg(test)]
+    pub(crate) fn settle_until_warmed(&self, reqs: &[MediaRequest], timeout: std::time::Duration) {
+        use std::time::Instant;
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            for (req, frame) in &store.pump() {
+                self.land(req, frame);
+            }
+            if reqs.iter().all(|r| self.warmed.borrow().contains(r)) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[cfg(test)]

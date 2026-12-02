@@ -5963,6 +5963,133 @@ fn missing_notice_renders_in_the_sources_page() {
     );
 }
 
+/// The one-time "library identity rebuilt" reassurance notice (host
+/// `Event::LibraryIdentityRebuilt`) renders on Settings -> Music Data when set, naming the
+/// affected root, and is absent otherwise. The event->state apply is covered elsewhere;
+/// this pins the RENDER.
+#[test]
+fn the_identity_rebuilt_notice_renders_in_the_sources_page() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.identity_rebuilt_notice = Some(PathBuf::from("/music/Live Sets"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // The interpolated basename is locale-independent, so assert on it (parallel tests
+    // mutate the global i18n locale).
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("identity-rebuilt-notice"))
+        .and_then(|e| e.text)
+        .expect("the identity-rebuilt notice renders when set");
+    assert!(
+        notice.contains("Live Sets"),
+        "the notice names the affected root: {notice:?}"
+    );
+
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.identity_rebuilt_notice = None;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("identity-rebuilt-notice").is_none(),
+        "absent when identity was not rebuilt"
+    );
+}
+
+/// The "source limit reached" notice (set when the user tries to add past `MAX_SOURCES`)
+/// renders on Settings -> Music Data when the flag is set, stating the cap, and is absent
+/// otherwise. The clear-on-rescan is covered by `apply_watch_clears_the_source_limit_notice`;
+/// this pins the RENDER.
+#[test]
+fn the_source_limit_notice_renders_in_the_sources_page() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.source_limit_notice = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("source-limit-notice"))
+        .and_then(|e| e.text)
+        .expect("the source-limit notice renders when the cap is hit");
+    assert!(
+        notice.contains(&soul_player_host::MAX_SOURCES.to_string()),
+        "the notice states the cap (locale-independent number): {notice:?}"
+    );
+
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.source_limit_notice = false;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("source-limit-notice").is_none(),
+        "absent when under the cap"
+    );
+}
+
+/// A connected remote whose live index version is ahead of the one last synced shows an
+/// "update available" cue with a Sync-now button on its row (`remote_update_available`),
+/// and a remote synced up to date shows none.
+#[test]
+fn a_remote_with_a_newer_index_shows_a_sync_now_cue() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let url = "http://up.test:8080";
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // Live index version is 3 (from online_remote_status); we last synced at 2.
+    s.remote_synced_index.insert(url.to_string(), 2);
+    s.sources = vec![online_remote_status(url)];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("remote-update-0").is_some(),
+        "a remote whose index advanced shows the Sync-now cue"
+    );
+
+    // Synced up to date (2 -> 3 would be stale; here synced == live): no cue.
+    let mut s2 = settings_state(&[], &[]);
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.remote_synced_index.insert(url.to_string(), 3);
+    s2.sources = vec![online_remote_status(url)];
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("remote-update-0").is_none(),
+        "a remote synced up to date shows no cue"
+    );
+}
+
 /// The Missing files card shows the count + Review when something is missing,
 /// and is absent on a healthy library.
 #[test]

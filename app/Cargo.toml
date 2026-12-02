@@ -467,3 +467,26 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce3
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_windows" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_atspi_common" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_macos" }
+
+# LOCAL cross-repo dev: build against the local soul-audio-core worktree carrying the
+# streaming-scan change (branched off the pinned rev 65cc829, so only the scan code
+# differs). Temporary for end-to-end work; the eventual bump pins the published rev.
+[patch."https://github.com/soulaudio/soul-audio-core"]
+soul-audio-artbake = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-artbake" }
+soul-audio-catalog = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-catalog" }
+soul-audio-control = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-control" }
+soul-audio-core = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-core" }
+soul-audio-desktop = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-desktop" }
+soul-audio-dsp = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-dsp" }
+soul-audio-engine = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-engine" }
+soul-audio-eq = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-eq" }
+soul-audio-import = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-import" }
+soul-audio-index = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-index" }
+soul-audio-library = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-library" }
+soul-audio-loudness = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-loudness" }
+soul-audio-multicatalog = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-multicatalog" }
+soul-audio-organize = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-organize" }
+soul-audio-playlist = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-playlist" }
+soul-audio-queue = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-queue" }
+soul-audio-repository = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-repository" }
+soul-audio-tags = { path = "D:/dev/soulaudio/core-scan-streaming/crates/soul-audio-tags" }

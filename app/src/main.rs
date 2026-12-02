@@ -3002,6 +3002,75 @@ pub(crate) fn scan_in_background(
     }
 }
 
+/// Like [`scan_in_background`], but STREAMING: `op` is handed an `on_partial` callback
+/// it invokes with the growing library views as each source folder finishes baking, so
+/// the UI fills in folder-by-folder DURING the scan. Each partial is marshalled to the
+/// UI thread and applied via `apply_partial`; the final [`WatchUpdate`] lands through
+/// `apply_final` (the authoritative result). Falls back to synchronous (collect the
+/// partials, then apply them in order, then the final) when there is no `app_handle`,
+/// so headless tests exercise the same path.
+pub(crate) fn scan_in_background_streaming(
+    s: &mut State,
+    op: impl FnOnce(
+        &PlayerHandle,
+        &mut dyn FnMut(Vec<soul_player_host::TrackView>),
+    ) -> anyhow::Result<WatchUpdate>
+    + Send
+    + 'static,
+    apply_partial: fn(&mut State, Vec<soul_player_host::TrackView>),
+    apply_final: fn(&mut State, WatchUpdate),
+    on_err: fn(&mut State, anyhow::Error),
+) {
+    match s.app_handle.clone() {
+        Some(handle) => {
+            let host = s.host.clone();
+            let h2 = handle.clone();
+            std::thread::spawn(move || {
+                let mut on_partial = |views: Vec<soul_player_host::TrackView>| {
+                    h2.update(move |s: &mut State, _tx: &mut Tx| apply_partial(s, views));
+                };
+                match op(&host, &mut on_partial) {
+                    Ok(up) => handle.update(move |s: &mut State, _tx: &mut Tx| apply_final(s, up)),
+                    Err(e) => handle.update(move |s: &mut State, _tx: &mut Tx| on_err(s, e)),
+                }
+            });
+        }
+        None => {
+            // Synchronous (no app_handle, e.g. tests): can't borrow `s` while `s.host`
+            // is borrowed by `op`, so collect the partials, then apply them in order
+            // once the scan returns, then the final update.
+            let mut collected: Vec<Vec<soul_player_host::TrackView>> = Vec::new();
+            let r = {
+                let mut on_partial =
+                    |views: Vec<soul_player_host::TrackView>| collected.push(views);
+                op(&s.host, &mut on_partial)
+            };
+            for views in collected {
+                apply_partial(s, views);
+            }
+            match r {
+                Ok(up) => apply_final(s, up),
+                Err(e) => on_err(s, e),
+            }
+        }
+    }
+}
+
+/// Apply ONE streaming partial from an in-progress scan: grow the displayed library so
+/// Albums / Tracks / Artists fill in folder-by-folder while the scan runs. Deliberately
+/// minimal: it does NOT clear the scan UI (`scan_progress` / `scanning_sources` stay, the
+/// scan is still going) and does NOT persist or remap (the completing [`apply_watch`]
+/// replaces this with the authoritative library). Monotonic: a partial smaller than the
+/// current library is ignored, so an in-place rescan never momentarily SHRINKS the view
+/// before it grows past the old count.
+pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackView>) {
+    if views.len() < s.library.len() {
+        return;
+    }
+    s.library = views;
+    reapply_sort(s);
+}
+
 /// Default failure handler for a background scan: record it. Most scans (a Sources
 /// rescan, enable/disable, add/remove a folder) have no gating to unwind, so the only
 /// bug was the silent drop that made a failure undiagnosable.
@@ -5791,9 +5860,13 @@ fn main() -> anyhow::Result<()> {
                     .map(|x| x.path.clone())
                     .collect();
                 mark_sources_scanning(s, local_roots);
-                scan_in_background(
+                // Streaming: the restored library fills in folder-by-folder as the scan
+                // runs (each folder's partial lands via `apply_partial`), instead of
+                // appearing all at once when the whole scan completes.
+                scan_in_background_streaming(
                     s,
-                    |host| host.rescan_sources(),
+                    |host, on_partial| host.rescan_sources_streaming(on_partial),
+                    apply_partial,
                     apply_startup_scan,
                     startup_scan_failed,
                 );

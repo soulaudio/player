@@ -4529,6 +4529,136 @@ fn e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them() {
     );
 }
 
+/// CROSS-REPO e2e: a streaming rescan (app -> host -> core `scan_many_incremental_streaming`)
+/// publishes the library growing FOLDER-BY-FOLDER (`on_partial` fires once per source folder
+/// with the cumulative views), and the final `WatchUpdate` carries the whole library. This
+/// exercises the real core streaming path through the host against real files on disk.
+#[test]
+fn rescan_sources_streaming_fills_folder_by_folder_e2e() {
+    let a = e2e_lib_dir("hstream_a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &a,
+        "Aa/02.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=2", "TITLE=A2"]),
+    );
+    let b = e2e_lib_dir("hstream_b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(a, true), (b, true)])
+        .expect("configure the two sources");
+
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .rescan_sources_streaming(&mut |views| partial_counts.push(views.len()))
+        .expect("streaming rescan");
+
+    assert_eq!(
+        partial_counts,
+        vec![2, 3],
+        "the library is published folder-by-folder: folder A (2), then A+B (3): {partial_counts:?}"
+    );
+    assert_eq!(
+        final_up.views.len(),
+        3,
+        "the final WatchUpdate carries the whole library"
+    );
+}
+
+/// `apply_partial` grows the displayed library as streaming partials arrive, WITHOUT
+/// clearing the scan UI (the scan is still running), and is monotonic (a smaller partial
+/// never shrinks the view before it grows past the old count).
+#[test]
+fn apply_partial_grows_the_library_and_keeps_the_scan_ui() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 3,
+    });
+    s.scanning_sources = vec![PathBuf::from("D:\\Music")];
+
+    // A partial fills the (empty) library...
+    apply_partial(&mut s, vec![album_track(0, "A1"), album_track(1, "A2")]);
+    assert_eq!(s.library.len(), 2, "the partial fills the library");
+    assert!(
+        s.scan_progress.is_some() && !s.scanning_sources.is_empty(),
+        "the scan UI stays while the scan is still running"
+    );
+
+    // ...a smaller partial is ignored (never shrinks)...
+    apply_partial(&mut s, vec![album_track(0, "A1")]);
+    assert_eq!(
+        s.library.len(),
+        2,
+        "a smaller partial never shrinks the view"
+    );
+
+    // ...a larger partial grows it.
+    apply_partial(
+        &mut s,
+        vec![
+            album_track(0, "A1"),
+            album_track(1, "A2"),
+            album_track(2, "B1"),
+        ],
+    );
+    assert_eq!(s.library.len(), 3, "a larger partial grows the view");
+}
+
+/// CROSS-REPO e2e through the APP primitive: `scan_in_background_streaming` (synchronous
+/// in tests) drives the real host streaming scan, applies each partial, then the final.
+/// The library ends complete, proving the whole app -> host -> core chain.
+#[test]
+fn scan_in_background_streaming_applies_partials_then_the_final_e2e() {
+    let a = e2e_lib_dir("appstream_a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("appstream_b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a, true), (b, true)])
+        .expect("configure");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.library.len(),
+        2,
+        "both tracks present after the initial scan"
+    );
+
+    // Drive a streaming rescan through the app primitive (synchronous: applies partials
+    // in order, then the final).
+    crate::scan_in_background_streaming(
+        &mut s,
+        |host, on_partial| host.rescan_sources_streaming(on_partial),
+        crate::apply_partial,
+        apply_watch,
+        crate::log_scan_error,
+    );
+    assert_eq!(
+        s.library.len(),
+        2,
+        "the streaming rescan lands the full library through the app chain"
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]

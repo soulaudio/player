@@ -1302,7 +1302,26 @@ impl PlayerHandle {
     /// [`rescan_build`](Self::rescan_build).
     fn rescan_compute(&self) -> anyhow::Result<ScanReport> {
         let cfg = self.inner.folders.lock().expect("folders mutex").clone();
-        self.rescan_build(cfg, None)
+        self.rescan_build(cfg, None, None)
+    }
+
+    /// Like [`rescan_sources`](Self::rescan_sources) (a full rescan of every enabled +
+    /// reachable root), but STREAMING: `on_partial` is called with the growing
+    /// [`TrackView`] list as each source folder finishes baking, so a UI can fill in
+    /// folder-by-folder during the scan, and the progress ticks report one grand total
+    /// across all folders. The returned [`WatchUpdate`] is the final, authoritative
+    /// result (identical to a plain rescan); the partials are a view-only preview.
+    pub fn rescan_sources_streaming(
+        &self,
+        on_partial: &mut dyn FnMut(Vec<TrackView>),
+    ) -> anyhow::Result<WatchUpdate> {
+        let cfg = self.inner.folders.lock().expect("folders mutex").clone();
+        let report = self.rescan_build(cfg, None, Some(on_partial))?;
+        let up = report.update;
+        self.emit_scan_events(report.scan_events);
+        self.emit_skips(report.skipped);
+        self.rearm_watcher();
+        Ok(up)
     }
 
     /// A **scoped** rescan: re-read only the roots in `affected` (that are enabled +
@@ -1315,7 +1334,7 @@ impl PlayerHandle {
         affected: &std::collections::HashSet<PathBuf>,
     ) -> anyhow::Result<ScanReport> {
         let cfg = self.inner.folders.lock().expect("folders mutex").clone();
-        self.rescan_build(cfg, Some(affected))
+        self.rescan_build(cfg, Some(affected), None)
     }
 
     /// The scan itself, **without emitting any event**: (incrementally) re-read the
@@ -1329,6 +1348,7 @@ impl PlayerHandle {
         &self,
         cfg: Vec<FolderConfig>,
         affected: Option<&std::collections::HashSet<PathBuf>>,
+        on_partial: Option<&mut dyn FnMut(Vec<TrackView>)>,
     ) -> anyhow::Result<ScanReport> {
         use std::collections::HashSet;
         // The enabled + reachable subset of the configured set, in configured order:
@@ -1388,17 +1408,45 @@ impl PlayerHandle {
         // one snapshot rebuild. The progress ticks fan out live on the scanning thread.
         let outcome = {
             let mut store = self.inner.store.lock().expect("store mutex");
-            store.rescan(
-                &to_scan,
-                &configured,
-                affected,
-                &loud,
-                ceiling,
-                &target,
-                &mut |p| self.broadcast_scan_progress(Some(p)),
-                &still_current,
-                &*persister,
-            )
+            match on_partial {
+                // Streaming: forward each growing library snapshot the scan publishes as
+                // TrackViews, so the UI fills in folder-by-folder. The core partial
+                // `Library` is wrapped in a backend projection to build views the same
+                // way the final `views()` does (remote + loudness marks included).
+                Some(cb) => {
+                    let mut emit_partial = |core_lib: soul_audio_library::Library| {
+                        let backend =
+                            soul_player_backend::library::Library::from_core(Arc::new(core_lib));
+                        let mut views = backend.views();
+                        self.mark_remote(&mut views);
+                        self.mark_loudness(&mut views);
+                        cb(views);
+                    };
+                    store.rescan_streaming(
+                        &to_scan,
+                        &configured,
+                        affected,
+                        &loud,
+                        ceiling,
+                        &target,
+                        &mut |p| self.broadcast_scan_progress(Some(p)),
+                        &mut emit_partial,
+                        &still_current,
+                        &*persister,
+                    )
+                }
+                None => store.rescan(
+                    &to_scan,
+                    &configured,
+                    affected,
+                    &loud,
+                    ceiling,
+                    &target,
+                    &mut |p| self.broadcast_scan_progress(Some(p)),
+                    &still_current,
+                    &*persister,
+                ),
+            }
         };
         // Terminal tick: the scan is over (whether it succeeded or errored), so retire
         // any progress indicator. Emitted on this same ordered stream *after* every
@@ -4800,7 +4848,7 @@ mod tests {
                 enabled: true,
             },
         ];
-        let report = h.rescan_build(stale_cfg, None).unwrap();
+        let report = h.rescan_build(stale_cfg, None, None).unwrap();
 
         assert_eq!(
             h.views().len(),

@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use soul_player_host::media::MediaEntity;
+use soul_player_host::media::{AlbumKey, MediaEntity};
 
 use crate::media::store_wrapper::{custom_stem, slug};
 
@@ -43,6 +43,15 @@ pub(crate) fn migrate_legacy_title_covers(
         return;
     }
     for (title, entity) in albums {
+        // Skip an unlocated title-only identity (a key shared by every same-title album): a
+        // legacy cover must never be relinked onto a shared stem. Mirrors the old
+        // CoverStore::adopt_identity_covers `located` guard - load-bearing now that this
+        // migration is the sole legacy-cover path after Task 13.
+        if let MediaEntity::Album(AlbumKey::Path(key)) = &entity
+            && soul_player_host::is_unlocated_album_identity_key(key)
+        {
+            continue;
+        }
         let legacy_stem = format!("album-{}", slug(&title));
         let Some(src) = legacy.get(&legacy_stem) else {
             continue;
@@ -63,7 +72,6 @@ pub(crate) fn migrate_legacy_title_covers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soul_player_host::media::{AlbumKey, MediaEntity};
 
     #[test]
     fn a_legacy_title_cover_is_relinked_to_the_uid_stem() {
@@ -156,6 +164,41 @@ mod tests {
             std::fs::read(&legacy).unwrap(),
             b"legacy cover",
             "the legacy file's own bytes are untouched"
+        );
+    }
+
+    /// An unlocated, title-only identity ([`soul_player_host::unlocated_album_identity_key`])
+    /// is shared by EVERY same-title album (no server, no folder to tell them apart), so a
+    /// legacy cover must never be relinked onto its shared stem - mirrors the old
+    /// `CoverStore::adopt_identity_covers`'s `located` guard. The legacy file stays exactly
+    /// where it was, and no `albumid-*` destination is ever created.
+    #[test]
+    fn an_unlocated_title_identity_is_not_relinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("album-old-title.jpg");
+        std::fs::write(&legacy, b"legacy cover").unwrap();
+        let unlocated_key = soul_player_host::unlocated_album_identity_key("Old Title");
+        assert!(
+            soul_player_host::is_unlocated_album_identity_key(&unlocated_key),
+            "the fixture key is actually unlocated"
+        );
+        let entity = MediaEntity::Album(AlbumKey::Path(unlocated_key));
+
+        migrate_legacy_title_covers(dir.path(), [("Old Title".to_string(), entity)].into_iter());
+
+        assert!(
+            legacy.exists(),
+            "an unlocated identity's legacy cover is never relinked"
+        );
+        let any_albumid_dst = std::fs::read_dir(dir.path()).unwrap().flatten().any(|e| {
+            e.path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("albumid-"))
+        });
+        assert!(
+            !any_albumid_dst,
+            "no albumid- destination is created for an unlocated identity"
         );
     }
 }

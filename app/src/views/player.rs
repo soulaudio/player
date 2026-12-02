@@ -12,10 +12,10 @@ use std::path::Path;
 
 use rune::tok::motion;
 use rune::{Align, Cursor, Cx, El, Icon, Image, SurfaceFit, WheelEvent, col, el, icon, row, text};
-use soul_player_host::generated_cover;
+use soul_player_host::media::{album_seed, artist_seed};
 use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
 
-use crate::media::{DisplaySize, MediaKey};
+use crate::media::{CoreDisplaySize as DisplaySize, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
@@ -215,8 +215,8 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
     let t = s.track(id)?;
     t.album
         .as_deref()
-        .and_then(generated_cover::album_seed)
-        .or_else(|| t.artist.as_deref().and_then(generated_cover::artist_seed))
+        .and_then(album_seed)
+        .or_else(|| t.artist.as_deref().and_then(artist_seed))
 }
 
 /// The best tier of a resolved [`MediaFrame`] available RIGHT NOW: the decoded cover if ready,
@@ -251,6 +251,18 @@ pub(crate) fn image_el(
     cover_placeholder(size, corner, p)
 }
 
+/// Adapt `media_v2`'s (`MediaCacheV2`) progressive frame to the shape [`image_el`] draws.
+/// `MediaFrameV2` and the old `MediaFrame` carry the identical `{ full, placeholder }` fields
+/// (the wrapper mirrors the old cache's shape on purpose) but are distinct nominal types, so the
+/// rewired helpers below funnel through here rather than widening `image_el`'s own signature -
+/// `detail_page.rs`'s still-not-rewired `image_el` call (Task 10) keeps compiling unchanged.
+fn frame_v2(f: crate::media::MediaFrameV2) -> crate::media::MediaFrame {
+    crate::media::MediaFrame {
+        full: f.full,
+        placeholder: f.placeholder,
+    }
+}
+
 /// An artist avatar: the cover track's real art if it has any, else the generated cover
 /// seeded by the **artist** (not the album), so an art-less artist keeps one look everywhere.
 pub fn artist_cover(
@@ -262,20 +274,19 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the `Artist`
-    // key resolves the cover track's real art if it carries any, else the generated cover seeded
-    // by the ARTIST (not the album, so an art-less artist keeps one look everywhere), all inside
-    // the module's off-thread `produce`. The view gets the best tier instantly and fills in later.
-    let frame = s.media.image(
-        MediaKey::Artist {
+    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the
+    // `ArtistAvatar` request resolves the cover track's real art if it carries any, else the
+    // generated cover seeded by the ARTIST (not the album, so an art-less artist keeps one look
+    // everywhere), all inside the store's off-thread decode. The view gets the best tier
+    // instantly and fills in later.
+    let frame = s.media_v2.image(
+        MediaRequest::ArtistAvatar {
             cover_id,
-            seed: generated_cover::artist_seed(artist),
+            seed: artist_seed(artist),
         },
-        &s.host,
-        s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover TILE at `size` pt: the track's decoded art if ready, else its generated
@@ -320,16 +331,20 @@ fn track_cover(
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    let frame = s.media.image(
-        MediaKey::TrackEmbedded {
-            id,
-            seed: generated_seed_for_track(s, id),
-        },
-        &s.host,
-        s.app_handle.clone(),
-        want,
-    );
-    image_el(frame, size, corner, p, fit)
+    // Known-art-less tracks go straight to the seeded generated cover (no flash); otherwise
+    // request the track cover (embedded/external), which decodes on the worker. Core's
+    // `TrackCover` folds embedded-else-generated in but carries no seed (unlike the old folded
+    // `TrackEmbedded { id, seed }`), and resolves to `Failed` for an art-less track, so this
+    // two-phase resolve is the app-side replacement: the art-presence cache is cold (`None`) on
+    // the first frame, which still requests `TrackCover`; once `pump` lands that decode and
+    // records `false`, later frames request `Generated` directly, matching the old progressive
+    // behavior (skeleton while an arted track decodes, seeded cover once confirmed art-less).
+    let req = match s.media_v2.art_present_cached(id) {
+        Some(false) => MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0)),
+        _ => MediaRequest::TrackCover(id),
+    };
+    let frame = s.media_v2.image(req, want);
+    image_el(frame_v2(frame), size, corner, p, fit)
 }
 
 /// A rounded cover box at `size` pt showing the generated gradient for `seed` (the deterministic
@@ -337,13 +352,11 @@ fn track_cover(
 /// UI thread through the same pipeline as every other tile. Shared by the playlist grid + detail
 /// for an empty playlist, mirroring how an art-less album shows its generated cover.
 pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scale: f32) -> El {
-    let frame = s.media.image(
-        MediaKey::Generated(seed),
-        &s.host,
-        s.app_handle.clone(),
+    let frame = s.media_v2.image(
+        MediaRequest::Generated(seed),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -358,21 +371,19 @@ pub fn cover_from_path(
     p: &Palette,
     scale: f32,
 ) -> El {
-    let frame = s.media.image(
-        MediaKey::CustomCover(path.to_path_buf()),
-        &s.host,
-        s.app_handle.clone(),
-        DisplaySize { px: size, scale },
-    );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    let frame = s
+        .media_v2
+        .image_from_path(path, DisplaySize { px: size, scale });
+    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
-/// cover thumbnail (`MediaKey::AlbumCover` -> `host.cover_thumb`), resolved off the UI thread
-/// like every other tile (the module returns the best tier instantly and fetches the rest on
-/// the worker). Used only for a remote album card (`media_card`), where `host.art` has no local
-/// file to read; a LOCAL album keeps the embedded / generated [`cover`] path. A failed fetch
-/// (no server cover, offline) resolves to the neutral placeholder, never a wrong image.
+/// cover thumbnail (`MediaRequest::AlbumCover` -> core's `RemoteMediaSource`), resolved off
+/// the UI thread like every other tile (the store returns the best tier instantly and fetches
+/// the rest on the worker). Used only for a remote album card (`media_card`), where `host.art`
+/// has no local file to read; a LOCAL album keeps the embedded / generated [`cover`] path. A
+/// failed fetch (no server cover, offline) resolves to the neutral placeholder, never a wrong
+/// image.
 pub fn remote_album_cover(
     s: &State,
     album: AlbumUidRef,
@@ -381,20 +392,14 @@ pub fn remote_album_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    let frame = s.media.image(
-        MediaKey::AlbumCover {
+    let frame = s.media_v2.image(
+        MediaRequest::AlbumCover {
             source_uid: album.source_uid,
             album_uid: album.album_uid,
-            // A remote cover carries no cheap content version to stamp; its (source_uid,
-            // album_uid) identity keys the tile, and the server thumbnail is treated as
-            // stable for the session (it is re-fetched on a fresh run, never disk-persisted).
-            stamp: 0,
         },
-        &s.host,
-        s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a
@@ -1181,9 +1186,21 @@ mod tests {
 
     /// An album with no art (no embedded picture, no folder image) gets the generated cover:
     /// every track of it shares one decoded image, it decodes, and it's the album's seed.
+    ///
+    /// The seed itself is checked against core's `soul_player_host::media::album_seed` (Task 9
+    /// moved `generated_seed_for_track` onto it), NOT the app's own (soon-deleted, Task 13)
+    /// `generated_cover::album_seed`. CONCERN found while rewiring: the two currently disagree,
+    /// because core's ported `soul-audio-media::generated` is still pinned at
+    /// `ALGO_VERSION == 1` while the app's `generated_cover.rs` has since bumped to
+    /// `ALGO_VERSION == 2` (the multi-blob look); so `media_session.rs`'s Now Playing art and
+    /// `genres.rs`'s cover (both still calling the app's `generated_cover` directly) now render
+    /// a DIFFERENT picture for the same art-less album/artist than this module's
+    /// `media_v2`-routed tiles do. Flagged for the reviewer; fixing it means bumping core's
+    /// `ALGO_VERSION` back in sync, out of this task's scope since `generated.rs` lives in the
+    /// external `soul-audio-core` repo.
     #[test]
     fn art_less_tracks_get_their_albums_generated_cover() {
-        use soul_player_host::generated_cover as gc;
+        use soul_player_host::media::album_seed;
         let dir = std::env::temp_dir().join(format!("soul-gen-cover-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // meta.wav carries tags but no picture; two copies = one art-less album.
@@ -1203,7 +1220,7 @@ mod tests {
 
         s.media.wire(Arc::new(|| {}));
         let seed = generated_seed_for_track(&s, a).expect("album seed");
-        assert_eq!(Some(seed), gc::album_seed(&album));
+        assert_eq!(Some(seed), album_seed(&album));
         assert_eq!(
             generated_seed_for_track(&s, b),
             Some(seed),

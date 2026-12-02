@@ -13,6 +13,12 @@ pub(crate) enum MediaKey {
         id: u32,
         seed: Option<u64>,
     },
+    // `#[allow(dead_code)]`: Task 9 moved `player.rs`'s `artist_cover` off this variant onto
+    // `MediaRequest::ArtistAvatar`; it is still matched by `mod.rs`'s own retained logic/tests
+    // but, with `player.rs` rewired, no production call site constructs it anymore. Temporary
+    // until Task 10/11 rewires the remaining `s.media.image` call sites (or Task 13 deletes this
+    // enum outright), per the Task 9 brief's documented fallback for this exact situation.
+    #[allow(dead_code)]
     Artist {
         cover_id: u32,
         seed: Option<u64>,
@@ -29,6 +35,11 @@ pub(crate) enum MediaKey {
         index: u32,
         stamp: u64,
     },
+    // `#[allow(dead_code)]`: same as `Artist` above - `player.rs`'s `remote_album_cover` moved
+    // onto `MediaRequest::AlbumCover`, leaving no production constructor for this variant until
+    // Task 10/11 rewires the rest (`albums.rs`/`media_card.rs` currently only mention it in
+    // comments).
+    #[allow(dead_code)]
     AlbumCover {
         source_uid: u64,
         album_uid: u32,

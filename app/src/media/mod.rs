@@ -311,7 +311,7 @@ impl MediaCache {
         // with the thumb-size bucket (so the disk entry is size-aware), and `finish` compares it
         // to detect a stale completion. It is derived from in-memory ids / a cheap stat, never a
         // blocking cover read on the UI thread (F1), and is memoized per key regardless.
-        let content = self.content_stamp(&key);
+        let content = self.content_stamp(&key, host);
         // Only the Thumb tier is disk-cached.
         let disk_key = if tier == Tier::Thumb {
             content.map(|s| disk_stamp(s, target_px(tier, want)))
@@ -442,29 +442,35 @@ impl MediaCache {
 
     /// Memoized `stamp_for`: compute the content stamp once per key and cache it (`None`
     /// included), so a pending cover doesn't re-stat its file every frame.
-    fn content_stamp(&self, key: &MediaKey) -> Option<u64> {
+    fn content_stamp(&self, key: &MediaKey, host: &PlayerHandle) -> Option<u64> {
         if let Some(s) = self.stamps.borrow().get(key).copied() {
             return s;
         }
-        let s = self.stamp_for(key);
+        let s = self.stamp_for(key, host);
         self.stamps.borrow_mut().insert(key.clone(), s);
         s
     }
 
     /// The content stamp that keys the disk cache per source variant. The rule is cheap and
     /// in-memory ON THE UI THREAD: core's content hash where it already rides in the key (scans /
-    /// remote covers), a cheap (size, mtime) stat for a custom-cover FILE path, or the track /
-    /// cover id itself for an embedded cover. `None` for sources that decode to encoded PNGs
+    /// remote covers), a cheap (size, mtime) stat for a custom-cover FILE path, or the track's
+    /// stable AUDIO KEY for an embedded cover. `None` for sources that decode to encoded PNGs
     /// (generated covers), which are not disk-cached.
     ///
-    /// F1 (nav-instant): an embedded cover is keyed by its track / cover id, NOT by a hash of the
-    /// embedded bytes. Hashing the bytes meant a full `host.art(id)` read (open the audio file,
-    /// extract the PICTURE block) on the UI thread inside `image` for every pending tile. The id
-    /// is already in the key, so keying by it moves the ONLY remaining byte read onto the decode
-    /// worker (see `produce`). The id is stable within a library bake; a rescan that renumbers ids
-    /// changes the disk key (a re-decode, never a stale serve), and embedded art is not replaced
-    /// in place the way a custom-cover file is (so no staleness guard is needed for it).
-    fn stamp_for(&self, key: &MediaKey) -> Option<u64> {
+    /// Why the audio key and not the track id: the track `id` is a VOLATILE per-bake index, so a
+    /// rescan or a different library can hand the same id to a DIFFERENT track, and the disk cache
+    /// (keyed by the stamp) would then serve that other track's cached thumb for it (the "every
+    /// track shows one wrong cover" bug). The audio key is core's stable CONTENT hash: the same
+    /// audio always keys the same thumb, across rescans and libraries, and two different tracks
+    /// never collide. `host.audio_key` is an in-memory index lookup, NOT a `host.art` file read (so
+    /// no blocking cover read on the UI thread, F1), and the result is memoized per key. Falls back
+    /// to the id only when there is no audio key (a pre-v9 index, or a remote track).
+    fn stamp_for(&self, key: &MediaKey, host: &PlayerHandle) -> Option<u64> {
+        let stable = |id: u32| {
+            host.audio_key(id)
+                .filter(|k| *k != 0)
+                .unwrap_or(u64::from(id))
+        };
         match key {
             MediaKey::Scan { stamp, .. } | MediaKey::AlbumCover { stamp, .. } => Some(*stamp),
             MediaKey::CustomCover(path) => {
@@ -476,8 +482,8 @@ impl MediaCache {
                     .map_or(0, |d| d.as_secs() as u32);
                 Some(key::mix_stamp(0, m.len(), mtime))
             }
-            MediaKey::TrackEmbedded { id, .. } => Some(u64::from(*id)),
-            MediaKey::Artist { cover_id, .. } => Some(u64::from(*cover_id)),
+            MediaKey::TrackEmbedded { id, .. } => Some(stable(*id)),
+            MediaKey::Artist { cover_id, .. } => Some(stable(*cover_id)),
             // A generated cover decodes to an encoded PNG and is not disk-cached.
             MediaKey::Generated(_) => None,
         }
@@ -663,22 +669,6 @@ impl MediaCache {
     #[cfg(test)]
     pub(crate) fn note_art_present_for_test(&self, id: u32, present: bool) {
         lock_art(&self.art_present).insert(id, present);
-    }
-
-    /// Test-only: the content-addressed id of a cached custom-cover texture (whichever tier /
-    /// size is cached), or `None`. Lets a call-site test assert `forget_path` ran, by checking a
-    /// re-decode of a replaced file yields a DIFFERENT id (ids are content-addressed).
-    #[cfg(test)]
-    pub(crate) fn cached_path_id(&self, path: &Path) -> Option<rune::ImageId> {
-        let key = MediaKey::CustomCover(path.to_path_buf());
-        for tier in [Tier::Full, Tier::Thumb] {
-            for &bucket in &BUCKETS {
-                if let Some(img) = self.mem.borrow_mut().get(&(key.clone(), tier, bucket)) {
-                    return Some(img.id());
-                }
-            }
-        }
-        None
     }
 
     /// Test-only: point the disk cache at a tempdir (production wires the app cache dir).
@@ -1183,37 +1173,45 @@ mod tests {
         );
     }
 
-    /// F1 (nav-instant): an embedded cover's disk-cache stamp is derived from the track / cover
-    /// id already in the key, NOT from a `host.art` read of the embedded bytes. So `content_stamp`
-    /// does NO blocking cover read on the UI thread: an OFFLINE host (whose `art` is always None)
-    /// still yields a stable, non-`None` stamp. The pre-F1 rule (hash the embedded bytes) returned
-    /// `None` here, which is exactly the per-tile UI-thread tag read that caused the nav lag.
+    /// An embedded cover's disk-cache stamp prefers the track's stable AUDIO KEY and falls back to
+    /// its id when there is none. This test uses an OFFLINE host (no library, so no audio key), so
+    /// every embedded/artist stamp falls back to the id, and `content_stamp` does NO blocking cover
+    /// read on the UI thread either way (the audio-key lookup is an in-memory index read, not a
+    /// `host.art` file read, F1). The audio-key preference itself (the fix for the stale-disk-cache
+    /// bug where a reused id served a different track's thumb) is exercised by the e2e render.
     #[test]
-    fn an_embedded_cover_stamp_comes_from_the_id_not_a_blocking_tag_read() {
-        let media = MediaCache::new(); // unwired: no pool, no host needed to stamp
+    fn an_embedded_cover_stamp_falls_back_to_the_id_without_an_audio_key() {
+        let media = MediaCache::new(); // unwired: no pool
+        let host = PlayerHandle::offline(); // no library -> audio_key is always None
         assert_eq!(
-            media.content_stamp(&MediaKey::TrackEmbedded { id: 42, seed: None }),
+            media.content_stamp(&MediaKey::TrackEmbedded { id: 42, seed: None }, &host),
             Some(42),
-            "the track cover is keyed by its id, with no cover read"
+            "no audio key -> the track cover falls back to its id, with no cover read"
         );
         assert_eq!(
-            media.content_stamp(&MediaKey::TrackEmbedded {
-                id: 42,
-                seed: Some(0xABCD)
-            }),
+            media.content_stamp(
+                &MediaKey::TrackEmbedded {
+                    id: 42,
+                    seed: Some(0xABCD)
+                },
+                &host
+            ),
             Some(42),
-            "the generated-fallback seed does not change the id-derived stamp"
+            "the generated-fallback seed does not change the stamp"
         );
         assert_eq!(
-            media.content_stamp(&MediaKey::Artist {
-                cover_id: 7,
-                seed: None
-            }),
+            media.content_stamp(
+                &MediaKey::Artist {
+                    cover_id: 7,
+                    seed: None
+                },
+                &host
+            ),
             Some(7),
-            "an artist avatar is keyed by its cover id, with no cover read"
+            "an artist avatar falls back to its cover id"
         );
         // A generated cover decodes to an encoded PNG and is not disk-cached, so it has no stamp.
-        assert_eq!(media.content_stamp(&MediaKey::Generated(1)), None);
+        assert_eq!(media.content_stamp(&MediaKey::Generated(1), &host), None);
     }
 
     /// The folded generated-FALLBACK arm (`TrackEmbedded { None => seed }`, and the same for an

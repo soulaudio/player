@@ -246,10 +246,20 @@ fn views_have_no_hardcoded_ui_strings() {
     let sources = [
         ("sidebar.rs", include_str!("views/sidebar.rs")),
         ("player.rs", include_str!("views/player.rs")),
+        ("now_playing.rs", include_str!("views/now_playing.rs")),
         ("library.rs", include_str!("views/library.rs")),
         ("track_menu.rs", include_str!("views/track_menu.rs")),
         ("track_row.rs", include_str!("views/track_row.rs")),
-        ("settings.rs", include_str!("views/settings.rs")),
+        ("settings/mod.rs", include_str!("views/settings/mod.rs")),
+        (
+            "settings/sources.rs",
+            include_str!("views/settings/sources.rs"),
+        ),
+        (
+            "settings/appearance.rs",
+            include_str!("views/settings/appearance.rs"),
+        ),
+        ("settings/audio.rs", include_str!("views/settings/audio.rs")),
         ("queue.rs", include_str!("views/queue.rs")),
         ("home.rs", include_str!("views/home.rs")),
         ("albums.rs", include_str!("views/albums.rs")),

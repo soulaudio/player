@@ -20,7 +20,10 @@
 use unicode_normalization::UnicodeNormalization;
 
 /// Bump whenever the rendered look changes (the golden-digest tests enforce it).
-pub const ALGO_VERSION: u32 = 1;
+///
+/// v2: the single highlight blob became several seeded colour blobs (an organic mesh-gradient
+/// look with more shape), and a `playlist` seed kind joined `album` / `artist`.
+pub const ALGO_VERSION: u32 = 2;
 
 /// Normalized identity text: NFC, lower-case, whitespace trimmed and collapsed.
 pub fn normalize(s: &str) -> String {
@@ -63,6 +66,12 @@ pub fn album_seed(album: &str) -> Option<u64> {
 /// The seed for an artist named `artist` (`None` for an empty name).
 pub fn artist_seed(artist: &str) -> Option<u64> {
     seed_for(b"artist", artist)
+}
+
+/// The seed for a playlist named `playlist` (`None` for an empty name). A distinct kind from
+/// `album` / `artist`, so a playlist and an album of the same name get different covers.
+pub fn playlist_seed(playlist: &str) -> Option<u64> {
+    seed_for(b"playlist", playlist)
 }
 
 /// SplitMix64: a tiny, fully specified generator for the palette / layout parameters.
@@ -129,39 +138,68 @@ fn to_srgb([l, a, b]: Lab) -> [f32; 3] {
     })
 }
 
+/// How many seeded colour blobs ride over the base gradient. A handful reads as organic
+/// "shape" (overlapping soft fields, a mesh-gradient feel) without turning busy.
+const BLOBS: usize = 4;
+
+/// One soft colour field: a Gaussian blob at `pos` of radius `r`, tinted `col`, mixed in at up
+/// to `strength` where it is densest.
+#[derive(Clone, Copy)]
+struct Blob {
+    pos: [f32; 2],
+    r: f32,
+    col: Lab,
+    strength: f32,
+}
+
 /// The cover's layout parameters, all derived from the seed.
 struct Design {
-    stops: [Lab; 3],
+    /// The base gradient, dark anchor to lighter top.
+    base: [Lab; 2],
     dir: [f32; 2],
-    blob: [f32; 2],
-    blob_r: f32,
+    blobs: [Blob; BLOBS],
 }
 
 fn design(seed: u64) -> Design {
     let mut r = Rng(seed);
     let hue = base_hue(r.range(0.0, 1.0));
-    // Analogous most of the time, a split-complementary accent now and then.
-    let step = if r.range(0.0, 1.0) < 0.25 {
-        r.range(140.0, 200.0)
-    } else {
-        r.range(28.0, 70.0)
-    } * if r.range(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 };
     let c = r.range(0.09, 0.15);
-    let stops = [
-        oklch(r.range(0.42, 0.55), c, hue),
-        oklch(r.range(0.62, 0.74), c * r.range(0.8, 1.1), hue + step),
+    let base = [
+        oklch(r.range(0.40, 0.52), c, hue),
         oklch(
-            r.range(0.70, 0.82),
-            c * r.range(0.6, 1.0),
-            hue + step * 0.5 + r.range(-15.0, 15.0),
+            r.range(0.60, 0.72),
+            c * r.range(0.8, 1.05),
+            hue + r.range(-20.0, 20.0),
         ),
     ];
     let angle = r.range(0.0, std::f32::consts::TAU);
+    // Several soft colour fields spread across the tile: analogous most of the time, a
+    // split-complementary accent now and then, each its own hue/size/place, so the cover has
+    // overlapping shape instead of one flat gradient.
+    let mut blobs = [Blob {
+        pos: [0.5, 0.5],
+        r: 0.4,
+        col: base[1],
+        strength: 0.0,
+    }; BLOBS];
+    for b in &mut blobs {
+        let complementary = r.range(0.0, 1.0) < 0.3;
+        let step = if complementary {
+            r.range(150.0, 210.0)
+        } else {
+            r.range(25.0, 75.0)
+        } * if r.range(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 };
+        *b = Blob {
+            pos: [r.range(0.12, 0.88), r.range(0.12, 0.88)],
+            r: r.range(0.22, 0.50),
+            col: oklch(r.range(0.55, 0.85), c * r.range(0.7, 1.2), hue + step),
+            strength: r.range(0.35, 0.62),
+        };
+    }
     Design {
-        stops,
+        base,
         dir: [libm::cosf(angle), libm::sinf(angle)],
-        blob: [r.range(0.15, 0.85), r.range(0.15, 0.85)],
-        blob_r: r.range(0.30, 0.55),
+        blobs,
     }
 }
 
@@ -193,10 +231,13 @@ pub fn render_rgba(seed: u64, px: u32) -> Vec<u8> {
             let t = ((u - 0.5) * d.dir[0] + (v - 0.5) * d.dir[1]) * 1.15 + 0.5;
             let t = t.clamp(0.0, 1.0);
             let t = t * t * (3.0 - 2.0 * t); // smoothstep
-            let mut lab = lerp(d.stops[0], d.stops[1], t);
-            let (dx, dy) = (u - d.blob[0], v - d.blob[1]);
-            let w = libm::expf(-(dx * dx + dy * dy) / (d.blob_r * d.blob_r)) * 0.65;
-            lab = lerp(lab, d.stops[2], w);
+            let mut lab = lerp(d.base[0], d.base[1], t);
+            // Layer each soft colour field over the gradient (Oklab, no grey dead zones).
+            for b in &d.blobs {
+                let (dx, dy) = (u - b.pos[0], v - b.pos[1]);
+                let w = libm::expf(-(dx * dx + dy * dy) / (b.r * b.r)) * b.strength;
+                lab = lerp(lab, b.col, w.clamp(0.0, 1.0));
+            }
             let rgb = to_srgb(lab);
             // Grain on a fixed 512-unit grid, so every size shows the same texture.
             let n = grain(seed, x * 512 / px, y * 512 / px) * GRAIN;
@@ -275,9 +316,9 @@ mod tests {
         );
     }
     const GOLDEN: [u64; 3] = [
-        13443793531659844743,
-        6594088857587219185,
-        17937714983630889307,
+        13101683092263838339,
+        12792370036522075938,
+        16370911322782634931,
     ];
 
     #[test]

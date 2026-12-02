@@ -1,0 +1,18156 @@
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use rune::{Cursor, Env, FileDialogKind, Mods, Runtime, WheelEvent};
+use soul_player_host::{RemoteHealth, SourceKind};
+
+use super::*;
+// The profile model types are only used by the profile tests (production code
+// reaches them through `soul_player_host::` full paths).
+use crate::views::sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, STRIP_WIDTH};
+use soul_player_host::{DspChain, Profile, ProfileSet};
+
+/// `n` synthetic tracks with a realistic fan-out (~12 tracks/album, ~8 albums/
+/// artist, 10 genres), the library shape the scale profiling and guard tests build on.
+fn synth_tracks(n: u32) -> Vec<TrackView> {
+    (0..n)
+        .map(|i| {
+            let album = i / 12;
+            let artist = album / 8;
+            TrackView {
+                id: i,
+                title: Some(format!("Track {i}")),
+                artist: Some(std::sync::Arc::from(format!("Artist {artist}"))),
+                album: Some(std::sync::Arc::from(format!("Album {album}"))),
+                genre: Some(std::sync::Arc::from(format!("Genre {}", artist % 10))),
+                duration_secs: 180.0,
+                remote_source: None,
+                original_date: 0,
+                release_date: 0,
+                loudness: None,
+                format: None,
+                album_key: album,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// Regression guard (CI-run, NOT `#[ignore]`'d) for the `virtual_rows_version` fix:
+/// a COMMITTING frame on the tracks list, the view re-running, which a playback tick
+/// triggers ~8x/sec, must allocate O(window), NOT O(library). Without the version the
+/// list re-keys every row (a `format!` per row), so the alloc count scales with the
+/// library size; with it, a committing frame is the mounted window plus the shell,
+/// independent of length. So a 10x-larger library must not cost ~10x the allocations.
+#[test]
+fn a_committing_frame_allocates_independently_of_library_size() {
+    let commit_allocs = |n: u32| -> u64 {
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = synth_tracks(n);
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+        rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Library);
+        rt.frame(0.0); // establish the virtual list
+        rt.frame(1.0); // settle the mounted window
+        rt.invalidate(); // force the next frame to re-run the view (as a tick does)
+        alloc_probe::measure(|| rt.frame(2.0)).1.allocs
+    };
+    let small = commit_allocs(2_000);
+    let large = commit_allocs(20_000);
+    // With the version both are O(window), so the 10x library is NOT ~10x the
+    // allocations; without it, `large` carries ~18k extra per-row key allocations.
+    // A generous bound that still fails loudly on a regression:
+    assert!(
+        large <= small + 4_000,
+        "a committing frame scaled with the library ({small} allocs at 2k tracks vs \
+             {large} at 20k): the tracks list is re-keying every row, is \
+             virtual_rows_version missing?"
+    );
+}
+
+/// Repro for "resizing the window DOWN keeps the old (wider) grid width, which
+/// shoves the `_ [] X` controls off the top-right". The browse chain
+/// (shell → content → albums → scroll) has `min_h(0)` but no `min_w(0)`, so the
+/// grid's min-content latches every ancestor wide: on resize-down the whole app
+/// overflows the narrower window instead of the grid reflowing. The grid must fit
+/// the new width AND the titlebar band (which carries the controls at its right
+/// edge) must stay inside the window.
+#[test]
+fn shrinking_the_window_reflows_the_album_grid_and_keeps_the_controls_in_view() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0); // settle wide, the grid fills 2000pt
+    let narrow = 1000.0_f32;
+    rt.set_viewport((narrow, 1000.0), 1.0); // drag the window smaller
+    rt.frame(0.0);
+    rt.frame(0.0); // let the grid catch up to the narrower width
+
+    let mut max_card_right = 0.0f32;
+    for slot in 0..20 {
+        if let Some((r, op)) = rt.presented(&format!("album-{slot}"))
+            && op > 0.01
+        {
+            max_card_right = max_card_right.max(r[0] + r[2]);
+        }
+    }
+    assert!(max_card_right > 0.0, "album cards render after the resize");
+    assert!(
+        max_card_right <= narrow + 1.0,
+        "after shrinking to {narrow}pt the album grid stayed wide and overflows (a card \
+             reaches {max_card_right}pt), it must reflow to the narrower window"
+    );
+
+    let (band, _) = rt.presented("titlebar").expect("the titlebar band renders");
+    assert!(
+        band[0] + band[2] <= narrow + 1.0,
+        "the titlebar band overflows the {narrow}pt window (right={}), overflow is what \
+             pushes the _ [] X controls off the top-right",
+        band[0] + band[2]
+    );
+}
+
+/// The Now Playing page lays the big cover and the live queue side by side on a
+/// wide pane and stacks them (cover above the queue) on a narrow one, the
+/// responsive two-column layout the feature is built around. Both windows stay
+/// at/above the 640pt app mobile threshold so the sidebar stays put; the page's
+/// own pane width (not the window's) decides the split, so the narrow window still
+/// folds it. Rects are `[x, y, w, h]`.
+#[test]
+fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+
+    let present = |window_w: f32| -> ([f32; 4], [f32; 4]) {
+        let mut s = State::new(PlayerHandle::offline());
+        s.sidebar_width = 240.0; // deterministic pane width (window - 240)
+        s.sidebar_collapsed = false;
+        seed_demo_library(&mut s);
+        scene_now_playing(&mut s); // seeds now-playing + queue, route = NowPlaying
+        let mut rt = Runtime::new(s, view, (window_w, 900.0), env);
+        rt.frame(0.0); // first frame measures the page pane width
+        rt.frame(0.0); // second frame picks desktop/mobile from that width
+        let (hero, hop) = rt.presented("np-hero").expect("the cover hero renders");
+        let (queue, qop) = rt.presented("np-queue").expect("the queue panel renders");
+        assert!(
+            hop > 0.01 && qop > 0.01,
+            "both the cover hero and the queue panel are visible"
+        );
+        (hero, queue)
+    };
+
+    // Wide window (1600pt -> ~1360pt pane, well above 640): the cover column sits
+    // to the LEFT of the queue, at its desktop width.
+    let (hero, queue) = present(1600.0);
+    assert!(
+        hero[0] + hero[2] <= queue[0] + 1.0,
+        "wide: the cover hero (ends at {}) must sit left of the queue (starts at {})",
+        hero[0] + hero[2],
+        queue[0]
+    );
+    assert!(
+        (hero[2] - 460.0).abs() < 2.0,
+        "wide: the cover hero should be its desktop width (460pt), got {}",
+        hero[2]
+    );
+
+    // Narrow window (760pt -> ~520pt pane, below 640 but the window is still above
+    // the app mobile threshold so the sidebar stays): the cover stacks ABOVE the
+    // queue, at its mobile width.
+    let (hero, queue) = present(760.0);
+    assert!(
+        hero[1] + hero[3] <= queue[1] + 1.0,
+        "narrow: the cover hero (bottom at {}) must stack above the queue (top at {})",
+        hero[1] + hero[3],
+        queue[1]
+    );
+    assert!(
+        (hero[2] - 300.0).abs() < 2.0,
+        "narrow: the cover hero should be its mobile width (300pt), got {}",
+        hero[2]
+    );
+}
+
+/// Repro for "the artists grid is glitchy and constantly moving". The same missing
+/// `min_w(0)` lets the grid's own width feed back into the width it is measured at,
+/// so the layout never converges and the cards jitter frame to frame. At a FIXED
+/// window size and no state change, the grid must be perfectly still.
+#[test]
+fn the_artists_grid_is_stable_at_rest() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    s.route = Route::Artists;
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0); // settle
+    }
+    let before = rt
+        .presented("artist-0")
+        .map(|(r, _)| [r[0].round(), r[1].round(), r[2].round()]);
+    for _ in 0..8 {
+        rt.frame(0.0); // more frames at the SAME size, nothing should move
+    }
+    let after = rt
+        .presented("artist-0")
+        .map(|(r, _)| [r[0].round(), r[1].round(), r[2].round()]);
+    assert!(before.is_some(), "the first artist card renders");
+    assert_eq!(
+        before, after,
+        "the artists grid is not at rest, the first card moved from {before:?} to {after:?} \
+             over 8 idle frames (an oscillating width-measurement feedback loop)"
+    );
+}
+
+/// The Artists grid must reflow on resize-down just like Albums (same browse chain,
+/// same `min_w(0)` fix), not stay stuck at the old wide width and overflow.
+#[test]
+fn shrinking_the_window_reflows_the_artist_grid() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    s.route = Route::Artists;
+    let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let narrow = 1000.0_f32;
+    rt.set_viewport((narrow, 1000.0), 1.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let mut max_card_right = 0.0f32;
+    for slot in 0..8 {
+        if let Some((r, op)) = rt.presented(&format!("artist-{slot}"))
+            && op > 0.01
+        {
+            max_card_right = max_card_right.max(r[0] + r[2]);
+        }
+    }
+    assert!(max_card_right > 0.0, "artist cards render after the resize");
+    assert!(
+        max_card_right <= narrow + 1.0,
+        "after shrinking to {narrow}pt the artist grid overflows (a card reaches \
+             {max_card_right}pt), it must reflow to the narrower window"
+    );
+}
+
+/// Comprehensive net: after the window shrinks, NOTHING on any browse page may run
+/// off the window horizontally (reuses `horizontal_overflows`, which checks every
+/// drawn element, cards, the title band, the `_ [] X` controls, text). Before the
+/// `min_w(0)` fix the grid's min-content held the whole app open at the old width,
+/// so dozens of elements overflowed the narrower window. Sweeps all four grid pages.
+#[test]
+fn browse_pages_do_not_overflow_the_window_after_it_shrinks() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+    let routes = [
+        ("albums", Route::Albums),
+        ("artists", Route::Artists),
+        ("genres", Route::Genres),
+        ("playlists", Route::Playlists),
+    ];
+    let narrow = 900.0_f32;
+    let mut failures = Vec::new();
+    for (name, route) in routes {
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = route;
+        let mut rt = Runtime::new(s, view, (2000.0, 1000.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0); // settle wide
+        rt.set_viewport((narrow, 1000.0), 1.0); // drag the window smaller
+        rt.frame(0.0);
+        rt.frame(0.0); // settle narrow
+        for bad in horizontal_overflows(&rt, narrow) {
+            failures.push(format!("[{name} shrunk to {narrow}pt] {bad}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "elements overflow the window after resize-down:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The browse grids must show a scrollbar thumb when the grid overflows (they now
+/// reuse `scrollbar::attach_managed`, same as the Tracks list, before, the grids
+/// scrolled but drew no bar). Covers albums + artists, which the seeded demo library
+/// fills past a short viewport. Mirrors `library_scroll_shows_a_scrollbar_thumb…`,
+/// including the live waker the Live-bound thumb rect needs to land.
+#[test]
+fn browse_grids_show_a_scrollbar_thumb_when_they_overflow() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en"); // deterministic + no locale race
+    for (route, bar_key) in [
+        (Route::Albums, "albums-scrollbar"),
+        (Route::Artists, "artists-scrollbar"),
+    ] {
+        let mut s = State::new(PlayerHandle::offline());
+        seed_demo_library(&mut s);
+        s.route = route;
+        // A short window so the seeded grid overflows vertically and must scroll.
+        let mut rt = Runtime::new(s, view, (1100.0, 300.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (thumb, _) = rt
+            .presented(bar_key)
+            .unwrap_or_else(|| panic!("{bar_key} thumb lays out over the overflowing grid"));
+        assert!(
+            thumb[3] > 0.0,
+            "{bar_key} must have height when the grid overflows, got {thumb:?}"
+        );
+    }
+}
+
+/// The genre Filters chips must WRAP to fit the window and show in full, at both a
+/// desktop and a mobile width, not run off one line (desktop) or get clipped by a
+/// too-short reveal panel (mobile). Uses a library spanning many genres so the chips
+/// must wrap to several rows.
+#[test]
+fn genre_filter_chips_wrap_and_stay_visible_on_desktop_and_mobile() {
+    const N_GENRES: usize = 24; // matches scene_albums_filters
+    // Hold the locale lock across the whole test (it pins "en" for a deterministic
+    // layout AND keeps this test from racing the locale-string assertions).
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    for (label, w, h) in [("desktop", 1440.0_f32, 900.0_f32), ("mobile", 460.0, 840.0)] {
+        let mut s = State::new(PlayerHandle::offline());
+        scene_albums_filters(&mut s); // many genres, Filters open, mobile content shown
+        let mut rt = Runtime::new(s, view, (w, h), env);
+        rt.frame(0.0);
+        rt.frame(0.0); // settle the reveal-panel height
+
+        // The reveal panel that holds the chips, it must be tall enough to contain
+        // every row (the mobile bug pinned it to a too-short measured height).
+        let (panel, _) = rt
+            .presented("albums-genre-chips-reveal")
+            .expect("the Filters chip panel renders when open");
+        let panel_bottom = panel[1] + panel[3];
+        let chips: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("albums-genre-chip-"))
+            })
+            .map(|e| (e.key.clone(), e.rect))
+            .collect();
+        assert_eq!(
+            chips.len(),
+            N_GENRES,
+            "{label}: all {N_GENRES} genre chips lay out, got {}",
+            chips.len()
+        );
+        for (key, rect) in &chips {
+            let [x, y, cw, ch] = *rect;
+            // (a) within the window horizontally (no one-line overflow).
+            assert!(
+                x >= -1.0 && x + cw <= w + 1.0,
+                "{label}: chip {key:?} runs off the window (rect {rect:?}, window {w})"
+            );
+            // (b) inside the reveal panel vertically (not clipped below it).
+            assert!(
+                y + ch <= panel_bottom + 1.0,
+                "{label}: chip {key:?} (bottom {}) is clipped below the Filters panel \
+                     (bottom {panel_bottom})",
+                y + ch
+            );
+        }
+        // (c) the chips are spaced off the grid, the first album card sits clearly
+        // below the lowest chip, not flush against it.
+        let lowest_chip_bottom = chips
+            .iter()
+            .map(|(_, r)| r[1] + r[3])
+            .fold(0.0_f32, f32::max);
+        let (card, _) = rt
+            .presented("album-0")
+            .expect("the first album card renders below the filters");
+        assert!(
+            card[1] >= lowest_chip_bottom + 4.0,
+            "{label}: the album grid butts against the filter chips (card top {}, chips \
+                 bottom {lowest_chip_bottom})",
+            card[1]
+        );
+        // (d) the grid scroll area keeps real height below the filters, a 0 pt-tall
+        // scroll (a `.grow()` in an unbounded column) would hide the whole grid.
+        let (scroll, _) = rt
+            .presented("albums-scroll")
+            .expect("the albums scroll area renders");
+        assert!(
+            scroll[3] > 50.0,
+            "{label}: the albums scroll area is only {:.0}pt tall below the open filters \
+                 (grid hidden)",
+            scroll[3]
+        );
+    }
+}
+
+/// The responsivity net: EVERY page must contain itself horizontally, nothing runs
+/// off or is clipped, at a sweep of desktop widths, at mobile widths, AND after a
+/// live resize-DOWN from wide to narrow (the path the `min_w(0)` fixes address, where
+/// a stale wide layout would otherwise overflow the shrunk window). Reuses
+/// `horizontal_overflows` (checks every drawn element) over a seeded library so the
+/// grids, lists and detail pages all have real content. Collects ALL offenders into
+/// one report so a regression names every page + width it breaks at.
+#[test]
+fn every_page_is_responsive_across_widths_and_on_resize_down() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    // (label, setup), each setup builds a fully-populated State for that page.
+    type Page = (&'static str, fn(&mut State));
+    let pages: &[Page] = &[
+        ("home", |s| {
+            seed_demo_library(s);
+            s.route = Route::Home;
+        }),
+        ("library", |s| {
+            seed_demo_library(s);
+            s.route = Route::Library;
+        }),
+        ("albums", |s| {
+            seed_demo_library(s);
+            s.route = Route::Albums;
+        }),
+        ("albums-filters", scene_albums_filters),
+        ("artists", |s| {
+            seed_demo_library(s);
+            s.route = Route::Artists;
+        }),
+        ("genres", |s| {
+            seed_demo_library(s);
+            s.route = Route::Genres;
+        }),
+        ("playlists", |s| {
+            seed_demo_library(s);
+            s.route = Route::Playlists;
+        }),
+        ("album-detail", scene_album_detail),
+        ("cover-viewer", scene_cover_viewer),
+        ("artist-detail", scene_artist_detail),
+        ("genre-detail", scene_demo_genre),
+        ("playlist-detail", scene_playlist_detail),
+        ("playlist-edit", scene_playlist_edit),
+        ("settings", |s| {
+            s.route = Route::Settings;
+        }),
+    ];
+    // Desktop range (down to just above the mobile breakpoint) and mobile range.
+    let desktop = [1920.0_f32, 1440.0, 1100.0, 820.0, 700.0];
+    // 320 is the old iPhone SE / smallest mainstream phone (the resize floor).
+    let mobile = [600.0_f32, 480.0, 360.0, 320.0];
+    let mut failures = Vec::new();
+
+    for (label, setup) in pages {
+        for &w in &desktop {
+            let mut s = State::new(PlayerHandle::offline());
+            setup(&mut s);
+            let mut rt = Runtime::new(s, view, (w, 900.0), env);
+            rt.frame(0.0);
+            rt.frame(0.0);
+            for bad in horizontal_overflows(&rt, w) {
+                failures.push(format!("[{label} @ {w:.0}pt] {bad}"));
+            }
+        }
+        for &w in &mobile {
+            let mut s = State::new(PlayerHandle::offline());
+            setup(&mut s);
+            s.mobile_show_content = true; // show the page, not the mobile menu
+            let mut rt = Runtime::new(s, view, (w, 900.0), env);
+            rt.frame(0.0);
+            rt.frame(0.0);
+            for bad in horizontal_overflows(&rt, w) {
+                failures.push(format!("[{label} @ {w:.0}pt mobile] {bad}"));
+            }
+        }
+        // Live resize-DOWN: open wide, then shrink in steps (stays on desktop so the
+        // test isolates grid/content reflow from the desktop↔mobile shell swap).
+        let mut s = State::new(PlayerHandle::offline());
+        setup(&mut s);
+        let mut rt = Runtime::new(s, view, (1920.0, 900.0), env);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        for &w in &[1440.0_f32, 1100.0, 820.0, 700.0] {
+            rt.set_viewport((w, 900.0), 1.0);
+            rt.frame(0.0);
+            rt.frame(0.0);
+            for bad in horizontal_overflows(&rt, w) {
+                failures.push(format!("[{label} resized 1920->{w:.0}pt] {bad}"));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} responsivity overflow(s) across pages/widths:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn prewarm_only_in_shared_mode_with_a_library() {
+    // Pre-warm opens the output device at startup so the first play is instant. That's a
+    // pure win in SHARED mode, but in WASAPI EXCLUSIVE mode the device is
+    // one-client-per-device: opening it before the user plays would seize the DAC from
+    // other apps the moment the app launches. So pre-warm only when a library exists AND
+    // output is shared; an exclusive user's device opens on their first play.
+    assert!(
+        should_prewarm(false, false),
+        "non-empty library + shared → pre-warm"
+    );
+    assert!(
+        !should_prewarm(false, true),
+        "exclusive → do NOT seize the one-client device at startup"
+    );
+    assert!(
+        !should_prewarm(true, false),
+        "empty library → nothing to pre-warm"
+    );
+    assert!(!should_prewarm(true, true), "empty + exclusive → no");
+}
+
+fn testdata_dir() -> PathBuf {
+    // app -> repo-root/testdata
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata")
+}
+
+/// Cold launch, no library: the empty-state's Open Folder button
+/// (`views::library::track_list`) is the only entry point, so it must be
+/// findable headlessly, `Runtime::new` + `rt.frame` + `rt.find`, the
+/// Rust-level harness `examples/hello`'s own test module uses
+/// (cheat-sheet §8). This is the `app` head's whole
+/// headless-testable claim, proven with no window and no device.
+#[test]
+fn empty_library_points_to_sources() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        State::new(PlayerHandle::offline()),
+        view,
+        (1100.0, 720.0),
+        env,
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("go-to-sources").is_some(),
+        "an empty library routes the user to Sources"
+    );
+    assert!(
+        rt.find("open-folder").is_none(),
+        "the single-folder Open Folder button is gone"
+    );
+}
+
+/// A running scan paints the title-bar activity widget; a wide window shows the
+/// full set (icon + label + bar + count).
+#[test]
+fn scan_progress_shows_the_titlebar_activity_widget() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1024,
+        total: 1210,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Two frames: the second reads the band's committed width, so the
+    // responsive branch sees the real desktop band (window − sidebar), not
+    // the first-frame fallback.
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan").is_some(),
+        "the activity widget shows while a scan runs"
+    );
+    assert!(rt.find("titlebar-scan-icon").is_some(), "icon present");
+    assert!(
+        rt.find("titlebar-scan-label").is_some(),
+        "wide window shows the phase label"
+    );
+    assert!(
+        rt.find("titlebar-scan-bar").is_some(),
+        "progress bar present"
+    );
+    assert!(
+        rt.find("titlebar-scan-count").is_some(),
+        "done/total count present"
+    );
+}
+
+/// Linux has no native window controls under a Rune custom titlebar (Rune
+/// places them on macOS/Windows only), and on Wayland, where a tiling
+/// compositor draws no titlebar at all, that left the window with NO way to
+/// minimize, maximize or close from the UI. The band must draw its own.
+///
+/// Clicking each one (rather than only asserting it exists) is the point:
+/// the buttons sit INSIDE the `.window_drag()` strip, so the real risk is
+/// that the drag region swallows the press and the button is inert. A click
+/// that lands and runs its handler proves the child kept its press.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_draws_working_caption_buttons_in_the_titlebar() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let s = State::new(PlayerHandle::offline());
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Two frames: the band's responsive branch reads its own committed
+    // width from the previous frame (same reason the scan-widget test does).
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    for key in ["caption-min", "caption-max", "caption-close"] {
+        let at = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("{key} should be drawn on Linux"));
+        assert!(
+            at.0 > 900.0,
+            "{key} should sit in the band's trailing edge, found at x={}",
+            at.0
+        );
+        // Drives a full move/down/up at the button and re-renders. The
+        // window request itself goes to the run loop, which a headless
+        // Runtime has no view of, so this asserts the press is RECEIVED,
+        // not that the window minimized.
+        click_key(&mut rt, key);
+    }
+}
+
+/// The app-drawn caption button must RE-LABEL itself while maximized, not
+/// just redraw: "Maximize" announced by a button that will restore is the
+/// same defect as the frozen glyph, and it is the half a screen-reader user
+/// actually hits. Exercises the real wiring through the view, unlike
+/// `titlebar`'s unit tests of the two pure helpers.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_maximize_button_relabels_itself_while_maximized() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let label_of = |maximized: bool| -> String {
+        let mut s = populated_state();
+        s.maximized = maximized;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("caption-max"))
+            .and_then(|e| e.label)
+            .unwrap_or_else(|| panic!("caption-max should carry a label (maximized={maximized})"))
+    };
+    assert_eq!(
+        label_of(false),
+        "Maximize",
+        "a normal window offers maximize"
+    );
+    assert_eq!(
+        label_of(true),
+        "Restore",
+        "a maximized window offers restore"
+    );
+}
+
+/// With no scan in flight the widget is absent (the title bar is the plain band).
+#[test]
+fn no_scan_hides_the_titlebar_activity_widget() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let s = State::new(PlayerHandle::offline()); // scan_progress defaults to None
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan").is_none(),
+        "no activity widget when nothing is scanning"
+    );
+}
+
+/// At the smallest widths the widget collapses to just the animated icon, the
+/// label, bar, and count drop as the window narrows.
+#[test]
+fn narrow_window_collapses_activity_to_icon_only() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 10,
+        total: 100,
+    });
+    let mut rt = Runtime::new(s, view, (360.0, 720.0), env);
+    // Two frames: the second reads the first's committed band width, so the
+    // width-responsive branch sees the real (narrow) band, not the fallback.
+    // At 360 the window is mobile, so the band spans the whole width.
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan-icon").is_some(),
+        "the pulsing icon survives at the smallest width"
+    );
+    assert!(
+        rt.find("titlebar-scan-label").is_none(),
+        "the label drops when narrow"
+    );
+    assert!(
+        rt.find("titlebar-scan-bar").is_none(),
+        "the bar drops when narrow"
+    );
+    assert!(
+        rt.find("titlebar-scan-count").is_none(),
+        "the count drops at the smallest width"
+    );
+}
+
+/// A finished scan retires the widget: once the scan completes, `scan_progress`
+/// clears (the host's terminal `None`, mirrored here by `apply_watch`, the
+/// WatchUpdate path) and the widget, shown mid-scan, disappears. Guards the
+/// "doesn't hide after the scan finishes" regression.
+#[test]
+fn a_finished_scan_retires_the_activity_widget() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 50,
+        total: 100,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan").is_some(),
+        "the widget shows mid-scan"
+    );
+    // The scan completes → the WatchUpdate path clears scan_progress.
+    rt.update(|s: &mut State, _tx: &mut Tx| apply_watch(s, WatchUpdate::default()));
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan").is_none(),
+        "a finished scan retires the activity widget"
+    );
+}
+
+/// The scan widget docks into the title-bar band just left of the trailing
+/// Windows caption buttons, the band's own grow-spacer right-aligns it and the
+/// caption-glyph cells reserve the trailing gutter, so it never overlaps the
+/// controls (nor runs off the leading edge). Swept across window widths AND
+/// sidebar widths (the headless equivalent of resizing both): keying the dock off
+/// the band's own width (`window − sidebar`) rather than the full window is the
+/// whole point, so a wide or collapsed sidebar must not push the widget into the
+/// controls. Asserts the widget stays inside the band and clears the gutter.
+#[test]
+fn activity_widget_clears_the_window_controls_across_widths() {
+    use crate::views::sidebar::{DEFAULT_WIDTH, MAX_WIDTH};
+    const TRAILING: f32 = 138.0; // Windows caption buttons
+    // Narrow desktop pane → default → wide → maximized-ish, each paired with a
+    // default, a maxed-out, and a collapsed sidebar. All widths ≥ the mobile
+    // breakpoint so the desktop shell (sidebar + band) is in play.
+    for width in [760.0_f32, 1100.0, 1400.0, 1920.0] {
+        for (sidebar_width, collapsed) in [
+            (DEFAULT_WIDTH, false),
+            (MAX_WIDTH, false),
+            (DEFAULT_WIDTH, true),
+        ] {
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut s = State::new(PlayerHandle::offline());
+            s.sidebar_width = sidebar_width;
+            s.sidebar_collapsed = collapsed;
+            s.scan_progress = Some(ScanProgress {
+                phase: soul_player_host::ScanPhase::Extracting,
+                done: 500,
+                total: 1000,
+            });
+            let mut rt = Runtime::new(s, view, (width, 720.0), env);
+            let mut insets = rune::ChromeInsets::default();
+            insets.trailing = TRAILING;
+            insets.height = views::titlebar::HEIGHT;
+            rt.set_chrome_insets(insets);
+            rt.frame(0.0);
+            rt.frame(0.0); // settle the band width → the widget's dock
+            let ctx = format!("width={width} sidebar={sidebar_width} collapsed={collapsed}");
+            let (scan, _) = rt
+                .presented("titlebar-scan")
+                .unwrap_or_else(|| panic!("the activity widget renders ({ctx})"));
+            let (band, _) = rt
+                .presented("titlebar")
+                .unwrap_or_else(|| panic!("the title band renders ({ctx})"));
+            let band_right = band[0] + band[2];
+            let scan_right = scan[0] + scan[2];
+            // The band's right edge is the window's right edge (the shell is the
+            // trailing column); the widget must end before the caption gutter.
+            assert!(
+                scan_right <= band_right - TRAILING + 0.5,
+                "{ctx}: clears the trailing controls, scan_right={scan_right} band_right={band_right}"
+            );
+            // …and stay inside the band on the leading side (never over the sidebar).
+            assert!(
+                scan[0] >= band[0] - 0.5,
+                "{ctx}: stays inside the band, scan_left={} band_left={}",
+                scan[0],
+                band[0]
+            );
+        }
+    }
+}
+
+/// Two enabled remotes, both online: the title-bar indicator shows and its
+/// status dot reads the healthy/green color (`remote_health_summary`'s
+/// `Healthy` case, see `views/titlebar.rs`'s own pure unit tests for the
+/// aggregation logic itself, this proves the RENDERED indicator reflects it).
+#[test]
+fn remote_health_indicator_is_green_when_every_enabled_remote_is_online() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sources.push(online_remote_status("http://a.test"));
+    s.sources.push(online_remote_status("http://b.test"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("remote-health-indicator").is_some(),
+        "the indicator shows with enabled remotes present"
+    );
+    let p = theme::night();
+    assert_eq!(
+        el_info(&rt, "remote-health-dot").fill,
+        p.online,
+        "every enabled remote online reads as the healthy/green color"
+    );
+}
+
+/// One online, one offline (both enabled): the indicator reads the
+/// partial/amber color.
+#[test]
+fn remote_health_indicator_is_amber_when_some_enabled_remotes_are_offline() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sources.push(online_remote_status("http://a.test"));
+    s.sources.push(offline_remote_status("http://b.test"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let p = theme::night();
+    assert_eq!(
+        el_info(&rt, "remote-health-dot").fill,
+        p.warning,
+        "a mix of online and offline enabled remotes reads as the partial/amber color"
+    );
+}
+
+/// Every enabled remote offline: the indicator reads the down/red color.
+#[test]
+fn remote_health_indicator_is_red_when_every_enabled_remote_is_offline() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sources.push(offline_remote_status("http://a.test"));
+    s.sources.push(offline_remote_status("http://b.test"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let p = theme::night();
+    assert_eq!(
+        el_info(&rt, "remote-health-dot").fill,
+        p.danger,
+        "every enabled remote offline reads as the down/red color"
+    );
+}
+
+/// No remote sources at all, neither none configured, nor local-only,
+/// shows no indicator: there's nothing remote to report health on.
+#[test]
+fn remote_health_indicator_is_absent_with_no_remote_sources() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let s = State::new(PlayerHandle::offline());
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("remote-health-indicator").is_none(),
+        "no sources at all → no indicator"
+    );
+
+    let dir = testdata_dir();
+    let mut s2 = State::new(PlayerHandle::offline());
+    let up = s2.host.add_folder(&dir).expect("add_folder");
+    apply_watch(&mut s2, up);
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("remote-health-indicator").is_none(),
+        "local-only sources → still no indicator (locals have no health concept)"
+    );
+}
+
+/// The scan widget and the remote-health indicator are independent and must
+/// coexist in the same title-bar dock (the shared `content` row's grow-spacer
+/// + gap) rather than one hiding the other.
+#[test]
+fn scan_widget_and_remote_health_indicator_coexist_in_the_titlebar() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sources.push(online_remote_status("http://a.test"));
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 10,
+        total: 100,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan").is_some(),
+        "the scan widget still renders"
+    );
+    assert!(
+        rt.find("remote-health-indicator").is_some(),
+        "the remote-health indicator renders alongside it"
+    );
+}
+
+/// Pressing the indicator opens the popover, which lists EVERY remote (not
+/// just the unhealthy ones) with its own status: the online remote's row
+/// reads a real latency, the offline one reads the ", " placeholder, and the
+/// popover offers a way to jump to Settings → Music Data.
+#[test]
+fn remote_health_popover_lists_every_remote_with_its_status() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sources.push(online_remote_status("http://a.test"));
+    s.sources.push(offline_remote_status("http://b.test"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("remote-health-popover").is_none(),
+        "the popover is closed initially"
+    );
+
+    click_key(&mut rt, "remote-health-indicator");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.remote_health_open,
+        "pressing the indicator opens the popover"
+    );
+    assert!(
+        rt.find("remote-health-popover").is_some(),
+        "the popover renders"
+    );
+    assert!(rt.find("remote-health-row-0").is_some(), "row 0 renders");
+    assert!(rt.find("remote-health-row-1").is_some(), "row 1 renders");
+    assert_eq!(
+        el_info(&rt, "remote-health-row-latency-0").text.as_deref(),
+        Some("42ms"),
+        "the online remote's row shows a real latency"
+    );
+    assert_eq!(
+        el_info(&rt, "remote-health-row-latency-1").text.as_deref(),
+        Some("—"),
+        "the offline remote's row shows the dash placeholder"
+    );
+    assert!(
+        rt.find("remote-health-open-settings").is_some(),
+        "the popover offers a way to jump to Settings"
+    );
+
+    // Jumping to settings closes the popover and routes there.
+    click_key(&mut rt, "remote-health-open-settings");
+    assert!(matches!(rt.state.route, Route::Settings));
+    assert_eq!(rt.state.settings_tab, SettingsTab::MusicData);
+    assert!(
+        !rt.state.remote_health_open,
+        "jumping to settings closes the popover"
+    );
+}
+
+/// A DISABLED remote still lists in the popover (it's configured, just
+/// turned off), it must never silently vanish the way it does from the
+/// aggregate indicator's color calculation.
+#[test]
+fn remote_health_popover_still_lists_a_disabled_remote() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sources.push(online_remote_status("http://a.test"));
+    let mut disabled = offline_remote_status("http://b.test");
+    disabled.enabled = false;
+    s.sources.push(disabled);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    click_key(&mut rt, "remote-health-indicator");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("remote-health-row-1").is_some(),
+        "the disabled remote still gets a row"
+    );
+}
+
+#[test]
+fn new_state_starts_on_library_with_no_sources() {
+    let s = State::new(PlayerHandle::offline());
+    assert!(matches!(s.route, Route::Library));
+    assert!(s.sources.is_empty());
+}
+
+#[test]
+fn new_state_marks_unavailable_restored_roots_offline() {
+    let missing = testdata_dir().join("does-not-exist-at-launch");
+    let host = PlayerHandle::offline();
+    host.set_folders(std::slice::from_ref(&missing)).unwrap();
+    let s = State::new(host);
+    assert_eq!(s.sources.len(), 1);
+    assert_eq!(s.sources[0].path, missing);
+    assert!(
+        !s.sources[0].available,
+        "a restored, currently-unavailable root is offline at launch"
+    );
+}
+
+#[test]
+fn apply_watch_folds_sources_into_state() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(s.sources.is_empty());
+    // add_folder scans the committed testdata (real audio) and returns the
+    // WatchUpdate the UI folds in.
+    let up = s.host.add_folder(&testdata_dir()).expect("add_folder");
+    apply_watch(&mut s, up);
+    assert_eq!(s.sources.len(), 1);
+    assert_eq!(s.sources[0].path, testdata_dir());
+    assert!(s.sources[0].enabled && s.sources[0].available);
+    assert!(!s.library.is_empty(), "testdata scanned into the library");
+}
+
+/// #102: a restored library paints before it is scanned. `configure_sources`
+/// seeds the Sources list (count 0) with no scan, so the first frame has
+/// something to render and an empty library; the deferred off-thread scan then
+/// folds the real tracks + counts in. Guards against the startup scan creeping
+/// back onto the first-paint path.
+#[test]
+fn restored_sources_paint_before_the_deferred_scan() {
+    let host = PlayerHandle::offline();
+    host.configure_sources(&[(testdata_dir(), true)]);
+    let s = State::new(host);
+    // First paint: the source is listed (count 0, loading) but nothing scanned.
+    assert_eq!(s.sources.len(), 1);
+    assert_eq!(s.sources[0].path, testdata_dir());
+    assert_eq!(s.sources[0].track_count, 0, "count 0 before the scan");
+    assert!(
+        s.library.is_empty(),
+        "no blocking scan: the library is empty until the deferred scan runs"
+    );
+    // The deferred scan (synchronous here) folds the real library + counts in.
+    let mut s = s;
+    let up = s.host.rescan_sources().expect("deferred rescan");
+    apply_watch(&mut s, up);
+    assert!(
+        !s.library.is_empty(),
+        "the deferred scan populates the library"
+    );
+    assert!(
+        s.sources[0].track_count > 0,
+        "real counts replace the loading 0"
+    );
+}
+
+/// The now-playing toast fires once per genuine track change: `feed_media_session`
+/// advances `notify_last_id` on a new track and dedups repeat events for the same
+/// one (the toast itself is cfg!(test)-suppressed; this covers the change detection).
+#[test]
+fn now_playing_detection_fires_once_per_track() {
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.add_folder(&testdata_dir()).expect("add_folder");
+    apply_watch(&mut s, up);
+    let first = s.library.first().map(|t| t.id).expect("a scanned track");
+
+    s.now_playing_id = Some(first);
+    feed_media_session(&mut s);
+    assert_eq!(
+        s.notify_last_id,
+        Some(first),
+        "new track advances the marker"
+    );
+
+    feed_media_session(&mut s);
+    assert_eq!(s.notify_last_id, Some(first), "same track does not re-fire");
+
+    s.now_playing_id = None;
+    feed_media_session(&mut s);
+    assert_eq!(s.notify_last_id, None, "stopping advances the marker back");
+}
+
+/// A `State` routed to Settings seeded with a given source set. Each source's
+/// availability is now derived by the host (a path that isn't a readable dir
+/// reads as offline), so the second argument is retained only for call-site
+/// compatibility and no longer drives the offline state.
+fn settings_state(folders: &[PathBuf], _unavailable: &[PathBuf]) -> State {
+    let host = PlayerHandle::offline();
+    if !folders.is_empty() {
+        let _ = host.set_folders(folders);
+    }
+    let mut s = State::new(host);
+    pin_persisted_layout(&mut s);
+    s.route = Route::Settings;
+    s
+}
+
+/// Reset the layout settings `State::new` loads from the SHARED test config dir,
+/// UI zoom and sidebar geometry, to their defaults. Another test persisting e.g.
+/// a Ctrl+= zoom concurrently would otherwise leak into a layout assertion (seen
+/// in CI: the every-locale sweep rendered Genres at ~1.1× zoom and overflowed the
+/// 900 px window). Tests that exercise those settings set them explicitly anyway.
+fn pin_persisted_layout(s: &mut State) {
+    s.ui_zoom = 1.0;
+    s.sidebar_width = views::sidebar::DEFAULT_WIDTH;
+    s.sidebar_collapsed = false;
+}
+
+/// Click the element with `key`: find its position, drive a full
+/// move/down/up pointer gesture there, then re-render. The harness-level
+/// analogue of a real click, for e2e navigation tests.
+fn click_key(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("no element with key {key:?} to click"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+}
+
+/// Walk every laid-out node and return human-readable offenders: a visible
+/// node whose box leaves the window horizontally, or a text node an ancestor
+/// clips horizontally. Both are the signature of a label or action row a
+/// longer locale overflowed because it didn't wrap or shrink. We judge the
+/// horizontal axis only, vertical overflow is legitimate (the settings pane
+/// and the queue scroll), so comparing `rect` against `visible`/the window on
+/// x alone keeps scrolled content from reading as a failure.
+fn horizontal_overflows(rt: &Runtime<State>, viewport_w: f32) -> Vec<String> {
+    const TOL: f32 = 1.0;
+    let mut bad = Vec::new();
+    for e in rt.elements() {
+        // A node mid-exit or faded out is allowed off-stage.
+        if e.exiting || e.opacity <= 0.01 {
+            continue;
+        }
+        let [x, _y, w, _h] = e.rect;
+        let id = e.key.clone().unwrap_or_else(|| e.path.clone());
+        let shows = e.text.as_deref().unwrap_or("");
+        // (a) the drawn box must stay inside the window horizontally.
+        if x < -TOL || x + w > viewport_w + TOL {
+            bad.push(format!(
+                "off-window [{id}] text={shows:?} x={x:.0} w={w:.0} (window {viewport_w:.0})"
+            ));
+            continue;
+        }
+        // (b) text must not be horizontally clipped by an ancestor: `visible`
+        // (what ancestors' clips leave) must still span the drawn width.
+        if !shows.is_empty() {
+            let [vx, _vy, vw, _vh] = e.visible;
+            if vx > x + TOL || vw + TOL < w {
+                bad.push(format!(
+                    "clipped text [{id}] {shows:?} rect_w={w:.0} visible_w={vw:.0}"
+                ));
+            }
+        }
+    }
+    bad
+}
+
+/// Settings must survive every shipped locale without a label or action row
+/// overflowing the window or being clipped, German and Spanish run far
+/// longer than the English the layout was first sized against. Renders each
+/// category in each locale through the real `view` and asserts the layout
+/// contains itself. This is the regression net for i18n text robustness.
+#[test]
+fn settings_layout_contains_itself_in_every_locale() {
+    // Hold the locale lock across the whole sweep: this test flips the
+    // global locale per iteration, so it must not interleave with a test
+    // asserting a specific localised string (see `use_test_locale`).
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let tabs = [
+        ("Appearance", SettingsTab::Appearance),
+        ("MusicData", SettingsTab::MusicData),
+        ("Audio", SettingsTab::Audio),
+        ("Keyboard", SettingsTab::Keyboard),
+        ("About", SettingsTab::About),
+    ];
+    // A roomy window and a cramped one: the narrow pass is where button rows
+    // (theme / language / ReplayGain) must wrap rather than overflow.
+    let viewports = [(1100.0_f32, 720.0_f32), (900.0, 640.0)];
+    // One watched folder so the Music Data source row (name + remove ✕) is
+    // exercised too, not just the empty state.
+    let folder = testdata_dir().join("a-reasonably-long-source-folder-name");
+    let mut failures = Vec::new();
+    for &viewport in &viewports {
+        for &loc in LOCALES {
+            for (tab_name, tab) in tabs {
+                let mut s = settings_state(std::slice::from_ref(&folder), &[]);
+                s.settings_tab = tab;
+                apply_locale(loc);
+                let mut rt = Runtime::new(s, view, viewport, env);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, viewport.0) {
+                    failures.push(format!("[{loc}/{tab_name}@{}] {bad}", viewport.0));
+                }
+            }
+        }
+    }
+    apply_locale("en"); // don't leak the locale into sibling tests
+    assert!(
+        failures.is_empty(),
+        "{} settings layout overflow(s) across locales:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A library scanned from the committed testdata, so Library / Albums / the
+/// queue render real rows (not just empty states) for the layout sweep.
+fn populated_state() -> State {
+    let mut s = State::new(PlayerHandle::offline());
+    pin_persisted_layout(&mut s);
+    if let Ok(up) = s.host.add_folder(&testdata_dir()) {
+        apply_watch(&mut s, up);
+    }
+    s
+}
+
+/// Unit 0's EQ (test convenience, every EQ test keeps unit 0 an EQ, and the
+/// first card is the one these tests drive). Replaces the old
+/// `eq_bands`/`eq_preamp`/`eq_enabled` mirror reads.
+fn active_eq(s: &State) -> &EqUnit {
+    s.dsp_units[0].as_eq().unwrap()
+}
+
+/// Unit 0's EQ, mutable (for tests that seed bands/preamp/enable).
+fn active_eq_mut(s: &mut State) -> &mut EqUnit {
+    s.dsp_units[0].as_eq_mut().unwrap()
+}
+
+/// Clicking the now-playing heart opens the add-to-playlist dialogue for the
+/// current track (sets `add_to_playlist_for`). Driven through the full app
+/// `view`; the panel-only harness in `views::player` does not route pointer
+/// events to the panel's buttons, so the click-through lives here.
+#[test]
+fn now_playing_heart_opens_the_add_to_playlist_dialogue() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    let id = s
+        .library
+        .first()
+        .map(|t| t.id)
+        .expect("the test library has tracks");
+    s.now_playing_id = Some(id);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    click_key(&mut rt, "np-heart");
+    assert_eq!(rt.state.add_to_playlist_for, vec![id]);
+}
+
+/// The window-close decision: hide to the tray ONLY when the preference is on, this is
+/// an ordinary close, AND a tray is present to restore from. A genuine app-quit always
+/// quits; with the preference off (or no tray) a close quits as before the feature.
+#[test]
+fn close_action_hides_only_when_enabled_present_and_not_quitting() {
+    use CloseAction::{Hide, Quit};
+    // (minimize_to_tray, quitting, tray_present)
+    assert_eq!(
+        close_action(true, false, true),
+        Hide,
+        "pref on, plain close, tray present -> hide"
+    );
+    assert_eq!(
+        close_action(false, false, true),
+        Quit,
+        "pref off, plain close -> quit (old behaviour)"
+    );
+    assert_eq!(
+        close_action(false, true, true),
+        Quit,
+        "pref off, app quit -> quit"
+    );
+    assert_eq!(
+        close_action(true, true, true),
+        Quit,
+        "pref on, genuine app quit -> quit anyway"
+    );
+    assert_eq!(
+        close_action(true, false, false),
+        Quit,
+        "pref on but NO tray -> quit, never strand the app hidden"
+    );
+}
+
+#[test]
+fn set_minimize_to_tray_round_trips_state_and_persists() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    assert!(!s.minimize_to_tray, "off by default");
+    set_minimize_to_tray(&mut s, true);
+    assert!(
+        s.minimize_to_tray && config::load_minimize_to_tray(),
+        "set + persisted"
+    );
+    set_minimize_to_tray(&mut s, false);
+    assert!(!s.minimize_to_tray && !config::load_minimize_to_tray());
+}
+
+#[test]
+fn the_tray_hint_is_armed_until_shown_then_never_again() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    assert!(!s.tray_hint_pending && !s.tray_hint_seen);
+    // Hiding arms the hint but does NOT persist "seen" yet: a user who never reopens
+    // (quits from the tray) must still get the hint on a later session.
+    note_first_hide_to_tray(&mut s);
+    assert!(s.tray_hint_pending, "the first hide arms the one-time hint");
+    assert!(
+        !s.tray_hint_seen && !config::load_tray_hint_seen(),
+        "not marked seen until the banner is actually shown"
+    );
+    // Dismissing the shown banner records it persistently; a later hide never re-arms.
+    dismiss_tray_hint(&mut s);
+    assert!(
+        !s.tray_hint_pending && s.tray_hint_seen && config::load_tray_hint_seen(),
+        "dismissing clears + persists seen"
+    );
+    note_first_hide_to_tray(&mut s);
+    assert!(!s.tray_hint_pending, "the hint shows at most once, ever");
+}
+
+/// The minimized-to-tray TOAST renders through the real `view` when pending, and its ✕
+/// clears it + persists "seen", end to end (so reopening after a hide reassures once).
+#[test]
+fn the_tray_toast_renders_and_dismisses() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.tray_hint_pending = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("toast-tray").is_some(),
+        "the minimized-to-tray toast shows while pending"
+    );
+    click_key(&mut rt, "toast-tray-dismiss");
+    rt.frame(0.0);
+    assert!(!rt.state.tray_hint_pending, "the ✕ clears the pending hint");
+    assert!(rt.find("toast-tray").is_none(), "and the toast is gone");
+    assert!(
+        rt.state.tray_hint_seen && config::load_tray_hint_seen(),
+        "dismissing records the hint as seen, so it never shows again"
+    );
+}
+
+/// The "Turn off" action on the tray toast disables the preference AND dismisses it,
+/// through the real `view`.
+#[test]
+fn the_tray_toast_turn_off_disables_the_preference() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    set_minimize_to_tray(&mut s, true);
+    s.tray_hint_pending = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    click_key(&mut rt, "toast-tray-off");
+    rt.frame(0.0);
+    assert!(
+        !rt.state.minimize_to_tray && !config::load_minimize_to_tray(),
+        "Turn off disables + persists the preference"
+    );
+    assert!(
+        !rt.state.tray_hint_pending && rt.find("toast-tray").is_none(),
+        "and dismisses the toast"
+    );
+}
+
+/// The Behavior settings toggle flips + persists the minimize-to-tray preference,
+/// driven end to end through the real Settings view.
+#[test]
+fn the_behavior_toggle_flips_minimize_to_tray() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    assert!(!s.minimize_to_tray, "off by default");
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    click_key(&mut rt, "minimize-to-tray-toggle");
+    rt.frame(0.0);
+    assert!(rt.state.minimize_to_tray, "clicking the toggle turns it on");
+    assert!(config::load_minimize_to_tray(), "and persists");
+}
+
+/// Full heart -> dialogue -> toggle membership flow, driven end-to-end
+/// through the real app `view` (not the overlay-only harness in
+/// `views::add_to_playlist`, which already covers the toggle in
+/// isolation): clicking the now-playing heart opens the dialogue for the
+/// current track, pressing a playlist's pick row adds the track and
+/// persists it, and pressing the SAME row again removes it, all without
+/// the dialogue closing in between.
+#[test]
+fn e2e_heart_opens_dialogue_and_toggles_membership() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    let id = s
+        .library
+        .first()
+        .map(|t| t.id)
+        .expect("the test library has tracks");
+    s.now_playing_id = Some(id);
+    let pid = s.playlists.create("Mix");
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    click_key(&mut rt, "np-heart");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.add_to_playlist_for,
+        vec![id],
+        "the heart opens the add-to-playlist dialogue for the playing track"
+    );
+
+    let pick_key = format!("add-to-playlist-pick-{pid}");
+    click_key(&mut rt, &pick_key);
+    assert_eq!(
+        playlists::PlaylistStore::load()
+            .get(pid)
+            .unwrap()
+            .entries
+            .len(),
+        1,
+        "the first press on the row adds the track to the playlist"
+    );
+    assert_eq!(
+        rt.state.add_to_playlist_for,
+        vec![id],
+        "the dialogue stays open across the add"
+    );
+
+    click_key(&mut rt, &pick_key);
+    assert_eq!(
+        playlists::PlaylistStore::load()
+            .get(pid)
+            .unwrap()
+            .entries
+            .len(),
+        0,
+        "a second press on the same row removes the track again"
+    );
+    assert_eq!(
+        rt.state.add_to_playlist_for,
+        vec![id],
+        "the dialogue stays open across the remove"
+    );
+}
+
+/// End-to-end feed pipeline: as the player's now-playing state changes, the
+/// media session receives the right `Update`s over its channel, track
+/// metadata (resolved from the library) on a track change, playback on a
+/// play/pause flip, and `stopped` when nothing is playing.
+#[test]
+fn media_session_feed_publishes_track_then_playback_on_change() {
+    let mut s = populated_state();
+    let id = s
+        .library
+        .first()
+        .map(|t| t.id)
+        .expect("the test library has tracks");
+    let expected = s.track(id).cloned().expect("the track resolves");
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.media_tx = Some(tx);
+
+    // A track starts playing → a Track update then a Playback update.
+    // `play_state` is set alongside `playing` throughout: the media session
+    // reads the three-way state to tell Paused from Stopped, so a fixture
+    // that only flips the bool would describe a state the backend never
+    // produces (playing, yet stopped).
+    s.now_playing_id = Some(id);
+    s.playing = true;
+    s.play_state = PlayState::Playing;
+    s.position_secs = 12.0;
+    s.duration_secs = 200.0;
+    feed_media_session(&mut s);
+
+    match rx.try_recv().expect("a track-metadata update") {
+        media_session::Update::Track(meta) => {
+            assert_eq!(meta.title, expected.title.clone().unwrap_or_default());
+            assert_eq!(meta.duration_secs, expected.duration_secs);
+        }
+        media_session::Update::Playback(_) => panic!("expected a Track update first"),
+    }
+    match rx.try_recv().expect("a playback update") {
+        media_session::Update::Playback(pb) => {
+            assert!(pb.playing && !pb.stopped);
+            assert_eq!(pb.position_secs, 12.0);
+        }
+        media_session::Update::Track(_) => panic!("expected a Playback update"),
+    }
+
+    // Pausing the same track pushes only a playback update.
+    s.playing = false;
+    s.play_state = PlayState::Paused;
+    feed_media_session(&mut s);
+    match rx.try_recv().expect("a playback update on pause") {
+        media_session::Update::Playback(pb) => assert!(!pb.playing && !pb.stopped),
+        media_session::Update::Track(_) => panic!("expected Playback on pause"),
+    }
+
+    // Stopping a track that is STILL LOADED reports stopped, not paused,
+    // MPRIS has a distinct `Stopped` status, and the loaded track means
+    // `now_playing_id` is no help in telling the two apart.
+    s.play_state = PlayState::Stopped;
+    feed_media_session(&mut s);
+    match rx.try_recv().expect("a playback update on stop") {
+        media_session::Update::Playback(pb) => assert!(pb.stopped, "stop must report stopped"),
+        media_session::Update::Track(_) => panic!("expected Playback on stop"),
+    }
+
+    // Unloading the track keeps reporting stopped.
+    s.now_playing_id = None;
+    feed_media_session(&mut s);
+    match rx.try_recv().expect("a playback update on unload") {
+        media_session::Update::Playback(pb) => assert!(pb.stopped),
+        media_session::Update::Track(_) => panic!("expected Playback on unload"),
+    }
+    assert!(rx.try_recv().is_err(), "no extra updates queued");
+}
+
+/// The same contain-itself invariant as settings, but swept across the whole
+/// app, Library, Albums and a populated queue/now-playing panel, in every
+/// locale at two widths. This is the general i18n-overflow net; new views get
+/// coverage by adding a scene here.
+#[test]
+fn app_layout_contains_itself_in_every_locale() {
+    // Hold the locale lock across the whole sweep (see `use_test_locale`):
+    // this test cycles every locale and must not race a localised-string
+    // assertion in a sibling test.
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let viewports = [(1100.0_f32, 720.0_f32), (900.0, 640.0)];
+    // Name → state tweak, the same `fn(&mut State)` shape as a `--scene`.
+    type NamedScene = (&'static str, fn(&mut State));
+    let scenes: [NamedScene; 5] = [
+        ("library", |s: &mut State| s.route = Route::Library),
+        ("albums", |s: &mut State| s.route = Route::Albums),
+        ("genres", |s: &mut State| s.route = Route::Genres),
+        // Populates now-playing + both queue bands from the library; the
+        // sidebar panel then renders over whatever route is active.
+        ("queue", scene_queue),
+        ("settings-music", |s: &mut State| {
+            s.route = Route::Settings;
+            s.settings_tab = SettingsTab::MusicData;
+        }),
+    ];
+    let mut failures = Vec::new();
+    for &viewport in &viewports {
+        for &loc in LOCALES {
+            for (scene_name, scene) in scenes {
+                let mut s = populated_state();
+                scene(&mut s);
+                apply_locale(loc);
+                let mut rt = Runtime::new(s, view, viewport, env);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, viewport.0) {
+                    failures.push(format!("[{loc}/{scene_name}@{}] {bad}", viewport.0));
+                }
+            }
+        }
+    }
+    apply_locale("en");
+    assert!(
+        failures.is_empty(),
+        "{} app layout overflow(s) across locales:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The Task 11 completeness-plus-overflow safety net for the Playlists
+/// feature: the same contain-itself invariant
+/// `app_layout_contains_itself_in_every_locale` checks, but for the two
+/// routes that test's scene list doesn't cover: the Playlists list and a
+/// playlist's detail page. A fresh on-disk playlist is seeded through the
+/// real `PlaylistStore` (two of the testdata library's own tracks, so the
+/// hero's "{n} tracks · {duration}" string and a resolved track row both
+/// render, not just the empty state) under the test thread's config dir.
+#[test]
+fn playlists_layout_contains_itself_in_every_locale() {
+    // This test cycles the process-GLOBAL i18n locale over every locale, so it must
+    // hold the locale lock (acquired FIRST, before the config lock, per the documented
+    // ordering in config.rs) or it races sibling tests asserting exact English strings,
+    // the known i18n flake. Its sibling sweepers (app_layout_/settings_layout_) do
+    // the same.
+    let _locale = config::use_test_locale("en");
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let viewports = [(1100.0_f32, 720.0_f32), (900.0, 640.0)];
+    let mut failures = Vec::new();
+    for &viewport in &viewports {
+        for &loc in LOCALES {
+            // A clean store per pass: exactly one playlist, so the list
+            // page's row count (and thus its layout) doesn't grow across
+            // iterations of this loop.
+            let _ = std::fs::remove_dir_all(playlists::playlist_store_path());
+
+            let mut list_state = populated_state();
+            let seed_tracks: Vec<(u32, String, String, String, f64)> = list_state
+                .library
+                .iter()
+                .take(2)
+                .map(|t| {
+                    (
+                        t.id,
+                        t.title.clone().unwrap_or_default(),
+                        t.artist.as_deref().unwrap_or_default().to_string(),
+                        t.album.as_deref().unwrap_or_default().to_string(),
+                        t.duration_secs,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                seed_tracks.len(),
+                2,
+                "the testdata library has at least two tracks to seed a playlist from"
+            );
+            let id = list_state.playlists.create("Road Trip");
+            for (tid, title, artist, album, duration_secs) in seed_tracks {
+                if let Some(locator) = list_state.host.locator_of(tid) {
+                    list_state.playlists.add_entry(
+                        id,
+                        playlists::PlaylistEntry {
+                            locator,
+                            snapshot: soul_player_host::TrackSnapshot {
+                                title,
+                                artist,
+                                album,
+                                duration_secs: duration_secs.round() as u32,
+                                track_no: None,
+                                disc_no: None,
+                            },
+                            mbid: None,
+                            track_ref: None,
+                            audio_key: None,
+                        },
+                    );
+                }
+            }
+            list_state.route = Route::Playlists;
+            apply_locale(loc);
+            let mut rt = Runtime::new(list_state, view, viewport, env);
+            rt.frame(0.0);
+            for bad in horizontal_overflows(&rt, viewport.0) {
+                failures.push(format!("[{loc}/playlists@{}] {bad}", viewport.0));
+            }
+
+            // The same seeded playlist's detail page, re-loaded from disk
+            // (what the list pass above just persisted) the way a real
+            // navigation would.
+            let mut detail_state = populated_state();
+            detail_state.route = Route::Playlist;
+            detail_state.open_playlist = Some(id);
+            apply_locale(loc);
+            let mut rt = Runtime::new(detail_state, view, viewport, env);
+            rt.frame(0.0);
+            for bad in horizontal_overflows(&rt, viewport.0) {
+                failures.push(format!("[{loc}/playlist-detail@{}] {bad}", viewport.0));
+            }
+        }
+    }
+    apply_locale("en");
+    assert!(
+        failures.is_empty(),
+        "{} playlists layout overflow(s) across locales:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Whether any rendered element's text contains `needle`. Mirrors
+/// `views::playlists`' and `views::playlist_detail`'s own `shows`, redone
+/// here since those are private to their own test modules.
+fn shows(rt: &Runtime<State>, needle: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+}
+
+/// Capstone end-to-end: the full user flow through the real `Runtime`, from
+/// an empty Playlists page to a playing playlist, over a real scanned
+/// `testdata/` library. Exercises every handoff Tasks 1-11 built in one
+/// pass: the real inline New-playlist field (click to focus, IME commit,
+/// Enter) persists "Mix" to the on-disk `PlaylistStore`; the shared
+/// `add_track_to_playlist` helper (the same call the Add-to-playlist
+/// overlay's pick list and its own New-playlist field both make) appends
+/// the library's first two tracks, in order; navigating into the playlist
+/// renders its name; and Play All issues a `PlayContext` carrying exactly
+/// those two resolved ids, in that order.
+#[test]
+fn e2e_new_playlist_add_tracks_then_play_all() {
+    let _g = config::use_test_config_dir();
+    let _ = std::fs::remove_dir_all(playlists::playlist_store_path());
+
+    let host = PlayerHandle::recording();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    s.route = Route::Playlists;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    // Create "Mix" through the real inline New-playlist field: reveal it via
+    // the top bar's "New playlist" button, click to focus, type via IME
+    // commit, confirm with Enter (the same mechanics `views::playlists`' own
+    // `trigger_new_playlist` test helper drives).
+    click_key(&mut rt, "playlists-new");
+    rt.frame(0.0);
+    // The field drops in animated; settle so it is hittable/focusable.
+    rt.settle_all();
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("playlist-new-input")
+        .expect("the new-playlist field renders");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.ime(rune::Ime::Commit("Mix".to_string()));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+
+    let pid = playlists::PlaylistStore::load().list()[0].id;
+
+    // Add the library's first two tracks, in order, via the shared helper
+    // production code's own "add to playlist" surfaces call
+    // (`views::add_to_playlist::add_track_to_playlist`), bypassing the
+    // overlay's click plumbing exactly as that module's own tests do.
+    let ids: Vec<u32> = rt.state.library.iter().take(2).map(|t| t.id).collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "the scanned testdata library has at least two tracks"
+    );
+    for &tid in &ids {
+        rt.update(move |st: &mut State, _tx: &mut Tx| {
+            crate::views::add_to_playlist::add_track_to_playlist(st, tid, pid);
+        });
+    }
+    rt.frame(0.0);
+
+    // Navigate into the playlist: its name renders.
+    rt.update(move |st: &mut State, _tx: &mut Tx| {
+        navigate_to(st, Route::Playlist, None, None, None, Some(pid));
+    });
+    rt.frame(0.0);
+    assert!(
+        shows(&rt, "Mix"),
+        "the playlist's name renders on its detail page"
+    );
+
+    // The freshly-navigated detail page's hero (and its Play All pill)
+    // enter-animates in (opacity/position mid-flight on the first frame);
+    // settle instantly so it's actually pickable, the same `settle_all`
+    // pattern used elsewhere in this app (e.g. `playlist_detail.rs`'s own
+    // delete-confirm test).
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Play All issues PlayContext with both resolved ids, in entry order.
+    click(&mut rt, "playlist-play-all");
+    let cmd = rt
+        .state
+        .host
+        .recorded_commands()
+        .last()
+        .cloned()
+        .expect("Play All sent a command");
+    match cmd {
+        Command::PlayContext {
+            ids: played,
+            start: 0,
+        } => assert_eq!(
+            played, ids,
+            "Play All plays exactly the two added tracks, in entry order"
+        ),
+        other => panic!("expected PlayContext starting at 0, got {other:?}"),
+    }
+}
+
+/// Capstone end-to-end for the custom-cover feature, driven through the real
+/// `Runtime`: create a playlist over two of the testdata library's tracks and
+/// open it, open the hover pencil's manage dialogue, pick a real PNG and confirm
+/// the crop step (the shared album `playlist-edit-artwork` -> `artwork-edit-change`
+/// -> `artwork-crop-confirm` -> `PlaylistStore::set_custom_cover` flow), then
+/// assert the detail hero renders the custom image (`playlist-hero-image`) AND,
+/// back on the Playlists list, the row's own thumbnail does too
+/// (`playlist-cover-{id}-custom`, `views::playlists::playlist_cover_el`'s `Custom`
+/// branch) AND the cover file persisted on disk. Then remove it through the manage
+/// dialogue's delete action and assert everything reverts: the hero image is gone,
+/// `custom_cover_path` is `None` again, and the file itself is deleted.
+#[test]
+fn e2e_set_then_remove_a_custom_playlist_cover() {
+    let _g = config::use_test_config_dir();
+    let _ = std::fs::remove_dir_all(playlists::playlist_store_path());
+
+    let mut s = populated_state();
+    let seed_ids: Vec<u32> = s.library.iter().take(2).map(|t| t.id).collect();
+    assert_eq!(
+        seed_ids.len(),
+        2,
+        "the testdata library has at least two tracks to seed a playlist from"
+    );
+    let pid = s.playlists.create("Mix");
+    for &tid in &seed_ids {
+        let track = s.library.iter().find(|t| t.id == tid).unwrap().clone();
+        let locator = s
+            .host
+            .locator_of(tid)
+            .expect("a scanned track resolves a durable locator");
+        s.playlists.add_entry(
+            pid,
+            playlists::PlaylistEntry {
+                locator,
+                snapshot: soul_player_host::TrackSnapshot {
+                    title: track.title.clone().unwrap_or_default(),
+                    artist: track.artist.as_deref().unwrap_or_default().to_string(),
+                    album: track.album.as_deref().unwrap_or_default().to_string(),
+                    duration_secs: track.duration_secs.round() as u32,
+                    track_no: None,
+                    disc_no: None,
+                },
+                mbid: None,
+                track_ref: None,
+                audio_key: None,
+            },
+        );
+    }
+    s.route = Route::Playlist;
+    s.open_playlist = Some(pid);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("playlist-hero-image").is_none(),
+        "no custom cover yet, so the hero falls back to its default"
+    );
+
+    // Set cover: open the manage dialogue through the hover pencil, pick a
+    // real PNG, then confirm the crop step. Playlists now share the album's
+    // pencil -> manage -> Change -> crop -> confirm flow.
+    click_key(&mut rt, "playlist-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-crop-confirm");
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("playlist-hero-image").is_some(),
+        "the detail hero now renders the custom cover image"
+    );
+    let cover_path = playlists::PlaylistStore::load()
+        .custom_cover_path(pid)
+        .expect("the confirmed crop persisted as the playlist's custom cover");
+    assert!(cover_path.exists(), "the stored cover file exists on disk");
+
+    // Back to the Playlists list: the row's own thumbnail picks up the
+    // same custom cover. The back button itself was part of the initial
+    // mount (not freshly inserted), so it's clickable without settling;
+    // the list page it lands on IS a fresh mid-session insert, so settle
+    // before the next click.
+    click_key(&mut rt, "detail-back");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find(&format!("playlist-cover-{pid}-custom")).is_some(),
+        "the Playlists list row's thumbnail also renders the custom cover"
+    );
+
+    // Back into the detail page (a fresh mid-session insert again): settle,
+    // then remove the cover through the same manage dialogue.
+    click_key(&mut rt, &format!("playlist-card-{pid}"));
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "playlist-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-delete");
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("playlist-hero-image").is_none(),
+        "the hero reverts to its default once the cover is removed"
+    );
+    assert!(
+        playlists::PlaylistStore::load()
+            .custom_cover_path(pid)
+            .is_none(),
+        "the store no longer reports a custom cover"
+    );
+    assert!(!cover_path.exists(), "the cover file is deleted from disk");
+}
+
+/// Clicking an album's "Edit Artwork" button opens the image file dialog
+/// and, on a pick, opens the CROP dialogue (the old Soul Player's crop step)
+/// rather than setting the cover directly: the pick seeds `State::artwork_crop`
+/// and the crop modal renders, but NO cover is stored until the user confirms.
+/// The full pick -> crop -> confirm -> stored-cover path is covered by
+/// `e2e_edit_artwork_crop_then_set_album_cover` below.
+#[test]
+fn edit_artwork_pick_opens_the_crop_dialogue() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    let album_name = s
+        .library
+        .iter()
+        .find_map(|t| t.album.as_deref().map(str::to_string))
+        .filter(|a| !a.is_empty())
+        .expect("the testdata library has at least one named album");
+    let album_id = album_identity_named(&s, &album_name);
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name(&album_name));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.state.covers.album_cover_path(&album_id).is_none(),
+        "no custom cover yet"
+    );
+
+    // The pencil opens the MANAGE dialogue; Change opens the file dialog.
+    click_key(&mut rt, "album-edit-artwork");
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_edit.is_some() && rt.find("artwork-edit-dialog").is_some(),
+        "the pencil opens the manage dialogue"
+    );
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+
+    // The pick opens the crop step; it does NOT store a cover by itself.
+    assert!(
+        rt.state.artwork_crop.is_some(),
+        "picking an image opens the crop dialogue"
+    );
+    assert!(
+        rt.find("artwork-crop-dialog").is_some(),
+        "the crop dialogue renders"
+    );
+    assert!(
+        rt.state.covers.album_cover_path(&album_id).is_none(),
+        "picking alone stores no cover (the crop confirm does)"
+    );
+}
+
+/// A REAL, decodable PNG (a tiny landscape gradient) written to a fresh temp
+/// dir, unique per call. The crop pipeline actually decodes + crops this one
+/// (unlike an 8-byte signature stub), so the crop e2e exercises the whole path.
+fn write_temp_real_png() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "soul_rune_crop_e2e_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("source.png");
+    let mut img = image::RgbImage::new(64, 48);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgb([(x * 4) as u8, (y * 5) as u8, 120]);
+    }
+    img.save(&path).unwrap();
+    path
+}
+
+/// The album name of the testdata library's first named album, for the crop
+/// e2e tests below.
+fn first_album_name(s: &State) -> String {
+    s.library
+        .iter()
+        .find_map(|t| t.album.as_deref().map(str::to_string))
+        .filter(|a| !a.is_empty())
+        .expect("the testdata library has at least one named album")
+}
+
+/// The identity of the album named `name` in `s`'s grouping (the cover key).
+fn album_identity_named(s: &State, name: &str) -> covers::AlbumIdentity {
+    s.grouped_albums()
+        .iter()
+        .find(|a| a.name == name)
+        .map_or_else(|| panic!("no album named {name:?}"), |a| a.identity.clone())
+}
+
+/// Open an album detail page's "Edit Artwork", answer the file dialog with a
+/// real PNG, and settle so the crop modal is mounted + hittable. Returns the
+/// running `Runtime`. Shared by the two crop e2e tests.
+fn open_artwork_crop(album_name: &str) -> Runtime<State> {
+    let mut s = populated_state();
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name(album_name));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Pencil -> the manage dialogue (a fresh modal: settle before its buttons)
+    // -> Change -> the file dialog.
+    click_key(&mut rt, "album-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+    // The crop modal is also a fresh insert, so settle before driving it.
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
+/// The crop flow end-to-end: Edit Artwork → file dialog → the CROP dialogue
+/// opens → the zoom slider is present → Set-as-cover crops + stores the result.
+/// Picking no longer sets the cover directly; the crop step does, and it
+/// stores a freshly-encoded PNG (never touching the source music files).
+#[test]
+fn e2e_edit_artwork_crop_then_set_album_cover() {
+    let _g = config::use_test_config_dir();
+    let album_name = first_album_name(&populated_state());
+
+    let mut rt = open_artwork_crop(&album_name);
+    let album_id = album_identity_named(&rt.state, &album_name);
+    assert!(
+        rt.find("artwork-crop-dialog").is_some(),
+        "the crop dialogue appeared after the pick"
+    );
+    assert!(
+        rt.state.artwork_crop.is_some(),
+        "the crop state is set (picking opens the crop step, not a direct cover set)"
+    );
+    assert!(
+        rt.state.covers.album_cover_path(&album_id).is_none(),
+        "no cover is stored until the crop is confirmed"
+    );
+
+    // Zoom is a slider now; it is present in the dialogue. (Its value->scale
+    // mapping is covered by the `zoom01`/`set_zoom01` unit tests.)
+    assert!(
+        rt.find("artwork-crop-zoom").is_some(),
+        "the crop dialogue has a zoom slider"
+    );
+
+    // Confirm: crop + store.
+    click_key(&mut rt, "artwork-crop-confirm");
+    let stored = rt
+        .state
+        .covers
+        .album_cover_path(&album_id)
+        .expect("Set as cover stored a cropped cover");
+    assert!(
+        rt.state.artwork_crop.is_none(),
+        "confirming closes the dialogue"
+    );
+    assert_eq!(
+        stored.extension().and_then(|e| e.to_str()),
+        Some("png"),
+        "the stored cover is a PNG (the re-encoded crop)"
+    );
+    assert!(stored.exists(), "the stored cover file exists on disk");
+}
+
+/// Cancelling the crop dialogue closes it and sets NO cover.
+#[test]
+fn edit_artwork_crop_cancel_sets_no_cover() {
+    let _g = config::use_test_config_dir();
+    let album_name = first_album_name(&populated_state());
+
+    let mut rt = open_artwork_crop(&album_name);
+    let album_id = album_identity_named(&rt.state, &album_name);
+    assert!(rt.state.artwork_crop.is_some(), "the crop dialogue is open");
+
+    click_key(&mut rt, "artwork-crop-cancel");
+    assert!(
+        rt.state.artwork_crop.is_none(),
+        "cancel closes the crop dialogue"
+    );
+    assert!(
+        rt.state.covers.album_cover_path(&album_id).is_none(),
+        "cancelling stored no cover"
+    );
+}
+
+/// Albums get the SAME Edit Artwork path as artists: hovering the square album
+/// hero reveals the pencil, and clicking it opens the manage dialogue (Change /
+/// Cancel). Guards that `album_detail` wires the artwork target like
+/// `artist_detail` does, so album covers can be changed the same way.
+#[test]
+fn hovering_an_album_hero_reveals_edit_artwork_and_opens_the_manage_dialogue() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    let album = first_album_name(&s);
+    let album_id = album_identity_named(&s, &album);
+    s.covers.clear_album_cover(&album_id);
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name(&album));
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let overlay_opacity = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("album-artwork-overlay"))
+            .map(|e| e.opacity)
+    };
+    assert!(
+        matches!(overlay_opacity(&rt), Some(o) if o < 0.01),
+        "at rest the album Edit Artwork overlay is hidden, got {:?}",
+        overlay_opacity(&rt)
+    );
+
+    // Hover the album cover -> the pencil overlay fades in.
+    let (cx, cy) = rt
+        .find("album-cover")
+        .expect("the album hero cover is on screen");
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        matches!(overlay_opacity(&rt), Some(o) if o > 0.5),
+        "hovering the album cover reveals Edit Artwork, got {:?}",
+        overlay_opacity(&rt)
+    );
+
+    // Click the pencil -> the same manage dialogue (Change / Cancel) opens.
+    click_key(&mut rt, "album-edit-artwork");
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_edit.is_some() && rt.find("artwork-edit-change").is_some(),
+        "the album pencil opens the manage dialogue"
+    );
+}
+
+/// The detail-hero Edit Artwork affordance is revealed ON HOVER (like the old
+/// app), not parked in the actions row: the overlay rests at opacity 0 and
+/// fades in while the pointer is over the cover. Guards the `hover_group`
+/// wiring on the hero cover, without which the overlay never leaves opacity 0.
+#[test]
+fn hovering_an_artist_hero_reveals_the_edit_artwork_overlay() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    let artist = s
+        .library
+        .iter()
+        .filter_map(|t| t.artist.as_deref().map(str::to_string))
+        .find(|a| !a.is_empty())
+        .expect("the testdata library has a named artist");
+    // A plain avatar (no custom cover) so the hero is the circular
+    // `artist-cover`, and sibling tests can't leave a cover behind.
+    s.covers.clear_artist_cover(&artist);
+    s.route = Route::Artist;
+    s.open_artist = Some(artist);
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let overlay_opacity = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("artist-artwork-overlay"))
+            .map(|e| e.opacity)
+    };
+    assert!(
+        matches!(overlay_opacity(&rt), Some(o) if o < 0.01),
+        "at rest the Edit Artwork overlay is hidden, got {:?}",
+        overlay_opacity(&rt)
+    );
+
+    // Move the pointer onto the hero cover: the overlay fades in.
+    let (cx, cy) = rt
+        .find("artist-cover")
+        .expect("the artist hero cover is on screen");
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        matches!(overlay_opacity(&rt), Some(o) if o > 0.5),
+        "hovering the cover reveals the Edit Artwork overlay, got {:?}",
+        overlay_opacity(&rt)
+    );
+}
+
+/// The whole artist-artwork journey end-to-end through the real `view`: open
+/// an artist page, HOVER the cover to reveal Edit Artwork, click it, pick an
+/// image, the crop dialogue opens, confirm it, the artist gains a stored
+/// custom cover and the hero switches from the generated avatar to that image.
+/// Ties together the hover reveal, the crop pipeline, and the cover store.
+#[test]
+fn e2e_artist_hover_edit_crop_sets_the_cover() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    let artist = s
+        .library
+        .iter()
+        .filter_map(|t| t.artist.as_deref().map(str::to_string))
+        .find(|a| !a.is_empty())
+        .expect("the testdata library has a named artist");
+    s.covers.clear_artist_cover(&artist);
+    s.route = Route::Artist;
+    s.open_artist = Some(artist.clone());
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // A plain avatar hero (no custom cover yet); its Edit Artwork overlay rests hidden.
+    assert!(
+        rt.find("artist-cover").is_some(),
+        "the hero is the generated circular avatar"
+    );
+    let overlay_opacity = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("artist-artwork-overlay"))
+            .map(|e| e.opacity)
+    };
+    assert!(
+        matches!(overlay_opacity(&rt), Some(o) if o < 0.01),
+        "Edit Artwork rests hidden, got {:?}",
+        overlay_opacity(&rt)
+    );
+
+    // 1. Hover the cover -> the Edit Artwork overlay fades in.
+    let (cx, cy) = rt.find("artist-cover").unwrap();
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        matches!(overlay_opacity(&rt), Some(o) if o > 0.5),
+        "hovering the cover reveals Edit Artwork, got {:?}",
+        overlay_opacity(&rt)
+    );
+
+    // 2. Pencil -> the manage dialogue -> Change -> file dialog -> pick -> crop.
+    click_key(&mut rt, "artist-edit-artwork");
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_edit.is_some(),
+        "the pencil opens the manage dialogue"
+    );
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_crop.is_some() && rt.find("artwork-crop-dialog").is_some(),
+        "picking an image opens the crop dialogue"
+    );
+
+    // 3. Confirm the crop -> the artist gains a stored custom cover (a re-encoded PNG).
+    click_key(&mut rt, "artwork-crop-confirm");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_crop.is_none(),
+        "confirming closes the crop dialogue"
+    );
+    let stored = rt
+        .state
+        .covers
+        .artist_cover_path(&artist)
+        .expect("the artist now has a stored custom cover");
+    assert!(stored.exists(), "the stored cover file exists on disk");
+    assert_eq!(
+        stored.extension().and_then(|e| e.to_str()),
+        Some("png"),
+        "the stored cover is the re-encoded PNG crop"
+    );
+
+    // 4. The hero now renders the custom image, not the generated avatar.
+    assert!(
+        rt.find("artist-hero-image").is_some(),
+        "the hero switched to the custom cover image"
+    );
+}
+
+/// Deleting a cover lives in the MANAGE dialogue the pencil opens (not on the
+/// hover overlay, not the crop step): with a cover already set, the dialogue
+/// offers Delete, which clears the cover and closes. Without a cover, no Delete
+/// control is shown (the manage snap scene's a11y sweep covers Change/Cancel).
+#[test]
+fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
+    let _g = config::use_test_config_dir();
+    let album_name = first_album_name(&populated_state());
+
+    let mut s = populated_state();
+    let album_id = album_identity_named(&s, &album_name);
+    // Pre-set a custom cover so the manage dialogue offers Delete.
+    assert!(
+        s.covers.set_album_cover(&album_id, &write_temp_real_png()),
+        "the test PNG is a valid cover"
+    );
+    assert!(s.covers.album_cover_path(&album_id).is_some());
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name(&album_name));
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    // The pencil opens the manage dialogue, which offers Delete (a cover is set).
+    click_key(&mut rt, "album-edit-artwork");
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_edit.is_some(),
+        "the pencil opens the manage dialogue"
+    );
+    assert!(
+        rt.find("artwork-edit-delete").is_some(),
+        "the dialogue offers Delete because a cover is set"
+    );
+
+    // Click Delete -> the cover is cleared and the dialogue closes.
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-delete");
+    rt.frame(0.0);
+    assert!(
+        rt.state.artwork_edit.is_none(),
+        "deleting closes the dialogue"
+    );
+    assert!(
+        rt.state.covers.album_cover_path(&album_id).is_none(),
+        "Delete cleared the custom cover"
+    );
+}
+
+/// A temp library with two same-title editions in two folders (the Genshin
+/// OST and its Chinese edition): two albums, two identities.
+fn same_title_editions_library(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("soul_rune_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (folder, title) in [("Footprints", "One"), ("Footprints CN", "Yi")] {
+        let title_tag = format!("TITLE={title}");
+        let tags = [
+            "ALBUM=Footprints of the Traveler",
+            "ARTIST=HOYO-MiX",
+            "TRACKNUMBER=1",
+            title_tag.as_str(),
+        ];
+        test_fixtures::put(
+            &root,
+            &format!("{folder}/01.flac"),
+            &test_fixtures::flac_with_comments(&tags),
+        );
+    }
+    root
+}
+
+fn editions(s: &State) -> Vec<covers::AlbumIdentity> {
+    s.grouped_albums()
+        .iter()
+        .filter(|a| a.name == "Footprints of the Traveler")
+        .map(|a| a.identity.clone())
+        .collect()
+}
+
+/// An album's identity comes from its first track in disc/track order, not
+/// from whichever track the library's sort axis lists first, so an album
+/// split over side folders keeps one cover key under every sort.
+#[test]
+fn an_albums_identity_does_not_depend_on_the_library_order() {
+    let root = std::env::temp_dir().join(format!("soul_rune_identity_sort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (file, n) in [("Side B/02.flac", "2"), ("Side A/01.flac", "1")] {
+        let track_tag = format!("TRACKNUMBER={n}");
+        let title_tag = format!("TITLE=Track {n}");
+        test_fixtures::put(
+            &root,
+            file,
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Split Sides",
+                "ARTIST=Two Rooms",
+                track_tag.as_str(),
+                title_tag.as_str(),
+            ]),
+        );
+    }
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.add_folder(&root).expect("scan");
+    apply_watch(&mut s, up);
+    let identity = |s: &State| {
+        let albums = s.grouped_albums();
+        let split: Vec<_> = albums.iter().filter(|a| a.name == "Split Sides").collect();
+        assert_eq!(split.len(), 1, "one album across both folders");
+        split[0].identity.clone()
+    };
+    let before = identity(&s);
+    s.library.reverse();
+    *s.albums_cache.borrow_mut() = None;
+    assert_eq!(
+        identity(&s),
+        before,
+        "the same identity in the reversed order"
+    );
+    assert!(before.is_located());
+}
+
+/// Drive the organizer's worker sequence over an already-scanned library in
+/// `s`, exactly as [`organize_confirm`] does: snapshot the covers + move refs
+/// while the source is live, apply the plan, journal the in-root moves, rescan
+/// (adding `dest`), then re-key cross-root user data and carry the covers.
+fn run_organize(
+    s: &mut State,
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    template: &str,
+    strategy: organize::Strategy,
+) {
+    let plan = organize_job::plan_import(src, dest, template, strategy);
+    let carry = organize_cover_carry(s, &plan);
+    let move_refs = organize_move_refs(s, &plan);
+    let summary = organize_job::run_apply(&plan, |_| {});
+    assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+    record_move_journals(&s.host.watched_folders(), &summary);
+    let up = s.host.add_folder(dest).expect("rescan after organize");
+    apply_watch(s, up);
+    organize_cross_root_rekey(s, &move_refs, &summary);
+    carry_album_covers(s, &carry, &plan);
+}
+
+/// Organize `src` (one album, "Carried", with a custom cover) into a fresh
+/// destination with `strategy`, carrying the covers as the Apply worker
+/// does, then rescan. Returns the state and the album's old identity.
+fn organize_an_album_with_a_cover(
+    tag: &str,
+    strategy: organize::Strategy,
+    template: &str,
+) -> (State, covers::AlbumIdentity) {
+    let base = std::env::temp_dir().join(format!(
+        "soul_rune_organize_cover_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let (src, dest) = (base.join("src"), base.join("dest"));
+    for n in ["1", "2"] {
+        let track_tag = format!("TRACKNUMBER={n}");
+        let disc_tag = format!("DISCNUMBER={n}");
+        let title_tag = format!("TITLE=Track {n}");
+        test_fixtures::put(
+            &src,
+            &format!("Some Folder/0{n}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Carried",
+                "ARTIST=Mover",
+                "DISCTOTAL=2",
+                track_tag.as_str(),
+                disc_tag.as_str(),
+                title_tag.as_str(),
+            ]),
+        );
+    }
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.add_folder(&src).expect("scan the source");
+    apply_watch(&mut s, up);
+    let old = album_identity_named(&s, "Carried");
+    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+
+    run_organize(&mut s, &src, &dest, template, strategy);
+    (s, old)
+}
+
+/// After an organize Move, the moved two-disc album (a new album root, so a
+/// new identity) still shows the custom cover after the rescan, in either
+/// layout (one folder, or a sub-folder per disc).
+#[test]
+fn an_organize_move_carries_the_custom_album_cover() {
+    for template in ["artist-album", "artist-album+disc-folders"] {
+        let tag = format!("move_{}", template.replace('+', "_"));
+        let (s, old) = organize_an_album_with_a_cover(&tag, organize::Strategy::Move, template);
+        assert_moved_cover(&s, &old, template);
+    }
+}
+
+fn assert_moved_cover(s: &State, old: &covers::AlbumIdentity, template: &str) {
+    let albums = s.grouped_albums();
+    let carried: Vec<_> = albums.iter().filter(|a| a.name == "Carried").collect();
+    assert_eq!(carried.len(), 1, "{template}: the album moved");
+    assert_ne!(
+        &carried[0].identity, old,
+        "{template}: its album root changed"
+    );
+    assert!(
+        s.covers.album_cover_path(&carried[0].identity).is_some(),
+        "{template}: the moved album keeps its cover"
+    );
+    assert!(
+        s.covers.album_cover_path(old).is_none(),
+        "{template}: moved, not copied"
+    );
+}
+
+/// After an organize Copy, both the source album and the copy show it.
+#[test]
+fn an_organize_copy_gives_the_copy_the_custom_album_cover_too() {
+    let (s, old) = organize_an_album_with_a_cover("copy", organize::Strategy::Copy, "artist-album");
+    let albums = s.grouped_albums();
+    let carried: Vec<_> = albums.iter().filter(|a| a.name == "Carried").collect();
+    assert_eq!(carried.len(), 2, "the source and the copy");
+    assert!(carried.iter().any(|a| a.identity == old));
+    assert!(
+        carried
+            .iter()
+            .all(|a| s.covers.album_cover_path(&a.identity).is_some()),
+        "both show the cover"
+    );
+}
+
+/// A FLAC track tagged `ALBUM`/`TRACKNUMBER`/`TITLE` for the organize re-key
+/// tests (artist fixed, so the organizer's `{AlbumArtist}` layout is stable).
+fn flac_track(album: &str, n: &str) -> Vec<u8> {
+    let album = format!("ALBUM={album}");
+    let num = format!("TRACKNUMBER={n}");
+    let title = format!("TITLE=Track {n}");
+    test_fixtures::flac_with_comments(&[
+        album.as_str(),
+        "ARTIST=Mover",
+        num.as_str(),
+        title.as_str(),
+    ])
+}
+
+/// The uids of the ghosts (vanished tracks) in `root`'s warm scan cache.
+fn ghost_uids(s: &State, root: &std::path::Path) -> Vec<u32> {
+    s.host
+        .caches_snapshot()
+        .iter()
+        .find(|(k, _)| k.as_path() == root)
+        .map_or_default(|(_, c)| c.ghosts().iter().map(|g| g.uid).collect())
+}
+
+/// Step 4: a custom album cover follows its album across an organize move. An
+/// IN-ROOT move keeps the album uid (core's majority rule, via the move
+/// journal), so the identity is unchanged and the carry is a no-op that keeps
+/// the cover under the same key; a CROSS-ROOT move gives the album a fresh uid
+/// under the destination, so the cover is RE-KEYED to it (the source loses it).
+#[test]
+fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey() {
+    let base = std::env::temp_dir().join(format!(
+        "soul_rune_cover_carry_rework_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // In-root: one managed root; re-organize a sub-folder back into it.
+    let root = base.join("inroot");
+    for n in ["1", "2"] {
+        test_fixtures::put(
+            &root,
+            &format!("Incoming/0{n}.flac"),
+            &flac_track("InRoot", n),
+        );
+    }
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.add_folder(&root).expect("scan the managed root");
+    apply_watch(&mut s, up);
+    let before = album_identity_named(&s, "InRoot");
+    assert!(
+        matches!(before, covers::AlbumIdentity::Uid { .. }),
+        "the album is keyed by its uid"
+    );
+    assert!(s.covers.set_album_cover(&before, &write_temp_real_png()));
+    run_organize(
+        &mut s,
+        &root.join("Incoming"),
+        &root,
+        "artist-album",
+        organize::Strategy::Move,
+    );
+    let after = album_identity_named(&s, "InRoot");
+    assert_eq!(
+        after, before,
+        "an in-root move keeps the album uid (so the cover carry is a no-op)"
+    );
+    assert!(
+        s.covers.album_cover_path(&after).is_some(),
+        "the cover follows the in-root move, under the same identity"
+    );
+
+    // Cross-root: two roots; move the album A -> B.
+    let (a, b) = (base.join("A"), base.join("B"));
+    for n in ["1", "2"] {
+        test_fixtures::put(
+            &a,
+            &format!("MoverFolder/0{n}.flac"),
+            &flac_track("Xover", n),
+        );
+    }
+    std::fs::create_dir_all(&b).unwrap();
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_folders(&[a.clone(), b.clone()])
+        .expect("scan A and B");
+    apply_watch(&mut s, up);
+    let old = album_identity_named(&s, "Xover");
+    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    run_organize(
+        &mut s,
+        &a.join("MoverFolder"),
+        &b,
+        "artist-album",
+        organize::Strategy::Move,
+    );
+    let new = album_identity_named(&s, "Xover");
+    assert_ne!(new, old, "a cross-root move gives the album a new uid");
+    assert!(
+        s.covers.album_cover_path(&new).is_some(),
+        "the cover is re-keyed to the destination identity"
+    );
+    assert!(
+        s.covers.album_cover_path(&old).is_none(),
+        "re-keyed off the source identity, not duplicated"
+    );
+}
+
+/// Step 3 (D4): a cross-root move re-keys the moved track's playlist entry to
+/// its new destination identity and auto-purges EXACTLY the ghost it left in
+/// the source, while an unrelated ghost in the source (a separately deleted
+/// file) is left untouched and its playlist entry stays missing.
+#[test]
+fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
+    let base =
+        std::env::temp_dir().join(format!("soul_rune_crossroot_rekey_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (a, b) = (base.join("A"), base.join("B"));
+    test_fixtures::put(&a, "MoverFolder/01.flac", &flac_track("Mover", "1"));
+    test_fixtures::put(&a, "StayerFolder/01.flac", &flac_track("Stayer", "1"));
+    std::fs::create_dir_all(&b).unwrap();
+
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_folders(&[a.clone(), b.clone()])
+        .expect("scan A and B");
+    apply_watch(&mut s, up);
+
+    let mover_id = s
+        .library
+        .iter()
+        .find(|t| t.album.as_deref() == Some("Mover"))
+        .expect("mover track")
+        .id;
+    let stayer_id = s
+        .library
+        .iter()
+        .find(|t| t.album.as_deref() == Some("Stayer"))
+        .expect("stayer track")
+        .id;
+    let mover_ref = s.host.persistent_ref(mover_id).expect("mover ref");
+    let stayer_ref = s.host.persistent_ref(stayer_id).expect("stayer ref");
+    assert_eq!(
+        mover_ref.source_uid, stayer_ref.source_uid,
+        "both tracks live under root A"
+    );
+
+    // A playlist referencing both tracks, and a custom cover on the Mover album.
+    let pl = s.playlists.create("Mix");
+    views::add_to_playlist::add_track_to_playlist(&mut s, mover_id, pl);
+    views::add_to_playlist::add_track_to_playlist(&mut s, stayer_id, pl);
+    let mover_album = album_identity_named(&s, "Mover");
+    assert!(
+        s.covers
+            .set_album_cover(&mover_album, &write_temp_real_png())
+    );
+
+    // Delete Stayer's file and rescan A: it becomes an UNRELATED ghost in A.
+    std::fs::remove_file(a.join("StayerFolder/01.flac")).unwrap();
+    let up = s.host.rescan_sources().expect("rescan after delete");
+    apply_watch(&mut s, up);
+    assert!(
+        ghost_uids(&s, &a).contains(&stayer_ref.uid),
+        "the deleted Stayer track is a ghost in A"
+    );
+
+    // Organize-move the Mover album A -> B.
+    run_organize(
+        &mut s,
+        &a.join("MoverFolder"),
+        &b,
+        "artist-album",
+        organize::Strategy::Move,
+    );
+
+    // The Mover album is now under B with a fresh uid; its cover followed.
+    let new_album = album_identity_named(&s, "Mover");
+    let b_source_uid = match new_album {
+        covers::AlbumIdentity::Uid { source_uid, .. } => source_uid,
+        covers::AlbumIdentity::Path(_) => panic!("the moved album should have a uid"),
+    };
+    assert_ne!(b_source_uid, mover_ref.source_uid, "it moved to root B");
+    assert!(
+        s.covers.album_cover_path(&new_album).is_some(),
+        "the cover re-keyed to the destination album"
+    );
+    assert!(
+        s.covers.album_cover_path(&mover_album).is_none(),
+        "the source album identity no longer holds the cover"
+    );
+
+    // Playlists: the Mover entry re-keyed to B (resolves live); the Stayer entry
+    // is untouched (still A) and resolves missing.
+    let entries = s
+        .playlists
+        .get(pl)
+        .expect("playlist loaded")
+        .entries
+        .clone();
+    assert_eq!(
+        entries[0].track_ref.expect("mover entry ref").source_uid,
+        b_source_uid,
+        "the moved track's entry re-keyed to its destination source"
+    );
+    assert_eq!(
+        entries[1].track_ref.expect("stayer entry ref").source_uid,
+        stayer_ref.source_uid,
+        "the unrelated deleted track's entry keeps its source"
+    );
+    let resolved = s.host.resolve_playlist(&entries);
+    assert!(
+        resolved.resolved[0].is_some(),
+        "the moved track re-resolves live under its new identity"
+    );
+    assert!(
+        resolved.resolved[1].is_none(),
+        "the deleted track stays missing (its ghost was not purged)"
+    );
+
+    // Purge: EXACTLY the moved track's source ghost is gone; the unrelated one
+    // (and no other) survives.
+    let remaining = ghost_uids(&s, &a);
+    assert!(
+        !remaining.contains(&mover_ref.uid),
+        "the moved track's source ghost was auto-purged"
+    );
+    assert!(
+        remaining.contains(&stayer_ref.uid),
+        "the unrelated ghost was NOT purged"
+    );
+}
+
+/// Step 2: the move journal records only pairs with BOTH ends under one root
+/// (an in-root move), root-relative and `/`-separated, taken from
+/// `summary.moved_files` (so a failed/partial move that left a file in place,
+/// absent from `moved_files`, is never recorded); a cross-root pair is not
+/// journaled in either root.
+#[test]
+fn record_move_journals_records_only_in_root_moves_from_moved_files() {
+    let base =
+        std::env::temp_dir().join(format!("soul_rune_journal_record_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (a, b) = (base.join("A"), base.join("B"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+
+    let summary = organize::Summary {
+        moved_files: vec![
+            // In-root (both ends under A): recorded for A.
+            (a.join("old/01.flac"), a.join("new/01.flac")),
+            // Cross-root (A -> B): journaled in NEITHER root.
+            (a.join("gone/02.flac"), b.join("here/02.flac")),
+        ],
+        // A failed file stays in `failed`, never in `moved_files`, so it is
+        // never journaled.
+        failed: vec![(a.join("stuck/03.flac"), "denied".into())],
+        ..Default::default()
+    };
+    record_move_journals(&[a.clone(), b.clone()], &summary);
+
+    let a_journal =
+        std::fs::read_to_string(soul_player_host::journal::path(&a)).unwrap_or_default();
+    assert!(
+        a_journal.contains("old/01.flac\tnew/01.flac"),
+        "the in-root move is recorded for A: {a_journal:?}"
+    );
+    assert!(
+        !a_journal.contains("02.flac") && !a_journal.contains("03.flac"),
+        "neither the cross-root pair nor a non-moved file is recorded: {a_journal:?}"
+    );
+    let b_journal =
+        std::fs::read_to_string(soul_player_host::journal::path(&b)).unwrap_or_default();
+    assert!(
+        b_journal.is_empty(),
+        "the cross-root pair is not journaled in B either: {b_journal:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The organizer's path attribution matches the host's `same_root`: a root
+/// whose stored case differs from the on-disk case still strips/contains (on
+/// Windows), a sibling is never confused for a child, and a destination nested
+/// inside a source root stays IN-ROOT rather than being misclassified as
+/// cross-root by the more-specific nested root.
+#[test]
+fn organize_move_path_helpers_are_case_insensitive_and_handle_nested_dests() {
+    // Component-boundary: `rock` is never a prefix of `rockabilly`.
+    assert!(
+        rel_under(
+            std::path::Path::new("/m/rock"),
+            std::path::Path::new("/m/rockabilly/x")
+        )
+        .is_none()
+    );
+    assert!(!path_within(
+        std::path::Path::new("/m/rockabilly/x"),
+        std::path::Path::new("/m/rock")
+    ));
+    // A path equal to the root is "within" it but has no relative remainder.
+    assert!(path_within(
+        std::path::Path::new("/m/rock"),
+        std::path::Path::new("/m/rock")
+    ));
+    assert!(
+        rel_under(
+            std::path::Path::new("/m/rock"),
+            std::path::Path::new("/m/rock")
+        )
+        .is_none()
+    );
+
+    // Case-mismatched root prefix: the stored root is Mixed-case, the on-disk
+    // path lower-case. On Windows (case-insensitive FS) they must still match.
+    if cfg!(windows) {
+        let root = PathBuf::from("D:/Music/Library");
+        let file = PathBuf::from("D:/music/library/Artist/01.flac");
+        assert_eq!(rel_under(&root, &file).as_deref(), Some("Artist/01.flac"));
+        assert!(path_within(&file, &root));
+        assert_eq!(
+            containing_root(std::slice::from_ref(&root), &file),
+            Some(&root)
+        );
+    }
+
+    // Nested-dest: src under A, dst under A AND the nested root B = A/Organized.
+    // The move stays within A, so it is IN-ROOT (not cross-root).
+    let a = PathBuf::from("/lib");
+    let b = PathBuf::from("/lib/Organized");
+    let roots = vec![a, b.clone()];
+    let src = PathBuf::from("/lib/Downloads/x.flac");
+    let dst = PathBuf::from("/lib/Organized/Artist/x.flac");
+    assert!(
+        move_is_in_root(&roots, &src, &dst),
+        "a destination nested in a source root is still an in-root move"
+    );
+    // `containing_root` still picks the most-specific root for a single path.
+    assert_eq!(containing_root(&roots, &dst), Some(&b));
+    // A genuine cross-root move over DISJOINT roots is not in-root.
+    let disjoint = vec![PathBuf::from("/A"), PathBuf::from("/B")];
+    assert!(!move_is_in_root(
+        &disjoint,
+        std::path::Path::new("/A/x.flac"),
+        std::path::Path::new("/B/y.flac")
+    ));
+}
+
+#[test]
+fn same_title_editions_keep_separate_custom_covers() {
+    let root = same_title_editions_library("same_title_covers");
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.add_folder(&root).expect("scan");
+    apply_watch(&mut s, up);
+    let eds = editions(&s);
+    assert_eq!(eds.len(), 2, "two editions, two albums");
+    assert_ne!(eds[0], eds[1]);
+    let target = views::detail_page::ArtworkTarget::Album(eds[0].clone());
+    assert!(target.set_cover(&mut s, &write_temp_real_png()));
+    assert!(s.covers.album_cover_path(&eds[0]).is_some());
+    assert!(
+        s.covers.album_cover_path(&eds[1]).is_none(),
+        "the other edition keeps its own art"
+    );
+}
+
+#[test]
+fn a_title_keyed_cover_is_adopted_by_both_editions_when_the_library_lands() {
+    let root = same_title_editions_library("legacy_cover_adoption");
+    let covers_dir = config::soul_player_dir().unwrap().join("covers");
+    std::fs::create_dir_all(&covers_dir).unwrap();
+    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
+    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+    let mut s = State::new(PlayerHandle::offline()); // loads the legacy stem
+    let up = s.host.add_folder(&root).expect("scan");
+    apply_watch(&mut s, up); // adopts
+    let eds = editions(&s);
+    assert_eq!(eds.len(), 2);
+    for id in &eds {
+        assert!(
+            s.covers.album_cover_path(id).is_some(),
+            "{id:?} adopted the cover"
+        );
+    }
+    assert!(!legacy.exists(), "retired");
+    assert!(
+        covers_dir
+            .join("legacy-title-keyed")
+            .join("album-footprints-of-the-traveler.png")
+            .exists(),
+        "kept as a backup"
+    );
+}
+
+/// A legacy cover's retirement waits for the full source set: a local library
+/// landing while a remote is still reconnecting adopts what it can but keeps
+/// the legacy file; once the rest lands (a third edition here, standing in for
+/// the remote's album) that album adopts it too and only then is it retired.
+#[test]
+fn a_title_keyed_cover_is_retired_only_once_every_source_has_landed() {
+    let root = same_title_editions_library("legacy_cover_deferred");
+    let later = std::env::temp_dir().join(format!(
+        "soul_rune_legacy_cover_deferred_later_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&later);
+    test_fixtures::put(
+        &later,
+        "Footprints JP/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=Footprints of the Traveler",
+            "ARTIST=HOYO-MiX",
+            "TRACKNUMBER=1",
+            "TITLE=Ichi",
+        ]),
+    );
+    let covers_dir = config::soul_player_dir().unwrap().join("covers");
+    std::fs::create_dir_all(&covers_dir).unwrap();
+    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
+    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.remote_reconnecting = vec!["http://later.test".to_string()];
+    let up = s.host.add_folder(&root).expect("scan");
+    apply_watch(&mut s, up);
+    let eds = editions(&s);
+    assert_eq!(eds.len(), 2);
+    assert!(eds.iter().all(|id| s.covers.album_cover_path(id).is_some()));
+    assert!(
+        legacy.exists(),
+        "not retired while a source is still reconnecting"
+    );
+
+    s.remote_reconnecting.clear();
+    let up = s.host.add_folder(&later).expect("scan the late source");
+    apply_watch(&mut s, up);
+    let eds = editions(&s);
+    assert_eq!(eds.len(), 3);
+    assert!(
+        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
+        "the late album adopted the cover too"
+    );
+    assert!(!legacy.exists(), "retired once the source set is complete");
+}
+
+/// A source landing while the restored library's startup scan is still
+/// pending (a remote reconnect is the usual case) must not retire a legacy
+/// cover: the local albums that showed it are not in the library yet. Once
+/// the startup scan lands, those albums adopt it and only then is it retired.
+#[test]
+fn a_title_keyed_cover_waits_for_the_startup_scan_before_retiring() {
+    let root = same_title_editions_library("legacy_cover_startup");
+    let early = std::env::temp_dir().join(format!(
+        "soul_rune_legacy_cover_startup_early_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&early);
+    test_fixtures::put(
+        &early,
+        "Footprints JP/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=Footprints of the Traveler",
+            "ARTIST=HOYO-MiX",
+            "TRACKNUMBER=1",
+            "TITLE=Ichi",
+        ]),
+    );
+    let covers_dir = config::soul_player_dir().unwrap().join("covers");
+    std::fs::create_dir_all(&covers_dir).unwrap();
+    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
+    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.startup_scan_pending = true;
+    let up = s.host.add_folder(&early).expect("scan the early source");
+    apply_watch(&mut s, up);
+    let eds = editions(&s);
+    assert_eq!(eds.len(), 1, "only the early source's edition so far");
+    assert!(s.covers.album_cover_path(&eds[0]).is_some(), "it adopted");
+    assert!(
+        legacy.exists(),
+        "not retired while the startup scan is still pending"
+    );
+
+    let up = s.host.add_folder(&root).expect("the startup scan");
+    apply_startup_scan(&mut s, up);
+    let eds = editions(&s);
+    assert_eq!(eds.len(), 3);
+    assert!(
+        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
+        "the startup scan's editions adopted the cover too"
+    );
+    assert!(!legacy.exists(), "retired once the startup scan landed");
+}
+
+/// After an identity reset (a root's durable identity is lost, so a fresh cold
+/// scan mints a new `source_uid`), a playlist entry that pointed at the OLD
+/// `(source_uid, uid)` re-resolves BY FILE PATH and heals to the NEW `TrackRef`
+/// (the same song, not missing), and a custom album cover re-attaches by its
+/// stable path identity to the album's new uid. The one-time notice names the
+/// rebuilt root, and a following NORMAL rescan (no reset) neither re-attaches
+/// nor re-raises the notice.
+#[test]
+fn playlists_and_covers_reattach_by_path_after_a_reset() {
+    let root =
+        std::env::temp_dir().join(format!("soul_rune_identity_reset_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (file, n, title) in [
+        ("Album/01.flac", "1", "Rise"),
+        ("Album/02.flac", "2", "Fall"),
+    ] {
+        let track_tag = format!("TRACKNUMBER={n}");
+        let title_tag = format!("TITLE={title}");
+        test_fixtures::put(
+            &root,
+            file,
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Resettable",
+                "ARTIST=The Phoenix",
+                track_tag.as_str(),
+                title_tag.as_str(),
+            ]),
+        );
+    }
+
+    // First launch: scan, store two playlist entries + a custom album cover, all
+    // keyed to the ORIGINAL source_uid. (Config is this test thread's own temp
+    // dir, so the second launch below shares the playlists + covers on disk.)
+    // v9 sorts by disc/track within an album, so library[0] is 01.flac (kept)
+    // and library[1] is 02.flac (deleted before the reset below).
+    let mut s1 = State::new(PlayerHandle::offline());
+    let up = s1.host.add_folder(&root).expect("first scan");
+    apply_watch(&mut s1, up);
+    let (kept, deleted) = (s1.library[0].id, s1.library[1].id);
+    let old_source_uid = s1.host.persistent_ref(kept).expect("a ref").source_uid;
+    let pl = s1.playlists.create("My Mix");
+    views::add_to_playlist::add_track_to_playlist(&mut s1, kept, pl);
+    views::add_to_playlist::add_track_to_playlist(&mut s1, deleted, pl);
+    let old_album = album_identity_named(&s1, "Resettable");
+    assert!(
+        matches!(old_album, covers::AlbumIdentity::Uid { source_uid, .. } if source_uid == old_source_uid),
+        "the album is keyed by its original uid"
+    );
+    assert!(
+        s1.covers
+            .set_album_cover(&old_album, &write_temp_real_png())
+    );
+    drop(s1);
+
+    // Delete the second track's file BEFORE the reset: after the cold rescan it
+    // is simply absent (a cold scan has no prior, so it is no source's ghost), so
+    // its entry must stay unavailable, never be falsely re-attached onto another
+    // track.
+    std::fs::remove_file(root.join("Album/02.flac")).unwrap();
+
+    // Second launch (a fresh host over the same config): the durable identity is
+    // gone, so a cold scan mints a NEW source_uid. The host's reset detection
+    // emits `LibraryIdentityRebuilt` (modelled here: the event lands before the
+    // scan's WatchUpdate), then the apply re-attaches by path.
+    let mut s2 = State::new(PlayerHandle::offline());
+    let up = s2
+        .host
+        .add_folder(&root)
+        .expect("cold rescan mints a new source_uid");
+    s2.apply(&Event::LibraryIdentityRebuilt { root: root.clone() });
+    apply_watch(&mut s2, up);
+
+    let new_source_uid = s2
+        .host
+        .persistent_ref(s2.library[0].id)
+        .expect("a ref")
+        .source_uid;
+    assert_ne!(
+        new_source_uid, old_source_uid,
+        "the cold rescan minted a fresh namespace"
+    );
+
+    // The playlist entry healed onto the new identity and re-resolves to a live
+    // track (not missing).
+    let healed = s2.playlists.get(pl).expect("the playlist reloaded");
+    assert_eq!(
+        healed.entries[0]
+            .track_ref
+            .expect("a healed ref")
+            .source_uid,
+        new_source_uid,
+        "the stale entry healed to the re-minted identity by path"
+    );
+    // The deleted track's entry is NOT falsely re-attached: its ref is untouched
+    // (still the old identity, since nothing on disk matched it) and it resolves
+    // unavailable, not healed onto the surviving track.
+    assert_eq!(
+        healed.entries[1]
+            .track_ref
+            .expect("the deleted entry keeps its ref")
+            .source_uid,
+        old_source_uid,
+        "a deleted file's entry is not re-pointed at another track"
+    );
+    let resolved = s2.host.resolve_playlist(&healed.entries);
+    assert!(
+        resolved.resolved[0].is_some(),
+        "the kept track re-resolves to a live track, not missing"
+    );
+    assert!(
+        resolved.resolved[1].is_none(),
+        "the deleted track stays unavailable, not falsely re-attached"
+    );
+
+    // The custom cover re-attached by path to the new album uid.
+    let new_album = album_identity_named(&s2, "Resettable");
+    assert!(
+        matches!(&new_album, covers::AlbumIdentity::Uid { source_uid, .. } if *source_uid == new_source_uid),
+        "the album is now keyed by the new uid"
+    );
+    assert!(
+        s2.covers.album_cover_path(&new_album).is_some(),
+        "the custom cover re-attached by its stable path identity"
+    );
+
+    // The one-time notice names the rebuilt root; the re-attach one-shot is spent.
+    assert_eq!(
+        s2.identity_rebuilt_notice.as_deref(),
+        Some(root.as_path()),
+        "the one-time notice names the rebuilt root"
+    );
+    assert!(
+        !s2.identity_reset_pending,
+        "the re-attach one-shot is consumed"
+    );
+
+    // A following NORMAL rescan (unchanged source_uid) does NOT re-attach and
+    // clears the one-time notice: clearing the cover and rescanning must not
+    // resurrect it from the index.
+    s2.covers.clear_album_cover(&new_album);
+    let up = s2.host.rescan_sources().expect("a plain rescan");
+    apply_watch(&mut s2, up);
+    assert!(
+        s2.identity_rebuilt_notice.is_none(),
+        "a normal rescan clears the one-time notice"
+    );
+    assert!(
+        s2.covers.album_cover_path(&new_album).is_none(),
+        "a normal rescan never re-attaches (a cleared cover stays cleared)"
+    );
+}
+
+// ───────────────────────── v9 adoption e2e sweep (Task 12, spec §8) ─────────────
+//
+// These `e2e_*` tests exercise the user-visible 0b behaviours END TO END on a temp
+// fixture library + this thread's throwaway config dir, driving the real host +
+// config persistence + covers + playlists + missing model through `apply_watch`
+// (the app's post-scan reconciliation entry point) and the app's own Sources /
+// missing-files action functions. They complement the focused per-task tests by
+// confirming the pieces cooperate on one real scan.
+//
+// The read-only real-library check and the strict `warm files_opened == 0`
+// assertion (a core stat the `PlayerHandle` boundary does not surface) live in the
+// host crate's `real_library_v9_cold_then_warm` `#[ignore]` test; here the warm
+// relaunch is shown by uid stability + an empty reconciliation instead.
+
+/// A fresh temp library dir unique to this test (process id + an atomic counter).
+fn e2e_lib_dir(tag: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "soul_e2e_{tag}_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A host wired exactly as production wires it for the durable scan-state path:
+/// the app's `FileScanState` persister over this thread's config dir, so identity
+/// persists across a simulated restart (a fresh host on the same test thread shares
+/// the config dir). Headless (`offline`), so no audio device is opened.
+fn e2e_host_with_persister() -> PlayerHandle {
+    let fss = config::FileScanState::new().expect("a test config dir");
+    PlayerHandle::offline().with_persister(std::sync::Arc::new(fss))
+}
+
+/// Poll `cond` for up to ~3 s (journal truncate + metadata flush run on detached
+/// workers).
+fn e2e_wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..300 {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cond()
+}
+
+/// Write a FLAC with a leading (empty) ID3v2.3 tag before the `fLaC` marker, as
+/// some rippers emit.
+fn e2e_id3_prefixed_flac(comments: &[&str]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"ID3");
+    v.push(0x03); // v2.3
+    v.push(0x00);
+    v.push(0x00); // flags
+    // synchsafe size 0 (empty tag body): four 7-bit bytes.
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.extend_from_slice(&test_fixtures::flac_with_comments(comments));
+    v
+}
+
+fn e2e_loud() -> TrackLoudness {
+    TrackLoudness {
+        integrated_lufs: -12.0,
+        lra: 7.0,
+        true_peak_dbtp: -1.0,
+        plr: 10.0,
+        dr: 11.0,
+    }
+}
+
+/// A minimal stereo-16-bit PCM WAV (mirrors the host/backend test writers). Unlike
+/// the tag-only `flac_with_comments` fixture, this carries real audio frames, so a
+/// scan derives a matchable duration/content key: required to exercise the
+/// MOVE / RELINK reconciliation (a rename or a reappearing copy is matched by
+/// content).
+fn e2e_wav(rate: u32, frames: u32) -> Vec<u8> {
+    let channels: u16 = 2;
+    let block_align = channels * 2;
+    let byte_rate = rate * u32::from(block_align);
+    let data_len = frames * u32::from(block_align);
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&channels.to_le_bytes());
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&block_align.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    v.resize(v.len() + data_len as usize, 0);
+    v
+}
+
+/// Like [`e2e_wav`] but filled with a 440/660 Hz tone instead of silence, so a
+/// scan derives a NON-ZERO content fingerprint (`audio_key`): a silent buffer
+/// fingerprints to 0, which would skip the audio-key-keyed paths (loudness v2).
+fn e2e_wav_tone(rate: u32, frames: u32) -> Vec<u8> {
+    let channels: u16 = 2;
+    let block_align = channels * 2;
+    let byte_rate = rate * u32::from(block_align);
+    let data_len = frames * u32::from(block_align);
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&channels.to_le_bytes());
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&block_align.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / rate as f32;
+        let sample = ((2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            + 0.3 * (2.0 * std::f32::consts::PI * 660.0 * t).sin())
+            * 12_000.0;
+        let s = sample as i16;
+        v.extend_from_slice(&s.to_le_bytes());
+        v.extend_from_slice(&s.to_le_bytes());
+    }
+    v
+}
+
+/// The `(source_uid, uid)` ref set of the live library (the stable uid namespace).
+fn e2e_ref_set(s: &State) -> std::collections::BTreeSet<(u64, u32)> {
+    s.library
+        .iter()
+        .filter_map(|t| s.host.persistent_ref(t.id).map(|r| (r.source_uid, r.uid)))
+        .collect()
+}
+
+/// First launch persists each root's identity durably BEFORE publishing; a second
+/// launch over the same (durable) config dir reuses every uid (no re-mint) and
+/// reconciles nothing. The identity lives in the config dir, not the library.
+#[test]
+fn e2e_a_second_launch_reuses_uids_and_ghosts_nothing() {
+    let root = e2e_lib_dir("warm_restart");
+    for (f, n, t) in [("A/01.flac", "1", "One"), ("A/02.flac", "2", "Two")] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Warm",
+                "ARTIST=Restart",
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE={t}"),
+            ]),
+        );
+    }
+
+    // First launch.
+    let mut s1 = State::new(e2e_host_with_persister());
+    let up = s1
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s1, up);
+    assert_eq!(s1.library.len(), 2, "both tracks come up on first launch");
+    let refs1 = e2e_ref_set(&s1);
+    assert_eq!(refs1.len(), 2, "every track has a durable ref");
+
+    // The identity is durable in the config dir (scan/<key>.identity), not the library.
+    let scan_dir = config::soul_player_dir().unwrap().join("scan");
+    let identity_file = e2e_wait_until(|| {
+        std::fs::read_dir(&scan_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "identity"))
+    });
+    assert!(
+        identity_file,
+        "the root's identity is persisted in the config dir"
+    );
+    assert!(
+        !root.join(".soulidx").exists(),
+        "no scan-state .soulidx leaks into the library"
+    );
+    drop(s1);
+
+    // Second launch: a fresh host over the SAME config dir, seeded from the durable
+    // scan state (exactly as `main` does at startup).
+    let mut s2 = State::new(e2e_host_with_persister());
+    s2.host.seed_caches(config::load_scan_state());
+    let up = s2
+        .host
+        .set_sources(&[(root, true)])
+        .expect("warm second scan");
+    apply_watch(&mut s2, up);
+    assert_eq!(
+        e2e_ref_set(&s2),
+        refs1,
+        "the warm relaunch reuses every uid (no re-mint)"
+    );
+    assert!(
+        s2.missing.is_empty(),
+        "a clean warm relaunch ghosts nothing"
+    );
+    assert!(
+        s2.missing_notice.is_none(),
+        "no 'file missing' notice on a clean warm relaunch"
+    );
+}
+
+/// On the first v9 launch a pre-v9 single-blob scan cache is backed up (never
+/// decoded) and a legacy path-keyed loudness entry is reconciled, all without
+/// losing a track.
+#[test]
+fn e2e_first_launch_backs_up_the_v4_blob_and_reconciles_legacy_loudness() {
+    let root = e2e_lib_dir("migrate");
+    // A real-PCM track (a tone, not silence) so its scanned content key is non-zero
+    // and the legacy->v2 loudness migration (keyed on the audio key) actually runs.
+    let track = test_fixtures::put(&root, "Al/01.wav", &e2e_wav_tone(48_000, 96_000));
+    // A pre-v9 single-blob scan cache and a legacy loudness line sit in the config dir.
+    let sp = config::soul_player_dir().unwrap();
+    std::fs::create_dir_all(&sp).unwrap();
+    std::fs::write(sp.join("scan_caches.bin"), b"pre-v9-blob").unwrap();
+    config::record_loudness(&track, &e2e_loud());
+    assert!(
+        config::loudness_cache_path().unwrap().exists(),
+        "the legacy loudness file was written"
+    );
+
+    // First launch: load_scan_state backs up the v4 blob; the scan comes up; apply_watch
+    // runs the covers/loudness reconciliation.
+    let mut s = State::new(e2e_host_with_persister());
+    s.host.seed_caches(config::load_scan_state()); // triggers the v4 blob backup
+    let up = s.host.set_sources(&[(root, true)]).expect("first scan");
+    apply_watch(&mut s, up);
+
+    assert_eq!(
+        s.library.len(),
+        1,
+        "the track imported (nothing lost in migration)"
+    );
+    assert!(
+        !sp.join("scan_caches.bin").exists(),
+        "the pre-v9 blob is renamed away, not decoded"
+    );
+    assert!(
+        sp.join("scan_caches.v4.bak").exists(),
+        "the pre-v9 blob is backed up"
+    );
+    // The real-PCM track has a non-zero content key, so the legacy path-keyed
+    // loudness MUST migrate into the audio-key-keyed v2 cache (the migration path
+    // under test here, not the unkeyable-kept fallback).
+    let key = s
+        .host
+        .library_audio_keys()
+        .into_iter()
+        .find(|(p, _)| p == &track)
+        .map_or(0, |(_, k)| k);
+    assert_ne!(
+        key, 0,
+        "a real-PCM track yields a content audio key (so the v2-migration path runs)"
+    );
+    let migrated = config::load_loudness_v2()
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, m)| m);
+    assert!(
+        migrated.is_some(),
+        "the legacy loudness migrated to loudness.v2.tsv under the track's audio key"
+    );
+    assert_eq!(
+        migrated.unwrap().integrated_lufs,
+        e2e_loud().integrated_lufs,
+        "the migrated v2 entry carries the recorded loudness value"
+    );
+}
+
+/// Renaming a track's file on disk is reconciled as a MOVE: the playlist entry
+/// still plays (its uid is unchanged) and no 'file missing' is raised.
+#[test]
+fn e2e_a_rename_keeps_the_playlist_playable_with_no_missing() {
+    let root = e2e_lib_dir("rename");
+    let old = test_fixtures::put(&root, "Al/track.wav", &e2e_wav(48_000, 96_000));
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+    apply_watch(&mut s, up);
+    assert_eq!(s.library.len(), 1);
+    let id = s.library[0].id;
+    let before_ref = s
+        .host
+        .persistent_ref_of_path(&old)
+        .expect("the track has a uid before the rename");
+    let pl = s.playlists.create("Mix");
+    views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
+    let entries = s.playlists.get(pl).unwrap().entries.clone();
+    assert!(
+        s.host.resolve_playlist(&entries).resolved[0].is_some(),
+        "the entry plays before the rename"
+    );
+
+    // Rename on disk (what the watcher would see), then rescan.
+    let renamed = root.join("Al/renamed.wav");
+    std::fs::rename(&old, &renamed).unwrap();
+    let up = s.host.rescan_sources().expect("rescan after rename");
+    apply_watch(&mut s, up);
+
+    assert_eq!(s.library.len(), 1, "still one track (a move, not a loss)");
+    assert!(s.missing.is_empty(), "a rename produces no missing files");
+    assert!(
+        s.missing_notice.is_none(),
+        "no 'file missing' notice for a rename"
+    );
+    // The move preserves the SAME uid (a move, not a new-identity re-add): the new
+    // path carries the pre-rename ref and the old path no longer resolves.
+    assert_eq!(
+        s.host.persistent_ref_of_path(&renamed),
+        Some(before_ref),
+        "the renamed file keeps the pre-rename uid"
+    );
+    assert!(
+        s.host.persistent_ref_of_path(&old).is_none(),
+        "the old path no longer resolves after the move"
+    );
+    let entries = s.playlists.get(pl).unwrap().entries.clone();
+    assert!(
+        s.host.resolve_playlist(&entries).resolved[0].is_some(),
+        "the playlist entry still resolves to the moved track (uid preserved)"
+    );
+}
+
+/// Deleting a track lists it under Missing files and greys its playlist entry;
+/// a copy reappearing in the root restores it (and the entry plays again); a
+/// confirmed Forget purges it from the list while the playlist keeps the entry.
+#[test]
+fn e2e_delete_lists_missing_then_a_copy_restores_then_forget_purges() {
+    let root = e2e_lib_dir("missing");
+    let f = test_fixtures::put(&root, "Al/01.wav", &e2e_wav(48_000, 96_000));
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+    apply_watch(&mut s, up);
+    let id = s.library[0].id;
+    let pl = s.playlists.create("Mix");
+    views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
+
+    // Delete the file; the rescan ghosts it; the app lists it as missing.
+    std::fs::remove_file(&f).unwrap();
+    let up = s.host.rescan_sources().expect("rescan after delete");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.missing.total(),
+        1,
+        "the deleted file is listed as missing"
+    );
+    let entries = s.playlists.get(pl).unwrap().entries.clone();
+    assert!(
+        s.host.resolve_playlist(&entries).resolved[0].is_none(),
+        "the playlist entry is greyed (missing) while the file is gone"
+    );
+
+    // A copy reappears elsewhere in the root: the rescan relinks the ghost to it
+    // (same content, uid kept), so the entry plays again.
+    std::fs::write(root.join("Al/relocated.wav"), e2e_wav(48_000, 96_000)).unwrap();
+    let up = s
+        .host
+        .rescan_sources()
+        .expect("rescan after the copy reappears");
+    apply_watch(&mut s, up);
+    assert!(
+        s.missing.is_empty(),
+        "the relinked file clears the missing list"
+    );
+    let entries = s.playlists.get(pl).unwrap().entries.clone();
+    assert!(
+        s.host.resolve_playlist(&entries).resolved[0].is_some(),
+        "the playlist entry plays again after the copy is relinked"
+    );
+
+    // Delete again, then Forget through the app's confirm flow: the ghost is purged
+    // from the list, but the playlist keeps its entry (greyed, not deleted).
+    std::fs::remove_file(root.join("Al/relocated.wav")).unwrap();
+    let up = s.host.rescan_sources().unwrap();
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.missing.total(),
+        1,
+        "missing again after the second delete"
+    );
+    ask_forget_missing_group(&mut s, 0);
+    confirm_forget_missing(&mut s);
+    assert!(
+        s.missing.is_empty(),
+        "Forget removes it from the missing list"
+    );
+    assert!(s.missing_error.is_none(), "the purge persisted cleanly");
+    let kept = s.playlists.get(pl).unwrap().entries.clone();
+    assert_eq!(kept.len(), 1, "the playlist entry is kept after Forget");
+    assert!(
+        s.host.resolve_playlist(&kept).resolved[0].is_none(),
+        "the kept entry stays unplayable (greyed) after Forget"
+    );
+}
+
+/// A rescan that inserts an album BEFORE a held track renumbers its volatile
+/// TrackId; the `WatchUpdate` remap translates the held id to the same song.
+#[test]
+fn e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them() {
+    let root = e2e_lib_dir("remap");
+    test_fixtures::put(
+        &root,
+        "M/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=Mm",
+            "ARTIST=Zz",
+            "TRACKNUMBER=1",
+            "TITLE=Mtrack",
+        ]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+    apply_watch(&mut s, up);
+    let old_id = s.library[0].id;
+    let the_ref = s.host.persistent_ref(old_id).expect("a durable ref");
+
+    // Insert an album that sorts before "Mm" (artist "Aa" < "Zz"), renumbering Mm.
+    test_fixtures::put(
+        &root,
+        "A/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=Aa",
+            "ARTIST=Aa",
+            "TRACKNUMBER=1",
+            "TITLE=Atrack",
+        ]),
+    );
+    let up = s.host.rescan_sources().expect("rescan with the insert");
+    let remapped = up.remap.as_ref().and_then(|r| r.get(old_id));
+    apply_watch(&mut s, up);
+    assert_eq!(s.library.len(), 2, "both albums present after the insert");
+
+    let m_now = s
+        .library
+        .iter()
+        .find(|t| s.host.persistent_ref(t.id) == Some(the_ref))
+        .expect("Mm is still in the library under its stable ref");
+    // The inserted album MUST renumber Mm's volatile id, or the test would not
+    // exercise the remap at all.
+    assert_ne!(
+        old_id, m_now.id,
+        "inserting an album before Mm must renumber its TrackId (else no remap to test)"
+    );
+    assert_eq!(
+        remapped,
+        Some(m_now.id),
+        "the remap translates the held id to Mm's new id (follows the song, not the stale id)"
+    );
+}
+
+/// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
+/// across a rescan) or reported as skipped: never silently lost.
+#[test]
+fn e2e_an_id3_prefixed_flac_is_imported_or_skipped_with_a_stable_uid() {
+    let root = e2e_lib_dir("id3flac");
+    let id3_path = test_fixtures::put(
+        &root,
+        "Al/01.flac",
+        &e2e_id3_prefixed_flac(&["ALBUM=ID3", "ARTIST=Prefixed", "TRACKNUMBER=1", "TITLE=Odd"]),
+    );
+    // A plain companion so the library is never empty regardless of the above.
+    test_fixtures::put(
+        &root,
+        "Al/02.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=ID3",
+            "ARTIST=Prefixed",
+            "TRACKNUMBER=2",
+            "TITLE=Plain",
+        ]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root, true)]).expect("scan");
+    apply_watch(&mut s, up);
+
+    match s.host.persistent_ref_of_path(&id3_path) {
+        Some(r) => {
+            // Imported: its uid is stable across a rescan.
+            let up = s.host.rescan_sources().expect("rescan");
+            apply_watch(&mut s, up);
+            assert_eq!(
+                s.host.persistent_ref_of_path(&id3_path),
+                Some(r),
+                "the ID3-prefixed FLAC keeps its uid across a rescan"
+            );
+        }
+        None => {
+            // Not imported: the plain companion still imported (nothing silently lost)
+            // and the un-imported file MUST be reported as skipped, never silently
+            // dropped (the "or skipped" half of the brief).
+            assert!(
+                s.library
+                    .iter()
+                    .any(|t| t.title.as_deref() == Some("Plain")),
+                "the plain companion imported"
+            );
+            assert!(
+                s.skip_notice.is_some(),
+                "an un-imported file is surfaced as a skip notice, not silently dropped"
+            );
+        }
+    }
+}
+
+/// A pre-identity, title-keyed custom album cover adopts to the album's
+/// `(source_uid, album_uid)` on the first scan, then is retired.
+#[test]
+fn e2e_a_legacy_title_cover_adopts_to_the_album_uid_on_first_scan() {
+    let root = e2e_lib_dir("cover_adopt");
+    test_fixtures::put(
+        &root,
+        "Al/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=Adoptable",
+            "ARTIST=Painter",
+            "TRACKNUMBER=1",
+            "TITLE=Art",
+        ]),
+    );
+    // A pre-identity, title-keyed custom cover on disk.
+    let covers_dir = config::soul_player_dir().unwrap().join("covers");
+    std::fs::create_dir_all(&covers_dir).unwrap();
+    let legacy = covers_dir.join("album-adoptable.png");
+    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root, true)]).expect("scan");
+    apply_watch(&mut s, up);
+
+    let album = album_identity_named(&s, "Adoptable");
+    assert!(
+        matches!(album, covers::AlbumIdentity::Uid { .. }),
+        "the album keys on its (source_uid, album_uid)"
+    );
+    assert!(
+        s.covers.album_cover_path(&album).is_some(),
+        "the legacy title cover adopted to the album uid"
+    );
+    assert!(
+        !legacy.exists(),
+        "the legacy title cover is retired once every source has landed"
+    );
+}
+
+/// A pre-v9 PATH-IDENTITY custom album cover (the `albumid-<fnv>` stem the brief
+/// names, distinct from the title-keyed `album-<slug>` form above) adopts to the
+/// album's `(source_uid, album_uid)` on launch, then is retired. The stem is the
+/// FNV-1a of the album's stable path-identity key, so the fixture is written
+/// exactly as the pre-v9 app wrote it.
+#[test]
+fn e2e_a_legacy_albumid_path_cover_adopts_to_the_album_uid() {
+    let root = e2e_lib_dir("albumid_adopt");
+    test_fixtures::put(
+        &root,
+        "Adoptable/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=PathAdopt",
+            "ARTIST=Painter",
+            "TRACKNUMBER=1",
+            "TITLE=Art",
+        ]),
+    );
+    // Phase 1: one launch to learn the album's stable path-identity key.
+    let key = {
+        let mut s = State::new(PlayerHandle::offline());
+        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+        apply_watch(&mut s, up);
+        s.grouped_albums()
+            .iter()
+            .find(|a| a.name == "PathAdopt")
+            .expect("the album is present")
+            .identity_key
+            .clone()
+    };
+    assert!(!key.is_empty(), "the album has a path-identity key");
+    // Write a pre-v9 path-identity cover under the `albumid-<fnv1a64(key)>` stem (the
+    // exact name the pre-v9 app used) BEFORE the store that will adopt it loads.
+    let fnv = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let covers_dir = config::soul_player_dir().unwrap().join("covers");
+    std::fs::create_dir_all(&covers_dir).unwrap();
+    let legacy = covers_dir.join(format!("albumid-{fnv:016x}.png"));
+    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
+
+    // Phase 2: a fresh launch (the cover store reloads, seeing the legacy file)
+    // scans and adopts the albumid- cover to the album's uid.
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root, true)]).expect("scan");
+    apply_watch(&mut s, up);
+    let album = album_identity_named(&s, "PathAdopt");
+    assert!(
+        matches!(album, covers::AlbumIdentity::Uid { .. }),
+        "the album keys on its (source_uid, album_uid)"
+    );
+    assert!(
+        s.covers.album_cover_path(&album).is_some(),
+        "the albumid-<fnv> path-identity cover adopted to the album uid"
+    );
+    assert!(
+        !legacy.exists(),
+        "the pre-v9 albumid- cover is retired (moved aside) once adopted"
+    );
+}
+
+/// The organizer's in-root move records the journal so the scan keeps the track's
+/// uid (not a ghost + fresh uid); the album cover and the playlist entry follow,
+/// and the journal is truncated once the identity is persisted.
+#[test]
+fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
+    let root = e2e_lib_dir("in_root_move");
+    let old = test_fixtures::put(
+        &root,
+        "old/01.flac",
+        &test_fixtures::flac_with_comments(&[
+            "ALBUM=Moved",
+            "ARTIST=Org",
+            "TRACKNUMBER=1",
+            "TITLE=Track",
+        ]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
+    apply_watch(&mut s, up);
+    let id = s.library[0].id;
+    let before_ref = s.host.persistent_ref(id).expect("a durable ref");
+    let pl = s.playlists.create("Mix");
+    views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
+    let album = album_identity_named(&s, "Moved");
+    assert!(
+        s.covers.set_album_cover(&album, &write_temp_real_png()),
+        "set a custom album cover"
+    );
+
+    // Simulate the organizer's in-root move: hold rescans, move on disk, record the journal.
+    {
+        let _hold = s.host.hold_rescans(std::slice::from_ref(&root));
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        std::fs::rename(&old, root.join("new/01.flac")).unwrap();
+        soul_player_host::journal::record(&root, &[("old/01.flac", "new/01.flac")]).unwrap();
+    }
+    // The organizer recorded the (old, new) pair in the root's move journal BEFORE
+    // the rescan: this is what lets the scan keep the uid instead of ghosting it.
+    assert!(
+        std::fs::read_to_string(soul_player_host::journal::path(&root))
+            .is_ok_and(|s| s.contains("old/01.flac\tnew/01.flac")),
+        "the move journal records the (old, new) pair before the rescan consumes it"
+    );
+    let up = s
+        .host
+        .rescan_sources()
+        .expect("rescan reconciles the journal");
+    apply_watch(&mut s, up);
+
+    // The uid is preserved (journal move, not a ghost + new uid).
+    assert_eq!(
+        s.host.persistent_ref_of_path(&root.join("new/01.flac")),
+        Some(before_ref),
+        "the moved track keeps its uid via the journal"
+    );
+    assert!(s.missing.is_empty(), "an in-root move ghosts nothing");
+    // The album cover follows (an in-root move keeps the album uid).
+    let album_now = album_identity_named(&s, "Moved");
+    assert!(
+        s.covers.album_cover_path(&album_now).is_some(),
+        "the custom album cover follows the in-root move"
+    );
+    // The playlist entry still plays.
+    let entries = s.playlists.get(pl).unwrap().entries.clone();
+    assert!(
+        s.host.resolve_playlist(&entries).resolved[0].is_some(),
+        "the playlist entry still plays after the move"
+    );
+    // The journal is truncated once the identity persisted (on a detached worker).
+    assert!(
+        e2e_wait_until(
+            || std::fs::read(soul_player_host::journal::path(&root)).map_or(true, |b| b.is_empty())
+        ),
+        "the move journal is truncated after the scan persisted the identity"
+    );
+}
+
+/// A RAW filesystem move across source roots (NOT the organizer, so no journal
+/// hint) is reconciled as missing-in-A + added-in-B: the file surfaces as a ghost
+/// in root A (for the Missing-files flow, manual relink/forget) and a brand-new
+/// track under root B's own `source_uid`. There is no hint-driven cross-root
+/// re-key (Task 10 interface (c) is deferred): the destination is a new identity,
+/// and A's ghost is never auto-purged.
+#[test]
+fn e2e_a_raw_cross_root_move_is_missing_in_a_and_added_in_b_no_auto_rekey() {
+    let a = e2e_lib_dir("xroot_a");
+    let b = e2e_lib_dir("xroot_b");
+    let f = test_fixtures::put(&a, "01.wav", &e2e_wav(48_000, 96_000));
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a.clone(), true), (b.clone(), true)])
+        .expect("scan both roots");
+    apply_watch(&mut s, up);
+    assert_eq!(s.library.len(), 1, "one track, in root A");
+    let a_ref = s.host.persistent_ref(s.library[0].id).expect("a ref in A");
+
+    // A raw cross-root move on disk (no organizer, no journal).
+    std::fs::rename(&f, b.join("01.wav")).unwrap();
+    let up = s.host.rescan_sources().expect("rescan both roots");
+    apply_watch(&mut s, up);
+
+    // The track now lives in B under B's own source_uid: a new identity, not a re-key.
+    assert_eq!(s.library.len(), 1, "the track now lives in root B");
+    let b_ref = s.host.persistent_ref(s.library[0].id).expect("a ref in B");
+    assert_ne!(
+        b_ref.source_uid, a_ref.source_uid,
+        "root B is a separate source: the destination is a new identity, not re-keyed from A"
+    );
+    // Root A is left with a ghost the user relinks or forgets (never auto-purged).
+    let ghosts = s.host.ghosts();
+    assert!(
+        ghosts
+            .iter()
+            .any(|g| g.root == a && g.source_uid == a_ref.source_uid && g.uid == a_ref.uid),
+        "the moved-away file is a ghost in root A (surfaced via the Missing-files flow)"
+    );
+    assert_eq!(
+        s.missing.total(),
+        1,
+        "exactly the one cross-root-moved file is listed as missing"
+    );
+}
+
+/// A deferred legacy-cover retirement is logged once per distinct set of
+/// incomplete sources, not on every library change while it waits.
+#[test]
+fn the_retirement_deferral_is_logged_only_when_the_waiting_set_changes() {
+    let mut last = Vec::new();
+    let a = vec!["http://a.test (reconnecting)".to_string()];
+    assert!(deferral_changed(&mut last, &a), "first deferral");
+    assert!(!deferral_changed(&mut last, &a), "same set again");
+    let b = vec!["http://b.test (unreachable)".to_string()];
+    assert!(deferral_changed(&mut last, &b), "another set");
+    assert!(!deferral_changed(&mut last, &[]), "nothing waiting");
+    assert!(
+        deferral_changed(&mut last, &b),
+        "waiting again after a clear"
+    );
+}
+
+/// A scan in progress keeps the source set incomplete: its albums may be
+/// about to appear.
+#[test]
+fn a_running_scan_keeps_the_source_set_incomplete() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(source_set_complete(&s));
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 2,
+    });
+    assert!(!source_set_complete(&s), "a scan in progress");
+    s.scan_progress = None;
+    s.startup_scan_pending = true;
+    assert!(!source_set_complete(&s), "the startup scan has not landed");
+}
+
+/// The source set is complete only when nothing is connecting or
+/// reconnecting, every listed source is enabled and reachable, and every
+/// configured remote is listed.
+#[test]
+fn source_set_completeness_tracks_offline_disabled_and_pending_sources() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(source_set_complete(&s));
+    s.sources = vec![online_remote_status("http://a.test")];
+    s.remote_urls = vec!["http://a.test".to_string()];
+    assert!(source_set_complete(&s));
+    s.remote_urls = vec!["http://a.test/".to_string()];
+    assert!(
+        source_set_complete(&s),
+        "a persisted URL with a trailing slash is the same listed remote"
+    );
+    s.remote_urls = vec!["http://a.test".to_string(), "http://b.test".to_string()];
+    assert!(
+        !source_set_complete(&s),
+        "a configured remote not listed yet"
+    );
+    s.remote_urls.pop();
+    s.sources[0].enabled = false;
+    assert!(!source_set_complete(&s), "a disabled source");
+    s.sources = vec![offline_remote_status("http://a.test")];
+    assert!(!source_set_complete(&s), "an offline source");
+    s.sources = vec![online_remote_status("http://a.test")];
+    s.remote_reconnecting = vec!["http://a.test".to_string()];
+    assert!(!source_set_complete(&s), "a reconnect in flight");
+    s.remote_reconnecting.clear();
+    s.remote_connecting = true;
+    assert!(!source_set_complete(&s), "a connect in flight");
+}
+
+/// While an album's identity is only its title (its track did not resolve in
+/// the host), its artwork editor is not offered, so an edit can never land
+/// under a key every same-title album shares.
+#[test]
+fn the_album_artwork_editor_is_not_offered_for_an_unlocated_album() {
+    let mut s = State::new(PlayerHandle::offline()); // no host library: unlocated
+    s.library = vec![TrackView {
+        id: 1,
+        title: Some("One".to_string()),
+        album: Some(std::sync::Arc::from("Box")),
+        album_key: crate::views::albums::test_album_key(Some("Box")),
+        ..Default::default()
+    }];
+    let album = s.grouped_albums()[0].clone();
+    assert!(!album.identity.is_located());
+    assert!(
+        !views::detail_page::ArtworkTarget::Album(album.identity.clone())
+            .set_cover(&mut s, &write_temp_real_png()),
+        "saving under the title-only key is refused"
+    );
+    s.route = Route::Album;
+    s.open_album = Some(album.open_ref());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("album-tracks").is_some(), "the album page rendered");
+    assert!(
+        rt.find("album-edit-artwork").is_none(),
+        "no Edit Artwork for an unlocated album"
+    );
+}
+
+/// The Keyboard-tab playback shortcuts actually fire through the real key
+/// path: Ctrl+Space/Right/Left/M each send their transport Command, and
+/// Ctrl+Up raises the volume. Guards that the `ev.mods.ctrl` arms in
+/// `handle_key` stay wired (and keep winning over the plain arms).
+#[test]
+fn ctrl_playback_shortcuts_drive_the_transport() {
+    let s = State::new(PlayerHandle::recording());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    let ctrl = |key: Key| KeyEvent {
+        key,
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    // Start below max so Ctrl+Up has headroom (the default sits at 1.0).
+    rt.state.volume = 0.5;
+    let before = rt.state.volume;
+    rt.key(ctrl(Key::Text(" ".to_string())));
+    rt.key(ctrl(Key::Right));
+    rt.key(ctrl(Key::Left));
+    rt.key(ctrl(Key::Text("m".to_string())));
+    rt.key(ctrl(Key::Up));
+    rt.frame(0.0);
+
+    let cmds = rt.state.host.recorded_commands();
+    assert!(
+        cmds.contains(&Command::TogglePlay),
+        "Ctrl+Space toggles play, got {cmds:?}"
+    );
+    assert!(cmds.contains(&Command::Next), "Ctrl+Right skips to next");
+    assert!(cmds.contains(&Command::Prev), "Ctrl+Left skips to previous");
+    assert!(cmds.contains(&Command::ToggleMute), "Ctrl+M toggles mute");
+    assert!(rt.state.volume > before, "Ctrl+Up raises the volume");
+}
+
+fn plain(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods::default(),
+    }
+}
+fn ctrl_ev(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    }
+}
+
+/// E2E: rebinding a shortcut in the Keyboard pane actually changes what the key does,
+/// and it survives a restart. Clicks the Play/Pause pill to start listening, presses a
+/// plain `P` to capture it, then `P` drives play/pause while the old Ctrl+Space no longer
+/// does, and a fresh `State` off the same config keeps the override.
+#[test]
+fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
+    use crate::shortcuts::ShortcutAction;
+    let _g = config::use_test_config_dir();
+    config::save_keybinds(&std::collections::HashMap::new()); // clean slate
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::recording());
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Keyboard;
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+
+    // Click the Play/Pause pill → that row listens for a new key.
+    click_key(&mut rt, "kbd-edit-play-pause");
+    rt.frame(0.0);
+    assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+    // Press plain P → captured, listening ends, the binding is no longer the default.
+    rt.key(plain(Key::Text("p".to_string())));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.kbd_capturing, None,
+        "a captured key ends listening"
+    );
+    assert!(
+        !rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+        "Play/Pause was rebound"
+    );
+
+    // P now toggles play; the old Ctrl+Space no longer does.
+    let base = rt.state.host.recorded_commands().len();
+    rt.key(plain(Key::Text("p".to_string())));
+    rt.frame(0.0);
+    let cmds = rt.state.host.recorded_commands();
+    assert_eq!(cmds.len(), base + 1, "P toggles play now");
+    assert_eq!(cmds.last(), Some(&Command::TogglePlay));
+    let base = rt.state.host.recorded_commands().len();
+    rt.key(ctrl_ev(Key::Text(" ".to_string())));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        base,
+        "the old Ctrl+Space binding is gone"
+    );
+
+    // Persisted: a simulated restart off the same config reads the override back.
+    let s2 = State::new(PlayerHandle::offline());
+    assert!(
+        !s2.shortcuts.is_default(ShortcutAction::PlayPause),
+        "the rebind survives a restart"
+    );
+}
+
+/// A rebind to a key another action already owns is refused (the old binding stays) and
+/// the clash is noted, so two actions never share a chord.
+#[test]
+fn a_conflicting_rebind_is_refused_and_noted() {
+    use crate::shortcuts::ShortcutAction;
+    let _g = config::use_test_config_dir();
+    config::save_keybinds(&std::collections::HashMap::new());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::recording());
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Keyboard;
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+
+    // Listen on Next, then press Ctrl+Left, which Prev already owns.
+    click_key(&mut rt, "kbd-edit-next");
+    rt.frame(0.0);
+    rt.key(ctrl_ev(Key::Left));
+    rt.frame(0.0);
+    assert!(
+        rt.state.shortcuts.is_default(ShortcutAction::Next),
+        "a taken key is refused, Next keeps its default"
+    );
+    assert_eq!(
+        rt.state.kbd_conflict.map(|(_, owner)| owner),
+        Some(ShortcutAction::Prev),
+        "the clash names Prev as the owner"
+    );
+    assert_eq!(rt.state.kbd_capturing, None);
+
+    // Ctrl+Left still means Prev (never Next).
+    rt.key(ctrl_ev(Key::Left));
+    rt.frame(0.0);
+    let cmds = rt.state.host.recorded_commands();
+    assert!(cmds.contains(&Command::Prev) && !cmds.contains(&Command::Next));
+}
+
+/// Resetting a rebound shortcut restores its default, through the per-row reset button.
+#[test]
+fn resetting_a_rebound_shortcut_restores_the_default() {
+    use crate::shortcuts::ShortcutAction;
+    let _g = config::use_test_config_dir();
+    config::save_keybinds(&std::collections::HashMap::new());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::recording());
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Keyboard;
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+
+    // Rebind Mute to plain J through the pane.
+    click_key(&mut rt, "kbd-edit-mute");
+    rt.frame(0.0);
+    rt.key(plain(Key::Text("j".to_string())));
+    rt.frame(0.0);
+    assert!(!rt.state.shortcuts.is_default(ShortcutAction::Mute));
+    // J now mutes, Ctrl+M no longer does.
+    rt.key(plain(Key::Text("j".to_string())));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .host
+            .recorded_commands()
+            .contains(&Command::ToggleMute)
+    );
+
+    // A changed row shows a reset affordance; triggering it (what the button's press
+    // calls) restores the default and persists.
+    assert!(
+        rt.find("kbd-reset-mute").is_some(),
+        "a rebound row shows a reset button"
+    );
+    reset_keybind(&mut rt.state, ShortcutAction::Mute);
+    rt.frame(0.0);
+    assert!(rt.state.shortcuts.is_default(ShortcutAction::Mute));
+    // Ctrl+M mutes again; the reset persisted (a restart reads it as default).
+    let base = rt.state.host.recorded_commands().len();
+    rt.key(ctrl_ev(Key::Text("m".to_string())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.host.recorded_commands().len(), base + 1);
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::ToggleMute)
+    );
+    assert!(
+        State::new(PlayerHandle::offline())
+            .shortcuts
+            .is_default(ShortcutAction::Mute)
+    );
+}
+
+/// Navigating away from the Keyboard pane with a row still "listening" drops the
+/// capture, so a later keypress elsewhere is never swallowed as a rebind.
+#[test]
+fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
+    use crate::shortcuts::ShortcutAction;
+    let _g = config::use_test_config_dir();
+    config::save_keybinds(&std::collections::HashMap::new());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::recording());
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Keyboard;
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+
+    click_key(&mut rt, "kbd-edit-play-pause");
+    rt.frame(0.0);
+    assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
+
+    // Switch tabs with the row still armed, then press a key.
+    rt.update(|st: &mut State, _tx: &mut rune::Tx| st.settings_tab = SettingsTab::Audio);
+    rt.frame(0.0);
+    rt.key(plain(Key::Text("x".to_string())));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.kbd_capturing, None,
+        "the stale capture was dropped"
+    );
+    assert!(
+        rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
+        "no accidental rebind happened"
+    );
+}
+
+/// Capstone end-to-end: the whole Playlists lifecycle driven through ONE
+/// running `Runtime` over the real scanned `testdata/` library, chaining
+/// every feature the earlier capstones (above) proved in isolation
+/// (create, add from two different surfaces, reorder, rename, custom
+/// cover, remove a track), so a cross-feature or state-leak bug has
+/// somewhere to hide. The second half is a hard persistence check: a
+/// brand-new `Runtime`/`State` (a simulated restart) reads the same
+/// playlist back off disk with everything intact, then deletes it.
+/// Every step asserts both the rendered UI (`rt.find`/`shows`) and the
+/// on-disk `PlaylistStore`, never one alone.
+#[test]
+fn e2e_playlist_full_lifecycle_journey() {
+    use soul_player_host::TrackLocator;
+
+    let _g = config::use_test_config_dir();
+    let _ = std::fs::remove_dir_all(playlists::playlist_store_path());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    // ---- 1. Create, via the sidebar nav and the real inline field ----
+    let s = populated_state();
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    let track_a = rt.state.library[0].id;
+    let track_b = rt.state.library[1].id;
+    let track_c = rt.state.library[2].id;
+    let loc_a = rt
+        .state
+        .host
+        .locator_of(track_a)
+        .expect("a scanned track resolves a durable locator");
+    let loc_b = rt.state.host.locator_of(track_b).expect("track b resolves");
+    let loc_c = rt.state.host.locator_of(track_c).expect("track c resolves");
+
+    click_key(&mut rt, "nav-playlists");
+    assert!(matches!(rt.state.route, Route::Playlists));
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // The inline New-playlist field lives behind the top bar's "New playlist"
+    // button now; reveal it (and settle its drop-in animation) before typing.
+    click_key(&mut rt, "playlists-new");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "playlist-new-input");
+    rt.ime(rune::Ime::Commit("Summer Mix".to_string()));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+
+    let pid = rt
+        .state
+        .open_playlist
+        .expect("creating a playlist navigates straight into it");
+    assert!(matches!(rt.state.route, Route::Playlist));
+    assert_eq!(
+        playlists::PlaylistStore::load().get(pid).unwrap().name,
+        "Summer Mix",
+        "the new playlist persisted to disk"
+    );
+
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "detail-back");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        shows(&rt, "Summer Mix"),
+        "the new playlist shows on the Playlists list"
+    );
+    assert!(rt.find(&format!("playlist-card-{pid}")).is_some());
+
+    // ---- 2. Add from two surfaces ----
+
+    // Surface A: a library track row's context menu. This harness can't
+    // drive a real OS right-click popup, so it opens the overlay the same
+    // way `views::add_to_playlist`'s own tests do, then drives the real
+    // pick row and Done button through the full app `view`.
+    click_key(&mut rt, "nav-library");
+    for &tid in &[track_a, track_b] {
+        rt.update(move |st: &mut State, _tx: &mut Tx| {
+            crate::open_add_to_playlist(st, tid);
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        click_key(&mut rt, &format!("add-to-playlist-pick-{pid}"));
+        click_key(&mut rt, "add-to-playlist-done");
+    }
+    assert_eq!(
+        playlists::PlaylistStore::load()
+            .get(pid)
+            .unwrap()
+            .entries
+            .len(),
+        2,
+        "both library-surface adds persisted"
+    );
+
+    // Surface B: the now-playing heart. Starts a third track "playing"
+    // (a fresh insert of the now-playing panel, hence the settle), opens
+    // the same membership dialogue from there, and ticks the same
+    // playlist.
+    rt.update(move |st: &mut State, _tx: &mut Tx| {
+        st.now_playing_id = Some(track_c);
+    });
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "np-heart");
+    assert_eq!(rt.state.add_to_playlist_for, vec![track_c]);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, &format!("add-to-playlist-pick-{pid}"));
+    click_key(&mut rt, "add-to-playlist-done");
+    assert_eq!(
+        playlists::PlaylistStore::load()
+            .get(pid)
+            .unwrap()
+            .entries
+            .len(),
+        3,
+        "the heart-surface add grew membership to three"
+    );
+
+    // ---- 3. Open + verify ----
+    click_key(&mut rt, "nav-playlists");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, &format!("playlist-card-{pid}"));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("playlist-row-0").is_some());
+    assert!(rt.find("playlist-row-1").is_some());
+    assert!(rt.find("playlist-row-2").is_some());
+    let entries_before_reorder: Vec<TrackLocator> = rt
+        .state
+        .playlists
+        .get(pid)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.locator.clone())
+        .collect();
+    assert_eq!(
+        entries_before_reorder,
+        vec![loc_a.clone(), loc_b.clone(), loc_c.clone()],
+        "the three adds landed in the order they happened"
+    );
+
+    // ---- 4. Reorder: a drag, then a move button ----
+    let (gx, gy0) = rt.find("playlist-grip-0").expect("grip 0 renders");
+    let (_, gy2) = rt.find("playlist-grip-2").expect("grip 2 renders");
+    rt.pointer_down(gx, gy0);
+    rt.pointer_move(gx, gy2);
+    rt.frame(0.0);
+    rt.pointer_up(gx, gy2);
+    rt.frame(0.0);
+    let after_drag: Vec<TrackLocator> = rt
+        .state
+        .playlists
+        .get(pid)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.locator.clone())
+        .collect();
+    assert_eq!(
+        after_drag,
+        vec![loc_b.clone(), loc_c.clone(), loc_a.clone()],
+        "dragging entry 0 onto entry 2 moves it to the end"
+    );
+
+    click_key(&mut rt, "playlist-down-0");
+    let reordered: Vec<TrackLocator> = playlists::PlaylistStore::load()
+        .get(pid)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.locator.clone())
+        .collect();
+    assert_eq!(
+        reordered,
+        vec![loc_c, loc_b.clone(), loc_a.clone()],
+        "the move-down button swaps the leading pair, and it persists"
+    );
+
+    // ---- 5. Rename ----
+    click_key(&mut rt, "playlist-rename");
+    rt.ime(rune::Ime::Commit("  Festival Favorites  ".to_string()));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(
+        shows(&rt, "Festival Favorites"),
+        "the renamed, trimmed name renders on the detail page"
+    );
+    assert_eq!(
+        playlists::PlaylistStore::load().get(pid).unwrap().name,
+        "Festival Favorites",
+        "the rename persisted"
+    );
+
+    click_key(&mut rt, "detail-back");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        shows(&rt, "Festival Favorites"),
+        "the new name also renders on the Playlists list"
+    );
+    assert!(
+        !shows(&rt, "Summer Mix"),
+        "the old name no longer shows anywhere"
+    );
+
+    click_key(&mut rt, &format!("playlist-card-{pid}"));
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // ---- 6. Custom cover: set (pencil -> manage -> Change -> crop ->
+    // confirm, the shared album flow), then remove (manage -> delete) ----
+    assert!(
+        rt.find("playlist-hero-image").is_none(),
+        "no custom cover yet"
+    );
+    click_key(&mut rt, "playlist-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-change");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Change opens an image file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    rt.resolve_file_dialog(Some(write_temp_real_png())).unwrap();
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-crop-confirm");
+    rt.frame(0.0);
+    assert!(
+        rt.find("playlist-hero-image").is_some(),
+        "the hero now renders the custom cover"
+    );
+    let cover_path = playlists::PlaylistStore::load()
+        .custom_cover_path(pid)
+        .expect("the confirmed crop persisted as the playlist's custom cover");
+    assert!(cover_path.exists(), "the stored cover file exists on disk");
+
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "playlist-edit-artwork");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "artwork-edit-delete");
+    rt.frame(0.0);
+    assert!(
+        rt.find("playlist-hero-image").is_none(),
+        "the hero reverts to its default once the cover is removed"
+    );
+    assert!(
+        playlists::PlaylistStore::load()
+            .custom_cover_path(pid)
+            .is_none(),
+        "the store no longer reports a custom cover"
+    );
+    assert!(!cover_path.exists(), "the cover file is deleted from disk");
+
+    // ---- 7. Remove a track ----
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "playlist-remove-0");
+    let after_remove: Vec<TrackLocator> = playlists::PlaylistStore::load()
+        .get(pid)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.locator.clone())
+        .collect();
+    assert_eq!(
+        after_remove,
+        vec![loc_b.clone(), loc_a.clone()],
+        "removing entry 0 drops the reordered leader and persists the rest, in order"
+    );
+
+    // ---- 8. PERSISTENCE RELOAD: a brand-new Runtime and State, as if
+    // the app had restarted, must read everything above straight off
+    // disk: name, order, membership, and the removed cover. ----
+    let s2 = populated_state();
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    rt2.frame(0.0);
+
+    click_key(&mut rt2, "nav-playlists");
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        shows(&rt2, "Festival Favorites"),
+        "the renamed playlist survived the reload and shows on the list"
+    );
+    assert!(
+        !shows(&rt2, "Summer Mix"),
+        "the old name never resurfaces after a reload"
+    );
+    assert!(
+        rt2.find(&format!("playlist-cover-{pid}-custom")).is_none(),
+        "the list row's thumbnail does not show the removed cover either"
+    );
+
+    click_key(&mut rt2, &format!("playlist-card-{pid}"));
+    rt2.settle_all();
+    rt2.frame(0.0);
+    let reloaded = rt2
+        .state
+        .playlists
+        .get(pid)
+        .expect("the playlist reloads from disk");
+    assert_eq!(reloaded.name, "Festival Favorites");
+    let reloaded_locators: Vec<TrackLocator> =
+        reloaded.entries.iter().map(|e| e.locator.clone()).collect();
+    assert_eq!(
+        reloaded_locators,
+        vec![loc_b, loc_a],
+        "the reordered, minus-removed track set survived the reload, in order"
+    );
+    assert!(
+        rt2.state.playlists.custom_cover_path(pid).is_none(),
+        "the removed cover stayed removed across the reload"
+    );
+    assert!(
+        rt2.find("playlist-hero-image").is_none(),
+        "the hero falls back to the mosaic/placeholder, not a stale cover"
+    );
+    assert!(rt2.find("playlist-row-0").is_some());
+    assert!(rt2.find("playlist-row-1").is_some());
+    assert!(
+        rt2.find("playlist-row-2").is_none(),
+        "the removed track never resurfaces"
+    );
+
+    // ---- 9. Delete ----
+    click_key(&mut rt2, "playlist-delete");
+    rt2.settle_all();
+    rt2.frame(0.0);
+    click_key(&mut rt2, "playlist-delete-confirm");
+    assert!(
+        matches!(rt2.state.route, Route::Playlists),
+        "confirming delete returns to the list"
+    );
+    assert!(
+        rt2.find(&format!("playlist-card-{pid}")).is_none(),
+        "the deleted playlist no longer shows on the list"
+    );
+    assert!(
+        playlists::PlaylistStore::load().get(pid).is_none(),
+        "the delete persisted: a fresh load no longer has it"
+    );
+}
+
+/// A Sources refresh clears any stale missing-files notice (the next scan's own
+/// `TracksMissing`, applied right after, re-sets it if files vanished).
+/// e2e: a playlist track GREYS OUT ("unavailable", not playable) when its
+/// source is disabled mid-session, stays in the playlist, and becomes
+/// playable again when the source is re-enabled, the universal
+/// disabled-state the Sources toggle drives, rendered through the real
+/// playlist detail `view`. Complements `playlist_detail`'s static-ghost
+/// greying test by exercising the DYNAMIC "lose access to a source" path end
+/// to end, and pairs with the host-level
+/// `a_local_track_locator_greys_out_when_its_source_is_disabled`.
+#[test]
+fn e2e_playlist_track_greys_when_its_source_is_disabled_then_returns() {
+    let _locale = config::use_test_locale("en");
+    let _g = config::use_test_config_dir();
+    let _ = std::fs::remove_dir_all(playlists::playlist_store_path());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    // A playlist over two real library tracks.
+    let mut s = populated_state();
+    let pid = s.playlists.create("Availability");
+    let ids: Vec<u32> = s.library.iter().take(2).map(|t| t.id).collect();
+    assert_eq!(ids.len(), 2, "the testdata library has at least two tracks");
+    for &tid in &ids {
+        crate::views::add_to_playlist::add_track_to_playlist(&mut s, tid, pid);
+    }
+    s.route = Route::Playlist;
+    s.open_playlist = Some(pid);
+
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // A row is "playable" when it renders as a button (vs the greyed,
+    // roleless `unavailable_row`). `playlist_detail`'s own helper is
+    // module-private, so inline the same check here.
+    let playable = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .is_some_and(|e| e.role == "button")
+    };
+
+    // Available: both rows are playable.
+    assert!(
+        playable(&rt, "playlist-row-0"),
+        "a track is playable while its source is enabled"
+    );
+    assert!(playable(&rt, "playlist-row-1"));
+
+    // Lose access: disable the source (the same call the Sources toggle fires).
+    scan_in_background(
+        &mut rt.state,
+        move |h| h.set_folder_enabled(&testdata_dir(), false),
+        apply_watch,
+        log_scan_error,
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Greyed: the entries stay in the playlist but are unavailable, not playable.
+    assert!(
+        !playable(&rt, "playlist-row-0"),
+        "a disabled source greys the track (no play affordance)"
+    );
+    assert!(
+        shows(&rt, t!("playlists.unavailable").as_ref()),
+        "the greyed row shows the Unavailable label"
+    );
+    assert_eq!(
+        rt.state.playlists.get(pid).unwrap().entries.len(),
+        2,
+        "greyed entries are NOT dropped from the playlist"
+    );
+
+    // Regain access: re-enable the source → playable again.
+    scan_in_background(
+        &mut rt.state,
+        move |h| h.set_folder_enabled(&testdata_dir(), true),
+        apply_watch,
+        log_scan_error,
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        playable(&rt, "playlist-row-0"),
+        "re-enabling the source restores playability"
+    );
+}
+
+#[test]
+fn playback_failed_event_raises_the_matching_notice() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert_eq!(s.playback_notice, None, "no notice before anything fails");
+
+    s.apply(&Event::PlaybackFailed { unsupported: true });
+    assert_eq!(
+        s.playback_notice,
+        Some(PlaybackNotice::Unsupported),
+        "an unsupported-format failure gets the format-specific notice"
+    );
+
+    s.apply(&Event::PlaybackFailed { unsupported: false });
+    assert_eq!(
+        s.playback_notice,
+        Some(PlaybackNotice::Failed),
+        "another failure gets the generic couldn't-play notice"
+    );
+}
+
+#[test]
+fn a_playing_tick_retires_the_playback_notice() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.playback_notice = Some(PlaybackNotice::Unsupported);
+    // A Tick showing a track actually playing (e.g. an auto-skip reached a playable
+    // track) makes the stale "couldn't play that" banner moot, so it clears.
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: Some(1),
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.playback_notice, None,
+        "something is playing now, so the notice is retired"
+    );
+}
+
+#[test]
+fn apply_watch_clears_the_missing_notices() {
+    let mut s = populated_state();
+    s.missing_notice = Some((PathBuf::from("/music/live"), 3));
+    s.found_again_notice = Some((PathBuf::from("/music/live"), 1));
+    apply_watch(&mut s, WatchUpdate::default());
+    assert_eq!(
+        s.missing_notice, None,
+        "a Sources refresh clears the stale missing-files notice"
+    );
+    assert_eq!(s.found_again_notice, None, "and the found-again notice");
+}
+
+#[test]
+fn a_watch_update_remaps_the_now_playing_id() {
+    // The app has no persistent track *selection*; the held TrackIds that must
+    // survive a swap are the now-playing id and the OS-media trackers.
+    let mut s = populated_state();
+    s.now_playing_id = Some(5);
+    s.media_last_id = Some(5);
+    s.notify_last_id = Some(5);
+    // A rebake shifted id 5 -> 42 (and would drop 7 as a ghost).
+    remap_held_ids(&mut s, |id| match id {
+        5 => Some(42),
+        7 => None,
+        other => Some(other),
+    });
+    assert_eq!(
+        s.now_playing_id,
+        Some(42),
+        "now-playing follows the song across the swap, not the stale id"
+    );
+    assert_eq!(
+        s.media_last_id,
+        Some(42),
+        "the media-session tracker follows too"
+    );
+    assert_eq!(s.notify_last_id, Some(42), "and the toast tracker");
+}
+
+#[test]
+fn apply_watch_clears_the_source_limit_notice() {
+    let mut s = populated_state();
+    // The user hit the source cap trying to add one; then the set changes (e.g. a removal).
+    s.source_limit_notice = true;
+    apply_watch(&mut s, WatchUpdate::default());
+    assert!(
+        !s.source_limit_notice,
+        "changing the source set retires the 'too many sources' notice"
+    );
+}
+
+/// The missing-files notice renders in Settings → Music Data when set (with the
+/// count), and is absent when nothing is missing.
+#[test]
+fn missing_notice_renders_in_the_sources_page() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.missing_notice = Some((PathBuf::from("/music/Concerts"), 2));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // The settings page carries a scrollbar whose live-bound layout needs a waker
+    // to settle before the scrolled content is laid out for `find`.
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // Assert on the COUNT only: other tests mutate the process-global i18n locale
+    // in parallel, so the notice may render in any language, but "2" is in every
+    // translation. (Also proves it renders: `find` returns the element's text.)
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("missing-notice"))
+        .and_then(|e| e.text)
+        .expect("the missing-files notice renders when set");
+    assert!(
+        notice.contains('2'),
+        "the notice carries the count (any locale): {notice:?}"
+    );
+
+    // Absent when nothing is missing.
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.missing_notice = None;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("missing-notice").is_none(),
+        "no notice when nothing is missing"
+    );
+}
+
+/// The Missing files card shows the count + Review when something is missing,
+/// and is absent on a healthy library.
+#[test]
+fn missing_files_card_shows_count_and_review_or_hides() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.missing = missing::MissingFilesModel::from_ghosts(scene_missing_ghosts()); // 3 ghosts
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let count = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("missing-files-count"))
+        .and_then(|e| e.text)
+        .expect("the card renders its count");
+    assert!(
+        count.contains('3'),
+        "the card counts the missing tracks (any locale): {count:?}"
+    );
+    assert!(
+        rt.find("missing-files-review").is_some(),
+        "the Review button renders"
+    );
+
+    // A healthy library (no ghosts): the card is absent.
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("missing-files").is_none(),
+        "no card when nothing is missing"
+    );
+}
+
+/// The review sub-view lists the album groups + a Locate control when open and
+/// populated, and shows its empty state when nothing is missing.
+#[test]
+fn missing_files_overlay_lists_groups_and_shows_empty_state() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.missing = missing::MissingFilesModel::from_ghosts(scene_missing_ghosts());
+    s.settings_missing_open = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("missing-files-card").is_some(),
+        "the review modal renders"
+    );
+    assert!(
+        rt.find("missing-group-0").is_some() && rt.find("missing-group-1").is_some(),
+        "both album groups render"
+    );
+    assert!(
+        rt.find("missing-locate-0-0").is_some(),
+        "a per-row Locate button renders"
+    );
+
+    // Open with nothing missing: the empty state, no groups.
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.settings_missing_open = true;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("missing-files-empty").is_some(),
+        "the empty state renders"
+    );
+    assert!(
+        rt2.find("missing-group-0").is_none(),
+        "no groups when nothing is missing"
+    );
+}
+
+/// The clearing in `apply_watch` and the setting from `TracksSkipped` are
+/// ordered: the refresh lands FIRST and wipes the previous scan's notice, then
+/// this scan's own event re-sets it. Asserted because the two are a hair apart
+/// from cancelling each other out, if the clear ever ran last, the notice
+/// would be computed, emitted, and then silently thrown away, which is
+/// indistinguishable from the bug this whole feature exists to fix.
+#[test]
+fn a_skip_event_after_the_refresh_survives() {
+    let mut s = populated_state();
+    let groups = vec![SkippedGroup {
+        extension: "aac".into(),
+        reason: soul_player_host::SkipReason::DecoderDisabled,
+        count: 2,
+    }];
+    // Previous scan's notice, then this scan's refresh + event, in order.
+    s.skip_notice = Some((PathBuf::from("/music/old"), groups.clone()));
+    apply_watch(&mut s, WatchUpdate::default());
+    s.apply(&Event::TracksSkipped {
+        root: PathBuf::from("/music/new"),
+        groups: groups.clone(),
+    });
+    assert_eq!(
+        s.skip_notice,
+        Some((PathBuf::from("/music/new"), groups)),
+        "the notice reflects THIS scan, not the previous one, and is not \
+             wiped by the refresh that precedes it"
+    );
+}
+
+/// The desktop identity must be the Flatpak id inside a Flatpak and the
+/// binary name everywhere else.
+///
+/// This is not cosmetic. Flatpak's D-Bus policy auto-grants exactly one
+/// MPRIS name, `org.mpris.MediaPlayer2.$FLATPAK_ID`, so keeping the
+/// binary name there means the sandbox refuses the name the app asks for,
+/// and media keys plus the desktop's media controls stop seeing the player
+/// while the rest of the app carries on looking healthy.
+#[test]
+fn desktop_identity_follows_the_flatpak_id_when_sandboxed() {
+    assert_eq!(
+        resolve_desktop_id(Some("co.soulaudio.soulplayer")),
+        "co.soulaudio.soulplayer",
+        "inside a Flatpak the id IS the desktop entry's basename"
+    );
+    assert_eq!(
+        resolve_desktop_id(None),
+        env!("CARGO_BIN_NAME"),
+        "outside, cargo-packager names the entry after the binary"
+    );
+    // An empty or whitespace-only value is not an identity. Falling through
+    // to the binary name beats registering `org.mpris.MediaPlayer2.`, which
+    // is not a legal bus name, so the session would fail to publish at all.
+    assert_eq!(resolve_desktop_id(Some("")), env!("CARGO_BIN_NAME"));
+    assert_eq!(resolve_desktop_id(Some("   ")), env!("CARGO_BIN_NAME"));
+}
+
+#[test]
+fn apply_watch_clears_the_skip_notice() {
+    let mut s = populated_state();
+    s.skip_notice = Some((
+        PathBuf::from("/music/rips"),
+        vec![SkippedGroup {
+            extension: "aac".into(),
+            reason: soul_player_host::SkipReason::DecoderDisabled,
+            count: 4,
+        }],
+    ));
+    apply_watch(&mut s, WatchUpdate::default());
+    assert_eq!(
+        s.skip_notice, None,
+        "a Sources refresh clears the previous scan's skip notice, so a \
+             format that is no longer skipped stops being reported"
+    );
+}
+
+/// The skip report renders in Settings → Music Data with the count, the
+/// folder and the offending extension, proving the notice is actually wired
+/// into the view, which the formatter's own unit test cannot show.
+#[test]
+fn skip_notice_renders_in_the_sources_page() {
+    // Same locale discipline as `missing_notice_renders_in_the_sources_page`.
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.skip_notice = Some((
+        PathBuf::from("/music/Bootlegs"),
+        vec![SkippedGroup {
+            extension: "wma".into(),
+            reason: soul_player_host::SkipReason::UnsupportedFormat,
+            count: 5,
+        }],
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // Folder, count and extension appear in every translation (the reason text
+    // does not), so this stays locale-independent like the deletion test.
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("skip-notice"))
+        .and_then(|e| e.text)
+        .expect("the skip report renders when set");
+    assert!(
+        notice.contains("Bootlegs") && notice.contains('5') && notice.contains("wma"),
+        "the notice names the folder, the count and the format: {notice:?}"
+    );
+
+    // Absent when the scan imported everything it found, a library this build
+    // fully decodes must show no notice at all.
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.skip_notice = None;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("skip-notice").is_none(),
+        "nothing was skipped, so no notice"
+    );
+}
+
+#[test]
+fn crash_dialog_shows_only_after_an_unclean_exit() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    // A clean start shows no dialog.
+    let mut clean = populated_state();
+    clean.crashed_last_session = false;
+    let mut rt = Runtime::new(clean, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("crash-dialog").is_none(),
+        "no crash dialog on a clean start"
+    );
+
+    // After an unclean exit the modal dialog and its report button render.
+    let mut crashed = populated_state();
+    crashed.crashed_last_session = true;
+    let mut rt2 = Runtime::new(crashed, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("crash-dialog").is_some(),
+        "crash dialog shows after an unclean exit"
+    );
+    assert!(
+        rt2.find("crash-report").is_some(),
+        "the report button is offered"
+    );
+}
+
+/// The "Move to Applications" prompt: shown when the app runs from outside
+/// Applications, with the disk-image wording there. "Keep Here" on a folder
+/// the user picked is remembered, but never for a disk image (which can't
+/// be kept), and after a crash the crash report comes first.
+#[test]
+fn move_to_applications_prompt_offers_and_remembers_keep_here() {
+    let _locale = config::use_test_locale("en");
+    let _cfg = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let offer = |place| MoveOffer {
+        bundle: PathBuf::from("/Users/me/Downloads/Soul Player.app"),
+        place,
+        error: None,
+    };
+
+    let mut rt = Runtime::new(populated_state(), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("move-dialog").is_none(), "installed: no prompt");
+
+    let mut s = populated_state();
+    s.move_offer = Some(offer(app_location::Place::DiskImage {
+        mount: PathBuf::from("/Volumes/Soul Player"),
+    }));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("move-accept").is_some(), "the move is offered");
+    assert!(
+        rt.find("move-body-dmg").is_some(),
+        "the disk image gets its own explanation"
+    );
+    click_key(&mut rt, "move-keep");
+    assert!(rt.find("move-dialog").is_none(), "Keep Here closes it");
+    assert_eq!(
+        config::load_move_prompt_kept(),
+        None,
+        "a disk image is never kept for good"
+    );
+
+    let mut s = populated_state();
+    s.move_offer = Some(offer(app_location::Place::Elsewhere));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "move-keep");
+    assert_eq!(
+        config::load_move_prompt_kept().as_deref(),
+        Some("/Users/me/Downloads/Soul Player.app"),
+        "a folder the user picked isn't asked about again"
+    );
+
+    let mut s = populated_state();
+    s.crashed_last_session = true;
+    s.move_offer = Some(offer(app_location::Place::Elsewhere));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("crash-dialog").is_some() && rt.find("move-dialog").is_none());
+    click_key(&mut rt, "crash-dismiss");
+    assert!(rt.find("move-dialog").is_some(), "then the move prompt");
+
+    let mut s = populated_state();
+    s.move_offer = Some(MoveOffer {
+        error: Some("Permission denied".into()),
+        ..offer(app_location::Place::Elsewhere)
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("move-error").is_some(), "a failed move says why");
+}
+
+/// The Intel build under Rosetta: a launch prompt to switch (after any
+/// crash or move prompt), "Not Now" closes it, and the Updates page keeps
+/// offering the switch in its own words, never as a "new version".
+#[test]
+fn rosetta_prompt_and_updates_page_offer_the_apple_silicon_build() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.rosetta_offer = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("rosetta-switch").is_some(), "the switch is offered");
+    click_key(&mut rt, "rosetta-later");
+    assert!(rt.find("rosetta-dialog").is_none(), "Not Now closes it");
+
+    let mut s = populated_state();
+    s.rosetta_offer = true;
+    s.move_offer = Some(MoveOffer {
+        bundle: PathBuf::from("/Users/me/Downloads/Soul Player.app"),
+        place: app_location::Place::Elsewhere,
+        error: None,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("move-dialog").is_some() && rt.find("rosetta-dialog").is_none(),
+        "one prompt at a time"
+    );
+
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Updates;
+    s.update.supported = true;
+    scene_settings_updates_native(&mut s);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("install-update").is_some());
+    assert_eq!(
+        views::settings::update_status_text(&rt.state),
+        "The Apple silicon version of Soul Player is available for this Mac."
+    );
+}
+
+/// Settings → About → Uninstall…: the confirmation lists what goes and
+/// says the music stays; Cancel (or Escape) backs out without a trace.
+#[test]
+fn uninstall_asks_first_and_cancel_backs_out() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::About;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("uninstall").is_some(), "About offers the uninstall");
+    assert!(rt.find("uninstall-dialog").is_none());
+    click_key(&mut rt, "uninstall-open");
+    assert!(rt.state.uninstall_confirm);
+    for key in ["uninstall-dialog", "uninstall-confirm", "uninstall-cancel"] {
+        assert!(rt.find(key).is_some(), "the confirmation shows {key}");
+    }
+    click_key(&mut rt, "uninstall-cancel");
+    assert!(!rt.state.uninstall_confirm && rt.find("uninstall-dialog").is_none());
+}
+
+#[test]
+fn set_indexing_mode_updates_state_host_and_persists() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    set_indexing_mode(&mut s, IndexingMode::Gentle);
+    assert_eq!(
+        s.indexing_mode,
+        IndexingMode::Gentle,
+        "State reflects the choice"
+    );
+    assert_eq!(
+        s.host.indexing_mode(),
+        IndexingMode::Gentle,
+        "applied to the host for the next scan"
+    );
+    assert_eq!(config::load_indexing_mode(), "gentle", "persisted");
+}
+
+/// The Sources page shows all three indexing-speed buttons (idiot-proof: every
+/// option visible) with the current mode selectable.
+#[test]
+fn indexing_section_renders_the_three_modes_in_sources() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.indexing_mode = IndexingMode::Gentle;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("indexing-auto").is_some()
+            && rt.find("indexing-max").is_some()
+            && rt.find("indexing-gentle").is_some(),
+        "all three indexing-mode buttons render"
+    );
+}
+
+#[test]
+fn set_loudness_analysis_mode_updates_state_host_and_persists() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    set_loudness_analysis_mode(&mut s, LoudnessAnalysisMode::Off);
+    assert_eq!(
+        s.loudness_mode,
+        LoudnessAnalysisMode::Off,
+        "State reflects it"
+    );
+    assert_eq!(
+        s.host.loudness_analysis_mode(),
+        LoudnessAnalysisMode::Off,
+        "applied to the host (gates the sweep + worker pause)"
+    );
+    assert_eq!(config::load_loudness_analysis(), "off", "persisted");
+}
+
+/// The Sources page shows all three background-loudness-analysis buttons, and clicking
+/// one applies the mode through to the state.
+#[test]
+fn loudness_analysis_section_renders_and_sets_the_mode() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("loudness-off").is_some()
+            && rt.find("loudness-throttled").is_some()
+            && rt.find("loudness-full").is_some(),
+        "all three loudness-analysis buttons render"
+    );
+    click_key(&mut rt, "loudness-off");
+    assert_eq!(
+        rt.state.loudness_mode,
+        LoudnessAnalysisMode::Off,
+        "clicking Off applies the mode"
+    );
+}
+
+#[test]
+fn tick_carries_the_analysis_pending_count() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert_eq!(s.analysis_pending, 0, "starts with no pending analysis");
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 12,
+    }));
+    assert_eq!(s.analysis_pending, 12, "the tick's count reaches the state");
+}
+
+/// The "Analyzing N" line shows in the Settings loudness section while the sweep has work
+/// left, and clears once it is caught up.
+#[test]
+fn analysis_pending_shows_then_clears_the_analyzing_line() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.analysis_pending = 7;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("loudness-analyzing").is_some(),
+        "the Analyzing line shows while the sweep has work"
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.analysis_pending = 0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("loudness-analyzing").is_none(),
+        "the Analyzing line clears once caught up"
+    );
+}
+
+/// The now-playing signal-path line renders the formatted chain when a
+/// `SignalPath` is present, and is absent when it isn't.
+#[test]
+fn signal_path_line_renders_in_now_playing() {
+    use soul_player_host::{SignalPath, SourceFormat};
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    scene_queue(&mut s); // populates now-playing
+    s.signal_path = Some(SignalPath {
+        source: SourceFormat::Dsd { rate_hz: 2_822_400 },
+        codec: SourceCodec::Dsd,
+        decoded_rate: 44_100,
+        decoded_bits: 24,
+        channels: 2,
+        replay_gain_db: 0.0,
+        device_rate: 48_000,
+        resampling: true,
+        output_bits: 24,
+        exclusive: false,
+        loudness: None,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("signal-path").is_some(),
+        "the signal-path line renders when a chain is present"
+    );
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("DSD64 · 44.1→48 kHz")),
+        "it shows the formatted DSD→resample chain"
+    );
+
+    // Absent when there is no signal path.
+    let mut s2 = populated_state();
+    scene_queue(&mut s2);
+    s2.signal_path = None;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("signal-path").is_none(),
+        "no signal-path line when there is no chain"
+    );
+}
+
+/// Settings → Audio shows the signal-path card with the same stage rows
+/// (shared `pipeline_rows`), including the not-yet-built "soon" stages.
+#[test]
+fn signal_path_card_renders_in_settings_audio() {
+    use soul_player_host::{SignalPath, SourceFormat};
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    scene_queue(&mut s); // a live chain to read out
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.signal_path = Some(SignalPath {
+        source: SourceFormat::Pcm { bits: 24 },
+        codec: SourceCodec::Pcm,
+        decoded_rate: 96_000,
+        decoded_bits: 24,
+        channels: 2,
+        replay_gain_db: 0.0,
+        device_rate: 96_000,
+        resampling: false,
+        output_bits: 24,
+        exclusive: false,
+        loudness: None,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Settings → Audio is laid out AS the pipeline: one card per stage.
+    for k in [
+        "sp-stage-source",
+        "sp-stage-replaygain",
+        "sp-stage-resample",
+        "sp-stage-dsp",
+        "sp-stage-output",
+        "sp-stage-exclusive",
+    ] {
+        assert!(
+            rt.find(k).is_some(),
+            "stage card {k} renders in the Settings → Audio pipeline"
+        );
+    }
+}
+
+/// The strict (exclusive-or-stop) sub-toggle only appears once exclusive output
+/// is on, it's a sub-option of exclusive, so hiding it keeps the card uncluttered
+/// for the common (shared) case.
+#[test]
+fn strict_exclusive_toggle_only_shows_when_exclusive_is_on() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    // Exclusive OFF → the Exclusive card renders but no strict sub-toggle.
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.exclusive = false;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("sp-stage-exclusive").is_some(), "the card renders");
+    assert!(
+        rt.find("exclusive-strict-toggle").is_none(),
+        "no strict toggle when exclusive is off"
+    );
+
+    // Exclusive ON → the strict sub-toggle appears.
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::Audio;
+    s2.exclusive = true;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("exclusive-strict-toggle").is_some(),
+        "the strict toggle shows once exclusive is on"
+    );
+}
+
+/// The DSP chain's unit card renders the real graphic-EQ controls, a per-unit
+/// enable chip, a preamp, the graph with its nodes, and the Import/Export/Add
+/// band controls, all namespaced to the card's position (unit 0 here).
+#[test]
+fn eq_card_renders_bands_and_enable_in_settings_audio() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    // Set the bands explicitly so a sibling test's persisted EQ (e.g. a 1-band
+    // import) can't leak in via `populated_state()` and drop `eq-node-0-7`.
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    // Card 0 open so its body (graph + bands) lays out.
+    s.dsp_expanded = vec![true];
+    // Tall window so every band row lays out within the scroll content.
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    for key in [
+        "sp-stage-dsp",
+        "dsp-card-0",
+        "dsp-en-0",
+        "eq-preamp-0",
+        "eq-graph-0",
+        "eq-node-0-0",
+        "eq-node-0-7",
+        "eq-import-0",
+        "eq-export-0",
+        "eq-add-band-0",
+    ] {
+        assert!(rt.find(key).is_some(), "the EQ card renders {key}");
+    }
+}
+
+/// Clicking a unit card's enable chip flips that unit's enable.
+#[test]
+fn toggling_the_eq_enable_flips_state() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    // Start from a known-off state (explicit, not the loaded default).
+    active_eq_mut(&mut s).enabled = false;
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    assert!(
+        !active_eq(&rt.state).enabled,
+        "the EQ starts off for this test"
+    );
+    click_key(&mut rt, "dsp-en-0");
+    assert!(
+        active_eq(&rt.state).enabled,
+        "clicking the chip enables the EQ"
+    );
+}
+
+/// Dragging a band's handle on the graph moves its frequency (x) and gain (y),
+/// the end-to-end path through the graph's `on_drag` → `set_eq_band`.
+#[test]
+fn dragging_a_band_moves_its_frequency_and_gain() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt.find("eq-graph-0").expect("the EQ graph renders");
+    // Press near the centre: grabs the band nearest that frequency.
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+    let (_, i) = rt.state.eq_selected.expect("pressing selects a band");
+    let before = active_eq(&rt.state).bands[i];
+    // Drag right (higher frequency) and up (more gain).
+    rt.pointer_move(x + 60.0, y - 50.0);
+    rt.frame(0.0);
+    let after = active_eq(&rt.state).bands[i];
+    assert!(
+        after.freq > before.freq,
+        "drag right raised the frequency ({} -> {})",
+        before.freq,
+        after.freq
+    );
+    assert!(
+        after.gain_db > before.gain_db,
+        "drag up raised the gain ({} -> {})",
+        before.gain_db,
+        after.gain_db
+    );
+    rt.pointer_up(x + 60.0, y - 50.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.eq_drag, None, "the drag ended");
+}
+
+/// Scrolling the wheel over the graph narrows/widens the nearest band's Q, the
+/// path through the graph's `on_wheel` → `set_eq_band_q`.
+#[test]
+fn scrolling_over_the_graph_changes_a_bands_q() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    s.dsp_expanded = vec![true];
+    s.dsp_active = Some(0); // arm the card so its graph takes the wheel
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt.find("eq-graph-0").expect("the EQ graph renders");
+    // Scroll up → narrower (higher Q) on the nearest band (default Q 1.0).
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+    rt.frame(0.0);
+    let (_, i) = rt
+        .state
+        .eq_selected
+        .expect("the wheel selects the nearest band");
+    let q_up = active_eq(&rt.state).bands[i].q;
+    assert!(q_up > 1.0, "scroll up narrowed the band (Q {q_up} > 1.0)");
+    // Two notches down → wider again.
+    rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+    rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+    rt.frame(0.0);
+    assert!(
+        active_eq(&rt.state).bands[i].q < q_up,
+        "scroll down widened it again ({} < {q_up})",
+        active_eq(&rt.state).bands[i].q
+    );
+}
+
+/// The expandable editor adds and removes bands and cycles a band's shape.
+#[test]
+fn the_band_editor_adds_removes_and_edits_bands() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    let n0 = active_eq(&rt.state).bands.len();
+    // Add a band.
+    click_key(&mut rt, "eq-add-band-0");
+    rt.frame(0.0);
+    assert_eq!(
+        active_eq(&rt.state).bands.len(),
+        n0 + 1,
+        "Add band appends a band"
+    );
+    // Cycle band 1's shape.
+    let k0 = active_eq(&rt.state).bands[1].kind;
+    click_key(&mut rt, "eq-band-type-0-1");
+    rt.frame(0.0);
+    assert_ne!(
+        active_eq(&rt.state).bands[1].kind,
+        k0,
+        "the type chip cycles the shape"
+    );
+    // Remove band 0.
+    click_key(&mut rt, "eq-band-rm-0-0");
+    rt.frame(0.0);
+    assert_eq!(active_eq(&rt.state).bands.len(), n0, "remove drops a band");
+}
+
+/// The band-table numbers are Ableton-style number boxes: unit-test the gesture
+/// mutators directly, a vertical drag applies absolutely from the press value
+/// (up raises it), the wheel nudges it one notch, and gain/freq/Q each use their
+/// own scale (linear dB, geometric Hz, geometric Q).
+#[test]
+fn band_table_number_gestures_change_the_value() {
+    let _guard = config::use_test_config_dir();
+    let mut s = populated_state();
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    // Gain drag: start at band 1's gain; dragging up (negative dy) raises it,
+    // and the result is measured from the press value, not accumulated.
+    let g0 = active_eq(&s).bands[1].gain_db;
+    eq_num_drag_start(&mut s, 0, 1, NumField::Gain);
+    eq_num_drag_move(&mut s, -30.0); // 30 pt up ≈ +3.0 dB
+    let g_up = active_eq(&s).bands[1].gain_db;
+    assert!(g_up > g0, "drag up raised gain ({g0} -> {g_up})");
+    eq_num_drag_move(&mut s, 0.0); // back to the press point
+    assert!(
+        (active_eq(&s).bands[1].gain_db - g0).abs() < 0.05,
+        "drag is absolute from the press value, not cumulative"
+    );
+    eq_num_drag_end(&mut s);
+    assert_eq!(s.eq_num_drag, None, "the drag ended");
+    // Frequency drag is geometric: dragging up raises Hz.
+    let f0 = active_eq(&s).bands[2].freq;
+    eq_num_drag_start(&mut s, 0, 2, NumField::Freq);
+    eq_num_drag_move(&mut s, -FREQ_DRAG_PX_PER_OCTAVE); // one octave up
+    assert!(
+        (active_eq(&s).bands[2].freq / f0 - 2.0).abs() < 0.05,
+        "one octave of drag doubled the frequency ({f0} -> {})",
+        active_eq(&s).bands[2].freq
+    );
+    eq_num_drag_end(&mut s);
+    // Wheel: up widens/raises; here Q up = narrower (higher Q).
+    let q0 = active_eq(&s).bands[0].q;
+    eq_num_scroll(&mut s, 0, 0, NumField::Q, true, false);
+    assert!(active_eq(&s).bands[0].q > q0, "scroll up raised Q");
+    eq_num_scroll(&mut s, 0, 0, NumField::Q, false, false);
+    eq_num_scroll(&mut s, 0, 0, NumField::Q, false, false);
+    assert!(
+        active_eq(&s).bands[0].q < q0,
+        "two notches down lowered it below start"
+    );
+}
+
+/// Holding Shift while scrolling a band number makes a finer step than a plain
+/// notch, the DAW fine-adjust gesture (the wheel handler passes `ev.mods.shift`).
+#[test]
+fn shift_scroll_fine_tunes_a_band_number() {
+    let _guard = config::use_test_config_dir();
+    let mut s = populated_state();
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    let g0 = active_eq(&s).bands[0].gain_db;
+    // One coarse notch up.
+    eq_num_scroll(&mut s, 0, 0, NumField::Gain, true, false);
+    let coarse = active_eq(&s).bands[0].gain_db - g0;
+    // Reset, then one Shift (fine) notch up.
+    set_eq_band_gain(&mut s, 0, 0, g0);
+    eq_num_scroll(&mut s, 0, 0, NumField::Gain, true, true);
+    let fine = active_eq(&s).bands[0].gain_db - g0;
+    assert!(
+        fine > 0.0 && fine < coarse,
+        "Shift makes a finer gain step (fine {fine} < coarse {coarse})"
+    );
+}
+
+/// Regression: scrolling a band number must step in BOTH directions, a notched
+/// wheel up raises it and down lowers it (the bug had both directions lowering).
+/// Drives the real `on_wheel` handler through the harness.
+#[test]
+fn number_box_wheel_steps_both_directions() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    s.dsp_expanded = vec![true];
+    s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("eq-num-freq-0-0")
+        .expect("band 0's freq box renders");
+    let f0 = active_eq(&rt.state).bands[0].freq;
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y)); // up
+    rt.frame(0.0);
+    let up = active_eq(&rt.state).bands[0].freq;
+    assert!(up > f0, "scroll up raised the frequency ({f0} -> {up})");
+    rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y)); // down
+    rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+    rt.frame(0.0);
+    assert!(
+        active_eq(&rt.state).bands[0].freq < up,
+        "scroll down lowered it again ({up} -> {})",
+        active_eq(&rt.state).bands[0].freq
+    );
+}
+
+/// A trackpad's fine `precise` wheel deltas accumulate into discrete steps and
+/// still reverse direction (the one-direction bug was worst on precise devices).
+#[test]
+fn number_box_trackpad_wheel_accumulates_and_reverses() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    s.dsp_expanded = vec![true];
+    s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("eq-num-freq-0-0")
+        .expect("band 0's freq box renders");
+    let f0 = active_eq(&rt.state).bands[0].freq;
+    // Several small upward precise deltas sum past a notch → at least one step up.
+    for _ in 0..4 {
+        rt.wheel_event(WheelEvent::new(0.0, -8.0).at(x, y).precise(true));
+    }
+    rt.frame(0.0);
+    let up = active_eq(&rt.state).bands[0].freq;
+    assert!(
+        up > f0,
+        "precise scroll up raised the frequency ({f0} -> {up})"
+    );
+    for _ in 0..4 {
+        rt.wheel_event(WheelEvent::new(0.0, 8.0).at(x, y).precise(true));
+    }
+    rt.frame(0.0);
+    assert!(
+        active_eq(&rt.state).bands[0].freq < up,
+        "precise scroll down reversed it ({up} -> {})",
+        active_eq(&rt.state).bands[0].freq
+    );
+}
+
+/// Windows turns Shift+wheel into a HORIZONTAL wheel: the delta arrives in `dx`
+/// with `dy == 0`. The number box must still step (the "Shift+scroll does
+/// nothing" bug), with the same direction convention as the vertical wheel.
+#[test]
+fn number_box_horizontal_wheel_steps_like_vertical() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    s.dsp_expanded = vec![true];
+    s.dsp_active = Some(0); // arm the card so its number boxes take the wheel
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("eq-num-freq-0-0")
+        .expect("band 0's freq box renders");
+    let f0 = active_eq(&rt.state).bands[0].freq;
+    // dx < 0 (horizontal "up") raises, mirroring dy < 0.
+    rt.wheel_event(WheelEvent::new(-40.0, 0.0).at(x, y));
+    rt.frame(0.0);
+    let up = active_eq(&rt.state).bands[0].freq;
+    assert!(
+        up > f0,
+        "horizontal (dx) scroll up raised freq ({f0} -> {up})"
+    );
+    rt.wheel_event(WheelEvent::new(40.0, 0.0).at(x, y));
+    rt.wheel_event(WheelEvent::new(40.0, 0.0).at(x, y));
+    rt.frame(0.0);
+    assert!(
+        active_eq(&rt.state).bands[0].freq < up,
+        "horizontal (dx) scroll down lowered it ({up} -> {})",
+        active_eq(&rt.state).bands[0].freq
+    );
+}
+
+/// Holding Shift while dragging a band number fine-tunes it, the same drag
+/// travel changes the value less (the drag reads `State::shift_held`, which the
+/// key handler keeps current).
+#[test]
+fn shift_drag_fine_tunes_a_band_number() {
+    let _guard = config::use_test_config_dir();
+    let mut s = populated_state();
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    let g0 = active_eq(&s).bands[1].gain_db;
+    // Plain drag up by 20 points.
+    eq_num_drag_start(&mut s, 0, 1, NumField::Gain);
+    eq_num_drag_move(&mut s, -20.0);
+    let coarse = active_eq(&s).bands[1].gain_db - g0;
+    eq_num_drag_end(&mut s);
+    // Same drag with Shift held, a finer change.
+    set_eq_band_gain(&mut s, 0, 1, g0);
+    s.shift_held = true;
+    eq_num_drag_start(&mut s, 0, 1, NumField::Gain);
+    eq_num_drag_move(&mut s, -20.0);
+    let fine = active_eq(&s).bands[1].gain_db - g0;
+    assert!(
+        fine > 0.0 && fine < coarse,
+        "Shift+drag is finer (fine {fine} < coarse {coarse})"
+    );
+}
+
+/// Double-clicking a band number opens an inline text field; typing a value and
+/// committing applies it. Drives the real widget through the harness (double
+/// press → IME commit → Return).
+#[test]
+fn double_clicking_a_band_number_types_a_new_value() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("eq-num-freq-0-1")
+        .expect("band 1's freq number renders");
+    // Double-click the frequency to open the editor.
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.eq_edit.is_some(),
+        "double-click opens the inline editor"
+    );
+    // Type a new frequency and commit with Return.
+    rt.ime(rune::Ime::Commit("5000".into()));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.state.eq_edit.is_none(), "Return closes the editor");
+    assert!(
+        (active_eq(&rt.state).bands[1].freq - 5000.0).abs() < 1.0,
+        "the typed frequency applied (got {})",
+        active_eq(&rt.state).bands[1].freq
+    );
+}
+
+/// A non-finite inline EQ entry ("nan"/"inf") is REJECTED, not written to the
+/// band. `f32::clamp` passes NaN through, so without an explicit finite check a
+/// typed "nan" would reach the real-time biquad and make it output NaN forever
+/// (the filter's feedback state never recovers, and the bad value persists to the
+/// saved profile). The band keeps its prior, finite value instead.
+#[test]
+fn eq_rejects_a_non_finite_inline_entry() {
+    let _guard = config::use_test_config_dir();
+    let mut s = populated_state();
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    let before = active_eq(&s).bands[1].freq;
+    assert!(before.is_finite(), "the band starts finite");
+
+    // Open band 1's frequency editor and type "nan", then commit.
+    eq_edit_start(&mut s, 0, 1, NumField::Freq);
+    s.eq_edit_buf = rune::TextEdit::new("nan");
+    commit_eq_edit(&mut s);
+
+    let after = active_eq(&s).bands[1].freq;
+    assert_eq!(
+        after, before,
+        "a non-finite entry leaves the band unchanged"
+    );
+    assert!(after.is_finite(), "the band frequency stays finite");
+}
+
+/// Double-clicking a DSP card's title opens an inline rename field; typing a name
+/// and committing applies it to the unit (and clears the rename marker). Drives the
+/// real widget through the harness (double press → IME commit → Return), mirroring
+/// `double_clicking_a_band_number_types_a_new_value`.
+#[test]
+fn double_clicking_a_dsp_title_renames_the_unit() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.dsp_units = vec![DspUnit::Eq(EqUnit::default())];
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt.find("dsp-name-0").expect("the unit title renders");
+    // Double-click the title to open the rename editor.
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.dsp_rename,
+        Some(0),
+        "double-click opens the inline rename editor"
+    );
+    // Type a name and commit with Return.
+    rt.ime(rune::Ime::Commit("my-name".into()));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.dsp_rename, None, "Return closes the rename editor");
+    assert_eq!(
+        rt.state.dsp_units[0].name(),
+        Some("my-name"),
+        "the typed name applied to the unit (got {:?})",
+        rt.state.dsp_units[0].name()
+    );
+}
+
+/// The unit title reads "<name> (EQ)" when the unit is named, and just "EQ" when it
+/// isn't, the rename feature's read side.
+#[test]
+fn a_named_unit_shows_its_name_beside_the_type() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let label_for = |name: Option<&str>| {
+        let mut s = populated_state();
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s.dsp_units = vec![DspUnit::Eq(EqUnit {
+            name: name.map(String::from),
+            ..EqUnit::default()
+        })];
+        // Collapse the card so the whole stage lays out within the window.
+        s.dsp_expanded = vec![false];
+        let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("dsp-name-0"))
+            .and_then(|e| e.text)
+            .expect("the unit title renders")
+    };
+    assert_eq!(label_for(Some("my-name")), "my-name (EQ)");
+    assert_eq!(label_for(None), "EQ");
+}
+
+/// Opening the "+ Add DSP" dropdown while scrolled down must NOT jump the page
+/// to the top (the reported bug): the dropdown anchors to the button where it is.
+#[test]
+fn opening_add_dsp_does_not_scroll_the_page() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    // A tall chain (first card expanded) so the content overflows a short window
+    // and the Add control sits well below the fold.
+    let bands = soul_player_host::default_bands().to_vec();
+    s.dsp_units = vec![
+        DspUnit::Eq(EqUnit {
+            bands,
+            ..EqUnit::default()
+        }),
+        DspUnit::Eq(EqUnit::default()),
+        DspUnit::Eq(EqUnit::default()),
+    ];
+    s.dsp_expanded = vec![true, false, false];
+    let mut rt = Runtime::new(s, view, (1300.0, 640.0), env);
+    rt.frame(0.0);
+    // Scroll down until the Add control is in view.
+    for _ in 0..30 {
+        rt.wheel(900.0, 400.0, -120.0);
+    }
+    rt.frame(0.0);
+    let (ax, ay) = rt
+        .find("dsp-add")
+        .expect("Add DSP is in view after scrolling");
+    // Click it, then check the Add control stays roughly where it was (the page
+    // did not jump to the top, which would shove the control far off-screen).
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.open_dropdown.as_deref(),
+        Some("dsp-add"),
+        "the dropdown opened"
+    );
+    let add_after = rt.find("dsp-add").map(|(_, y)| y);
+    assert!(
+        add_after.is_some_and(|y| (y - ay).abs() < 60.0),
+        "the Add control stayed put (was {ay}, now {add_after:?}), the page did not jump"
+    );
+}
+
+/// "+ Add DSP" opens the themed type dropdown, EQ selectable plus a disabled
+/// "coming soon" teaser row; picking EQ appends a unit and opens its card.
+#[test]
+fn add_dsp_menu_offers_eq_and_a_coming_soon_row() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.dsp_units = vec![DspUnit::Eq(EqUnit::default())];
+    s.dsp_expanded = vec![false];
+    let mut rt = Runtime::new(s, view, (1500.0, 2200.0), env);
+    rt.frame(0.0);
+    // Open the dropdown, settle its enter animation.
+    click_key(&mut rt, "dsp-add");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown.as_deref(), Some("dsp-add"));
+    assert!(rt.find("dsp-add-opt-eq").is_some(), "EQ is listed");
+    assert!(
+        rt.find("dsp-add-opt-soon").is_some(),
+        "a 'more DSP coming soon' teaser row is shown"
+    );
+    // Pick EQ → appends a unit + opens its card + closes the menu.
+    click_key(&mut rt, "dsp-add-opt-eq");
+    rt.frame(0.0);
+    assert_eq!(rt.state.dsp_units.len(), 2, "picking EQ appends a unit");
+    assert_eq!(rt.state.open_dropdown, None, "picking closes the menu");
+    assert_eq!(
+        rt.state.dsp_expanded,
+        vec![false, true],
+        "the appended card opens, the existing one is untouched"
+    );
+}
+
+/// The reorder drop line marks the correct GAP for the drag direction: dragging
+/// the top card down to the bottom shows the line BELOW the last card (not above
+/// it), and dragging the bottom card up shows it ABOVE the first.
+#[test]
+fn the_drop_line_follows_the_drag_direction() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let drag_scene = |drag: (usize, usize)| {
+        let mut s = populated_state();
+        s.route = Route::Settings;
+        s.settings_tab = SettingsTab::Audio;
+        s.dsp_units = vec![
+            DspUnit::Eq(EqUnit::default()),
+            DspUnit::Eq(EqUnit::default()),
+            DspUnit::Eq(EqUnit::default()),
+        ];
+        s.dsp_expanded = vec![false, false, false];
+        s.dsp_drag = Some(drag);
+        let mut rt = Runtime::new(s, view, (1500.0, 2600.0), env);
+        rt.frame(0.0);
+        let (_, drop) = rt.find("dsp-drop").expect("the drop line renders");
+        let (_, first) = rt.find("dsp-card-0").expect("the first card renders");
+        let (_, last) = rt.find("dsp-card-2").expect("the last card renders");
+        (drop, first, last)
+    };
+    // Dragging card 0 down onto slot 2 → the line lands below the last card.
+    let (drop_down, _, last_card) = drag_scene((0, 2));
+    assert!(
+        drop_down > last_card,
+        "dragging down, the line is below the last card ({drop_down} > {last_card})"
+    );
+    // Dragging card 2 up onto slot 0 → the line lands above the first card.
+    let (drop_up, first_card, _) = drag_scene((2, 0));
+    assert!(
+        drop_up < first_card,
+        "dragging up, the line is above the first card ({drop_up} < {first_card})"
+    );
+}
+
+/// Per-card chips + grip: a card's enable chip toggles only its unit, the grip
+/// reorders the chain (carrying the expand flag), and the remove chip drops it.
+#[test]
+fn per_card_toggle_remove_and_reorder() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    // Three collapsed units so every header (and its chips/grip) lays out.
+    s.dsp_units = vec![
+        DspUnit::Eq(EqUnit::default()),
+        DspUnit::Eq(EqUnit::default()),
+        DspUnit::Eq(EqUnit::default()),
+    ];
+    set_dsp_unit_enabled(&mut s, 0, true);
+    set_dsp_unit_enabled(&mut s, 1, true);
+    set_dsp_unit_enabled(&mut s, 2, true);
+    // Distinct expand flags so the reorder's flag-tracking is observable.
+    s.dsp_expanded = vec![true, false, false];
+    let mut rt = Runtime::new(s, view, (1500.0, 2600.0), env);
+    rt.frame(0.0);
+    // Enable chip toggles ONLY unit 1.
+    click_key(&mut rt, "dsp-en-1");
+    rt.frame(0.0);
+    assert!(!rt.state.dsp_units[1].enabled(), "the chip disabled unit 1");
+    assert!(rt.state.dsp_units[0].enabled(), "unit 0 untouched");
+    assert!(rt.state.dsp_units[2].enabled(), "unit 2 untouched");
+    // Grip-drag unit 0 ONTO unit 1's row → it reorders to index 1, its open flag
+    // riding along. The drop target is whichever card the pointer is over (exact,
+    // height-agnostic), resolved by `element_at`, so settle a frame after the move
+    // for the pick to land before releasing.
+    let (gx, gy0) = rt.find("dsp-grip-0").expect("unit 0's grip renders");
+    let (_, gy1) = rt.find("dsp-grip-1").expect("unit 1's grip renders");
+    rt.pointer_down(gx, gy0);
+    rt.pointer_move(gx, gy1);
+    rt.frame(0.0);
+    rt.pointer_up(gx, gy1);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.dsp_expanded,
+        vec![false, true, false],
+        "the dragged card's open flag moved with it to index 1"
+    );
+    // Remove chip drops its unit.
+    let n = rt.state.dsp_units.len();
+    click_key(&mut rt, "dsp-rm-2");
+    rt.frame(0.0);
+    assert_eq!(rt.state.dsp_units.len(), n - 1, "the chip removed a unit");
+    assert_eq!(
+        rt.state.dsp_expanded.len(),
+        n - 1,
+        "the expand flags stay parallel to the units"
+    );
+}
+
+/// Audio profiles: editing auto-saves into the active profile; new/switch/duplicate/
+/// delete manage the set; the live chain follows the active profile; the last profile
+/// can't be deleted; and editing one profile leaves the others untouched.
+#[test]
+fn profile_mutators_switch_create_duplicate_delete_and_autosave() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    // Set a known starting state explicitly (per the config-test convention).
+    s.profile_set = ProfileSet::new(
+        vec![Profile::new(
+            "Default",
+            DspChain::new(vec![DspUnit::Eq(EqUnit::default())]),
+        )],
+        0,
+    );
+    s.dsp_units = s.profile_set.active_chain().unwrap().units.clone();
+
+    // Editing the live chain auto-saves into the active profile.
+    set_eq_preamp(&mut s, 0, -5.0);
+    assert_eq!(
+        s.profile_set.active_chain().unwrap().units[0]
+            .as_eq()
+            .unwrap()
+            .preamp_db,
+        -5.0,
+        "an edit writes through to the active profile"
+    );
+
+    // A new profile starts empty and becomes active.
+    new_profile(&mut s);
+    assert_eq!(s.profile_set.len(), 2);
+    assert_eq!(s.profile_set.active_index(), 1);
+    assert!(s.dsp_units.is_empty(), "a new profile has an empty chain");
+
+    // Switching back restores the first profile's chain.
+    switch_profile(&mut s, 0);
+    assert_eq!(s.profile_set.active_index(), 0);
+    assert_eq!(
+        s.dsp_units[0].as_eq().unwrap().preamp_db,
+        -5.0,
+        "switching reloads the profile's chain"
+    );
+
+    // Duplicate carries the chain under "<name> copy" and switches to the copy;
+    // editing the copy leaves the original untouched.
+    duplicate_profile(&mut s);
+    assert_eq!(s.profile_set.len(), 3);
+    let dup = s.profile_set.active_index();
+    assert!(
+        s.profile_set.profiles()[dup].name.ends_with("copy"),
+        "copy is suffixed"
+    );
+    assert_eq!(s.dsp_units[0].as_eq().unwrap().preamp_db, -5.0);
+    set_eq_preamp(&mut s, 0, 2.0);
+    assert_eq!(
+        s.profile_set.profiles()[dup].chain.units[0]
+            .as_eq()
+            .unwrap()
+            .preamp_db,
+        2.0
+    );
+    assert_eq!(
+        s.profile_set.profiles()[0].chain.units[0]
+            .as_eq()
+            .unwrap()
+            .preamp_db,
+        -5.0,
+        "the original profile is untouched by edits to the copy"
+    );
+
+    // Rename the active profile (disambiguated against siblings).
+    rename_profile(&mut s, dup, "Studio".into());
+    assert_eq!(s.profile_set.profiles()[dup].name, "Studio");
+
+    // Delete drops the active and switches to a neighbour; the last can't be deleted.
+    let before = s.profile_set.len();
+    delete_profile(&mut s);
+    assert_eq!(s.profile_set.len(), before - 1);
+    while s.profile_set.len() > 1 {
+        delete_profile(&mut s);
+    }
+    delete_profile(&mut s);
+    assert_eq!(s.profile_set.len(), 1, "the last profile can't be deleted");
+}
+
+/// A profile round-trips through the portable JSON, and importing a file appends it
+/// as a new (disambiguated) profile that becomes the live one.
+#[test]
+fn profile_json_round_trips_and_import_appends_disambiguated() {
+    // Config-level: profile → JSON → profile preserves name + chain.
+    let studio = Profile::new(
+        "Studio",
+        DspChain::new(vec![DspUnit::Eq(EqUnit {
+            preamp_db: -3.0,
+            ..EqUnit::default()
+        })]),
+    );
+    let json = config::profile_to_json(&studio).unwrap();
+    assert_eq!(config::profile_from_json(&json).unwrap(), studio);
+
+    // State-level: importing a file appends + switches; a clashing name is suffixed.
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    // Known starting state, set explicitly.
+    s.profile_set = ProfileSet::new(
+        vec![Profile::new(
+            "Default",
+            DspChain::new(vec![DspUnit::Eq(EqUnit::default())]),
+        )],
+        0,
+    );
+    s.dsp_units = s.profile_set.active_chain().unwrap().units.clone();
+
+    let clash = config::profile_to_json(&Profile::new(
+        "Default",
+        DspChain::new(vec![DspUnit::Eq(EqUnit {
+            preamp_db: 4.0,
+            ..EqUnit::default()
+        })]),
+    ))
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("soul-profile-in-{}.json", std::process::id()));
+    std::fs::write(&path, clash).unwrap();
+    import_profile(&mut s, &path);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(s.profile_set.len(), 2, "import appended a profile");
+    assert_eq!(s.profile_set.active_index(), 1, "and switched to it");
+    assert_eq!(
+        s.profile_set.profiles()[1].name,
+        "Default 2",
+        "the clashing name is disambiguated"
+    );
+    assert_eq!(
+        s.dsp_units[0].as_eq().unwrap().preamp_db,
+        4.0,
+        "the imported chain is live"
+    );
+}
+
+/// Exporting the active profile to a real file and importing it back reproduces the
+/// whole chain (name disambiguated) and the imported profile goes live on the engine.
+#[test]
+fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.profile_set = ProfileSet::new(
+        vec![Profile::new(
+            "Mastering",
+            DspChain::new(vec![
+                DspUnit::Eq(EqUnit {
+                    preamp_db: -3.5,
+                    name: Some("low".into()),
+                    ..EqUnit::default()
+                }),
+                DspUnit::Eq(EqUnit {
+                    preamp_db: 1.0,
+                    ..EqUnit::default()
+                }),
+            ]),
+        )],
+        0,
+    );
+    s.dsp_units = s.profile_set.active_chain().unwrap().units.clone();
+    let original = s.profile_set.profiles()[0].chain.clone();
+
+    let path = std::env::temp_dir().join(format!("soul-profile-rt-{}.json", std::process::id()));
+    export_profile(&s, &path);
+    assert!(path.exists(), "export wrote the file");
+
+    import_profile(&mut s, &path);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(s.profile_set.len(), 2, "import appended a profile");
+    assert_eq!(s.profile_set.active_index(), 1, "and switched to it");
+    assert_eq!(
+        s.profile_set.profiles()[1].name,
+        "Mastering 2",
+        "the re-imported name is disambiguated"
+    );
+    assert_eq!(
+        s.profile_set.profiles()[1].chain,
+        original,
+        "the whole chain survives export → file → import"
+    );
+    assert_eq!(
+        s.host.dsp_chain().units,
+        original.units,
+        "the imported profile is live on the engine"
+    );
+}
+
+/// Switching profiles while playback is live reloads the chain AND pushes it to the
+/// engine with a `generation` bump (what makes the device sink re-apply mid-stream);
+/// playback keeps running across the switch.
+#[test]
+fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
+    let _g = config::use_test_config_dir();
+    let mut s = populated_state();
+    s.profile_set = ProfileSet::new(
+        vec![
+            Profile::new(
+                "Flat",
+                DspChain::new(vec![DspUnit::Eq(EqUnit {
+                    preamp_db: 0.0,
+                    enabled: false,
+                    ..EqUnit::default()
+                })]),
+            ),
+            Profile::new(
+                "Loud",
+                DspChain::new(vec![DspUnit::Eq(EqUnit {
+                    preamp_db: 9.0,
+                    enabled: true,
+                    ..EqUnit::default()
+                })]),
+            ),
+        ],
+        0,
+    );
+    s.dsp_units = s.profile_set.active_chain().unwrap().units.clone();
+    apply_dsp(&mut s); // seed the engine with the active (Flat) chain
+
+    // Simulate live playback.
+    s.playing = true;
+    s.now_playing_id = s.library.first().map(|t| t.id);
+
+    assert_eq!(
+        s.host.dsp_chain().units,
+        s.profile_set.profiles()[0].chain.units,
+        "the engine holds the active (Flat) chain"
+    );
+    let gen_before = s.host.dsp_chain().generation;
+
+    switch_profile(&mut s, 1);
+
+    assert!(s.playing, "playback keeps running across the switch");
+    assert_eq!(s.profile_set.active_index(), 1);
+    assert_eq!(
+        s.dsp_units,
+        s.profile_set.profiles()[1].chain.units,
+        "the live chain is now Loud"
+    );
+    let live = s.host.dsp_chain();
+    assert_eq!(
+        live.units,
+        s.profile_set.profiles()[1].chain.units,
+        "the engine received the switched chain"
+    );
+    assert!(
+        live.generation > gen_before,
+        "a generation bump tells the sink to re-apply live"
+    );
+}
+
+/// The profile bar renders its switcher + action buttons; switching via the dropdown
+/// makes the chosen profile's chain live; and Rename opens the inline field.
+#[test]
+fn profile_bar_renders_switches_and_renames() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.profile_set = ProfileSet::new(
+        vec![
+            Profile::new(
+                "Studio",
+                DspChain::new(vec![DspUnit::Eq(EqUnit {
+                    preamp_db: -5.0,
+                    ..EqUnit::default()
+                })]),
+            ),
+            Profile::new(
+                "Bass",
+                DspChain::new(vec![DspUnit::Eq(EqUnit {
+                    preamp_db: 6.0,
+                    ..EqUnit::default()
+                })]),
+            ),
+        ],
+        0,
+    );
+    s.dsp_units = s.profile_set.active_chain().unwrap().units.clone();
+    s.dsp_expanded = vec![false];
+    s.eq_bands_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1300.0, 900.0), env);
+    rt.frame(0.0);
+
+    // The bar + each control renders.
+    for key in [
+        "profile-bar",
+        "profile-new",
+        "profile-duplicate",
+        "profile-rename",
+        "profile-delete",
+        "profile-import",
+        "profile-export",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} renders");
+    }
+
+    // Open the switcher and pick "Bass" (index 1) → it becomes active and live.
+    click_key(&mut rt, "profile-picker");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "profile-picker-opt-1");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.profile_set.active_index(),
+        1,
+        "picking an entry switches profile"
+    );
+    assert_eq!(
+        rt.state.dsp_units[0].as_eq().unwrap().preamp_db,
+        6.0,
+        "the chosen profile's chain is now live"
+    );
+
+    // Rename opens the inline editor field (distinct key from the Rename button).
+    click_key(&mut rt, "profile-rename");
+    rt.frame(0.0);
+    assert!(
+        rt.state.profile_rename.is_some(),
+        "Rename opens the inline editor"
+    );
+    assert!(
+        rt.find("profile-rename-field").is_some(),
+        "the inline rename field renders"
+    );
+}
+
+/// Reorder snaps to the card UNDER the pointer, not a fixed row height: dragging a
+/// collapsed card deep into a tall EXPANDED card lands it at that card's slot. A
+/// fixed dy→slot mapping over-counts the expanded card's height and clamps the drop
+/// to the chain's end instead, this is the "dragging isn't exact" bug.
+#[test]
+fn reorder_snaps_to_the_hovered_card_regardless_of_height() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.dsp_units = vec![
+        DspUnit::Eq(EqUnit::default()),
+        DspUnit::Eq(EqUnit::default()),
+        DspUnit::Eq(EqUnit::default()),
+    ];
+    set_dsp_unit_enabled(&mut s, 0, true);
+    set_dsp_unit_enabled(&mut s, 1, true);
+    set_dsp_unit_enabled(&mut s, 2, true);
+    // Unit 1 EXPANDED (tall: preamp + graph + band table); 0 and 2 collapsed. Tag
+    // each unit with a distinct preamp so we can see where it lands post-reorder.
+    s.dsp_expanded = vec![false, true, false];
+    set_eq_preamp(&mut s, 0, -6.0);
+    set_eq_preamp(&mut s, 1, 0.0);
+    set_eq_preamp(&mut s, 2, 6.0);
+    let mut rt = Runtime::new(s, view, (1500.0, 2600.0), env);
+    rt.frame(0.0);
+    // Drag unit 0's grip DEEP into unit 1's expanded body (far past one row height).
+    let (gx, gy0) = rt.find("dsp-grip-0").expect("unit 0's grip");
+    let (_, gy1) = rt.find("dsp-grip-1").expect("unit 1's grip");
+    let into_body = gy1 + 160.0;
+    rt.pointer_down(gx, gy0);
+    rt.pointer_move(gx, into_body);
+    rt.frame(0.0);
+    rt.pointer_up(gx, into_body);
+    rt.frame(0.0);
+    // Unit 0 landed AT unit 1 (the hovered card) → order [1, 0, 2]; NOT clamped to
+    // the chain's end ([1, 2, 0]) as the old fixed-height mapping would.
+    let preamps: Vec<f32> = rt
+        .state
+        .dsp_units
+        .iter()
+        .map(|u| u.as_eq().expect("eq unit").preamp_db)
+        .collect();
+    assert_eq!(
+        preamps,
+        vec![0.0, -6.0, 6.0],
+        "the dragged card dropped onto the hovered expanded card, not past it"
+    );
+}
+
+/// The band table collapses within an open card: its chevron hides the band rows
+/// while the response graph stays.
+#[test]
+fn the_band_table_collapses_within_a_card() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.dsp_units = vec![DspUnit::Eq(EqUnit {
+        bands: soul_player_host::default_bands().to_vec(),
+        preamp_db: 0.0,
+        enabled: true,
+        name: None,
+    })];
+    s.dsp_expanded = vec![true];
+    s.eq_bands_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1200.0, 2600.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("eq-band-row-0-0").is_some(),
+        "band rows show when the table is expanded"
+    );
+    // Collapse the band table via its chevron.
+    click_key(&mut rt, "eq-bands-expand-0");
+    rt.frame(0.0);
+    assert!(
+        !rt.state.eq_bands_expanded[0],
+        "the chevron collapsed the band table"
+    );
+    assert!(
+        rt.find("eq-band-row-0-0").is_none(),
+        "band rows are hidden when collapsed"
+    );
+    assert!(
+        rt.find("eq-graph-0").is_some(),
+        "the response graph stays visible"
+    );
+}
+
+/// Two expanded EQ cards are fully independent: editing a band in card 1 leaves
+/// card 0's bands untouched, and both graphs render their own namespaced nodes.
+#[test]
+fn two_expanded_eq_cards_edit_independently() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    // Two EQ units, both enabled, both with the full default band set, both open.
+    s.dsp_units = vec![
+        DspUnit::Eq(EqUnit::default()),
+        DspUnit::Eq(EqUnit::default()),
+    ];
+    for unit in s.dsp_units.iter_mut().take(2) {
+        let eq = unit.as_eq_mut().unwrap();
+        eq.enabled = true;
+        eq.bands = soul_player_host::default_bands().to_vec();
+    }
+    s.dsp_expanded = vec![true, true];
+    s.dsp_active = Some(1); // arm card 1, the one this test scrolls
+    let mut rt = Runtime::new(s, view, (1500.0, 4200.0), env);
+    rt.frame(0.0);
+    // Both graphs render their own nodes, namespaced by unit.
+    for key in ["eq-node-0-0", "eq-node-0-7", "eq-node-1-0", "eq-node-1-7"] {
+        assert!(rt.find(key).is_some(), "both graphs render {key}");
+    }
+    let u0_before = rt.state.dsp_units[0].as_eq().unwrap().bands[0].freq;
+    let u1_before = rt.state.dsp_units[1].as_eq().unwrap().bands[0].freq;
+    // Scroll card 1's band-0 frequency box up, only unit 1 changes.
+    let (x, y) = rt
+        .find("eq-num-freq-1-0")
+        .expect("card 1's band-0 freq box renders");
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+    rt.frame(0.0);
+    let u1_after = rt.state.dsp_units[1].as_eq().unwrap().bands[0].freq;
+    let u0_after = rt.state.dsp_units[0].as_eq().unwrap().bands[0].freq;
+    assert!(
+        u1_after > u1_before,
+        "scrolling card 1 raised its own band ({u1_before} -> {u1_after})"
+    );
+    assert_eq!(
+        u0_after, u0_before,
+        "card 0's bands are untouched by editing card 1"
+    );
+}
+
+/// Importing an AutoEQ profile replaces the bands + preamp and enables the EQ;
+/// exporting round-trips the format.
+#[test]
+fn importing_and_exporting_an_autoeq_profile() {
+    let _guard = config::use_test_config_dir();
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("soul-eq-in-{}.txt", std::process::id()));
+    std::fs::write(
+        &path,
+        "Preamp: -5.0 dB\n\
+             Filter 1: ON PK Fc 120 Hz Gain 4.0 dB Q 1.00\n\
+             Filter 2: ON HSC Fc 8000 Hz Gain -3.0 dB Q 0.70\n",
+    )
+    .unwrap();
+    let mut s = populated_state();
+    import_eq(&mut s, 0, &path);
+    assert!(active_eq(&s).enabled, "import enables the EQ");
+    assert_eq!(active_eq(&s).bands.len(), 2, "both filters import");
+    assert!(
+        (active_eq(&s).preamp_db + 5.0).abs() < 0.11,
+        "preamp imported: {}",
+        active_eq(&s).preamp_db
+    );
+    assert_eq!(active_eq(&s).bands[0].kind, BandKind::Peaking);
+    assert!((active_eq(&s).bands[0].freq - 120.0).abs() < 1.0);
+    assert_eq!(active_eq(&s).bands[1].kind, BandKind::HighShelf);
+    // Export writes a re-importable profile.
+    let out = dir.join(format!("soul-eq-out-{}.txt", std::process::id()));
+    export_eq(&s, 0, &out);
+    let txt = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        txt.contains("Filter 1: ON PK Fc 120 Hz"),
+        "exported profile round-trips: {txt}"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&out);
+}
+
+/// End-to-end: clicking **Import** opens an open-file dialog; answering it with
+/// a profile path imports the bands + preamp and enables the EQ, exercising the
+/// real `eq-import` button → `tx.open_file` → the runtime's scripted dialog →
+/// the `import_eq` callback.
+#[test]
+fn e2e_importing_an_autoeq_profile_through_the_button() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let path = std::env::temp_dir().join(format!("soul-eq-e2e-in-{}.txt", std::process::id()));
+    std::fs::write(
+        &path,
+        "Preamp: -4.0 dB\nFilter 1: ON PK Fc 440 Hz Gain 6.0 dB Q 1.50\n",
+    )
+    .unwrap();
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    // Press Import → an open-file dialog is pending.
+    click_key(&mut rt, "eq-import-0");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Import opens a file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    // Answer it with our profile; the import callback runs on the next frame.
+    rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    rt.frame(0.0);
+    assert!(active_eq(&rt.state).enabled, "import enabled the EQ");
+    assert_eq!(active_eq(&rt.state).bands.len(), 1);
+    assert_eq!(active_eq(&rt.state).bands[0].kind, BandKind::Peaking);
+    assert!((active_eq(&rt.state).bands[0].freq - 440.0).abs() < 1.0);
+    assert!((active_eq(&rt.state).preamp_db + 4.0).abs() < 0.11);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// End-to-end: clicking **Export** opens a save dialog; answering it writes a
+/// re-importable ParametricEQ profile of the current EQ.
+#[test]
+fn e2e_exporting_an_autoeq_profile_through_the_button() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.dsp_expanded = vec![true];
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    active_eq_mut(&mut s).bands[4].gain_db = 5.0; // the 2 kHz bell
+    active_eq_mut(&mut s).preamp_db = -1.0;
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "eq-export-0");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Export opens a file dialog");
+    assert_eq!(kind, FileDialogKind::Save);
+    let out = std::env::temp_dir().join(format!("soul-eq-e2e-out-{}.txt", std::process::id()));
+    rt.resolve_file_dialog(Some(out.clone())).unwrap();
+    rt.frame(0.0);
+    let txt = std::fs::read_to_string(&out).expect("export wrote the file");
+    assert!(txt.contains("Preamp: -1.0 dB"), "wrote the preamp: {txt}");
+    assert!(
+        txt.contains("Fc 2000 Hz Gain 5.0 dB"),
+        "wrote the 2 kHz bell: {txt}"
+    );
+    let _ = std::fs::remove_file(&out);
+}
+
+/// Build Settings → Audio in a short window so its stage cards overflow the
+/// viewport and it must scroll. Returns the ready runtime (live waker set, one
+/// frame drawn) so the scroll callback has run and the thumb is laid out.
+fn overflowing_audio_settings(height: f32) -> Runtime<State> {
+    use soul_player_host::{SignalPath, SourceFormat};
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    s.signal_path = Some(SignalPath {
+        source: SourceFormat::Pcm { bits: 24 },
+        codec: SourceCodec::Pcm,
+        decoded_rate: 96_000,
+        decoded_bits: 24,
+        channels: 2,
+        replay_gain_db: 0.0,
+        device_rate: 96_000,
+        resampling: false,
+        output_bits: 24,
+        exclusive: false,
+        loudness: None,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, height), env);
+    // Live-bound thumb rects need a waker to land; the engine's own scrollbar
+    // test does the same before framing.
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt
+}
+
+/// When the Settings content overflows, a scrollbar thumb renders in the
+/// viewport's right gutter with real height.
+#[test]
+fn settings_scroll_shows_a_scrollbar_thumb_when_content_overflows() {
+    let rt = overflowing_audio_settings(420.0);
+    let (thumb, _) = rt
+        .presented("settings-scrollbar")
+        .expect("the scrollbar thumb renders over overflowing content");
+    assert!(
+        thumb[3] > 0.0,
+        "the thumb has height when content overflows, got {thumb:?}"
+    );
+    let (vp, _) = rt
+        .presented("settings-scroll")
+        .expect("the scroll viewport renders");
+    // The thumb sits in the right half of the viewport (its gutter), not over
+    // the cards on the left.
+    assert!(
+        thumb[0] > vp[0] + vp[2] * 0.5,
+        "thumb hugs the right gutter: thumb {thumb:?} viewport {vp:?}"
+    );
+}
+
+/// Scrolling to the end leaves a margin below the last stage card, the
+/// content's bottom padding travels with it instead of sitting flush.
+#[test]
+fn settings_scroll_leaves_a_bottom_margin_below_the_last_card() {
+    let mut rt = overflowing_audio_settings(420.0);
+    rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+    rt.frame(0.0);
+    let (vp, _) = rt
+        .presented("settings-scroll")
+        .expect("the scroll viewport renders");
+    let (last, _) = rt
+        .presented("sp-stage-exclusive")
+        .expect("the last stage card is scrolled into view");
+    let margin = (vp[1] + vp[3]) - (last[1] + last[3]);
+    assert!(
+        margin > 8.0,
+        "the last card clears the viewport bottom (margin {margin}): viewport {vp:?} card {last:?}"
+    );
+}
+
+/// Build Library in a short window so its ~38-track testdata list overflows
+/// the viewport and must scroll. Returns the ready runtime (live waker set,
+/// one frame drawn) so the scroll callback has run and the thumb is laid out.
+fn overflowing_library(height: f32) -> Runtime<State> {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Library;
+    let mut rt = Runtime::new(s, view, (1100.0, height), env);
+    // Live-bound thumb rects need a waker to land (same as the settings test).
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt
+}
+
+/// When the track list overflows, a scrollbar thumb lays out in the right
+/// gutter with real height.
+#[test]
+fn library_scroll_shows_a_scrollbar_thumb_when_content_overflows() {
+    let rt = overflowing_library(300.0);
+    let (thumb, _) = rt
+        .presented("library-scrollbar")
+        .expect("the library scrollbar thumb lays out over an overflowing list");
+    assert!(
+        thumb[3] > 0.0,
+        "the thumb has height when content overflows, got {thumb:?}"
+    );
+}
+
+/// The title-bar band sits at the top, `HEIGHT` tall, over the content only,
+/// to the right of the sidebar, reaching the window's right edge (where the
+/// Windows caption buttons live).
+#[test]
+fn titlebar_band_renders_over_the_content() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let s = populated_state();
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (bar, _) = rt
+        .presented("titlebar")
+        .expect("the title-bar band renders");
+    assert!(bar[1].abs() < 1.0, "band sits at the top, got y={}", bar[1]);
+    assert!(
+        (bar[3] - views::titlebar::HEIGHT).abs() < 1.0,
+        "band is HEIGHT tall, got h={}",
+        bar[3]
+    );
+    assert!(
+        bar[0] > 1.0,
+        "band starts right of the sidebar, got x={}",
+        bar[0]
+    );
+    assert!(
+        (bar[0] + bar[2] - 1100.0).abs() < 1.0,
+        "band reaches the window's right edge, got right={}",
+        bar[0] + bar[2]
+    );
+}
+
+/// The band's open content area keeps clear of the Windows caption buttons at
+/// the trailing edge, as reported through `Cx::chrome_insets`.
+#[test]
+fn titlebar_content_clears_the_trailing_controls() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let s = populated_state();
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    let mut insets = rune::ChromeInsets::default();
+    insets.trailing = 138.0; // Windows caption buttons
+    insets.height = views::titlebar::HEIGHT;
+    rt.set_chrome_insets(insets);
+    rt.frame(0.0);
+    let (content, _) = rt
+        .presented("titlebar-content")
+        .expect("the band content area renders");
+    assert!(
+        content[0] + content[2] <= 1100.0 - 138.0 + 0.5,
+        "content clears the trailing (Windows) controls, right={}",
+        content[0] + content[2]
+    );
+}
+
+/// On Windows (trailing inset > 0) the band draws its own `_ [] X` glyphs over
+/// the native caption buttons, hard against the window's right edge.
+#[test]
+fn windows_caption_glyphs_sit_at_the_right_edge() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(populated_state(), view, (1100.0, 720.0), env);
+    let mut insets = rune::ChromeInsets::default();
+    insets.trailing = 138.0; // three Windows caption buttons
+    insets.height = views::titlebar::HEIGHT;
+    rt.set_chrome_insets(insets);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let (close, _op) = rt
+        .presented("caption-close")
+        .expect("the close glyph renders over the native button");
+    assert!(
+        (close[0] + close[2] - 1100.0).abs() < 2.0,
+        "close glyph sits at the right edge, got right={}",
+        close[0] + close[2]
+    );
+}
+
+/// The custom caption glyphs are always visible (native Windows 11 behavior):
+/// where the app draws its own controls (trailing inset > 0), all three render
+/// at full opacity with no hover needed. (Hover-to-reveal was removed: the
+/// native caption buttons are a non-client region the app's hover group can't
+/// track, so a reveal blanks the button exactly as you reach for it.)
+#[test]
+fn windows_caption_glyphs_are_always_visible() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(populated_state(), view, (1100.0, 720.0), env);
+    let mut insets = rune::ChromeInsets::default();
+    insets.trailing = 138.0;
+    insets.height = views::titlebar::HEIGHT;
+    rt.set_chrome_insets(insets);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    for key in ["caption-min", "caption-max", "caption-close"] {
+        let (_el, op) = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("the {key} glyph renders"));
+        assert!(op > 0.9, "{key} is fully visible at rest, opacity {op}");
+    }
+}
+
+/// The custom caption glyphs render only where the app draws its own controls
+/// (trailing chrome inset > 0, i.e. Windows), not under a native frame.
+#[test]
+fn caption_glyphs_only_where_the_app_draws_controls() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // Custom controls (trailing inset set): glyphs present.
+    let mut rt = Runtime::new(populated_state(), view, (1100.0, 720.0), env);
+    let mut insets = rune::ChromeInsets::default();
+    insets.trailing = 138.0;
+    insets.height = views::titlebar::HEIGHT;
+    rt.set_chrome_insets(insets);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.presented("caption-close").is_some(),
+        "glyphs show where the app draws its own controls"
+    );
+
+    // No trailing inset. On macOS/Windows that means the native frame owns
+    // the controls, so the app draws none. On Linux it means the opposite:
+    // nothing owns them (Rune's custom titlebar places controls on
+    // macOS/Windows only), so the app must draw its own working buttons,
+    // see `titlebar::DRAWS_OWN_CAPTION_BUTTONS`.
+    let mut rt2 = Runtime::new(populated_state(), view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    if cfg!(target_os = "linux") {
+        assert!(
+            rt2.presented("caption-close").is_some(),
+            "Linux has no native controls, so the app draws its own"
+        );
+    } else {
+        assert!(
+            rt2.presented("caption-close").is_none(),
+            "no custom glyphs under a native frame"
+        );
+    }
+}
+
+/// The left sidebar runs to the very top of the window (no strip above it),
+/// and `"app-root"` still spans the window width that mobile detection reads.
+#[test]
+fn sidebar_runs_to_the_top() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let s = populated_state();
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (root, _) = rt.presented("app-root").expect("app-root renders");
+    let (sidebar, _) = rt.presented("sidebar").expect("the sidebar renders");
+    assert!(
+        (root[2] - 1100.0).abs() < 1.0,
+        "app-root is window-width, got {}",
+        root[2]
+    );
+    assert!(
+        sidebar[1].abs() < 1.0,
+        "sidebar runs to the top, got y={}",
+        sidebar[1]
+    );
+    assert!(
+        sidebar[0].abs() < 1.0,
+        "sidebar starts at the left edge, got x={}",
+        sidebar[0]
+    );
+}
+
+/// The scrollbar is invisible while the list sits at rest and fades in only
+/// while the pointer is over the list container, a clean resting list.
+#[test]
+fn library_scrollbar_is_hidden_at_rest_and_revealed_on_hover() {
+    let mut rt = overflowing_library(300.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_r, rest_op) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb element exists even at rest");
+    assert!(
+        rest_op < 0.05,
+        "the scrollbar is hidden at rest, opacity {rest_op}"
+    );
+
+    // Hover anywhere inside the track list.
+    let (x, y) = rt.find("tracks").expect("the track-list viewport");
+    rt.pointer_move(x, y);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_r2, hover_op) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb element exists while hovering");
+    assert!(
+        hover_op > 0.9,
+        "the scrollbar is revealed while hovering the list, opacity {hover_op}"
+    );
+}
+
+/// The thumb rides the scroll: jumping to the bottom drops it down the gutter.
+#[test]
+fn library_scrollbar_thumb_follows_scroll_to_the_bottom() {
+    let mut rt = overflowing_library(300.0);
+    let (top, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out at the top");
+    rt.update(|_, tx| tx.scroll_to_instant("tracks", 0.0, 100_000.0));
+    rt.frame(0.0);
+    let (bottom, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out after scrolling");
+    assert!(
+        bottom[1] > top[1] + 1.0,
+        "the thumb moved down as the list scrolled: top {top:?} bottom {bottom:?}"
+    );
+}
+
+/// Dragging the thumb itself down scrolls the list down, the thumb is a
+/// handle, not just an indicator, and it follows the drag down the gutter.
+#[test]
+fn dragging_the_library_scrollbar_thumb_scrolls_the_list() {
+    let mut rt = overflowing_library(300.0);
+    let (thumb0, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out at the top");
+    // Reveal it (hover) and let it fade in, then press on its centre, drag
+    // down, release.
+    let cx = thumb0[0] + thumb0[2] / 2.0;
+    let cy = thumb0[1] + thumb0[3] / 2.0;
+    rt.pointer_move(cx, cy);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx, cy + 80.0);
+    rt.frame(0.0);
+    rt.pointer_up(cx, cy + 80.0);
+    rt.frame(0.0);
+    let (thumb1, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out after the drag");
+    assert!(
+        thumb1[1] > thumb0[1] + 20.0,
+        "dragging the thumb down scrolled the list: thumb {} -> {}",
+        thumb0[1],
+        thumb1[1]
+    );
+}
+
+/// Dragging the thumb up from a scrolled position scrolls back toward the top.
+#[test]
+fn dragging_the_library_scrollbar_thumb_up_scrolls_back() {
+    let mut rt = overflowing_library(300.0);
+    rt.update(|_, tx| tx.scroll_to_instant("tracks", 0.0, 100_000.0));
+    rt.frame(0.0);
+    let (thumb0, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out near the bottom");
+    let cx = thumb0[0] + thumb0[2] / 2.0;
+    let cy = thumb0[1] + thumb0[3] / 2.0;
+    rt.pointer_move(cx, cy);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx, cy - 80.0);
+    rt.frame(0.0);
+    rt.pointer_up(cx, cy - 80.0);
+    rt.frame(0.0);
+    let (thumb1, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out after the drag");
+    assert!(
+        thumb1[1] < thumb0[1] - 20.0,
+        "dragging the thumb up scrolled back: thumb {} -> {}",
+        thumb0[1],
+        thumb1[1]
+    );
+}
+
+/// While a thumb drag is held, the scrollbar stays visible even if the pointer
+/// leaves the list (dragging off to the side must not fade it out mid-drag).
+#[test]
+fn library_scrollbar_stays_visible_while_dragging_off_the_list() {
+    let mut rt = overflowing_library(300.0);
+    let (thumb0, _) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb lays out");
+    let cx = thumb0[0] + thumb0[2] / 2.0;
+    let cy = thumb0[1] + thumb0[3] / 2.0;
+    rt.pointer_move(cx, cy); // hover reveals it
+    rt.pointer_down(cx, cy); // grab the thumb
+    // Keep holding, but drag the pointer off the list into the sidebar.
+    rt.pointer_move(50.0, cy);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_t, op) = rt
+        .presented("library-scrollbar")
+        .expect("the thumb while dragging off-list");
+    rt.pointer_up(50.0, cy);
+    assert!(
+        op > 0.9,
+        "the scrollbar stays visible while the drag continues off the list, opacity {op}"
+    );
+}
+
+/// Build the sidebar queue with a long context so its list overflows the
+/// panel and must scroll. Returns the ready runtime (waker set, one frame).
+fn overflowing_queue(height: f32) -> Runtime<State> {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    scene_queue(&mut s);
+    // Many context rows so the queue list overflows a short sidebar for sure.
+    s.context_ids = s.library.iter().map(|t| t.id).collect();
+    let mut rt = Runtime::new(s, view, (1100.0, height), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt
+}
+
+/// The queue thumb rides the scroll and stays within the viewport frame, the
+/// regression this whole change fixes (it used to be dragged off the top as a
+/// child of the scrolled content).
+#[test]
+fn queue_scrollbar_thumb_stays_in_the_viewport_while_scrolling() {
+    let mut rt = overflowing_queue(1200.0);
+    let (vp, _) = rt
+        .presented("queue-content")
+        .expect("the queue viewport renders");
+    // The queue anchors at the bottom (`stick_bottom`: the next track sits
+    // against now playing), so the thumb starts at the BOTTOM of its track.
+    let (start, _) = rt
+        .presented("queue-scrollbar")
+        .expect("the queue thumb lays out");
+    assert!(
+        start[3] > 0.0,
+        "precondition: the queue overflows, got {start:?}"
+    );
+    // Scroll to the top; the thumb must ride UP and stay inside the viewport.
+    rt.update(|_, tx| tx.scroll_to_instant("queue-content", 0.0, 0.0));
+    rt.frame(0.0);
+    let (scrolled, _) = rt
+        .presented("queue-scrollbar")
+        .expect("the queue thumb after scroll");
+    assert!(
+        scrolled[1] < start[1] - 1.0,
+        "the thumb moved up with the scroll: start {start:?} scrolled {scrolled:?}"
+    );
+    assert!(
+        scrolled[1] >= vp[1] - 1.0 && scrolled[1] + scrolled[3] <= vp[1] + vp[3] + 1.0,
+        "the thumb stays inside the viewport frame: thumb {scrolled:?} viewport {vp:?}"
+    );
+}
+
+/// The queue scrollbar is hidden at rest and revealed only while the pointer
+/// is over the queue list.
+#[test]
+fn queue_scrollbar_is_hidden_at_rest_and_revealed_on_hover() {
+    let mut rt = overflowing_queue(500.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_r, rest_op) = rt
+        .presented("queue-scrollbar")
+        .expect("the thumb exists at rest");
+    assert!(rest_op < 0.05, "hidden at rest, opacity {rest_op}");
+
+    let (x, y) = rt.find("queue-content").expect("the queue viewport");
+    rt.pointer_move(x, y);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_r2, hover_op) = rt
+        .presented("queue-scrollbar")
+        .expect("the thumb exists while hovering");
+    assert!(
+        hover_op > 0.9,
+        "revealed while hovering the queue, opacity {hover_op}"
+    );
+}
+
+/// Pressing the signal-path line opens the stage-by-stage panel: every stage
+/// row renders, every pipeline stage is present (Exclusive output and DSP/EQ
+/// now live, not "soon"), and the ReplayGain toggle flips the mode.
+#[test]
+fn signal_path_panel_opens_with_stages_and_rg_toggle() {
+    use soul_player_host::{SignalPath, SourceFormat};
+    // The RG toggle persists config, isolate it from the real settings dir.
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    scene_queue(&mut s);
+    s.signal_path = Some(SignalPath {
+        source: SourceFormat::Dsd { rate_hz: 2_822_400 },
+        codec: SourceCodec::Dsd,
+        decoded_rate: 44_100,
+        decoded_bits: 24,
+        channels: 2,
+        replay_gain_db: 0.0,
+        device_rate: 48_000,
+        resampling: true,
+        output_bits: 24,
+        exclusive: false,
+        loudness: Some(TrackLoudness {
+            integrated_lufs: -14.2,
+            lra: 9.5,
+            true_peak_dbtp: -0.8,
+            plr: 13.4,
+            dr: 12.0,
+        }),
+    });
+    s.replaygain_mode = ReplayGainMode::Off;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("signal-path-panel").is_none(),
+        "the panel is closed initially"
+    );
+
+    // Press the line → the panel opens (settle its enter transition).
+    click_key(&mut rt, "signal-path");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.signal_path_open,
+        "pressing the line opens the panel"
+    );
+    assert!(rt.find("signal-path-panel").is_some(), "the panel renders");
+    for k in [
+        "sp-row-source",
+        "sp-row-decode",
+        "sp-row-replaygain",
+        "sp-row-resample",
+        "sp-row-output",
+        "sp-row-exclusive", // live (bit-perfect) or dim "shared"
+        "sp-row-dsp",       // live: accent "Active" or dim "Bypassed"
+    ] {
+        assert!(rt.find(k).is_some(), "stage row {k} renders");
+    }
+
+    // The per-track loudness & dynamic-range readouts render (#110): integrated
+    // LUFS, LRA, true-peak, PLR, and the DR value.
+    for k in [
+        "signal-path-integrated",
+        "signal-path-lra",
+        "signal-path-truepeak",
+        "signal-path-plr",
+        "signal-path-dr",
+    ] {
+        assert!(rt.find(k).is_some(), "loudness row {k} renders");
+    }
+
+    // The ReplayGain toggle is the one real pipeline toggle: Off → Track.
+    click_key(&mut rt, "sp-rg-toggle");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.replaygain_mode,
+        ReplayGainMode::Track,
+        "the ReplayGain toggle turns it on"
+    );
+}
+
+/// The signal-path panel adds the live loudness meter rows (#110): momentary +
+/// short-term LUFS and the live peak, read from the host's `live_loudness()` tap.
+/// They render only while a track plays, and are absent when stopped.
+#[test]
+fn signal_path_panel_shows_live_meter_rows_while_playing() {
+    use soul_player_host::{SignalPath, SourceFormat};
+    let _config_guard = config::use_test_config_dir();
+    // Whether the live meter rows render in the open panel at a given `playing`.
+    let live_rows_present = |playing: bool| {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut s = populated_state();
+        scene_queue(&mut s);
+        s.playing = playing;
+        // loudness `None` isolates the LIVE rows from the static whole-track readouts.
+        s.signal_path = Some(SignalPath {
+            source: SourceFormat::Pcm { bits: 24 },
+            codec: SourceCodec::Flac,
+            decoded_rate: 44_100,
+            decoded_bits: 24,
+            channels: 2,
+            replay_gain_db: 0.0,
+            device_rate: 48_000,
+            resampling: true,
+            output_bits: 24,
+            exclusive: false,
+            loudness: None,
+        });
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        click_key(&mut rt, "signal-path");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("signal-path-panel").is_some(), "the panel renders");
+        [
+            "signal-path-live-heading",
+            "signal-path-momentary",
+            "signal-path-shortterm",
+            "signal-path-livepeak",
+        ]
+        .iter()
+        .all(|k| rt.find(k).is_some())
+    };
+    assert!(
+        live_rows_present(true),
+        "the live meter rows render while a track plays"
+    );
+    assert!(
+        !live_rows_present(false),
+        "the live meter rows are absent when not playing"
+    );
+}
+
+/// The language picker is the themed `views::dropdown`: pressing the trigger
+/// opens a floating panel (mounted at the root, escaping the settings scroll
+/// clip), the choices render, and picking one commits the locale + closes.
+#[test]
+fn language_dropdown_opens_renders_and_picks() {
+    // Picking commits a non-"en" locale (German) globally for part of this
+    // test, so hold the locale lock too (acquired BEFORE the config lock, the
+    // documented order), otherwise it races a sibling test asserting a
+    // localised string. Picking also writes config, hence the config lock.
+    let _locale = config::use_test_locale("en");
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Appearance;
+    apply_locale("en");
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Closed: the trigger renders, no panel.
+    assert!(
+        rt.find("lang-picker").is_some(),
+        "the language dropdown trigger renders"
+    );
+    assert!(
+        rt.find("lang-picker-menu").is_none(),
+        "the panel is closed initially"
+    );
+    // The language card is the last card; the theme preview grid above it is
+    // tall, so bring the picker into view before clicking it.
+    rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+    rt.frame(0.0);
+    // Open it, then settle the panel's enter transition (it fades/scales in
+    // from opacity 0, so it isn't hit-testable until the animation finishes).
+    click_key(&mut rt, "lang-picker");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown.as_deref(), Some("lang-picker"));
+    assert!(
+        rt.find("lang-picker-menu").is_some(),
+        "pressing the trigger opens the panel"
+    );
+    assert!(
+        rt.find("lang-picker-opt-de").is_some(),
+        "the panel lists the language choices"
+    );
+    // Pick German: commits the locale and closes.
+    click_key(&mut rt, "lang-picker-opt-de");
+    assert_eq!(rt.state.locale_pref, "de", "picking commits the locale");
+    assert_eq!(rt.state.open_dropdown, None, "picking closes the dropdown");
+}
+
+/// A dropdown is light-dismiss, NOT a scroll-locking modal: an outside scroll or
+/// Escape closes it (so a trigger deep in a scroll never locks the page).
+#[test]
+fn a_dropdown_light_dismisses_on_scroll_and_escape() {
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let open = |rt: &mut Runtime<State>| {
+        // The language card is the last card; the theme preview grid above it
+        // is tall, so bring the picker into view before clicking it.
+        rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 100_000.0));
+        rt.frame(0.0);
+        click_key(rt, "lang-picker");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.open_dropdown.as_deref(), Some("lang-picker"));
+        assert!(rt.find("lang-picker-menu").is_some(), "the panel opened");
+    };
+    // Scrolling anywhere closes it (the backdrop's on_wheel).
+    {
+        let mut s = settings_state(&[], &[]);
+        s.settings_tab = SettingsTab::Appearance;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        open(&mut rt);
+        rt.wheel_event(WheelEvent::new(0.0, -20.0).at(80.0, 400.0));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.open_dropdown, None,
+            "a scroll outside the panel closes the dropdown"
+        );
+    }
+    // Escape closes it (the app key handler, wired as the real app does).
+    {
+        let mut s = settings_state(&[], &[]);
+        s.settings_tab = SettingsTab::Appearance;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.on_key = Some(handle_key);
+        rt.frame(0.0);
+        open(&mut rt);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.open_dropdown, None, "Escape closes the dropdown");
+    }
+}
+
+/// The add-source control is a themed `views::dropdown` menu: the trigger
+/// renders on the Music Data tab and, when opened (the same press the language
+/// picker uses), offers two real, focusable choices, "Local folder…" and
+/// "Remote server…" (which opens the connect form, see
+/// `remote_add_source_opens_the_connect_form`).
+#[test]
+fn add_source_menu_offers_local_and_remote_options() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Closed: the trigger renders, no panel.
+    assert!(
+        rt.find("add-source").is_some(),
+        "the add-source menu trigger renders"
+    );
+    assert!(
+        rt.find("add-source-menu").is_none(),
+        "the menu is closed initially"
+    );
+    // Open it (same mechanism the language dropdown test uses), then settle the
+    // panel's enter transition.
+    click_key(&mut rt, "add-source");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown.as_deref(), Some("add-source"));
+    // Local folder: a real, focusable choice.
+    let local = el_info(&rt, "add-source-opt-local");
+    assert!(local.focusable, "the Local folder item is focusable");
+    // Remote server: also a real, focusable choice (it opens the connect form).
+    let remote = el_info(&rt, "add-source-opt-remote");
+    assert!(remote.focusable, "the Remote server item is focusable");
+}
+
+/// Activating "Remote server" in the add-source menu closes the menu and
+/// opens the connect form: a labelled, focusable `remote-url` field and a
+/// `remote-connect` button, each reachable by key with a non-empty
+/// accessible label and an interactive role. There is no username/password
+/// field, the password is entered in the system browser (OAuth), not the
+/// app, so `remote-user`/`remote-pass` must not render at all. The actual
+/// network connect (`PlayerHandle::add_remote_source`) is covered by the
+/// host's `remote_e2e` integration test, this only proves the UI is
+/// reachable, so it never touches the network.
+#[test]
+fn remote_add_source_opens_the_connect_form() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "add-source");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "add-source-opt-remote");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.state.remote_form_open, "the connect form is open");
+    assert!(
+        rt.state.open_dropdown.is_none(),
+        "opening the connect form closes the add-source menu"
+    );
+    for (key, role) in [("remote-url", "textbox"), ("remote-connect", "button")] {
+        let info = el_info(&rt, key);
+        assert!(info.focusable, "{key} is focusable");
+        assert!(
+            info.label.as_deref().is_some_and(|l| !l.is_empty()),
+            "{key} carries a non-empty label"
+        );
+        assert_eq!(info.role, role, "{key} has an interactive role");
+    }
+    // The username/password fields are gone: this is a browser-login form
+    // now, not a password form.
+    assert!(
+        rt.find("remote-user").is_none(),
+        "remote-user no longer renders (login happens in the browser)"
+    );
+    assert!(
+        rt.find("remote-pass").is_none(),
+        "remote-pass no longer renders (login happens in the browser)"
+    );
+}
+
+/// Investigation, pinned as a regression: the connect form's URL
+/// field (`remote-url`, a plain `rune::TextEdit`/`text_input`, see
+/// `settings::remote_field`) is a standard Rune text field, which
+/// natively handles typing, Backspace, and the platform's primary edit
+/// chords (`TextEdit::key`'s `Key::Command(_)` arm), Ctrl+A (⌘A on
+/// macOS) selects the whole field (`anchor = 0`, `focus = text.len()`),
+/// entirely inside the crate; the app wires none of it itself. This
+/// drives the REAL open-form flow (menu click → "Remote server") and the
+/// REAL key dispatch (`rt.key`, no app-level `on_key` needed, a focused
+/// field claims its own chords first) to prove end to end that the form,
+/// as actually wired (inside `.modal()` + `.focus_group()`), doesn't
+/// block any of this: typing inserts, Backspace edits, and Ctrl+A
+/// selects all.
+#[test]
+fn remote_connect_form_field_types_and_ctrl_a_selects_all() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "add-source");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "add-source-opt-remote");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.remote_url_buf.focused,
+        "opening the form focuses the URL field (TextEdit::focused)"
+    );
+
+    let press = |rt: &mut Runtime<State>, key: Key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    };
+    for ch in "http://x.test".chars() {
+        press(&mut rt, Key::Text(ch.to_string()));
+    }
+    assert_eq!(
+        rt.state.remote_url_buf.text, "http://x.test",
+        "typed characters reach the focused field"
+    );
+    press(&mut rt, Key::Backspace);
+    assert_eq!(
+        rt.state.remote_url_buf.text, "http://x.tes",
+        "Backspace edits it like any other field"
+    );
+
+    rt.key(cmd_chord('a'));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.remote_url_buf.anchor, 0,
+        "Ctrl+A/Cmd+A selects from the start"
+    );
+    assert_eq!(
+        rt.state.remote_url_buf.focus,
+        rt.state.remote_url_buf.text.len(),
+        "…to the end: the whole field is selected"
+    );
+
+    // And it actually replaces the selection, proving this is a real
+    // selection the field will act on (not just two numbers that happen
+    // to bracket the text): typing now overwrites everything selected.
+    press(&mut rt, Key::Text("y".into()));
+    assert_eq!(
+        rt.state.remote_url_buf.text, "y",
+        "typing over a Ctrl+A selection replaces the whole field"
+    );
+}
+
+/// First open of the Remote connect form must render as one fully formed
+/// card, not with its content trailing far behind the card's own fade-in.
+/// Before the fix, the card (`remote-form`) and everything it holds each
+/// played their OWN entrance fade on mount, nested independently, so the
+/// opacities multiplied with depth. A few real frames into the real
+/// `+ Add Source → Remote` click flow, the card's own border/fill was
+/// already ~28% visible while the Connect button, nested two levels
+/// deeper inside it (card → button row → button), was still under 8%,
+/// i.e. effectively invisible: the card read as rendering "cut", missing
+/// its content, on the very first open (then settled fine moments later,
+/// matching the user report). `instant_changes` on the scrim lands the
+/// whole held subtree at once, so the card and its fields/buttons now
+/// share a single fade instead of compounding. This checks a frame BEFORE
+/// the fade settles (no `settle_all`), the only window where the old
+/// desync, and thus the clip, was visible, and FAILS without the fix.
+#[test]
+fn remote_form_first_open_renders_fully_formed_before_it_settles() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "add-source");
+    rt.settle_all();
+    rt.frame(0.0);
+    // The real first-open click, then a few real-time frames into the
+    // mount fade, deliberately NOT settled, so this is the frame the
+    // user actually saw.
+    click_key(&mut rt, "add-source-opt-remote");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let card = el_info(&rt, "remote-form");
+    let url = el_info(&rt, "remote-url");
+    let connect = el_info(&rt, "remote-connect");
+    assert!(
+        card.opacity > 0.05,
+        "the card should already be visibly fading in by now (opacity={:.3})",
+        card.opacity
+    );
+    assert!(
+        (connect.opacity - card.opacity).abs() < 0.05,
+        "the Connect button should fade in together with the card, not trail \
+             far behind it (card={:.3} connect={:.3})",
+        card.opacity,
+        connect.opacity
+    );
+    assert!(
+        (url.opacity - card.opacity).abs() < 0.05,
+        "the url field should fade in together with the card (card={:.3} url={:.3})",
+        card.opacity,
+        url.opacity
+    );
+
+    // Geometric half of "first open clips": present, real-sized, and not
+    // clipped by an ancestor's visible rect (the same signature
+    // `horizontal_overflows` checks for elsewhere in this module).
+    for key in ["remote-url", "remote-connect"] {
+        let e = el_info(&rt, key);
+        let [x, y, w, h] = e.rect;
+        assert!(w > 0.0 && h > 0.0, "{key} has a real size");
+        let [vx, vy, vw, vh] = e.visible;
+        assert!(
+            (vx - x).abs() < 1.0 && (vw - w).abs() < 1.0,
+            "{key} clipped horizontally: rect={:?} visible={:?}",
+            e.rect,
+            e.visible
+        );
+        assert!(
+            (vy - y).abs() < 1.0 && (vh - h).abs() < 1.0,
+            "{key} clipped vertically: rect={:?} visible={:?}",
+            e.rect,
+            e.visible
+        );
+    }
+}
+
+/// While a connect attempt is in flight (`State::remote_connecting`), the
+/// Connect button goes inert (nothing to press until the browser
+/// round-trip returns) and a "waiting for your browser" status line
+/// renders in the form, in place of where an error would show.
+#[test]
+fn remote_connect_form_shows_a_waiting_state_while_connecting() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.remote_form_open = true;
+    s.remote_connecting = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let connect = el_info(&rt, "remote-connect");
+    assert!(
+        !connect.focusable,
+        "the Connect button is inert while a connect attempt is in flight"
+    );
+    assert!(
+        rt.find("remote-connecting-status").is_some(),
+        "a waiting-for-browser status line renders while connecting"
+    );
+}
+
+/// Drain `config`'s persisted remote urls to empty: `save_remote` appends
+/// and never overwrites, so, unlike most other settings, which fully
+/// replace their field on save, a sibling test sharing this process-wide
+/// config file could otherwise leave a stray url behind that breaks an
+/// exact-equality (or "nothing persisted") assertion below.
+fn drain_remotes() {
+    for url in config::load_remotes() {
+        config::remove_remote(&url);
+    }
+}
+
+/// Inc 5 persistence: a successful connect (`apply_remote_connect`'s `Ok`
+/// branch) persists the server url via `config::save_remote`, so it
+/// reconnects on the next launch, and closes the form.
+#[test]
+fn apply_remote_connect_success_persists_the_url() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    let mut s = State::new(PlayerHandle::offline());
+    s.remote_form_open = true;
+
+    apply_remote_connect(&mut s, "http://example.test", Ok(()));
+
+    assert_eq!(
+        config::load_remotes(),
+        vec!["http://example.test".to_string()],
+        "a successful connect should persist the server url"
+    );
+    assert!(!s.remote_form_open, "a successful connect closes the form");
+}
+
+/// The failure counterpart: nothing is persisted, and the form stays open
+/// with the error message so the user can fix a typo and retry.
+#[test]
+fn apply_remote_connect_failure_does_not_persist_the_url() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    let mut s = State::new(PlayerHandle::offline());
+    s.remote_form_open = true;
+
+    apply_remote_connect(
+        &mut s,
+        "http://example.test",
+        Err(anyhow::anyhow!("connection refused")),
+    );
+
+    assert!(
+        config::load_remotes().is_empty(),
+        "a failed connect must not persist anything"
+    );
+    assert!(s.remote_form_open, "the form stays open on failure");
+    assert_eq!(s.remote_error, Some("connection refused".to_string()));
+}
+
+/// Inc 5 startup reconnect: with no persisted remotes, `reconnect_remotes_on_startup`
+/// is a no-op (early return) rather than touching the keychain or the network.
+#[test]
+fn reconnect_remotes_on_startup_with_nothing_persisted_is_a_noop() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    let mut s = State::new(PlayerHandle::offline());
+    let sources_before = s.sources.clone();
+
+    reconnect_remotes_on_startup(&mut s);
+
+    assert_eq!(
+        s.sources, sources_before,
+        "nothing persisted means nothing to reconnect, so state is untouched"
+    );
+}
+
+/// A persisted remote with no stored keychain credential (the common case
+/// in a fresh test config dir) fails to reconnect, gracefully: no panic,
+/// and the headless (no `app_handle`) path still refreshes `sources`/
+/// `library` from the host's (unchanged) state afterward, same as a real
+/// offline-remote launch would.
+#[test]
+fn reconnect_remotes_on_startup_with_an_unreachable_remote_does_not_crash() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    config::save_remote("http://unreachable-remote.invalid");
+    let mut s = State::new(PlayerHandle::offline());
+
+    reconnect_remotes_on_startup(&mut s);
+
+    assert!(
+            s.sources
+                .iter()
+                .all(|src| !matches!(&src.kind, SourceKind::Remote { url } if url == "http://unreachable-remote.invalid")),
+            "a remote that never reconnected (no stored credential) is not added to Inner::remotes"
+        );
+}
+
+/// A failed startup scan must RELEASE the open gate. The startup scan is the only
+/// thing that clears `startup_scan_pending`; if it errored and was silently dropped,
+/// the gate stayed true forever and every OS "Open With" file queued to `pending_open`
+/// and never played. The failure handler releases the gate so opens resume.
+#[test]
+fn a_failed_startup_scan_releases_the_open_gate() {
+    let _config_guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.startup_scan_pending = true;
+
+    startup_scan_failed(&mut s, anyhow::anyhow!("scan boom"));
+
+    assert!(
+        !s.startup_scan_pending,
+        "a failed startup scan releases the gate so OS file-opens are not wedged forever"
+    );
+    assert!(
+        s.pending_open.is_empty(),
+        "nothing was queued, so there is nothing left pending"
+    );
+}
+
+/// `scan_in_background` routes a failed op to its error handler instead of silently
+/// dropping it (the old `if let Ok(up)` swallowed every Err). With no `app_handle`
+/// the op runs synchronously, so the handler runs inline.
+#[test]
+fn scan_in_background_routes_a_failed_op_to_the_error_handler() {
+    let _config_guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.startup_scan_pending = true;
+
+    scan_in_background(
+        &mut s,
+        |_h| Err(anyhow::anyhow!("boom")),
+        apply_startup_scan,
+        startup_scan_failed,
+    );
+
+    assert!(
+        !s.startup_scan_pending,
+        "the error handler ran (released the gate) rather than the Err being dropped"
+    );
+}
+
+/// The Managed Library card renders on the Music Data tab with its destination
+/// Browse button, template picker, example line, Multi-disc albums picker, and
+/// Copy/Move strategy buttons.
+#[test]
+fn managed_library_card_renders() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    for k in [
+        "managed-dest-browse",
+        "managed-template",
+        "managed-copy",
+        "managed-move",
+        "managed-example",
+        "managed-multidisc",
+    ] {
+        assert!(rt.find(k).is_some(), "the Managed Library card shows {k}");
+    }
+}
+
+/// The Layout caption reads "Layout", and the example shows a single-disc path
+/// plus a multi-disc one that follows the Multi-disc albums choice (none for
+/// `flat`, which has no album folder).
+#[test]
+fn managed_example_follows_the_multi_disc_choice() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let render = |template: &str| {
+        let mut s = settings_state(&[], &[]);
+        s.settings_tab = SettingsTab::MusicData;
+        s.managed_template = template.to_string();
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        rt
+    };
+    let text = |rt: &Runtime<State>, k: &str| el_info(rt, k).text;
+    let rt = render("artist-album");
+    assert_eq!(
+        text(&rt, "managed-layout-caption").as_deref(),
+        Some("Layout")
+    );
+    assert_eq!(
+        text(&rt, "managed-example-path").as_deref(),
+        Some("Daft Punk/Discovery/01 - One More Time.flac")
+    );
+    assert_eq!(
+        text(&rt, "managed-example-multidisc").as_deref(),
+        Some("Daft Punk/Discovery/1-01 - One More Time.flac")
+    );
+    let rt = render("artist-year-album+disc-folders");
+    assert_eq!(
+        text(&rt, "managed-example-multidisc").as_deref(),
+        Some("Daft Punk/2001 - Discovery/Disc 1/01 - One More Time.flac")
+    );
+    let rt = render("flat");
+    assert!(rt.find("managed-example-multidisc").is_none());
+    assert_eq!(
+        text(&rt, "managed-example-path").as_deref(),
+        Some("Daft Punk - One More Time.flac")
+    );
+}
+
+/// Picking a template preset from the dropdown commits its id to state and
+/// persists it to config.
+#[test]
+fn selecting_a_template_preset_persists() {
+    // Picking flows through `set_managed_template`, which writes config (to
+    // this test thread's own config dir, never the user's real settings).
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Open the template dropdown, then settle its enter transition (it fades in
+    // from opacity 0, so the option isn't hit-testable until it finishes).
+    click_key(&mut rt, "managed-template");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown.as_deref(), Some("managed-template"));
+    // Pick the genre/artist/album preset.
+    click_key(&mut rt, "managed-template-opt-genre-artist-album");
+    assert_eq!(
+        rt.state.managed_template, "genre-artist-album",
+        "picking commits the preset id to state"
+    );
+    assert_eq!(rt.state.open_dropdown, None, "picking closes the dropdown");
+    assert_eq!(
+        config::load_managed_library().1,
+        "genre-artist-album",
+        "and persists the preset id to config"
+    );
+}
+
+/// Layout lists only the base presets; the Multi-disc picker composes the
+/// stored template id, which round-trips through config; `flat` hides it.
+#[test]
+fn multi_disc_choice_composes_and_persists_the_template() {
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-template");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("managed-template-opt-artist-album").is_some());
+    assert!(
+        rt.find("managed-template-opt-artist-album+disc-folders")
+            .is_none(),
+        "disc-folder variants are not layouts"
+    );
+    click_key(&mut rt, "managed-template-opt-genre-artist-album");
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-multidisc");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-multidisc-opt-disc-folders");
+    assert_eq!(rt.state.managed_template, "genre-artist-album+disc-folders");
+    assert_eq!(
+        config::load_managed_library().1,
+        "genre-artist-album+disc-folders"
+    );
+    // Switching layout keeps the disc choice.
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-template");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-template-opt-artist-album");
+    assert_eq!(rt.state.managed_template, "artist-album+disc-folders");
+    assert_eq!(
+        config::load_managed_library().1,
+        "artist-album+disc-folders"
+    );
+    // flat has no album folder: no multi-disc picker, plain id.
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-template");
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-template-opt-flat");
+    assert_eq!(rt.state.managed_template, "flat");
+    rt.frame(0.0);
+    assert!(rt.find("managed-multidisc").is_none());
+}
+
+/// Old config values load unchanged; impossible ones are migrated on load.
+#[test]
+fn stored_managed_template_is_migrated_on_load() {
+    let _config_guard = config::use_test_config_dir();
+    for (stored, loaded) in [
+        ("artist-year-album", "artist-year-album"),
+        ("artist-album+disc-folders", "artist-album+disc-folders"),
+        ("flat+disc-folders", "flat"),
+        ("removed-preset", "artist-album"),
+    ] {
+        config::save_managed_library(None, stored, "copy");
+        assert_eq!(
+            State::new(PlayerHandle::offline()).managed_template,
+            loaded,
+            "{stored}"
+        );
+    }
+}
+
+/// Toggling the strategy to Move commits it to state and persists `"move"`.
+#[test]
+fn toggling_strategy_persists() {
+    // The toggle writes config (to this test thread's own config dir, never
+    // the user's real settings).
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // Tall enough that the Copy/Move row (below the Multi-disc albums picker)
+    // is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "managed-move");
+    assert_eq!(
+        rt.state.managed_strategy,
+        Strategy::Move,
+        "clicking Move selects the move strategy"
+    );
+    assert_eq!(
+        config::load_managed_library().2,
+        "move",
+        "and persists the strategy to config"
+    );
+}
+
+// ── Managed-library organize flow (Task 1: phases, modal, menu entry) ─────
+
+/// Open the add-source menu on the Music Data tab and settle its enter
+/// transition, so its rows (including "Add music…") are mounted + hit-testable.
+fn open_add_source(dest: Option<PathBuf>) -> Runtime<State> {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.managed_dest = dest;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "add-source");
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
+/// A tiny plan literal (no filesystem) for exercising the modal phases.
+fn sample_plan() -> organize::OrganizePlan {
+    organize::OrganizePlan {
+        dest_root: testdata_dir(),
+        entries: vec![
+            organize::PlanEntry::new(
+                PathBuf::from("a.flac"),
+                testdata_dir().join("A/a.flac"),
+                organize::Action::Copy,
+                organize::EntryKind::Audio,
+            ),
+            organize::PlanEntry::new(
+                PathBuf::from("b.flac"),
+                testdata_dir().join("B/b.flac"),
+                organize::Action::SkipDuplicate,
+                organize::EntryKind::Audio,
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+/// Build a frame with the organize modal in a given phase, settled so its
+/// controls are present + hit-testable.
+fn organize_frame(phase: OrganizePhase) -> Runtime<State> {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.organize = Some(phase);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
+/// [`organize_frame`] in `locale` (the caller holds `config::use_test_locale`).
+fn organize_frame_in(phase: OrganizePhase, locale: &str) -> Runtime<State> {
+    apply_locale(locale);
+    organize_frame(phase)
+}
+
+/// Without a managed destination, the "Add music…" entry is present but a
+/// disabled hint, not focusable, so the organize flow can't start.
+#[test]
+fn add_music_item_hint_when_no_destination() {
+    let rt = open_add_source(None);
+    assert!(
+        rt.find("add-source-opt-organize").is_some(),
+        "the Add music… entry renders in the menu"
+    );
+    assert!(
+        !el_info(&rt, "add-source-opt-organize").focusable,
+        "without a destination it is a disabled hint (not focusable)"
+    );
+}
+
+/// With a managed destination set, the "Add music…" entry becomes a focusable
+/// option that can start the organize flow.
+#[test]
+fn add_music_item_enabled_with_destination() {
+    let rt = open_add_source(Some(testdata_dir()));
+    assert!(
+        el_info(&rt, "add-source-opt-organize").focusable,
+        "a configured destination makes Add music… focusable"
+    );
+}
+
+/// The organize modal renders the right keyed controls for each phase.
+#[test]
+fn organize_overlay_renders_each_phase() {
+    let _locale = config::use_test_locale("en");
+    // Confirm: title/summary + the Confirm and Cancel buttons.
+    let rt = organize_frame(OrganizePhase::confirm(sample_plan(), "artist-album"));
+    for k in ["organize-confirm", "organize-confirm-go", "organize-cancel"] {
+        assert!(rt.find(k).is_some(), "Confirm phase renders {k}");
+    }
+
+    // Applying: the progress line.
+    let rt = organize_frame(OrganizePhase::Applying {
+        done: 3,
+        total: 10,
+        current: "a.flac".to_string(),
+    });
+    assert!(
+        rt.find("organize-progress").is_some(),
+        "Applying phase renders the progress line"
+    );
+
+    // Done: the summary + Close button.
+    let rt = organize_frame(OrganizePhase::done(organize::Summary {
+        copied: 2,
+        skipped: 1,
+        ..Default::default()
+    }));
+    for k in ["organize-done", "organize-close"] {
+        assert!(rt.find(k).is_some(), "Done phase renders {k}");
+    }
+    apply_locale("en");
+}
+
+/// Confirm shows the audio + side-file counts, the folder-inferred disc
+/// warning, and the albums whose side files stay behind (with the reason, a
+/// few file names and an "and N more" tail); Done reports pruned folders.
+#[test]
+fn organize_modal_shows_side_files_left_albums_and_pruned_folders() {
+    let _locale = config::use_test_locale("en");
+    let mut plan = sample_plan();
+    plan.entries.push(organize::PlanEntry::new(
+        PathBuf::from("A/a.log"),
+        testdata_dir().join("A/a.log"),
+        organize::Action::Copy,
+        organize::EntryKind::SideFile,
+    ));
+    plan.folder_inferred_discs = vec![PathBuf::from("S/Box"), PathBuf::from("S/Set")];
+    let rt = organize_frame(OrganizePhase::confirm(plan, "artist-album"));
+    assert_eq!(
+        el_info(&rt, "organize-confirm-files").text.as_deref(),
+        Some("2 audio files + 1 side file")
+    );
+    assert_eq!(
+        el_info(&rt, "organize-disc-warning").text.as_deref(),
+        Some(
+            "2 albums take their disc numbers only from folder names; the one-folder \
+                 layout will lose them. Choose Disc sub-folders."
+        )
+    );
+    assert!(rt.find("organize-left").is_none(), "nothing left: no list");
+
+    let left = |i: usize, reason| organize_job::LeftAlbum {
+        folder: format!("Album {i}"),
+        reason,
+        files: i + 1,
+        names: vec!["a.log".into(), "cover.jpg".into()],
+    };
+    let mut summary = organize_job::summarize(&sample_plan(), "artist-album");
+    summary.left = vec![
+        left(0, organize::SideFilesLeft::SharedAlbumRoot),
+        left(1, organize::SideFilesLeft::NoAlbumFolder),
+        left(2, organize::SideFilesLeft::AtSourceRoot),
+        left(3, organize::SideFilesLeft::NoSourceRoot),
+        left(4, organize::SideFilesLeft::AudioConflict),
+        left(5, organize::SideFilesLeft::SharedAlbumRoot),
+        left(6, organize::SideFilesLeft::SharedAlbumRoot),
+    ];
+    let rt = organize_frame(OrganizePhase::Confirm {
+        plan: sample_plan(),
+        summary,
+    });
+    assert!(rt.find("organize-disc-warning").is_none(), "no warning");
+    let row = |k: &str| el_info(&rt, k).text;
+    assert_eq!(
+        row("organize-left-0").as_deref(),
+        Some("Album 0: 1 file (folder shared with another album)")
+    );
+    assert_eq!(
+        row("organize-left-0-names").as_deref(),
+        Some("a.log, cover.jpg")
+    );
+    assert_eq!(
+        row("organize-left-1").as_deref(),
+        Some("Album 1: 2 files (the layout has no album folder)")
+    );
+    assert_eq!(
+        row("organize-left-2").as_deref(),
+        Some("Album 2: 3 files (loose in the chosen folder)")
+    );
+    assert_eq!(
+        row("organize-left-3").as_deref(),
+        Some("Album 3: 4 files (outside the chosen folder)")
+    );
+    assert_eq!(
+        row("organize-left-4").as_deref(),
+        Some("Album 4: 5 files (its audio conflicts with files already there)")
+    );
+    assert!(
+        rt.find("organize-left-5").is_none(),
+        "only the first 5 rows"
+    );
+    assert_eq!(row("organize-left-more").as_deref(), Some("and 2 more"));
+
+    let rt = organize_frame(OrganizePhase::done(organize::Summary {
+        moved: 3,
+        pruned_dirs: 2,
+        ..Default::default()
+    }));
+    assert_eq!(
+        el_info(&rt, "organize-pruned").text.as_deref(),
+        Some("2 emptied folders removed")
+    );
+    let rt = organize_frame(OrganizePhase::done(organize::Summary::default()));
+    assert!(
+        rt.find("organize-pruned").is_none(),
+        "nothing pruned: no line"
+    );
+}
+
+/// Albums left in place for a partial selection or split album folders read
+/// their own reason, not the generic "kept in place" fallback.
+#[test]
+fn organize_left_reasons_for_partial_selection_and_split_folders_are_dedicated() {
+    let _locale = config::use_test_locale("en");
+    let left = |i: usize, reason| organize_job::LeftAlbum {
+        folder: format!("Album {i}"),
+        reason,
+        files: 2,
+        names: vec![],
+    };
+    let mut summary = organize_job::summarize(&sample_plan(), "artist-album");
+    summary.left = vec![
+        left(0, organize::SideFilesLeft::PartialSelection),
+        left(1, organize::SideFilesLeft::SplitAlbumFolders),
+    ];
+    let rt = organize_frame(OrganizePhase::Confirm {
+        plan: sample_plan(),
+        summary,
+    });
+    let row = |k: &str| el_info(&rt, k).text;
+    assert_eq!(
+        row("organize-left-0").as_deref(),
+        Some(
+            "Album 0: 2 files (only some of this album's files were picked, so its side files stay)"
+        )
+    );
+    assert_eq!(
+        row("organize-left-1").as_deref(),
+        Some(
+            "Album 1: 2 files (its tracks go to more than one album folder, so its side files stay)"
+        )
+    );
+}
+
+/// The Confirm modal says how many cue sheets will move unchanged, and shows
+/// nothing when every cue was rewritten (or there is none).
+#[test]
+fn organize_confirm_notes_cues_that_move_unchanged() {
+    let _locale = config::use_test_locale("en");
+    let mut plan = sample_plan();
+    let rt = organize_frame(OrganizePhase::confirm(plan.clone(), "artist-album"));
+    assert!(
+        rt.find("organize-cues-unchanged").is_none(),
+        "none: no line"
+    );
+    plan.cues_not_rewritten = vec![(
+        PathBuf::from("A/a.cue"),
+        organize::CueNotRewritten::UnsupportedEncoding,
+    )];
+    let rt = organize_frame(OrganizePhase::confirm(plan.clone(), "artist-album"));
+    assert_eq!(
+        el_info(&rt, "organize-cues-unchanged").text.as_deref(),
+        Some("1 cue sheet will move unchanged (its FILE lines don't match the moved tracks)")
+    );
+    plan.cues_not_rewritten.push((
+        PathBuf::from("B/b.cue"),
+        organize::CueNotRewritten::Unreadable,
+    ));
+    let rt = organize_frame(OrganizePhase::confirm(plan, "artist-album"));
+    assert_eq!(
+        el_info(&rt, "organize-cues-unchanged").text.as_deref(),
+        Some("2 cue sheets will move unchanged (their FILE lines don't match the moved tracks)")
+    );
+}
+
+/// A layout without Disc sub-folders (`flat`) still loses folder-inferred disc
+/// numbers, so the warning there suggests tagging or an album layout instead.
+#[test]
+fn organize_disc_warning_for_a_layout_without_disc_folders() {
+    let _locale = config::use_test_locale("en");
+    let mut plan = sample_plan();
+    plan.folder_inferred_discs = vec![PathBuf::from("S/Box")];
+    let rt = organize_frame(OrganizePhase::confirm(plan, "flat"));
+    assert_eq!(
+        el_info(&rt, "organize-disc-warning").text.as_deref(),
+        Some(
+            "1 album takes its disc numbers only from folder names, which this \
+                 layout will lose. Tag the discs, or pick an album layout with Disc \
+                 sub-folders."
+        )
+    );
+}
+
+/// Done lists the first few failed files (name + error) and counts the rest.
+#[test]
+fn organize_done_lists_the_first_failures() {
+    let _locale = config::use_test_locale("en");
+    let failed = (0..7)
+        .map(|i| (PathBuf::from(format!("in/{i}.flac")), format!("denied {i}")))
+        .collect();
+    let rt = organize_frame(OrganizePhase::done(organize::Summary {
+        copied: 1,
+        failed,
+        ..Default::default()
+    }));
+    let row = |k: &str| el_info(&rt, k).text;
+    assert_eq!(
+        row("organize-failed-title").as_deref(),
+        Some("Not organized")
+    );
+    assert_eq!(
+        row("organize-failed-0").as_deref(),
+        Some("0.flac: denied 0")
+    );
+    assert_eq!(
+        row("organize-failed-4").as_deref(),
+        Some("4.flac: denied 4")
+    );
+    assert!(rt.find("organize-failed-5").is_none(), "only the first 5");
+    assert_eq!(row("organize-failed-more").as_deref(), Some("and 2 more"));
+    let rt = organize_frame(OrganizePhase::done(organize::Summary::default()));
+    assert!(rt.find("organize-failed").is_none(), "no failures: no list");
+}
+
+/// Counted organize strings agree with their count: singular in English,
+/// one/few/other in Czech.
+#[test]
+fn organize_counts_use_the_locales_plural_forms() {
+    let _locale = config::use_test_locale("en");
+    let mut summary = organize_job::summarize(&sample_plan(), "artist-album");
+    summary.audio = 1;
+    summary.side = 1;
+    summary.folder_inferred = 1;
+    summary.disc_folders_available = true;
+    summary.left = vec![organize_job::LeftAlbum {
+        folder: "Album 0".into(),
+        reason: organize::SideFilesLeft::SharedAlbumRoot,
+        files: 1,
+        names: vec![],
+    }];
+    let rt = organize_frame(OrganizePhase::Confirm {
+        plan: sample_plan(),
+        summary,
+    });
+    let text = |rt: &Runtime<State>, k: &str| el_info(rt, k).text;
+    assert_eq!(
+        text(&rt, "organize-confirm-files").as_deref(),
+        Some("1 audio file + 1 side file")
+    );
+    assert_eq!(
+        text(&rt, "organize-left-0").as_deref(),
+        Some("Album 0: 1 file (folder shared with another album)")
+    );
+    assert_eq!(
+        text(&rt, "organize-disc-warning").as_deref(),
+        Some(
+            "1 album takes its disc numbers only from folder names; the one-folder \
+                 layout will lose them. Choose Disc sub-folders."
+        )
+    );
+    let failed = (0..6)
+        .map(|i| (PathBuf::from(format!("{i}.flac")), "x".to_string()))
+        .collect();
+    let rt = organize_frame(OrganizePhase::done(organize::Summary {
+        copied: 1,
+        pruned_dirs: 1,
+        failed,
+        ..Default::default()
+    }));
+    assert_eq!(
+        text(&rt, "organize-pruned").as_deref(),
+        Some("1 emptied folder removed")
+    );
+    assert_eq!(
+        text(&rt, "organize-failed-more").as_deref(),
+        Some("and 1 more")
+    );
+    assert_eq!(
+        text(&rt, "organize-done").as_deref(),
+        Some("1 copied, 0 moved, 0 skipped, 6 failed")
+    );
+
+    summary_counts_read_as_plurals(&text);
+    for (n, want) in [
+        (1, "Odstraněna 1 prázdná složka"),
+        (3, "Odstraněny 3 prázdné složky"),
+        (5, "Odstraněno 5 prázdných složek"),
+    ] {
+        let rt = organize_frame_in(
+            OrganizePhase::done(organize::Summary {
+                pruned_dirs: n,
+                ..Default::default()
+            }),
+            "cs",
+        );
+        assert_eq!(
+            text(&rt, "organize-pruned").as_deref(),
+            Some(want),
+            "cs {n}"
+        );
+    }
+    apply_locale("en");
+}
+
+/// The Confirm modal's action tally uses each locale's plural forms
+/// ("1 duplicate", not "1 duplicates"). The caller holds the locale lock.
+fn summary_counts_read_as_plurals(text: &dyn Fn(&Runtime<State>, &str) -> Option<String>) {
+    for (dup, conflict, want) in [
+        (1, 1, "0 to copy, 0 to move, 1 duplicate, 1 conflict"),
+        (2, 3, "0 to copy, 0 to move, 2 duplicates, 3 conflicts"),
+    ] {
+        let mut summary = organize_job::summarize(&sample_plan(), "artist-album");
+        (summary.copy, summary.moved, summary.dup, summary.conflict) = (0, 0, dup, conflict);
+        let rt = organize_frame(OrganizePhase::Confirm {
+            plan: sample_plan(),
+            summary,
+        });
+        assert_eq!(text(&rt, "organize-confirm-actions").as_deref(), Some(want));
+    }
+}
+
+/// Confirming the plan advances the flow from Confirm to Applying (pressing
+/// the Confirm button drives `organize_confirm`).
+#[test]
+fn confirm_advances_to_applying() {
+    let _locale = config::use_test_locale("en");
+    let mut rt = organize_frame(OrganizePhase::confirm(sample_plan(), "artist-album"));
+    click_key(&mut rt, "organize-confirm-go");
+    assert!(
+        matches!(rt.state.organize, Some(OrganizePhase::Applying { .. })),
+        "Confirm → Applying on confirm"
+    );
+    apply_locale("en");
+}
+
+/// Closing a finished run dismisses the modal (clears `State::organize`).
+#[test]
+fn dismiss_clears() {
+    let _locale = config::use_test_locale("en");
+    let mut rt = organize_frame(OrganizePhase::done(organize::Summary::default()));
+    click_key(&mut rt, "organize-close");
+    assert!(
+        rt.state.organize.is_none(),
+        "Close dismisses the organize modal"
+    );
+    apply_locale("en");
+}
+
+/// Architecture: `views::dropdown` is the ONE way to build a dropdown. No view
+/// may fall back to rune's native picker (`PopupMenu::picker`), which draws an
+/// OS-styled menu that clashes with the app's look. Native `popup_menu`
+/// CONTEXT menus (library/queue right-click) are a different control and stay
+/// allowed, this bans only the picker/select constructor. New pickers go
+/// through `dropdown::trigger` + `dropdown::panel`.
+#[test]
+fn dropdowns_only_use_the_shared_component() {
+    let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(&path).expect("read view source");
+        for (i, line) in src.lines().enumerate() {
+            // Only code, not doc/comments that may name the banned API.
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("PopupMenu::picker") || code.contains(".picker(") {
+                offenders.push(format!("{name}:{} {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "dropdowns must use views::dropdown, not rune's native PopupMenu::picker:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Architecture: `views::track_row` is the ONE track-row component. Every track list
+/// (Tracks, Genre, Album, Artist, Playlist) builds its rows + header with it, so they
+/// look and behave identically and the Spotify-style ⋯ menu lives in one place. This
+/// scans every other view for drift: a second row/header BUILDER function, the retired
+/// `detail_track_row`/`detail_track_header`, or a hand-built `album-track-` row key (the
+/// shared row owns its own keys). Callers that want position-stable keys (the playlist's
+/// duplicate-track entries) re-`.key(..)` the shared row's output instead.
+#[test]
+fn track_rows_only_use_the_shared_component() {
+    let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // The shared component itself is the ONE place these live.
+        if name == "track_row.rs" {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read view source");
+        for (i, line) in src.lines().enumerate() {
+            // Only code, not doc/comments that may legitimately name the retired API.
+            let code = line.split("//").next().unwrap_or("");
+            let mut flag =
+                |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+            // A second row/header BUILDER function (the shared ones live in track_row.rs).
+            // Match the DEFINITION name after `fn `, not a `track_row(..)`/
+            // `track_header_row(..)` call (which has no `fn ` before it).
+            if let Some(rest) = code.split("fn ").nth(1) {
+                let fn_name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if fn_name.contains("track_row") || fn_name.contains("track_header") {
+                    flag("defines a bespoke track-row builder; reuse views::track_row");
+                }
+            }
+            // The retired row's dead names must never reappear.
+            if code.contains("detail_track_row") || code.contains("detail_track_header") {
+                flag("names the retired detail_track_row/header; reuse views::track_row");
+            }
+            // The old hand-built album-detail row key; the shared row owns its keys now.
+            if code.contains("album-track-") {
+                flag("hand-keys an album-track- row; reuse views::track_row");
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "every track list must build rows with views::track_row (one shared component):\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Architecture: the view layer must express spacing, corner radius, and type
+/// through the `ui::{space, radius, type_}` design tokens, never bare pixel or
+/// `TextStyle` literals, so the 4pt grid and the type scale stay consistent app
+/// wide (and a density mode could rescale them from one place). This scans every
+/// view for `.gap/.padding/.px../.radius(<number>)` and `.font(<not type_>)`. A
+/// spacing/radius argument that *references* a token is allowed, so a deliberate
+/// composed value like `.pl(space::SM + ICON + space::SM)` (aligning under an
+/// icon) still passes, it is token-anchored, not a magic number.
+#[test]
+fn views_use_design_tokens_for_spacing_radius_and_type() {
+    let views_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/views");
+    const SPACING: &[&str] = &["gap", "padding", "px", "py", "pt", "pb", "pl", "pr"];
+    // The argument text of the first `.method(` on `code` at/after `from`, read
+    // up to the first `)` (these builder calls take a single simple argument).
+    fn first_arg<'a>(code: &'a str, needle: &str) -> Option<&'a str> {
+        let at = code.find(needle)? + needle.len();
+        Some(code[at..].split(')').next().unwrap_or("").trim())
+    }
+    fn starts_with_digit(arg: &str) -> bool {
+        arg.chars().next().is_some_and(|c| c.is_ascii_digit())
+    }
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&views_dir).expect("read views dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(&path).expect("read view source");
+        for (i, line) in src.lines().enumerate() {
+            // Code only, so a doc comment naming a method is never flagged.
+            let code = line.split("//").next().unwrap_or("");
+            let mut flag =
+                |why: &str| offenders.push(format!("{name}:{} ({why}) {}", i + 1, line.trim()));
+            // Spacing + radius: a bare numeric literal with no token reference.
+            for m in SPACING {
+                if let Some(arg) = first_arg(code, &format!(".{m}("))
+                    && starts_with_digit(arg)
+                    && !arg.contains("space::")
+                {
+                    flag("spacing is a pixel literal; use a ui::space token");
+                }
+            }
+            if let Some(arg) = first_arg(code, ".radius(")
+                && starts_with_digit(arg)
+                && !arg.contains("radius::")
+            {
+                flag("radius is a pixel literal; use a ui::radius token");
+            }
+            // Type: `.font(..)` must reference a `type_` token, not a raw size
+            // or a bare `TextStyle`. `.contains` (not `.starts_with`) so a
+            // conditional like `if .. { type_::A } else { type_::B }` passes.
+            if let Some(arg) = first_arg(code, ".font(")
+                && !arg.contains("type_::")
+            {
+                flag("font is not a ui::type_ token");
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "views must use ui::{{space, radius, type_}} design tokens, not pixel/TextStyle \
+             literals (keeps the 4pt grid + type scale consistent):\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// A slider shows the horizontal-drag cursor only while it is actually being
+/// dragged, hovering keeps the plain cursor, so the change reads as "you are
+/// dragging" rather than a persistent hint.
+#[test]
+fn slider_shows_a_drag_cursor_only_while_dragging() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.volume = 0.5;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt.find("volume").expect("the volume slider renders");
+    // Hover: plain cursor.
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.cursor(),
+        Cursor::Default,
+        "hovering the slider keeps the default cursor"
+    );
+    // Press + move = a drag: the horizontal-resize cursor appears.
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 12.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dragging_slider.as_deref(), Some("volume"));
+    assert_eq!(
+        rt.cursor(),
+        Cursor::ResizeColumn,
+        "dragging the slider shows the horizontal-drag cursor"
+    );
+    // Release clears the drag state.
+    rt.pointer_up(x + 12.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dragging_slider, None);
+}
+
+/// Dragging the seek bar scrubs a live preview (knob + elapsed time follow the
+/// pointer) without seeking on every move, then commits one Seek on release.
+#[test]
+fn dragging_the_seek_bar_scrubs_then_commits_on_release() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.duration_secs = 100.0;
+    s.position_secs = 10.0;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt.find("seek").expect("the seek slider renders");
+    // Drag toward the right: a scrub preview appears and moves forward, with
+    // no seek committed mid-drag.
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 40.0, y);
+    rt.frame(0.0);
+    let scrub = rt
+        .state
+        .scrub_secs
+        .expect("dragging previews a scrub position");
+    assert!(scrub > 10.0, "scrubbed forward from 10s, got {scrub}");
+    // Release commits the seek (sent to the host) and HOLDS that target as the
+    // preview, it is not cleared here, so the knob can't flick back to the
+    // stale position; `State::apply`'s `settle_scrub` clears it once playback
+    // reaches the target (covered by `settle_scrub_holds_the_target...`).
+    rt.pointer_up(x + 40.0, y);
+    rt.frame(0.0);
+    let held = rt
+        .state
+        .scrub_secs
+        .expect("the committed target stays previewed until playback arrives");
+    assert!(
+        (held - scrub).abs() < 5.0,
+        "held target ≈ the dropped position ({held} vs {scrub})"
+    );
+    assert_eq!(rt.state.dragging_slider, None, "the drag has ended");
+}
+
+/// Scrolling the wheel over the volume row nudges the volume, up (dy > 0)
+/// louder, down quieter, the end-to-end path through `on_wheel` →
+/// `wheel_volume_delta` → `set_volume`. Starts mid-range so both directions
+/// move (the default 1.0 is already at the ceiling).
+#[test]
+fn scrolling_over_the_volume_row_changes_the_volume() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false; // the player panel (volume row) must render
+    s.volume = 0.5;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt.find("volume-row").expect("the volume row renders");
+    // Scroll up (dy > 0) → one 5% step louder.
+    rt.wheel_event(WheelEvent::new(0.0, 10.0).at(x, y));
+    rt.frame(0.0);
+    assert!(
+        (rt.state.volume - 0.55).abs() < 1e-6,
+        "scroll up raised the volume, got {}",
+        rt.state.volume
+    );
+    // Scroll down (dy < 0) → back to 0.5.
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(x, y));
+    rt.frame(0.0);
+    assert!(
+        (rt.state.volume - 0.50).abs() < 1e-6,
+        "scroll down lowered the volume, got {}",
+        rt.state.volume
+    );
+}
+
+// (The volume icon is a mute toggle driven by the command-based backend mute,
+// #105, see `the_speaker_icon_sends_toggle_mute`. The old UI-side toggle test
+// was dropped in the settings-refresh reconciliation.)
+
+/// After a seek is committed (the user let go), the knob keeps previewing the
+/// target until playback actually reaches it, so it doesn't flick to the stale
+/// position and back. While still dragging, the live preview is always kept.
+#[test]
+fn settle_scrub_holds_the_target_until_playback_arrives() {
+    // No scrub pending: nothing to hold.
+    assert_eq!(settle_scrub(None, false, 10.0), None);
+    // Released, seek in flight (playback far from target): keep previewing it.
+    assert_eq!(settle_scrub(Some(50.0), false, 10.0), Some(50.0));
+    // Playback has reached the target: stop previewing.
+    assert_eq!(settle_scrub(Some(50.0), false, 50.2), None);
+    // Still dragging: always keep the live preview, even at the target.
+    assert_eq!(settle_scrub(Some(50.0), true, 50.0), Some(50.0));
+}
+
+/// A track change (next / prev / auto-advance) retires a held seek preview.
+/// If the user drags the knob near the end of A and releases, `scrub_secs`
+/// holds that position until playback converges. When B then advances in at
+/// position 0, the held preview is stale (it points into A); dropping it lets
+/// B's seek bar track from 0 instead of freezing at A's duration.
+#[test]
+fn a_track_change_drops_a_held_seek_preview() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.now_playing_id = Some(1);
+    s.scrub_secs = Some(180.0); // end of A; live playback hasn't reached it
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: Some(2), // B advances in
+        position_secs: 0.0,
+        duration_secs: Some(200.0),
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.scrub_secs, None,
+        "the stale preview from the previous track is dropped, not frozen onto B"
+    );
+    assert_eq!(s.now_playing_id, Some(2));
+}
+
+/// The track-change reset does not over-clear: an in-flight seek preview on
+/// the SAME track is still held until playback converges (the settle path).
+#[test]
+fn a_held_seek_preview_survives_ticks_on_the_same_track() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.now_playing_id = Some(1);
+    s.scrub_secs = Some(180.0);
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: Some(1), // same track, playback far from the target
+        position_secs: 10.0,
+        duration_secs: Some(200.0),
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.scrub_secs,
+        Some(180.0),
+        "the in-flight seek preview is held while still on the same track"
+    );
+}
+
+#[test]
+fn settings_route_shows_sources_section_and_add_button() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("sources").is_some(),
+        "Settings shows a Sources section"
+    );
+    assert!(rt.find("add-source").is_some(), "Sources offers Add Source");
+    assert!(rt.find("rescan-sources").is_some(), "Sources offers Rescan");
+}
+
+#[test]
+fn sidebar_resize_handle_present_and_collapses_to_a_rail() {
+    // Expanded: the full sidebar and its always-present resize handle render,
+    // and there is no collapsed rail.
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false; // explicit, don't depend on persisted config
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("sidebar").is_some(), "the full sidebar renders");
+    assert!(
+        rt.find("sidebar-resize").is_some(),
+        "the resize handle is present"
+    );
+    assert!(
+        rt.find("grabber").is_none(),
+        "no collapsed-rail grabber while expanded"
+    );
+
+    // Collapsed: the handle itself becomes the thin rail (same key, so a drag
+    // survives the swap); the full sidebar is gone and the grabber appears.
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = true;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("sidebar-resize").is_some(),
+        "the handle (now the rail) is present",
+    );
+    assert!(
+        rt.find("grabber").is_some(),
+        "collapsing shows the thin rail with its grabber"
+    );
+    assert!(
+        rt.find("sidebar").is_none(),
+        "the full sidebar is gone when collapsed"
+    );
+}
+
+// ── Sidebar resize & collapsed-mode e2e, driven through the real pointer ──
+// gestures and measured against the original soul-player's live
+// `useCollapsibleSidebar` + `CollapsedSidebarStrip`. Parity asserted here
+// (original → ours): width range 240–480 default 288; collapse snap < 200 px;
+// collapsed rail 12 px (`w-3`) with a 4×56 px grabber (`w-1 h-14`), centred;
+// `cursor-ew-resize` on both the handle and the rail; and a collapse that
+// preserves the expanded width (the original never overwrites `sidebar-width`
+// on snap, so re-opening restores it).
+//
+// Two intentional divergences, documented so a future reader doesn't "fix"
+// them into regressions: (1) ours resizes by pointer *delta*
+// (`width_at_press + dx`) rather than the original's absolute
+// `width = clientX`, so grabbing the handle never jumps the edge to the
+// cursor; (2) there is no 20 px re-open hysteresis, we re-open the instant
+// the drag target clears 200 px where the original waits for 220 px.
+//
+// Every drag deliberately stops at `Phase::Move` and never calls
+// `pointer_up`: `config::save_sidebar` only fires on release, so no test
+// here writes the user's real `config.toml`.
+
+/// A framed headless runtime whose sidebar starts at an explicit geometry,
+/// overriding whatever the user's persisted `config.toml` holds so the test
+/// is deterministic (as the other sidebar tests do). One frame is pumped so
+/// `find`/`presented` have layout.
+fn sidebar_rt(width: f32, collapsed: bool) -> Runtime<State> {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_width = width;
+    s.sidebar_collapsed = collapsed;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn expanded_sidebar_draws_at_its_configured_width() {
+    // The old app applies the width via an inline `style={{ width }}`; ours
+    // binds `.w(s.sidebar_width)`. Prove a non-default 360 px reaches the
+    // drawn element (not merely the state), and that the right edge offers
+    // the resize handle's `cursor-ew-resize`.
+    let mut rt = sidebar_rt(360.0, false);
+    let drawn = rt.presented("sidebar").expect("sidebar renders").0;
+    assert!(
+        (drawn[2] - 360.0).abs() < 0.5,
+        "the sidebar draws at its configured width, got {}",
+        drawn[2]
+    );
+    let (hx, hy) = rt.find("sidebar-resize").expect("handle present");
+    rt.pointer_move(hx, hy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.cursor(),
+        Cursor::ResizeColumn,
+        "the right-edge handle shows the resize cursor"
+    );
+}
+
+#[test]
+fn dragging_the_handle_resizes_within_the_min_max_range() {
+    // One captured drag with several moves, the e2e twin of the pure
+    // `resize_to` unit test. `Drag::data` caches 288 at press; each move's
+    // `dx` is travel from the press point.
+    let mut rt = sidebar_rt(DEFAULT_WIDTH, false);
+    let (hx, hy) = rt.find("sidebar-resize").expect("handle present");
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    // Pointer events dispatch on the next `frame`, so each move is applied by
+    // the `frame` that follows it. `Drag::data` (288, cached at press) and the
+    // press origin both persist across the gesture, so every `dx` below is
+    // travel from the original press point.
+    // Out by 100 → 388, inside the range.
+    rt.pointer_move(hx + 100.0, hy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.sidebar_width, 388.0,
+        "drag-out widens by the pointer travel"
+    );
+    // Keep pulling out hard → clamps at MAX, never wider.
+    rt.pointer_move(hx + 400.0, hy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.sidebar_width, MAX_WIDTH, "clamps to the max width");
+    // Back in, but still above the collapse threshold (288 - 60 = 228) →
+    // clamps up to MIN rather than collapsing.
+    rt.pointer_move(hx - 60.0, hy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.sidebar_width, MIN_WIDTH, "clamps to the min width");
+    assert!(
+        !rt.state.sidebar_collapsed,
+        "stays expanded while above the threshold"
+    );
+}
+
+#[test]
+fn dragging_the_handle_below_the_threshold_collapses_to_the_rail() {
+    let mut rt = sidebar_rt(DEFAULT_WIDTH, false);
+    let (hx, hy) = rt.find("sidebar-resize").expect("handle present");
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    // 288 - 150 = 138 < 200 → snap collapsed (applied on the next frame).
+    rt.pointer_move(hx - 150.0, hy);
+    rt.frame(0.0);
+    assert!(
+        rt.state.sidebar_collapsed,
+        "dragging below the 200 px threshold snaps collapsed"
+    );
+    assert_eq!(
+        rt.state.sidebar_width, DEFAULT_WIDTH,
+        "a collapse preserves the expanded width for re-opening"
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("grabber").is_some(),
+        "the thin rail (with its grabber) replaces the full sidebar"
+    );
+    assert!(rt.find("sidebar").is_none(), "the full sidebar is gone");
+    assert!(
+        rt.find("sidebar-resize").is_some(),
+        "the handle (now the rail) stays, so one gesture drags back out"
+    );
+}
+
+#[test]
+fn dragging_out_from_the_collapsed_rail_reopens_the_sidebar() {
+    let mut rt = sidebar_rt(DEFAULT_WIDTH, true);
+    let (hx, hy) = rt
+        .find("sidebar-resize")
+        .expect("handle present beside the rail");
+    rt.pointer_move(hx, hy);
+    // Phase::Down caches the rail width (STRIP_WIDTH) as the drag origin.
+    rt.pointer_down(hx, hy);
+    // 12 + 250 = 262 ≥ 200 → re-opens to the dragged width (next frame).
+    rt.pointer_move(hx + 250.0, hy);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.sidebar_collapsed,
+        "dragging out past the threshold re-opens the sidebar"
+    );
+    assert_eq!(
+        rt.state.sidebar_width,
+        STRIP_WIDTH + 250.0,
+        "re-opens to the dragged width"
+    );
+    rt.frame(0.0);
+    assert!(rt.find("sidebar").is_some(), "the full sidebar is back");
+    assert!(
+        rt.find("grabber").is_none(),
+        "the collapsed rail (its grabber) is gone"
+    );
+}
+
+/// Dragging the collapsed rail out LIVE-follows the cursor, the sidebar keeps
+/// widening as the pointer moves, across the rail→sidebar swap, instead of
+/// jumping only on release. This is the fix: the rail *is* the resize handle
+/// (same key), so its drag survives the expand.
+#[test]
+fn dragging_out_from_the_collapsed_rail_live_follows_the_cursor() {
+    let mut rt = sidebar_rt(DEFAULT_WIDTH, true);
+    let (hx, hy) = rt.find("sidebar-resize").expect("the collapsed rail");
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy); // Down caches STRIP_WIDTH as the drag origin
+    // Past the threshold: expands live during the drag (not on release).
+    rt.pointer_move(hx + 250.0, hy);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.sidebar_collapsed,
+        "expands live mid-drag, not on release"
+    );
+    assert_eq!(rt.state.sidebar_width, STRIP_WIDTH + 250.0);
+    // Keep dragging: the width MUST keep following after the rail became the
+    // full sidebar (the drag persisted because the handle kept its key).
+    rt.pointer_move(hx + 300.0, hy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.sidebar_width,
+        (STRIP_WIDTH + 300.0).clamp(MIN_WIDTH, MAX_WIDTH),
+        "the sidebar keeps following the cursor after it expands"
+    );
+    rt.pointer_up(hx + 300.0, hy);
+    rt.frame(0.0);
+    assert!(!rt.state.sidebar_collapsed, "stays open on release");
+}
+
+#[test]
+fn collapsed_rail_is_a_thin_strip_with_a_centered_grabber() {
+    let mut rt = sidebar_rt(DEFAULT_WIDTH, true);
+    // The rail is the old app's `w-3` (12 px) CollapsedSidebarStrip, now the
+    // resize handle itself, so dragging it live-resizes.
+    let rail = rt.presented("sidebar-resize").expect("rail renders").0;
+    assert!(
+        (rail[2] - STRIP_WIDTH).abs() < 0.5,
+        "the collapsed rail is a 12 px strip, got {}",
+        rail[2]
+    );
+    // Its grabber pill is the old app's `w-1 h-14` → 4 × 56 px.
+    let pill = rt.presented("grabber").expect("grabber renders").0;
+    assert!(
+        (pill[2] - 4.0).abs() < 0.5,
+        "the grabber is 4 px wide, got {}",
+        pill[2]
+    );
+    assert!(
+        (pill[3] - 56.0).abs() < 0.5,
+        "the grabber is 56 px tall, got {}",
+        pill[3]
+    );
+    // Centred within the rail on BOTH axes (horizontal and vertical).
+    let (rail_cx, rail_cy) = rt.find("sidebar-resize").unwrap();
+    let (pill_cx, pill_cy) = rt.find("grabber").unwrap();
+    assert!(
+        (pill_cx - rail_cx).abs() < 0.5,
+        "the grabber is centred horizontally in the rail"
+    );
+    assert!(
+        (pill_cy - rail_cy).abs() < 1.0,
+        "the grabber is centred vertically in the rail (not pinned to the top)"
+    );
+    // The rail itself offers the resize cursor (old app's `cursor-ew-resize`),
+    // sampled above the pill so the pointer is over bare rail.
+    rt.pointer_move(rail_cx, 120.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.cursor(),
+        Cursor::ResizeColumn,
+        "the collapsed rail shows the resize cursor"
+    );
+}
+
+#[test]
+fn sources_list_renders_a_watched_folder_with_remove() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("source-0").is_some(), "the watched folder renders");
+    assert!(rt.find("remove-0").is_some(), "with a remove control");
+}
+
+#[test]
+fn unavailable_folder_shows_offline_badge() {
+    let missing = testdata_dir().join("does-not-exist");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(
+        std::slice::from_ref(&missing),
+        std::slice::from_ref(&missing),
+    );
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("offline-0").is_some(),
+        "an unavailable source shows the offline badge"
+    );
+}
+
+/// A rich source row surfaces the source's FULL path (under its name) and a
+/// per-source track-count label, not just the basename.
+#[test]
+fn source_row_shows_full_path_and_track_count() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("source-0").is_some(), "the source row renders");
+    // The FULL path string appears in some element's text (not just basename).
+    let full = dir.to_str().unwrap();
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(full)),
+        "the full source path is shown somewhere in the row"
+    );
+    // A track-count label is rendered. Assert by KEY (not the localized text),
+    // so a sibling test flipping the global locale can't flake this.
+    assert!(rt.find("count-0").is_some(), "a track-count label is shown");
+}
+
+/// GAP B: a LOCAL source that is mid-scan shows its OWN "Scanning…" line with the running
+/// count, not just the single global title-bar widget.
+#[test]
+fn a_scanning_local_source_shows_its_own_progress_line() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // Mark the one local source mid-scan with a determinate aggregate count.
+    s.scanning_sources = vec![s.sources[0].path.clone()];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 5,
+        total: 20,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("source-scanning-0").is_some(),
+        "a scanning local source renders its own Scanning line"
+    );
+    // The running done/total (5/20) shows on that line.
+    assert!(
+        rt.elements().iter().any(|e| e
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains('5') && t.contains("20"))),
+        "the Scanning line shows the running count"
+    );
+    // A source that is NOT scanning has no scanning line.
+    let mut s2 = settings_state(std::slice::from_ref(&dir), &[]);
+    s2.settings_tab = SettingsTab::MusicData;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("source-scanning-0").is_none(),
+        "an idle source shows no Scanning line"
+    );
+}
+
+/// When MORE than one local root scans at once (a rescan-all, or startup), the single
+/// host-aggregated count is only truthful for whichever root it is currently on, so no
+/// row paints it: every scanning row shows an indeterminate "Scanning…" instead of a
+/// borrowed `done/total`. (With one root in flight the count IS that root's, so it shows,
+/// covered by `a_scanning_local_source_shows_its_own_progress_line`.)
+#[test]
+fn concurrent_source_scans_stay_indeterminate() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // A second local source row, so TWO roots are scanning together.
+    let second = PathBuf::from("D:\\Other Music");
+    s.sources.push(SourceStatus {
+        path: second.clone(),
+        enabled: true,
+        available: true,
+        track_count: 0,
+        kind: SourceKind::Local {
+            path: second.clone(),
+        },
+        remote: None,
+        index_skew: None,
+    });
+    s.scanning_sources = vec![s.sources[0].path.clone(), second];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 5,
+        total: 20,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Both roots render a Scanning line...
+    assert!(
+        rt.find("source-scanning-0").is_some(),
+        "the first concurrent scan renders its Scanning line"
+    );
+    assert!(
+        rt.find("source-scanning-1").is_some(),
+        "the second concurrent scan renders its Scanning line"
+    );
+    // ...but with NO digits in either label: the shared 5/20 is withheld from both
+    // rather than painted on a row it may not describe.
+    let scan_labels: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("source-scanning-label-"))
+        })
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert_eq!(scan_labels.len(), 2, "both scanning rows render a label");
+    assert!(
+        scan_labels
+            .iter()
+            .all(|t| !t.chars().any(|c| c.is_ascii_digit())),
+        "concurrent scans stay indeterminate (no borrowed count): {scan_labels:?}"
+    );
+}
+
+/// GAP A: a freshly added local source appears in the Sources card IMMEDIATELY (a
+/// provisional count-0 row, marked scanning), before its background scan returns the
+/// `WatchUpdate`. (`scan_in_background` is synchronous in tests, so the real bug, an
+/// empty card during a long scan, only shows with a live `app_handle`; this asserts the
+/// optimistic step that closes that gap, and that it never duplicates an existing root.)
+#[test]
+fn adding_a_local_source_shows_its_row_before_the_scan_returns() {
+    let _g = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    assert!(s.sources.is_empty(), "no sources before the add");
+    let new_root = PathBuf::from("D:\\Fresh Music");
+    crate::add_local_source_optimistic(&mut s, &new_root);
+    assert_eq!(s.sources.len(), 1, "the new source shows up right away");
+    assert_eq!(
+        s.sources[0].track_count, 0,
+        "with a provisional count of 0 until the scan lands"
+    );
+    assert!(
+        matches!(&s.sources[0].kind, SourceKind::Local { path } if path == &new_root),
+        "as a local source at the added root"
+    );
+    assert!(
+        s.scanning_sources.contains(&new_root),
+        "and marked mid-scan so its row shows Scanning"
+    );
+    // Re-adding the same root is a no-op (no duplicate row).
+    crate::add_local_source_optimistic(&mut s, &new_root);
+    assert_eq!(
+        s.sources.len(),
+        1,
+        "re-adding an existing root does not duplicate it"
+    );
+}
+
+/// A completing `WatchUpdate` clears every per-source Scanning marker (the fresh
+/// `s.sources` carries the real counts), so no row spins forever.
+#[test]
+fn a_completing_scan_clears_the_scanning_markers() {
+    let dir = testdata_dir();
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.scanning_sources = vec![s.sources[0].path.clone()];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Discovering,
+        done: 0,
+        total: 1,
+    });
+    let up = s
+        .host
+        .set_folders(std::slice::from_ref(&dir))
+        .expect("a rescan WatchUpdate");
+    crate::apply_watch(&mut s, up);
+    assert!(
+        s.scanning_sources.is_empty(),
+        "the completing scan clears the Scanning markers"
+    );
+    assert!(s.scan_progress.is_none(), "and retires the global widget");
+}
+
+/// Unix seconds right now, for building a fresh [`RemoteHealth`] probe
+/// timestamp directly in a test, with no real server needed (the Inc-2
+/// program spec: `SourceStatus`/`RemoteHealth` values are built by hand).
+fn test_now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before the Unix epoch")
+        .as_secs()
+}
+
+/// An online, fully-populated remote `SourceStatus`, built directly (no
+/// server), the Inc-2 Sources panel's job is to render exactly these
+/// fields: a Remote badge, an online dot, latency, server version, track
+/// count, and a relative last-checked time.
+fn online_remote_status(url: &str) -> SourceStatus {
+    SourceStatus {
+        path: PathBuf::from(url),
+        enabled: true,
+        available: true,
+        track_count: 7,
+        kind: SourceKind::Remote {
+            url: url.to_string(),
+        },
+        remote: Some(RemoteHealth {
+            online: true,
+            latency_ms: Some(42),
+            server_version: Some("0.9.0".to_string()),
+            index_version: Some(3),
+            last_checked_unix: Some(test_now_unix()),
+        }),
+        index_skew: None,
+    }
+}
+
+/// An offline remote `SourceStatus`, the [`online_remote_status`] counterpart
+/// for the title-bar health indicator's partial/down cases and the health
+/// popover's offline row (no latency/version reading, since there was no
+/// successful probe to read one from).
+fn offline_remote_status(url: &str) -> SourceStatus {
+    SourceStatus {
+        path: PathBuf::from(url),
+        enabled: true,
+        available: false,
+        track_count: 0,
+        kind: SourceKind::Remote {
+            url: url.to_string(),
+        },
+        remote: Some(RemoteHealth {
+            online: false,
+            latency_ms: None,
+            server_version: None,
+            index_version: None,
+            last_checked_unix: Some(test_now_unix()),
+        }),
+        index_skew: None,
+    }
+}
+
+/// A remote whose index is another format version says which side needs an
+/// update on its own Sources row; a current remote shows nothing.
+#[test]
+fn a_stale_remote_row_says_which_side_needs_an_update() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut old = online_remote_status("http://old.test:8080");
+    old.index_skew = Some(soul_player_host::IndexSkew::ServerOlder { server: 7, ours: 8 });
+    let mut new = online_remote_status("http://new.test:8080");
+    new.index_skew = Some(soul_player_host::IndexSkew::ServerNewer { server: 9, ours: 8 });
+    let mut odd = online_remote_status("http://odd.test:8080");
+    odd.index_skew = Some(soul_player_host::IndexSkew::Unreadable);
+    s.sources = vec![old, new, odd, online_remote_status("http://ok.test:8080")];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let text = |k: &str| el_info(&rt, k).text;
+    assert_eq!(
+        text("source-index-skew-0").as_deref(),
+        Some("Server needs an update: its library index is format v7, this app reads v8.")
+    );
+    assert_eq!(
+        text("source-index-skew-1").as_deref(),
+        Some("This app needs an update: the server library index is format v9, this app reads v8.")
+    );
+    assert_eq!(
+        text("source-index-skew-2").as_deref(),
+        Some("The server library index could not be read. Update the server or this app.")
+    );
+    assert!(
+        rt.find("source-index-skew-3").is_none(),
+        "a current remote: no notice"
+    );
+}
+
+/// Inc 2: a Remote source's row renders a Remote badge plus its health
+/// telemetry (an online dot + a "42ms" latency reading), while a sibling
+/// Local source's row renders a Local badge and NEITHER of those
+/// remote-only elements, the "clear local/remote distinction" the
+/// program spec asks for. Every new element is keyed.
+#[test]
+fn remote_source_row_shows_badge_latency_and_online_indicator() {
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources
+        .push(online_remote_status("http://example.test:8080"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    // Local row (index 0): a Local badge, no remote-only telemetry.
+    assert!(
+        rt.find("source-badge-0").is_some(),
+        "the local row shows a kind badge"
+    );
+    assert!(
+        rt.find("source-latency-0").is_none(),
+        "a local row has no latency element"
+    );
+    assert!(
+        rt.find("source-online-0").is_none(),
+        "a local row has no online indicator"
+    );
+
+    // Remote row (index 1): a Remote badge + its health telemetry.
+    assert!(
+        rt.find("source-badge-1").is_some(),
+        "the remote row shows a kind badge"
+    );
+    assert!(
+        rt.find("source-online-1").is_some(),
+        "the remote row shows an online indicator"
+    );
+    assert_eq!(
+        el_info(&rt, "source-latency-1").text.as_deref(),
+        Some("42ms"),
+        "latency renders as \"42ms\""
+    );
+}
+
+/// An offline remote reads differently from an online one: the latency
+/// reads as the ", " placeholder (never a stale/misleading number) and the
+/// online indicator still renders (dim, not green, this test only
+/// checks it's present; the color is a rendering detail, not textual).
+#[test]
+fn offline_remote_source_row_shows_dash_latency_and_offline_dot() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources.push(SourceStatus {
+        path: PathBuf::from("http://example.test:8080"),
+        enabled: true,
+        available: false,
+        track_count: 0,
+        kind: SourceKind::Remote {
+            url: "http://example.test:8080".to_string(),
+        },
+        remote: Some(RemoteHealth {
+            online: false,
+            latency_ms: None,
+            server_version: None,
+            index_version: None,
+            last_checked_unix: Some(test_now_unix()),
+        }),
+        index_skew: None,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("source-online-0").is_some(),
+        "an offline remote still shows its online/offline dot"
+    );
+    assert_eq!(
+        el_info(&rt, "source-latency-0").text.as_deref(),
+        Some("—"),
+        "no latency reading renders as the dash placeholder"
+    );
+}
+
+/// Regression: a remote that was JUST connected (its row exists in
+/// `s.sources`, the add succeeded, but no health probe has landed yet,
+/// `RemoteHealth::last_checked_unix: None`) must NOT render the bare
+/// latency/version/last-checked ",,, " trio `offline_remote_source_row_
+/// shows_dash_latency_and_offline_dot` pins for a genuinely offline
+/// (probed-and-failed) remote. It renders the keyed loading affordance
+/// instead, reading "Connecting…", the "better loading than just
+/// '- - -'" fix.
+#[test]
+fn freshly_connected_remote_shows_connecting_not_dash_placeholders() {
+    // Holds the locale lock (see `use_test_locale`): this asserts the exact
+    // English "Connecting…" string, so it must not interleave with a test
+    // that flips the process-global locale (the i18n test race).
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources.push(SourceStatus {
+        path: PathBuf::from("http://example.test:8080"),
+        enabled: true,
+        available: false,
+        track_count: 3,
+        kind: SourceKind::Remote {
+            url: "http://example.test:8080".to_string(),
+        },
+        remote: Some(RemoteHealth {
+            online: false,
+            latency_ms: None,
+            server_version: None,
+            index_version: None,
+            last_checked_unix: None, // never probed
+        }),
+        index_skew: None,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("source-loading-0").is_some(),
+        "a never-probed remote shows the Connecting…/Syncing… loading affordance"
+    );
+    assert_eq!(
+        el_info(&rt, "source-loading-label-0").text.as_deref(),
+        Some("Connecting…"),
+        "the loading line reads Connecting…, not a bare dash"
+    );
+    assert!(
+        rt.find("source-latency-0").is_none(),
+        "no dash-placeholder latency element renders while connecting"
+    );
+}
+
+/// Regression: a LIVE remote (already probed at least once, with
+/// real telemetry) that is mid a manual reconnect/resync
+/// (`State::remote_reconnecting`) shows "Syncing…" in place of its
+/// (possibly stale) health line, rather than leaving the old
+/// latency/version reading up as if nothing were happening.
+#[test]
+fn live_remote_mid_reconnect_shows_syncing_not_its_health_line() {
+    // Holds the locale lock (see `use_test_locale`): asserts the exact
+    // English "Syncing…" string, same race guard as the matching note in
+    // `freshly_connected_remote_shows_connecting_not_dash_placeholders`.
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let url = "http://example.test:8080";
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources.push(online_remote_status(url));
+    s.remote_reconnecting = vec![url.to_string()];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("source-loading-0").is_some(),
+        "a mid-reconnect live remote shows the loading affordance"
+    );
+    assert_eq!(
+        el_info(&rt, "source-loading-label-0").text.as_deref(),
+        Some("Syncing…"),
+        "mid-reconnect reads Syncing…, distinct from the fresh-connect Connecting… wording"
+    );
+    assert!(
+        rt.find("source-latency-0").is_none(),
+        "the stale latency reading is hidden while a resync is in flight"
+    );
+}
+
+/// Inc 6 item 1: a persisted remote with NO live entry at all in
+/// `s.sources` (it failed to reconnect at launch, or hasn't tried yet),
+/// the gap this increment closes, where the remote used to simply be
+/// absent from the Sources list, still renders: its URL, the offline
+/// dot (item (c): the SAME `health_dot` a live-but-unreachable remote
+/// uses), no latency element at all (there has been no probe to read one
+/// from), and a keyed Reconnect control.
+#[test]
+fn offline_remote_with_no_live_entry_renders_url_and_reconnect_control() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // No `s.sources` entry at all for this url, only the persisted url
+    // is known, simulating a remote that never (re)connected this session.
+    s.remote_urls = vec!["http://offline-remote.test".to_string()];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("http://offline-remote.test")),
+        "the persisted remote's URL renders even with no live entry"
+    );
+    assert!(
+        rt.find("source-online-0").is_some(),
+        "the offline row shows the offline dot"
+    );
+    assert!(
+        rt.find("source-latency-0").is_none(),
+        "an offline row with no live entry renders no latency element at all"
+    );
+    assert!(
+        rt.find("remote-reconnect-0").is_some(),
+        "a keyed Reconnect control renders for the offline remote"
+    );
+    assert!(
+        rt.find("remote-relogin-0").is_some(),
+        "a keyed Sign-in-again control renders for the offline remote, so a \
+             dead credential is fixable in one click without remove + re-add"
+    );
+}
+
+/// `merged_source_rows` must never duplicate a source: a persisted
+/// `remote_urls` entry that differs from its LIVE `s.sources` entry only
+/// by a trailing slash (a real-world mismatch, the host normalizes on
+/// add, but a config file written by an older build, or a URL typed
+/// with a slash, could still carry one) must collapse onto the SAME row
+/// as the live one, not render a second "offline" row alongside it.
+#[test]
+fn persisted_url_with_trailing_slash_collapses_onto_the_live_row() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources
+        .push(online_remote_status("http://127.0.0.1:8080"));
+    s.remote_urls = vec!["http://127.0.0.1:8080/".to_string()];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    let badge_count = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("source-badge-"))
+        })
+        .count();
+    assert_eq!(
+        badge_count, 1,
+        "a trailing-slash variant of an already-live url must render ONE row, not two"
+    );
+    assert!(
+        rt.find("source-badge-0").is_some(),
+        "the single row is the live one at index 0"
+    );
+    assert!(
+        rt.find("remote-reconnect-0").is_none(),
+        "the row is the LIVE (connected) one, so it offers Disconnect, not Reconnect"
+    );
+}
+
+/// `merged_source_rows` must also dedupe within `s.remote_urls` itself:
+/// the same url listed twice (even differing by a trailing slash) must
+/// still render only ONE offline row, not one per occurrence.
+#[test]
+fn duplicate_entries_within_remote_urls_render_only_one_offline_row() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.remote_urls = vec![
+        "http://dup-remote.test".to_string(),
+        "http://dup-remote.test/".to_string(),
+    ];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    let badge_count = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("source-badge-"))
+        })
+        .count();
+    assert_eq!(
+        badge_count, 1,
+        "two remote_urls entries for the same url (trailing slash aside) must render ONE row"
+    );
+    assert!(
+        rt.find("remote-reconnect-0").is_some(),
+        "the single surviving row is still the offline one, with its Reconnect control"
+    );
+    assert!(
+        rt.find("remote-reconnect-1").is_none(),
+        "no second offline row for the duplicate entry"
+    );
+}
+
+/// Regression: pins the host-side rescan fix (soul-player-host commits
+/// b2fa8da/103068c + the `rebuild_remote_library` fix alongside this PR) at
+/// the UI layer. A rescan's `WatchUpdate.sources` now always carries any
+/// still-connected remote alongside the local roots passed to
+/// `set_folders`, `apply_watch` must fold that remote in as the SAME live
+/// row it already had (telemetry + Disconnect), never demote it to the
+/// stale "offline merge" row `merged_source_rows` falls back to for a
+/// persisted `remote_urls` entry with no live `s.sources` match. Before the
+/// host fix, a rescan's `WatchUpdate` dropped the remote from `.sources`
+/// entirely, so this exact fold (a local root's `SourceStatus` plus the
+/// SAME remote's `SourceStatus`, both present at once, the shape a fixed
+/// rescan now returns) is what must render as one local row + one live
+/// remote row, not a duplicate or an offline/Reconnect row.
+#[test]
+fn apply_watch_keeps_a_rescanned_remote_as_a_live_row_not_offline() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // Seed the pre-rescan state the way a real session would: the remote
+    // is both connected (s.sources) and persisted (s.remote_urls, as
+    // `apply_remote_connect`/`reconnect_remotes_on_startup` leave it).
+    s.sources
+        .push(online_remote_status("http://127.0.0.1:8080"));
+    s.remote_urls = vec!["http://127.0.0.1:8080".to_string()];
+
+    // The WatchUpdate a "Rescan" over a local root now returns (per the
+    // host fix): the local root's status AND the retained remote's,
+    // still carrying its live health, exactly `set_folders`' shape.
+    let up = WatchUpdate {
+        views: Vec::new(),
+        sources: vec![
+            SourceStatus {
+                path: PathBuf::from("local-root"),
+                enabled: true,
+                available: true,
+                track_count: 2,
+                kind: SourceKind::Local {
+                    path: PathBuf::from("local-root"),
+                },
+                remote: None,
+                index_skew: None,
+            },
+            online_remote_status("http://127.0.0.1:8080"),
+        ],
+        remap: None,
+    };
+    apply_watch(&mut s, up);
+
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    let badge_count = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("source-badge-"))
+        })
+        .count();
+    assert_eq!(
+        badge_count, 2,
+        "one local row + one remote row after the rescan, no duplicate/offline-merge row"
+    );
+    assert!(
+        rt.find("source-online-1").is_some(),
+        "the remote (index 1, after the local root) still renders its live online dot"
+    );
+    assert_eq!(
+        el_info(&rt, "source-latency-1").text.as_deref(),
+        Some("42ms"),
+        "a rescanned remote keeps its live telemetry, not the offline dash placeholder"
+    );
+    assert!(
+        rt.find("remote-reconnect-1").is_none(),
+        "a live remote row shows no Reconnect control"
+    );
+}
+
+/// Inc 6 item 2: a connected remote's row offers a keyed Disconnect
+/// (remove) control, the remote counterpart of a local row's ✕, under
+/// its own `remote-remove-{index}` key, wired to `disconnect_remote_source`
+/// rather than `remove_folder`.
+#[test]
+fn connected_remote_row_shows_a_keyed_disconnect_control() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources
+        .push(online_remote_status("http://example.test:8080"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("remote-remove-0").is_some(),
+        "a connected remote row shows a keyed Disconnect control"
+    );
+}
+
+/// A connected remote row shows the SAME enable/disable checkbox a local
+/// root's row has (keyed `enable-{index}`, focusable, labelled),
+/// ALONGSIDE the online/offline dot, not instead of it: the toggle is
+/// user intent on/off, the dot is live reachability, and a remote row
+/// now carries both.
+#[test]
+fn connected_remote_row_shows_the_enable_toggle_alongside_the_dot() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources
+        .push(online_remote_status("http://example.test:8080"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    let toggle = el_info(&rt, "enable-0");
+    assert!(
+        toggle.focusable,
+        "the remote row's enable toggle is focusable"
+    );
+    assert!(
+        toggle.label.as_deref().is_some_and(|l| !l.is_empty()),
+        "the remote row's enable toggle carries a non-empty label"
+    );
+    assert!(
+        rt.find("source-online-0").is_some(),
+        "the online dot still renders alongside the toggle"
+    );
+}
+
+/// Clicking a connected remote row's enable toggle drives
+/// `toggle_remote_enabled` with that row's own url: it persists the
+/// disabled flag via `config::set_remote_enabled`, the same way clicking
+/// a local row's toggle persists through `apply_and_save`. The host-side
+/// half (the remote's tracks leaving `views()`) is covered against a
+/// REAL connected remote by the host's own
+/// `remote_disable_drops_its_tracks_and_reenable_restores_them` (crates/
+/// soul-player-host/tests/remote_e2e.rs), this proves the UI wires the
+/// press to the right url/flag, not a re-test of the host logic.
+#[test]
+fn toggling_a_remote_row_persists_the_disabled_flag_for_its_url() {
+    let _config_guard = config::use_test_config_dir();
+    for url in config::load_remotes() {
+        config::remove_remote(&url);
+    }
+    let url = "http://example.test:8080";
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.sources.push(online_remote_status(url));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        config::load_remotes_disabled().is_empty(),
+        "nothing disabled before the click"
+    );
+
+    click_key(&mut rt, "enable-0");
+
+    assert_eq!(
+        config::load_remotes_disabled(),
+        vec![url.to_string()],
+        "clicking the toggle persists this remote's url as disabled"
+    );
+}
+
+/// Inc 6 item 3: while a manual reconnect is in flight for an offline
+/// remote (`State::remote_reconnecting`), its row still renders a status
+/// line, and the Reconnect control switches to its disabled/inert shape
+/// (not focusable) so a double press, or the periodic poller probing
+/// mid-attempt, can't start a second reconnect for the same url.
+#[test]
+fn offline_remote_row_shows_an_inert_reconnect_control_while_in_flight() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    s.remote_urls = vec!["http://offline-remote.test".to_string()];
+    s.remote_reconnecting = vec!["http://offline-remote.test".to_string()];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("remote-status-0").is_some(),
+        "the offline row still renders a status line while reconnecting"
+    );
+    assert!(
+        !el_info(&rt, "remote-reconnect-0").focusable,
+        "the Reconnect control is inert while already reconnecting"
+    );
+}
+
+/// Inc 6 item 2 (behavior): disconnecting drops the url from the
+/// in-memory bookkeeping (`remote_urls`) AND the persisted config
+/// (`config::remove_remote`), so a disconnected remote neither lingers
+/// as a phantom offline row nor comes back on the next launch.
+#[test]
+fn disconnect_remote_source_drops_url_from_state_and_config() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    let url = "http://disconnect-me.test";
+    config::save_remote(url);
+    let mut s = State::new(PlayerHandle::offline());
+    s.remote_urls = vec![url.to_string()];
+
+    disconnect_remote_source(&mut s, url.to_string());
+
+    assert!(
+        s.remote_urls.is_empty(),
+        "the url drops out of the in-memory bookkeeping"
+    );
+    assert!(
+        config::load_remotes().is_empty(),
+        "the url drops out of the persisted config"
+    );
+}
+
+/// Inc 6 item 3 (behavior): a reconnect already in flight for a url
+/// guards against a second concurrent attempt for the SAME url,
+/// pressing Reconnect twice (or the periodic poller firing mid-attempt)
+/// can't start two reconnects racing each other.
+#[test]
+fn reconnect_remote_now_guards_against_a_second_concurrent_attempt() {
+    let mut s = State::new(PlayerHandle::offline());
+    let url = "http://already-reconnecting.test".to_string();
+    s.remote_reconnecting = vec![url.clone()];
+
+    reconnect_remote_now(&mut s, url.clone());
+
+    assert_eq!(
+        s.remote_reconnecting,
+        vec![url],
+        "a second attempt for the same url already in flight is a no-op"
+    );
+}
+
+/// `relogin_remote` shares `reconnect_remote_now`'s in-flight guard: a
+/// relogin (or reconnect) already running for a url makes a second press a
+/// no-op, so a stray double-click can't open two browser logins racing for
+/// the same source. (Only the guard's early return is exercised here, the
+/// success path would open the system browser, untestable headlessly.)
+#[test]
+fn relogin_remote_guards_against_a_second_concurrent_attempt() {
+    let mut s = State::new(PlayerHandle::offline());
+    let url = "http://already-relogging-in.test".to_string();
+    s.remote_reconnecting = vec![url.clone()];
+
+    relogin_remote(&mut s, url.clone());
+
+    assert_eq!(
+        s.remote_reconnecting,
+        vec![url],
+        "a relogin for a url already in flight is a no-op (no second browser login)"
+    );
+}
+
+/// Inc 6 item 3 (behavior): a failed manual reconnect (no stored
+/// credential, the common case in a fresh test config dir) still
+/// clears the transient "reconnecting" state, the row must not get
+/// stuck reading "reconnecting…" forever just because the attempt
+/// didn't succeed, mirroring the startup reconnect's "never surfaced as
+/// an error, never stuck" policy.
+#[test]
+fn reconnect_remote_now_clears_the_transient_state_on_failure() {
+    let mut s = State::new(PlayerHandle::offline());
+    let url = "http://unreachable-remote.invalid".to_string();
+
+    reconnect_remote_now(&mut s, url);
+
+    assert!(
+        s.remote_reconnecting.is_empty(),
+        "the transient reconnecting state clears whichever way the attempt ends"
+    );
+}
+
+/// Robustness: a failed manual reconnect must leave the url LISTED in
+/// `remote_urls`, the persisted-remote bookkeeping `merged_source_rows`
+/// renders an offline row from (see `offline_remote_with_no_live_entry_
+/// renders_url_and_reconnect_control`). `reconnect_remote_now` never
+/// touches `remote_urls` on any path, but a future refactor easily could
+/// (e.g. folding it into the same cleanup as `remote_reconnecting`), this
+/// pins the "never drop a configured remote on a transient failure" rule
+/// the module doc already states.
+#[test]
+fn reconnect_remote_now_failure_keeps_the_url_in_remote_urls() {
+    let mut s = State::new(PlayerHandle::offline());
+    let url = "http://unreachable-remote.invalid".to_string();
+    s.remote_urls = vec![url.clone()];
+
+    reconnect_remote_now(&mut s, url.clone());
+
+    assert_eq!(
+        s.remote_urls,
+        vec![url],
+        "a failed reconnect must not drop the url from the persisted-remote list"
+    );
+}
+
+/// Robustness: `remote_health_refreshing` guards `refresh_remote_health`
+/// against a second overlapping probe (the periodic poller and an
+/// on-demand refresh racing each other), documented on the function but,
+/// until now, never actually exercised. With the flag already set, a call
+/// must be a complete no-op: it returns before touching the host OR
+/// `s.sources`, so a stale-but-in-flight refresh can never stomp a fresher
+/// one that's about to land.
+#[test]
+fn refresh_remote_health_guards_against_a_second_concurrent_probe() {
+    let mut s = State::new(PlayerHandle::offline());
+    let marker = vec![online_remote_status("http://marker.test")];
+    s.sources = marker.clone();
+    s.remote_health_refreshing = true;
+
+    refresh_remote_health(&mut s);
+
+    assert_eq!(
+        s.sources, marker,
+        "a refresh already in flight must not overwrite sources()"
+    );
+    assert!(
+        s.remote_health_refreshing,
+        "the guard flag is untouched by the no-op call"
+    );
+}
+
+/// Robustness: re-enabling a remote through `toggle_remote_enabled`
+/// clears its persisted disabled flag, the restore half of "toggling a
+/// remote off then on restores it". The disable direction is already
+/// covered end-to-end via a UI click
+/// (`toggling_a_remote_row_persists_the_disabled_flag_for_its_url`); that
+/// test can't also exercise re-enabling in the same `Runtime` session
+/// because disabling repopulates `s.sources` from the (unconfigured,
+/// offline) host, which drops the row the click target lived on. Calling
+/// the function directly sidesteps that and proves the other direction of
+/// the SAME persistence seam `config::set_remote_enabled` round-trips.
+#[test]
+fn toggle_remote_enabled_true_clears_a_previously_disabled_urls_persisted_flag() {
+    let _config_guard = config::use_test_config_dir();
+    let url = "http://re-enable-me.test";
+    config::set_remote_enabled(url, false);
+    assert_eq!(
+        config::load_remotes_disabled(),
+        vec![url.to_string()],
+        "sanity: the url starts disabled"
+    );
+    let mut s = State::new(PlayerHandle::offline());
+
+    toggle_remote_enabled(&mut s, url.to_string(), true);
+
+    assert!(
+        config::load_remotes_disabled().is_empty(),
+        "re-enabling clears the url's persisted disabled flag"
+    );
+}
+
+/// Inc 6 item 4: a connected remote's live `index_version` reading above
+/// the version recorded at its last actual sync (`remote_synced_index`)
+/// shows the "update available" cue with a keyed Sync-now action (reusing
+/// the same reconnect/re-sync control).
+#[test]
+fn update_available_cue_shows_when_live_version_exceeds_the_synced_one() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let url = "http://example.test:8080";
+    let mut status = online_remote_status(url);
+    if let Some(health) = &mut status.remote {
+        health.index_version = Some(4);
+    }
+    s.sources.push(status);
+    s.remote_synced_index.insert(url.to_string(), 3);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("remote-update-0").is_some(),
+        "a newer live index version than the last synced one shows the update cue"
+    );
+    assert!(
+        rt.find("remote-reconnect-0").is_some(),
+        "the cue offers a keyed Sync-now action"
+    );
+}
+
+/// Inc 6 item 4 (negative case): a remote already caught up to its last
+/// synced index version shows no update cue, `online_remote_status`
+/// reports `index_version: Some(3)`, matching what we record as synced.
+#[test]
+fn update_available_cue_is_absent_when_already_caught_up() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let url = "http://example.test:8080";
+    s.sources.push(online_remote_status(url));
+    s.remote_synced_index.insert(url.to_string(), 3);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("remote-update-0").is_none(),
+        "no cue when the live version matches the last synced one"
+    );
+}
+
+/// The periodic poller auto-pulls exactly the connected remotes whose live
+/// catalog version has advanced past the last synced baseline, the same
+/// predicate as the "update available" cue, but driving an automatic
+/// re-sync rather than a manual button. (Selection only; the reconnect glue
+/// is the already-tested `reconnect_remote_now`.)
+#[test]
+fn remotes_needing_sync_picks_only_the_advanced_connected_ones() {
+    let mut s = settings_state(&[], &[]);
+    let fresh = "http://fresh.test:8080"; // live 5 > synced 3 -> needs sync
+    let caught_up = "http://same.test:8080"; // live 3 == synced 3 -> no
+    let unseen = "http://new.test:8080"; // live 3, no baseline yet -> no
+
+    let mut fresh_status = online_remote_status(fresh);
+    if let Some(h) = &mut fresh_status.remote {
+        h.index_version = Some(5);
+    }
+    s.sources.push(fresh_status);
+    s.remote_synced_index.insert(fresh.to_string(), 3);
+
+    s.sources.push(online_remote_status(caught_up)); // index_version Some(3)
+    s.remote_synced_index.insert(caught_up.to_string(), 3);
+
+    s.sources.push(online_remote_status(unseen)); // Some(3), no baseline
+
+    assert_eq!(remotes_needing_sync(&s), vec![fresh.to_string()]);
+}
+
+/// A disabled remote is never auto-pulled even when its server advanced,
+/// its tracks are intentionally out of the aggregate, so re-fetching them
+/// would be pointless churn.
+#[test]
+fn remotes_needing_sync_skips_disabled_remotes() {
+    let mut s = settings_state(&[], &[]);
+    let url = "http://off.test:8080";
+    let mut status = online_remote_status(url);
+    status.enabled = false;
+    if let Some(h) = &mut status.remote {
+        h.index_version = Some(9);
+    }
+    s.sources.push(status);
+    s.remote_synced_index.insert(url.to_string(), 1);
+    assert!(remotes_needing_sync(&s).is_empty());
+}
+
+/// An offline remote (no live index reading) is not auto-pulled, there is
+/// nothing to compare against, and reconnecting it is the offline row's job,
+/// not the version-advanced auto-sync's.
+#[test]
+fn remotes_needing_sync_skips_offline_remotes() {
+    let mut s = settings_state(&[], &[]);
+    let url = "http://down.test:8080";
+    s.sources.push(offline_remote_status(url)); // index_version None
+    s.remote_synced_index.insert(url.to_string(), 1);
+    assert!(remotes_needing_sync(&s).is_empty());
+}
+
+/// The Rescan action force-resyncs every ENABLED remote regardless of a
+/// detected version change (a plain local-root reconcile rebuilds remote
+/// tracks from cached blobs and would miss server-side additions); a
+/// disabled remote and local roots are excluded.
+#[test]
+fn enabled_remote_urls_lists_enabled_remotes_only() {
+    let mut s = settings_state(&[], &[]);
+    let on = "http://on.test:8080";
+    let off = "http://off.test:8080";
+    s.sources.push(online_remote_status(on));
+    let mut disabled = online_remote_status(off);
+    disabled.enabled = false;
+    s.sources.push(disabled);
+    s.sources.push(SourceStatus {
+        path: PathBuf::from("/music"),
+        enabled: true,
+        available: true,
+        track_count: 3,
+        kind: SourceKind::Local {
+            path: PathBuf::from("/music"),
+        },
+        remote: None,
+        index_skew: None,
+    });
+    assert_eq!(enabled_remote_urls(&s), vec![on.to_string()]);
+}
+
+/// Several remotes advancing at once are all returned, in `sources` order,
+/// the poller pulls each rather than only the first it finds.
+#[test]
+fn remotes_needing_sync_returns_all_advanced_in_source_order() {
+    let mut s = settings_state(&[], &[]);
+    for (url, live) in [("http://a.test:8080", 4u64), ("http://b.test:8080", 7)] {
+        let mut st = online_remote_status(url);
+        if let Some(h) = &mut st.remote {
+            h.index_version = Some(live);
+        }
+        s.sources.push(st);
+        s.remote_synced_index.insert(url.to_string(), 1);
+    }
+    assert_eq!(
+        remotes_needing_sync(&s),
+        vec![
+            "http://a.test:8080".to_string(),
+            "http://b.test:8080".to_string()
+        ],
+    );
+}
+
+/// Only a STRICTLY greater live version counts: a live reading at or below
+/// the synced baseline (a server reindex that lowered the counter, or a
+/// stale probe) must not trigger a pointless re-sync. Guards `>` vs `>=`/`!=`.
+#[test]
+fn remotes_needing_sync_ignores_a_live_version_at_or_below_baseline() {
+    let mut s = settings_state(&[], &[]);
+    let url = "http://roll.test:8080";
+    let mut st = online_remote_status(url);
+    if let Some(h) = &mut st.remote {
+        h.index_version = Some(2); // below the synced baseline
+    }
+    s.sources.push(st);
+    s.remote_synced_index.insert(url.to_string(), 5);
+    assert!(remotes_needing_sync(&s).is_empty());
+}
+
+/// The auto-sync converges: once a pull records the fresh version as synced
+/// (`record_synced_index`), the same remote no longer needs syncing, the
+/// loop-prevention guarantee that keeps the 30s poller from re-pulling an
+/// already-current remote forever.
+#[test]
+fn remotes_needing_sync_is_empty_after_recording_the_synced_index() {
+    let mut s = settings_state(&[], &[]);
+    let url = "http://conv.test:8080";
+    let mut st = online_remote_status(url);
+    if let Some(h) = &mut st.remote {
+        h.index_version = Some(8);
+    }
+    s.sources.push(st);
+    s.remote_synced_index.insert(url.to_string(), 3);
+    assert_eq!(remotes_needing_sync(&s), vec![url.to_string()]);
+
+    // Simulate the successful pull catching the baseline up to the live
+    // version (what `reconnect_remote_now` does via `record_synced_index`).
+    let sources = s.sources.clone();
+    record_synced_index(&mut s, url, &sources);
+    assert!(
+        remotes_needing_sync(&s).is_empty(),
+        "after the pull records the fresh version, the remote is caught up",
+    );
+}
+
+/// No remotes at all (only local roots) → nothing to force-resync on Rescan.
+#[test]
+fn enabled_remote_urls_is_empty_with_only_local_sources() {
+    let mut s = settings_state(&[], &[]);
+    s.sources.push(SourceStatus {
+        path: PathBuf::from("/music"),
+        enabled: true,
+        available: true,
+        track_count: 3,
+        kind: SourceKind::Local {
+            path: PathBuf::from("/music"),
+        },
+        remote: None,
+        index_skew: None,
+    });
+    assert!(enabled_remote_urls(&s).is_empty());
+}
+
+/// The leading enable toggle is a focusable control that disables its source:
+/// clicking it flips `enabled` off and the (now-disabled) source stops
+/// contributing tracks, emptying the aggregated library.
+#[test]
+fn toggling_a_source_disables_it() {
+    // The toggle persists via apply_and_save, isolate config to a temp dir.
+    let _config_guard = config::use_test_config_dir();
+    let dir = testdata_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(std::slice::from_ref(&dir), &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Precondition: an enabled, available source contributes its tracks.
+    assert!(rt.state.sources[0].enabled, "source starts enabled");
+    assert!(
+        !rt.state.library.is_empty(),
+        "an enabled source contributes tracks"
+    );
+    let toggle = "enable-0".to_string();
+    assert!(
+        el_info(&rt, &toggle).focusable,
+        "the enable toggle is keyboard-focusable"
+    );
+    click_key(&mut rt, &toggle);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        !rt.state.sources[0].enabled,
+        "clicking the toggle disables the source"
+    );
+    assert!(
+        rt.state.library.is_empty(),
+        "a disabled source contributes no tracks"
+    );
+}
+
+#[test]
+fn sidebar_has_library_and_settings_nav() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        State::new(PlayerHandle::offline()),
+        view,
+        (1100.0, 720.0),
+        env,
+    );
+    rt.frame(0.0);
+    assert!(rt.find("nav-library").is_some());
+    assert!(rt.find("nav-settings").is_some());
+}
+
+#[test]
+fn settings_shows_appearance_theme_options() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("appearance").is_some(),
+        "Settings has an Appearance section"
+    );
+    assert!(rt.find("theme-card-system").is_some());
+    assert!(rt.find("theme-card-day").is_some());
+    assert!(rt.find("theme-card-night").is_some());
+    assert!(rt.find("album-year-original").is_some());
+    assert!(rt.find("album-year-release").is_some());
+}
+
+#[test]
+fn settings_shows_replaygain_section_with_modes_and_preamp() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Audio;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("sp-stage-replaygain").is_some(),
+        "Settings → Audio has a ReplayGain stage card"
+    );
+    for key in ["rg-off", "rg-track", "rg-album", "rg-preamp"] {
+        assert!(rt.find(key).is_some(), "ReplayGain control {key} present");
+    }
+}
+
+/// Settings toggle buttons match the old app's control metrics: ~36 pt tall
+/// (py 8 + a 14 pt label), the same button height the original's settings
+/// controls use. Measured on the album-year toggle (the theme picker is now
+/// a grid of taller preview cards, not a toggle row).
+#[test]
+fn settings_toggle_buttons_are_36pt_tall() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let ([_, _, _, h], _) = rt
+        .presented("album-year-original")
+        .expect("the Appearance section renders a toggle button");
+    assert!(
+        (h - 36.0).abs() <= 4.0,
+        "a settings toggle is ~36 pt tall (old app's control height), got {h}"
+    );
+}
+
+/// The slider thumb is hidden at rest and fades in on hover, the old app's
+/// ProgressBar `opacity: isHovering ? 1 : 0`, driven here by `group_opacity`.
+/// Rendered as a lone slider so the `knob` key is unambiguous.
+#[test]
+fn slider_thumb_is_hidden_until_hover() {
+    fn solo_slider(_s: &State, cx: &mut Cx<State>) -> El {
+        let p = theme::day();
+        col().padding(40.0).child(crate::views::slider::slider(
+            "solo",
+            0.5,
+            false,
+            cx,
+            &p,
+            |_s: &mut State, _v: f32| {},
+            |_s: &mut State, _v: f32| {},
+        ))
+    }
+    let env = Env {
+        system_dark: false,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        State::new(PlayerHandle::offline()),
+        solo_slider,
+        (400.0, 200.0),
+        env,
+    );
+    for _ in 0..10 {
+        rt.frame(0.05);
+    }
+    let (_, rest) = rt.presented("solo-knob").expect("the slider thumb renders");
+    assert!(rest < 0.2, "thumb is hidden at rest (opacity {rest})");
+
+    let (cx_pt, cy_pt) = rt.find("solo").expect("the slider is present");
+    rt.pointer_move(cx_pt, cy_pt);
+    for _ in 0..16 {
+        rt.frame(0.05);
+    }
+    let (_, hov) = rt.presented("solo-knob").expect("the slider thumb renders");
+    assert!(hov > 0.8, "thumb fades in on hover (opacity {hov})");
+}
+
+/// Transport controls are disabled, dimmed to 0.5 and inert, when there is
+/// no current track, as the old app's `disabled={!hasCurrentTrack}` →
+/// `opacity-0.5`; full opacity once a track is loaded.
+#[test]
+fn transport_is_disabled_with_no_current_track() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // Nothing loaded → the play/pause button is dimmed.
+    let mut idle = State::new(PlayerHandle::offline());
+    idle.sidebar_collapsed = false; // the transport lives in the sidebar
+    let mut rt = Runtime::new(idle, view, (1100.0, 720.0), env);
+    for _ in 0..6 {
+        rt.frame(0.05);
+    }
+    let (_, off) = rt.presented("play-pause").expect("transport renders");
+    assert!(
+        (off - 0.5).abs() < 0.12,
+        "disabled transport is dimmed to ~0.5 (opacity {off})"
+    );
+
+    // A loaded track → full opacity.
+    let mut live = State::new(PlayerHandle::offline());
+    live.sidebar_collapsed = false;
+    live.now_playing_id = Some(42);
+    let mut rt = Runtime::new(live, view, (1100.0, 720.0), env);
+    for _ in 0..6 {
+        rt.frame(0.05);
+    }
+    let (_, on) = rt.presented("play-pause").expect("transport renders");
+    assert!(on > 0.9, "enabled transport is full opacity (opacity {on})");
+}
+
+/// The play button of an album that is already playing toggles pause/resume
+/// (the old app's MediaCard), instead of restarting it from the top,
+/// end-to-end through the real button press, not just the decision fn.
+#[test]
+fn the_play_button_of_the_active_album_toggles_instead_of_restarting() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")]; // album "Alb", ids 1,2
+    s.route = Route::Albums;
+    s.now_playing_id = Some(1); // a track of this album is the current one
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "play-btn");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::TogglePlay],
+        "an already-playing album toggles rather than restarting"
+    );
+}
+
+fn album_track(id: u32, title: &str) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(title.to_string()),
+        artist: Some("A".into()),
+        album: Some("Alb".into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some("Alb")),
+        ..Default::default()
+    }
+}
+
+fn artist_track(id: u32, artist: &str) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some(artist.into()),
+        album: Some("Alb".into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some("Alb")),
+        ..Default::default()
+    }
+}
+
+fn genre_track(id: u32, genre: &str) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some("A".into()),
+        album: Some("Alb".into()),
+        genre: Some(genre.into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some("Alb")),
+        ..Default::default()
+    }
+}
+
+/// The sidebar offers an Artists nav entry alongside Tracks and Albums.
+#[test]
+fn the_sidebar_offers_an_artists_nav_item() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("nav-artists").is_some(),
+        "the Artists nav item renders"
+    );
+}
+
+/// Clicking an artist card opens that artist's detail page (and issues no
+/// playback), the library grouped by artist, first-seen order.
+#[test]
+fn clicking_an_artist_card_opens_the_detail_page() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![artist_track(1, "Bach"), artist_track(2, "Satie")];
+    s.route = Route::Artists;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    click(&mut rt, "card-text"); // the first grouped artist's title (Bach)
+    assert!(
+        matches!(rt.state.route, Route::Artist),
+        "the card opens the artist detail page"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Bach"));
+    assert!(
+        rt.state.host.recorded_commands().is_empty(),
+        "opening an artist does not start playback"
+    );
+}
+
+/// The artist detail page lists the artist's tracks, with a Play All that
+/// plays them from the top and a back link.
+#[test]
+fn the_artist_detail_lists_tracks_with_play_all_and_back() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        artist_track(1, "Bach"),
+        artist_track(2, "Bach"),
+        artist_track(3, "Satie"),
+    ];
+    s.route = Route::Artist;
+    s.open_artist = Some("Bach".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("artist-header").is_some(),
+        "the detail header renders"
+    );
+    assert!(rt.find("detail-back").is_some(), "a back link renders");
+    assert!(
+        rt.find("track-1").is_some(),
+        "the artist's tracks are listed (shared track row, keyed by id)"
+    );
+    assert!(
+        rt.find("track-cover-1").is_none(),
+        "artist Top-Songs rows show no cover thumbnail (the artist avatar is the hero)"
+    );
+    click(&mut rt, "artist-play-all");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 0
+        }],
+        "Play All plays only this artist's tracks, from the top"
+    );
+}
+
+/// The artist detail's Top-Songs rows share the one `views::track_row`
+/// with the main track list and the album detail page, so a remote
+/// track there shows the same cloud badge + hover tooltip too.
+#[test]
+fn the_artist_detail_page_shows_the_remote_badge_for_a_remote_track() {
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        soul_player_host::TrackView {
+            id: 1,
+            title: Some("Streamed".into()),
+            artist: Some("Bach".into()),
+            album: Some("Alb".into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: Some("listen.home.lan".into()),
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+        soul_player_host::TrackView {
+            id: 2,
+            title: Some("OnDisk".into()),
+            artist: Some("Bach".into()),
+            album: Some("Alb".into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+    ];
+    s.route = Route::Artist;
+    s.open_artist = Some("Bach".into());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let badge_visible = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.opacity > 0.01)
+    };
+    assert!(
+        badge_visible(&rt, "track-remote-1"),
+        "a remote track's artist-detail row should show the remote badge"
+    );
+    assert!(
+        !badge_visible(&rt, "track-remote-2"),
+        "a local track's artist-detail row should not show a remote badge"
+    );
+    let help = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("track-remote-1"))
+        .and_then(|e| e.help);
+    assert_eq!(
+        help.as_deref(),
+        Some("Streams from listen.home.lan"),
+        "the artist-detail remote badge's tooltip should name the source host"
+    );
+}
+
+/// The artist detail shows both a Top-Songs section and a Discography grid.
+#[test]
+fn the_artist_detail_has_top_songs_and_discography() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    // Two albums for Bach so the discography has cards to show.
+    s.library = vec![
+        artist_album_track(1, "Bach", "Cello Suites"),
+        artist_album_track(2, "Bach", "Cello Suites"),
+        artist_album_track(3, "Bach", "Goldberg"),
+    ];
+    s.route = Route::Artist;
+    s.open_artist = Some("Bach".into());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0); // second frame: discography grid reads its committed width
+    assert!(
+        rt.find("artist-header").is_some(),
+        "the circular hero renders"
+    );
+    assert!(
+        rt.find("artist-top-songs").is_some(),
+        "Top Songs section renders"
+    );
+    assert!(
+        rt.find("artist-discography").is_some(),
+        "Discography section renders"
+    );
+    assert!(
+        rt.find("artist-disc-0").is_some(),
+        "a discography album card renders"
+    );
+}
+
+#[test]
+fn discography_grid_list_toggle_switches_and_lists_navigate() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        artist_album_track(1, "Bach", "Cello Suites"),
+        artist_album_track(2, "Bach", "Goldberg"),
+    ];
+    s.route = Route::Artist;
+    s.open_artist = Some("Bach".into());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    // Default is grid: cards present, no rows.
+    assert!(rt.find("artist-disc-0").is_some(), "grid cards by default");
+    assert!(rt.find("artist-disc-row-0").is_none());
+    // Switch to list.
+    click(&mut rt, "disc-toggle-list");
+    assert!(rt.state.discography_list, "toggle flips to list");
+    // The list is a brand-new subtree (replacing the grid), so it enter-animates
+    // from opacity 0; settle instantly so its rows are pickable (matches the
+    // settle_all pattern used elsewhere in this module).
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("artist-disc-row-0").is_some(), "list rows render");
+    assert!(rt.find("artist-disc-0").is_none(), "grid cards gone");
+    // A list row opens the album (through the back-stack).
+    click(&mut rt, "artist-disc-row-0");
+    assert!(
+        matches!(rt.state.route, Route::Album),
+        "a list row opens the album"
+    );
+    assert_eq!(
+        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
+        Some("Cello Suites")
+    );
+}
+
+/// A discography album card opens that album's detail page.
+#[test]
+fn a_discography_card_opens_the_album() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        artist_album_track(1, "Bach", "Cello Suites"),
+        artist_album_track(2, "Bach", "Goldberg"),
+    ];
+    s.route = Route::Artist;
+    s.open_artist = Some("Bach".into());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    click(&mut rt, "card-text"); // first disc card's title area (Cello Suites)
+    assert!(
+        matches!(rt.state.route, Route::Album),
+        "a disc card opens the album"
+    );
+    assert_eq!(
+        rt.state.open_album,
+        Some(AlbumRef {
+            key: crate::views::albums::test_album_key(Some("Cello Suites")),
+            name: "Cello Suites".into(),
+            album: None,
+        }),
+        "the card opens the album by identity, with its title as the fallback"
+    );
+}
+
+#[test]
+fn back_returns_to_where_you_came_from() {
+    // Artist → (Discography) → Album → Back must return to the ARTIST, not the
+    // hardcoded Albums parent.
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        artist_album_track(1, "Bach", "Cello Suites"),
+        artist_album_track(2, "Bach", "Goldberg"),
+    ];
+    s.route = Route::Artists;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "card-text"); // open the artist (Bach), pushes Artists
+    assert!(matches!(rt.state.route, Route::Artist));
+    // The artist detail page is a brand-new subtree this frame, so its cards
+    // enter-animate from opacity 0; settle instantly so the disc card below is
+    // pickable (matches the settle_all pattern used elsewhere in this module).
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    click(&mut rt, "card-text"); // first Discography album, pushes the artist
+    assert!(
+        matches!(rt.state.route, Route::Album),
+        "a disc card opens the album"
+    );
+    // Same reason: the album detail page just mounted this frame.
+    rt.settle_all();
+    rt.frame(0.0);
+    click(&mut rt, "detail-back"); // Back
+    assert!(
+        matches!(rt.state.route, Route::Artist),
+        "back returns to the artist"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Bach"));
+    // The artist detail page is remounted on the way back too.
+    rt.settle_all();
+    rt.frame(0.0);
+    click(&mut rt, "detail-back"); // Back again
+    assert!(
+        matches!(rt.state.route, Route::Artists),
+        "and then to the Artists list"
+    );
+}
+
+#[test]
+fn back_falls_back_to_the_parent_with_an_empty_stack() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Album; // reached without history (e.g. deep link)
+    go_back(&mut s);
+    assert!(matches!(s.route, Route::Albums), "album → albums");
+    s.route = Route::Genre;
+    go_back(&mut s);
+    assert!(matches!(s.route, Route::Genres), "genre → genres");
+    s.route = Route::Playlist;
+    go_back(&mut s);
+    assert!(matches!(s.route, Route::Playlists), "playlist → playlists");
+}
+
+/// The sidebar offers a Playlists destination.
+#[test]
+fn sidebar_has_a_playlists_destination() {
+    assert!(views::sidebar::NAV_DEFS.iter().any(|d| d.id == "playlists"));
+}
+
+/// Opening a playlist's detail page sets `route` + `open_playlist`; `go_back`
+/// returns to the Playlists list. The playlist comes from a real on-disk
+/// store (via `State::new`'s `PlaylistStore::load`) in the test thread's
+/// own config dir.
+#[test]
+fn opening_a_playlist_sets_open_playlist_and_back_returns() {
+    let _guard = config::use_test_config_dir();
+    let mut store = playlists::PlaylistStore::load();
+    let id = store.create("P");
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Playlists; // as if opened from the Playlists list
+    navigate_to(&mut s, Route::Playlist, None, None, None, Some(id));
+    assert!(matches!(s.route, Route::Playlist));
+    assert_eq!(s.open_playlist, Some(id));
+    go_back(&mut s);
+    assert!(matches!(s.route, Route::Playlists));
+}
+
+/// Partially-typed New-playlist text does not survive leaving the page
+/// (via navigate_to, go_back, or a sidebar tab).
+#[test]
+fn new_playlist_field_text_is_cleared_on_navigate_away() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Playlists;
+    s.playlist_new_buf = rune::TextEdit::new("half typed");
+    s.playlist_search = rune::TextEdit::new("road");
+    s.playlists_adding = true;
+    navigate_to(&mut s, Route::Albums, None, None, None, None);
+    assert_eq!(s.playlist_new_buf.text, "");
+    assert_eq!(s.playlist_search.text, "", "the grid search clears too");
+    assert!(!s.playlists_adding, "the New-playlist toggle resets");
+    s.playlist_new_buf = rune::TextEdit::new("again");
+    s.playlist_search = rune::TextEdit::new("focus");
+    go_back(&mut s);
+    assert_eq!(s.playlist_new_buf.text, "");
+    assert_eq!(s.playlist_search.text, "");
+}
+
+/// The shared browse-page search is BOUNDED, not full-width: on a wide
+/// window the search box caps at `SEARCH_MAX_W` rather than stretching edge
+/// to edge (the user-reported "search shouldn't be full width"). Checked on
+/// two pages that route through the shared `page_search_bar`.
+#[test]
+fn browse_search_is_bounded_not_full_width() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let cap = views::library::SEARCH_MAX_W;
+    for (route, bar_key, box_key) in [
+        (Route::Albums, "albums-search-bar", "albums-search-box"),
+        (Route::Artists, "artists-search-bar", "artists-search-box"),
+    ] {
+        let mut s = populated_state();
+        s.route = route;
+        // A wide window so an unbounded search would stretch far past the cap.
+        let mut rt = Runtime::new(s, view, (1280.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find(bar_key).is_some(), "{bar_key} renders");
+        let w = el_info(&rt, box_key).rect[2];
+        assert!(
+            w <= cap + 1.0,
+            "{box_key} width {w} should be bounded to <= {cap} on a wide window"
+        );
+        assert!(
+            w > 200.0,
+            "{box_key} width {w} should still grow to a usable width"
+        );
+    }
+}
+
+/// The Albums/Artists grid search boxes are ephemeral, same convention as
+/// `genre_search`/`playlist_new_buf`: partially-typed text in either one
+/// does not survive leaving the page, whether via `navigate_to`,
+/// `go_back`, or a sidebar tab switch.
+#[test]
+fn albums_and_artists_search_are_cleared_on_navigate_away() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Albums;
+    s.album_search = rune::TextEdit::new("crooked");
+    s.artist_search = rune::TextEdit::new("pavement");
+    navigate_to(&mut s, Route::Artists, None, None, None, None);
+    assert_eq!(s.album_search.text, "");
+    assert_eq!(s.artist_search.text, "");
+
+    s.album_search = rune::TextEdit::new("again");
+    s.artist_search = rune::TextEdit::new("again");
+    go_back(&mut s);
+    assert_eq!(s.album_search.text, "");
+    assert_eq!(s.artist_search.text, "");
+
+    // A sidebar tab switch clears both too (the same nav-item `on_press`
+    // that already clears `genre_search`/`playlist_new_buf`).
+    s.album_search = rune::TextEdit::new("once more");
+    s.artist_search = rune::TextEdit::new("once more");
+    s.sidebar_collapsed = false;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "nav-genres");
+    assert_eq!(rt.state.album_search.text, "");
+    assert_eq!(rt.state.artist_search.text, "");
+}
+
+/// With more than five tracks, Show more expands the Top-Songs list.
+#[test]
+fn show_more_expands_top_songs() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = (1..=7)
+        .map(|i| artist_album_track(i, "Bach", "Cello Suites"))
+        .collect();
+    s.route = Route::Artist;
+    s.open_artist = Some("Bach".into());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Only the first five tracks show (ids 1..=5); the sixth row (id 6) is hidden.
+    assert!(rt.find("track-5").is_some(), "the fifth track shows");
+    assert!(rt.find("track-6").is_none(), "the sixth is collapsed");
+    assert!(
+        rt.find("artist-top-toggle").is_some(),
+        "a Show more toggle renders"
+    );
+    click(&mut rt, "artist-top-toggle");
+    assert!(rt.state.artist_top_expanded, "the toggle expands Top Songs");
+    assert!(
+        rt.find("track-6").is_some(),
+        "the sixth track shows once expanded"
+    );
+}
+
+fn artist_album_track(id: u32, artist: &str, album: &str) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some(artist.into()),
+        album: Some(album.into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some(album)),
+        ..Default::default()
+    }
+}
+
+/// The sidebar offers a Genres nav entry, and pressing it switches the route
+/// to the Genres page.
+#[test]
+fn the_sidebar_offers_a_genres_nav_item_that_switches_route() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("nav-genres").is_some(),
+        "the Genres nav item renders"
+    );
+    click(&mut rt, "nav-genres");
+    assert!(
+        matches!(rt.state.route, Route::Genres),
+        "pressing the nav item switches to the Genres page"
+    );
+}
+
+/// Clicking a genre tile opens that genre's detail page (and issues no
+/// playback), the library grouped by genre, first-seen order.
+#[test]
+fn clicking_a_genre_opens_the_detail_page() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![genre_track(1, "Rock"), genre_track(2, "Jazz")];
+    s.route = Route::Genres;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    click(&mut rt, "genre-tile-0"); // the first grouped genre (Rock)
+    assert!(
+        matches!(rt.state.route, Route::Genre),
+        "the row opens the genre detail page"
+    );
+    assert_eq!(rt.state.open_genre.as_deref(), Some("Rock"));
+    assert!(
+        rt.state.host.recorded_commands().is_empty(),
+        "opening a genre does not start playback"
+    );
+}
+
+/// The genre detail page lists the genre's tracks, with a Play All that plays
+/// them from the top and a back link.
+#[test]
+fn the_genre_detail_lists_tracks_with_play_all_and_back() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        genre_track(1, "Rock"),
+        genre_track(2, "Rock"),
+        genre_track(3, "Jazz"),
+    ];
+    s.route = Route::Genre;
+    s.open_genre = Some("Rock".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("genre-header").is_some(),
+        "the detail header renders"
+    );
+    assert!(rt.find("detail-back").is_some(), "a back link renders");
+    assert!(
+        rt.find("track-1").is_some(),
+        "the genre's tracks are listed (shared track row, keyed by id)"
+    );
+    assert!(
+        rt.find("track-cover-1").is_some(),
+        "genre rows show the 32px cover thumbnail (full Tracks-table parity)"
+    );
+    click(&mut rt, "genre-play-all");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 0
+        }],
+        "Play All plays only this genre's tracks, from the top"
+    );
+}
+
+/// The genre hero shows a generated cover (seeded from the genre name), not the old
+/// muted music-note icon tile. The generated cover fills the full `DETAIL_COVER`
+/// square (176); the icon tile was a smaller 120 box, so the drawn width distinguishes
+/// the two without peeking at pixels.
+#[test]
+fn the_genre_hero_shows_a_generated_cover_not_an_icon_tile() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![genre_track(1, "Rock"), genre_track(2, "Rock")];
+    s.route = Route::Genre;
+    s.open_genre = Some("Rock".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let (rect, _) = rt
+        .presented("genre-cover")
+        .expect("the genre hero renders a cover");
+    assert!(
+        rect[2] > 150.0,
+        "the genre hero shows the full-size generated cover (176), not the 120 icon tile (drawn width {})",
+        rect[2]
+    );
+}
+
+#[test]
+fn genre_in_page_search_filters_the_track_list() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    // Two tracks with distinct titles in the one genre.
+    s.library = vec![
+        soul_player_host::TrackView {
+            id: 1,
+            title: Some("Blue".into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Jazz".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+        soul_player_host::TrackView {
+            id: 2,
+            title: Some("Green".into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Jazz".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+    ];
+    s.route = Route::Genre;
+    s.open_genre = Some("Jazz".into());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("genre-search").is_some(), "the search box renders");
+    assert!(
+        rt.find("track-1").is_some() && rt.find("track-2").is_some(),
+        "both tracks show"
+    );
+    // Type a query that matches only "Blue" (track 1).
+    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
+    rt.frame(0.0);
+    assert!(rt.find("track-1").is_some(), "the match stays");
+    assert!(
+        rt.find("track-2").is_none(),
+        "the non-match is filtered out"
+    );
+}
+
+/// Toggling the shared Tracks loudness sort reorders the genre's track list, the same
+/// control and state the Tracks page uses. Two tracks whose DR order differs from their
+/// base (title) order must swap top-to-bottom when DR sort turns on.
+#[test]
+fn toggling_the_loudness_sort_reorders_the_genre_list() {
+    fn dr_track(id: u32, title: &str, dr: f32) -> soul_player_host::TrackView {
+        soul_player_host::TrackView {
+            id,
+            title: Some(title.into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Jazz".into()),
+            duration_secs: 1.0,
+            loudness: Some(soul_player_host::TrackLoudness {
+                integrated_lufs: -14.0,
+                lra: 5.0,
+                true_peak_dbtp: -1.0,
+                plr: 8.0,
+                dr,
+            }),
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        }
+    }
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.show_loudness_columns = true;
+    // Base (title) order is track 1 ("Aaa") then track 2 ("Bbb"); DR order is the
+    // reverse (track 2 has the higher DR, so it sorts first under DR).
+    s.library = vec![dr_track(1, "Aaa", 6.0), dr_track(2, "Bbb", 14.0)];
+    s.route = Route::Genre;
+    s.open_genre = Some("Jazz".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Row order top-to-bottom, read by each row's vertical position.
+    let order = |rt: &Runtime<State>| -> Vec<u32> {
+        let mut rows: Vec<(f32, u32)> = [1u32, 2]
+            .iter()
+            .filter_map(|&id| rt.find(&format!("track-{id}")).map(|(_, y)| (y, id)))
+            .collect();
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        rows.into_iter().map(|(_, id)| id).collect()
+    };
+    assert_eq!(order(&rt), vec![1, 2], "base order follows the title axis");
+
+    // Turn on the DR sort, the way `set_loudness_sort` does: record it AND physically
+    // re-sort the library (its `host.views_by` re-fetch is skipped here since this
+    // headless handle has no scanned library to re-fetch). The genre list then
+    // reorders exactly as the Tracks page does.
+    rt.update(|st: &mut State, _tx: &mut Tx| {
+        st.loudness_sort = Some(LoudnessKey::Dr);
+        sort_by_loudness(&mut st.library, LoudnessKey::Dr);
+    });
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let sorted_ids = rt.state.visible_genre_tracks("Jazz", &[2, 1], "").1;
+    assert_eq!(
+        &*sorted_ids,
+        &[2, 1],
+        "visible_genre_tracks returns the genre in DR order (track 2 first)"
+    );
+    assert_eq!(
+        order(&rt),
+        vec![2, 1],
+        "DR sort puts the higher-DR track (2) first"
+    );
+}
+
+// ── Configurable navigation + Home ───────────────────────────────────────
+
+#[test]
+fn the_sidebar_offers_a_home_nav_item_by_default() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.nav_hidden = Vec::new();
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("nav-home").is_some(),
+        "Home is a nav item, shown by default"
+    );
+}
+
+/// At rest a hidden nav item is fully collapsed away (reveal progress 0), not
+/// rendered at all; shown items remain.
+#[test]
+fn a_hidden_nav_item_is_absent_at_rest() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.nav_hidden = vec!["artists".into(), "home".into()];
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // A hidden item stays mounted (so toggling it never runs Rune's removal
+    // animation) but collapsed to 0×0 and fully transparent, so nothing of it
+    // shows. It is still in the element tree, so test visibility by opacity.
+    let visible = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.opacity > 0.01)
+    };
+    assert!(!visible(&rt, "nav-artists"), "a hidden item is invisible");
+    assert!(!visible(&rt, "nav-home"));
+    assert!(visible(&rt, "nav-albums"), "shown items remain");
+    assert!(visible(&rt, "nav-library"));
+}
+
+#[test]
+fn toggling_navigation_in_settings_hides_the_item_and_persists() {
+    // Redirect config to a scratch dir so the real user config is untouched.
+    let _config_guard = config::use_test_config_dir();
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.route = Route::Settings;
+    // Start from a known nav state (we assert the default, then the toggle).
+    s.nav_hidden.clear();
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let visible = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.opacity > 0.01)
+    };
+    assert!(rt.state.nav_visible("albums"), "albums shown by default");
+    assert!(visible(&rt, "nav-albums"));
+    click(&mut rt, "nav-toggle-albums");
+    assert!(!rt.state.nav_visible("albums"), "the toggle hides albums");
+    assert!(
+        config::load_nav_hidden().iter().any(|h| h == "albums"),
+        "the choice persists to (the test) config"
+    );
+    // Once hidden, the row collapses and fades to transparent (the accessor
+    // reports 0 for a hidden item, so it reads invisible even without the poll).
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !visible(&rt, "nav-albums"),
+        "the hidden item is no longer drawn once the reveal finishes"
+    );
+}
+
+/// The inline profile-rename editor commits on blur. Start a rename, type a new
+/// name, then let the field lose focus (click away, or Escape) WITHOUT pressing
+/// Enter: the poll's blur-commit applies the typed name and closes the editor,
+/// rather than stranding the field open (which also locked the profile switcher
+/// away and dropped the edit). Mirrors the eq_edit / dsp_rename blur guarantees.
+#[test]
+fn profile_rename_commits_on_blur_instead_of_stranding_the_field() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    start_profile_rename(&mut s);
+    assert!(s.profile_rename.is_some(), "the rename editor opens");
+    // Type a new name, then blur the field (focus lost) without pressing Enter.
+    s.profile_rename_buf = rune::TextEdit::new("Live Mix");
+    s.profile_rename_buf.focused = false;
+
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // Runtime::new doesn't wire the app poll; attach it so the blur-commit runs.
+    rt.poll = Some(spectrum_poll);
+    rt.frame(0.0);
+
+    assert!(
+        rt.state.profile_rename.is_none(),
+        "blur closes the rename editor instead of leaving it stranded open"
+    );
+    assert_eq!(
+        rt.state.profile_set.active().map(|p| p.name.as_str()),
+        Some("Live Mix"),
+        "the typed name was committed on blur, not dropped"
+    );
+}
+
+/// Hiding a nav item plays a *sequential* reveal driven by the poll: first the
+/// label fades while the row keeps full height (nothing below reflows), THEN,
+/// once it's invisible, the height collapses, and finally the row leaves.
+#[test]
+fn hiding_a_nav_item_fades_then_collapses_then_leaves() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.nav_hidden.clear();
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // The reveal is driven by the app poll (it advances `nav_reveal` each frame);
+    // `Runtime::new` doesn't wire it, so attach it here to exercise the real,
+    // frame-by-frame fade+collapse rather than an instant visibility flip.
+    rt.poll = Some(spectrum_poll);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // The row stays mounted throughout (stable structure), so read its height and
+    // opacity straight off `nav-albums`: full height + opacity while fading, then
+    // 0 height + transparent once collapsed. The queue below is the witness that
+    // the collapsed space actually closes without overlapping it.
+    let albums = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("nav-albums"))
+            .map(|e| (e.rect[3], e.opacity))
+    };
+    let queue_y = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("queue"))
+            .map(|e| e.rect[1])
+            .expect("the queue section renders")
+    };
+    let (open_h, _) = albums(&rt).expect("albums starts open");
+    assert!(open_h > 20.0, "open to full height, got {open_h}");
+    let y_open = queue_y(&rt);
+
+    rt.update(|s, _tx| s.nav_hidden = vec!["albums".into()]);
+    // Phase 1 (a couple frames in): the label is FADING, opacity down, but the
+    // row keeps its full height, so the queue has barely moved (the collapse
+    // that would pull it up hasn't started, the fade goes first).
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let (h, op) = albums(&rt).expect("still present while fading");
+    assert!(op < 1.0, "label is fading, opacity {op}");
+    assert!(
+        (h - open_h).abs() < 1.0,
+        "row keeps full height while fading, got {h} (open {open_h})"
+    );
+    assert!(
+        (y_open - queue_y(&rt)).abs() < views::sidebar::NAV_ITEM_H * 0.5,
+        "queue hasn't yet glided up a full row, the fade precedes the collapse"
+    );
+    // Phases 2+3: let it finish, the label leaves, and only now has the queue
+    // glided up a whole row into the collapsed space.
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (_, end_op) = albums(&rt).expect("row stays mounted (stable structure)");
+    assert!(
+        end_op < 0.01,
+        "fully hidden → transparent, opacity {end_op}"
+    );
+    // The collapse lives on the reveal wrapper (the button keeps its intrinsic
+    // height, clipped); the wrapper is what drives to 0.
+    let reveal_h = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("nav-albums-reveal"))
+        .map(|e| e.rect[3])
+        .expect("reveal wrapper stays mounted");
+    assert!(
+        reveal_h < 2.0,
+        "fully hidden → collapsed, wrapper height {reveal_h}"
+    );
+    assert!(
+        queue_y(&rt) < y_open - views::sidebar::NAV_ITEM_H * 0.5,
+        "queue glided up into the collapsed space ({} → {})",
+        y_open,
+        queue_y(&rt)
+    );
+}
+
+#[test]
+fn the_home_page_previews_albums_plays_all_and_opens_one() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.route = Route::Home;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("home-play-all").is_some(), "Home offers Play all");
+    assert!(
+        rt.find("home-album-0").is_some(),
+        "Home previews the library's albums"
+    );
+    click(&mut rt, "home-play-all");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 0
+        }],
+        "Play all plays the whole library from the top"
+    );
+    click(&mut rt, "home-album-0");
+    assert!(
+        matches!(rt.state.route, Route::Album),
+        "an album tile opens its detail page"
+    );
+    assert_eq!(
+        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
+        Some("Alb")
+    );
+}
+
+/// Clicking the card body (its title/artist area, not the play button) opens
+/// the album's detail page and issues no playback command, the old app's
+/// MediaCard navigate-on-body-click.
+#[test]
+fn clicking_the_album_card_body_opens_the_detail_page() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.route = Route::Albums;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "card-text"); // the title/artist area, not the play button
+    assert!(
+        matches!(rt.state.route, Route::Album),
+        "the card body opens the album detail page"
+    );
+    assert_eq!(
+        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
+        Some("Alb")
+    );
+    assert!(
+        rt.state.host.recorded_commands().is_empty(),
+        "navigating does not start playback"
+    );
+}
+
+/// Clicking the small play button plays the album and does NOT navigate, the
+/// counterpart to the body click.
+#[test]
+fn clicking_the_card_play_button_plays_without_navigating() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.route = Route::Albums;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "play-btn");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 0
+        }],
+        "the play button plays the album"
+    );
+    assert!(
+        matches!(rt.state.route, Route::Albums),
+        "the play button does not navigate"
+    );
+}
+
+/// The album detail page lists the album's tracks (click plays from that
+/// position), a Play button, and a back link to the grid.
+#[test]
+fn the_album_detail_page_lists_tracks_with_play_and_back() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name("Alb"));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("album-header").is_some(),
+        "the detail header renders"
+    );
+    assert!(rt.find("album-play-all").is_some(), "a Play-all button");
+    assert!(rt.find("detail-back").is_some(), "a back link");
+    assert!(
+        rt.find("track-1").is_some() && rt.find("track-2").is_some(),
+        "both album tracks are listed (shared track row, keyed by id)"
+    );
+    assert!(
+        rt.find("track-cover-1").is_none(),
+        "album-detail rows show no cover thumbnail (the album art is the hero)"
+    );
+    click(&mut rt, "track-2");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 1
+        }],
+        "clicking a track plays the album from that position"
+    );
+    click(&mut rt, "detail-back");
+    assert!(
+        matches!(rt.state.route, Route::Albums),
+        "back returns to the albums grid"
+    );
+}
+
+/// The album detail page's track rows share the one `views::track_row`
+/// with the main track list, so a track carrying a remote source
+/// (`TrackView::remote_source == Some(host)`) must show the SAME subtle
+/// cloud badge and hover tooltip ([`El::help`]) there too, not just in
+/// the flat library view and the now-playing line; a local track in the
+/// same album shows none.
+#[test]
+fn the_album_detail_page_shows_the_remote_badge_for_a_remote_track() {
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        soul_player_host::TrackView {
+            id: 1,
+            title: Some("Streamed".into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: Some("listen.home.lan".into()),
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+        soul_player_host::TrackView {
+            id: 2,
+            title: Some("OnDisk".into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+    ];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name("Alb"));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let badge_visible = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.opacity > 0.01)
+    };
+    assert!(
+        badge_visible(&rt, "track-remote-1"),
+        "a remote track's album-detail row should show the remote badge"
+    );
+    assert!(
+        !badge_visible(&rt, "track-remote-2"),
+        "a local track's album-detail row should not show a remote badge"
+    );
+    let help = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("track-remote-1"))
+        .and_then(|e| e.help);
+    assert_eq!(
+        help.as_deref(),
+        Some("Streams from listen.home.lan"),
+        "the album-detail remote badge's tooltip should name the source host"
+    );
+}
+
+/// The album detail page's "Play All" pill plays the album from the top.
+#[test]
+fn the_album_detail_play_all_plays_from_the_top() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name("Alb"));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "album-play-all");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 0
+        }],
+        "Play All plays the album from the top"
+    );
+}
+
+/// The album detail header's Play-All pill plays the album from the top.
+#[test]
+fn the_album_detail_play_all_plays_the_album() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name("Alb"));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("album-header").is_some(), "the shared hero renders");
+    assert!(rt.find("album-cover").is_some(), "the hero cover renders");
+    click(&mut rt, "album-play-all");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 0
+        }],
+        "Play All plays the album from the top"
+    );
+}
+
+/// Clicking the row of the track that is already playing toggles pause/resume
+/// (the old app's TrackList current-row control), rather than restarting it.
+#[test]
+fn clicking_the_now_playing_track_row_toggles_pause() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "track-1"); // the current track's row
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::TogglePlay],
+        "re-clicking the playing row pauses, not restarts"
+    );
+}
+
+/// Clicking a different track's row plays the library from that track.
+#[test]
+fn clicking_a_non_playing_track_row_plays_it() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "track-2"); // not the current track
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayContext {
+            ids: vec![1, 2],
+            start: 1
+        }],
+        "clicking another row plays the library from that track"
+    );
+}
+
+/// The speaker icon sends `ToggleMute`; the backend owns the mute state and
+/// the pre-mute level (the mute *rules* are unit-tested in the backend's
+/// `VolumeState`). The UI just dispatches the command and reflects `Tick.muted`.
+#[test]
+fn the_speaker_icon_sends_toggle_mute() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "volume-mute");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::ToggleMute],
+        "the speaker icon toggles mute via the backend"
+    );
+}
+
+/// While muted the volume bar reads 0 (the old app's `displayVolume`), even
+/// though the backend preserves the real level. Measured off the volume
+/// slider's own thumb position (now uniquely keyed `volume-knob`).
+#[test]
+fn a_muted_volume_bar_reads_zero_while_an_unmuted_one_reads_the_level() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let knob_fraction = |muted: bool| -> f32 {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.volume = 0.8;
+        s.muted = muted;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        for _ in 0..3 {
+            rt.frame(0.0); // let the slider read back its own laid-out width
+        }
+        let ([kx, _, _, _], _) = rt.presented("volume-knob").expect("volume knob");
+        let ([tx, _, tw, _], _) = rt.presented("volume-track").expect("volume track");
+        (kx - tx) / tw
+    };
+    assert!(
+        knob_fraction(true) < 0.15,
+        "a muted volume bar reads ~0 (got {:.2})",
+        knob_fraction(true)
+    );
+    assert!(
+        knob_fraction(false) > 0.6,
+        "an unmuted 0.8 bar reads high (got {:.2})",
+        knob_fraction(false)
+    );
+}
+
+/// Clicking the now-playing title/artist opens that track's album detail page
+/// (the old app's TrackInfo navigates to the album).
+#[test]
+fn clicking_the_now_playing_track_opens_its_album() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")]; // album "Alb"
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click(&mut rt, "now-playing-text");
+    assert!(
+        matches!(rt.state.route, Route::Album),
+        "the now-playing title opens its album"
+    );
+    assert_eq!(
+        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
+        Some("Alb")
+    );
+}
+
+/// The now-playing title line shows the remote badge when the current track
+/// streams from a remote source (`TrackView::remote_source`), the one spot
+/// outside the track lists where the badge cleanly fits, since
+/// `now_playing_row` already carries the real `TrackView` the Inc-3 marker
+/// lives on. The badge's hover tooltip ([`El::help`]) names that source.
+#[test]
+fn now_playing_shows_the_remote_badge_for_a_remote_track() {
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = vec![soul_player_host::TrackView {
+        id: 1,
+        title: Some("Streamed".into()),
+        artist: Some("A".into()),
+        album: None,
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: Some("listen.home.lan".into()),
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: 0,
+        ..Default::default()
+    }];
+    s.now_playing_id = Some(1);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let badge = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("track-remote-1") && e.opacity > 0.01);
+    assert!(
+        badge.is_some(),
+        "the now-playing line should show the remote badge for a remote track"
+    );
+    assert_eq!(
+        badge.unwrap().help.as_deref(),
+        Some("Streams from listen.home.lan"),
+        "the badge's hover tooltip should name the remote source"
+    );
+}
+
+// ── Settings → Updates ───────────────────────────────────────────────────
+
+fn updates_rt(status: updater::UpdateStatus, supported: bool) -> Runtime<State> {
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Updates;
+    s.update.supported = supported;
+    s.update.status = status;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt
+}
+
+fn found(version: &str, notes: Option<&str>) -> update::Found {
+    update::Found {
+        version: version.into(),
+        notes: notes.map(str::to_string),
+        switch_to_native: false,
+    }
+}
+
+#[test]
+fn settings_rail_opens_the_updates_page() {
+    let _locale = config::use_test_locale("en");
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Appearance;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("updates").is_none(), "not on the Appearance page");
+    click(&mut rt, "cat-updates");
+    assert_eq!(rt.state.settings_tab, SettingsTab::Updates);
+    for key in [
+        "updates",
+        "update-status",
+        "automatic-updates",
+        "auto-check-toggle",
+        "auto-install-toggle",
+    ] {
+        assert!(rt.find(key).is_some(), "Updates page shows {key}");
+    }
+    click(&mut rt, "cat-about");
+    assert!(rt.find("about").is_some() && rt.find("install-update").is_none());
+}
+
+#[test]
+fn updates_page_offers_check_now_but_no_install_until_an_update_is_found() {
+    let _locale = config::use_test_locale("en");
+    let rt = updates_rt(updater::UpdateStatus::UpToDate, true);
+    assert!(
+        rt.find("check-updates").is_some(),
+        "Check Now is always on offer"
+    );
+    assert!(rt.find("install-update").is_none(), "nothing to install");
+    assert!(rt.find("update-notes").is_none());
+}
+
+#[test]
+fn updates_page_offers_install_and_notes_when_an_update_is_found() {
+    let _locale = config::use_test_locale("en");
+    let rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some("Faster scans."))),
+        true,
+    );
+    assert!(
+        rt.find("install-update").is_some(),
+        "a found update offers Install & Restart"
+    );
+    assert!(
+        rt.find("update-notes").is_some(),
+        "its release notes are shown"
+    );
+    assert!(rt.find("check-updates").is_some());
+    // A downloaded-for-quit update can still be installed right away.
+    let rt = updates_rt(updater::UpdateStatus::Ready(found("9.9.9", None)), true);
+    assert!(rt.find("install-update").is_some());
+    assert!(
+        rt.find("update-notes").is_none(),
+        "no notes, no notes panel"
+    );
+}
+
+#[test]
+fn updates_page_hides_its_actions_while_busy() {
+    let _locale = config::use_test_locale("en");
+    for status in [
+        updater::UpdateStatus::Checking,
+        updater::UpdateStatus::Downloading(found("9.9.9", None)),
+        updater::UpdateStatus::Restarting("9.9.9".into()),
+    ] {
+        let rt = updates_rt(status.clone(), true);
+        assert!(
+            rt.find("check-updates").is_none() && rt.find("install-update").is_none(),
+            "no double-starts while {status:?}"
+        );
+    }
+}
+
+/// A download shows a determinate bar, its size and speed, and the page
+/// still fits in every locale at a roomy and a cramped window. Without a
+/// known size there's no fill to fake.
+#[test]
+fn updates_page_shows_download_progress_in_every_locale() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut failures = Vec::new();
+    for viewport in [(1100.0_f32, 720.0_f32), (900.0, 640.0)] {
+        for &loc in LOCALES {
+            let mut s = settings_state(&[], &[]);
+            s.settings_tab = SettingsTab::Updates;
+            s.update.supported = true;
+            scene_settings_updates_downloading(&mut s);
+            apply_locale(loc);
+            let mut rt = Runtime::new(s, view, viewport, env);
+            rt.frame(0.0);
+            for key in [
+                "update-progress-bar",
+                "update-progress-fill",
+                "update-progress-size",
+                "update-progress-detail",
+            ] {
+                if rt.find(key).is_none() {
+                    failures.push(format!("[{loc}@{}] no {key}", viewport.0));
+                }
+            }
+            for bad in horizontal_overflows(&rt, viewport.0) {
+                failures.push(format!("[{loc}@{}] {bad}", viewport.0));
+            }
+        }
+    }
+    apply_locale("en");
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Updates;
+    s.update.supported = true;
+    s.update.status = updater::UpdateStatus::Downloading(found("9.9.9", None));
+    s.update.progress = Some(scene_download_progress(None));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("update-progress-bar").is_some());
+    assert!(
+        rt.find("update-progress-fill").is_none(),
+        "size unknown: an empty track, not a made-up fraction"
+    );
+
+    // Once the download is done the bar goes with the Downloading state.
+    let rt = updates_rt(updater::UpdateStatus::Ready(found("9.9.9", None)), true);
+    assert!(rt.find("update-progress").is_none());
+}
+
+/// Speed is smoothed, the estimate follows it, and sizes read naturally in
+/// each locale's number format.
+#[test]
+fn download_speed_eta_and_sizes() {
+    let pr = scene_download_progress(Some(43_200_000));
+    let rate = pr.rate.unwrap();
+    assert!(
+        (rate - 2_598_870.0).abs() < 10_000.0,
+        "steady 2.6 MB/s, got {rate}"
+    );
+    assert_eq!(pr.fraction(), Some(18_400_000.0 / 43_200_000.0));
+    assert_eq!(pr.seconds_left(), Some(10), "24.8 MB left at 2.6 MB/s");
+    assert_eq!(scene_download_progress(None).seconds_left(), None);
+
+    let _locale = config::use_test_locale("en");
+    use views::settings::format_size;
+    assert_eq!(format_size(850_000), "850 KB");
+    assert_eq!(format_size(1), "1 KB");
+    assert_eq!(format_size(43_210_000), "43.2 MB");
+    assert_eq!(format_size(1_500_000_000), "1.50 GB");
+    apply_locale("de");
+    assert_eq!(format_size(43_210_000), "43,2 MB");
+    apply_locale("en");
+}
+
+#[test]
+fn updates_page_in_a_build_without_updates_offers_no_actions() {
+    let _locale = config::use_test_locale("en");
+    let rt = updates_rt(updater::UpdateStatus::Idle, false);
+    assert!(rt.find("check-updates").is_none());
+    assert_eq!(
+        views::settings::update_status_text(&rt.state),
+        "Updates are turned off for this build."
+    );
+}
+
+#[test]
+fn update_switches_flip_and_persist() {
+    let _locale = config::use_test_locale("en");
+    // Serializes the process-global AUTO_CHECK/AUTO_INSTALL flags with the
+    // other updater tests that flip them.
+    let _g = config::use_test_config_dir();
+    update::set_auto_check(true);
+    update::set_auto_install(false);
+    let mut rt = updates_rt(updater::UpdateStatus::Idle, true);
+    assert!(
+        rt.state.update.auto_check && !rt.state.update.auto_install,
+        "defaults"
+    );
+    click(&mut rt, "auto-install-toggle");
+    assert!(rt.state.update.auto_install);
+    assert_eq!(config::load_update_prefs(), (true, true), "persisted");
+    assert!(update::auto_install(), "the scheduler sees it");
+    click(&mut rt, "auto-check-toggle");
+    assert!(!rt.state.update.auto_check);
+    assert_eq!(config::load_update_prefs(), (false, true));
+    assert!(!update::auto_check());
+    // Back to defaults (the flags are process-global).
+    click(&mut rt, "auto-check-toggle");
+    click(&mut rt, "auto-install-toggle");
+    assert_eq!(config::load_update_prefs(), (true, false));
+}
+
+#[test]
+fn switching_auto_install_off_drops_a_waiting_download() {
+    let _locale = config::use_test_locale("en");
+    let _g = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    s.update.auto_install = true;
+    s.update.status = updater::UpdateStatus::Ready(found("9.9.9", None));
+    updater::set_auto_install(&mut s, false);
+    assert_eq!(
+        s.update.status,
+        updater::UpdateStatus::Available(found("9.9.9", None)),
+        "no longer installs on quit, still offered"
+    );
+    updater::set_auto_install(&mut s, false);
+    assert!(!s.update.auto_install);
+}
+
+#[test]
+fn a_found_update_is_offered_without_clobbering_one_in_flight() {
+    let _locale = config::use_test_locale("en");
+    let mut s = settings_state(&[], &[]);
+    updater::on_found(&mut s, found("9.9.9", Some("n")));
+    assert_eq!(
+        s.update.status,
+        updater::UpdateStatus::Available(found("9.9.9", Some("n")))
+    );
+    assert!(s.update.last_checked.is_some());
+    // The same version already downloading / ready stays as it is …
+    s.update.status = updater::UpdateStatus::Ready(found("9.9.9", None));
+    updater::on_found(&mut s, found("9.9.9", None));
+    assert!(matches!(s.update.status, updater::UpdateStatus::Ready(_)));
+    // … a newer one replaces it in the offer.
+    updater::on_found(&mut s, found("9.9.10", None));
+    assert_eq!(
+        s.update.status,
+        updater::UpdateStatus::Available(found("9.9.10", None))
+    );
+    // Restarting into an update is never interrupted.
+    s.update.status = updater::UpdateStatus::Restarting("9.9.10".into());
+    updater::on_found(&mut s, found("9.9.11", None));
+    assert!(matches!(
+        s.update.status,
+        updater::UpdateStatus::Restarting(_)
+    ));
+}
+
+#[test]
+fn release_notes_render_as_headings_and_bullets() {
+    let lines = views::settings::release_note_lines(
+        "New\n• Settings → Updates page\n\nFixed\n- A crash\n* Another\n## Heading\nJust a sentence of prose that is long enough to not be a heading.",
+    );
+    assert_eq!(
+        lines,
+        vec![
+            (true, "New".to_string()),
+            (false, "• Settings → Updates page".to_string()),
+            (true, "Fixed".to_string()),
+            (false, "• A crash".to_string()),
+            (false, "• Another".to_string()),
+            (true, "Heading".to_string()),
+            (
+                false,
+                "Just a sentence of prose that is long enough to not be a heading.".to_string()
+            ),
+        ]
+    );
+    // A one-line note (the old manifests: "Soul Player v0.4.1") is plain text.
+    assert_eq!(
+        views::settings::release_note_lines("Soul Player v0.4.1"),
+        vec![(false, "Soul Player v0.4.1".to_string())]
+    );
+}
+
+#[test]
+fn update_status_and_last_checked_read_naturally() {
+    let _locale = config::use_test_locale("en");
+    use std::time::Duration;
+    let mut s = settings_state(&[], &[]);
+    s.update.supported = true;
+    let text = |s: &State| views::settings::update_status_text(s);
+    assert_eq!(text(&s), "Not checked yet.");
+    s.update.status = updater::UpdateStatus::UpToDate;
+    assert_eq!(text(&s), "Soul Player is up to date.");
+    s.update.status = updater::UpdateStatus::Ready(found("1.2.3", None));
+    assert_eq!(
+        text(&s),
+        "Version 1.2.3 is downloaded and installs when you quit Soul Player."
+    );
+    s.update.status = updater::UpdateStatus::Failed(
+        "Could not fetch a valid release JSON from the remote".into(),
+    );
+    assert_eq!(
+        text(&s),
+        "Couldn't reach the update server. Check your internet connection and try again.",
+        "a network failure reads as one, not as the library's error"
+    );
+    s.update.status = updater::UpdateStatus::Failed("signature verification failed".into());
+    assert_eq!(
+        text(&s),
+        "The downloaded update failed its signature check, so it was not installed."
+    );
+    let ago = views::settings::last_checked_text;
+    assert_eq!(ago(Duration::from_secs(20)), "Last checked just now");
+    assert_eq!(ago(Duration::from_secs(5 * 60)), "Last checked 5 min ago");
+    assert_eq!(
+        ago(Duration::from_secs(3 * 3600 + 10)),
+        "Last checked 3 h ago"
+    );
+}
+
+#[test]
+fn settings_nav_lists_categories_and_defaults_to_appearance() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    for key in ["cat-appearance", "cat-music-data", "cat-audio", "cat-about"] {
+        assert!(rt.find(key).is_some(), "settings category rail has {key}");
+    }
+    // The default category is Appearance (theme + language cards); the Audio
+    // category's ReplayGain card isn't rendered until it's selected.
+    assert!(
+        rt.find("appearance").is_some(),
+        "default category shows the Appearance card"
+    );
+    assert!(
+        rt.find("language").is_some(),
+        "Appearance also hosts the Language card"
+    );
+    assert!(
+        rt.find("sp-stage-replaygain").is_none(),
+        "ReplayGain lives under the Audio category, not the default view"
+    );
+}
+
+#[test]
+fn clicking_settings_categories_switches_the_content() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Default category is Appearance.
+    assert!(rt.find("appearance").is_some());
+    assert!(rt.find("sp-stage-replaygain").is_none());
+    // Click Audio → the Output + ReplayGain cards appear, Appearance hides.
+    click_key(&mut rt, "cat-audio");
+    assert!(
+        rt.find("sp-stage-output").is_some(),
+        "Audio shows the Output card"
+    );
+    assert!(
+        rt.find("sp-stage-replaygain").is_some(),
+        "Audio shows the ReplayGain card"
+    );
+    assert!(
+        rt.find("appearance").is_none(),
+        "the Appearance card is hidden under Audio"
+    );
+    // Click Music Data → the sources card (keyed "sources").
+    click_key(&mut rt, "cat-music-data");
+    assert!(
+        rt.find("sources").is_some(),
+        "Music Data shows the sources card"
+    );
+    assert!(rt.find("sp-stage-replaygain").is_none());
+    // Click Updates → the update status + automatic-updates cards.
+    click_key(&mut rt, "cat-updates");
+    assert!(
+        rt.find("updates").is_some(),
+        "Updates shows the status card"
+    );
+    assert!(rt.find("automatic-updates").is_some());
+    assert!(rt.find("sources").is_none());
+    // Click About → the version / support card (keyed "about").
+    click_key(&mut rt, "cat-about");
+    assert!(rt.find("about").is_some(), "About shows the version card");
+    assert!(
+        rt.find("updates").is_none(),
+        "updates moved to their own page"
+    );
+    // Back to Appearance.
+    click_key(&mut rt, "cat-appearance");
+    assert!(rt.find("appearance").is_some(), "back to Appearance");
+}
+
+/// The Appearance theme grid lists System, the built-ins, and every custom
+/// theme, and clicking a card selects it.
+#[test]
+fn theme_grid_lists_builtins_and_customs_and_selects() {
+    let _guard = config::use_test_config_dir();
+    let mut st = settings_state(&[], &[]);
+    st.custom_themes
+        .push(crate::theme::test_spec("ocean", "Ocean", true));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("theme-card-system").is_some(), "System card");
+    assert!(rt.find("theme-card-day").is_some(), "Day card");
+    assert!(rt.find("theme-card-night").is_some(), "Night card");
+    assert!(rt.find("theme-card-ocean").is_some(), "custom card");
+    click_key(&mut rt, "theme-card-ocean");
+    assert_eq!(rt.state.active_theme, "ocean");
+}
+
+/// Pure import core: valid JSON is added and selected; invalid input is
+/// rejected with errors and changes nothing.
+#[test]
+fn import_theme_json_adds_valid_and_rejects_invalid() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+
+    let spec = crate::theme::test_spec("ocean", "Ocean", true);
+    let r = import_theme_json(&mut s, &serde_json::to_string(&spec).unwrap());
+    assert!(r.errors.is_empty());
+    assert!(s.custom_themes.iter().any(|t| t.id == "ocean"));
+    assert_eq!(s.active_theme, "ocean");
+
+    let before = s.custom_themes.len();
+    let r = import_theme_json(&mut s, "{ not json");
+    assert!(!r.errors.is_empty());
+    assert_eq!(s.custom_themes.len(), before, "nothing added on bad JSON");
+
+    let reserved = crate::theme::test_spec("night", "X", true);
+    let r = import_theme_json(&mut s, &serde_json::to_string(&reserved).unwrap());
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| matches!(e, crate::theme::ThemeIssue::ReservedName))
+    );
+}
+
+/// End-to-end: Import opens an open-file dialog; answering it with a valid
+/// theme adds and selects it.
+#[test]
+fn importing_a_theme_file_through_the_button() {
+    let _guard = config::use_test_config_dir();
+    let spec = crate::theme::test_spec("ocean", "Ocean", true);
+    let path = std::env::temp_dir().join(format!("soul-theme-in-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "theme-import");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Import opens a file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    rt.frame(0.0);
+    assert!(rt.state.custom_themes.iter().any(|t| t.id == "ocean"));
+    assert_eq!(rt.state.active_theme, "ocean");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// End-to-end: Export opens a save dialog; answering it writes the theme JSON.
+#[test]
+fn exporting_a_custom_theme_through_the_button() {
+    let _guard = config::use_test_config_dir();
+    let mut st = settings_state(&[], &[]);
+    st.custom_themes
+        .push(crate::theme::test_spec("ocean", "Ocean", true));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "theme-export-ocean");
+    rt.frame(0.0);
+    let (kind, _opts) = rt.file_dialog().expect("Export opens a save dialog");
+    assert_eq!(kind, FileDialogKind::Save);
+    let out = std::env::temp_dir().join(format!("soul-theme-out-{}.json", std::process::id()));
+    rt.resolve_file_dialog(Some(out.clone())).unwrap();
+    rt.frame(0.0);
+    let txt = std::fs::read_to_string(&out).expect("export wrote the file");
+    assert!(txt.contains("\"id\": \"ocean\""), "wrote the theme: {txt}");
+    let _ = std::fs::remove_file(&out);
+}
+
+/// Delete asks for confirmation first, then removes the theme and its file,
+/// falling back to the system theme when the deleted one was active.
+#[test]
+fn deleting_a_custom_theme_confirms_then_removes() {
+    let _guard = config::use_test_config_dir();
+    let spec = crate::theme::test_spec("ocean", "Ocean", true);
+    config::save_custom_theme(&spec).unwrap();
+    let mut st = settings_state(&[], &[]);
+    st.custom_themes.push(spec);
+    st.active_theme = "ocean".to_string();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(st, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Clicking Delete arms the in-card confirmation (Confirm/Cancel appear).
+    click_key(&mut rt, "theme-delete-ocean");
+    rt.frame(0.0);
+    assert_eq!(rt.state.theme_delete_confirm.as_deref(), Some("ocean"));
+    assert!(
+        rt.find("theme-delete-confirm-ocean").is_some(),
+        "confirm chip shows"
+    );
+    assert!(
+        rt.find("theme-delete-cancel-ocean").is_some(),
+        "cancel chip shows"
+    );
+    // Confirming (the chip's action) deletes the theme, removes its file, and
+    // falls back to the system theme. The action is exercised directly: the
+    // Confirm/Cancel chips are adjacent and small, which `click_key` cannot
+    // target reliably (see the keyboard-shortcuts note).
+    delete_custom_theme(&mut rt.state, "ocean");
+    assert!(rt.state.custom_themes.is_empty(), "removed from state");
+    assert_eq!(rt.state.active_theme, "system", "fell back to system");
+    assert!(config::load_custom_themes().is_empty(), "file removed");
+}
+
+/// The editor: open New, edit a token, Save. The theme is added, persisted,
+/// and selected, and the editor closes.
+#[test]
+fn theme_editor_new_edit_and_save() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    open_theme_editor_new(&mut s, true);
+    assert!(s.theme_editor.is_some(), "editor open");
+    s.theme_name_buf = rune::TextEdit::new("My Theme");
+    // Edit bg (token 0).
+    theme_edit_token_start(&mut s, 0);
+    s.theme_edit_buf = rune::TextEdit::new("#102030");
+    commit_theme_token(&mut s);
+    assert_eq!(s.theme_editor.as_ref().unwrap().draft.colors.bg, "#102030");
+    save_theme_editor(&mut s);
+    assert!(s.theme_editor.is_none(), "closed on save");
+    let saved = s
+        .custom_themes
+        .iter()
+        .find(|t| t.name == "My Theme")
+        .expect("theme saved");
+    assert_eq!(saved.colors.bg, "#102030");
+    assert_eq!(s.active_theme, saved.id, "the new theme is selected");
+    assert!(
+        !config::load_custom_themes().is_empty(),
+        "persisted to disk"
+    );
+}
+
+/// Save is refused while a critical contrast pair fails; the editor stays
+/// open and the error is surfaced.
+#[test]
+fn theme_editor_save_blocks_on_failing_contrast() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    open_theme_editor_new(&mut s, true);
+    s.theme_name_buf = rune::TextEdit::new("Bad");
+    theme_edit_token_start(&mut s, 0); // bg
+    s.theme_edit_buf = rune::TextEdit::new("#111111");
+    commit_theme_token(&mut s);
+    theme_edit_token_start(&mut s, 1); // fg, nearly equal to bg
+    s.theme_edit_buf = rune::TextEdit::new("#131313");
+    commit_theme_token(&mut s);
+    save_theme_editor(&mut s);
+    assert!(s.theme_editor.is_some(), "stays open on bad contrast");
+    assert!(s.theme_feedback.as_ref().unwrap().errors.iter().any(|e| {
+        matches!(
+            e,
+            crate::theme::ThemeIssue::Contrast {
+                pair: 0,
+                critical: true,
+                ..
+            }
+        )
+    }));
+}
+
+/// The colour picker: opening a token seeds the working HSV, the hue/sat/val
+/// setters write a valid hex onto the draft, and the hue survives a greyscale
+/// value (where hue is otherwise undefined).
+#[test]
+fn color_picker_sliders_update_the_token() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    open_theme_editor_new(&mut s, true);
+    theme_edit_token_start(&mut s, 3); // primary
+    assert!(s.theme_edit_hsv.is_some(), "picker seeds a working HSV");
+
+    // Set a pure red via the sliders.
+    theme_picker_set_hue(&mut s, 0.0);
+    theme_picker_set_sv(&mut s, 1.0, 1.0);
+    assert_eq!(
+        s.theme_editor.as_ref().unwrap().draft.colors.primary,
+        "#ff0000",
+        "sliders write hex onto the draft"
+    );
+    // The hex buffer mirrors the sliders so the field tracks them.
+    assert_eq!(s.theme_edit_buf.text, "#ff0000");
+
+    // Drop the value to black, then raise it: the hue (red) is preserved.
+    theme_picker_set_sv(&mut s, 1.0, 0.0);
+    assert_eq!(s.theme_edit_hsv.unwrap()[0], 0.0, "hue kept at black");
+    theme_picker_set_sv(&mut s, 1.0, 1.0);
+    assert_eq!(
+        s.theme_editor.as_ref().unwrap().draft.colors.primary,
+        "#ff0000",
+        "back to red, not reset to another hue"
+    );
+
+    // Typing a hex re-seeds the working HSV so the sliders follow it.
+    s.theme_edit_buf = rune::TextEdit::new("#00ff00");
+    theme_commit_hex(&mut s);
+    let [h, _, _] = s.theme_edit_hsv.unwrap();
+    assert!((h - 120.0).abs() < 1.0, "typed green re-seeds hue ~120");
+}
+
+/// Edit opens the editor on the existing theme and keeps its id on save.
+#[test]
+fn theme_editor_edit_keeps_the_id() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    s.custom_themes
+        .push(crate::theme::test_spec("ocean", "Ocean", true));
+    open_theme_editor_edit(&mut s, "ocean");
+    let ed = s.theme_editor.as_ref().expect("editor open");
+    assert_eq!(ed.editing_existing.as_deref(), Some("ocean"));
+    assert_eq!(s.theme_name_buf.text, "Ocean");
+    save_theme_editor(&mut s);
+    assert_eq!(
+        s.custom_themes.iter().filter(|t| t.id == "ocean").count(),
+        1,
+        "no duplicate on edit-save"
+    );
+}
+
+/// A new theme whose name matches an existing custom theme is a duplicate:
+/// detected, and the save is refused (the editor stays open).
+#[test]
+fn theme_editor_blocks_a_duplicate_name() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    s.custom_themes
+        .push(crate::theme::test_spec("ocean", "Ocean", true));
+    open_theme_editor_new(&mut s, true);
+    s.theme_name_buf = rune::TextEdit::new("Ocean"); // slug "ocean" already taken
+    let draft = theme_editor_draft(&s).unwrap();
+    assert!(theme_name_collides(&s, &draft), "duplicate name detected");
+    save_theme_editor(&mut s);
+    assert_eq!(
+        s.custom_themes.iter().filter(|t| t.id == "ocean").count(),
+        1,
+        "the duplicate was not saved"
+    );
+    assert!(s.theme_editor.is_some(), "editor stays open on duplicate");
+}
+
+/// The Spruce built-in is selectable and resolves to its palette.
+#[test]
+fn spruce_builtin_is_selectable() {
+    let mut s = settings_state(&[], &[]);
+    set_active_theme(&mut s, "spruce".to_string());
+    assert_eq!(s.active_theme, "spruce");
+    let p = current_palette(&s, false);
+    assert_eq!(p.bg, crate::theme::resolve_palette("spruce", &[], false).bg);
+}
+
+/// Editing a built-in forks it into a NEW custom seeded from its colours
+/// (built-ins cannot be changed in place), which then saves as a custom.
+#[test]
+fn editing_a_builtin_forks_it_to_a_new_custom() {
+    let _guard = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    open_theme_editor_fork(&mut s, "spruce", false);
+    let ed = s.theme_editor.as_ref().expect("editor open");
+    assert!(ed.editing_existing.is_none(), "a fork is a new theme");
+    let spruce_bg = crate::theme::resolve_spec("spruce", &[], false).colors.bg;
+    assert_eq!(ed.draft.colors.bg, spruce_bg, "seeded from Spruce");
+    assert!(!s.theme_name_buf.text.is_empty(), "has a copy name");
+    save_theme_editor(&mut s);
+    assert!(
+        s.custom_themes.iter().any(|t| t.colors.bg == spruce_bg),
+        "the fork saved as a custom theme"
+    );
+}
+
+/// A built-in theme card offers Duplicate + Export (it can't be edited in
+/// place); a custom offers Edit + Export + Delete; System (a meta-selection)
+/// offers none.
+#[test]
+fn builtin_cards_offer_duplicate_custom_offers_edit() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut st = settings_state(&[], &[]);
+    st.custom_themes
+        .push(crate::theme::test_spec("ocean", "Ocean", true));
+    let mut rt = Runtime::new(st, view, (1100.0, 900.0), env);
+    rt.frame(0.0);
+    // Built-ins: Duplicate, not Edit (Edit never silently makes a copy).
+    assert!(
+        rt.find("theme-duplicate-day").is_some(),
+        "Day has Duplicate"
+    );
+    assert!(
+        rt.find("theme-edit-day").is_none(),
+        "Day has no in-place Edit"
+    );
+    assert!(rt.find("theme-export-night").is_some(), "Night has Export");
+    assert!(
+        rt.find("theme-duplicate-spruce").is_some(),
+        "Spruce has Duplicate"
+    );
+    // Custom: edits in place, no Duplicate action.
+    assert!(rt.find("theme-edit-ocean").is_some(), "custom has Edit");
+    assert!(
+        rt.find("theme-duplicate-ocean").is_none(),
+        "custom is not Duplicated"
+    );
+    assert!(rt.find("theme-delete-ocean").is_some(), "custom has Delete");
+    assert!(
+        rt.find("theme-duplicate-system").is_none(),
+        "System has no Duplicate"
+    );
+    assert!(
+        rt.find("theme-delete-day").is_none(),
+        "a built-in has no Delete"
+    );
+}
+
+/// End-to-end: the New theme button opens the editor modal with its controls.
+#[test]
+fn new_theme_button_opens_the_editor() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 1400.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "theme-new");
+    rt.frame(0.0);
+    assert!(rt.state.theme_editor.is_some(), "editor opened");
+    assert!(rt.find("theme-editor").is_some(), "modal renders");
+    assert!(rt.find("theme-editor-name").is_some(), "name field");
+    assert!(rt.find("theme-editor-color-bg").is_some(), "bg token row");
+    assert!(rt.find("theme-editor-save").is_some(), "save button");
+}
+
+#[test]
+fn settings_controls_apply_their_effect_on_click() {
+    // These clicks persist (theme/ReplayGain `save_*`), isolate config to a
+    // temp dir so the test never clobbers the user's real settings.
+    let _config_guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // Appearance (the default tab): clicking a theme updates the selection.
+    let mut rt = Runtime::new(settings_state(&[], &[]), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
+    click_key(&mut rt, "theme-card-night");
+    assert_eq!(rt.state.active_theme, "night");
+    click_key(&mut rt, "theme-card-day");
+    assert_eq!(rt.state.active_theme, "day");
+    // Assert only the click-driven transition, like the theme buttons above.
+    click_key(&mut rt, "album-year-release");
+    assert_eq!(rt.state.album_year, config::AlbumYearSource::Release);
+    click_key(&mut rt, "album-year-original");
+    assert_eq!(rt.state.album_year, config::AlbumYearSource::Original);
+
+    // Audio controls: start on the Audio tab so the ReplayGain buttons are
+    // laid out, then clicking a mode flows through to the state.
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::Audio;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    click_key(&mut rt, "rg-track");
+    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Track);
+    click_key(&mut rt, "rg-album");
+    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Album);
+    click_key(&mut rt, "rg-off");
+    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Off);
+}
+
+#[test]
+fn library_sort_toggle_reveals_the_sort_bar() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(State::new(host), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // The sort pills sit behind the top bar's Sort toggle now, so the Tracks
+    // page opens clean rather than showing a pill bar by default.
+    assert!(
+        rt.find("tracks-sort-toggle").is_some(),
+        "the Sort toggle is in the Tracks top bar"
+    );
+    assert!(
+        rt.find("sort-bar").is_none(),
+        "the sort bar is hidden until Sort is clicked"
+    );
+    click_key(&mut rt, "tracks-sort-toggle");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("sort-bar").is_some(),
+        "clicking Sort reveals the sort bar"
+    );
+    for key in ["sort-artist", "sort-album", "sort-title", "sort-folder"] {
+        assert!(rt.find(key).is_some(), "sort option {key} present");
+    }
+}
+
+/// The sort bar also offers the two client-side loudness pills (DR, Loudness): they
+/// render, clicking one records the loudness sort, and clicking a baked-axis pill
+/// clears it again (the two are mutually exclusive).
+#[test]
+fn sort_bar_loudness_pills_set_and_clear_the_loudness_sort() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(State::new(host), view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // Reveal the sort bar (it's behind the Sort toggle) before its pills.
+    click_key(&mut rt, "tracks-sort-toggle");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("sort-dr").is_some(), "the DR sort pill renders");
+    assert!(
+        rt.find("sort-loudness").is_some(),
+        "the Loudness sort pill renders"
+    );
+
+    click_key(&mut rt, "sort-dr");
+    assert_eq!(
+        rt.state.loudness_sort,
+        Some(LoudnessKey::Dr),
+        "clicking DR records the loudness sort"
+    );
+
+    click_key(&mut rt, "sort-title");
+    assert_eq!(
+        rt.state.loudness_sort, None,
+        "clicking a baked-axis pill clears the loudness sort"
+    );
+}
+
+/// The loudness columns, end to end through the real `view`: on a wide pane DR (the
+/// headline) and Integrated LUFS (secondary) both render; on a phone-width (compact)
+/// pane BOTH drop so the folded title/artist keep their room. This guards the overflow
+/// regression that first appeared when both columns were added to every row, and the
+/// 320px title-crush that appeared when DR alone stayed on a compact pane. (The Standard
+/// tier, where DR shows but LUFS does not, is pinned precisely in
+/// `library::tracks_header_row_shows_the_labels_its_tier_reveals`.)
+#[test]
+fn dr_and_lufs_show_on_a_wide_pane_and_both_drop_on_a_compact_one() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let populated = || {
+        let host = PlayerHandle::offline();
+        host.open_folder(&testdata_dir()).expect("scan testdata");
+        State::new(host)
+    };
+    let s = populated();
+    let tid = s.library.first().map(|t| t.id).expect("a scanned track");
+
+    // Wide window: the second frame reads the first's committed pane width, so the
+    // wide tier is in play and the DR + LUFS cells both render for the first row.
+    let mut wide = Runtime::new(s, view, (1400.0, 720.0), env);
+    wide.frame(0.0);
+    wide.frame(0.0);
+    assert!(
+        wide.find(&format!("dr-{tid}")).is_some(),
+        "the DR column shows on a wide pane"
+    );
+    assert!(
+        wide.find(&format!("lufs-{tid}")).is_some(),
+        "the LUFS column shows on a wide pane"
+    );
+
+    // Narrow but still a desktop window (>= the 640 mobile breakpoint, so the library
+    // renders rather than the mobile menu): the ~440pt pane is the compact tier, where
+    // the whole loudness pair drops so the folded title/artist keep their room. A fresh
+    // scan, so read its own first id (scan-assigned ids need not match the wide state's).
+    let narrow_state = populated();
+    let narrow_tid = narrow_state
+        .library
+        .first()
+        .map(|t| t.id)
+        .expect("a scanned track");
+    let mut narrow = Runtime::new(narrow_state, view, (760.0, 720.0), env);
+    narrow.frame(0.0);
+    narrow.frame(0.0);
+    assert!(
+        narrow.find(&format!("dr-{narrow_tid}")).is_none(),
+        "the DR column drops on a compact pane so the title keeps its room"
+    );
+    assert!(
+        narrow.find(&format!("lufs-{narrow_tid}")).is_none(),
+        "the LUFS column is hidden on a compact pane"
+    );
+}
+
+/// The library refreshes itself when background loudness analysis completes: a
+/// `TrackLoudnessAnalyzed` event flags a pending refresh, and the next `Tick`
+/// consumes it (re-projecting the library so the new readouts appear) and clears
+/// the flag. This keeps a full-library sweep down to at most one re-project per
+/// tick instead of per analyzed track.
+#[test]
+fn loudness_analysis_refreshes_the_library_on_the_next_tick() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    assert!(
+        !s.loudness_dirty,
+        "a fresh state has no pending loudness refresh"
+    );
+
+    s.apply(&Event::TrackLoudnessAnalyzed {
+        path: std::path::PathBuf::from("somewhere/track.flac"),
+        loudness: TrackLoudness {
+            integrated_lufs: -14.0,
+            lra: 6.0,
+            true_peak_dbtp: -1.0,
+            plr: 9.0,
+            dr: 12.0,
+        },
+        audio_key: 0x8000_0000_0000_0001,
+    });
+    assert!(
+        s.loudness_dirty,
+        "a completed analysis flags the library for a refresh"
+    );
+
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert!(!s.loudness_dirty, "the next tick consumes the refresh flag");
+}
+
+/// The grouping / `library_rc` caches are keyed solely by [`library_fingerprint`],
+/// so the fingerprint MUST move when a track's loudness lands. The sweep's refetch
+/// (`loudness_dirty` tick) replaces the library with same-id, same-order tracks that
+/// now carry loudness; if the fingerprint ignored it, `grouped_albums()` (album DR
+/// badges) and `library_rc()` (Tracks DR/LUFS cells) would keep serving the stale,
+/// pre-analysis (blank) values until an unrelated structural change.
+#[test]
+fn library_fingerprint_moves_when_loudness_lands() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    assert!(!s.library.is_empty(), "the test library has tracks");
+    // A clean None -> Some transition (mirrors the sweep landing a first value).
+    for t in &mut s.library {
+        t.loudness = None;
+    }
+    let before = s.library_fingerprint();
+    s.library[0].loudness = Some(TrackLoudness {
+        integrated_lufs: -14.0,
+        lra: 6.0,
+        true_peak_dbtp: -1.0,
+        plr: 9.0,
+        dr: 12.0,
+    });
+    assert_ne!(
+        before,
+        s.library_fingerprint(),
+        "a landed loudness value must move the fingerprint so the memoized caches refresh"
+    );
+}
+
+#[test]
+fn library_fingerprint_moves_when_album_keys_regroup() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    assert!(!s.library.is_empty(), "the test library has tracks");
+    let before = s.library_fingerprint();
+    // A rescan re-groups the same ids, in the same order, under new albums.
+    s.library[0].album_key = s.library[0].album_key.wrapping_add(1);
+    assert_ne!(
+        before,
+        s.library_fingerprint(),
+        "a re-grouped album must move the fingerprint so the album grouping refreshes"
+    );
+}
+
+#[test]
+fn scan_model_is_none_for_an_album_with_no_image_sides() {
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_none");
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=A", "ARTIST=B", "TITLE=T", "TRACKNUMBER=1"]),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+    let s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    assert!(
+        s.scan_model(&album).is_none(),
+        "an album with no image side files yields no scan model"
+    );
+}
+
+#[test]
+fn scan_model_is_memoized_while_stable_but_refreshes_when_the_side_file_set_changes() {
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_staleness");
+    // Embedded cover art, so `front.jpg` is a genuine scan, not the dropped cover.
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+    host.set_sources(&[(root.clone(), true)]).expect("scan");
+    let s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+
+    // A stable side set is memoized: the second call hands back the same `Rc`.
+    let m1 = s.scan_model(&album).expect("the album has an image scan");
+    let m2 = s.scan_model(&album).expect("still some on the second call");
+    assert!(
+        std::rc::Rc::ptr_eq(&m1, &m2),
+        "a stable side set reuses the memoized model"
+    );
+    assert_eq!(m1.items.len(), 1);
+
+    // A side-file-only change (a new booklet scan) with the SAME tracks must refresh
+    // the model. `library_fingerprint` does not move for this, so a fingerprint-keyed
+    // memo would keep serving the stale one-image model.
+    test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+    s.host
+        .set_sources(&[(root.clone(), true)])
+        .expect("rescan picks up the added side file");
+    let m3 = s
+        .scan_model(&album)
+        .expect("the album still has image scans");
+    assert_eq!(
+        m3.items.len(),
+        2,
+        "the newly added scan appears in the refreshed model"
+    );
+
+    // Removing every image refreshes it the other way (the caller hides the section).
+    std::fs::remove_file(root.join("Album").join("front.jpg")).unwrap();
+    std::fs::remove_file(root.join("Album").join("booklet.jpg")).unwrap();
+    s.host
+        .set_sources(&[(root, true)])
+        .expect("rescan picks up the removals");
+    assert!(
+        s.scan_model(&album).is_none(),
+        "an album whose images were all removed yields no scan model"
+    );
+}
+
+/// The ASYNC scan model (the album-detail Scans gallery's off-thread path) re-validates its
+/// side set off the UI thread on each VISIT (the F-P1 staleness fix): after a side-file-only
+/// change (tracks, and so `library_fingerprint`, unchanged), a REVISIT rebuilds the model
+/// instead of serving the stale cached one. The sync `scan_model` guards this for its own
+/// path; this pins the async `scan_model_ready` path the album-detail VIEW actually uses.
+#[test]
+fn async_scan_model_rebuilds_on_a_side_set_change_across_a_revisit() {
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("async_scans_staleness");
+    // Embedded cover art, so `front.jpg` is a genuine scan (not the dropped header cover).
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+    host.set_sources(&[(root.clone(), true)]).expect("scan");
+
+    let mut s = State::new(host);
+    s.warmer.wire(); // the async (off-thread) scan path, as the running app uses
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+
+    let ready_model = |sr: ScanReady| -> Option<std::rc::Rc<crate::scans::ScanModel>> {
+        match sr {
+            ScanReady::Ready(m) => m,
+            ScanReady::Pending => panic!("expected a Ready scan model, got Pending"),
+        }
+    };
+
+    // First visit: the model builds off the UI thread (Pending until it lands).
+    assert!(
+        matches!(s.scan_model_ready(&album), ScanReady::Pending),
+        "a cold first visit is Pending while the model builds off-thread"
+    );
+    s.settle_warm();
+    let m1 = ready_model(s.scan_model_ready(&album)).expect("one image scan (front.jpg)");
+    assert_eq!(
+        m1.items.len(),
+        1,
+        "front.jpg is the only scan on the first visit"
+    );
+
+    // A side-file-only change (add a booklet scan) with the SAME tracks: the library
+    // fingerprint must NOT move, so a fingerprint-keyed async cache would serve stale.
+    let fp_before = s.library_fingerprint();
+    test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+    s.host
+        .set_sources(&[(root, true)])
+        .expect("rescan picks up the added side file");
+    assert_eq!(
+        s.library_fingerprint(),
+        fp_before,
+        "a side-file-only change does not move the track-only library fingerprint"
+    );
+
+    // Same visit (not re-validated yet): the cached model is still served, unchanged.
+    assert_eq!(
+        ready_model(s.scan_model_ready(&album)).map(|m| m.items.len()),
+        Some(1),
+        "within one visit the cached model is served (staleness is bounded to the visit)"
+    );
+    s.settle_warm();
+
+    // A REVISIT (a navigation clears `scan_revalidated`): the side set is re-validated off
+    // the UI thread and the model is rebuilt to include the newly added scan.
+    s.scan_revalidated.set(false);
+    let _ = s.scan_model_ready(&album); // serves stale + schedules the off-thread re-validate
+    s.settle_warm();
+    let m2 = ready_model(s.scan_model_ready(&album)).expect("the album still has image scans");
+    assert_eq!(
+        m2.items.len(),
+        2,
+        "the revisit rebuilt the model with the added scan (not the stale one-image model)"
+    );
+}
+
+/// The album-detail Scans section streams in off the UI thread (F-P1): with the warmer wired
+/// and the album grouping already warm, the first frame that reaches the section shows the
+/// `scans-pending` placeholder and NO grid; once the scan model lands it flips to the real
+/// `scans-section`. Asserts the skeleton-vs-real distinction and the real scan count.
+#[test]
+fn album_detail_scans_section_goes_pending_then_ready_off_thread() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_pending_ready");
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    test_fixtures::put(&root, "Album/front.jpg", b"jpeg");
+    test_fixtures::put(&root, "Album/booklet.jpg", b"jpeg-2");
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.warmer.wire();
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+
+    // Placeholder on the first build (asserted at the STATE level so it is DETERMINISTIC):
+    // the async accessor reports `Pending` on the first visit, which the album-detail view
+    // renders as the `scans-pending` placeholder. (An offline scan build is near-instant, so
+    // a RENDERED Pending frame is racy: the worker's repaint poke lands the model within the
+    // same `rt.frame`. The state accessor pins the Pending branch without that race.)
+    assert!(
+        matches!(s.scan_model_ready(&album), ScanReady::Pending),
+        "the Scans section is Pending (placeholder) on the first visit, before the model builds"
+    );
+    s.settle_warm();
+    match s.scan_model_ready(&album) {
+        ScanReady::Ready(Some(m)) => assert_eq!(
+            m.items.len(),
+            2,
+            "both scans (front + booklet) resolve once the off-thread model settles"
+        ),
+        _ => panic!("expected a Ready scan model after the off-thread build settles"),
+    }
+
+    // Through the real album-detail VIEW: once the grouping warms, the real `scans-section`
+    // renders (the model is cached from above), never the pending placeholder. Ignore
+    // `exiting` elements (a replaced key lingers through its exit transition).
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+    let has = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+    };
+    rt.frame(0.0); // page-level skeleton while the album grouping builds off-thread
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0); // grouping warm -> real page; second frame reads back the pane width
+    rt.frame(0.0);
+    assert!(
+        has(&rt, "scans-section"),
+        "the real Scans grid renders in the album-detail view once the model is warm"
+    );
+    assert!(
+        !has(&rt, "scans-pending"),
+        "no pending placeholder once the real grid paints"
+    );
+}
+
+/// Encode a tiny solid-colour raster to in-memory bytes with real headers, so the
+/// indexer reads a format + dims and the media cache decodes a real texture.
+#[cfg(test)]
+fn scan_fixture_raster(w: u32, h: u32, rgb: [u8; 3], fmt: image::ImageFormat) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut buf, fmt)
+        .expect("encode the fixture image");
+    buf.into_inner()
+}
+
+/// The album Scans grid renders one cell per image scan, in the model's role order,
+/// under a counted header, with the thumbs decoded (headless, via `Image::wait`).
+#[test]
+fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
+    use rune::{Env, Runtime};
+    use soul_player_host::SideRole;
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_grid");
+    // Embedded cover art, so every external side image below is a genuine scan.
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    // A multi-format, multi-role side set: Front, Obi (JXL), two Booklets, Back. Each raster
+    // has DISTINCT dimensions so the content-dedup (keyed on `(size, dims)` for a local scan
+    // with no content hash) keeps all five: same-size solid-color JPEGs/PNGs encode to the
+    // same byte length regardless of color, so equal-dimension fixtures would collapse to one.
+    test_fixtures::put(
+        &root,
+        "Album/front.jpg",
+        &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/back.jpg",
+        &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/booklet (1).png",
+        &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/booklet (2).png",
+        &scan_fixture_raster(42, 58, [60, 200, 120], image::ImageFormat::Png),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/obi.jxl",
+        include_bytes!("perf/testdata/tiny.jxl"),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+
+    // The pure model: five image scans in role-rank order (Front < Obi < Booklet < Back),
+    // booklets natural-sorted (1 before 2).
+    let model = s.scan_model(&album).expect("the album has image scans");
+    assert_eq!(model.items.len(), 5, "every image side is a scan");
+    assert_eq!(
+        model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        vec![
+            SideRole::Front,
+            SideRole::Obi,
+            SideRole::Booklet,
+            SideRole::Booklet,
+            SideRole::Back,
+        ],
+        "cells order by role rank, then natural name (booklet 1 < 2)"
+    );
+
+    // Pre-warm the thumbs through the media pool: schedule each, `settle` until the pool lands
+    // them, then re-request (a mem hit) and block on `Image::wait()` so the render sees real
+    // textures (the media cache replaces scan_art's former inline decode).
+    s.media.wire(std::sync::Arc::new(|| {}));
+    let host = s.host.clone();
+    let want = media::DisplaySize {
+        px: 176.0,
+        scale: 2.0,
+    };
+    for it in &model.items {
+        let _ = s.media.scan_image(it, album, &host, None, want);
+    }
+    s.media.settle();
+    for it in &model.items {
+        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+            let _ = img.wait();
+            assert!(
+                img.error().is_none(),
+                "the {:?} scan thumb decoded without error",
+                it.role
+            );
+        }
+    }
+
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // A tall window so the whole detail page (one track + the grid) lays out unclipped.
+    let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0); // the second frame reads back the measured content-pane width
+
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scans-section")),
+        "the Scans section renders for an album with scans"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("5 scans")),
+        "the counted header reads '5 scans'"
+    );
+
+    // Cells in visual order (top-to-bottom, then left-to-right) follow the model order.
+    let by_index: std::collections::HashMap<u32, SideRole> =
+        model.items.iter().map(|i| (i.index, i.role)).collect();
+    let mut cells: Vec<([f32; 4], u32)> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| {
+            let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+            Some((e.rect, idx))
+        })
+        .collect();
+    assert_eq!(cells.len(), 5, "every scan drew a cell");
+    cells.sort_by(|a, b| {
+        a.0[1]
+            .partial_cmp(&b.0[1])
+            .unwrap()
+            .then(a.0[0].partial_cmp(&b.0[0]).unwrap())
+    });
+    assert_eq!(
+        cells
+            .iter()
+            .map(|(_, idx)| by_index[idx])
+            .collect::<Vec<_>>(),
+        model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        "the grid draws cells in the model's role order"
+    );
+}
+
+/// The fullscreen scans viewer opens over the shell on the first scan, captions it with
+/// role + dimensions + position, fits a wide scan to the viewport without upscaling it past
+/// native, disables Previous at the first page (its click is absorbed, not a backdrop
+/// close), advances and clamps with Next, and closes on both the Close button and a
+/// backdrop press.
+#[test]
+fn scans_viewer_opens_fits_captions_navigates_and_closes() {
+    use rune::{Env, Runtime};
+    use soul_player_host::SideRole;
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_viewer");
+    // Embedded cover art, so both side images are genuine scans (nothing dropped).
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    // A very wide front and a very tall back: both must fit the viewport, and the small
+    // wide one must not upscale past its 120x40 native pixels.
+    test_fixtures::put(
+        &root,
+        "Album/front.jpg",
+        &scan_fixture_raster(120, 40, [200, 60, 60], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/back.jpg",
+        &scan_fixture_raster(40, 120, [60, 60, 200], image::ImageFormat::Jpeg),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("a durable album ref");
+    let model = s.scan_model(&album).expect("the album has image scans");
+    assert_eq!(
+        model.items.iter().map(|i| i.role).collect::<Vec<_>>(),
+        vec![SideRole::Front, SideRole::Back],
+        "front sorts before back"
+    );
+
+    // Pre-warm the full-size textures through the media pool (schedule, `settle`, then block on
+    // `wait`), so the viewer renders a real image, not the decoding placeholder.
+    s.media.wire(std::sync::Arc::new(|| {}));
+    let host = s.host.clone();
+    let want = media::DisplaySize {
+        px: 2048.0,
+        scale: 2.0,
+    };
+    for it in &model.items {
+        let _ = s.media.scan_image(it, album, &host, None, want);
+    }
+    s.media.settle();
+    for it in &model.items {
+        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+            let _ = img.wait();
+            assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
+        }
+    }
+
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    open_scans_viewer(&mut s, album, 0);
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let win = (1100.0f32, 720.0f32);
+    let mut rt = Runtime::new(s, view, win, env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("scans-viewer").is_some(),
+        "the viewer overlay renders over the shell when open"
+    );
+    // The grid stays MOUNTED while the viewer is open (so the album page's height, and its
+    // scroll offset, never collapse), but each cell is an inert box: no image surface to
+    // bleed through the scrim, not focusable, no press to steal hits. Guards both the
+    // no-bleed-through and the no-scroll-jump fixes from a silent regression.
+    let grid_cell = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("scan-0"))
+        .expect("the grid cell stays mounted behind the open viewer");
+    assert!(
+        !grid_cell.focusable,
+        "the mounted grid cell is inert while the viewer is open (no hit target)"
+    );
+    let caption = rt
+        .elements()
+        .iter()
+        .find_map(|e| e.text.as_deref().filter(|t| t.starts_with("Front")))
+        .map(str::to_string);
+    assert_eq!(
+        caption.as_deref(),
+        Some("Front \u{00b7} 120\u{00d7}40 \u{00b7} 1 / 2"),
+        "the caption is role, dimensions, then 'i / n'"
+    );
+
+    // The fitted image stays inside the window and is not upscaled past its 120x40 native
+    // pixels (cap 60x20 points at scale 2).
+    let img = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scan-image"))
+        .expect("the fitted image renders")
+        .rect;
+    assert!(
+        img[0] >= -1.0
+            && img[1] >= -1.0
+            && img[0] + img[2] <= win.0 + 1.0
+            && img[1] + img[3] <= win.1 + 1.0,
+        "the fitted image does not overflow the window: {img:?}"
+    );
+    assert!(
+        img[2] <= 60.0 + 1.0 && img[3] <= 20.0 + 1.0,
+        "a small wide scan shows at native size, never upscaled: {img:?}"
+    );
+
+    // Previous is disabled at the first page: clicking it is absorbed (no action), and
+    // crucially does NOT fall through to the backdrop and close the viewer.
+    click_key(&mut rt, "scans.prev");
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(0),
+        "a disabled Previous is inert and never closes the viewer"
+    );
+    // Next advances the page, then clamps at the last one.
+    click_key(&mut rt, "scans.next");
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(1),
+        "Next advances to the second scan"
+    );
+    click_key(&mut rt, "scans.next");
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(1),
+        "Next clamps at the last scan"
+    );
+
+    // The Close button closes the viewer.
+    click_key(&mut rt, "scan-close");
+    assert!(
+        rt.state.scans_viewer.is_none(),
+        "the Close button closes the viewer"
+    );
+
+    // A press on the dimmed backdrop (top-left, away from every control) closes it too.
+    rt.update(|s, _| open_scans_viewer(s, album, 0));
+    rt.frame(0.0);
+    assert!(rt.find("scans-viewer").is_some(), "the viewer re-opened");
+    rt.pointer_move(8.0, 8.0);
+    rt.pointer_down(8.0, 8.0);
+    rt.pointer_up(8.0, 8.0);
+    rt.frame(0.0);
+    assert!(
+        rt.state.scans_viewer.is_none(),
+        "a backdrop press closes the viewer"
+    );
+}
+
+/// With NO embedded cover art, the album header shows an external cover FILE (`front.jpg`),
+/// which is also one of the album's side-file images. The Scans grid drops that one side so
+/// the same picture is not shown twice (header + grid): the host resolves it as the cover
+/// side, the model excludes it, and the remaining scans stay. (The embedded-cover case,
+/// where every side survives, is exercised by every other scans fixture here.)
+#[test]
+fn the_album_cover_side_file_is_excluded_from_the_scans_model() {
+    use soul_player_host::SideRole;
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_cover_excluded");
+    // No embedded art: the displayed cover resolves to the external `front.jpg`.
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=A", "ARTIST=B", "TITLE=T", "TRACKNUMBER=1"]),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/front.jpg",
+        &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/booklet.png",
+        &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+    );
+    // Distinct dimensions from the 60x60 `front.jpg` cover so the content-aware cover drop (which
+    // removes byte-identical COPIES of the header cover) keeps this genuinely-different Back scan:
+    // a solid-color JPEG of a given size encodes to the same byte length regardless of color.
+    test_fixtures::put(
+        &root,
+        "Album/back.jpg",
+        &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    // The host resolves `front.jpg` as the album's displayed cover side file.
+    assert!(
+        s.host.album_cover_side_index(album).is_some(),
+        "the external front.jpg is the album's cover side file"
+    );
+    let model = s
+        .scan_model(&album)
+        .expect("the album still has non-cover scans");
+    assert!(
+        model.items.iter().all(|i| i.role != SideRole::Front),
+        "the Front cover side is dropped from the grid (shown only in the header)"
+    );
+    assert_eq!(
+        model.items.len(),
+        2,
+        "the two non-cover scans (Booklet, Back) remain in the grid"
+    );
+}
+
+/// Opening (then closing) the fullscreen viewer must NOT jump the album page back to the
+/// top: the grid stays mounted, so the content height, and the scroll offset, hold. Scroll
+/// the album down, open a scan, close it, and assert a top anchor sits at the SAME scrolled
+/// position it did before (the Task-5 grid-drop collapsed the height and reset the scroll).
+#[test]
+fn opening_the_viewer_preserves_the_album_scroll_offset() {
+    use rune::{Env, Runtime};
+    let (mut s, album) = scan_album_state("scroll_preserve");
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // A short window, so the hero + tracklist + Scans grid overflow it and can scroll.
+    let mut rt = Runtime::new(s, view, (640.0, 240.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let anchor = |rt: &rune::Runtime<State>| {
+        rt.find("album-play-all")
+            .expect("the Play-All anchor is mounted")
+            .1
+    };
+    let y0 = anchor(&rt);
+    // Scroll the album content down to its lower rows (deterministic, no wheel direction).
+    rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 160.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    let y1 = anchor(&rt);
+    assert!(
+        (y1 - y0).abs() > 20.0,
+        "the album page actually scrolled (y0={y0}, y1={y1})"
+    );
+    // Open the viewer on the first scan, then close it; the grid stays mounted throughout.
+    rt.update(|s, _| open_scans_viewer(s, album, 0));
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt.update(|s, _| close_scans_viewer(s));
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let y2 = anchor(&rt);
+    assert!(
+        (y2 - y1).abs() < 1.0,
+        "the album scroll is preserved across open->close, not reset to the top \
+             (y1={y1}, y2={y2})"
+    );
+}
+
+/// A `State` whose single album is a staged three-scan gallery (Front, Booklet, Back, in
+/// that role order), with the scan-art cache wired so a headless request decodes inline and
+/// caches (letting the prefetch and key tests assert on `cur` and cached neighbours). Returns
+/// the state and the album's durable ref.
+fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir(tag);
+    // Embedded cover art, so `front.jpg` is a genuine scan (the gallery drops the
+    // cover only when it is a SIDE-FILE image; an embedded cover drops nothing).
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/front.jpg",
+        &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/booklet.png",
+        &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+    );
+    // Distinct dimensions from `front.jpg` so the content-dedup (keyed on `(size, dims)` when
+    // the local scan computes no content hash) keeps this a separate scan: a solid-color JPEG
+    // of a given size encodes to the same byte length regardless of color, so two 60x60 JPEGs
+    // would otherwise collapse to one.
+    test_fixtures::put(
+        &root,
+        "Album/back.jpg",
+        &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    // Wire the media cache so a headless request schedules on the pool and `finish` can
+    // upload; without a wired `ImageCache`, `finish` drops every decode and nothing warms. A
+    // test that needs the decode to have LANDED calls `s.media.settle()` after scheduling.
+    s.media.wire(std::sync::Arc::new(|| {}));
+    (s, album)
+}
+
+/// With the viewer OPEN, the arrows page Previous/Next (clamping at the ends), Home/End jump
+/// to the first/last scan, and Escape closes it, each consumed by `handle_key` BEFORE the
+/// transport Left/Right (seek) arms. The direct `handle_key` call isolates the handler logic
+/// from focus traversal (the live-runtime path is covered separately).
+#[test]
+fn viewer_arrows_step_clamp_home_end_and_esc_before_the_transport_arms() {
+    let (mut s, album) = scan_album_state("viewer_keys");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    assert!(len >= 3, "the fixture has at least three scans, got {len}");
+    open_scans_viewer(&mut s, album, 0);
+    let mut tx = Tx::default();
+    let kev = |k: Key| KeyEvent {
+        key: k,
+        mods: Mods::default(),
+    };
+
+    // Right steps forward and is consumed by the open viewer (not the transport).
+    assert!(
+        handle_key(&mut s, &kev(Key::Right), &mut tx),
+        "Right is consumed by the open viewer"
+    );
+    assert_eq!(s.scans_viewer.unwrap().cur, 1);
+    assert!(handle_key(&mut s, &kev(Key::Left), &mut tx));
+    assert_eq!(s.scans_viewer.unwrap().cur, 0);
+    // Left clamps at the first page (no wrap).
+    assert!(handle_key(&mut s, &kev(Key::Left), &mut tx));
+    assert_eq!(
+        s.scans_viewer.unwrap().cur,
+        0,
+        "Left clamps at the first scan"
+    );
+    // End jumps to the last, a further Right clamps there, Home returns to the first.
+    assert!(handle_key(&mut s, &kev(Key::End), &mut tx));
+    assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
+    assert!(handle_key(&mut s, &kev(Key::Right), &mut tx));
+    assert_eq!(
+        s.scans_viewer.unwrap().cur,
+        len - 1,
+        "Right clamps at the last scan"
+    );
+    assert!(handle_key(&mut s, &kev(Key::Home), &mut tx));
+    assert_eq!(s.scans_viewer.unwrap().cur, 0);
+    // Escape closes the viewer.
+    assert!(handle_key(&mut s, &kev(Key::Escape), &mut tx));
+    assert!(s.scans_viewer.is_none(), "Escape closes the viewer");
+}
+
+/// `viewer_key` is inert when the viewer is CLOSED, so Left/Right/Esc are not stolen and reach
+/// the transport/other handlers; and a Ctrl-chorded arrow stays the transport's even with the
+/// viewer open (prev/next track, not a page move).
+#[test]
+fn viewer_keys_are_not_stolen_when_closed_or_ctrl_chorded() {
+    let (mut s, album) = scan_album_state("viewer_closed");
+    assert!(s.scans_viewer.is_none());
+    // Closed: the viewer consumes nothing.
+    for key in [Key::Left, Key::Right, Key::Escape, Key::Home, Key::End] {
+        assert!(
+            !viewer_key(&mut s, &key, false),
+            "{key:?} is not the closed viewer's"
+        );
+    }
+    assert!(s.scans_viewer.is_none());
+    // Through `handle_key`, Escape with nothing open falls through (returns false) to reach
+    // its normal handler rather than being swallowed here.
+    let mut tx = Tx::default();
+    assert!(
+        !handle_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default()
+            },
+            &mut tx
+        ),
+        "Escape is not consumed when the viewer is closed"
+    );
+
+    // Open on the middle scan: a Ctrl-chorded Left is left to the transport, not a page move.
+    open_scans_viewer(&mut s, album, 1);
+    assert!(
+        !viewer_key(&mut s, &Key::Left, true),
+        "Ctrl+Left is the transport's, not the viewer's"
+    );
+    assert_eq!(
+        s.scans_viewer.unwrap().cur,
+        1,
+        "a Ctrl-chorded arrow does not page the viewer"
+    );
+}
+
+/// With `wrap` set, the arrows wrap past the ends instead of clamping (the reachable future
+/// toggle; `wrap` defaults `false`).
+#[test]
+fn viewer_arrows_wrap_when_wrap_is_set() {
+    let (mut s, album) = scan_album_state("viewer_wrap");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    open_scans_viewer(&mut s, album, 0);
+    s.scans_viewer.as_mut().unwrap().wrap = true;
+    // Left from the first wraps to the last.
+    assert!(viewer_key(&mut s, &Key::Left, false));
+    assert_eq!(
+        s.scans_viewer.unwrap().cur,
+        len - 1,
+        "wrap: Left from the first scan goes to the last"
+    );
+    // Right from the last wraps back to the first.
+    assert!(viewer_key(&mut s, &Key::Right, false));
+    assert_eq!(
+        s.scans_viewer.unwrap().cur,
+        0,
+        "wrap: Right from the last scan goes to the first"
+    );
+}
+
+/// A page move warms the new page and both its in-range neighbours (`prefetch_viewer`), and at
+/// the ends it clamps rather than requesting an out-of-range index.
+#[test]
+fn a_viewer_move_prefetches_in_range_neighbours() {
+    let (mut s, album) = scan_album_state("viewer_prefetch");
+    let model = s.scan_model(&album).expect("image scans");
+    let len = model.items.len();
+    assert!(len >= 3, "need at least three scans to have two neighbours");
+    // The full-size media key for item `i` (the same stamp scheme the cache keys on).
+    let full_key = |i: usize| {
+        let it = &model.items[i];
+        media::MediaKey::Scan {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            index: it.index,
+            stamp: media::key::mix_stamp(it.content_key, it.size, it.mtime_s),
+        }
+    };
+    let keys: Vec<media::MediaKey> = (0..len).map(full_key).collect();
+
+    open_scans_viewer(&mut s, album, 0);
+    // Step to the middle: the current page and both neighbours (0, 1, 2) warm. The prefetch
+    // schedules on the pool (no `app_handle` here), so `settle` lands the decodes before the
+    // cache assertions.
+    assert!(viewer_key(&mut s, &Key::Right, false));
+    assert_eq!(s.scans_viewer.unwrap().cur, 1);
+    s.media.settle();
+    for (i, key) in keys.iter().take(3).enumerate() {
+        assert!(
+            s.media.cached(key.clone(), media::Tier::Full).is_some(),
+            "a step warms neighbour {i}"
+        );
+    }
+
+    // Jump to the last page: it clamps (never requests index `len`) and still warms the last
+    // page and its left neighbour.
+    assert!(viewer_key(&mut s, &Key::End, false));
+    assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
+    s.media.settle();
+    assert!(
+        s.media
+            .cached(keys[len - 1].clone(), media::Tier::Full)
+            .is_some(),
+        "the last page is warm"
+    );
+    assert!(
+        s.media
+            .cached(keys[len - 2].clone(), media::Tier::Full)
+            .is_some(),
+        "the last page's left neighbour is warm"
+    );
+}
+
+/// End-to-end through the real `Runtime::key` dispatch: the OPEN viewer (whose modal
+/// auto-focuses a control) still pages from the arrows and Home/End and closes on Escape,
+/// because the overlay owns those keys on its own `on_key` ahead of the focus group's
+/// button-to-button traversal. Once closed, the keys are no longer the viewer's.
+#[test]
+fn the_open_viewer_navigates_and_closes_from_the_keyboard_via_the_runtime() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+    let (mut s, album) = scan_album_state("viewer_rt_keys");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    open_scans_viewer(&mut s, album, 0);
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Wire `AppSpec::on_key` so keys route exactly as the live app (Runtime::new does not).
+    rt.on_key = Some(handle_key);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(rt.find("scans-viewer").is_some(), "the viewer is open");
+
+    let press = |rt: &mut Runtime<State>, k: Key| {
+        rt.key(KeyEvent {
+            key: k,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    };
+    // Right pages forward even though a control is focused (overlay `on_key` wins over the
+    // focus group's own arrow traversal between the Prev/Next/Close buttons).
+    press(&mut rt, Key::Right);
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(1),
+        "Right pages the gallery, not the focus ring"
+    );
+    press(&mut rt, Key::End);
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(len - 1),
+        "End jumps to the last scan"
+    );
+    press(&mut rt, Key::Home);
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(0),
+        "Home jumps to the first scan"
+    );
+    press(&mut rt, Key::Left);
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(0),
+        "Left clamps at the first scan"
+    );
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.scans_viewer.is_none(), "Escape closes the viewer");
+
+    // Closed, the viewer no longer owns Left/Right: a press falls through to the transport
+    // (a no-op offline) and does not reopen the viewer.
+    press(&mut rt, Key::Right);
+    assert!(
+        rt.state.scans_viewer.is_none(),
+        "a closed viewer does not swallow or reopen on Right"
+    );
+}
+
+/// Read-only verification against the real on-disk library (Phase 1 Task 8). Scans the
+/// real `E:\audio-library` (HOYO-MiX: 52 albums / 2047 tracks) through the real host plus
+/// the app's `scan_model` and the unified media cache into THIS thread's throwaway config dir,
+/// picks the richest album by scan count (Genshin Symphony (Live)), and asserts: the grid model
+/// enumerates the expected image-scan count (`SideKind::Image` only; any Info/Lyrics/Pdf side is
+/// excluded; the external Front cover is excluded as a duplicate of the album header), role-
+/// ordered, multi-disc; every scan decodes to a real texture or resolves to a placeholder
+/// without panicking; and the read-only library is BYTE-FOR-BYTE unchanged, with no `.soulidx`
+/// / lock / cache artifact created under it (the scan state lives in the config dir). The cold
+/// thumbnail decode wall time is printed, not gated. Mirrors the host crate's
+/// `real_library_v9_cold_then_warm` snapshot discipline, one layer up (through `scan_model` +
+/// the media cache, the gallery's own path).
+///
+/// Note: side files are attributed to an album only when the album is a SUBFOLDER of the
+/// scanned root (not when the album folder itself is the root), so this points at the
+/// library root and selects the album, rather than scanning the bare album folder.
+///
+/// `#[ignore]` (needs `E:\audio-library`); point it elsewhere with `SOUL_PLAYER_FOLDER` (a
+/// library root whose richest album carries the 71-scan Genshin Symphony layout):
+///   cargo test --manifest-path app/Cargo.toml real_library_scans_v1 -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_library_scans_v1() {
+    use std::collections::BTreeMap;
+    use std::time::{Instant, SystemTime};
+    let _g = config::use_test_config_dir();
+
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!(
+            "SKIP real_library_scans_v1: {} is absent \
+                 (set SOUL_PLAYER_FOLDER to a library root to run it)",
+            src.display()
+        );
+        return;
+    }
+
+    // A recursive path -> (len, mtime) snapshot of the library tree. Deterministic
+    // (`BTreeMap`), so `before == after` is a byte-for-byte unchanged assertion and a
+    // created / removed path shows up as a key difference.
+    fn snapshot(root: &std::path::Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(md) = e.metadata() else { continue };
+                if md.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.insert(p, (md.len(), md.modified().ok()));
+                }
+            }
+        }
+        out
+    }
+
+    let before = snapshot(&src);
+    assert!(!before.is_empty(), "the library snapshot is non-empty");
+    // The scan state / identity / thumb cache must go to the config dir, never under the
+    // read-only library: a `.soulidx` sidecar must never appear beside the music.
+    let soulidx = src.join(".soulidx");
+    let soulidx_before = soulidx.exists();
+
+    // Scan the library through the real host into this thread's temp config dir (no persister
+    // wired, so no scan state is written even there).
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src.clone(), true)])
+        .expect("scan the library");
+    let mut s = State::new(host);
+
+    // The album with the most RAW image side files (the Genshin Symphony (Live) gallery, whose
+    // disc-1 scans are byte-identical duplicates of its disc-0 scans). Selecting by the raw
+    // on-disk side count (not the de-duplicated model count) reliably targets that duplicate
+    // album, so the dedup-collapse assertion below has duplicates to collapse. Collect the
+    // distinct album refs first so each is scanned once.
+    let mut refs: Vec<soul_player_host::AlbumUidRef> =
+        s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let raw_image_count = |a: &soul_player_host::AlbumUidRef| {
+        s.host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == soul_player_host::SideKind::Image)
+            .count()
+    };
+    let album = refs
+        .iter()
+        .copied()
+        .filter(|a| s.scan_model(a).is_some())
+        .max_by_key(raw_image_count)
+        .expect("at least one album resolves an image-bearing scan model");
+    let model = s.scan_model(&album).expect("the album has image scans");
+
+    // (1) The raw gallery lists 71 image side files (the external Front cover is already excluded
+    // as the album-header duplicate). On disk EVERY scan exists twice -- a plain name and a byte-
+    // identical `Disc 1 - ` prefixed copy -- so the host parses the prefixed set as "disc 1" and
+    // trips a FALSE multi-disc of the same pictures. The content de-duplication (Resp-D Fix 1)
+    // collapses each byte-identical pair to its lower-disc representative, and the content-aware
+    // cover drop removes the `Disc 1 - cover.jpg` copy of the header cover too, so the grid shows
+    // each unique scan ONCE, the false second disc is gone, and the model is SINGLE-disc and
+    // ~half the raw count. Role-ordered (Front leads). The raw side count is read from the host to
+    // prove the collapse (verified on `E:\audio-library`: raw=71, unique=35, jxl=34, multi_disc
+    // false).
+    let cover = s.host.album_cover_side_index(album);
+    let raw_images = s
+        .host
+        .album_side_views(album)
+        .iter()
+        .filter(|v| v.kind == soul_player_host::SideKind::Image && Some(v.index) != cover)
+        .count();
+    let unique = model.items.len();
+    assert_eq!(
+        raw_images, 71,
+        "the raw gallery lists 71 image side files (pre-dedup); got {raw_images}"
+    );
+    assert_eq!(
+        unique, 35,
+        "content dedup collapses the byte-identical disc-1 duplicates to 35 unique scans; got {unique}"
+    );
+    assert!(
+        unique < raw_images,
+        "the duplicates really collapsed: {unique} unique < {raw_images} raw"
+    );
+    assert_eq!(
+        model.items[0].role,
+        soul_player_host::SideRole::Front,
+        "the grid leads with the Front cover"
+    );
+    assert!(
+        !model.multi_disc,
+        "every disc-1 scan (including the cover copy) was a duplicate, so after dedup the album \
+             is single-disc"
+    );
+    let jxl = model
+        .items
+        .iter()
+        .filter(|i| i.format == Some(soul_player_host::ImageFormat::Jxl))
+        .count();
+    assert_eq!(jxl, 34, "34 of the unique scans are JPEG XL; got {jxl}");
+
+    // (2) Every scan decodes to a real texture or resolves to a placeholder, no panic. The
+    // media pool decodes off the UI thread; schedule every thumb, `settle` until the pool
+    // lands them, then re-request (a mem hit) and block on `Image::wait()`. A `Decode::Broken`
+    // or decode-failed side yields `None` (the broken placeholder).
+    s.media.wire(std::sync::Arc::new(|| {}));
+    let host = s.host.clone();
+    let want = media::DisplaySize {
+        px: 176.0,
+        scale: 2.0,
+    };
+    let t = Instant::now();
+    for it in &model.items {
+        let _ = s.media.scan_image(it, album, &host, None, want);
+    }
+    s.media.settle();
+    let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
+    for it in &model.items {
+        match s.media.scan_image(it, album, &host, None, want).full {
+            Some(img) => {
+                let _ = img.wait();
+                if img.error().is_some() {
+                    errored += 1;
+                } else {
+                    decoded += 1;
+                }
+            }
+            None => placeholder += 1,
+        }
+    }
+    let elapsed = t.elapsed();
+    assert_eq!(
+        decoded + placeholder + errored,
+        unique,
+        "every unique scan resolves to a texture or a placeholder, none panics"
+    );
+    assert_eq!(errored, 0, "no scan decodes to a texture error");
+
+    // (3) The read-only library is byte-for-byte unchanged; no scan state leaked into it.
+    let after = snapshot(&src);
+    let changed: Vec<&PathBuf> = after
+        .iter()
+        .filter(|(p, m)| before.get(*p) != Some(*m))
+        .map(|(p, _)| p)
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "paths were created or modified under the read-only library: {changed:?}"
+    );
+    let removed: Vec<&PathBuf> = before.keys().filter(|p| !after.contains_key(*p)).collect();
+    assert!(
+        removed.is_empty(),
+        "paths disappeared from the read-only library: {removed:?}"
+    );
+    assert_eq!(before, after, "the library is byte-for-byte unchanged");
+    assert_eq!(
+        soulidx_before,
+        soulidx.exists(),
+        "a .soulidx scan-state artifact must not appear under the read-only library"
+    );
+    assert!(
+        !soulidx.exists(),
+        "scan state lives in the config dir, not under the library"
+    );
+
+    eprintln!(
+        "PASS real_library_scans_v1: richest album {raw_images} raw scans -> {unique} unique \
+             after dedup ({jxl} JXL + {} other), decoded {decoded} / {placeholder} placeholder, \
+             multi_disc={}; library byte-for-byte unchanged ({} files scanned); thumb decode wall \
+             {elapsed:?}",
+        unique - jxl,
+        model.multi_disc,
+        before.len(),
+    );
+}
+
+/// An album with no image scans renders no Scans section (the memo returns `None`,
+/// so `album_detail` drops in the empty `scans-none` placeholder instead).
+#[test]
+fn scans_section_is_absent_for_an_album_with_no_image_scans() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_none_render");
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=A", "ARTIST=B", "TITLE=T", "TRACKNUMBER=1"]),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 1600.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scans-section")),
+        "no Scans section renders for an album without scans"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scans-none")),
+        "the empty placeholder stands in its place"
+    );
+}
+
+/// A multi-disc album (the Genshin OST layout: tracks + scans under `Disc N - <title>`
+/// folders) renders the Scans section split into per-disc captioned groups, in disc
+/// order, with each disc's cells under its caption.
+#[test]
+fn scans_grid_groups_a_multi_disc_album_into_ordered_disc_captions() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_multi_disc");
+    // One album folder. A root-level `front.jpg` is a WHOLE-ALBUM scan (disc 0); the rest
+    // carry a `Disc N - ` filename prefix, so the indexer reads disc 1 / disc 2 from the
+    // name (and the role from the rest). Keeping the tracks single-disc avoids the
+    // tracklist's own disc headers muddying the assertion. Embedded cover art keeps the
+    // disc-0 `front.jpg` a genuine scan (the gallery drops only a side-file cover).
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=GI",
+            "ARTIST=HOYO",
+            "TITLE=T1",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    // Disc 0: a whole-album scan with no disc prefix (exercises the `disc == 0` caption).
+    test_fixtures::put(
+        &root,
+        "Album/front.jpg",
+        &scan_fixture_raster(60, 60, [180, 120, 60], image::ImageFormat::Jpeg),
+    );
+    // Each disc's scans carry DISTINCT dimensions so the content-dedup keeps them: this is a
+    // GENUINE multi-disc album (different pictures per disc), not the duplicate-file case the
+    // dedup collapses, and equal-size solid-color rasters would otherwise alias on `(size,
+    // dims)` (a local scan computes no content hash).
+    test_fixtures::put(
+        &root,
+        "Album/Disc 1 - front.jpg",
+        &scan_fixture_raster(62, 62, [200, 60, 60], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/Disc 1 - booklet.png",
+        &scan_fixture_raster(40, 56, [60, 200, 60], image::ImageFormat::Png),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/Disc 2 - front.jpg",
+        &scan_fixture_raster(64, 64, [60, 60, 200], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/Disc 2 - back.jpg",
+        &scan_fixture_raster(66, 66, [200, 200, 60], image::ImageFormat::Jpeg),
+    );
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+
+    // The model spans the whole album plus two discs (so the section takes its multi-disc
+    // branch), and `group_by_disc` splits it 1 / 2 / 2 across discs 0 / 1 / 2.
+    let model = s.scan_model(&album).expect("the album has image scans");
+    assert!(
+        model.multi_disc,
+        "a scan set across two discs is multi-disc"
+    );
+    assert_eq!(
+        model.items.len(),
+        5,
+        "five image scans: one whole-album plus two per disc"
+    );
+    let disc_of: std::collections::HashMap<u32, u8> =
+        model.items.iter().map(|i| (i.index, i.disc)).collect();
+    let groups = crate::scans::group_by_disc(&model);
+    assert_eq!(
+        groups
+            .iter()
+            .map(|(d, items)| (*d, items.len()))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (1, 2), (2, 2)],
+        "group_by_disc splits whole-album (0) then disc 1 then disc 2"
+    );
+
+    // Pre-warm the thumbs through the media pool (schedule, `settle`, then block on `wait`).
+    s.media.wire(std::sync::Arc::new(|| {}));
+    let host = s.host.clone();
+    let want = media::DisplaySize {
+        px: 176.0,
+        scale: 2.0,
+    };
+    for it in &model.items {
+        let _ = s.media.scan_image(it, album, &host, None, want);
+    }
+    s.media.settle();
+    for it in &model.items {
+        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+            let _ = img.wait();
+        }
+    }
+
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "GI".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // Tall enough that the tracklist + both disc groups lay out unclipped.
+    let mut rt = Runtime::new(s, view, (1100.0, 2000.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scans-section")),
+        "the Scans section renders"
+    );
+
+    // Every disc group's caption renders, keyed so it is addressed unambiguously (never
+    // confused with the tracklist's own disc headers), each with its EXPECTED text: the
+    // whole-album group counts through the plural family ("1 scan"), every real disc names
+    // itself ("Disc 1" / "Disc 2"). They stack in disc order (0 above 1 above 2).
+    let caption = |disc: u8| {
+        let key = format!("scans-disc-{disc}");
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .map(|e| (e.rect[1], e.text.as_deref().unwrap_or("").to_owned()))
+    };
+    let (d0, t0) = caption(0).expect("the whole-album scans caption renders");
+    let (d1, t1) = caption(1).expect("the Disc 1 scans caption renders");
+    let (d2, t2) = caption(2).expect("the Disc 2 scans caption renders");
+    assert_eq!(
+        t0.as_str(),
+        crate::plural::tn("album.scans", 1).as_str(),
+        "the whole-album caption counts through the plural family"
+    );
+    assert_eq!(t1.as_str(), "Disc 1", "the disc-1 caption names its disc");
+    assert_eq!(t2.as_str(), "Disc 2", "the disc-2 caption names its disc");
+    assert!(
+        d0 < d1 && d1 < d2,
+        "captions stack in disc order (d0={d0}, d1={d1}, d2={d2})"
+    );
+
+    // Each disc's cells sit under its own caption and above the next group: the whole-album
+    // cell between captions 0 and 1, disc-1 cells between 1 and 2, disc-2 cells below 2.
+    // That is exactly `group_by_disc`'s split, rendered as separate flows.
+    let cells: Vec<(f32, u8)> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| {
+            let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+            Some((e.rect[1], disc_of[&idx]))
+        })
+        .collect();
+    assert_eq!(cells.len(), 5, "every scan drew a cell");
+    for (y, disc) in &cells {
+        match disc {
+            0 => assert!(
+                *y > d0 && *y < d1,
+                "the whole-album cell sits under caption 0 (y={y}, d0={d0}, d1={d1})"
+            ),
+            1 => assert!(
+                *y > d1 && *y < d2,
+                "a disc-1 cell sits under the Disc 1 caption (y={y}, d1={d1}, d2={d2})"
+            ),
+            2 => assert!(
+                *y > d2,
+                "a disc-2 cell sits under the Disc 2 caption (y={y}, d2={d2})"
+            ),
+            _ => unreachable!("the fixture only has discs 0, 1 and 2"),
+        }
+    }
+}
+
+/// The scans grid REFLOWS: rendered at a narrow (but still desktop) window it packs
+/// FEWER cells per row than at a wide one. Both widths render the SAME grid on the SAME
+/// album page (not two different pages), so the column delta is the virtualized grid's
+/// own column chunking (`grid::columns` -> `flatten_rows`), counted from the cells that
+/// share the top row's y.
+#[test]
+fn scans_grid_reflows_to_fewer_columns_at_a_narrower_width() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_reflow");
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        // Embedded cover art, so `front.jpg` is a genuine scan (nothing dropped).
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    // Enough scans that even the wide row is full (so the count is the column count, not
+    // just the scan count): a front, a back, and ten booklets = twelve single-disc scans.
+    test_fixtures::put(
+        &root,
+        "Album/front.jpg",
+        &scan_fixture_raster(60, 60, [200, 60, 60], image::ImageFormat::Jpeg),
+    );
+    test_fixtures::put(
+        &root,
+        "Album/back.jpg",
+        &scan_fixture_raster(62, 62, [60, 60, 200], image::ImageFormat::Jpeg),
+    );
+    // Each booklet gets a DISTINCT height so the content-dedup keeps all ten: byte-identical
+    // PNGs (same dims + color) collapse to one, which would leave too few cells to reflow. The
+    // small height spread does not change the fixed grid column width, only each cell's aspect.
+    for i in 1..=10u32 {
+        test_fixtures::put(
+            &root,
+            &format!("Album/booklet ({i}).png"),
+            &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+        );
+    }
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    // The cells sharing the top row's y, at one desktop window width.
+    let top_row_cells = |window_w: f32| -> usize {
+        let mut s = State::new(host.clone());
+        let album = s
+            .library
+            .iter()
+            .find_map(|t| t.album_ref)
+            .expect("the staged album has a durable ref");
+        assert!(
+            !s.scan_model(&album)
+                .expect("the album has image scans")
+                .multi_disc,
+            "the reflow fixture is single-disc (one flow, no per-disc split)"
+        );
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.open_album = Some(AlbumRef {
+            key: 0,
+            name: "A".into(),
+            album: Some(album),
+        });
+        s.route = Route::Album;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view, (window_w, 1600.0), env);
+        rt.set_live_waker(std::sync::Arc::new(|| {}));
+        rt.frame(0.0);
+        rt.frame(0.0); // the second frame reads back the measured content-pane width
+        let rects: Vec<[f32; 4]> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| {
+                e.key
+                    .as_deref()?
+                    .strip_prefix("scan-")?
+                    .parse::<u32>()
+                    .ok()?;
+                Some(e.rect)
+            })
+            .collect();
+        assert!(!rects.is_empty(), "the grid drew cells at width {window_w}");
+        let top = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+        rects.iter().filter(|r| (r[1] - top).abs() < 1.0).count()
+    };
+
+    // Both widths stay above MOBILE_BREAKPOINT (640), so each renders the desktop grid,
+    // not the mobile nav menu: a true like-for-like reflow comparison.
+    let wide = top_row_cells(1600.0);
+    let narrow = top_row_cells(700.0);
+    assert!(
+        wide >= 2,
+        "a wide window packs several columns (got {wide})"
+    );
+    assert!(
+        narrow >= 1,
+        "a narrow window still packs at least one (got {narrow})"
+    );
+    assert!(
+        narrow < wide,
+        "the grid reflows to FEWER columns as it narrows (wide={wide}, narrow={narrow})"
+    );
+}
+
+/// A tall scan set (28 scans, more than any one screenful) at a SHORT window for the
+/// album detail page. Resp-E's TDD proof: the Scans grid is now ONE virtualized
+/// `El::virtual_rows` list (`views::scans::section`), so the FIRST paint builds only the
+/// on-screen window of cells -- and so schedules a decode (`State::media::scan_image`,
+/// called once per built [`crate::views::scans::cell`]) for only those -- not every one
+/// of the 28 scans unconditionally. Scrolling down then builds cells that were not
+/// mounted a moment ago (the hard "scrolling reveals the rest" constraint); the media
+/// pool itself is untouched (that is a separate task), only WHICH cells ask it to decode.
+#[test]
+fn scans_grid_virtualizes_builds_only_the_visible_window_and_more_on_scroll() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_virtualize");
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    // 28 single-disc scans, each a DISTINCT height so the content-dedup (keyed on
+    // `(size, dims)` for a local scan with no content hash) keeps every one: more than
+    // any single screenful can show at once.
+    const N: u32 = 28;
+    for i in 1..=N {
+        test_fixtures::put(
+            &root,
+            &format!("Album/booklet ({i}).png"),
+            &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+        );
+    }
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    let model = s.scan_model(&album).expect("the album has image scans");
+    assert_eq!(
+        model.items.len(),
+        N as usize,
+        "every distinct-height scan survives the content dedup"
+    );
+    assert!(!model.multi_disc, "a single folder of scans is single-disc");
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    fn scan_cells(rt: &Runtime<State>) -> std::collections::HashSet<u32> {
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+            .collect()
+    }
+
+    // A SHORT window: the hero + one track + the grid overflow it, so the grid's own
+    // virtualized viewport only covers a few rows.
+    let mut rt = Runtime::new(s, view, (900.0, 220.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0); // the second frame reads back the measured content-pane width
+
+    let built_first_paint = scan_cells(&rt);
+    assert!(
+        !built_first_paint.is_empty(),
+        "at least the first row builds (non-vacuous)"
+    );
+    assert!(
+        built_first_paint.len() < N as usize,
+        "first paint builds only the on-screen window, not every one of the {N} scans \
+             (built {})",
+        built_first_paint.len()
+    );
+    assert!(
+        built_first_paint.len() <= 12,
+        "the window is a handful of rows, not a large fraction of the 28-scan grid \
+             (built {})",
+        built_first_paint.len()
+    );
+
+    // Scrolling down builds cells that were not there a moment ago.
+    rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 4000.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let built_after_scroll = scan_cells(&rt);
+    assert!(
+        built_after_scroll
+            .iter()
+            .any(|idx| !built_first_paint.contains(idx)),
+        "scrolling down builds scans that were off-screen a moment ago (first paint \
+             {built_first_paint:?}, after scroll {built_after_scroll:?})"
+    );
+}
+
+/// Resp-E's second TDD proof: a cell the virtualized grid only built AFTER scrolling to
+/// it still opens the fullscreen viewer at its correct ABSOLUTE position in the
+/// role-ordered `ScanModel::items` (the viewer's own index space), not a row-local or
+/// chunk-relative index. Guards the exact bug a naive `positions.chunks(cols)` rewrite
+/// could introduce: handing [`crate::views::scans::cell`] an index relative to its row or
+/// chunk instead of the scan's true position in the model.
+#[test]
+fn scans_grid_virtualized_cell_opens_the_viewer_at_its_absolute_model_position() {
+    use rune::{Env, Runtime};
+    let _locale = crate::config::use_test_locale("en");
+
+    let host = PlayerHandle::offline();
+    let root = e2e_lib_dir("scans_virtualize_viewer_index");
+    test_fixtures::put(
+        &root,
+        "Album/01.flac",
+        &test_fixtures::flac_with_comments_and_art(&[
+            "ALBUM=A",
+            "ARTIST=B",
+            "TITLE=T",
+            "TRACKNUMBER=1",
+        ]),
+    );
+    const N: u32 = 28;
+    for i in 1..=N {
+        test_fixtures::put(
+            &root,
+            &format!("Album/booklet ({i}).png"),
+            &scan_fixture_raster(160 + i, 160, [60, 200, 60], image::ImageFormat::Png),
+        );
+    }
+    host.set_sources(&[(root, true)]).expect("scan");
+
+    let mut s = State::new(host);
+    let album = s
+        .library
+        .iter()
+        .find_map(|t| t.album_ref)
+        .expect("the staged album has a durable ref");
+    let model = s.scan_model(&album).expect("the album has image scans");
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (900.0, 500.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    fn mounted_scan_indices(rt: &Runtime<State>) -> std::collections::HashSet<u32> {
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.key.as_deref()?.strip_prefix("scan-")?.parse().ok())
+            .collect()
+    }
+    let before = mounted_scan_indices(&rt);
+
+    rt.update(|_s: &mut State, tx: &mut Tx| tx.scroll_to_y("album-detail-content", 4000.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    // Among the scans newly built by the scroll, click the one that is FULLY on-screen
+    // (its clipped `visible` rect, not the raw layout rect, which can extend past the
+    // viewport for a row only PARTIALLY revealed at the overscan edge -- clicking that
+    // row's unclipped center would miss the actual hit area and is not what a real
+    // pointer click could ever do).
+    let target = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| {
+            let idx: u32 = e.key.as_deref()?.strip_prefix("scan-")?.parse().ok()?;
+            (!before.contains(&idx) && (e.visible[3] - e.rect[3]).abs() < 0.5)
+                .then_some((idx, e.visible))
+        })
+        .next()
+        .expect("scrolling revealed at least one FULLY on-screen scan that was not built before");
+    let (newly_visible, visible_rect) = target;
+
+    let expected_cur = model
+        .items
+        .iter()
+        .position(|it| it.index == newly_visible)
+        .expect("the clicked scan is one of the model's items");
+
+    let (x, y) = (
+        visible_rect[0] + visible_rect[2] * 0.5,
+        visible_rect[1] + visible_rect[3] * 0.5,
+    );
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.scans_viewer.map(|v| v.cur),
+        Some(expected_cur),
+        "a virtualized cell (built only after scrolling to it) still opens the viewer at \
+             its ABSOLUTE position in the role-ordered model ({expected_cur} for scan index \
+             {newly_visible}), not a row-local or chunk-relative index"
+    );
+}
+
+/// Build a track with (or without) a loudness reading `(dr, integrated_lufs)`, for the
+/// client-side loudness-sort tests.
+fn tv_loud(id: u32, metrics: Option<(f32, f32)>) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some("A".into()),
+        album: Some("Alb".into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: metrics.map(|(dr, integrated_lufs)| TrackLoudness {
+            integrated_lufs,
+            lra: 5.0,
+            true_peak_dbtp: -1.0,
+            plr: 8.0,
+            dr,
+        }),
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some("Alb")),
+        ..Default::default()
+    }
+}
+
+/// The client-side DR sort orders analyzed tracks by descending DR (most dynamic
+/// first) and keeps un-analyzed tracks in their original order at the end.
+#[test]
+fn sort_by_loudness_orders_dr_desc_with_unanalyzed_last() {
+    let mut lib = vec![
+        tv_loud(1, Some((6.0, -14.0))),
+        tv_loud(2, None),
+        tv_loud(3, Some((14.0, -14.0))),
+        tv_loud(4, Some((10.0, -14.0))),
+        tv_loud(5, None),
+    ];
+    sort_by_loudness(&mut lib, LoudnessKey::Dr);
+    let ids: Vec<u32> = lib.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ids,
+        vec![3, 4, 1, 2, 5],
+        "analyzed by descending DR, then un-analyzed in original order"
+    );
+}
+
+/// The Loudness sort keys on Integrated LUFS, loudest (highest value, closest to 0)
+/// first; un-analyzed last.
+#[test]
+fn sort_by_loudness_orders_lufs_desc_with_unanalyzed_last() {
+    let mut lib = vec![
+        tv_loud(1, Some((10.0, -20.0))),
+        tv_loud(2, Some((10.0, -9.0))),
+        tv_loud(3, None),
+        tv_loud(4, Some((10.0, -14.0))),
+    ];
+    sort_by_loudness(&mut lib, LoudnessKey::Loudness);
+    let ids: Vec<u32> = lib.iter().map(|t| t.id).collect();
+    assert_eq!(ids, vec![2, 4, 1, 3], "loudest first, un-analyzed last");
+}
+
+/// Picking a loudness sort records it (so the pill lights and the next tick re-applies
+/// it); picking a baked axis sort then clears it.
+#[test]
+fn loudness_and_axis_sorts_are_mutually_exclusive() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    assert_eq!(s.loudness_sort, None, "no loudness sort by default");
+
+    set_loudness_sort(&mut s, LoudnessKey::Dr);
+    assert_eq!(
+        s.loudness_sort,
+        Some(LoudnessKey::Dr),
+        "the loudness sort is recorded"
+    );
+
+    set_sort(&mut s, BrowseAxis::Title);
+    assert_eq!(
+        s.loudness_sort, None,
+        "an axis sort clears the loudness sort"
+    );
+    assert_eq!(s.sort_axis, BrowseAxis::Title);
+}
+
+/// A library refresh that does NOT go through the sort setters (the filesystem
+/// watcher / Sources edits via `apply_watch`, and the remote connect/disconnect
+/// paths) must still honor the user's ACTIVE sort. Otherwise the Tracks list
+/// silently reverts to default (Artist-Album-Track) order while the sort pill
+/// stays lit. Here a DR loudness sort is active and a rescan delivers views in
+/// default order; the folded-in library must come back DR-sorted.
+#[test]
+fn a_refresh_keeps_the_active_loudness_sort() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    set_loudness_sort(&mut s, LoudnessKey::Dr);
+
+    // A rescan (watcher / Sources edit) hands back fresh views in DEFAULT order,
+    // with mixed DR values and one un-analyzed track.
+    apply_watch(
+        &mut s,
+        WatchUpdate {
+            views: vec![
+                tv_loud(1, Some((5.0, -10.0))),
+                tv_loud(2, Some((12.0, -9.0))),
+                tv_loud(3, None),
+                tv_loud(4, Some((9.0, -14.0))),
+            ],
+            sources: Vec::new(),
+            remap: None,
+        },
+    );
+
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ids,
+        vec![2, 4, 1, 3],
+        "DR-descending (un-analyzed last) kept after the refresh, not reverted to default"
+    );
+}
+
+/// Same invariant for a baked-axis sort: after a refresh the library is re-fetched
+/// in the active axis, not left in the default order the refresh arrived in.
+#[test]
+fn a_refresh_keeps_the_active_axis_sort() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    set_sort(&mut s, BrowseAxis::Title);
+    let want: Vec<u32> = s
+        .host
+        .views_by(BrowseAxis::Title)
+        .iter()
+        .map(|t| t.id)
+        .collect();
+
+    // A rescan hands back default-order views (synthetic ids, discarded by the
+    // axis re-fetch the refresh must perform).
+    apply_watch(
+        &mut s,
+        WatchUpdate {
+            views: vec![tv_loud(1, None), tv_loud(2, None)],
+            sources: Vec::new(),
+            remap: None,
+        },
+    );
+
+    let got: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    assert_eq!(
+        got, want,
+        "re-fetched in Title order, not left in the default-order WatchUpdate"
+    );
+}
+
+/// A populated library shows the search bar, and a matching query keeps the
+/// matching track visible.
+#[test]
+fn search_keeps_matching_tracks_and_shows_the_bar() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    assert!(!s.library.is_empty());
+    let first = s.library[0].clone();
+    let needle = first
+        .title
+        .clone()
+        .or_else(|| first.artist.as_deref().map(str::to_string))
+        .expect("first track has a title or artist to search for");
+    s.library_search = rune::TextEdit::new(&needle);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("tracks-search-bar").is_some(),
+        "the search bar renders"
+    );
+    assert!(
+        rt.find(&format!("track-{}", first.id)).is_some(),
+        "the matching track stays visible"
+    );
+}
+
+/// A query matching nothing filters every row out and shows the empty hint.
+#[test]
+fn search_with_no_matches_hides_rows() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    let first_id = s.library[0].id;
+    s.library_search = rune::TextEdit::new("zzz-no-such-track-zzz");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("no-matches").is_some(),
+        "a non-matching query shows the empty message"
+    );
+    assert!(
+        rt.find(&format!("track-{first_id}")).is_none(),
+        "non-matching rows are filtered out"
+    );
+}
+
+/// Each track row carries the Spotify-style ⋯ "more" button (keyed
+/// `track-more-{id}`, revealed on hover) that opens the shared context menu, and
+/// no longer the old inline `+` enqueue button. The menu's own actions are
+/// unit-tested in `views::track_row::tests`.
+#[test]
+fn track_rows_offer_the_more_menu_button() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let s = State::new(host);
+    let first_id = s.library[0].id;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find(&format!("track-more-{first_id}")).is_some(),
+        "a track row offers the ⋯ more-options button"
+    );
+    assert!(
+        rt.find(&format!("enqueue-{first_id}")).is_none(),
+        "the old inline + enqueue button is gone"
+    );
+}
+
+/// A fully-populated single-track library over a recording host, with the themed track
+/// menu already open for that track (bypassing the hover-revealed ⋯ button's opacity so
+/// the test drives the menu, not the reveal). `remote` toggles the file-ops group.
+fn track_menu_open(remote: bool) -> Runtime<State> {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![soul_player_host::TrackView {
+        id: 7,
+        title: Some("Aria".into()),
+        artist: Some("Composer".into()),
+        album: Some("Amp".into()),
+        duration_secs: 60.0,
+        remote_source: remote.then(|| "listen.home.lan".to_string()),
+        ..Default::default()
+    }];
+    views::track_menu::open_track_menu(
+        &mut s,
+        views::track_menu::TrackMenu {
+            id: 7,
+            ids: std::rc::Rc::from([7u32]),
+            start: 0,
+            anchor: views::track_menu::MenuAnchor::At(100.0, 100.0),
+            remote,
+            artist: Some("Composer".into()),
+            album: Some(AlbumRef::by_name("Amp")),
+        },
+    );
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt
+}
+
+/// The open themed menu renders its panel and its icon+label rows (replacing the native
+/// OS popup, which showed no icons off macOS and did not exist on Linux).
+#[test]
+fn the_track_menu_renders_its_rows() {
+    let rt = track_menu_open(false);
+    assert!(rt.find("track-menu").is_some(), "the panel renders");
+    for id in [
+        "track-menu-play",
+        "track-menu-play-next",
+        "track-menu-enqueue",
+        "track-menu-add-to-playlist",
+        "track-menu-go-to-artist",
+        "track-menu-go-to-album",
+        "track-menu-open-folder",
+    ] {
+        assert!(rt.find(id).is_some(), "{id} renders");
+    }
+}
+
+/// A remote track's menu hides the file-ops group (no local file to reveal).
+#[test]
+fn the_track_menu_hides_open_folder_for_a_remote_track() {
+    let rt = track_menu_open(true);
+    assert!(rt.find("track-menu").is_some(), "the menu still opens");
+    assert!(
+        rt.find("track-menu-open-folder").is_none(),
+        "a remote track has no containing folder to reveal"
+    );
+    assert!(
+        rt.find("track-menu-enqueue").is_some(),
+        "the non-file actions remain"
+    );
+}
+
+/// The menu is light-dismiss: Escape closes it (via `handle_key`, which a bare test
+/// `Runtime` does not auto-wire, so the test sets it like the other key-path tests).
+#[test]
+fn the_track_menu_closes_on_escape() {
+    let mut rt = track_menu_open(false);
+    rt.on_key = Some(handle_key);
+    assert!(rt.find("track-menu").is_some());
+    key(&mut rt, Key::Escape);
+    rt.frame(0.0);
+    assert!(rt.find("track-menu").is_none(), "Escape dismisses the menu");
+}
+
+/// Open the menu for the local track (id 7) and click one item; EVERY pick must close
+/// the menu, so that is asserted here and each per-item test only checks the side effect.
+fn track_menu_pick(item: &str) -> Runtime<State> {
+    let mut rt = track_menu_open(false);
+    click_key(&mut rt, item);
+    rt.frame(0.0);
+    assert!(
+        rt.find("track-menu").is_none(),
+        "picking {item} closes the menu"
+    );
+    rt
+}
+
+/// Play plays the row's context from the clicked track.
+#[test]
+fn track_menu_play_plays_the_context() {
+    let rt = track_menu_pick("track-menu-play");
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::PlayContext {
+            ids: vec![7],
+            start: 0,
+        }),
+    );
+}
+
+/// Play next queues the track to play after the current one.
+#[test]
+fn track_menu_play_next_sends_play_next() {
+    let rt = track_menu_pick("track-menu-play-next");
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::PlayNext(7)),
+    );
+}
+
+/// Add to queue appends the track to the override queue.
+#[test]
+fn track_menu_add_to_queue_sends_enqueue() {
+    let rt = track_menu_pick("track-menu-enqueue");
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::Enqueue(7)),
+    );
+}
+
+/// Add to playlist opens the themed membership overlay for that track.
+#[test]
+fn track_menu_add_to_playlist_opens_the_overlay() {
+    let rt = track_menu_pick("track-menu-add-to-playlist");
+    assert_eq!(
+        rt.state.add_to_playlist_for,
+        vec![7],
+        "the add-to-playlist overlay targets the clicked track"
+    );
+}
+
+/// Go to artist navigates to that artist's detail page.
+#[test]
+fn track_menu_go_to_artist_navigates() {
+    let rt = track_menu_pick("track-menu-go-to-artist");
+    assert!(matches!(rt.state.route, Route::Artist));
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Composer"));
+}
+
+/// Go to album navigates to that album's detail page.
+#[test]
+fn track_menu_go_to_album_navigates() {
+    let rt = track_menu_pick("track-menu-go-to-album");
+    assert!(matches!(rt.state.route, Route::Album));
+    assert_eq!(
+        rt.state.open_album.as_ref().map(|a| a.name.as_str()),
+        Some("Amp"),
+    );
+}
+
+/// Open containing folder is wired and closes the menu. The folder reveal is a
+/// fire-and-forget `open::that` (not a host command, and this headless handle resolves
+/// no local path), so there is nothing to record: the item exists, the pick closes, and
+/// no spurious host command is sent. The path resolution itself is unit-tested in
+/// `views::track_menu` (`containing_folder_is_the_parent_of_a_local_file`).
+#[test]
+fn track_menu_open_folder_is_wired_and_closes() {
+    let rt = track_menu_pick("track-menu-open-folder");
+    assert!(
+        rt.state.host.recorded_commands().is_empty(),
+        "revealing a folder sends no host command"
+    );
+}
+
+/// The Tracks page (recording host) with the menu open for the FIRST row, anchored far
+/// right so the panel does not cover the rows on the left.
+fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
+    let host = PlayerHandle::recording();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let s = State::new(host);
+    let (id1, id2) = (s.library[0].id, s.library[1].id);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1400.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([id1, id2]);
+    rt.update(move |st: &mut State, _tx| {
+        views::track_menu::open_track_menu(
+            st,
+            views::track_menu::TrackMenu {
+                id: id1,
+                ids,
+                start: 0,
+                anchor: views::track_menu::MenuAnchor::At(1200.0, 500.0),
+                remote: false,
+                artist: None,
+                album: None,
+            },
+        );
+    });
+    rt.frame(0.0);
+    (rt, id1, id2)
+}
+
+/// Close-AND-propagate: left-clicking a track closes the open menu (the panel's `on_any_press`
+/// observes the outside press) AND plays the row in the one click, because `on_any_press` does
+/// not consume the press, so it still reaches the row. This is the whole point of the feature.
+#[test]
+fn left_click_a_track_plays_and_closes_the_open_menu() {
+    let (mut rt, _id1, id2) = tracks_with_menu_on_first_row();
+    click_key(&mut rt, &format!("track-{id2}"));
+    assert!(rt.state.track_menu.is_none(), "the menu closes");
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().last(),
+            Some(Command::PlayContext { .. })
+        ),
+        "and the clicked track plays"
+    );
+}
+
+/// Right-clicking another track switches the menu to it (closes the first, opens the
+/// second) in one gesture.
+#[test]
+fn right_click_another_track_switches_the_menu() {
+    let (mut rt, id1, id2) = tracks_with_menu_on_first_row();
+    assert_eq!(rt.state.track_menu.as_ref().map(|m| m.id), Some(id1));
+    let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
+    rt.pointer_move(x, y);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.track_menu.as_ref().map(|m| m.id),
+        Some(id2),
+        "the menu moves to the right-clicked track"
+    );
+}
+
+/// Clicking a control in the sidebar (the play/pause button) while the menu is open must
+/// dismiss it too: `on_any_press` observes the outside press wherever it lands.
+#[test]
+fn clicking_the_sidebar_play_button_closes_the_menu() {
+    let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();
+    assert!(rt.find("track-menu").is_some(), "menu open");
+    let (px, py) = rt.find("play-pause").expect("sidebar play button renders");
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(0.0);
+    assert!(
+        rt.state.track_menu.is_none(),
+        "clicking the sidebar play button dismisses the open menu"
+    );
+}
+
+/// A press on empty content (below the rows) dismisses the menu: the panel's `on_any_press`
+/// sees the outside press and closes, without consuming it.
+#[test]
+fn a_press_in_empty_content_closes_the_menu() {
+    let (mut rt, _id1, _id2) = tracks_with_menu_on_first_row();
+    assert!(rt.find("track-menu").is_some());
+    rt.pointer_move(700.0, 760.0);
+    rt.pointer_down(700.0, 760.0);
+    rt.pointer_up(700.0, 760.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("track-menu").is_none(),
+        "a press on empty content dismisses the menu"
+    );
+}
+
+/// Track rows show a 32 pt cover thumbnail hugging the title, the old app's
+/// `w-8 h-8 rounded-lg` TrackList cover column (ours previously had none).
+#[test]
+fn track_rows_show_a_32pt_cover_thumbnail() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let s = State::new(host);
+    let first_id = s.library[0].id;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let ([_, _, w, h], _) = rt
+        .presented(&format!("track-cover-{first_id}"))
+        .expect("the track row renders a cover thumbnail");
+    assert!(
+        (w - 32.0).abs() <= 0.5 && (h - 32.0).abs() <= 0.5,
+        "the cover is 32x32 pt (old app's w-8 h-8), got {w}x{h}"
+    );
+}
+
+/// A track row for a track carrying a remote source (`TrackView::remote_source
+/// == Some(host)`, the per-track Local/Remote marker) shows the subtle cloud
+/// badge, whose hover tooltip ([`El::help`]) names that host; a local one
+/// (`remote_source == None`, the unremarked default) shows none.
+#[test]
+fn a_remote_track_row_shows_the_remote_badge_a_local_one_does_not() {
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        soul_player_host::TrackView {
+            id: 1,
+            title: Some("Streamed".into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: Some("listen.home.lan".into()),
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+        soul_player_host::TrackView {
+            id: 2,
+            title: Some("OnDisk".into()),
+            artist: Some("A".into()),
+            album: Some("Alb".into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some("Alb")),
+            ..Default::default()
+        },
+    ];
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let badge_visible = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.opacity > 0.01)
+    };
+    assert!(
+        badge_visible(&rt, "track-remote-1"),
+        "a remote track's row should show the remote badge"
+    );
+    assert!(
+        !badge_visible(&rt, "track-remote-2"),
+        "a local track's row should not show a remote badge"
+    );
+    let help = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("track-remote-1"))
+        .and_then(|e| e.help);
+    assert_eq!(
+        help.as_deref(),
+        Some("Streams from listen.home.lan"),
+        "the remote badge's hover tooltip should name the source host"
+    );
+}
+
+/// The Tracks page genuinely reflows with its content-pane width (the old
+/// app's TrackList hides the artist/album columns below `sm`): on a narrow
+/// pane the artist moves under the title into a `track-titleblock` that the
+/// wide layout never builds. It is width-driven via `cx.layout_size`, which
+/// reads the *prior* frame, hence two frames before asserting. The sidebar is
+/// collapsed so the content pane tracks the window width deterministically.
+#[test]
+fn tracks_reflow_to_a_compact_subtitle_layout_when_narrow() {
+    let seed = || {
+        let host = PlayerHandle::offline();
+        host.open_folder(&testdata_dir()).expect("scan testdata");
+        let mut s = State::new(host);
+        s.sidebar_collapsed = true; // pane ≈ window width, no sidebar variance
+        // Show the content pane directly: a narrow (< 640) window is mobile
+        // single-pane, where the menu is otherwise home, the reflow we assert
+        // is the content pane's, which on mobile spans the whole window.
+        s.mobile_show_content = true;
+        s
+    };
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    // Narrow window → compact rows (artist as subtitle).
+    let mut rt = Runtime::new(seed(), view, (600.0, 720.0), env);
+    rt.frame(0.0); // establish layout
+    rt.frame(0.0); // second frame reads last frame's pane width → compact
+    assert!(
+        rt.find("track-titleblock").is_some(),
+        "a narrow pane uses the compact (artist-as-subtitle) track rows"
+    );
+
+    // Wide window → full columns, no subtitle block.
+    let mut rt = Runtime::new(seed(), view, (1200.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("track-titleblock").is_none(),
+        "a wide pane keeps the artist/album columns (no subtitle block)"
+    );
+}
+
+/// A populated queue renders both bands, the manual "Next in queue" (with a
+/// drag grip, remove ✕, and Clear) and the "Next from <context>" remainder.
+#[test]
+fn populated_queue_renders_both_bands_with_controls() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    s.sidebar_collapsed = false; // deterministic, don't depend on persisted config
+    let ids: Vec<u32> = s.library.iter().take(5).map(|t| t.id).collect();
+    assert!(ids.len() >= 5, "testdata has enough tracks for the bands");
+    s.now_playing_id = Some(ids[0]);
+    s.up_next = ids[1..3].to_vec(); // two manual rows
+    s.context_ids = ids[3..].to_vec(); // context rows
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("queue-next-in-queue").is_some(),
+        "the manual band header renders"
+    );
+    assert!(
+        rt.find("queue-next-from").is_some(),
+        "the context band header renders"
+    );
+    assert!(rt.find("clear-queue").is_some(), "Clear is offered");
+    // Rows are keyed by position: two manual rows at indices 0,1; two context
+    // rows at upcoming slots 3,4 (the 2 manual rows precede them).
+    assert!(
+        rt.find("queue-manual-0").is_some(),
+        "a manual queue row renders"
+    );
+    assert!(
+        rt.find("grip-0").is_some(),
+        "the manual row has a drag grip"
+    );
+    assert!(
+        rt.find("remove-0").is_some(),
+        "the manual row has a remove control"
+    );
+    assert!(
+        rt.find("queue-context-3").is_some(),
+        "a context row renders"
+    );
+    assert!(
+        rt.find("grip-2").is_none(),
+        "context rows are not reorderable (only the 2 manual rows have grips)"
+    );
+}
+
+/// A track that appears more than once in the context, e.g. the same
+/// recording in several formats, as the test library has, must still produce
+/// two independently-addressable rows. Queue rows are keyed by position, not
+/// track id, so duplicate ids never collide into one key.
+#[test]
+fn a_repeated_track_in_the_context_yields_distinct_rows() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    s.sidebar_collapsed = false;
+    let id = s.library[0].id;
+    s.now_playing_id = Some(id);
+    s.context_ids = vec![id, id]; // the same track twice
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // No manual band → the two context rows are upcoming slots 1 and 2.
+    assert!(
+        rt.find("queue-context-1").is_some(),
+        "first context row is addressable by its position"
+    );
+    assert!(
+        rt.find("queue-context-2").is_some(),
+        "the second (duplicate-id) context row is addressable by its position"
+    );
+}
+
+/// A very deep context (a thousand-track playlist / all-library shuffle) is VIRTUALIZED: the
+/// rail builds only the rows in (and just around) its viewport, far fewer than the
+/// `CONTEXT_CAP` model cap, so the sidebar's per-frame cost stays flat however long the queue
+/// runs. The "+N more" summary caps the model above the context rows; it sits at the top, so
+/// it mounts once scrolled to.
+#[test]
+fn a_deep_context_virtualizes_to_a_window_with_a_more_row_at_the_top() {
+    use crate::views::queue::CONTEXT_CAP;
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    s.sidebar_collapsed = false;
+    let id = s.library[0].id;
+    s.now_playing_id = Some(id);
+    // A thousand upcoming rows (rows are keyed by position, so one id is fine).
+    s.context_ids = vec![id; 1000];
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0); // fill the overscan window
+    let built = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("queue-context-body-"))
+        })
+        .count();
+    // The win: only a viewport window builds, strictly fewer than the 150-cap the old rail
+    // laid out every frame.
+    assert!(
+        built > 0 && built < CONTEXT_CAP,
+        "the deep context virtualizes to a viewport window, not all {CONTEXT_CAP} rows, got {built}"
+    );
+    // The "+N more" row caps the model above the context band (at the top); scroll up to it.
+    rt.update(|_, tx| tx.scroll_to_instant("queue-content", 0.0, 0.0));
+    rt.frame(2.0);
+    rt.frame(3.0);
+    assert!(
+        rt.find("queue-context-more").is_some(),
+        "scrolled to the top, the dropped rows are summarised by a +N more row"
+    );
+}
+
+/// Nothing queued and nothing upcoming shows the empty state, not stale rows.
+#[test]
+fn empty_queue_shows_the_empty_state() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("queue-empty").is_some(),
+        "an empty queue shows the empty state"
+    );
+}
+
+/// A `State` with a populated queue backed by a RECORDING host, so the
+/// `Command` a click/drag dispatches can be read back with
+/// `host.recorded_commands()`. The library is empty, rows render as "Unknown"
+/// but stay clickable, and the command carries the row index, not the title.
+fn recording_queue_state(up_next: &[u32], context_ids: &[u32]) -> State {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.up_next = up_next.to_vec();
+    s.context_ids = context_ids.to_vec();
+    s
+}
+
+/// Click (press + release, no travel) the element keyed `key`, then advance a
+/// frame so its `on_press` dispatches.
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("element {key} not found"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+}
+
+// ── Mobile (narrow-window) single-pane layout ────────────────────────────
+// The original's `useCollapsibleSidebar`: under a 640 px window it is
+// `isMobile`, the sidebar is the full-width "menu" home view, a nav tap
+// flips to full-screen content (`mobileShowContent`), and a back bar returns.
+// Collapse and the resize handle are desktop-only. See the original's
+// `MainLayout` / `LeftSidebar` / `NavBar`.
+
+/// The responsive breakpoint has exactly one reader: `ui::Viewport::from_width`.
+/// Every other "are we mobile?" decision must go through `Viewport` / `LayoutMode`,
+/// never a bespoke constant or a hand-rolled width-vs-640 comparison. This keeps
+/// the responsive mode one enforced concept across the whole app, not just the
+/// sidebar. (Companion to `dropdowns_only_use_the_shared_component`.)
+///
+/// Scans every `src/**/*.rs`, comments stripped. A line is skipped if it contains
+/// the `contains` call so this scanner's own predicate lines, which necessarily
+/// hold the banned substrings, never self-flag while `main.rs` (where the scanner
+/// lives and where `view()` decides mobile) stays in scope. A bare 640 literal is
+/// NOT an offense: it is a legitimate window HEIGHT in several test viewports; only
+/// a comparison against 640 is.
+#[test]
+fn mobile_is_only_decided_through_the_viewport() {
+    use std::path::PathBuf;
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    let mut stack = vec![src.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let is_ui = rel == "ui.rs";
+            let text = std::fs::read_to_string(&path).expect("read src file");
+            for (i, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                // Skip the scanner's own predicate lines (and any incidental string
+                // search), so the banned substrings in this test do not self-flag.
+                if code.contains(".contains(") {
+                    continue;
+                }
+                // Offender messages must NOT themselves contain the banned
+                // substrings (these lines lack the contains call, so they are
+                // scanned): keep them token-free so the scanner never self-flags.
+                let here = |msg: &str| format!("{rel}:{} {} // {}", i + 1, line.trim(), msg);
+                // (a) the breakpoint symbol may be read only inside ui.rs.
+                if !is_ui && code.contains("breakpoint::MOBILE") {
+                    offenders.push(here(
+                        "reads the breakpoint symbol outside ui.rs; use ui::Viewport",
+                    ));
+                }
+                // (b) nobody may re-introduce a bespoke breakpoint constant.
+                if code.contains("MOBILE_BREAKPOINT") {
+                    offenders.push(here(
+                        "declares a bespoke breakpoint const; use ui::Viewport",
+                    ));
+                }
+                // (c) no hand-rolled width/breakpoint comparison outside ui.rs.
+                if !is_ui
+                    && (code.contains("< 640")
+                        || code.contains("<= 640")
+                        || code.contains("> 640")
+                        || code.contains(">= 640")
+                        || code.contains("<640")
+                        || code.contains("<=640")
+                        || code.contains(">640")
+                        || code.contains(">=640")
+                        || code.contains("640 <")
+                        || code.contains("640 >")
+                        || code.contains("640<")
+                        || code.contains("640>"))
+                {
+                    offenders.push(here(
+                        "hand-rolls a width/breakpoint comparison; use ui::Viewport",
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "responsive checks must go through ui::Viewport, not a bespoke breakpoint:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Boot `view` at a logical window size, settling two frames so the root's
+/// committed width drives the mobile branch (the first frame reads no prior
+/// layout and falls back to desktop).
+fn booted(w: f32, h: f32, mutate: impl FnOnce(&mut State)) -> Runtime<State> {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    // Pin the nav visible explicitly rather than relying on the loaded default.
+    s.nav_hidden = Vec::new();
+    s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
+    mutate(&mut s);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (w, h),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn a_narrow_window_shows_only_the_sidebar_menu() {
+    let rt = booted(500.0, 720.0, |_| {});
+    assert!(
+        rt.find("sidebar").is_some(),
+        "the menu (sidebar) is the mobile home view"
+    );
+    assert!(
+        rt.find("content").is_none(),
+        "the content pane is hidden until a nav tap"
+    );
+    assert!(
+        rt.find("sidebar-resize").is_none(),
+        "no resize handle on mobile"
+    );
+    assert!(rt.find("grabber").is_none(), "no collapse rail on mobile");
+}
+
+#[test]
+fn a_mobile_nav_tap_switches_to_full_width_content() {
+    let mut rt = booted(500.0, 720.0, |_| {});
+    click(&mut rt, "nav-albums");
+    rt.frame(0.0);
+    assert!(
+        rt.state.mobile_show_content,
+        "a nav tap reveals the content"
+    );
+    assert!(matches!(rt.state.route, Route::Albums), "and routes to it");
+    assert!(
+        rt.find("sidebar").is_none(),
+        "the sidebar yields to the content"
+    );
+    let content = rt.presented("content").expect("content renders").0;
+    assert!(
+        content[2] > 480.0,
+        "content fills the window width, got {}",
+        content[2]
+    );
+}
+
+#[test]
+fn the_mobile_back_bar_returns_to_the_menu() {
+    let mut rt = booted(500.0, 720.0, |s| {
+        s.route = Route::Albums;
+        s.mobile_show_content = true;
+    });
+    assert!(
+        rt.find("mobile-back").is_some(),
+        "the content view offers a back control"
+    );
+    click(&mut rt, "mobile-back");
+    rt.frame(0.0);
+    assert!(!rt.state.mobile_show_content, "back returns to the menu");
+    assert!(
+        rt.find("sidebar").is_some(),
+        "the sidebar menu is shown again"
+    );
+}
+
+/// On the mobile CONTENT screen the back arrow lives IN the title bar and still
+/// coexists with the trailing scan-activity and remote (cloud) indicators
+/// without overflowing: the scan widget picks its narrow variant from the band
+/// width. Swept across phone widths.
+#[test]
+fn the_mobile_title_bar_fits_back_scan_and_cloud() {
+    for w in [360.0_f32, 420.0, 540.0] {
+        let rt = booted(w, 760.0, |s| {
+            s.route = Route::Albums;
+            s.mobile_show_content = true;
+            s.scan_progress = Some(ScanProgress {
+                phase: soul_player_host::ScanPhase::Extracting,
+                done: 1024,
+                total: 1210,
+            });
+            s.sources.push(online_remote_status("http://cloud.test"));
+        });
+        assert!(
+            rt.find("mobile-back").is_some(),
+            "@{w}: back lives in the band"
+        );
+        assert!(
+            rt.find("titlebar-scan").is_some(),
+            "@{w}: the scan widget shows"
+        );
+        assert!(
+            rt.find("remote-health-indicator").is_some(),
+            "@{w}: the cloud indicator shows"
+        );
+        let over = horizontal_overflows(&rt, w);
+        assert!(
+            over.is_empty(),
+            "@{w}pt: the mobile title bar overflowed:\n{}",
+            over.join("\n")
+        );
+    }
+}
+
+/// The mobile menu is a launcher, not a rail: it shows NO selection chrome.
+/// Even on a route that would light a tab on desktop, the menu drops every nav
+/// dot (option B) so nothing reads as "selected".
+#[test]
+fn the_mobile_menu_drops_the_nav_selection_dots() {
+    // Narrow window + menu shown, on the Albums route (a desktop rail would
+    // fill the Albums dot).
+    let rt = booted(500.0, 720.0, |s| s.route = Route::Albums);
+    assert!(rt.find("sidebar").is_some(), "the mobile menu renders");
+    for key in [
+        "nav-home-dot",
+        "nav-albums-dot",
+        "nav-artists-dot",
+        "nav-playlists-dot",
+        "nav-genres-dot",
+        "nav-library-dot",
+    ] {
+        assert!(
+            rt.find(key).is_none(),
+            "{key} must not render on the mobile menu (no selection chrome)"
+        );
+    }
+}
+
+/// The desktop rail keeps its nav dots (the selection indicator): the menu-only
+/// suppression must not leak onto desktop.
+#[test]
+fn the_desktop_rail_keeps_the_nav_selection_dots() {
+    // A wide window boots the desktop rail (booted sets sidebar_collapsed = false).
+    let rt = booted(1100.0, 720.0, |s| s.route = Route::Albums);
+    assert!(
+        rt.find("nav-albums-dot").is_some(),
+        "the rail shows the active nav dot"
+    );
+    assert!(
+        rt.find("nav-home-dot").is_some(),
+        "the rail shows every nav dot"
+    );
+}
+
+/// The sidebar "Up Next" queue rows must left-align their covers with the
+/// now-playing panel's cover (both at the 16pt pane inset), not the old
+/// grip-pushed ~36pt. Mirrors the original's `QueueSection` (`px-4` list) +
+/// `NowPlayingPanel` (`p-4`) sharing one left edge.
+#[test]
+fn queue_row_covers_left_align_with_the_now_playing_cover() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        album_track(1, "A"),
+        album_track(2, "B"),
+        album_track(3, "C"),
+        album_track(4, "D"),
+    ];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    s.up_next = vec![2];
+    s.context_ids = vec![3, 4];
+    s.context_len = 4;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let np = rt
+        .presented("np-cover")
+        .expect("now-playing cover renders")
+        .0;
+    let man = rt
+        .presented("qcover-m-0")
+        .expect("manual queue cover renders")
+        .0;
+    // First context row: k = manual_len(1) + 0 + 1 = 2.
+    let ctx = rt
+        .presented("qcover-c-2")
+        .expect("context queue cover renders")
+        .0;
+    assert!(
+        (np[0] - man[0]).abs() < 0.5,
+        "manual queue cover (x={}) left-aligns with the now-playing cover (x={})",
+        man[0],
+        np[0]
+    );
+    assert!(
+        (np[0] - ctx[0]).abs() < 0.5,
+        "context queue cover (x={}) left-aligns with the now-playing cover (x={})",
+        ctx[0],
+        np[0]
+    );
+}
+
+/// The hover highlight is an inset rounded "pill" on the row body, not an
+/// edge-to-edge bar, and the drag grip stays hidden until the row is hovered,
+/// so the resting queue reads as a clean, aligned list.
+#[test]
+fn a_resting_queue_row_hides_its_grip_and_the_pill_is_inset() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.library = vec![
+        album_track(1, "A"),
+        album_track(2, "B"),
+        album_track(3, "C"),
+    ];
+    s.up_next = vec![1];
+    s.context_ids = vec![2, 3];
+    s.context_len = 3;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    // The grip is revealed only on hover: hidden (opacity ~0) at rest.
+    let (_, grip_rest) = rt.presented("grip-0").expect("grip renders");
+    assert!(
+        grip_rest < 0.05,
+        "the drag grip is hidden at rest, got opacity {grip_rest}"
+    );
+    // The hover pill (row body) is inset on BOTH sides and starts a small
+    // padding (8 pt) to the LEFT of the 16 pt cover, so the highlight has
+    // breathing room, rather than spanning the full width or hugging the
+    // cover's edge.
+    let body = rt
+        .presented("queue-manual-body-0")
+        .expect("row body renders")
+        .0;
+    let sidebar = rt.presented("sidebar").expect("sidebar renders").0;
+    assert!(
+        (body[0] - 8.0).abs() < 0.5,
+        "the pill starts 8 pt in (left of the 16 pt cover), got {}",
+        body[0]
+    );
+    assert!(
+        body[0] + body[2] <= sidebar[0] + sidebar[2] - 4.0,
+        "the pill is inset from the sidebar's right edge (body ends at {}, sidebar at {})",
+        body[0] + body[2],
+        sidebar[0] + sidebar[2]
+    );
+}
+
+// ── Keyboard & accessibility ─────────────────────────────────────────────
+
+/// The album page orders by (disc, track) whatever the library sort, numbers
+/// rows by the TAGGED track number, and draws one header per disc
+/// ("Disc 2 · Liyue") when the album has more than one disc.
+#[test]
+fn album_detail_orders_by_disc_and_draws_disc_headers() {
+    let _locale = config::use_test_locale("en");
+    let t = |id: u32, title: &str, disc: u16, track: u16, sub: &str| soul_player_host::TrackView {
+        id,
+        title: Some(title.into()),
+        artist: Some("HOYO-MiX".into()),
+        album: Some("Box".into()),
+        album_key: 7,
+        disc_no: disc,
+        track_no: track,
+        disc_count: 2,
+        disc_subtitle: Some(sub.into()),
+        duration_secs: 90.0,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    // Title-sorted library order: Intro, Reprise, Theme.
+    s.library = vec![
+        t(1, "Intro", 1, 5, "Mondstadt"),
+        t(3, "Reprise", 2, 1, "Liyue"),
+        t(2, "Theme", 1, 6, "Mondstadt"),
+    ];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef {
+        key: 7,
+        name: "Box".into(),
+        album: None,
+    });
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    // Display order is (disc, track): Intro (d1 t5, id 1), Theme (d1 t6, id 2),
+    // Reprise (d2 t1, id 3). Rows key by track id (the shared row), so look them up
+    // by id; each row's accessible label leads with its title.
+    let label = |id: u32| {
+        el_info(&rt, &format!("track-{id}"))
+            .label
+            .unwrap_or_default()
+    };
+    assert!(
+        label(1).starts_with("Intro"),
+        "id 1 is Intro, got {:?}",
+        label(1)
+    );
+    assert!(
+        label(2).starts_with("Theme"),
+        "id 2 is Theme, got {:?}",
+        label(2)
+    );
+    assert!(
+        label(3).starts_with("Reprise"),
+        "id 3 is Reprise, got {:?}",
+        label(3)
+    );
+    let no = |id: u32| el_info(&rt, &format!("track-num-{id}")).text;
+    assert_eq!(
+        (no(1), no(2), no(3)),
+        (Some("5".into()), Some("6".into()), Some("1".into())),
+        "the leading cell shows each track's per-disc NUMBER, not a running index"
+    );
+    assert_eq!(
+        el_info(&rt, "album-disc-1-title").text.as_deref(),
+        Some("Disc 1 · Mondstadt")
+    );
+    assert_eq!(
+        el_info(&rt, "album-disc-2-title").text.as_deref(),
+        Some("Disc 2 · Liyue")
+    );
+    assert_eq!(
+        el_info(&rt, "album-disc-1-dur").text.as_deref(),
+        Some("3 min")
+    );
+    let y = |k: &str| el_info(&rt, k).rect[1];
+    assert!(
+        y("album-disc-1") < y("track-1"),
+        "disc-1 header tops disc 1"
+    );
+    assert!(
+        y("track-1") < y("track-2"),
+        "within disc 1, track 5 (Intro) precedes track 6 (Theme)"
+    );
+    assert!(y("track-2") < y("album-disc-2") && y("album-disc-2") < y("track-3"));
+}
+
+/// A single-disc album draws no disc header.
+#[test]
+fn single_disc_album_has_no_disc_header() {
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![soul_player_host::TrackView {
+        id: 1,
+        title: Some("Solo".into()),
+        album: Some("One".into()),
+        album_key: 3,
+        disc_no: 1,
+        track_no: 1,
+        disc_count: 1,
+        duration_secs: 60.0,
+        ..Default::default()
+    }];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef {
+        key: 3,
+        name: "One".into(),
+        album: None,
+    });
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1200.0, 900.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("track-1").is_some());
+    assert!(rt.find("album-disc-1").is_none());
+}
+
+/// The key of the currently-focused element, from the a11y element tree.
+fn focused_key(rt: &Runtime<State>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused)
+        .and_then(|e| e.key)
+}
+
+/// Find the rendered element keyed `key`.
+fn el_info(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element keyed {key}"))
+}
+
+/// Press a key and advance a frame (keys dispatch on the next frame).
+fn key(rt: &mut Runtime<State>, k: Key) {
+    rt.key(KeyEvent {
+        key: k,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+}
+
+/// How many album cards sit in the top row (same y as the highest card), the
+/// grid's current column count, read from the drawn card centres.
+fn first_row_count(rt: &Runtime<State>, n: u32) -> usize {
+    let pts: Vec<(f32, f32)> = (0..n)
+        .filter_map(|i| rt.find(&format!("album-{i}")))
+        .collect();
+    let Some(top) = pts.iter().map(|p| p.1).reduce(f32::min) else {
+        return 0;
+    };
+    pts.iter().filter(|p| (p.1 - top).abs() < 5.0).count()
+}
+
+/// End-to-end: a Ctrl/⌘ chord driven through the real `Runtime::key` dispatch
+/// (not a direct `handle_key` call) reaches the zoom handler and zooms. This is
+/// the live key path; the unit test above can only prove the handler's logic.
+#[test]
+fn e2e_ctrl_chord_zooms_reflows_and_resets_via_the_runtime_key_path() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.ui_zoom = 1.0;
+    s.route = Route::Albums;
+    s.sidebar_collapsed = false;
+    // 18 distinct albums so the grid is multi-column and can reflow.
+    s.library = (1..=18u32)
+        .map(|a| soul_player_host::TrackView {
+            id: a,
+            title: Some(format!("T{a}")),
+            artist: Some("A".into()),
+            album: Some(format!("Album {a:02}").into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some(&format!("Album {a:02}"))),
+            ..Default::default()
+        })
+        .collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    // `Runtime::new` doesn't wire `AppSpec::on_key`; the live app does. Set it so
+    // the chord routes exactly as it does in production.
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let base_cols = first_row_count(&rt, 18);
+    assert!(
+        base_cols >= 3,
+        "a wide window starts multi-column, got {base_cols}"
+    );
+
+    // Drive the REAL key path (Ctrl/⌘ chords): five `=` steps → 150 %.
+    let chord = |rt: &mut Runtime<State>, c: char| {
+        rt.key(KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+    };
+    for _ in 0..5 {
+        chord(&mut rt, '=');
+    }
+    rt.frame(0.0);
+    assert!(
+        (rt.state.ui_zoom - 1.5).abs() < 1e-4,
+        "five Ctrl+= steps zoom to 150 %, got {}",
+        rt.state.ui_zoom
+    );
+    assert!(
+        rt.find("content-zoom").is_some(),
+        "the zoom wrapper is active"
+    );
+    let zoomed_cols = first_row_count(&rt, 18);
+    assert!(
+        zoomed_cols < base_cols,
+        "zooming reflows to fewer columns: {zoomed_cols} vs {base_cols}"
+    );
+
+    // Ctrl+0 resets the zoom and restores the original column count.
+    chord(&mut rt, '0');
+    rt.frame(0.0);
+    assert_eq!(rt.state.ui_zoom, 1.0, "Ctrl+0 resets");
+    assert!(rt.find("content-zoom").is_none(), "no wrapper at 100 %");
+    assert_eq!(
+        first_row_count(&rt, 18),
+        base_cols,
+        "the column count is restored"
+    );
+}
+
+#[test]
+fn album_grid_rows_are_not_looser_than_columns() {
+    // Regression: the card used to carry bottom padding that stacked on the
+    // grid's row gap, so the space between rows read as larger than between
+    // columns. The row gap must now be ≤ the column gap.
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.route = Route::Albums;
+    s.library = (1..=18u32)
+        .map(|a| soul_player_host::TrackView {
+            id: a,
+            title: Some(format!("T{a}")),
+            artist: Some("A".into()),
+            album: Some(format!("Album {a:02}").into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some(&format!("Album {a:02}"))),
+            ..Default::default()
+        })
+        .collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let rect = |k: &str| rt.presented(k).map(|r| r.0);
+    let cols = first_row_count(&rt, 18);
+    assert!(
+        cols >= 2,
+        "need multiple columns to compare gaps, got {cols}"
+    );
+    let a = rect("album-0").expect("first card present");
+    let b = rect("album-1").expect("second card present");
+    let below = rect(&format!("album-{cols}")).expect("first card of row 2 present");
+    // [x, y, w, h]: column gap between cards 0 and 1; row gap between card 0 and
+    // the card directly beneath it (the first of the next row).
+    let col_gap = b[0] - (a[0] + a[2]);
+    let row_gap = below[1] - (a[1] + a[3]);
+    assert!(row_gap > 0.0, "rows are separated (got {row_gap})");
+    assert!(
+        row_gap <= col_gap + 1.0,
+        "row gap ({row_gap:.1}) must not exceed column gap ({col_gap:.1})"
+    );
+}
+
+#[test]
+fn zoom_step_snaps_to_the_grid_and_clamps() {
+    assert!((stepped_zoom(1.0, 1) - 1.1).abs() < 1e-4, "one step in");
+    assert!(
+        (stepped_zoom(1.5, -1) - 1.4).abs() < 1e-4,
+        "one step out, above the floor"
+    );
+    assert_eq!(
+        stepped_zoom(1.0, -1),
+        MIN_ZOOM,
+        "Ctrl- at 100 % holds at the floor (zoom-in only)"
+    );
+    assert_eq!(stepped_zoom(2.0, 1), MAX_ZOOM, "clamps at the ceiling");
+    assert_eq!(
+        stepped_zoom(0.5, -1),
+        MIN_ZOOM,
+        "a below-floor value clamps up"
+    );
+    assert_eq!(stepped_zoom(1.95, 1), MAX_ZOOM, "a near-max step clamps");
+    assert_eq!(sane_zoom(f32::NAN), 1.0, "non-finite → 100 %");
+    assert_eq!(sane_zoom(5.0), MAX_ZOOM, "out-of-range clamps up");
+    assert_eq!(sane_zoom(0.1), MIN_ZOOM, "out-of-range clamps down");
+}
+
+/// A primary-modifier chord (Ctrl elsewhere, ⌘ on macOS), the form a real
+/// `Key::Command(c)` carries, which `handle_key`'s zoom arms match.
+fn cmd_chord(c: char) -> KeyEvent {
+    KeyEvent {
+        key: Key::Command(c),
+        mods: Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        },
+    }
+}
+
+#[test]
+fn ctrl_chords_zoom_the_content_and_reset() {
+    // `set_zoom` persists, so isolate the config file from the real one.
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.ui_zoom = 1.0;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // `Runtime::new` doesn't wire `AppSpec::on_key`; wire it so the chord routes
+    // through `Runtime::key` exactly as it does in the live app.
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    let hit = |rt: &mut Runtime<State>, c: char| {
+        rt.key(cmd_chord(c));
+        rt.frame(0.0);
+    };
+    hit(&mut rt, '='); // Ctrl/⌘ +
+    assert!((rt.state.ui_zoom - 1.1).abs() < 1e-4, "Ctrl+= zooms in");
+    hit(&mut rt, '=');
+    assert!((rt.state.ui_zoom - 1.2).abs() < 1e-4, "again → 120 %");
+    hit(&mut rt, '-'); // Ctrl/⌘ -
+    assert!((rt.state.ui_zoom - 1.1).abs() < 1e-4, "Ctrl+- zooms out");
+    hit(&mut rt, '0'); // Ctrl/⌘ 0
+    assert_eq!(rt.state.ui_zoom, 1.0, "Ctrl+0 resets to 100 %");
+}
+
+#[test]
+fn ctrl_zoom_reflows_the_album_grid_into_fewer_columns() {
+    fn distinct_album(id: u32) -> soul_player_host::TrackView {
+        soul_player_host::TrackView {
+            id,
+            title: Some(format!("T{id}")),
+            artist: Some("A".into()),
+            album: Some(format!("Album {id:02}").into()),
+            genre: Some("Rock".into()),
+            duration_secs: 1.0,
+            remote_source: None,
+            original_date: 0,
+            release_date: 0,
+            loudness: None,
+            format: None,
+            album_key: crate::views::albums::test_album_key(Some(&format!("Album {id:02}"))),
+            ..Default::default()
+        }
+    }
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.route = Route::Albums;
+    s.ui_zoom = 1.0; // don't depend on any persisted zoom
+    s.library = (1..=24).map(distinct_album).collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // Two frames so the grid reads its committed (post-zoom) width, not the fallback.
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("content-zoom").is_none(),
+        "no zoom wrapper at 100 %"
+    );
+    let base_cols = first_row_count(&rt, 24);
+    assert!(
+        base_cols >= 3,
+        "a wide window has several columns, got {base_cols}"
+    );
+
+    // Zoom to 150 %: the page lays out in pane/1.5 → the grid re-columns to fewer.
+    rt.update(|st: &mut State, _tx: &mut Tx| st.ui_zoom = 1.5);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("content-zoom").is_some(),
+        "the zoom wrapper wraps the pane at 150 %"
+    );
+    let zoomed_cols = first_row_count(&rt, 24);
+    assert!(
+        zoomed_cols < base_cols,
+        "zooming in reflows into fewer columns: {zoomed_cols} vs {base_cols}"
+    );
+}
+
+/// A distinct album track for grid-layout tests, distinct artist AND album so
+/// the same library fills either the Albums or the Artists grid with N cards.
+fn grid_album(id: u32) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some(format!("Artist {id:02}").into()),
+        album: Some(format!("Album {id:02}").into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some(&format!("Album {id:02}"))),
+        ..Default::default()
+    }
+}
+
+/// A few albums in a very tall window must sit at the top at natural height,
+/// each wrapped row a row-gap below the last, not be spread down the viewport.
+/// Regression: the browse grid used to BE the growing scroll element, so flexbox
+/// stretched its wrapped lines (and the cards on them) to fill the height,
+/// opening big empty bands between rows whenever the library didn't fill the
+/// window. The scroll now wraps a natural-height grid.
+#[test]
+fn the_album_grid_packs_rows_to_the_top_of_a_tall_window() {
+    let _locale = crate::config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.route = Route::Albums;
+    s.ui_zoom = 1.0;
+    s.library = (1..=8).map(grid_album).collect(); // ~2 rows, far shorter than the window
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1200.0, 1600.0), env); // very tall
+    rt.frame(0.0);
+    rt.frame(0.0);
+    // Positions via `rt.find` (one consistent anchor); width via the element rect.
+    let (_x0, row1_y) = rt.find("album-0").expect("album-0 is laid out");
+    // The second row: the highest card that sits clearly below row 1.
+    let row2_y = (1..8u32)
+        .filter_map(|i| rt.find(&format!("album-{i}")))
+        .map(|(_x, y)| y)
+        .filter(|&y| y > row1_y + 10.0)
+        .fold(f32::MAX, f32::min);
+    assert!(row2_y < f32::MAX, "eight albums wrap to a second row");
+    let card_w = el_info(&rt, "album-0").rect[2];
+    // Row-to-row pitch = one natural card (square cover `w` + a two-line caption)
+    // plus the row gap. A stretched line (or stretched card) balloons this far
+    // past the card's own width.
+    let pitch = row2_y - row1_y;
+    assert!(
+        pitch <= card_w + 120.0,
+        "rows a natural pitch apart, not spread: pitch={pitch:.0}, card_w={card_w:.0}"
+    );
+}
+
+/// After a zoom change the live app renders a SINGLE frame (it is event-driven,
+/// not continuously repainting), so the grid must fill the pane on that one
+/// frame. It used to read its width back from the laid-out page, which lagged a
+/// frame under the zoom wrapper, leaving the cards sized for the previous zoom
+/// and the grid short of the right edge until the next relayout (a window
+/// resize). The width is now threaded from the stable content size ÷ zoom.
+#[test]
+fn zooming_out_fills_the_album_grid_width_on_one_frame() {
+    let _locale = crate::config::use_test_locale("en");
+    let _g = config::use_test_config_dir(); // set_zoom would persist
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.route = Route::Albums;
+    s.ui_zoom = 2.0; // start zoomed in: a small logical box → small cards
+    s.library = (1..=24).map(grid_album).collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0); // settle at 200 %
+    // Reset to 100 % and render ONE frame, exactly as a Ctrl+0 keypress does.
+    rt.update(|st: &mut State, _tx: &mut Tx| st.ui_zoom = 1.0);
+    rt.frame(0.0);
+    let grid = el_info(&rt, "albums-grid").rect; // [x, y, w, h]
+    let inner_right = grid[0] + grid[2] - crate::ui::space::PANE;
+    // First-row cards, measured from element rects (top-left + width) so the row
+    // test and the right-edge span share one coordinate space.
+    let r0_top = el_info(&rt, "album-0").rect[1];
+    let mut max_right = f32::MIN;
+    for e in rt.elements() {
+        let is_card = e
+            .key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("album-"))
+            .is_some_and(|rest| rest.parse::<u32>().is_ok());
+        if is_card && (e.rect[1] - r0_top).abs() < 5.0 {
+            max_right = max_right.max(e.rect[0] + e.rect[2]);
+        }
+    }
+    let slack = inner_right - max_right;
+    assert!(
+        slack.abs() <= 3.0,
+        "the grid fills to its right inner edge on one frame: slack={slack:.1} \
+             (inner right {inner_right:.0}, cards reach {max_right:.0})"
+    );
+}
+
+/// The gap between a browse grid's right inner edge and the furthest-right card
+/// on its TOP row, how many points of empty column the grid leaves on the right
+/// at this window size. ~0 means the cards fill the width. Anchors to the true
+/// top row (min y over the cards), not a specific card, so it is robust to draw
+/// order. `grid_key` is e.g. `"albums-grid"`, `card_prefix` e.g. `"album-"`.
+fn grid_right_slack(rt: &Runtime<State>, grid_key: &str, card_prefix: &str) -> f32 {
+    let grid = el_info(rt, grid_key).rect; // [x, y, w, h]
+    let inner_right = grid[0] + grid[2] - crate::ui::space::PANE;
+    let cards: Vec<[f32; 4]> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .and_then(|k| k.strip_prefix(card_prefix))
+                .is_some_and(|rest| rest.parse::<u32>().is_ok())
+        })
+        .map(|e| e.rect)
+        .collect();
+    let top = cards.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
+    let max_right = cards
+        .iter()
+        .filter(|r| (r[1] - top).abs() < 5.0)
+        .map(|r| r[0] + r[2])
+        .fold(f32::MIN, f32::max);
+    inner_right - max_right
+}
+
+/// Sweep a browse grid over many window widths AND the common desktop DPI scales,
+/// returning the worst (largest) right-edge empty column found and where. The
+/// exact-fill card width is fractional, so at unlucky width/scale combinations a
+/// fixed-width card rounds a hair too wide and wraps the last column (a full empty
+/// gap) or too narrow (a thin one); the flex cards must fill at every combination.
+fn worst_grid_fill(
+    route: Route,
+    grid_key: &str,
+    card_prefix: &str,
+    scales: &[f32],
+) -> (f32, f32, f32) {
+    let mut worst = f32::MIN;
+    let (mut worst_w, mut worst_scale) = (0.0f32, 0.0f32);
+    for &scale in scales {
+        // Irrational-ish step so the card width's fractional part varies across a
+        // 1-to-8-column span (the 7-column 1316 case is where the bug first bit).
+        for step in 0..12u32 {
+            let win_w = 900.0 + step as f32 * 66.9;
+            let mut s = State::new(PlayerHandle::offline());
+            s.sidebar_collapsed = false;
+            s.route = route;
+            s.ui_zoom = 1.0;
+            s.library = (1..=24).map(grid_album).collect();
+            let env = Env {
+                system_dark: true,
+                scale,
+            };
+            let mut rt = Runtime::new(s, view, (win_w, 900.0), env);
+            // Settle: the first frame sizes the grid from the fallback width (no
+            // prior layout), so give the readback-driven width two more frames to
+            // reach the committed pane width, the steady state the user sees.
+            for _ in 0..3 {
+                rt.frame(0.0);
+            }
+            let slack = grid_right_slack(&rt, grid_key, card_prefix);
+            if slack > worst {
+                worst = slack;
+                worst_w = win_w;
+                worst_scale = scale;
+            }
+        }
+    }
+    (worst, worst_w, worst_scale)
+}
+
+/// The Albums grid must fill its width at EVERY window size and DPI scale, not
+/// only the lucky ones. One physical pixel of residual rounding is unavoidable
+/// and invisible; a multi-point empty column (worst case a whole wrapped column)
+/// is the bug the flex cards fix.
+#[test]
+fn the_album_grid_fills_the_width_at_every_size_and_scale() {
+    let _locale = crate::config::use_test_locale("en");
+    // Scale 1.0 is the coarsest rounding (most exposure); 2.0 the finest, the
+    // two extremes of the physical-pixel grid the cards must tile.
+    let (worst, w, scale) = worst_grid_fill(Route::Albums, "albums-grid", "album-", &[1.0, 2.0]);
+    assert!(
+        worst <= 1.0,
+        "albums grid fills within 1 pt everywhere; worst empty column {worst:.1} pt at window {w:.0}, scale {scale}"
+    );
+}
+
+/// The Artists grid shares the same flex card (`media_card`), so one representative
+/// scale confirms its grid path fills identically.
+#[test]
+fn the_artists_grid_fills_the_width() {
+    let _locale = crate::config::use_test_locale("en");
+    let (worst, w, scale) = worst_grid_fill(Route::Artists, "artists-grid", "artist-", &[1.25]);
+    assert!(
+        worst <= 1.0,
+        "artists grid fills within 1 pt; worst empty column {worst:.1} pt at window {w:.0}, scale {scale}"
+    );
+}
+
+/// End-to-end through the real render: flipping the Album-year toggle relabels
+/// the displayed year on the Albums grid. A reissue album (original 1973,
+/// release 2015) shows the 1973 original year under Original and the 2015
+/// release year under Release, with no leftover from the other source. Drives
+/// the live `State.album_year` -> `view` -> `album_subtitle` path, the
+/// user-facing effect of the setting.
+#[test]
+fn album_year_toggle_relabels_the_displayed_year_on_the_albums_grid() {
+    let _locale = crate::config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.route = Route::Albums;
+    s.album_year = config::AlbumYearSource::Original;
+    s.library = vec![soul_player_host::TrackView {
+        id: 1,
+        title: Some("T".into()),
+        artist: Some("Pink Floyd".into()),
+        album: Some("Dark Side".into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 1973u32 << 9,
+        release_date: 2015u32 << 9,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some("Dark Side")),
+        ..Default::default()
+    }];
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    // The only years rendered are the album-card subtitle, so a bare-year
+    // substring is an unambiguous probe for "which year is shown".
+    let shows = |rt: &Runtime<State>, year: &str| {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(year)))
+    };
+    assert!(
+        shows(&rt, "1973"),
+        "Original source shows the 1973 original year"
+    );
+    assert!(
+        !shows(&rt, "2015"),
+        "the release year is not shown under Original"
+    );
+
+    rt.update(|st: &mut State, _tx: &mut Tx| st.album_year = config::AlbumYearSource::Release);
+    rt.frame(0.0);
+    assert!(
+        shows(&rt, "2015"),
+        "flipping to Release relabels to the 2015 release year"
+    );
+    assert!(
+        !shows(&rt, "1973"),
+        "no leftover of the original year under Release"
+    );
+}
+
+/// Tab forward until the element keyed `key` is focused, up to `max` presses.
+fn tab_to(rt: &mut Runtime<State>, target: &str, max: usize) -> bool {
+    for _ in 0..max {
+        if focused_key(rt).as_deref() == Some(target) {
+            return true;
+        }
+        key(rt, Key::Tab);
+    }
+    focused_key(rt).as_deref() == Some(target)
+}
+
+/// Tabbing through a surface visits controls in reading order: top-to-bottom
+/// within a column, and columns left-to-right. The app is multi-pane (sidebar,
+/// then content, Settings adds its category rail), so finishing one column and
+/// dropping to the TOP of the next pane to the right is in-order; what must never
+/// happen is focus jumping UP within the same (or a leftward) column, a control
+/// wired far from its visual place.
+#[test]
+fn focus_order_follows_reading_order() {
+    const ROW_TOL: f32 = 36.0; // ~one row; same-row jitter stays "not above".
+    const COL_TOL: f32 = 120.0; // a step this far right is a new pane, which may reset y.
+    for (name, scene) in [
+        ("home", scene_home as fn(&mut State)),
+        ("settings-audio", scene_settings_audio),
+    ] {
+        let mut rt = a11y_surface(scene);
+        rt.on_key = Some(handle_key);
+        let mut prev: Option<[f32; 4]> = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..60 {
+            key(&mut rt, Key::Tab);
+            let Some(k) = focused_key(&rt) else { continue };
+            if !seen.insert(k.clone()) {
+                break; // wrapped around the focus ring
+            }
+            let r = el_info(&rt, &k).rect;
+            if let Some(p) = prev {
+                // In order if it is not above the previous control, or it has
+                // clearly moved into a pane to the right (where y may reset).
+                let in_reading_order = r[1] >= p[1] - ROW_TOL || r[0] >= p[0] + COL_TOL;
+                assert!(
+                    in_reading_order,
+                    "[{name}] focus jumped backward to {k} at {r:?} (prev {p:?})"
+                );
+            }
+            prev = Some(r);
+        }
+        assert!(prev.is_some(), "[{name}] Tab reached at least one control");
+    }
+}
+
+/// Overlays are operable from the keyboard: Escape dismisses them, and while a
+/// modal is open the page behind it is inert (so Tab can't leak behind it). The
+/// language dropdown is deliberately non-modal, so for it we instead check its
+/// options are focusable + labelled and that Escape closes it.
+#[test]
+fn dialogs_are_keyboard_operable() {
+    for (name, scene, dialog_key) in [
+        (
+            "organize-confirm",
+            scene_organize_confirm as fn(&mut State),
+            "organize-confirm",
+        ),
+        ("crash-dialog", scene_crash_dialog, "crash-dialog"),
+        ("move-dialog", scene_move_dialog, "move-dialog"),
+        ("rosetta-dialog", scene_rosetta_dialog, "rosetta-dialog"),
+        (
+            "uninstall-dialog",
+            scene_uninstall_dialog,
+            "uninstall-dialog",
+        ),
+        (
+            "add-source-open",
+            scene_add_source_open,
+            "add-source-opt-local",
+        ),
+        (
+            "add-to-playlist-open",
+            scene_add_to_playlist_open,
+            "add-to-playlist-done",
+        ),
+    ] {
+        let mut rt = a11y_surface(scene);
+        rt.on_key = Some(handle_key);
+        assert!(rt.find(dialog_key).is_some(), "[{name}] dialog is open");
+        // A background control is not actionable while the dialog is up.
+        let bg_leaks = rt
+            .elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("play-pause") && actionable(&e));
+        assert!(
+            !bg_leaks,
+            "[{name}] the background stays inert behind the dialog"
+        );
+        key(&mut rt, Key::Escape);
+        assert!(
+            rt.find(dialog_key).is_none(),
+            "[{name}] Escape closes the dialog"
+        );
+    }
+
+    // The language dropdown (non-modal, keyed "lang-picker").
+    let mut rt = a11y_surface(scene_settings_lang_open);
+    rt.on_key = Some(handle_key);
+    let items: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.role == "option"
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("lang-picker-opt-"))
+        })
+        .collect();
+    assert!(
+        items.iter().any(|e| e.focusable),
+        "the language dropdown has focusable options"
+    );
+    for e in &items {
+        assert!(a11y_name(e).is_some(), "{:?} is labelled", e.key);
+    }
+    key(&mut rt, Key::Escape);
+    assert!(
+        rt.state.open_dropdown.is_none(),
+        "Escape closes the dropdown"
+    );
+}
+
+/// Keyboard reaches the primary nav and Space activates it: a nav item is a
+/// labeled, focusable button; Tab lands on it; Space routes to its page
+/// (without the Space=play shortcut swallowing the activation).
+#[test]
+fn keyboard_reaches_and_activates_the_primary_nav() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.nav_hidden = Vec::new();
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    let nav = el_info(&rt, "nav-albums");
+    assert!(nav.focusable, "the nav item is keyboard-focusable");
+    assert_eq!(nav.role, "button", "and exposes a button role");
+    assert!(
+        nav.label.as_deref().is_some_and(|l| !l.is_empty()),
+        "and carries an accessible label"
+    );
+    assert!(
+        tab_to(&mut rt, "nav-albums", 25),
+        "Tab reaches the Albums nav item"
+    );
+    key(&mut rt, Key::Text(" ".into()));
+    assert!(
+        matches!(rt.state.route, Route::Albums),
+        "Space activates the focused nav item (not the play shortcut)"
+    );
+}
+
+/// The track list is an accessible list of focusable rows: the container
+/// carries the `list` role (so assistive tech announces it as a list), each
+/// row is a focusable button, Tab reaches a row, and Space plays it.
+#[test]
+fn the_track_list_is_an_accessible_list_of_focusable_rows() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.nav_hidden = Vec::new();
+    s.library = vec![
+        album_track(1, "A"),
+        album_track(2, "B"),
+        album_track(3, "C"),
+    ];
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    assert_eq!(
+        el_info(&rt, "tracks-rows").role,
+        "list",
+        "the (virtualized) track list is a list group for assistive tech"
+    );
+    let first = el_info(&rt, "track-1");
+    assert!(first.focusable, "each track row is keyboard-focusable");
+    assert_eq!(first.role, "button");
+    assert!(
+        first.label.as_deref().is_some_and(|l| !l.is_empty()),
+        "and carries an accessible name"
+    );
+    assert!(tab_to(&mut rt, "track-1", 30), "Tab reaches a track row");
+    key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::PlayContext {
+            ids: vec![1, 2, 3],
+            start: 0
+        }),
+        "Space plays the focused track"
+    );
+}
+
+/// Controls that are focusable/role-bearing but legitimately carry no accessible
+/// name. (surface, element key, why). This allow-list is the ONLY suppression,
+/// every entry must be justified. Start empty; add only with a documented reason.
+const A11Y_ALLOWLIST: &[(&str, &str, &str)] = &[];
+
+/// Roles denoting an interactive control, which therefore require an accessible name.
+fn interactive_role(role: &str) -> bool {
+    // `option` is the themed dropdown's item role (see `views/dropdown.rs`).
+    // `switch` is the ARIA toggle-switch role (see `shuffle_button` in
+    // `views/player.rs`), correctly distinct from `checkbox`.
+    matches!(
+        role,
+        "button"
+            | "link"
+            | "checkbox"
+            | "slider"
+            | "menuitem"
+            | "tab"
+            | "textbox"
+            | "option"
+            | "switch"
+    )
+}
+
+/// An element the user can operate right now: focusable or interactive-roled, and
+/// actually present (not inert, not transparent). `elements()` includes opacity-0
+/// nodes and `inert` ones, so both are filtered here.
+fn actionable(e: &rune::ElementInfo) -> bool {
+    (e.focusable || interactive_role(e.role)) && !e.inert && e.opacity > 0.01
+}
+
+/// The accessible name: the explicit label, else the visible text (a track row
+/// names itself by its text). Whitespace-only counts as empty.
+fn a11y_name(e: &rune::ElementInfo) -> Option<String> {
+    e.label
+        .clone()
+        .or_else(|| e.text.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// A fully-populated base state so controls (now-playing, track rows, transport)
+/// actually render on every surface.
+fn a11y_base() -> State {
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    s.nav_hidden = Vec::new();
+    s.library = vec![album_track(1, "Aria"), album_track(2, "Bolero")];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    s
+}
+
+/// The surfaces the a11y sweep audits: each a scene fn applied over `a11y_base`.
+#[allow(clippy::type_complexity)]
+const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
+    ("home", scene_home),
+    ("now-playing", scene_now_playing),
+    ("albums", scene_albums),
+    ("album-detail", scene_album_detail),
+    ("cover-viewer", scene_cover_viewer),
+    ("artists", scene_artists),
+    ("artist-detail", scene_artist_detail),
+    ("genres", scene_genres),
+    ("queue", scene_queue),
+    ("collapsed", scene_collapsed),
+    ("mobile-content", scene_mobile_content),
+    ("settings-music", scene_settings_music),
+    ("settings-music-scanning", scene_settings_music_scanning),
+    ("settings-keyboard", scene_settings_keyboard),
+    ("settings-audio", scene_settings_audio),
+    ("settings-audio-eq", scene_settings_audio_eq),
+    ("settings-appearance", scene_settings_appearance),
+    ("settings-theme-editor", scene_settings_theme_editor),
+    ("settings-theme-picker", scene_settings_theme_picker),
+    ("settings-about", scene_settings_about),
+    ("settings-lang-open", scene_settings_lang_open),
+    ("add-source-open", scene_add_source_open),
+    ("track-menu", scene_track_menu),
+    ("organize-confirm", scene_organize_confirm),
+    ("signal-path-open", scene_signal_path_open),
+    ("crash-dialog", scene_crash_dialog),
+    ("toasts", scene_toasts),
+    ("move-dialog", scene_move_dialog),
+    ("rosetta-dialog", scene_rosetta_dialog),
+    ("uninstall-dialog", scene_uninstall_dialog),
+    ("playlists", scene_playlists),
+    ("new-playlist", scene_new_playlist),
+    ("playlist-detail", scene_playlist_detail),
+    ("playlist-edit", scene_playlist_edit),
+    ("add-to-playlist-open", scene_add_to_playlist_open),
+    ("artwork-crop", scene_artwork_crop),
+    ("artwork-edit", scene_artwork_edit),
+    ("remote-health-open", scene_remote_health_open),
+];
+
+/// Render one a11y surface headlessly.
+fn a11y_surface(scene: fn(&mut State)) -> Runtime<State> {
+    let mut s = a11y_base();
+    scene(&mut s);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt
+}
+
+/// Every actionable control, on every surface, exposes an accessible name and a
+/// valid interactive role. A dropped `.label()`/`.role()`/`.focusable()` fails here.
+#[test]
+fn all_actionable_controls_are_labelled() {
+    let mut violations: Vec<String> = Vec::new();
+    for (name, scene) in A11Y_SURFACES {
+        let rt = a11y_surface(*scene);
+        for e in rt.elements() {
+            if !actionable(&e) {
+                continue;
+            }
+            let key = e.key.as_deref().unwrap_or("<no key>");
+            if A11Y_ALLOWLIST
+                .iter()
+                .any(|(s, k, _)| s == name && *k == key)
+            {
+                continue;
+            }
+            if !interactive_role(e.role) {
+                violations.push(format!(
+                    "[{name}] {key}: focusable but role={:?} is not interactive",
+                    e.role
+                ));
+            }
+            if a11y_name(&e).is_none() {
+                violations.push(format!(
+                    "[{name}] {key}: role={:?} has no accessible name",
+                    e.role
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "a11y sweep found {} unlabelled/mis-roled controls:\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn the_new_a11y_scenes_render_their_surface() {
+    // Appearance tab shows its category rail.
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    scene_settings_appearance(&mut s);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("cat-appearance").is_some(),
+        "appearance scene shows the settings rail"
+    );
+
+    // Add-source menu open.
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    scene_add_source_open(&mut s);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("add-source-opt-local").is_some(),
+        "add-source menu is open"
+    );
+
+    // Crash dialog.
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    scene_crash_dialog(&mut s);
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("crash-dialog").is_some(), "crash dialog is shown");
+
+    // Playlists grid page.
+    let mut rt = a11y_surface(scene_playlists);
+    assert!(
+        rt.find("playlist-card-0").is_some(),
+        "playlists page shows playlist cards"
+    );
+    // The inline new-playlist field is revealed by the top bar's button.
+    click_key(&mut rt, "playlists-new");
+    rt.frame(0.0);
+    assert!(
+        rt.find("playlist-new-input").is_some(),
+        "and the inline new-playlist field after pressing New"
+    );
+
+    // Playlist detail page.
+    let rt = a11y_surface(scene_playlist_detail);
+    assert!(
+        rt.find("playlist-rename").is_some(),
+        "playlist detail shows its hero controls"
+    );
+    assert!(
+        rt.find("playlist-grip-0").is_some(),
+        "and per-entry reorder grips"
+    );
+
+    // Add-to-playlist overlay.
+    let rt = a11y_surface(scene_add_to_playlist_open);
+    assert!(
+        rt.find("add-to-playlist-pick-0").is_some(),
+        "add-to-playlist overlay lists playlists to pick"
+    );
+    assert!(
+        rt.find("add-to-playlist-done").is_some(),
+        "and a done button"
+    );
+
+    // Remote-health popover.
+    let rt = a11y_surface(scene_remote_health_open);
+    assert!(
+        rt.find("remote-health-popover").is_some(),
+        "remote-health popover is open over a seeded remote"
+    );
+}
+
+#[test]
+fn a_wide_window_shows_both_panes_side_by_side() {
+    let rt = booted(1100.0, 720.0, |_| {});
+    assert!(
+        rt.find("sidebar").is_some(),
+        "desktop keeps the fixed sidebar"
+    );
+    assert!(
+        rt.find("content").is_some(),
+        "and the content pane beside it"
+    );
+    assert!(
+        rt.find("sidebar-resize").is_some(),
+        "with the resize handle"
+    );
+    assert!(
+        rt.find("mobile-back").is_none(),
+        "and no mobile back control in the band on desktop"
+    );
+}
+
+#[test]
+fn clicking_a_manual_queue_row_plays_that_upcoming_slot() {
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20], &[30, 40]),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    click(&mut rt, "queue-manual-0"); // first manual row (index 0)
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayUpcoming(1)],
+        "clicking the first manual row plays upcoming slot 1"
+    );
+}
+
+#[test]
+fn clicking_a_context_row_plays_its_merged_upcoming_slot() {
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20], &[30, 40]),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    // The first context row is the 3rd upcoming (2 manual rows precede it):
+    // k = 3, and rows are keyed by that position.
+    click(&mut rt, "queue-context-3");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::PlayUpcoming(3)],
+        "a context row plays its merged upcoming slot, after the manual band"
+    );
+}
+
+#[test]
+fn the_remove_button_removes_that_manual_index() {
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20, 30], &[]),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    click(&mut rt, "remove-1"); // manual index 1
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::RemoveFromQueue(1)],
+        "the ✕ removes that manual-queue index (not the clicked id)"
+    );
+}
+
+#[test]
+fn clear_empties_the_manual_queue() {
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20], &[30]),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    click(&mut rt, "clear-queue");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::ClearQueue],
+        "Clear empties the manual queue"
+    );
+}
+
+#[test]
+fn dragging_a_manual_row_dispatches_a_move_command_on_release() {
+    use crate::views::queue::QUEUE_ROW_H;
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20, 30], &[]),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    // The list reads bottom-up (index 0 at the bottom), so moving row 0 to
+    // index 1 means dragging it UP exactly one row. Release.
+    let (gx, gy) = rt.find("grip-0").expect("manual row grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx, gy - QUEUE_ROW_H);
+    rt.frame(0.0);
+    rt.pointer_up(gx, gy - QUEUE_ROW_H);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::MoveInQueue { from: 0, to: 1 }],
+        "releasing the drag commits a MoveInQueue for the dragged row"
+    );
+}
+
+/// Pressing Escape mid-drag CANCELS a queue reorder rather than committing it: Rune
+/// delivers `Phase::Up { cancelled: true }`, and the handler must abort, not move.
+#[test]
+fn escape_mid_drag_cancels_a_queue_reorder_instead_of_committing() {
+    use crate::views::queue::QUEUE_ROW_H;
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20, 30], &[]),
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let (gx, gy) = rt.find("grip-0").expect("manual row grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx, gy - QUEUE_ROW_H);
+    rt.frame(0.0);
+    assert!(rt.state.queue_drag.is_some(), "the drag is in progress");
+
+    // Escape cancels the in-flight gesture.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.queue_drag, None,
+        "the cancelled gesture ends the drag"
+    );
+    assert!(
+        rt.state.host.recorded_commands().is_empty(),
+        "a cancelled reorder must NOT dispatch a MoveInQueue"
+    );
+}
+
+/// Dragging a track that appears twice in the manual queue moves the row the
+/// user actually grabbed, not the first copy. Rows and grips are keyed by
+/// position, and the drag reads the row's own index, so grabbing the second
+/// copy (index 2, drawn at the TOP of the bottom-up list) and nudging it DOWN
+/// one row commits a move FROM index 2, not index 0 (where a search-by-track-id
+/// would land).
+#[test]
+fn dragging_a_repeated_manual_track_moves_the_grabbed_row() {
+    use crate::views::queue::QUEUE_ROW_H;
+    let mut rt = Runtime::new(
+        recording_queue_state(&[10, 20, 10], &[]), // id 10 at index 0 AND index 2
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    // Grab the SECOND copy (index 2, at the top) by its position-keyed grip, drag
+    // DOWN one row (→ index 1 in the bottom-up list).
+    let (gx, gy) = rt.find("grip-2").expect("the third manual row's grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx, gy + QUEUE_ROW_H);
+    rt.frame(0.0);
+    rt.pointer_up(gx, gy + QUEUE_ROW_H);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::MoveInQueue { from: 2, to: 1 }],
+        "the grabbed row (index 2) moves, not the first copy of the same track"
+    );
+}
+
+/// Drag-reorder, driven through the real pointer: pressing a manual row's grip
+/// picks it up, dragging down past a row height advances the drop target and
+/// shows the drop indicator, and releasing ends the gesture (committing the
+/// move). The same `Runtime` + `pointer_*` harness the sidebar resize uses.
+#[test]
+fn dragging_a_queue_row_shows_a_drop_target_then_commits_on_release() {
+    use crate::views::queue::QUEUE_ROW_H;
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    s.sidebar_collapsed = false;
+    let ids: Vec<u32> = s.library.iter().take(6).map(|t| t.id).collect();
+    assert!(ids.len() >= 6, "testdata has enough tracks");
+    s.now_playing_id = Some(ids[0]);
+    s.up_next = ids[1..4].to_vec(); // 3 manual rows at indices 0, 1, 2
+    s.context_ids = ids[4..].to_vec();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+
+    // Press the first manual row's grip (index 0, at the bottom) and drag it UP
+    // ~1.5 rows (the list reads bottom-up, so up = toward later slots).
+    let (gx, gy) = rt
+        .find("grip-0")
+        .expect("the first manual row has a drag grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx, gy - QUEUE_ROW_H * 1.5);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.queue_drag.map(|(from, _)| from),
+        Some(0),
+        "pressing a grip picks up that row"
+    );
+    assert!(
+        rt.state.queue_drag.map_or(0, |(_, to)| to) >= 1,
+        "dragging up advances the drop target"
+    );
+    assert!(
+        rt.find("drop-line").is_some(),
+        "a drop indicator shows while dragging"
+    );
+
+    // Release ends the gesture and clears the transient drag state.
+    rt.pointer_up(gx, gy - QUEUE_ROW_H * 1.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.queue_drag, None, "releasing ends the drag");
+    assert!(
+        rt.find("drop-line").is_none(),
+        "the drop indicator is gone once released"
+    );
+}
+
+/// The rail is memoized: a steady playback tick (the view re-running ~8x/sec with the queue
+/// unchanged) must reuse every mounted row and rebuild NONE of them. This is the "queue feels
+/// laggy on every tick" regression the virtualize+memo change fixes; the probe counts real
+/// `context_row`/`manual_row` builds (each a `memo` miss).
+#[test]
+fn a_steady_playback_tick_rebuilds_no_queue_rows() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = synth_tracks(300);
+    s.now_playing_id = Some(0);
+    s.up_next = (1..6).collect();
+    s.context_ids = (6..80).collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0); // settle the virtual window
+    crate::views::queue::reset_row_builds();
+    // Several steady ticks: re-run the view with the queue unchanged.
+    for t in 2..7 {
+        rt.invalidate();
+        rt.frame(f64::from(t));
+    }
+    assert_eq!(
+        crate::views::queue::row_builds(),
+        0,
+        "a steady tick reused every mounted queue row (the rail's memo held)"
+    );
+}
+
+/// A cover that decodes AFTER a row was built must still stream into the row, even though the
+/// row is memoized and a `MediaFrame` is a snapshot: the media generation bumps when a tier
+/// lands and the row's `memo` version folds it in, so the row rebuilds to the new tier (and
+/// then holds again once nothing more decodes).
+#[test]
+fn a_landed_cover_rebuilds_the_memoized_rows_then_holds() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = synth_tracks(20);
+    s.now_playing_id = Some(0);
+    s.context_ids = (0..4).collect();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0);
+    crate::views::queue::reset_row_builds();
+    // A cover landing bumps the generation (driven deterministically, no decode-pool race).
+    rt.update(|s: &mut State, _tx: &mut Tx| s.media.bump_generation_for_test());
+    rt.frame(2.0);
+    assert!(
+        crate::views::queue::row_builds() > 0,
+        "a generation bump (a cover landed) rebuilds the memoized rows so the new tier streams in"
+    );
+    // No further bump: steady ticks rebuild nothing again.
+    crate::views::queue::reset_row_builds();
+    rt.invalidate();
+    rt.frame(3.0);
+    rt.invalidate();
+    rt.frame(4.0);
+    assert_eq!(
+        crate::views::queue::row_builds(),
+        0,
+        "with the generation stable again, a steady tick rebuilds no rows"
+    );
+}
+
+/// A short queue still hugs the BOTTOM of the rail (against the now-playing panel), not the
+/// top: the flex spacer that pushes it down now lives above the virtualized growth stack
+/// inside the scroll. Behaviour-identical to the old banded rail.
+#[test]
+fn a_short_queue_hugs_the_bottom_of_the_rail() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let mut s = State::new(host);
+    s.sidebar_collapsed = false;
+    let ids: Vec<u32> = s.library.iter().take(4).map(|t| t.id).collect();
+    assert!(ids.len() >= 4, "testdata has enough tracks");
+    s.now_playing_id = Some(ids[0]);
+    s.up_next = ids[1..2].to_vec(); // one manual row
+    s.context_ids = ids[2..].to_vec(); // two context rows
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    // A tall window so the rail dwarfs the short queue and the spacer is clearly non-zero.
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(1.0);
+    let vp = rt
+        .presented("queue-content")
+        .expect("the queue viewport renders")
+        .0;
+    // The soonest manual row (queue-manual-0) sits at the very bottom, against now playing.
+    let soonest = rt
+        .presented("queue-manual-0")
+        .expect("the soonest manual row renders")
+        .0;
+    assert!(
+        (vp[1] + vp[3]) - (soonest[1] + soonest[3]) < 24.0,
+        "the soonest row hugs the viewport bottom: row ends {}, viewport ends {}",
+        soonest[1] + soonest[3],
+        vp[1] + vp[3]
+    );
+    // And the short queue is pushed DOWN, not floating at the top: its top (the context
+    // header) starts well below the viewport top.
+    let header = rt
+        .presented("queue-next-from")
+        .expect("the context header renders")
+        .0;
+    assert!(
+        header[1] > vp[1] + 24.0,
+        "a short queue is pushed to the bottom, not left at the top: header top {}, viewport top {}",
+        header[1],
+        vp[1]
+    );
+}
+
+/// `/` on the Library route enters search mode; typing builds the query,
+/// Backspace edits it, Esc clears + exits.
+#[test]
+fn tracks_search_uses_the_shared_live_search_box() {
+    let host = PlayerHandle::offline();
+    host.open_folder(&testdata_dir()).expect("scan testdata");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(host);
+    s.route = Route::Library;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    // The Tracks filter is the SAME live `search_box` the other browse pages use
+    // (keyed `tracks-search`), not a bespoke click-to-type button.
+    assert!(
+        rt.find("tracks-search").is_some(),
+        "the Tracks search is the shared live search box"
+    );
+    // And it drives the same filter: a no-match query shows the empty state.
+    rt.update(|st: &mut State, _tx: &mut Tx| {
+        st.library_search = rune::TextEdit::new("zzz-no-such-track-zzz");
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("no-matches").is_some(),
+        "typing into it filters the list (library_search drives the filter)"
+    );
+}
+
+/// End to end: `AppSpec::on_key`'s Space shortcut (set on the `Runtime`
+/// directly here, `crates/rune/src/tooling.rs` copies
+/// `AppSpec::on_key` into exactly this field) reaches the real backend
+/// via `Command::TogglePlay`, and the resulting `Tick` flips
+/// `State::playing`, not merely that `handle_key` returns `true`.
+/// Since the actor's events arrive off a real pump thread
+/// (`soul_player_host::PlayerHandle::subscribe`), this uses the same
+/// bounded `subscribe` + `recv_timeout` pattern as that crate's own
+/// `subscribe_receives_now_playing_tick` test.
+// Ignored in CI: this drives the real actor over NullSink, whose
+// instant-drain timing is environment-dependent. On a slow CI runner the
+// Space press can land after the 38-track context has already drained, so
+// the wait for a paused Tick never resolves and the loop spins forever (it
+// hung CI for hours). Runs locally with `cargo test -- --ignored`. A
+// deterministic re-enable would pin playback with `Repeat::One` and drain
+// the event backlog before pressing Space.
+#[test]
+#[ignore = "flaky actor-drain timing; can hang on slow CI, run with --ignored"]
+fn space_key_toggles_playback_through_the_real_backend() {
+    let host = PlayerHandle::offline();
+    let (tx, rx) = mpsc::channel::<Event>();
+    host.subscribe(move |ev| {
+        let _ = tx.send(ev);
+    });
+    host.open_folder(&testdata_dir()).expect("scan testdata/");
+
+    let mut state = State::new(host);
+    let deadline = Duration::from_secs(5);
+    while let Ok(ev) = rx.recv_timeout(deadline) {
+        state.apply(&ev);
+        if state.playing {
+            break;
+        }
+    }
+    assert!(state.playing, "open_folder should autoplay track 0");
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(state, view, (1100.0, 720.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    while let Ok(ev) = rx.recv_timeout(deadline) {
+        rt.state.apply(&ev);
+        if !rt.state.playing {
+            break;
+        }
+    }
+    assert!(!rt.state.playing, "Space should have paused playback");
+}
+
+/// The locale guard hands the global locale back as English when it drops,
+/// even when the test holding it panicked, so a failing locale test never
+/// leaks its language into the rest of the suite.
+#[test]
+fn the_test_locale_guard_resets_to_english_even_after_a_panic() {
+    let failed = std::thread::spawn(|| {
+        let _locale = config::use_test_locale("cs");
+        panic!("a failing Czech test");
+    })
+    .join();
+    assert!(failed.is_err());
+    let _lock = config::locale_test_lock();
+    assert_eq!(&*rust_i18n::locale(), "en");
+}
+
+/// Building the app state never touches the global locale, so a test that
+/// builds a `State` cannot flip the language under a concurrent locale test.
+#[test]
+fn building_the_state_leaves_the_global_locale_alone() {
+    let _locale = config::use_test_locale("cs");
+    config::save_locale("de");
+    let _s = State::new(PlayerHandle::offline());
+    assert_eq!(&*rust_i18n::locale(), "cs");
+}

@@ -223,16 +223,21 @@ fn new_playlist_field(s: &State, p: &Palette) -> El {
     row()
         .key("add-to-playlist-new-group")
         .w_full()
+        .center_y()
         .gap(space::SM)
         .child(
+            // Same box metrics as the shared `dialog::field` (and so the "Search
+            // playlists" field above it): `MD`/`SM` inset, not the tighter `SM`/`XS`
+            // it used to, so the two fields read as one height. The placeholder names
+            // the input ("Playlist name") instead of echoing the button's label.
             text_input(&s.add_to_playlist_buf, type_::ITEM)
                 .key("add-to-playlist-new-input")
                 .label(t!("playlists.addToNew").to_string())
-                .placeholder(t!("playlists.addToNew").to_string(), p.text_secondary)
+                .placeholder(t!("playlists.newPlaceholder").to_string(), p.text_secondary)
                 .single_line()
                 .grow(1.0)
-                .px(space::SM)
-                .py(space::XS)
+                .px(space::MD)
+                .py(space::SM)
                 .radius(radius::SM)
                 .fill(p.muted)
                 .color(p.fg)
@@ -240,16 +245,23 @@ fn new_playlist_field(s: &State, p: &Palette) -> El {
                 .on_submit(|st: &mut State, _tx| confirm_new_playlist(st)),
         )
         .child(
+            // The create action, at the shared `dialog::button` size (`LG`/`SM`).
             el().key("add-to-playlist-new-confirm")
                 .role("button")
-                .label(t!("playlists.addToNew").to_string())
+                .label(t!("playlists.new").to_string())
                 .focusable(true)
-                .px(space::MD)
-                .py(space::XS)
+                .px(space::LG)
+                .py(space::SM)
                 .radius(radius::SM)
                 .fill(p.primary)
                 .cursor(Cursor::Pointer)
-                .child(text(t!("playlists.addToNew").to_string()).color(p.bg))
+                .hover(p.bg.alpha(fx::HOVER_FILL))
+                .press(p.bg.alpha(fx::PRESS_FILL))
+                .child(
+                    text(t!("playlists.new").to_string())
+                        .font(type_::LABEL)
+                        .color(p.bg),
+                )
                 .on_press(confirm_new_playlist),
         )
 }

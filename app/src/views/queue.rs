@@ -20,7 +20,7 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
-use crate::views::player::{QUEUE_COVER, cover};
+use crate::views::player::{QUEUE_COVER, cover_inline};
 use crate::views::scrollbar;
 
 thread_local! {
@@ -397,7 +397,10 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
         .radius(radius::SM)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .child(cover(s, Some(id), QUEUE_COVER, radius::XS, p, scale).key(format!("qcover-m-{i}")))
+        .child(
+            cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
+                .key(format!("qcover-m-{i}")),
+        )
         .child(row_text(s, p, id).pl(space::COZY).grow(1.0))
         .child(remove);
 
@@ -456,7 +459,10 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
         .radius(radius::SM)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .child(cover(s, Some(id), QUEUE_COVER, radius::XS, p, scale).key(format!("qcover-c-{k}")))
+        .child(
+            cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
+                .key(format!("qcover-c-{k}")),
+        )
         .child(row_text(s, p, id).pl(space::COZY).grow(1.0));
     let row_name = s
         .track(id)
@@ -535,6 +541,10 @@ fn empty_state(p: &Palette) -> El {
 /// The sidebar queue: the manual "Next in queue" band over the "Next from
 /// <context>" band, both projected from the player, in a scroll viewport between
 /// the nav and the now-playing panel. Empty when nothing is queued or upcoming.
+/// Rendered in exactly one place at a time: the sidebar rail on every route
+/// except Now Playing, and the Now Playing page on that route (the sidebar hides
+/// its rail there). Keeping it single-instance avoids colliding row `memo` ids in
+/// rune's global memo registry.
 pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     if s.up_next.is_empty() && s.context_ids.is_empty() {
         return col()

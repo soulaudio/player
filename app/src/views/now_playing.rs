@@ -55,8 +55,8 @@ const PAGE_PAD: f32 = 48.0;
 /// colour regions survive; scaled up + lightly blurred that reads as a smooth
 /// colour gradient, NOT recognizable (blurred) cover art. The veil keeps it a
 /// tint so the foreground stays legible.
-const BACKDROP_BLUR: f32 = 48.0;
-const BACKDROP_DIM: f32 = 0.78;
+const BACKDROP_BLUR: f32 = 40.0;
+const BACKDROP_DIM: f32 = 0.55;
 /// Device px the ambient backdrop decodes the cover at: tiny on purpose, so the
 /// upscale is a colour wash of the art's main regions rather than its detail.
 const BACKDROP_SRC_PX: f32 = 14.0;

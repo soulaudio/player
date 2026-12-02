@@ -8,7 +8,7 @@
 //! the existing `player::cover` / `queue::queue_section` building blocks, so the
 //! page stays in sync with the rest of the app for free.
 
-use rune::{Color, Cx, El, col, el, row, text};
+use rune::{Color, Cx, El, Transition, col, el, row, text};
 
 use crate::State;
 use crate::media::{CoverPalette, DisplaySize, MediaKey};
@@ -59,8 +59,8 @@ const PAGE_PAD: f32 = 48.0;
 const BACKDROP_TINT: f32 = 0.36;
 
 /// Fixed gradient angle (radians) and radial-glow centre (fractions of the pane). Constant across
-/// tracks ON PURPOSE: only the stop COLOURS change between tracks, so rune springs them smoothly;
-/// seeding the angle/blob per track would rotate/shift the gradient and read as a jump.
+/// tracks ON PURPOSE: only the stop COLOURS differ, so the keyed colour layer cross-dissolves
+/// cleanly; seeding the angle/blob per track would rotate/shift the gradient and read as a jump.
 const BACKDROP_ANGLE: f32 = 2.26;
 const BACKDROP_BLOB: [f32; 2] = [0.72, 0.28];
 
@@ -136,7 +136,15 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(ambient_backdrop(s, p, pane_w, pane_h, scale, backdrop_pal))
+        .child(ambient_backdrop(
+            s,
+            p,
+            pane_w,
+            pane_h,
+            scale,
+            display_id,
+            backdrop_pal,
+        ))
         .child(content)
 }
 
@@ -179,39 +187,40 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
 
 /// An ambient gradient filling the page, built from the displayed cover's THREE DOMINANT COLOURS
 /// (`pal`, held in step with the hero cover): a multi-stop gradient plus a soft colour blob. It's
-/// the album's palette as an abstract gradient, NOT the cover's shape. The element keeps a STABLE
-/// key and a FIXED angle/blob, so on a track change only the stop colours change and rune SPRINGS
-/// them in Oklab, morphing smoothly instead of hard-swapping. `pal` is `None` only before the very
-/// first palette lands, when the gradient is a flat theme wash that the first colours spring in from.
+/// the album's palette as an abstract gradient, NOT the cover's shape. The COLOUR layer is keyed by
+/// the displayed track and carries an opacity transition, so a change cross-dissolves the old
+/// colours into the new instead of hard-swapping; a FIXED angle/blob keeps everything but the
+/// colours still. `pal` is `None` only before the very first palette lands (a flat theme wash).
 fn ambient_backdrop(
     s: &State,
     p: &Palette,
     pane_w: Option<f32>,
     pane_h: Option<f32>,
     scale: f32,
+    display_id: Option<u32>,
     pal: Option<CoverPalette>,
 ) -> El {
     // Each stop: the theme background mixed `extra` beyond `BACKDROP_TINT` toward the cover colour
-    // (anchored to `p.bg` to stay theme-aligned and high-contrast). No palette yet -> flat `p.bg`,
-    // which the first real colours spring in from.
+    // (anchored to `p.bg` to stay theme-aligned and high-contrast). No palette yet -> flat `p.bg`.
     let tint = |i: usize, extra: f32| match pal {
         Some(pal) => p.bg.mix(srgb8(pal[i]), (BACKDROP_TINT + extra).min(0.9)),
         None => p.bg,
     };
-    // FIXED angle + blob (not seeded per track): only the colours change between tracks, so the
-    // gradient springs between palettes instead of also rotating/shifting, which would read as a jump.
+    // FIXED angle + blob (not seeded per track) so only the COLOURS differ between tracks.
     let radius = pane_w.unwrap_or(1400.0) * 0.9;
-    // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
-    // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
-    // Theme-adaptive polarity: light specks over a dark backdrop, dark specks over a light one.
-    let grain_px = (pane_w.unwrap_or(1400.0).max(pane_h.unwrap_or(900.0)) * scale) as u32;
-    let grain = s.media.grain(grain_px, p.bg.luminance() < 0.5);
-    el().key("np-backdrop")
+    // The colour layer is KEYED by the displayed track (and whether its palette has landed) and
+    // given an opacity transition, so a change CROSSFADES the old colours out while the new fade in
+    // (rune transitions are opt-in; a stable key would just hard-swap). The base `p.bg` fill and the
+    // grain stay stable underneath/on top, so only the colours cross-dissolve.
+    let colours = el()
+        .key(format!(
+            "np-bg-{}-{}",
+            display_id.unwrap_or(0),
+            pal.is_some() as u8
+        ))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .clip_rounded(0.0)
-        .fill(p.bg)
         .linear_gradient(
             BACKDROP_ANGLE,
             [
@@ -233,6 +242,19 @@ fn ambient_backdrop(
                     [(0.0, tint(2, 0.14)), (1.0, Color::TRANSPARENT)],
                 ),
         )
+        .transition(Transition::opacity());
+    // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
+    // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
+    // Theme-adaptive polarity: light specks over a dark backdrop, dark specks over a light one.
+    let grain_px = (pane_w.unwrap_or(1400.0).max(pane_h.unwrap_or(900.0)) * scale) as u32;
+    let grain = s.media.grain(grain_px, p.bg.luminance() < 0.5);
+    el().key("np-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .clip_rounded(0.0)
+        .fill(p.bg)
+        .child(colours)
         // Film grain on top: a device-resolution BLUE-NOISE tile (high-passed white noise, so it's
         // an even fine stipple not clumpy, theme-adaptive polarity), drawn ~1:1 so it stays a fine,
         // crisp grain rather than a stretched, soft one.
@@ -315,14 +337,17 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32, id: Option<u32>) ->
 }
 
 /// The hero cover wrapped so a track change CROSSFADES between the two images
-/// instead of snapping: the cover is keyed by the track id and positioned
-/// absolute in a fixed box, so on a change rune fades the old one out (exit) as
-/// the new one fades in (enter), overlapping in place.
+/// instead of snapping: the cover is keyed by the track id, positioned absolute in
+/// a fixed box, and given an `opacity` transition, so on a key change rune fades the
+/// old one out (exit) as the new one fades in (enter), overlapping in place.
+/// Transitions are opt-in in rune, so WITHOUT `.transition(..)` a keyed swap is an
+/// instant cut, not a crossfade.
 fn cover_crossfade(s: &State, id: Option<u32>, side: f32, p: &Palette, decode_scale: f32) -> El {
     el().key("np-cover-box").size(side, side).child(
         cover(s, id, side, radius::XL, p, decode_scale)
             .key(format!("np-cover-{}", id.unwrap_or(0)))
-            .absolute(0.0, 0.0),
+            .absolute(0.0, 0.0)
+            .transition(Transition::opacity()),
     )
 }
 

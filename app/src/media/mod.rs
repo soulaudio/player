@@ -1250,6 +1250,21 @@ mod tests {
         w.max(h)
     }
 
+    #[test]
+    fn np_display_holds_the_previous_track_until_the_new_full_cover_is_ready() {
+        let media = MediaCache::new();
+        // First track, not yet decoded: shows it immediately (nothing to hold), no palette yet.
+        assert_eq!(media.np_display(Some(1), None, false), (Some(1), None));
+        // Its full cover lands: the hold advances to it.
+        assert_eq!(media.np_display(Some(1), None, true), (Some(1), None));
+        // Switch to track 2, not decoded yet: HOLD track 1 (don't flash 2's thumbnail / empty).
+        assert_eq!(media.np_display(Some(2), None, false), (Some(1), None));
+        // Still loading: still held.
+        assert_eq!(media.np_display(Some(2), None, false), (Some(1), None));
+        // Track 2's full cover lands: now advance to it.
+        assert_eq!(media.np_display(Some(2), None, true), (Some(2), None));
+    }
+
     /// Finding #2 (size-blind mem key): a small (queue) and a large (hero) request for the SAME
     /// source must each decode at its OWN resolution. With a `(MediaKey, Tier)`-only key they
     /// collide on one slot and the first-decoded size pins the resolution, so the large request

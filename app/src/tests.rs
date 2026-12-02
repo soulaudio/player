@@ -185,6 +185,70 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
     );
 }
 
+/// On a track change the hero cover and the backdrop colour layer must CROSSFADE, not hard-swap:
+/// the outgoing element stays present (running its exit opacity transition) while the incoming one
+/// enters, so both are on screen at once mid-transition. Without an `opacity` transition a keyed
+/// swap is an instant cut and the old element would be gone the very first frame. (In a headless
+/// test no cover ever finishes decoding, so `np_display` never "holds" and the displayed id simply
+/// follows `now_playing_id`, which is what drives the crossfade here.)
+#[test]
+fn now_playing_cover_and_backdrop_crossfade_on_track_change() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_width = 240.0;
+    s.sidebar_collapsed = false;
+    seed_demo_library(&mut s);
+    scene_now_playing(&mut s);
+    let a = s
+        .now_playing_id
+        .expect("the scene seeds a now-playing track");
+    let b = s
+        .library
+        .iter()
+        .map(|t| t.id)
+        .find(|&i| i != a)
+        .expect("the demo library has a second track");
+
+    let mut rt = Runtime::new(s, view, (1600.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0); // settle on track A
+    assert!(
+        rt.presented(&format!("np-cover-{a}")).is_some(),
+        "track A's cover is on screen before the change"
+    );
+
+    // Switch to track B, then step a short way into the transition (far less than its duration).
+    rt.update(move |s: &mut State, _tx: &mut Tx| s.now_playing_id = Some(b));
+    rt.frame(0.03);
+    rt.frame(0.06);
+
+    let cover_a = rt.presented(&format!("np-cover-{a}"));
+    let cover_b = rt.presented(&format!("np-cover-{b}"));
+    assert!(
+        cover_a.is_some() && cover_b.is_some(),
+        "both covers are present mid-crossfade (A exiting, B entering); a hard swap would \
+         drop A instantly: A={cover_a:?} B={cover_b:?}"
+    );
+    // The outgoing cover is partway faded (opacity strictly between 0 and 1): proof it's mid-exit,
+    // not merely still mounted.
+    let a_op = cover_a.unwrap().1;
+    assert!(
+        a_op > 0.0 && a_op < 1.0,
+        "the outgoing cover is mid-fade, opacity {a_op}"
+    );
+    // The backdrop colour layer crossfades the same way (keyed by the displayed track; `-0` suffix
+    // because no palette decodes in a headless test).
+    assert!(
+        rt.presented(&format!("np-bg-{a}-0")).is_some()
+            && rt.presented(&format!("np-bg-{b}-0")).is_some(),
+        "both backdrop colour layers are present mid-crossfade"
+    );
+}
+
 /// Repro for "the artists grid is glitchy and constantly moving". The same missing
 /// `min_w(0)` lets the grid's own width feed back into the width it is measured at,
 /// so the layout never converges and the cards jitter frame to frame. At a FIXED

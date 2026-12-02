@@ -459,6 +459,7 @@ signing-identity = "-"
 # its git tree. parley_engine is REQUIRED to resolve (rune-text uses its vendored line-dictionaries
 # feature); the rest carry rune's platform/behavior fixes. Keep the rev in lockstep with the rune pin.
 [patch.crates-io]
+gpu-allocator = { path = "vendor/gpu-allocator" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "parley_engine" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "winit" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "wgpu-hal" }

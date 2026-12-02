@@ -215,6 +215,7 @@ fn build_row(
     scale: f32,
     media_gen: u64,
     theme: (u32, u32, u32),
+    memoize: bool,
 ) -> El {
     match row {
         Row::ContextHeader => {
@@ -223,6 +224,12 @@ fn build_row(
         Row::More(n) => more_row(*n, p),
         Row::Context { id, k } => {
             let (id, k) = (*id, *k);
+            // The page queue (which renders in the SAME frame as the sidebar rail)
+            // skips memo: the row memo ids are global, so a second memoized instance
+            // would collide. Its rows are few + virtualized, so a direct build is cheap.
+            if !memoize {
+                return context_row(s, p, scale, id, k);
+            }
             let pal = *p;
             memo(
                 format!("queue-context-{k}"),
@@ -246,6 +253,9 @@ fn build_row(
         Row::DropLine => drop_line(p),
         Row::Manual { i, id, k, dragged } => {
             let (i, id, k, dragged) = (*i, *id, *k, *dragged);
+            if !memoize {
+                return manual_row(s, p, scale, i, id, k, dragged);
+            }
             let pal = *p;
             memo(
                 format!("queue-manual-{i}"),
@@ -588,6 +598,9 @@ fn empty_state(p: &Palette) -> El {
 /// list still scrolls up to the very top; it only sets the resting position.
 pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>) -> El {
     let top_anchored = top_inset.is_some();
+    // The sidebar rail memoizes its rows; the page queue (rendered in the same
+    // frame) skips memo to avoid colliding on the global row memo ids.
+    let memoize = !top_anchored;
     if s.up_next.is_empty() && s.context_ids.is_empty() {
         return col()
             .key("queue")
@@ -627,7 +640,15 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
             QUEUE_ROW_EST_H,
             move |_s: &State, i: usize| row_key(&key_model[i]),
             move |st: &State, i: usize| {
-                build_row(st, &build_model_rc[i], &pal, scale, media_gen, theme)
+                build_row(
+                    st,
+                    &build_model_rc[i],
+                    &pal,
+                    scale,
+                    media_gen,
+                    theme,
+                    memoize,
+                )
             },
         )
         .virtual_rows_version((

@@ -50,11 +50,16 @@ const COVER_DECODE_PX: f32 = 1800.0;
 /// the pane's right edge so its scrollbar sits flush there.
 const PAGE_PAD: f32 = 48.0;
 
-/// Gaussian blur (pt) and dim for the ambient cover backdrop: a big, heavily
-/// blurred copy of the art washes the whole page, then a near-opaque veil of the
-/// theme background keeps it a faint tint so the foreground stays legible.
-const BACKDROP_BLUR: f32 = 64.0;
-const BACKDROP_DIM: f32 = 0.84;
+/// Gaussian blur (pt) and dim for the ambient cover backdrop. The cover is
+/// decoded TINY (a handful of px, see `ambient_backdrop`), so only its major
+/// colour regions survive; scaled up + lightly blurred that reads as a smooth
+/// colour gradient, NOT recognizable (blurred) cover art. The veil keeps it a
+/// tint so the foreground stays legible.
+const BACKDROP_BLUR: f32 = 48.0;
+const BACKDROP_DIM: f32 = 0.78;
+/// Device px the ambient backdrop decodes the cover at: tiny on purpose, so the
+/// upscale is a colour wash of the art's main regions rather than its detail.
+const BACKDROP_SRC_PX: f32 = 14.0;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue. An ambient
@@ -153,7 +158,7 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
     // blur bleeds past the edges rather than showing a seam. Decode small (the
     // blur hides detail) regardless of that drawn size, so it stays cheap.
     let size = pane_w.unwrap_or(1200.0).max(900.0) * 1.2;
-    let decode_scale = (600.0 / size).max(0.2);
+    let decode_scale = (BACKDROP_SRC_PX / size).max(0.004);
     el().key("np-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
@@ -221,8 +226,20 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
         .key("np-hero")
         .w(side)
         .gap(space::LG)
-        .child(cover(s, id, side, radius::XL, p, decode_scale))
+        .child(cover_crossfade(s, id, side, p, decode_scale))
         .child(info)
+}
+
+/// The hero cover wrapped so a track change CROSSFADES between the two images
+/// instead of snapping: the cover is keyed by the track id and positioned
+/// absolute in a fixed box, so on a change rune fades the old one out (exit) as
+/// the new one fades in (enter), overlapping in place.
+fn cover_crossfade(s: &State, id: Option<u32>, side: f32, p: &Palette, decode_scale: f32) -> El {
+    el().key("np-cover-box").size(side, side).child(
+        cover(s, id, side, radius::XL, p, decode_scale)
+            .key(format!("np-cover-{}", id.unwrap_or(0)))
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// The live play queue: the shared `queue_section` in top-anchored page mode

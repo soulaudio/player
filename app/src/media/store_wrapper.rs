@@ -10,13 +10,14 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
 use rune::{AppHandle, Image, ImageCache, Waker};
-use soul_player_host::PlayerHandle;
 use soul_player_host::media::{
     AlbumKey, DisplaySize, MediaConfig, MediaEntity, MediaFrame as CoreFrame, MediaRequest,
-    MediaStore, Tier,
+    MediaStore, Tier, decode_local_image,
 };
+use soul_player_host::{AlbumUidRef, PlayerHandle};
 
 use crate::State;
+use crate::scans::ScanItem;
 
 /// Decoded-texture memory budget (bytes). 160 MB, matching the old `MediaCache::MEM_BUDGET`.
 #[allow(dead_code)] // wired into `ByteLru::new(MEM_BUDGET)` once Task 4 lands.
@@ -65,6 +66,14 @@ pub(crate) fn size_bucket(target: u32) -> u32 {
 #[allow(dead_code)] // consumed by `MediaCache::image`'s `MapKey` construction once Task 4 lands.
 pub(crate) fn cache_bucket(want: DisplaySize) -> u32 {
     size_bucket(target_px(tier_for(want), want))
+}
+
+/// The texture-cache key for an arbitrary local-file image: (path, size bucket). Used by
+/// `MediaCache::image_from_path`/`forget_path` (a playlist custom cover, a file-path detail
+/// hero, the crop preview) - these are raw paths with no catalog entity, so they cannot share
+/// `MapKey`'s `MediaRequest` keying.
+pub(crate) fn path_key(path: &Path, want: DisplaySize) -> (PathBuf, u32) {
+    (path.to_path_buf(), cache_bucket(want))
 }
 
 /// A byte-budgeted LRU of decoded `rune::Image` textures (ported from the deleted
@@ -233,6 +242,11 @@ pub(crate) struct MediaCache {
     /// (called from `rebind_library`) and kept in sync by every `set_custom`/`clear_custom`/
     /// `rekey_custom`/`copy_custom`.
     present_custom_stems: RefCell<HashSet<String>>,
+    /// Uploaded textures for arbitrary local-file images (a playlist custom cover, a file-path
+    /// detail hero, the crop preview), keyed by `path_key`. NOT routed through `MediaStore`
+    /// (core keys custom art by entity, and these are raw paths with no entity); this is the
+    /// wrapper's own memory cache so a steady re-render or a pan/zoom does not re-decode.
+    path_tex: RefCell<ByteLru<(PathBuf, u32)>>,
 }
 
 impl Default for MediaCache {
@@ -253,6 +267,7 @@ impl MediaCache {
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
             present_custom_stems: RefCell::new(HashSet::new()),
+            path_tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
         }
     }
 
@@ -583,6 +598,71 @@ impl MediaCache {
         copied
     }
 
+    /// A library scan image (the gallery grid cell / fullscreen viewer). Maps to core's
+    /// `MediaRequest::Scan { source_uid, album_uid, index }` and reuses the shared `image` path
+    /// (texture-cache short-circuit -> core `store.get` -> upload); core's `retrieve` reads the
+    /// side's catalog format itself, so the old app-side `scan_formats` stash (and its
+    /// pre-fetch decodability gate) is gone - core handles an undecodable side internally.
+    pub(crate) fn scan_image(
+        &self,
+        item: &ScanItem,
+        album: AlbumUidRef,
+        want: DisplaySize,
+    ) -> MediaFrame {
+        let req = MediaRequest::Scan {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            index: item.index,
+        };
+        self.image(req, want)
+    }
+
+    /// Decode an arbitrary local image file (a playlist custom cover, a file-path detail hero,
+    /// the crop preview). NOT routed through `MediaStore` (core keys custom art by entity, and
+    /// these are raw paths with no entity); memory-cached by `path_key` so a steady re-render or
+    /// a pan/zoom does not re-decode. Decodes synchronously on the calling thread via core's
+    /// `decode_local_image` (core offers no async arbitrary-path request) - only the FIRST
+    /// render of each bucket pays the decode.
+    pub(crate) fn image_from_path(&self, path: &Path, want: DisplaySize) -> MediaFrame {
+        let key = path_key(path, want);
+        if let Some(img) = self.path_tex.borrow_mut().get(&key) {
+            return MediaFrame {
+                full: Some(img),
+                placeholder: None,
+            };
+        }
+        let Some(cache) = self.cache.as_ref() else {
+            return MediaFrame {
+                full: None,
+                placeholder: None,
+            };
+        };
+        let max_px = target_px(tier_for(want), want);
+        match decode_local_image(path, max_px) {
+            Some(img) => {
+                let bytes = (img.w as usize * img.h as usize * 4).max(4);
+                let tex = cache.rgba(img.w, img.h, img.rgba);
+                self.path_tex.borrow_mut().insert(key, tex.clone(), bytes);
+                MediaFrame {
+                    full: Some(tex),
+                    placeholder: None,
+                }
+            }
+            None => MediaFrame {
+                full: None,
+                placeholder: None,
+            },
+        }
+    }
+
+    /// Invalidate a path-keyed texture (a custom cover file replaced in place at `path`), across
+    /// every bucket it may have been rendered at.
+    pub(crate) fn forget_path(&self, path: &Path) {
+        for &b in &BUCKETS {
+            self.path_tex.borrow_mut().remove(&(path.to_path_buf(), b));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn note_present_for_test(&self, stem: String) {
         self.present_custom_stems.borrow_mut().insert(stem);
@@ -771,5 +851,32 @@ mod tests {
     fn mk_img() -> rune::Image {
         let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
         cache.rgba(1, 1, vec![1, 2, 3, 255])
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use soul_player_host::media::DisplaySize;
+
+    #[test]
+    fn path_key_buckets_by_size() {
+        let p = std::path::Path::new("/covers/x.png");
+        assert_ne!(
+            path_key(
+                p,
+                DisplaySize {
+                    px: 40.0,
+                    scale: 1.0
+                }
+            ),
+            path_key(
+                p,
+                DisplaySize {
+                    px: 2048.0,
+                    scale: 1.0
+                }
+            ),
+        );
     }
 }

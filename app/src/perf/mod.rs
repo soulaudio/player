@@ -14,11 +14,11 @@
 //! tight enough to catch a regression and loose enough not to flake. The SOLE
 //! sanctioned exception is a pre-existing product FRAME-DEADLINE budget: the
 //! 16 ms single-frame paint deadline (a hard 60 Hz UX SLA, not a speed-tuning
-//! target), which `nav::bench_pr_nav_first_paint` asserts release-guarded and
-//! best-of-N sampled so a one-off scheduler hiccup cannot flake it. That
-//! deadline is a correctness bound the product must meet on any plausible
-//! runner, not a between-runs speed comparison. Wall-clock numbers are
-//! otherwise always PRINTED, via the [`perf!`] macro below in the
+//! target), asserted by `nav::bench_pr_nav_first_paint` and
+//! `queue::bench_pr_queue_op_latency`, both release-guarded so a slow debug
+//! build cannot flake them. That deadline is a correctness bound the product
+//! must meet on any plausible runner, not a between-runs speed comparison.
+//! Wall-clock numbers are otherwise always PRINTED, via the [`perf!`] macro below in the
 //! `PERF <area>/<name> <metric>=<value> [n=<n>]` line format later CI tooling
 //! parses (see [`parse_perf_line`]), and are never themselves the subject of
 //! an `assert!`. Where a bench still wants a guard against a gross

@@ -70,10 +70,10 @@ gate. CI runners vary too widely in speed for a millisecond threshold to be both
 enough to catch a real regression and loose enough not to flake on a slow runner.
 
 The one sanctioned exception is the 16 ms single-frame paint deadline, asserted by
-`nav::bench_pr_nav_first_paint`. That is not a speed-tuning target; it is a pre-existing
-product UX SLA (one frame at 60 Hz), a correctness bound the product must meet on any
-plausible runner, not a between-runs speed comparison. It is release-only and
-best-of-N sampled so a one-off scheduler hiccup cannot flake it.
+`nav::bench_pr_nav_first_paint` and `queue::bench_pr_queue_op_latency`. That is not a
+speed-tuning target; it is a pre-existing product UX SLA (one frame at 60 Hz), a
+correctness bound the product must meet on any plausible runner, not a between-runs
+speed comparison. It is release-only so a slow debug build cannot flake it.
 
 Every other wall-clock number is printed via `perf!`, never gated. CI's step summary
 shows the numbers; a human (or a future drift-detection tool reading the nightly
@@ -129,3 +129,18 @@ fixture. It is committed because there is no JXL encoder dependency in this code
 generate one at runtime; it exists purely so the decode benches have a real JXL byte
 stream to exercise, and its decoded pixels are pinned against a known-expected value in
 `media::decode`'s own tests so a corrupting change to the JXL path is still caught.
+
+## Coverage and follow-ups
+
+A few matrix refinements are intentionally not covered yet. These are follow-ups, not
+defects:
+
+1. Large-dimension decode-to-tier coverage (`bench_pr_decode_downsample`) is proven at
+   2048px. A 4K/8K source decode is a future nightly add.
+2. Concurrent decode (`bench_pr_load_concurrent_decode`) gates on all-jobs-complete at
+   `pool_size()` width. The core-count-dependent speedup sweep was intentionally
+   dropped from the hard gate, since it is not runner-independent.
+3. Decode allocation (`bench_pr_decode_alloc`) is measured per single cold decode, not
+   under a full 50/1000-item grid fill.
+4. Nightly library nav (`bench_nightly_nav_browse_1m`) is benched at 1M tracks, which
+   subsumes a 500k run.

@@ -498,7 +498,7 @@ mod tests {
         ));
     }
 
-    /// The 16-byte RGBA the `jxl`-crate decoder produces for `testdata/tiny.jxl`: a 2x2 of clean,
+    /// The 16-byte RGBA the `jxl`-crate decoder produces for `perf/testdata/tiny.jxl`: a 2x2 of clean,
     /// opaque primaries (red, green, blue, yellow). The fixture is lossless, so these are exact and
     /// match what the prior jxl-oxide decoder produced (no color delta on a lossless primary image;
     /// see the decoder report's parity note). Captured from `jxl` 0.8.

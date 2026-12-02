@@ -210,7 +210,7 @@ fn bench_pr_decode_parallel() {
 }
 
 /// PR gate: the always-run, synthetic HALF of the old combined `bench_decoder_perf` (decoder-
-/// perf Resp-F: "benchmark it all"). Gates (release-only, a debug build just prints) the stable
+/// perf Resp-F: "benchmark it all"). Gates UNCONDITIONALLY, in both debug and release, the stable
 /// invariants -- the rayon-parallel viewer decoder is byte-identical to the single-threaded grid
 /// decoder on the tiny 2x2 `tiny.jxl` fixture (pixels never depend on threading; Win 2), and the
 /// pool-width formula stays in 2..=12 (Win 1) -- plus a per-format cold-decode cost table on a
@@ -253,20 +253,17 @@ fn bench_pr_decode_parity() {
     );
     crate::perf!("decode", "pool_width", workers = pool as f64);
     crate::perf!("decode", "pool_width", cores = cores as f64);
-    if cfg!(debug_assertions) {
-        if single != parallel {
-            println!("    (debug build: parity mismatch; run --release to gate)");
-        }
-    } else {
-        assert_eq!(
-            single, parallel,
-            "the rayon runner must not change the decoded pixels"
-        );
-        assert!(
-            (2..=12).contains(&pool),
-            "the pool width stays in 2..=12 (Win 1 formula)"
-        );
-    }
+    // STRUCTURAL: both the pixel-parity between the single-threaded and rayon decoders and the
+    // pool-width formula are runner-independent invariants (never timing-dependent), so they are
+    // asserted UNCONDITIONALLY, in both debug and release.
+    assert_eq!(
+        single, parallel,
+        "the rayon runner must not change the decoded pixels"
+    );
+    assert!(
+        (2..=12).contains(&pool),
+        "the pool width stays in 2..=12 (Win 1 formula)"
+    );
 
     // ---- Synthetic per-format cold decode cost (always available) ---------------------------
     const SYN: u32 = 2048;
@@ -303,7 +300,8 @@ fn bench_pr_decode_parity() {
 /// what was encoded, the RGBA buffer length is exactly `w*h*4`, and a KNOWN corner pixel -- EXACT
 /// for the three lossless formats (PNG/WebP/JXL, whose fixtures share one red/green/blue/yellow
 /// quadrant scheme, see [`quadrant_rgba`]), within a generous per-channel tolerance for JPEG
-/// (lossy DCT + 4:2:0 chroma subsampling shift individual pixel values even on `fixture_jpeg`'s
+/// (DCT quantization at the default encoder quality -- the `image` crate's JPEG encoder uses
+/// 4:4:4, no chroma subsampling -- shifts individual pixel values even on `fixture_jpeg`'s
 /// smooth gradient; the tolerance only guards a catastrophic decode -- wrong channel order, a
 /// flat wrong color, a short buffer -- never a byte-exact regression a lossy codec cannot
 /// promise).
@@ -320,7 +318,8 @@ fn bench_pr_decode_formats_parity() {
     use soul_player_host::ImageFormat;
 
     const PX: u32 = 64;
-    // JPEG is lossy (DCT + 4:2:0 chroma subsampling): even `fixture_jpeg`'s smooth per-pixel
+    // JPEG is lossy (DCT quantization at the default encoder quality; the `image` crate's
+    // JPEG encoder uses 4:4:4, no chroma subsampling): even `fixture_jpeg`'s smooth per-pixel
     // gradient does not round-trip byte-exact. Generous enough to absorb that, tight enough to
     // still catch a wrong-channel/garbage/flat-color decode.
     const JPEG_TOL: u8 = 24;

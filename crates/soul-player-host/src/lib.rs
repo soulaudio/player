@@ -857,6 +857,13 @@ struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
     library: Mutex<Option<Arc<Library>>>,
+    /// A transient PREVIEW library published during a streaming scan (each folder preview),
+    /// checked FIRST by id-resolving reads like [`art`](PlayerHandle::art) so a preview
+    /// album's cover resolves against the same library its views came from, not the stale
+    /// published one. The published `library` above is left untouched (so the commit's
+    /// remap stays correct); this is set per preview and cleared when the final library is
+    /// published. `None` outside a streaming scan.
+    preview_library: Mutex<Option<Arc<Library>>>,
     /// The [`IdRemap`] from the most recent library swap (old generation -> new),
     /// or `None` when no swap has renumbered ids yet. Built in
     /// [`set_library`](PlayerHandle::set_library) and read by
@@ -1155,6 +1162,7 @@ impl PlayerHandle {
                 mode,
                 player: Mutex::new(None),
                 library: Mutex::new(None),
+                preview_library: Mutex::new(None),
                 last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
@@ -1351,6 +1359,13 @@ impl PlayerHandle {
         on_partial: Option<&mut dyn FnMut(Vec<TrackView>)>,
     ) -> anyhow::Result<ScanReport> {
         use std::collections::HashSet;
+        // Start clean: retire any streaming preview left over from a prior scan (e.g. one
+        // that errored mid-stream), so id-resolving reads never keep using a dead preview.
+        *self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex") = None;
         // The enabled + reachable subset of the configured set, in configured order:
         // what the store actually re-reads (it decides scoped-vs-full reuse itself).
         let to_scan: Vec<PathBuf> = cfg
@@ -1415,11 +1430,19 @@ impl PlayerHandle {
                 // way the final `views()` does (remote + loudness marks included).
                 Some(cb) => {
                     let mut emit_partial = |core_lib: soul_audio_library::Library| {
-                        let backend =
-                            soul_player_backend::library::Library::from_core(Arc::new(core_lib));
+                        let backend = Arc::new(soul_player_backend::library::Library::from_core(
+                            Arc::new(core_lib),
+                        ));
                         let mut views = backend.views();
                         self.mark_remote(&mut views);
                         self.mark_loudness(&mut views);
+                        // Publish the preview so cover-art lookups (`art` -> `path_of`)
+                        // resolve against it, not the stale published library.
+                        *self
+                            .inner
+                            .preview_library
+                            .lock()
+                            .expect("preview_library mutex") = Some(backend);
                         cb(views);
                     };
                     store.rescan_streaming(
@@ -1469,6 +1492,13 @@ impl PlayerHandle {
         // (the authoritative rescan owns the publish), so discard this result. It
         // neither renumbered the published library nor has committed deltas to report.
         if stale {
+            // Discarded scan: drop any preview it published so reads fall back to the
+            // still-current library.
+            *self
+                .inner
+                .preview_library
+                .lock()
+                .expect("preview_library mutex") = None;
             return Ok(ScanReport {
                 update: WatchUpdate {
                     views: self.views(),
@@ -1523,6 +1553,13 @@ impl PlayerHandle {
         let lib = Arc::new(Library::from_core(snapshot));
         let counts = lib.source_counts(); // (root, n) for the published roots only
         self.set_library(lib);
+        // The authoritative library is now published; retire any streaming preview so
+        // id-resolving reads fall back to it.
+        *self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex") = None;
         // This committed rescan already reconciled every root it covered, so a
         // `hold_rescans` guard need not re-scan them on drop: clear its dirty set
         // (the organizer's own `add_folder` reconcile runs through here, making the
@@ -2636,7 +2673,15 @@ impl PlayerHandle {
 
     /// Raw cover art for a track id (bytes + mime), or `None`.
     pub fn art(&self, id: u32) -> Option<Cover> {
-        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        // A streaming preview, if one is live, resolves ids first (its cover art belongs to
+        // the preview's own tracks); otherwise the published library.
+        let lib = self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex")
+            .clone()
+            .or_else(|| self.inner.library.lock().expect("library mutex").clone())?;
         let path = lib.path_of(id)?;
         cover_bytes(&path)
     }

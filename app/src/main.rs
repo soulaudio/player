@@ -1666,9 +1666,26 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_albums());
         }
+        // During a scan the library changes faster than the async warmer can rebuild the
+        // O(library) grouping, so the async path would just flash a skeleton on every
+        // partial. Build SYNCHRONOUSLY while a scan is live so the grid fills in with each
+        // partial (memoized per fingerprint, so one build per partial, not per frame);
+        // normal navigation keeps the async, skeleton-first path (no first-paint stall).
+        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
+            return Some(self.grouped_albums());
+        }
         self.warmer
             .ensure_albums(fp, &self.host, self.library_arc(), self.app_handle.clone());
-        None
+        // Stale-while-revalidate: while the off-thread rebuild runs, show the LAST-built
+        // grouping (if any) rather than a skeleton, so a CHANGING library (a streaming
+        // scan that lands a new partial every tick) fills in progressively instead of
+        // flashing a skeleton on every partial - a completed build would otherwise be
+        // discarded the instant the next partial moves the fingerprint. Only a cold first
+        // load (no grouping built yet) paints the skeleton.
+        self.albums_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// The artist grouping if READY, else `None` after scheduling the off-thread build
@@ -1683,9 +1700,19 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_artists());
         }
+        // Build synchronously while a scan is live so the Artists grid fills in with each
+        // partial (see `grouped_albums_ready`); normal navigation keeps the async path.
+        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
+            return Some(self.grouped_artists());
+        }
         self.warmer
             .ensure_artists(fp, self.library_arc(), self.app_handle.clone());
-        None
+        // Stale-while-revalidate (see `grouped_albums_ready`): show the last-built grouping
+        // while the rebuild runs, so a streaming scan fills the Artists page progressively.
+        self.artists_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// The resolved playlist if READY, else `None` after scheduling the off-thread
@@ -1768,13 +1795,31 @@ impl State {
         for r in self.warmer.drain() {
             match r {
                 warm::WarmResult::Albums { fp, albums } => {
-                    if fp == self.library_fingerprint() {
+                    // Accept this build if it is the CURRENT library, OR the cached grouping
+                    // is already stale (not the current library). During a STREAMING scan
+                    // the fingerprint moves every partial, so an exact match rarely lands in
+                    // time; taking the latest completed build (while `grouped_albums_ready`
+                    // shows the last one) fills the grid in progressively instead of
+                    // discarding every intermediate build and only updating at the end.
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .albums_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
                         let rc: std::rc::Rc<[views::albums::Album]> = albums.into();
                         *self.albums_cache.borrow_mut() = Some((fp, rc));
                     }
                 }
                 warm::WarmResult::Artists { fp, artists } => {
-                    if fp == self.library_fingerprint() {
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .artists_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
                         let rc: std::rc::Rc<[views::artists::Artist]> = artists.into();
                         *self.artists_cache.borrow_mut() = Some((fp, rc));
                     }
@@ -2138,7 +2183,20 @@ impl State {
     /// it a cache hit while scrolling or re-rendering at a fixed query/filter. `q`
     /// must already be lowercased, matching the caller's `album_search`.
     pub(crate) fn visible_albums(&self, q: &str) -> std::rc::Rc<[usize]> {
-        let fp = self.library_fingerprint();
+        // Filter the grouping the page is ACTUALLY showing (via `grouped_albums_ready`,
+        // which is the last-built one - possibly a partial during a streaming scan), keyed
+        // by THAT grouping's fingerprint, so the visible indices always match the displayed
+        // grouping and a scan never forces a synchronous O(library) regroup per frame. An
+        // unwired warmer builds the current grouping synchronously, so this is unchanged
+        // for tests/headless.
+        let Some(grouped) = self.grouped_albums_ready() else {
+            return std::rc::Rc::from([]);
+        };
+        let fp = self
+            .albums_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(cfp, _)| *cfp);
         if let Some((cfp, cq, cfilter, vis)) = self.visible_albums_cache.borrow().as_ref()
             && *cfp == fp
             && cq == q
@@ -2146,7 +2204,6 @@ impl State {
         {
             return vis.clone();
         }
-        let grouped = self.grouped_albums();
         let genre_filter = &self.album_genre_filter;
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
@@ -2192,14 +2249,23 @@ impl State {
     /// Mirrors [`visible_albums`](Self::visible_albums): the search otherwise allocated
     /// a lowercased `String` per artist every frame over the whole grouping.
     pub(crate) fn visible_artists(&self, q: &str) -> std::rc::Rc<[usize]> {
-        let fp = self.library_fingerprint();
+        // Filter the grouping the page is actually showing (the last-built one), keyed by
+        // its fingerprint, so a streaming scan never forces a synchronous regroup and the
+        // indices match the displayed grouping (see `visible_albums`).
+        let Some(grouped) = self.grouped_artists_ready() else {
+            return std::rc::Rc::from([]);
+        };
+        let fp = self
+            .artists_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(cfp, _)| *cfp);
         if let Some((cfp, cq, vis)) = self.visible_artists_cache.borrow().as_ref()
             && *cfp == fp
             && cq == q
         {
             return vis.clone();
         }
-        let grouped = self.grouped_artists();
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
             .enumerate()

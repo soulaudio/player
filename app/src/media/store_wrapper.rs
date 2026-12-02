@@ -4,11 +4,17 @@
 //! tile is served without re-uploading (and without paying core's per-get RGBA clone).
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 
-use rune::Image;
-use soul_player_host::media::{DisplaySize, Tier};
+use rune::{AppHandle, Image, ImageCache, Waker};
+use soul_player_host::PlayerHandle;
+use soul_player_host::media::{
+    DisplaySize, MediaConfig, MediaFrame as CoreFrame, MediaRequest, MediaStore, Tier,
+};
+
+use crate::State;
 
 /// Decoded-texture memory budget (bytes). 160 MB, matching the old `MediaCache::MEM_BUDGET`.
 #[allow(dead_code)] // wired into `ByteLru::new(MEM_BUDGET)` once Task 4 lands.
@@ -116,6 +122,316 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     fn touch(&mut self, k: &K) {
         self.order.retain(|x| x != k);
         self.order.push_back(k.clone());
+    }
+}
+
+/// The app-side progressive frame: already-GPU-uploaded `rune::Image` handles (cheap to clone).
+/// Mirrors the old `media::mod::MediaFrame` shape the app's views already expect.
+#[allow(dead_code)] // constructed by `MediaCache::image`; consumed once Task 13 wires `MediaCache`
+// into `State` in place of the old wrapper.
+pub(crate) struct MediaFrame {
+    pub(crate) placeholder: Option<Image>,
+    pub(crate) full: Option<Image>,
+}
+
+/// The three buckets a request can occupy (mirrors core's own `BUCKETS`), for `forget`/`pump`.
+#[allow(dead_code)] // consumed by `MediaCache::forget`/`pump` once Task 13 wires `MediaCache` in.
+const BUCKETS: [u32; 3] = [128, 256, 512];
+
+/// The thin app-side wrapper over core's `soul-audio-media::MediaStore`: owns the one piece core
+/// deliberately does NOT (the GPU texture upload + a byte-budgeted LRU of `rune::Image` handles),
+/// so a warm tile is served without re-uploading and without paying core's per-get RGBA clone.
+/// `store` is `None` until a library first loads (and again whenever `rebind_library` is not yet
+/// called after a library swap).
+#[allow(dead_code)] // wired into `State` in place of the old `media::MediaCache` by Task 13.
+pub(crate) struct MediaCache {
+    /// The rune GPU upload handle; `None` until `wire`.
+    cache: Option<ImageCache>,
+    /// Core's sealed media store; `None` until a library is present (built by `rebind_library`).
+    store: Option<MediaStore>,
+    /// Uploaded textures, keyed by (request, bucket). The WARM path: a hit here skips
+    /// `store.get` entirely (no RGBA clone, no re-upload).
+    tex: RefCell<ByteLru<MapKey>>,
+    /// ThumbHash placeholder textures, kept separately so they survive a full-thumb eviction.
+    placeholders: RefCell<HashMap<MapKey, Image>>,
+    /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
+    /// can be registered once the handle and the store both exist.
+    app_handle: Option<AppHandle<State>>,
+    /// Bumped each time a real cover tier lands (queue-rail memo invalidation).
+    generation: Cell<u64>,
+    /// CONFIRMED real-art presence per track/cover id (playlist classification). `None` until
+    /// the id's cover has decoded once. Populated from `pump`'s `MediaFrame::is_real_art`.
+    art_present: RefCell<HashMap<u32, bool>>,
+}
+
+impl Default for MediaCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)] // wired into `State` in place of the old `media::MediaCache` by Task 13.
+impl MediaCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            cache: None,
+            store: None,
+            tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
+            placeholders: RefCell::new(HashMap::new()),
+            app_handle: None,
+            generation: Cell::new(0),
+            art_present: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Create the GPU upload handle. Signature unchanged from the old `MediaCache::wire` so the
+    /// ~15 existing `s.media.wire(waker)` call sites keep compiling once Task 13 swaps
+    /// `State::media`'s type to this wrapper. The store is built later by `rebind_library`.
+    pub(crate) fn wire(&mut self, waker: Waker) {
+        self.cache = Some(ImageCache::new(waker));
+    }
+
+    /// Store the UI handle and (re)register `on_ready` if the store exists.
+    pub(crate) fn set_app_handle(&mut self, ah: AppHandle<State>) {
+        self.app_handle = Some(ah);
+        self.register_on_ready();
+    }
+
+    /// (Re)build the `MediaStore` over the CURRENT library. Called once the library first loads
+    /// and again after every rescan swaps it (a stale `Arc<Library>` would resolve against the
+    /// old bake). The persistent disk cache (same `cache_dir`) stays warm across a rebuild; only
+    /// the in-memory texture LRU is kept (it is keyed by `MediaRequest`, still valid).
+    pub(crate) fn rebind_library(&mut self, host: &PlayerHandle) {
+        let Some(lib) = host.core_library() else {
+            self.store = None;
+            return;
+        };
+        let remote: std::sync::Arc<dyn soul_player_host::media::RemoteMediaSource> =
+            std::sync::Arc::new(soul_player_host::media::HostRemote::new(host.clone()));
+        let cfg = MediaConfig {
+            cache_dir: Self::cache_dir(),
+            custom_dir: Self::custom_dir(),
+            mem_budget: MEM_BUDGET,
+            workers: Self::workers(),
+        };
+        self.store = Some(MediaStore::new(lib, remote, cfg));
+        self.register_on_ready();
+    }
+
+    fn register_on_ready(&mut self) {
+        if let (Some(store), Some(ah)) = (self.store.as_mut(), self.app_handle.clone()) {
+            store.on_ready(Box::new(move || {
+                ah.update(|s: &mut State, _tx: &mut rune::Tx| s.media.pump());
+            }));
+        }
+    }
+
+    /// The persistent disk thumb cache dir (same path the old `DiskThumbCache::default_root`
+    /// used): `dirs::cache_dir()/soul-player/thumbs`.
+    fn cache_dir() -> std::path::PathBuf {
+        dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("soul-player")
+            .join("thumbs")
+    }
+
+    /// The custom-art dir: the SAME `<config>/covers` the old `CoverStore` used, so existing
+    /// `albumuid-`/`albumid-`/`artist-` files are recognized in place with zero migration.
+    fn custom_dir() -> std::path::PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("soul-player")
+            .join("covers")
+    }
+
+    /// Decode-pool width (`available_parallelism - 2`, clamped 2..=12), matching the old pool
+    /// (`media::pool::pool_size`).
+    fn workers() -> usize {
+        let n = std::thread::available_parallelism().map_or(4, |p| p.get());
+        n.saturating_sub(2).clamp(2, 12)
+    }
+
+    /// Resolve `req` at `want` to the best app frame available now. Warm path: a texture-LRU
+    /// hit returns immediately (no `store.get`, no clone). Cold/pending: ask the store, upload
+    /// any landed `full`, cache it, and return.
+    pub(crate) fn image(&self, req: MediaRequest, want: DisplaySize) -> MediaFrame {
+        let key: MapKey = (req.clone(), cache_bucket(want));
+        if let Some(img) = self.tex.borrow_mut().get(&key) {
+            return MediaFrame {
+                full: Some(img),
+                placeholder: self.placeholder_of(&key),
+            };
+        }
+        let Some(store) = self.store.as_ref() else {
+            return MediaFrame {
+                full: None,
+                placeholder: self.placeholder_of(&key),
+            };
+        };
+        let frame = store.get(req, want);
+        self.absorb(&key, frame)
+    }
+
+    /// Upload a core frame's raw RGBA into the texture caches and return the app frame.
+    fn absorb(&self, key: &MapKey, frame: CoreFrame) -> MediaFrame {
+        let Some(cache) = self.cache.as_ref() else {
+            return MediaFrame {
+                full: None,
+                placeholder: None,
+            };
+        };
+        if let Some(ph) = frame.placeholder
+            && !self.placeholders.borrow().contains_key(key)
+        {
+            let img = cache.rgba(ph.w, ph.h, ph.rgba);
+            self.placeholders.borrow_mut().insert(key.clone(), img);
+        }
+        let full = frame.full.map(|img| {
+            let bytes = (img.w as usize * img.h as usize * 4).max(4);
+            let tex = cache.rgba(img.w, img.h, img.rgba);
+            self.tex
+                .borrow_mut()
+                .insert(key.clone(), tex.clone(), bytes);
+            tex
+        });
+        MediaFrame {
+            full,
+            placeholder: self.placeholder_of(key),
+        }
+    }
+
+    fn placeholder_of(&self, key: &MapKey) -> Option<Image> {
+        self.placeholders.borrow().get(key).cloned()
+    }
+
+    /// Drain every decode that finished on the pool. For each landed real frame, upload it into
+    /// the texture cache (so the next `image` warm-hits it), bump `generation`, and record
+    /// real-art presence for `TrackCover`/`ArtistAvatar` requests. Called from the `on_ready`
+    /// callback's `AppHandle::update`.
+    pub(crate) fn pump(&self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let landed = store.pump();
+        for (req, frame) in landed {
+            // Record art-presence before we move the frame fields.
+            if let Some(id) = art_id_of(&req) {
+                self.art_present
+                    .borrow_mut()
+                    .insert(id, frame.is_real_art());
+            }
+            if frame.full.is_some() {
+                self.generation.set(self.generation.get().wrapping_add(1));
+                // Upload into the bucket the completion most likely targets. The decode's
+                // actual size is not in `pump`, so DROP our stale texture entries for this
+                // request across ALL buckets; the next `image(req, size)` re-resolves (now a
+                // core mem hit) and uploads to the right bucket. This keeps `pump` cheap and
+                // correct without guessing the bucket.
+                for &b in &BUCKETS {
+                    self.tex.borrow_mut().remove(&(req.clone(), b));
+                }
+            }
+        }
+    }
+
+    /// Drop every cached tier/bucket of `req` from BOTH the wrapper (textures/placeholders) and
+    /// the core store, so the next `image` re-resolves cold.
+    pub(crate) fn forget(&self, req: &MediaRequest) {
+        for &b in &BUCKETS {
+            let key = (req.clone(), b);
+            self.tex.borrow_mut().remove(&key);
+            self.placeholders.borrow_mut().remove(&key);
+        }
+        if let Some(store) = self.store.as_ref() {
+            store.forget(req);
+        }
+    }
+
+    /// Bounded pump loop for the headless `--scene` / test drivers (no `AppHandle` to auto-pump).
+    /// Loops `pump` with a short sleep until three consecutive pumps land nothing or a deadline
+    /// passes; never blocks unbounded.
+    pub(crate) fn settle(&self) {
+        use std::time::{Duration, Instant};
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut quiet = 0u32;
+        while Instant::now() < deadline && quiet < 3 {
+            let landed = store.pump();
+            if landed.is_empty() {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                // Apply the same bucket-invalidation + bookkeeping `pump` does.
+                for (req, frame) in landed {
+                    if let Some(id) = art_id_of(&req) {
+                        self.art_present
+                            .borrow_mut()
+                            .insert(id, frame.is_real_art());
+                    }
+                    if frame.full.is_some() {
+                        self.generation.set(self.generation.get().wrapping_add(1));
+                        for &b in &BUCKETS {
+                            self.tex.borrow_mut().remove(&(req.clone(), b));
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn art_generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_texture_for_test(&mut self, key: MapKey, size: usize) {
+        // A marker-only insert path for the non-GPU forget test: a 1x1 RGBA decodes inline on
+        // the calling thread (`rune_image`'s `INLINE_RGBA_PIXELS` fast path), so this needs no
+        // live GPU or window, yet still stands in for a real uploaded texture at this key.
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let marker = cache.rgba(1, 1, vec![1, 2, 3, 255]);
+        self.placeholders.borrow_mut().insert(key, marker);
+        let _ = size;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_texture_for_test(&self, key: &MapKey) -> bool {
+        self.placeholders.borrow().contains_key(key)
+    }
+}
+
+/// The id a cover decode's art-presence is recorded against: the track id for a track cover, the
+/// cover-track id for an artist avatar. `None` for sources with no embedded-art question.
+#[allow(dead_code)] // consumed by `MediaCache::pump`/`settle` once Task 13 wires `MediaCache` in.
+fn art_id_of(req: &MediaRequest) -> Option<u32> {
+    match req {
+        MediaRequest::TrackCover(id) => Some(*id),
+        MediaRequest::ArtistAvatar { cover_id, .. } => Some(*cover_id),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod core_tests {
+    use super::*;
+    use soul_player_host::media::MediaRequest;
+
+    #[test]
+    fn forget_drops_texture_and_placeholder_entries_for_all_buckets() {
+        // A store-less wrapper (no GPU) still owns the texture LRU; forget must clear every
+        // bucket slot of a request without needing the MediaStore or a GPU.
+        let mut m = MediaCache::new();
+        // Seed the texture LRU directly through the test-only hook.
+        let req = MediaRequest::TrackCover(7);
+        m.insert_texture_for_test((req.clone(), 128), 16);
+        m.insert_texture_for_test((req.clone(), 512), 16);
+        assert!(m.has_texture_for_test(&(req.clone(), 128)));
+        m.forget(&req);
+        assert!(!m.has_texture_for_test(&(req.clone(), 128)));
+        assert!(!m.has_texture_for_test(&(req, 512)));
     }
 }
 

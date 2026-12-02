@@ -418,12 +418,52 @@ pub fn record_play_history(
     if now.map(|(id, _)| id) != last.map(|(id, _)| id)
         && let Some(prev) = *last
     {
-        log.push(prev);
-        if log.len() > cap {
-            log.remove(0);
-        }
+        push_capped(log, prev, cap);
     }
     *last = now;
+}
+
+/// Append `entry` to the play log, dropping the oldest past `cap`.
+fn push_capped(log: &mut Vec<(u32, u32)>, entry: (u32, u32), cap: usize) {
+    log.push(entry);
+    if log.len() > cap {
+        log.remove(0);
+    }
+}
+
+/// Record a "click ahead in the queue" (`PlayUpcoming`) into the play log: the track that was
+/// playing PLUS every track SKIPPED past (the upcoming rows before the newly-current one), in queue
+/// order, so the Now Playing "Recently played" band includes the skipped songs. `before`/`after` are
+/// the `(id, pos)` current track before/after the command and `before_up` the pre-command upcoming
+/// list (manual queue then context). Sets `last` to the new current so the per-tick
+/// [`record_play_history`] does not re-record the old one. A no-op if the current did not advance.
+pub fn record_skipped_history(
+    log: &mut Vec<(u32, u32)>,
+    last: &mut Option<(u32, u32)>,
+    before: Option<(u32, u32)>,
+    before_up: &[u32],
+    after: Option<(u32, u32)>,
+    cap: usize,
+) {
+    if after.map(|(id, _)| id) == before.map(|(id, _)| id) {
+        return;
+    }
+    // The track that was playing.
+    if let Some(prev) = before {
+        push_capped(log, prev, cap);
+    }
+    // The tracks skipped past: everything in the old upcoming list before the new current. Their
+    // natural position is approximated contiguously from the old position, which is exact for a
+    // non-shuffled context (enough for a `Goto` rewind) and best-effort otherwise, as `Goto` already
+    // is for shuffle/manual rows.
+    if let (Some((_, before_pos)), Some((after_id, _))) = (before, after)
+        && let Some(idx) = before_up.iter().position(|&x| x == after_id)
+    {
+        for (j, &skipped) in before_up[..idx].iter().enumerate() {
+            push_capped(log, (skipped, before_pos + 1 + j as u32), cap);
+        }
+    }
+    *last = after;
 }
 
 /// The "Recently played" band's view of the play `log`: newest first, capped to
@@ -943,6 +983,46 @@ mod tests {
         }
         // Current is 9; the log kept only the newest 4 of the left-behind tracks.
         assert_eq!(log, vec![(5, 5), (6, 6), (7, 7), (8, 8)]);
+    }
+
+    #[test]
+    fn clicking_ahead_logs_the_old_current_plus_the_skipped_rows() {
+        // Track 10 @pos0 is current; upcoming is 11,12,13 (@pos1,2,3). Click the 3rd (13),
+        // skipping 11 and 12.
+        let mut log = Vec::new();
+        let mut last = Some((10u32, 0u32));
+        record_skipped_history(
+            &mut log,
+            &mut last,
+            Some((10, 0)),
+            &[11, 12, 13],
+            Some((13, 3)),
+            64,
+        );
+        // The old current then the skipped rows in queue order (13 is the new current, not logged).
+        assert_eq!(log, vec![(10, 0), (11, 1), (12, 2)]);
+        assert_eq!(last, Some((13, 3)), "last advances to the new current");
+        assert_eq!(project_history(&log), vec![(12, 2), (11, 1), (10, 0)]);
+    }
+
+    #[test]
+    fn clicking_the_immediate_next_logs_only_the_old_current() {
+        let mut log = Vec::new();
+        let mut last = Some((10u32, 0u32));
+        record_skipped_history(
+            &mut log,
+            &mut last,
+            Some((10, 0)),
+            &[11, 12],
+            Some((11, 1)),
+            64,
+        );
+        assert_eq!(
+            log,
+            vec![(10, 0)],
+            "nothing skipped, just the track that was playing"
+        );
+        assert_eq!(last, Some((11, 1)));
     }
 
     #[test]

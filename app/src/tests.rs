@@ -10478,6 +10478,86 @@ fn a_completing_scan_clears_the_scanning_markers() {
     assert!(s.scan_progress.is_none(), "and retires the global widget");
 }
 
+/// A scan that FAILS (never producing a `WatchUpdate`) must also clear every per-source
+/// Scanning marker and the title-bar widget, and reconcile `s.sources` back to the host's
+/// truth, so an optimistic row for an add that never took is dropped and no row spins
+/// forever. The success path is `a_completing_scan_clears_the_scanning_markers`; this is
+/// the error mirror through `log_scan_error`.
+#[test]
+fn a_failed_scan_clears_scanning_markers_and_drops_the_optimistic_row() {
+    let _g = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    assert!(s.sources.is_empty(), "no sources before the add");
+    // Optimistically add a source: a provisional row appears, marked scanning, and a
+    // first progress tick lands before the scan ultimately fails.
+    let root = PathBuf::from("D:\\Doomed Add");
+    crate::add_local_source_optimistic(&mut s, &root);
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Discovering,
+        done: 0,
+        total: 1,
+    });
+    assert_eq!(
+        s.sources.len(),
+        1,
+        "the provisional row shows while scanning"
+    );
+    assert!(
+        s.scanning_sources.contains(&root),
+        "and the added root is marked scanning"
+    );
+
+    // The background scan errors out.
+    crate::log_scan_error(&mut s, anyhow::anyhow!("scan boom"));
+
+    assert!(
+        s.scanning_sources.is_empty(),
+        "a failed scan stops every Scanning line so no row spins forever"
+    );
+    assert!(
+        s.scan_progress.is_none(),
+        "and retires the title-bar activity widget"
+    );
+    assert!(
+        s.sources.is_empty(),
+        "the optimistic row for an add that never took is reconciled away (the host has no such source)"
+    );
+}
+
+/// The title-bar activity pulse must keep breathing while a local source is mid-scan even
+/// before any `ScanProgress` has landed (the window right after an optimistic add, when
+/// `scan_progress` is still `None`): the `scanning_sources` gate in `spectrum_poll` keeps
+/// the frame clock ticking and advances `scan_anim`. Without it the pulse would freeze
+/// until the first progress tick.
+#[test]
+fn a_scanning_source_keeps_the_activity_pulse_alive() {
+    let mut s = State::new(PlayerHandle::offline());
+    // Mid-scan, but no progress yet and nothing playing or loading remotely.
+    s.scanning_sources = vec![PathBuf::from("D:\\Music")];
+    assert!(
+        s.scan_progress.is_none(),
+        "no determinate progress has landed yet"
+    );
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.poll = Some(spectrum_poll);
+    // The poll only touches `scan_anim` inside its `scanning` branch, so a changed value
+    // at frame time `2.5` proves the `scanning_sources` gate fired.
+    rt.frame(2.5);
+    assert!(
+        (rt.state.scan_anim - 2.5).abs() < 1e-3,
+        "a scanning source advances the activity pulse (scan_anim) even before progress lands, got {}",
+        rt.state.scan_anim
+    );
+}
+
 /// Unix seconds right now, for building a fresh [`RemoteHealth`] probe
 /// timestamp directly in a test, with no real server needed (the Inc-2
 /// program spec: `SourceStatus`/`RemoteHealth` values are built by hand).

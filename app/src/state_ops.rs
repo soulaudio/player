@@ -1343,6 +1343,20 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 /// no-op (no host round-trip) in the default-axis, no-loudness-sort case, the common
 /// one, so an ordinary rescan stays cheap. Precondition: `s.library` is in default
 /// order on entry (as every one of those refreshes leaves it).
+///
+/// Also the ONE place `media_v2.rebind_library` is called (Task 8): every path that
+/// swaps `host`'s underlying `Arc<Library>` lands here EXACTLY once before returning to
+/// the view (`apply_watch`'s callers above; the 8 remote connect/disconnect/toggle/
+/// reconnect paths in `main.rs`, none of which broadcast a `WatchUpdate`; a ghost relink
+/// (`relink_ghost`) DOES broadcast one, so it also funnels through `apply_watch` here).
+/// `PlayerHandle::open_folder` is the one swap site this does NOT cover, it is
+/// unreachable from the running app (test-only; production always goes through
+/// `set_sources`/`rescan_sources`/the remote ops). Rebinding here, unconditionally
+/// (not inside either `if`), re-fetches `host.core_library()`'s fresh `Arc` and clears
+/// the wrapper's own id-keyed caches, so a cover never resolves against a stale bake
+/// after a rescan renumbered ids. Order matters: `s.library`/`s.sources` are already
+/// refreshed by every caller before this runs, so `host.core_library()` always reflects
+/// the swap that just happened.
 pub(crate) fn reapply_sort(s: &mut State) {
     if s.sort_axis != BrowseAxis::ArtistAlbumTrack {
         s.library = s.host.views_by(s.sort_axis);
@@ -1350,6 +1364,7 @@ pub(crate) fn reapply_sort(s: &mut State) {
     if let Some(key) = s.loudness_sort {
         sort_by_loudness(&mut s.library, key);
     }
+    s.media_v2.rebind_library(&s.host);
 }
 
 /// Set the output volume (0..1): clamp, update `State::volume` optimistically so

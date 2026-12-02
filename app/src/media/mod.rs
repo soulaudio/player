@@ -12,6 +12,23 @@ pub(crate) mod pool;
 pub(crate) mod store_wrapper;
 
 pub(crate) use key::{DisplaySize, MediaKey, Tier};
+// The new core-backed wrapper (Tasks 3-7), re-exported under `V2`-suffixed names so they
+// don't collide with the old `MediaCache`/`MediaFrame` defined in THIS module below (both
+// live on `State` at once during the Task 8-13 migration: `media` is the old cache every
+// not-yet-rewired view still calls, `media_v2` is this wrapper, wired/rebound alongside it
+// by Task 8). `CoreDisplaySize` is core's own `DisplaySize`, aliased to dodge the clash with
+// this module's own `DisplaySize` (from `key`); once `key.rs` is deleted (Task 13) it can take
+// over the plain `DisplaySize` name.
+pub(crate) use store_wrapper::MediaCache as MediaCacheV2;
+// `CoreDisplaySize` is used starting this task (the scan prefetch, `main.rs`); `MediaFrameV2`/
+// `AlbumKey`/`MediaEntity`/`MediaRequest` are re-exported now so they are reachable, but stay
+// unused until Tasks 9-11 construct requests / hold frames with them at each rewired call site.
+pub(crate) use soul_player_host::media::DisplaySize as CoreDisplaySize;
+#[allow(unused_imports)] // consumed by Tasks 9-11's rewired call sites.
+pub(crate) use soul_player_host::media::{AlbumKey, MediaEntity, MediaRequest};
+#[allow(unused_imports)]
+// consumed once a view holds a `media_v2.image(..)` result (Tasks 9-11).
+pub(crate) use store_wrapper::MediaFrame as MediaFrameV2;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;

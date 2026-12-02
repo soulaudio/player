@@ -4529,6 +4529,59 @@ fn e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them() {
     );
 }
 
+/// The Albums page retrieves FRESH data after a scan: a rescan that adds an album is
+/// reflected in the memoized grouping (`visible_albums` / `grouped_albums`), not served
+/// stale from the fingerprint-keyed `visible_albums_cache`. This is the UI-projection
+/// guarantee layered on `e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them`
+/// (which covers the flat `s.library`): it exercises the whole-`Library` swap into a fresh
+/// `Repository<MultiCatalog>` plus the memo invalidation, so opening Albums right after a
+/// scan shows exactly what was just indexed. `apply_watch` does not clear the memo, so a
+/// stale page would mean the library fingerprint failed to change across the swap.
+#[test]
+fn the_albums_page_reflects_a_scan_that_adds_an_album() {
+    let root = e2e_lib_dir("albums-refresh");
+    test_fixtures::put(
+        &root,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s, up);
+    // Prime the memo: the Albums page shows exactly the one scanned album.
+    assert_eq!(
+        s.visible_albums("").len(),
+        1,
+        "one album after the first scan"
+    );
+    assert_eq!(s.grouped_albums().len(), 1);
+
+    // A second album lands on disk; rescan.
+    test_fixtures::put(
+        &root,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let up = s.host.rescan_sources().expect("rescan with the new album");
+    apply_watch(&mut s, up);
+
+    // The fingerprint-keyed memo must refresh: the Albums page now shows BOTH albums,
+    // not the single one cached from the first scan.
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "the Albums page reflects the newly scanned album (memo refreshed, not stale)"
+    );
+    let names: Vec<String> = s.grouped_albums().iter().map(|a| a.name.clone()).collect();
+    assert!(
+        names.iter().any(|n| n == "Aa") && names.iter().any(|n| n == "Bb"),
+        "both album names present after the rescan: {names:?}"
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]

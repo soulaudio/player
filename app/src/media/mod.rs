@@ -213,11 +213,6 @@ impl MediaCache {
     /// A memoized cover-painting view folds this into its row version so a cover that decodes after
     /// a row was built still streams in (the row rebuilds once on the bump). Stable while nothing
     /// decodes, so a steady playback tick over an unchanged queue does no row rebuilding.
-    // `#[allow(dead_code)]`: Task 10 rewired `queue.rs`'s `queue_section` onto
-    // `media_v2.art_generation()`, leaving no production caller for this old-cache method (only
-    // this module's own tests call it now). Temporary until Task 13 deletes `MediaCache` (this
-    // old cache) outright, same rationale as `MediaKey::Artist` above.
-    #[allow(dead_code)]
     pub(crate) fn art_generation(&self) -> u64 {
         self.generation.get()
     }
@@ -248,13 +243,6 @@ impl MediaCache {
     /// map, no file or tag I/O). The worker records it during the cover decode (`produce` already
     /// reads `host.art(id)`), so the answer becomes available a frame or two after a cover is first
     /// requested.
-    // `#[allow(dead_code)]`: Task 10 rewired `player.rs`'s art-present read onto
-    // `media_v2.art_present_cached`, and `playlists.rs`'s `playlist_cover` onto
-    // `media_v2.art_confirmed` (the only other production caller of this method), leaving no
-    // production caller for this old-cache method (only this module's own tests call it now).
-    // Temporary until Task 13 deletes `MediaCache` (this old cache) outright, same rationale as
-    // `MediaKey::Artist` above.
-    #[allow(dead_code)]
     pub(crate) fn art_present_cached(&self, id: u32) -> Option<bool> {
         lock_art(&self.art_present).get(&id).copied()
     }
@@ -267,11 +255,6 @@ impl MediaCache {
     /// shows the placeholder for a frame or two, then refines to its real Single / Mosaic once the
     /// covers confirm art. A wrong cover is NEVER shown on the strength of a guess, and the UI
     /// thread never blocks on a tag read.
-    // `#[allow(dead_code)]`: Task 10 rewired `playlists.rs`'s `playlist_cover` onto
-    // `media_v2.art_confirmed`, leaving no production caller for this old-cache method (only
-    // this module's own tests and `playlists.rs`'s tests call it now). Temporary until Task 13
-    // deletes `MediaCache` (this old cache) outright, same rationale as `MediaKey::Artist` above.
-    #[allow(dead_code)]
     pub(crate) fn art_confirmed(
         &self,
         host: &PlayerHandle,

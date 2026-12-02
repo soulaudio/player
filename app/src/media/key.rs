@@ -9,13 +9,6 @@ pub(crate) enum MediaKey {
     /// `seed` (album, then artist), else nothing. The `seed` folds the old `has_art`-probe branch
     /// into the module: a view requests this ONE key and gets the best tier instantly, with the
     /// embedded-vs-generated decision (and its blocking `host.art` read) resolved on the worker.
-    // `#[allow(dead_code)]`: Task 10 rewired `playlists.rs`'s `playlist_cover` (the last
-    // production constructor, via the old `MediaCache::art_confirmed`) onto
-    // `media_v2.art_confirmed`'s `MediaRequest::TrackCover`, leaving no production constructor
-    // for this variant (only `MediaCache::art_confirmed`/`image` and this module's/
-    // `playlists.rs`'s tests still build it). Temporary until Task 13 deletes this enum
-    // outright, same as `Artist`/`Generated` above.
-    #[allow(dead_code)]
     TrackEmbedded {
         id: u32,
         seed: Option<u64>,

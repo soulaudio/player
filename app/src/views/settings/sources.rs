@@ -100,6 +100,9 @@ pub(crate) fn add_source_menu(s: &State, p: &Palette) -> El {
                 },
                 |s: &mut State, result, _tx| {
                     if let Ok(Some(path)) = result {
+                        // Show the new source in the card RIGHT AWAY (a count-0 row with a
+                        // "Scanning…" line), not only once its scan returns the WatchUpdate.
+                        crate::add_local_source_optimistic(s, &path);
                         scan_in_background(
                             s,
                             move |h| h.add_folder(&path),
@@ -370,6 +373,8 @@ pub(crate) fn rescan_button(p: &Palette) -> El {
                 .filter(|x| matches!(x.kind, SourceKind::Local { .. }))
                 .map(|x| x.path.clone())
                 .collect();
+            // Each rescanned root shows its own "Scanning…" line while the reconcile runs.
+            crate::mark_sources_scanning(s, roots.clone());
             // Off the UI thread: a reconcile of a big library must not freeze the
             // window, and running it in the background lets the title-bar activity
             // widget animate while it scans.
@@ -582,6 +587,45 @@ pub(crate) fn remote_loading_line(index: usize, anim: f32, label: String, p: &Pa
         )
 }
 
+/// Whether this LOCAL source root is currently mid-scan (in `State::scanning_sources`),
+/// so [`live_source_row`] shows its own "Scanning…" line. Always false for a remote
+/// (remotes use [`remote_row_is_loading`]'s "Connecting…/Syncing…" instead).
+pub(crate) fn local_source_is_scanning(s: &State, status: &SourceStatus) -> bool {
+    matches!(&status.kind, SourceKind::Local { path } if s.scanning_sources.iter().any(|q| q == path))
+}
+
+/// A LOCAL source's "Scanning…" line, the local mirror of [`remote_loading_line`]: a
+/// pulsing activity glyph plus the label, showing `done/total` when the caller passes a
+/// determinate `count` and a plain "Scanning…" otherwise. The caller only supplies a
+/// count when this is the sole source scanning (the host aggregates one figure across
+/// all scanning roots, so it is only truthful for a single in-flight root); concurrent
+/// rescans stay indeterminate. `count` is `(done, total)` or `None`.
+pub(crate) fn source_scanning_line(
+    index: usize,
+    anim: f32,
+    count: Option<(usize, usize)>,
+    p: &Palette,
+) -> El {
+    let icon_op = 0.5 + 0.5 * (0.5 + 0.5 * (anim * 4.2).sin());
+    let label = match count {
+        Some((done, total)) if total > 0 => {
+            t!("settings.scanningCount", done => done, total => total).to_string()
+        }
+        _ => t!("settings.scanningRow").to_string(),
+    };
+    row()
+        .key(format!("source-scanning-{index}"))
+        .gap(space::XS)
+        .center_y()
+        .child(icon(&icons::ACTIVITY, 12.0).color(p.accent.alpha(icon_op)))
+        .child(
+            text(label)
+                .key(format!("source-scanning-label-{index}"))
+                .font(type_::LABEL)
+                .color(p.text_secondary),
+        )
+}
+
 /// One row to render in the Sources card: a live source from `s.sources`
 /// (local, or a currently-connected remote), [`SourceRow::Live`], or a
 /// persisted remote URL with no live entry, [`SourceRow::Offline`] (Inc 6).
@@ -714,6 +758,12 @@ pub(crate) fn live_source_row(s: &State, p: &Palette, status: &SourceStatus, ind
             let toggle_for = path.clone();
             source_enable_toggle(index, enabled, p, move |st: &mut State| {
                 let toggle_for = toggle_for.clone();
+                // Re-enabling a root rescans it to re-contribute its tracks; show its
+                // "Scanning…" line while that runs. (Disabling is cheap, but the marker
+                // is cleared by the same completing apply_watch either way.)
+                if !enabled {
+                    crate::mark_sources_scanning(st, [toggle_for.clone()]);
+                }
                 scan_in_background(
                     st,
                     move |h| h.set_folder_enabled(&toggle_for, !enabled),
@@ -754,6 +804,20 @@ pub(crate) fn live_source_row(s: &State, p: &Palette, status: &SourceStatus, ind
                 .color(p.text_secondary)
                 .truncate(),
         );
+    // A LOCAL root mid-scan (fresh add, rescan, or re-enable) shows its own "Scanning…"
+    // line with the running count, so each source surfaces its OWN progress, not just the
+    // one global title-bar widget. A remote uses its "Connecting…/Syncing…" line below.
+    if local_source_is_scanning(s, status) {
+        // The host aggregates ONE scan count across every scanning root (core scans
+        // roots sequentially, each resetting its own done/total), so the shared figure
+        // only truthfully describes THIS row when it is the sole source in flight. With
+        // more than one root scanning at once we drop to an indeterminate "Scanning…"
+        // rather than paint every row with whichever root the aggregate happens to be on.
+        let count = (s.scanning_sources.len() == 1)
+            .then(|| s.scan_progress.as_ref().map(|pr| (pr.done, pr.total)))
+            .flatten();
+        identity = identity.child(source_scanning_line(index, s.scan_anim, count, p));
+    }
     if let Some(health) = &status.remote {
         // Loading: a remote with nothing useful to show yet, never
         // probed (fresh off a connect) or a manual reconnect/resync in

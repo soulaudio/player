@@ -1757,6 +1757,20 @@ settings.syncingRow:
   zh: '正在同步…'
   cs: 'Synchronizace…'
   ja: '同期中…'
+settings.scanningRow:
+  en: 'Scanning…'
+  de: 'Scanne…'
+  es: 'Analizando…'
+  zh: '正在扫描…'
+  cs: 'Skenování…'
+  ja: 'スキャン中…'
+settings.scanningCount:
+  en: 'Scanning… %{done}/%{total}'
+  de: 'Scanne… %{done}/%{total}'
+  es: 'Analizando… %{done}/%{total}'
+  zh: '正在扫描… %{done}/%{total}'
+  cs: 'Skenování… %{done}/%{total}'
+  ja: 'スキャン中… %{done}/%{total}'
 settings.remoteUpdateAvailable:
   en: 'Update available'
   de: 'Update verfügbar'

@@ -24,6 +24,28 @@ pub(crate) fn scene_settings_music(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::MusicData;
 }
+/// Settings → Music with a LOCAL source mid-scan, so `--snap` + the a11y sweep cover the
+/// per-source "Scanning…" line and its running count (the fix for each source showing its
+/// own progress during scan/rescan, not just the global title-bar widget).
+pub(crate) fn scene_settings_music_scanning(s: &mut State) {
+    scene_settings_music(s);
+    let root = std::path::PathBuf::from("D:\\Music");
+    s.sources = vec![SourceStatus {
+        path: root.clone(),
+        enabled: true,
+        available: true,
+        track_count: 0,
+        kind: SourceKind::Local { path: root.clone() },
+        remote: None,
+        index_skew: None,
+    }];
+    s.scanning_sources = vec![root];
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 312,
+        total: 1024,
+    });
+}
 pub(crate) fn scene_settings_keyboard(s: &mut State) {
     s.route = Route::Settings;
     s.settings_tab = SettingsTab::Keyboard;

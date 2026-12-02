@@ -303,7 +303,7 @@ pub fn sidebar(
             // grow spacer so the player panel stays pinned at the bottom.
             el().key("queue").grow(1.0)
         } else {
-            queue_section(s, p, scale, false)
+            queue_section(s, p, scale, None)
         })
         .child(player_panel(s, p, cx, scale))
         .child(settings_footer(s, p, mode))

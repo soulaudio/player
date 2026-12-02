@@ -975,6 +975,25 @@ struct State {
     /// menu (a 17th source would panic the scan). Cleared when the source set changes
     /// (`apply_watch`), e.g. after removing one.
     source_limit_notice: bool,
+    /// The last local root whose scan state could NOT be persisted to disk (from the
+    /// host's [`Event::LibraryStateNotSaved`]): the root kept its last saved library,
+    /// but its newest scan was not written, so a restart would lose it. Drives a
+    /// bottom-right toast so the failure is visible, not just logged. Same one-shot
+    /// lifecycle as [`identity_rebuilt_notice`](Self::identity_rebuilt_notice): the event
+    /// lands just before the completing [`apply_watch`], which keeps it (via
+    /// [`save_failed_pending`](Self::save_failed_pending)) for that scan then clears it on
+    /// the next clean one. Global, not per-root: concurrent multi-root failures show the
+    /// last name (harmless, the log carries every root).
+    save_failed_notice: Option<PathBuf>,
+    /// Set alongside [`save_failed_notice`](Self::save_failed_notice) by the same event and
+    /// consumed by the next [`apply_watch`] so the notice survives the apply that follows
+    /// the event (events land before it), then clears on the next scan with no failure.
+    save_failed_pending: bool,
+    /// Keys (a source's `path`/url string) of unavailable-source toasts the user has
+    /// dismissed, so a known-offline source stays silenced. Pruned on each
+    /// [`apply_watch`] to only still-unavailable sources, so a source that recovers and
+    /// later fails again re-raises its toast rather than staying silenced forever.
+    source_toast_dismissed: std::collections::HashSet<String>,
     /// A "couldn't play that track" banner (from the host's [`Event::PlaybackFailed`]): the
     /// user asked to play something that failed to start, so playback produced silence. Set
     /// from the event, auto-cleared when a track actually plays (a Playing `Tick`), and
@@ -1464,6 +1483,9 @@ impl State {
             identity_reset_pending: false,
             skip_notice: None,
             source_limit_notice: false,
+            save_failed_notice: None,
+            save_failed_pending: false,
+            source_toast_dismissed: std::collections::HashSet::new(),
             playback_notice: None,
             remote_form_open: false,
             remote_url_buf: rune::TextEdit::new(""),
@@ -2432,6 +2454,12 @@ impl State {
             // a later task.
             Event::LibraryStateNotSaved { root, error } => {
                 tracing::error!(?root, %error, "library scan state was not saved");
+                // Surface it: the root kept its last saved library but its newest scan
+                // was not written, so a restart would silently lose it. A bottom-right
+                // toast (kept across the completing `apply_watch` via the pending flag)
+                // makes that visible instead of burying it in the log.
+                self.save_failed_notice = Some(root.clone());
+                self.save_failed_pending = true;
             }
             // A root's durable identity was lost, so a cold scan minted a fresh
             // `source_uid`: every stored ref under the old uid is stale. Stash the
@@ -2517,6 +2545,25 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     } else {
         s.identity_rebuilt_notice = None;
     }
+    // The save-failed notice follows the same one-shot lifecycle: its event lands just
+    // before this apply and sets `save_failed_pending`, which we honour once here then
+    // clear; a later scan with no failure retires the notice.
+    if s.save_failed_pending {
+        s.save_failed_pending = false;
+    } else {
+        s.save_failed_notice = None;
+    }
+    // Prune the unavailable-source toast silences to the sources that are STILL
+    // unavailable (the fresh `s.sources` above): a source that came back (or was removed)
+    // drops its silence, so a later outage alerts again instead of staying muted.
+    let still_unavailable: std::collections::HashSet<String> = s
+        .sources
+        .iter()
+        .filter(|x| x.enabled && !x.available)
+        .map(|x| x.path.to_string_lossy().into_owned())
+        .collect();
+    s.source_toast_dismissed
+        .retain(|k| still_unavailable.contains(k));
 }
 
 // ── Missing files review sub-view actions (Task 9) ───────────────────────────

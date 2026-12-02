@@ -2200,6 +2200,50 @@ fn the_tray_toast_turn_off_disables_the_preference() {
     );
 }
 
+/// A source that cannot be loaded renders a bottom-right toast through the real `view`, and
+/// its ✕ silences that source so the toast disappears (end to end, the universal toast
+/// surface, not a Sources-page-only notice).
+#[test]
+fn an_unavailable_source_toast_renders_and_dismisses() {
+    let _g = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    let root = PathBuf::from("/media/usb/Music");
+    s.sources = vec![soul_player_host::SourceStatus {
+        path: root.clone(),
+        enabled: true,
+        available: false,
+        track_count: 0,
+        kind: SourceKind::Local { path: root.clone() },
+        remote: None,
+        index_skew: None,
+    }];
+    let card = format!("toast-source-unavailable-{}", root.to_string_lossy());
+    let dismiss_btn = format!(
+        "toast-source-unavailable-dismiss-{}",
+        root.to_string_lossy()
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find(&card).is_some(),
+        "an unavailable source shows a toast"
+    );
+    click_key(&mut rt, &dismiss_btn);
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .source_toast_dismissed
+            .contains(&root.to_string_lossy().into_owned()),
+        "the ✕ silences this source"
+    );
+    assert!(rt.find(&card).is_none(), "and the toast is gone");
+}
+
 /// The Behavior settings toggle flips + persists the minimize-to-tray preference,
 /// driven end to end through the real Settings view.
 #[test]
@@ -5722,6 +5766,78 @@ fn apply_watch_clears_the_source_limit_notice() {
     assert!(
         !s.source_limit_notice,
         "changing the source set retires the 'too many sources' notice"
+    );
+}
+
+/// A save-failed notice (from `Event::LibraryStateNotSaved`) must SURVIVE the `apply_watch`
+/// that completes the same scan (the event lands just before it, setting the pending flag),
+/// then clear on the next scan that reports no failure, so its toast reflects the last scan.
+#[test]
+fn a_save_failure_survives_the_completing_apply_watch_then_clears() {
+    let mut s = State::new(PlayerHandle::offline());
+    // The event landed before the apply: notice + one-shot pending flag are set.
+    s.save_failed_notice = Some(PathBuf::from("/music/live"));
+    s.save_failed_pending = true;
+    apply_watch(&mut s, WatchUpdate::default());
+    assert_eq!(
+        s.save_failed_notice.as_deref(),
+        Some(std::path::Path::new("/music/live")),
+        "the save-failed notice survives the apply that follows its event"
+    );
+    assert!(
+        !s.save_failed_pending,
+        "the one-shot pending flag is consumed"
+    );
+    // A later scan with no failure retires it.
+    apply_watch(&mut s, WatchUpdate::default());
+    assert!(
+        s.save_failed_notice.is_none(),
+        "a later clean scan clears the save-failed notice"
+    );
+}
+
+/// `apply_watch` prunes the unavailable-source toast silences to the sources that are STILL
+/// unavailable: a source that recovered (or was removed) drops its silence, so a later
+/// outage re-alerts, while a still-missing one stays muted.
+#[test]
+fn apply_watch_prunes_dismissed_source_toasts_for_recovered_sources() {
+    fn local_src(path: &std::path::Path, available: bool) -> soul_player_host::SourceStatus {
+        soul_player_host::SourceStatus {
+            path: path.to_path_buf(),
+            enabled: true,
+            available,
+            track_count: 0,
+            kind: SourceKind::Local {
+                path: path.to_path_buf(),
+            },
+            remote: None,
+            index_skew: None,
+        }
+    }
+    let mut s = State::new(PlayerHandle::offline());
+    let gone = PathBuf::from("D:\\Gone");
+    let back = PathBuf::from("D:\\Back");
+    // Both were silenced while unavailable.
+    s.source_toast_dismissed
+        .insert(gone.to_string_lossy().into_owned());
+    s.source_toast_dismissed
+        .insert(back.to_string_lossy().into_owned());
+    // A scan lands: `back` is available again, `gone` is still unavailable.
+    let up = WatchUpdate {
+        views: Vec::new(),
+        sources: vec![local_src(&gone, false), local_src(&back, true)],
+        remap: None,
+    };
+    apply_watch(&mut s, up);
+    assert!(
+        s.source_toast_dismissed
+            .contains(&gone.to_string_lossy().into_owned()),
+        "a still-unavailable dismissed source stays silenced"
+    );
+    assert!(
+        !s.source_toast_dismissed
+            .contains(&back.to_string_lossy().into_owned()),
+        "a recovered source drops its silence so a future outage re-alerts"
     );
 }
 

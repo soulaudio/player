@@ -22,8 +22,8 @@ use soul_audio_engine::{Engine, Provided};
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
     apply_replay_gain, classify_pump_error, handle_device_lost, maybe_apply_output_change,
-    maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
-    rebuild_output_sink,
+    maybe_switch_native_rate, project_history, project_queue, project_signal_path, project_tick,
+    queue_for, rebuild_output_sink, record_play_history,
 };
 use crate::library::TrackSource;
 use crate::loudness::LoudnessCache;
@@ -359,6 +359,15 @@ fn pump_thread<K, Mk, Pk, Ev>(
     // `path_of` can block on a remote cache miss (a whole-file download), so doing
     // it every tick churned the pump thread; resolve it once per track change.
     let mut sp_key_cache: Option<(u32, Option<PathBuf>)> = None;
+
+    // Append-only chronological play log for the Now Playing "Recently played" band:
+    // `play_log` accumulates every track that stops being current (with the position it
+    // played at), so skips and jumps are all captured in play order; `last_cur` tracks the
+    // live current `(id, pos)`. Capped at `PLAY_LOG_CAP` (oldest dropped). See
+    // `record_play_history`; this is deliberately separate from the sequencer's `prev` stack.
+    const PLAY_LOG_CAP: usize = 512;
+    let mut play_log: Vec<(u32, u32)> = Vec::new();
+    let mut last_cur: Option<(u32, u32)> = None;
 
     loop {
         // 1. Drain commands.
@@ -724,7 +733,13 @@ fn pump_thread<K, Mk, Pk, Ev>(
             loudness.set_paused(loudness_mode.should_pause(tick.state == PlayState::Playing));
             let cur_id = tick.now_playing_id;
             on_event(Event::Tick(tick));
-            on_event(Event::Queue(project_queue(&player)));
+            // Fold the current track into the append-only play log, then project it
+            // (newest-first) as the queue state's "Recently played" history.
+            let now_cur = cur_id.map(|id| (id, player.sequencer().pos() as u32));
+            record_play_history(&mut play_log, &mut last_cur, now_cur, PLAY_LOG_CAP);
+            let mut queue_state = project_queue(&player);
+            queue_state.history = project_history(&play_log);
+            on_event(Event::Queue(queue_state));
             // Attach the current track's cached loudness metrics to the signal path
             // (the pure projection can't reach the actor's cache). Re-emitted every
             // tick, so it fills in within ~125 ms of the background analysis landing.

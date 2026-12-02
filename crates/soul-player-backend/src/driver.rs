@@ -399,9 +399,39 @@ impl Default for VolumeState {
 const UPCOMING_CONTEXT_CAP: usize = 64;
 
 /// How many recently-played tracks to project for the Now Playing page's
-/// "Recently played" band, newest first. Bounded like the upcoming context so
-/// the snapshot stays small; the page only shows a scrollable recent window.
+/// "Recently played" band, newest first. The actor keeps the full play log; this
+/// bounds what's sent to / shown in the UI (a scrollable recent window).
 const HISTORY_CAP: usize = 64;
+
+/// Fold the live current track into the actor's append-only play log. When the
+/// track id changes, the one we just left is recorded with the natural position
+/// it played at; `last` tracks the live current `(id, pos)`. This is the FULL
+/// chronological history (every track that was current, so skips and jumps are
+/// all captured in play order), UNLIKE the sequencer's `prev` stack which is
+/// popped by `prev` and cleared on reshuffle. Capped at `cap` (oldest dropped).
+pub fn record_play_history(
+    log: &mut Vec<(u32, u32)>,
+    last: &mut Option<(u32, u32)>,
+    now: Option<(u32, u32)>,
+    cap: usize,
+) {
+    if now.map(|(id, _)| id) != last.map(|(id, _)| id)
+        && let Some(prev) = *last
+    {
+        log.push(prev);
+        if log.len() > cap {
+            log.remove(0);
+        }
+    }
+    *last = now;
+}
+
+/// The "Recently played" band's view of the play `log`: newest first, capped to
+/// [`HISTORY_CAP`] for display.
+#[must_use]
+pub fn project_history(log: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    log.iter().rev().take(HISTORY_CAP).copied().collect()
+}
 
 /// Project the Up-Next snapshot: the manual queue (`up_next_ids`) and the real
 /// upcoming CONTEXT tracks (`context_ids`) the player will actually play after it,
@@ -421,24 +451,16 @@ pub fn project_queue<K: Sink, D: SeekableDecoder>(player: &ServicePlayer<K, D>) 
     } else {
         q.source_len().saturating_sub(1).min(UPCOMING_CONTEXT_CAP)
     };
-    // `history` is oldest->newest from the snapshot; reverse to newest-first for
-    // the "Recently played" band and cap it. `snapshot(0)` also clones Up-Next,
-    // but this runs only on queue mutation (not per frame), so the extra copy is
-    // cheap next to rendering.
-    let history = q
-        .snapshot(0)
-        .history
-        .iter()
-        .rev()
-        .take(HISTORY_CAP)
-        .map(|&(id, pos)| (id, pos as u32))
-        .collect();
     QueueState {
         up_next_ids: q.upnext_iter().collect(),
         context_ids: q.upcoming_iter().skip(manual).take(context_cap).collect(),
         context_pos: q.pos() as u32,
         context_len: q.source_len() as u32,
-        history,
+        // Filled by the actor from its append-only play log (see
+        // `record_play_history` / `project_history`); the pure queue projection
+        // can't reach that actor state, and the sequencer's own `prev` stack is
+        // not a full chronological log.
+        history: Vec::new(),
     }
 }
 
@@ -891,30 +913,36 @@ mod tests {
     }
 
     #[test]
-    fn project_queue_reports_recently_played_newest_first_with_goto_positions() {
-        let mut p = player();
-        // Distinct ids vs positions, so the test pins BOTH the id (display) and the
-        // natural position (what `Command::Goto` rewinds to).
-        apply_command(
-            &mut p,
-            Command::PlayContext {
-                ids: vec![10, 11, 12, 13],
-                start: 0,
-            },
-            0,
-        )
-        .unwrap();
-        drive(&mut p, 3);
-        // Nothing has fallen into the past yet.
-        assert!(project_queue(&p).history.is_empty());
-        // Skip forward twice: 10@pos0 then 11@pos1 become history.
-        apply_command(&mut p, Command::Next, 0).unwrap();
-        drive(&mut p, 1);
-        apply_command(&mut p, Command::Next, 0).unwrap();
-        drive(&mut p, 1);
-        // Newest first: the most recently played leads, each paired with its
-        // natural context position for a backward `Goto`.
-        assert_eq!(project_queue(&p).history, vec![(11, 1), (10, 0)]);
+    fn play_history_records_every_track_change_in_order_and_projects_newest_first() {
+        let mut log = Vec::new();
+        let mut last = None;
+        // First track playing: nothing in history yet (it's the current track).
+        record_play_history(&mut log, &mut last, Some((10, 0)), 8);
+        assert!(log.is_empty());
+        // A steady tick on the same track adds nothing.
+        record_play_history(&mut log, &mut last, Some((10, 0)), 8);
+        assert!(log.is_empty());
+        // Advance 10@0 -> 11@1 -> 12@2: each track we leave is recorded with its pos.
+        record_play_history(&mut log, &mut last, Some((11, 1)), 8);
+        record_play_history(&mut log, &mut last, Some((12, 2)), 8);
+        assert_eq!(log, vec![(10, 0), (11, 1)]);
+        // A JUMP (e.g. Goto back to 10@0) still just records the track we left (12@2),
+        // so the log stays a full chronological play order including jumps.
+        record_play_history(&mut log, &mut last, Some((10, 0)), 8);
+        assert_eq!(log, vec![(10, 0), (11, 1), (12, 2)]);
+        // Projection is newest-first (distinct ids vs positions prove both are carried).
+        assert_eq!(project_history(&log), vec![(12, 2), (11, 1), (10, 0)]);
+    }
+
+    #[test]
+    fn play_history_drops_the_oldest_past_the_cap() {
+        let mut log = Vec::new();
+        let mut last = None;
+        for i in 0..10u32 {
+            record_play_history(&mut log, &mut last, Some((i, i)), 4);
+        }
+        // Current is 9; the log kept only the newest 4 of the left-behind tracks.
+        assert_eq!(log, vec![(5, 5), (6, 6), (7, 7), (8, 8)]);
     }
 
     #[test]

@@ -232,6 +232,13 @@ pub(crate) struct MediaCache {
     /// Keyed `(dim, dark)` since the tile's speck colour is theme-adaptive (light on dark bg, dark
     /// on light).
     grain: RefCell<Option<(u32, bool, rune::Pixels)>>,
+    /// The Now Playing hero/backdrop "hold" state: the track id currently SHOWN and the palette the
+    /// backdrop currently uses. Advanced to a new track only once its FULL cover has decoded (see
+    /// [`np_display`](Self::np_display)), so a track change crossfades the sharp old cover into the
+    /// sharp new one (and the backdrop springs between palettes) instead of flashing the low-res
+    /// thumbnail or an empty state.
+    last_hero_id: Cell<Option<u32>>,
+    last_backdrop_pal: Cell<Option<CoverPalette>>,
     /// Memoized content stamp per source key (size-INDEPENDENT, so keyed by `MediaKey` alone, not
     /// bucketed: folding size in here would re-read tags per display size and defeat the
     /// no-per-frame-tag-read goal). Keeps `image` off the tag parser / filesystem on every frame a
@@ -318,6 +325,8 @@ impl MediaCache {
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             palettes: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             grain: RefCell::new(None),
+            last_hero_id: Cell::new(None),
+            last_backdrop_pal: Cell::new(None),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
             scan_formats: RefCell::new(BoundedCache::new(SCAN_FORMAT_CAP)),
             art_present: Arc::new(Mutex::new(BoundedCache::new(ART_PRESENT_CAP))),
@@ -579,10 +588,30 @@ impl MediaCache {
         self.placeholders.borrow().get(ck).cloned()
     }
 
-    /// The three dominant colours for `key`'s cover, once its ThumbHash has been decoded (which the
-    /// normal cover request triggers). `None` until then; the caller falls back to a flat backdrop.
-    pub(crate) fn cover_palette(&self, key: &MediaKey) -> Option<CoverPalette> {
-        self.palettes.borrow().get(key).copied()
+    /// Advance the Now Playing hero/backdrop to `current` only once its FULL cover has decoded
+    /// (`full_ready`); until then keep the previously shown track, so a track change CROSSFADES the
+    /// old sharp cover into the new one (and the backdrop springs between their palettes) instead of
+    /// flashing the low-res thumbnail or an empty state. `key` is `current`'s media key (for the
+    /// backdrop palette, held in step with the cover). Returns `(display_id, backdrop_palette)`; the
+    /// first track shows immediately (nothing to hold).
+    pub(crate) fn np_display(
+        &self,
+        current: Option<u32>,
+        key: Option<&MediaKey>,
+        full_ready: bool,
+    ) -> (Option<u32>, Option<CoverPalette>) {
+        if full_ready && current.is_some() {
+            self.last_hero_id.set(current);
+            if let Some(k) = key
+                && let Some(pal) = self.palettes.borrow().get(k).copied()
+            {
+                self.last_backdrop_pal.set(Some(pal));
+            }
+        }
+        (
+            self.last_hero_id.get().or(current),
+            self.last_backdrop_pal.get(),
+        )
     }
 
     /// The film-grain tile sized for a backdrop of `device_px` (its larger device-pixel side), so

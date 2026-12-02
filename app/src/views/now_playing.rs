@@ -11,7 +11,7 @@
 use rune::{Color, Cx, El, col, el, row, text};
 
 use crate::State;
-use crate::media::MediaKey;
+use crate::media::{CoverPalette, DisplaySize, MediaKey};
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
 use crate::views::player::{cover, generated_seed_for_track};
@@ -58,6 +58,12 @@ const PAGE_PAD: f32 = 48.0;
 /// COLOURS (via `media::cover_palette`), NOT from the cover's shape.
 const BACKDROP_TINT: f32 = 0.36;
 
+/// Fixed gradient angle (radians) and radial-glow centre (fractions of the pane). Constant across
+/// tracks ON PURPOSE: only the stop COLOURS change between tracks, so rune springs them smoothly;
+/// seeding the angle/blob per track would rotate/shift the gradient and read as a jump.
+const BACKDROP_ANGLE: f32 = 2.26;
+const BACKDROP_BLOB: [f32; 2] = [0.72, 0.28];
+
 /// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Deliberately low:
 /// fine grain reads as tasteful modern grain only at a small amplitude (~3-5% of range); turning it
 /// up is what makes it look like TV static. The blue-noise, bell-shaped amplitude means most pixels
@@ -97,7 +103,29 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(QUEUE_MIN, QUEUE_MAX))
     };
-    let hero = cover_hero(s, p, scale, side);
+    // Hold the hero cover + backdrop on the current track only once its FULL cover has decoded;
+    // until then keep the previous track, so a change crossfades the sharp old cover into the sharp
+    // new one (and the backdrop springs between palettes) rather than flashing the low-res thumb or
+    // an empty state. `image` here also SCHEDULES the current cover's full decode.
+    let now_id = s.now_playing_id;
+    let now_key = now_id.map(|id| MediaKey::TrackEmbedded {
+        id,
+        seed: generated_seed_for_track(s, id),
+    });
+    let want = DisplaySize {
+        px: side,
+        scale: (COVER_DECODE_PX / side).max(scale),
+    };
+    let full_ready = now_key.as_ref().is_some_and(|k| {
+        s.media
+            .image(k.clone(), &s.host, s.app_handle.clone(), want)
+            .full
+            .as_ref()
+            .is_some_and(|i| i.error().is_none())
+    });
+    let (display_id, backdrop_pal) = s.media.np_display(now_id, now_key.as_ref(), full_ready);
+
+    let hero = cover_hero(s, p, scale, side, display_id);
     let queue = queue_panel(s, p, scale, top_offset, queue_pb, queue_w);
     let content = page_content(mobile, hero, queue, top_offset);
     // Ambient grainy gradient behind the content (clipped to the page, anchored to
@@ -108,7 +136,7 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(ambient_backdrop(s, p, pane_w, pane_h, scale))
+        .child(ambient_backdrop(s, p, pane_w, pane_h, scale, backdrop_pal))
         .child(content)
 }
 
@@ -149,36 +177,29 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
     }
 }
 
-/// An ambient gradient filling the page, built from the cover's THREE DOMINANT
-/// COLOURS (`media::cover_palette`): a seeded multi-stop gradient plus a soft
-/// colour blob, veiled so the foreground keeps contrast. It's the album's palette
-/// as an abstract gradient, NOT the cover's shape. No current track (or its
-/// palette not decoded yet) -> a flat node, so the page stays clean.
+/// An ambient gradient filling the page, built from the displayed cover's THREE DOMINANT COLOURS
+/// (`pal`, held in step with the hero cover): a multi-stop gradient plus a soft colour blob. It's
+/// the album's palette as an abstract gradient, NOT the cover's shape. The element keeps a STABLE
+/// key and a FIXED angle/blob, so on a track change only the stop colours change and rune SPRINGS
+/// them in Oklab, morphing smoothly instead of hard-swapping. `pal` is `None` only before the very
+/// first palette lands, when the gradient is a flat theme wash that the first colours spring in from.
 fn ambient_backdrop(
     s: &State,
     p: &Palette,
     pane_w: Option<f32>,
     pane_h: Option<f32>,
     scale: f32,
+    pal: Option<CoverPalette>,
 ) -> El {
-    let Some(id) = s.now_playing_id else {
-        return el().key("np-backdrop-none");
+    // Each stop: the theme background mixed `extra` beyond `BACKDROP_TINT` toward the cover colour
+    // (anchored to `p.bg` to stay theme-aligned and high-contrast). No palette yet -> flat `p.bg`,
+    // which the first real colours spring in from.
+    let tint = |i: usize, extra: f32| match pal {
+        Some(pal) => p.bg.mix(srgb8(pal[i]), (BACKDROP_TINT + extra).min(0.9)),
+        None => p.bg,
     };
-    // The cover's three dominant colours. `None` until the cover's ThumbHash has decoded (the hero
-    // triggers it); render a flat node meanwhile, the gradient fades in once it lands.
-    let Some(pal) = s.media.cover_palette(&MediaKey::TrackEmbedded {
-        id,
-        seed: generated_seed_for_track(s, id),
-    }) else {
-        return el().key("np-backdrop-pending");
-    };
-    // Each stop: the theme background mixed `extra` beyond `BACKDROP_TINT` toward the cover colour.
-    // Staying anchored to `p.bg` keeps the backdrop theme-aligned and high-contrast in both themes.
-    let tint = |i: usize, extra: f32| p.bg.mix(srgb8(pal[i]), (BACKDROP_TINT + extra).min(0.9));
-    // A seeded angle + blob spot from the id, so each track reads a bit different.
-    let ang = (id % 360) as f32;
-    let frac = |m: u32| ((id.wrapping_mul(m) >> 8) % 1000) as f32 / 1000.0;
-    let (bx, by) = (0.2 + 0.6 * frac(2_654_435_761), 0.2 + 0.4 * frac(40_503));
+    // FIXED angle + blob (not seeded per track): only the colours change between tracks, so the
+    // gradient springs between palettes instead of also rotating/shifting, which would read as a jump.
     let radius = pane_w.unwrap_or(1400.0) * 0.9;
     // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
     // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
@@ -192,7 +213,7 @@ fn ambient_backdrop(
         .clip_rounded(0.0)
         .fill(p.bg)
         .linear_gradient(
-            ang.to_radians(),
+            BACKDROP_ANGLE,
             [
                 (0.0, tint(0, 0.0)),
                 (0.5, tint(1, 0.05)),
@@ -207,7 +228,7 @@ fn ambient_backdrop(
                 .w_full()
                 .h_full()
                 .radial_gradient(
-                    [bx, by],
+                    BACKDROP_BLOB,
                     radius,
                     [(0.0, tint(2, 0.14)), (1.0, Color::TRANSPARENT)],
                 ),
@@ -253,8 +274,9 @@ fn cover_side(mobile: bool, pane_w: Option<f32>, pane_h: Option<f32>) -> f32 {
 /// The big cover plus the title / artist / album, as a fixed-width column (the
 /// cover's `side`) so the text truncates to the cover rather than stretching the
 /// layout. The cover decodes at a high device-px floor so it stays sharp.
-fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
-    let id = s.now_playing_id;
+fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32, id: Option<u32>) -> El {
+    // `id` is the HELD display track (page's `np_display`): the title/artist switch in step with
+    // the cover crossfade so the whole hero changes together, not the text ahead of the art.
     let track = id.and_then(|i| s.track(i));
     // Request COVER_DECODE_PX device px into the `side` box (never below the true
     // DPI), so a big cover is a sharp decode, not the grid thumbnail upscaled.

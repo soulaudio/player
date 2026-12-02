@@ -122,9 +122,24 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
     let mut rows = Vec::new();
 
     if top_anchored {
-        // Page (full-page Now Playing): top-down, SOONEST first. The manual band
-        // ("Next in queue", plays next) sits over the context band ("Up next"),
-        // each read soonest-at-the-top like a normal list.
+        // Page (full-page Now Playing): top-down. "Recently played" (the past, greyed and
+        // click-to-rewind) sits at the TOP, so scrolling up through the list reads back in time;
+        // below it the actionable future bands, the manual band ("Next in queue", plays next) over
+        // the context band ("Up next"), each soonest-at-the-top. Page only (the sidebar rail,
+        // bottom-anchored, never builds the history band).
+        if !s.history.is_empty() {
+            rows.push(Row::HistoryHeader);
+            // `s.history` is newest-first; show it OLDEST-first here so the list reads as one
+            // forward timeline (oldest at the very top, most-recently-played just above "Up next").
+            let n = s.history.len();
+            for (rank, &(id, pos)) in s.history.iter().rev().enumerate() {
+                rows.push(Row::History {
+                    id,
+                    pos,
+                    h: (n - rank) as u32,
+                });
+            }
+        }
         if manual_len > 0 {
             rows.push(Row::ManualHeader);
             for (i, &id) in s.up_next.iter().enumerate() {
@@ -149,20 +164,6 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
             }
             if total > CONTEXT_CAP {
                 rows.push(Row::More(total - CONTEXT_CAP));
-            }
-        }
-        // "Recently played" sits below the future bands (newest first): the
-        // actionable up-next/context stay at the top, and scrolling down reveals
-        // the past, greyed and click-to-rewind. Page only (the sidebar rail,
-        // bottom-anchored, never builds this band).
-        if !s.history.is_empty() {
-            rows.push(Row::HistoryHeader);
-            for (hh, &(id, pos)) in s.history.iter().enumerate() {
-                rows.push(Row::History {
-                    id,
-                    pos,
-                    h: (hh + 1) as u32,
-                });
             }
         }
     } else {
@@ -872,26 +873,25 @@ mod tests {
     }
 
     #[test]
-    fn the_page_model_appends_a_recently_played_band_but_the_rail_never_does() {
+    fn the_page_model_puts_recently_played_at_the_top_oldest_first_but_the_rail_never_does() {
         let mut s = queue_state();
         s.up_next = vec![10];
         s.context_ids = vec![30, 40];
-        // `history` is newest-first: `(id, natural pos)`. The page appends the
-        // "Recently played" band BELOW the future bands, in order; `h` is the
-        // 1-based slot (a stable key).
+        // `history` is newest-first: `(id, natural pos)`. The page puts the "Recently played" band
+        // at the TOP, shown OLDEST-first (a forward timeline into "Up next"); `h` keys stay unique.
         s.history = vec![(90, 8), (80, 7), (70, 6)];
         assert_eq!(
             page_model_keys(&s),
             vec![
+                "queue-recently-played",
+                "queue-history-3", // oldest played (70)
+                "queue-history-2", // (80)
+                "queue-history-1", // most-recently played (90), just above Up next
                 "queue-next-in-queue",
                 "queue-manual-0",
                 "queue-next-from",
                 "queue-context-2", // j=0 (soonest context)
                 "queue-context-3", // j=1
-                "queue-recently-played",
-                "queue-history-1", // newest played
-                "queue-history-2",
-                "queue-history-3", // oldest shown
             ]
         );
         // The sidebar rail (bottom-up) must NOT build the history band.

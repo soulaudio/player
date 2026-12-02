@@ -5866,9 +5866,17 @@ fn main() -> anyhow::Result<()> {
             }
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
+            let prev_track = s.now_playing_id;
             s.apply(&ev);
             feed_media_session(s); // publish now-playing changes to the OS session
-            tx.instant(); // don't animate fast-moving numeric fields
+            // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
+            // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing
+            // cover crossfade and backdrop colour morph are driven by `now_playing_id`, and forcing
+            // the whole transaction instant was snapping them (no transition). So keep instant only
+            // while the track is unchanged.
+            if s.now_playing_id == prev_track {
+                tx.instant();
+            }
         });
     });
     // Live filesystem watcher: when files change under a watched root while the app

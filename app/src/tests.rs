@@ -4659,6 +4659,51 @@ fn scan_in_background_streaming_applies_partials_then_the_final_e2e() {
     );
 }
 
+/// CROSS-REPO e2e (Phase B): a fresh scan of a SINGLE folder streams WITHIN the folder -
+/// the host publishes partials with intermediate track counts below the full total as
+/// files are indexed, not just one publish at the end. Exercises the core cold
+/// within-folder preview path through the host against real files.
+#[test]
+fn a_cold_single_folder_scan_streams_within_the_folder_e2e() {
+    let root = e2e_lib_dir("within_folder_e2e");
+    let host = PlayerHandle::offline();
+    // Configure the (empty) folder first, so its prior cache has zero tracks: a later scan
+    // of it is COLD (nothing to reconcile), which is when within-folder previews run.
+    host.set_sources(&[(root.clone(), true)])
+        .expect("configure the empty folder");
+    // Drop 16 tracks in, then stream-scan.
+    for n in 0..16 {
+        test_fixtures::put(
+            &root,
+            &format!("Al/{n:02}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Al",
+                "ARTIST=Ar",
+                "TRACKNUMBER=1",
+                "TITLE=T",
+            ]),
+        );
+    }
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .rescan_sources_streaming(&mut |views| partial_counts.push(views.len()))
+        .expect("streaming cold scan");
+
+    assert_eq!(
+        final_up.views.len(),
+        16,
+        "all 16 tracks in the final library"
+    );
+    assert!(
+        partial_counts.iter().any(|&n| n > 0 && n < 16),
+        "the folder fills WITHIN itself (intermediate counts below 16): {partial_counts:?}"
+    );
+    assert!(
+        partial_counts.windows(2).all(|w| w[0] <= w[1]),
+        "within-folder previews grow monotonically: {partial_counts:?}"
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]

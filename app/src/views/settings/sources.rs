@@ -374,13 +374,17 @@ pub(crate) fn rescan_button(p: &Palette) -> El {
                 .map(|x| x.path.clone())
                 .collect();
             // Each rescanned root shows its own "Scanning…" line while the reconcile runs.
-            crate::mark_sources_scanning(s, roots.clone());
+            crate::mark_sources_scanning(s, roots);
             // Off the UI thread: a reconcile of a big library must not freeze the
             // window, and running it in the background lets the title-bar activity
-            // widget animate while it scans.
-            scan_in_background(
+            // widget animate while it scans. STREAMING: the same full rescan of the
+            // unchanged config, but it reports one grand total and fills folder-by-folder
+            // (and within a cold folder); `apply_partial` is monotonic, so an existing
+            // library never flickers during a warm rescan.
+            crate::scan_in_background_streaming(
                 s,
-                move |h| h.set_folders(&roots),
+                |h, on_partial| h.rescan_sources_streaming(on_partial),
+                crate::apply_partial,
                 apply_watch,
                 log_scan_error,
             );

@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
-    Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
+    Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, memo, row,
+    text,
 };
 use soul_player_host::{AlbumUidRef, Command, TrackView};
 
@@ -345,7 +346,49 @@ pub(crate) fn discography_of(
 
 /// One album card: a square cover with a hover play-overlay, the title, and the
 /// artist. Clicking the body opens the album's detail page; the overlay plays.
+///
+/// Wraps [`album_card_inner`] in `memo` so a scroll remount commit (which rebuilds every
+/// MOUNTED card from scratch, several times a second while scrolling) reuses the already-
+/// built `El` instead of re-running the whole build (Vec/String clones + the card's ~15-20
+/// element allocations) when nothing the card's appearance depends on has changed. Mirrors
+/// the sidebar queue rail's row `memo` (`views::queue::build_row`).
 fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale: f32) -> El {
+    use crate::views::queue::theme_token;
+    // Everything the card's APPEARANCE depends on; when unchanged across a scroll commit,
+    // memo skips the rebuild. `art_generation` bumps when a cover lands (so the card repaints
+    // it); the custom-cover path is folded in because `CoverStore` has no generation signal of
+    // its own; `show_pause` is this card's play/pause glyph state; `card_w` (folded in as
+    // `to_bits()`, like `scale`) because the responsive grid recomputes it on every resize (and
+    // even across the first couple of frames of one page visit, while `cx.layout_size` settles
+    // from its no-prior-layout fallback to the real pane width), so a reused card must not keep
+    // the OLD width's sizing (caught by `tests::the_album_grid_fills_the_width_at_every_size_and_scale`,
+    // which failed with empty grid columns before this was added). `s.album_year` is NOT `Hash`
+    // (`AlbumYearSource` derives only `PartialEq`/`Eq`), so it's folded in as a `u8` cast
+    // (a fieldless enum): the subtitle reads it directly (`album_subtitle`), and a single-album
+    // grid does not reorder on a year-source flip, so `cover_id` alone does NOT cover it (caught
+    // by `tests::album_year_toggle_relabels_the_displayed_year_on_the_albums_grid`, which showed
+    // a stale year before this was added).
+    let cover_override = s.covers.album_cover_path(&a.identity);
+    let show_pause = s.now_playing_id.is_some_and(|id| a.ids.contains(&id)) && s.playing;
+    let version = (
+        a.cover_id,
+        a.ids.len(),
+        s.media.art_generation(),
+        theme_token(p),
+        scale.to_bits(),
+        card_w.to_bits(),
+        show_pause,
+        cover_override,
+        s.album_year as u8,
+    );
+    memo(format!("album-{slot}"), version, move || {
+        album_card_inner(s, p, slot, a, card_w, scale)
+    })
+}
+
+/// The album card's real build (a `memo` MISS): see [`album_card`] for the memoization.
+fn album_card_inner(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale: f32) -> El {
+    crate::views::media_card::note_card_build();
     // The right-click menu's play context + artwork target (cloned so the outer
     // handler stays `Fn`, like the track row's menu above).
     let menu_ids = a.ids.clone();
@@ -1224,6 +1267,48 @@ mod tests {
         assert!(
             (1..60).contains(&rows),
             "the grid windows its rows at 100k tracks, got {rows}"
+        );
+    }
+
+    /// The grid is memoized: a steady re-render (the view re-running with the library, theme,
+    /// and playback all unchanged, what a scroll remount commit does several times a second)
+    /// must reuse every mounted card and rebuild NONE of them. This is the "scroll feels
+    /// laggy" regression the memo change fixes; mirrors `tests.rs`'s
+    /// `a_steady_playback_tick_rebuilds_no_queue_rows` for the sidebar rail. The probe counts
+    /// real `album_card_inner` builds (each a `memo` miss).
+    #[test]
+    fn a_steady_rerender_rebuilds_no_album_cards() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            albums_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = synth_library(240); // ~20 albums
+        s.route = crate::Route::Albums;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        // Reset before the first build, so a prior test on the same thread-pool thread (the
+        // probe is a `thread_local`) can't leak a stale count into this one.
+        crate::views::media_card::reset_card_builds();
+        rt.frame(0.0);
+        rt.frame(1.0); // settle the virtual window
+        let first = crate::views::media_card::card_builds();
+        assert!(
+            first > 0,
+            "the first frames build the visible cards, got {first}"
+        );
+        crate::views::media_card::reset_card_builds();
+        // A steady re-render: re-run the view with nothing the cards depend on changed.
+        rt.invalidate();
+        rt.frame(2.0);
+        let second = crate::views::media_card::card_builds();
+        assert_eq!(
+            second, 0,
+            "a steady re-render reused every mounted card (the grid's memo held)"
         );
     }
 

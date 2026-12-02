@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
-    Color, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row,
-    text,
+    Color, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, memo,
+    row, text,
 };
 use soul_player_host::{Command, TrackView};
 
@@ -113,7 +113,45 @@ pub(crate) fn filter_artists(artists: Vec<Artist>, query: &str) -> Vec<Artist> {
 /// an "{n} albums · {n} tracks" subtitle (the original's MediaCard). Clicking
 /// the body opens the artist's detail page; the overlay plays the artist's
 /// tracks.
+///
+/// Wraps [`artist_card_inner`] in `memo`, the same scroll-remount-reuse pattern as
+/// [`crate::views::albums::album_card`] (which see for the rationale).
 fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, scale: f32) -> El {
+    use crate::views::queue::theme_token;
+    // Everything the card's APPEARANCE depends on; see `albums::album_card`'s version for the
+    // field-by-field rationale (including why `card_w` must be folded in as `to_bits()`: the
+    // responsive grid recomputes it on every resize, and even across the first couple of
+    // frames of one page visit while `cx.layout_size` settles). `album_count` and `ids.len()`
+    // are folded in because the subtitle ("{n} albums · {n} tracks") reads them directly,
+    // unlike the album card whose subtitle is just the (already-covered) artist name + year.
+    let cover_override = s.covers.artist_cover_path(&a.name);
+    let show_pause = s.now_playing_id.is_some_and(|id| a.ids.contains(&id)) && s.playing;
+    let version = (
+        a.cover_id,
+        a.album_count,
+        a.ids.len(),
+        s.media.art_generation(),
+        theme_token(p),
+        scale.to_bits(),
+        card_w.to_bits(),
+        show_pause,
+        cover_override,
+    );
+    memo(format!("artist-{slot}"), version, move || {
+        artist_card_inner(s, p, slot, a, card_w, scale)
+    })
+}
+
+/// The artist card's real build (a `memo` MISS): see [`artist_card`] for the memoization.
+fn artist_card_inner(
+    s: &State,
+    p: &Palette,
+    slot: usize,
+    a: &Artist,
+    card_w: f32,
+    scale: f32,
+) -> El {
+    crate::views::media_card::note_card_build();
     let name = a.name.clone();
     let album_count = a.album_count;
     // The right-click menu's play context (all of the artist's tracks) + artwork

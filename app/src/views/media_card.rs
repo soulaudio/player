@@ -17,6 +17,37 @@ use crate::views::player::{
     artist_cover, cover, cover_from_path, remote_album_cover, remote_badge_for,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual album/artist card BUILDS (each `memo` MISS), so a test can assert the
+    /// grid's memo holds: a steady scroll-remount commit over an unchanged library/theme/
+    /// playback reuses every mounted card and must not advance this. Test-only, so the
+    /// shipped binary carries no counter. Mirrors `views::queue::ROW_BUILDS`.
+    static CARD_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of album/artist card builds since the last [`reset_card_builds`]. Test-only probe
+/// for the "a steady re-render does not rebuild the cards" assertion (the grid's memo
+/// holding).
+#[cfg(test)]
+pub(crate) fn card_builds() -> u64 {
+    CARD_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the card-build probe (see [`card_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_card_builds() {
+    CARD_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the card-build probe from inside a card's `memo` closure (a cache miss = a real
+/// build).
+#[inline]
+pub(crate) fn note_card_build() {
+    #[cfg(test)]
+    CARD_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 /// The hover play-overlay button, the old app's `w-14 h-14 rounded-xl` (56 px).
 const PLAY_BTN: f32 = 56.0;
 

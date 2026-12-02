@@ -944,6 +944,46 @@ pub(crate) fn scene_now_playing(s: &mut State) {
     scene_queue(s);
     s.route = Route::NowPlaying;
 }
+/// Now Playing with a DEEP queue (the whole loaded library upcoming), so `--snap`
+/// shows the page's queue overflowing and scrolling, scrollbar at the right edge.
+pub(crate) fn scene_now_playing_deep(s: &mut State) {
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    if let Some(&first) = ids.first() {
+        s.now_playing_id = Some(first);
+        s.playing = true;
+        s.up_next = ids.iter().skip(1).take(3).copied().collect();
+        s.context_ids = ids.iter().skip(4).copied().collect();
+        s.context_pos = 0;
+        s.context_len = s.library.len() as u32;
+    }
+    s.route = Route::NowPlaying;
+}
+/// Now Playing with a track playing but NOTHING queued or upcoming, so `--snap`
+/// shows the empty-queue state beside the cover.
+pub(crate) fn scene_now_playing_empty(s: &mut State) {
+    let first = s.library.first().map(|t| t.id);
+    s.now_playing_id = first;
+    s.playing = first.is_some();
+    s.up_next = Vec::new();
+    s.context_ids = Vec::new();
+    s.route = Route::NowPlaying;
+}
+/// Now Playing with NOTHING playing at all (no current track), so `--snap` shows
+/// the placeholder cover + "nothing playing" copy.
+pub(crate) fn scene_now_playing_idle(s: &mut State) {
+    s.now_playing_id = None;
+    s.playing = false;
+    s.up_next = Vec::new();
+    s.context_ids = Vec::new();
+    s.route = Route::NowPlaying;
+}
+/// Now Playing on the LIGHT ("day") theme, so `--snap` verifies the ambient cover
+/// wash and foreground contrast hold up on a light background too.
+pub(crate) fn scene_now_playing_light(s: &mut State) {
+    scene_queue(s);
+    s.active_theme = "day".to_string();
+    s.route = Route::NowPlaying;
+}
 
 /// Now-playing with a signal path (DSD64 decoded to 44.1 kHz, resampled to a
 /// 48 kHz device, ReplayGain on) so `--snap` can capture the collapsed

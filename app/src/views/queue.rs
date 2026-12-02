@@ -31,12 +31,6 @@ thread_local! {
 /// Width of the scroll-edge fade that eases rows into the nav above (Rune
 /// suggests 16–32 pt).
 const FADE_H: f32 = 32.0;
-/// Top inset for the Now Playing page's top-anchored queue, so the first row
-/// lines up with the TOP of the cover across the page (matches
-/// `now_playing::PAGE_PAD`, kept in sync by hand). It lives INSIDE the scroll
-/// viewport, so the list still scrolls up to the very top of the pane; it only
-/// sets the unscrolled resting position. The sidebar rail keeps its tight `SM`.
-const PAGE_TOP_PAD: f32 = 48.0;
 /// Nominal queue-row height (cover + vertical padding), used only to turn a
 /// drag's vertical travel into a target index. Approximate is fine: it just
 /// sets how far you drag to move one slot. `pub(crate)` so the drag e2e test can
@@ -586,11 +580,14 @@ fn empty_state(p: &Palette) -> El {
 /// its rail there). Keeping it single-instance avoids colliding row `memo` ids in
 /// rune's global memo registry.
 ///
-/// `top_anchored` picks the layout: the sidebar rail passes `false` (bottom-up,
+/// `top_inset` picks the layout: the sidebar rail passes `None` (bottom-up,
 /// soonest-at-the-bottom, hugging the now-playing panel beneath it); the Now
-/// Playing page passes `true` (top-down, soonest-first, a top inset, no
-/// bottom-hugging spacer) so the queue reads like a normal list down the page.
-pub fn queue_section(s: &State, p: &Palette, scale: f32, top_anchored: bool) -> El {
+/// Playing page passes `Some(inset)` (top-down, soonest-first, the rows resting
+/// `inset` pt below the top, no bottom-hugging spacer) so the queue reads like a
+/// normal list down the page. The inset lives inside the scroll viewport, so the
+/// list still scrolls up to the very top; it only sets the resting position.
+pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>) -> El {
+    let top_anchored = top_inset.is_some();
     if s.up_next.is_empty() && s.context_ids.is_empty() {
         return col()
             .key("queue")
@@ -659,10 +656,10 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_anchored: bool) -> 
         .grow(1.0)
         .min_h(0.0)
         .pb(space::SM);
-    let content = if top_anchored {
-        // Page: rows start at the top under a comfortable top inset, read top-down
-        // from the first header. No leading spacer (the rail's bottom-hug trick).
-        content.pt(PAGE_TOP_PAD).child(rows)
+    let content = if let Some(inset) = top_inset {
+        // Page: rows rest `inset` pt below the top (centred with the cover), read
+        // top-down from the first header. No leading spacer (the rail's trick).
+        content.pt(inset).child(rows)
     } else {
         // Sidebar rail: a leading flex-grow spacer pushes a short queue to the
         // BOTTOM (hugging the now-playing panel), collapsing once it overflows. Its

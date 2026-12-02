@@ -21,11 +21,17 @@ use crate::views::track_row::detail_is_mobile;
 /// COVER_MAX]`. A stacked (mobile) pane uses the fixed `COVER_MOBILE`, and
 /// `COVER_FALLBACK` covers the first frame before the pane is measured. Component
 /// dimensions, not spacing tokens, so they live here (see rune-layout rule 4).
-const COVER_FRACTION: f32 = 0.46;
+const COVER_FRACTION: f32 = 0.50;
 const COVER_MIN: f32 = 300.0;
-const COVER_MAX: f32 = 640.0;
-const COVER_FALLBACK: f32 = 520.0;
-const COVER_MOBILE: f32 = 340.0;
+const COVER_MAX: f32 = 720.0;
+const COVER_FALLBACK: f32 = 560.0;
+const COVER_MOBILE: f32 = 360.0;
+
+/// Estimated height (pt) of the title / artist / album block under the cover,
+/// plus its gap to the cover. Used to (a) bound the cover so the whole pair fits
+/// the pane height and (b) centre the pair vertically. An estimate is fine: it
+/// only sets the resting vertical position.
+const COVER_TEXT_H: f32 = 96.0;
 
 /// Decode the hero cover at this device-px floor so enlarging it stays crisp
 /// regardless of window DPI (mirrors the full-screen viewer): we request this
@@ -52,11 +58,24 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // now-playing row (sidebar) already owns "now-playing", and sharing it would
     // make `detail_is_mobile` read that narrow row's width and always fold.
     let mobile = detail_is_mobile(cx, "now-playing-page");
-    let pane_w = cx.layout_size("now-playing-page").map(|[w, _]| w);
-    let side = cover_side(mobile, pane_w);
+    let dims = cx.layout_size("now-playing-page");
+    let pane_w = dims.map(|[w, _]| w);
+    let pane_h = dims.map(|[_, h]| h);
+    let side = cover_side(mobile, pane_w, pane_h);
+    // Centre the cover+text pair vertically, and give the queue's first row the
+    // SAME offset so the two columns sit centred together with top breathing room
+    // (the queue inset lives inside the scroll, so the list still scrolls to the
+    // top). Mobile stacks, so it just takes a small inset.
+    let top_offset = if mobile {
+        space::SM
+    } else {
+        pane_h.map_or(PAGE_PAD, |h| {
+            ((h - (side + COVER_TEXT_H)) / 2.0).max(PAGE_PAD)
+        })
+    };
     let hero = cover_hero(s, p, scale, side);
-    let queue = queue_panel(s, p, scale);
-    let content = page_content(mobile, hero, queue);
+    let queue = queue_panel(s, p, scale, top_offset);
+    let content = page_content(mobile, hero, queue, top_offset);
     // Ambient cover wash behind the content (clipped to the page, dimmed for
     // legibility). The content key stays on the inner node so `detail_is_mobile`
     // keeps measuring the pane.
@@ -70,8 +89,10 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 }
 
 /// The cover + queue content, laid out for the given width. Keyed
-/// "now-playing-page" (the node `detail_is_mobile` measures).
-fn page_content(mobile: bool, hero: El, queue: El) -> El {
+/// "now-playing-page" (the node `detail_is_mobile` measures). `top_offset`
+/// vertically centres the cover (its own top padding) to match the queue's first
+/// row, so the two columns read as one centred pair.
+fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
     if mobile {
         // Stacked: the cover centred over the queue, generous padding around.
         col()
@@ -83,10 +104,10 @@ fn page_content(mobile: bool, hero: El, queue: El) -> El {
             .child(row().key("np-hero-row").justify_center().child(hero))
             .child(queue.grow(1.0))
     } else {
-        // Side by side: the cover column is padded and TOP-aligned on the left so
-        // its top meets the queue's first row (the queue's top inset matches
-        // PAGE_PAD); the queue runs to the pane's RIGHT EDGE so its scrollbar is
-        // flush there (the rows keep their own right inset so text clears it).
+        // Side by side: the cover column sits vertically centred on the left (its
+        // top padding == the queue's top inset, so the two line up); the queue
+        // runs to the pane's RIGHT EDGE so its scrollbar is flush there (the rows
+        // keep their own right inset so text clears it).
         row()
             .key("now-playing-page")
             .grow(1.0)
@@ -94,8 +115,8 @@ fn page_content(mobile: bool, hero: El, queue: El) -> El {
             .child(
                 col()
                     .key("np-hero-wrap")
+                    .pt(top_offset)
                     .pl(PAGE_PAD)
-                    .py(PAGE_PAD)
                     .pr(space::SECTION)
                     .child(hero),
             )
@@ -132,16 +153,17 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
         )
 }
 
-/// The hero cover's side (pt): a fraction of the pane on a wide layout (clamped),
-/// fixed on mobile, `COVER_FALLBACK` until the pane is first measured.
-fn cover_side(mobile: bool, pane_w: Option<f32>) -> f32 {
+/// The hero cover's side (pt): a fraction of the pane WIDTH, but also bounded by
+/// the pane HEIGHT (so the cover + its text + padding always fit vertically and
+/// never clip), clamped to `[COVER_MIN, COVER_MAX]`. Fixed on mobile;
+/// `COVER_FALLBACK` until the pane is first measured.
+fn cover_side(mobile: bool, pane_w: Option<f32>, pane_h: Option<f32>) -> f32 {
     if mobile {
-        COVER_MOBILE
-    } else {
-        pane_w.map_or(COVER_FALLBACK, |w| {
-            (w * COVER_FRACTION).clamp(COVER_MIN, COVER_MAX)
-        })
+        return COVER_MOBILE;
     }
+    let by_w = pane_w.map_or(COVER_FALLBACK, |w| w * COVER_FRACTION);
+    let by_h = pane_h.map_or(COVER_MAX, |h| h - COVER_TEXT_H - 2.0 * PAGE_PAD);
+    by_w.min(by_h).clamp(COVER_MIN, COVER_MAX)
 }
 
 /// The big cover plus the title / artist / album, as a fixed-width column (the
@@ -193,9 +215,14 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
 /// "Up Next"). The `np-queue` wrapper carries a unique key (the section's own
 /// root key is "queue") and the grow/min sizing that lets the list fill the
 /// column and run its scrollbar to the pane's right edge.
-fn queue_panel(s: &State, p: &Palette, scale: f32) -> El {
+fn queue_panel(s: &State, p: &Palette, scale: f32, top_inset: f32) -> El {
     col()
         .key("np-queue")
         .min_h(0.0)
-        .child(crate::views::queue::queue_section(s, p, scale, true))
+        .child(crate::views::queue::queue_section(
+            s,
+            p,
+            scale,
+            Some(top_inset),
+        ))
 }

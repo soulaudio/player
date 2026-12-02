@@ -185,12 +185,13 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
     );
 }
 
-/// On a track change the hero cover and the backdrop colour layer must CROSSFADE, not hard-swap:
-/// the outgoing element stays present (running its exit opacity transition) while the incoming one
-/// enters, so both are on screen at once mid-transition. Without an `opacity` transition a keyed
-/// swap is an instant cut and the old element would be gone the very first frame. (In a headless
-/// test no cover ever finishes decoding, so `np_display` never "holds" and the displayed id simply
-/// follows `now_playing_id`, which is what drives the crossfade here.)
+/// On a track change the hero cover must CROSSFADE, not hard-swap: the outgoing cover stays present
+/// (running its exit opacity transition) while the incoming one enters, so both are on screen at
+/// once mid-transition. Without an `opacity` transition a keyed swap is an instant cut and the old
+/// cover would be gone the very first frame. (In a headless test no cover ever finishes decoding, so
+/// `np_display` never "holds" and the displayed id simply follows `now_playing_id`, which is what
+/// drives the crossfade here.) The backdrop morphs by SPRINGING its gradient colours on a stable
+/// `np-backdrop` element instead, so it has no keyed layers to assert here.
 #[test]
 fn now_playing_cover_and_backdrop_crossfade_on_track_change() {
     let env = Env {
@@ -240,12 +241,11 @@ fn now_playing_cover_and_backdrop_crossfade_on_track_change() {
         a_op > 0.0 && a_op < 1.0,
         "the outgoing cover is mid-fade, opacity {a_op}"
     );
-    // The backdrop colour layer crossfades the same way (keyed by the displayed track; `-0` suffix
-    // because no palette decodes in a headless test).
+    // The backdrop is a single stable element that springs its colours (no keyed layers): it stays
+    // mounted across the change rather than crossfading.
     assert!(
-        rt.presented(&format!("np-bg-{a}-0")).is_some()
-            && rt.presented(&format!("np-bg-{b}-0")).is_some(),
-        "both backdrop colour layers are present mid-crossfade"
+        rt.presented("np-backdrop").is_some(),
+        "the backdrop stays mounted (it morphs by springing its gradient colours)"
     );
 }
 

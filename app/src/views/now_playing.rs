@@ -58,10 +58,8 @@ const PAGE_PAD: f32 = 48.0;
 /// COLOURS (via `media::cover_palette`), NOT from the cover's shape.
 const BACKDROP_TINT: f32 = 0.36;
 
-/// Fixed gradient angle (radians) and radial-glow centre (fractions of the pane). Constant across
-/// tracks ON PURPOSE: only the stop COLOURS differ, so the keyed colour layer cross-dissolves
-/// cleanly; seeding the angle/blob per track would rotate/shift the gradient and read as a jump.
-const BACKDROP_ANGLE: f32 = 2.26;
+/// Radial-glow centre (fractions of the pane). Fixed across tracks: only the stop COLOURS differ
+/// between tracks, so the gradient springs cleanly; moving the glow per track would read as a jump.
 const BACKDROP_BLOB: [f32; 2] = [0.72, 0.28];
 
 /// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Deliberately low:
@@ -136,15 +134,7 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(ambient_backdrop(
-            s,
-            p,
-            pane_w,
-            pane_h,
-            scale,
-            display_id,
-            backdrop_pal,
-        ))
+        .child(ambient_backdrop(s, p, pane_w, pane_h, scale, backdrop_pal))
         .child(content)
 }
 
@@ -186,18 +176,19 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
 }
 
 /// An ambient gradient filling the page, built from the displayed cover's THREE DOMINANT COLOURS
-/// (`pal`, held in step with the hero cover): a multi-stop gradient plus a soft colour blob. It's
-/// the album's palette as an abstract gradient, NOT the cover's shape. The COLOUR layer is keyed by
-/// the displayed track and carries an opacity transition, so a change cross-dissolves the old
-/// colours into the new instead of hard-swapping; a FIXED angle/blob keeps everything but the
-/// colours still. `pal` is `None` only before the very first palette lands (a flat theme wash).
+/// (`pal`, held in step with the hero cover): a vertical gradient plus a soft colour blob. It's the
+/// album's palette as an abstract gradient, NOT the cover's shape. The element keeps a STABLE key
+/// and uses `.gradient` + `.radial_gradient`, whose stop colours SPRING in Oklab when they change,
+/// so on a track change the whole backdrop MORPHS smoothly between palettes, with no crossfade and
+/// no dip through the theme colour. (`linear_gradient` does NOT spring, so the old keyed-crossfade
+/// jumped/dipped.) `pal` is `None` only before the first palette lands (a flat theme wash it springs
+/// out of).
 fn ambient_backdrop(
     s: &State,
     p: &Palette,
     pane_w: Option<f32>,
     pane_h: Option<f32>,
     scale: f32,
-    display_id: Option<u32>,
     pal: Option<CoverPalette>,
 ) -> El {
     // Each stop: the theme background mixed `extra` beyond `BACKDROP_TINT` toward the cover colour
@@ -206,43 +197,7 @@ fn ambient_backdrop(
         Some(pal) => p.bg.mix(srgb8(pal[i]), (BACKDROP_TINT + extra).min(0.9)),
         None => p.bg,
     };
-    // FIXED angle + blob (not seeded per track) so only the COLOURS differ between tracks.
     let radius = pane_w.unwrap_or(1400.0) * 0.9;
-    // The colour layer is KEYED by the displayed track (and whether its palette has landed) and
-    // given an opacity transition, so a change CROSSFADES the old colours out while the new fade in
-    // (rune transitions are opt-in; a stable key would just hard-swap). The base `p.bg` fill and the
-    // grain stay stable underneath/on top, so only the colours cross-dissolve.
-    let colours = el()
-        .key(format!(
-            "np-bg-{}-{}",
-            display_id.unwrap_or(0),
-            pal.is_some() as u8
-        ))
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .linear_gradient(
-            BACKDROP_ANGLE,
-            [
-                (0.0, tint(0, 0.0)),
-                (0.5, tint(1, 0.05)),
-                (1.0, tint(2, 0.0)),
-            ],
-        )
-        // A soft off-centre colour glow (the strongest cover colour, fading to clear) gives the
-        // flat gradient some depth without a hard shape.
-        .child(
-            el().key("np-backdrop-blob")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .radial_gradient(
-                    BACKDROP_BLOB,
-                    radius,
-                    [(0.0, tint(2, 0.14)), (1.0, Color::TRANSPARENT)],
-                ),
-        )
-        .transition(Transition::opacity());
     // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
     // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
     // Theme-adaptive polarity: light specks over a dark backdrop, dark specks over a light one.
@@ -254,7 +209,22 @@ fn ambient_backdrop(
         .h_full()
         .clip_rounded(0.0)
         .fill(p.bg)
-        .child(colours)
+        // Vertical gradient (mid tint at the top, darkest at the bottom); its stop colours SPRING
+        // between palettes on this stable element.
+        .gradient(tint(1, 0.06), tint(0, 0.0))
+        // A soft off-centre colour glow (the lightest cover colour, fading to clear) adds depth; its
+        // stops spring too.
+        .child(
+            el().key("np-backdrop-blob")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radial_gradient(
+                    BACKDROP_BLOB,
+                    radius,
+                    [(0.0, tint(2, 0.16)), (1.0, Color::TRANSPARENT)],
+                ),
+        )
         // Film grain on top: a device-resolution BLUE-NOISE tile (high-passed white noise, so it's
         // an even fine stipple not clumpy, theme-adaptive polarity), drawn ~1:1 so it stays a fine,
         // crisp grain rather than a stretched, soft one.

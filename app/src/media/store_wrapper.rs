@@ -119,6 +119,14 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
             self.order.retain(|x| x != k);
         }
     }
+    /// Drop every entry and reset the byte count to zero. Used by `MediaCache::rebind_library`:
+    /// a rescan/rebake renumbers the volatile ids inside `MapKey`, so a surviving entry here
+    /// would otherwise be served for whatever request now owns the reassigned id.
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
     fn touch(&mut self, k: &K) {
         self.order.retain(|x| x != k);
         self.order.push_back(k.clone());
@@ -150,9 +158,12 @@ pub(crate) struct MediaCache {
     /// Core's sealed media store; `None` until a library is present (built by `rebind_library`).
     store: Option<MediaStore>,
     /// Uploaded textures, keyed by (request, bucket). The WARM path: a hit here skips
-    /// `store.get` entirely (no RGBA clone, no re-upload).
+    /// `store.get` entirely (no RGBA clone, no re-upload). Cleared by `rebind_library`: the
+    /// request's id is renumbered on every rescan/rebake, so a surviving entry would serve a
+    /// stale cover for whatever request now owns the reassigned id.
     tex: RefCell<ByteLru<MapKey>>,
     /// ThumbHash placeholder textures, kept separately so they survive a full-thumb eviction.
+    /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
     placeholders: RefCell<HashMap<MapKey, Image>>,
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
@@ -161,6 +172,7 @@ pub(crate) struct MediaCache {
     generation: Cell<u64>,
     /// CONFIRMED real-art presence per track/cover id (playlist classification). `None` until
     /// the id's cover has decoded once. Populated from `pump`'s `MediaFrame::is_real_art`.
+    /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
     art_present: RefCell<HashMap<u32, bool>>,
 }
 
@@ -199,9 +211,17 @@ impl MediaCache {
 
     /// (Re)build the `MediaStore` over the CURRENT library. Called once the library first loads
     /// and again after every rescan swaps it (a stale `Arc<Library>` would resolve against the
-    /// old bake). The persistent disk cache (same `cache_dir`) stays warm across a rebuild; only
-    /// the in-memory texture LRU is kept (it is keyed by `MediaRequest`, still valid).
+    /// old bake). The persistent disk cache (same `cache_dir`) stays warm across a rebuild, but
+    /// the wrapper's own `tex`/`placeholders`/`art_present` caches are CLEARED here, NOT kept:
+    /// `MediaRequest::TrackCover`/`ArtistAvatar` carry a volatile compound id that v9 renumbers
+    /// on every rescan/rebake (ids are sorted by artist/album, so inserting one album shifts
+    /// every later id). A surviving entry would therefore be served for whatever track/artist
+    /// now owns the reassigned id - the "every track shows one wrong cover" bug. The cost (a few
+    /// evicted textures, re-decoded on next request) is paid only on a rescan, and is cheap.
     pub(crate) fn rebind_library(&mut self, host: &PlayerHandle) {
+        self.tex.borrow_mut().clear();
+        self.placeholders.borrow_mut().clear();
+        self.art_present.borrow_mut().clear();
         let Some(lib) = host.core_library() else {
             self.store = None;
             return;
@@ -505,6 +525,25 @@ mod tests {
             lru.get(&2).is_none(),
             "the untouched LRU victim is evicted, not the oldest insert"
         );
+    }
+
+    #[test]
+    fn byte_lru_clear_empties_map_and_resets_bytes() {
+        // `MediaCache::rebind_library` calls this after a rescan renumbers ids: every entry
+        // must be gone AND the byte budget must reset to zero (not just the map emptied), or a
+        // later insert would under-count and evict too late.
+        let mut lru: ByteLru<u32> = ByteLru::new(100);
+        lru.insert(1, mk_img(), 40);
+        lru.insert(2, mk_img(), 40);
+        lru.clear();
+        assert!(lru.get(&1).is_none());
+        assert!(lru.get(&2).is_none());
+        assert!(lru.map.is_empty());
+        assert!(lru.order.is_empty());
+        assert_eq!(lru.bytes, 0);
+        // The reset is real, not cosmetic: a fresh insert right at budget must NOT evict.
+        lru.insert(3, mk_img(), 100);
+        assert!(lru.get(&3).is_some());
     }
 
     // A cheap, non-GPU `rune::Image`: `ImageCache::new` + `.rgba` build decoded mip pixel

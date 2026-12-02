@@ -100,6 +100,12 @@ enum Row {
         k: u32,
         dragged: bool,
     },
+    /// The "Recently played" history-band eyebrow (Now Playing page only).
+    HistoryHeader,
+    /// A recently-played row (newest first): track `id` at natural context
+    /// position `pos`; `h` is its 1-based slot (a stable key). Greyed; clicking
+    /// rewinds there via `Command::Goto(pos)`. Page-only.
+    History { id: u32, pos: u32, h: u32 },
 }
 
 /// Build the flattened row model, top to bottom: the context band (its header, an optional
@@ -143,6 +149,20 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
             }
             if total > CONTEXT_CAP {
                 rows.push(Row::More(total - CONTEXT_CAP));
+            }
+        }
+        // "Recently played" sits below the future bands (newest first): the
+        // actionable up-next/context stay at the top, and scrolling down reveals
+        // the past, greyed and click-to-rewind. Page only (the sidebar rail,
+        // bottom-anchored, never builds this band).
+        if !s.history.is_empty() {
+            rows.push(Row::HistoryHeader);
+            for (hh, &(id, pos)) in s.history.iter().enumerate() {
+                rows.push(Row::History {
+                    id,
+                    pos,
+                    h: (hh + 1) as u32,
+                });
             }
         }
     } else {
@@ -190,6 +210,8 @@ fn row_key(row: &Row) -> Cow<'static, str> {
         Row::ManualHeader => Cow::Borrowed("queue-next-in-queue"),
         Row::DropLine => Cow::Borrowed("drop-line"),
         Row::Manual { i, .. } => Cow::Owned(format!("queue-manual-{i}")),
+        Row::HistoryHeader => Cow::Borrowed("queue-recently-played"),
+        Row::History { h, .. } => Cow::Owned(format!("queue-history-{h}")),
     }
 }
 
@@ -266,6 +288,16 @@ fn build_row(
                 },
             )
         }
+        // History rows only ever appear in the page (top-anchored, non-memoized)
+        // model, so they always direct-build, like the other page rows.
+        Row::HistoryHeader => band_header(
+            "queue-recently-played",
+            t!("queue.recentlyPlayed").to_string(),
+            None,
+            p,
+        )
+        .mt(space::SM),
+        Row::History { id, pos, h } => history_row(s, p, scale, *id, *pos, *h),
     }
 }
 
@@ -532,6 +564,48 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
         .on_press(move |st: &mut State| st.host.send(Command::PlayUpcoming(k)))
 }
 
+/// One "Recently played" row: cover + title/artist, GREYED (it's in the past),
+/// click to rewind straight to it (`Command::Goto(pos)`, its natural context
+/// position). Mirrors [`context_row`] minus the forward semantics; `h` is the
+/// 1-based history slot (stable key, since a track can recur in the history).
+fn history_row(s: &State, p: &Palette, scale: f32, id: u32, pos: u32, h: u32) -> El {
+    let body = row()
+        .key(format!("queue-history-body-{h}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(space::NONE)
+        .center_y()
+        .pl(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .child(
+            cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
+                .key(format!("qcover-h-{h}")),
+        )
+        .child(row_text(s, p, id).pl(space::COZY).grow(1.0));
+    let row_name = s
+        .track(id)
+        .and_then(|t| t.title.clone())
+        .unwrap_or_else(|| t!("library.unknown").to_string());
+    row()
+        .key(format!("queue-history-{h}"))
+        .role("button")
+        .label(row_name)
+        .focusable(true)
+        .gap(space::NONE)
+        .center_y()
+        .pr(space::SM)
+        .cursor(Cursor::Pointer)
+        // Greyed: this track already played. The whole row dims so the band reads
+        // as the past; hover still washes the pill so it's clearly clickable.
+        .opacity(fx::DISABLED)
+        .child(el().key(format!("hist-indent-{h}")).w(space::SM))
+        .child(body)
+        .on_press(move |st: &mut State| st.host.send(Command::Goto(pos)))
+}
+
 /// Clear the manual queue (sits beside the "Next in queue" eyebrow).
 fn clear_button(p: &Palette) -> El {
     el().key("clear-queue")
@@ -601,7 +675,12 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     // The sidebar rail memoizes its rows; the page queue (rendered in the same
     // frame) skips memo to avoid colliding on the global row memo ids.
     let memoize = !top_anchored;
-    if s.up_next.is_empty() && s.context_ids.is_empty() {
+    // On the page, the "Recently played" band alone can carry the view when
+    // nothing is queued or upcoming (the last track just finished). The sidebar
+    // rail never builds history, so there it still reads empty.
+    let empty =
+        s.up_next.is_empty() && s.context_ids.is_empty() && (!top_anchored || s.history.is_empty());
+    if empty {
         return col()
             .key("queue")
             .grow(1.0)
@@ -789,6 +868,38 @@ mod tests {
                 "queue-context-4", // j=1
                 "queue-context-5", // j=2
             ]
+        );
+    }
+
+    #[test]
+    fn the_page_model_appends_a_recently_played_band_but_the_rail_never_does() {
+        let mut s = queue_state();
+        s.up_next = vec![10];
+        s.context_ids = vec![30, 40];
+        // `history` is newest-first: `(id, natural pos)`. The page appends the
+        // "Recently played" band BELOW the future bands, in order; `h` is the
+        // 1-based slot (a stable key).
+        s.history = vec![(90, 8), (80, 7), (70, 6)];
+        assert_eq!(
+            page_model_keys(&s),
+            vec![
+                "queue-next-in-queue",
+                "queue-manual-0",
+                "queue-next-from",
+                "queue-context-2", // j=0 (soonest context)
+                "queue-context-3", // j=1
+                "queue-recently-played",
+                "queue-history-1", // newest played
+                "queue-history-2",
+                "queue-history-3", // oldest shown
+            ]
+        );
+        // The sidebar rail (bottom-up) must NOT build the history band.
+        assert!(
+            !model_keys(&s)
+                .iter()
+                .any(|k| k.starts_with("queue-history") || k == "queue-recently-played"),
+            "history is a Now Playing page band, never the sidebar rail"
         );
     }
 

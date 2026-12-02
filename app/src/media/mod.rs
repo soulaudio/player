@@ -63,7 +63,11 @@ pub(crate) type CoverPalette = [[u8; 3]; 3];
 /// GPU page (never evicting cover thumbs); beyond it the tile mildly magnifies on huge HiDPI panes.
 const GRAIN_MIN: u32 = 512;
 const GRAIN_MAX: u32 = 2048;
-const GRAIN_BUCKET: u32 = 128;
+const GRAIN_BUCKET: u32 = 256;
+
+/// Spreads the (small) high-pass residual across the alpha range so the grain is visible before the
+/// backdrop's overlay opacity scales it. Clamped to [0, 1] after.
+const GRAIN_SPREAD: f32 = 1.5;
 
 /// Integer hash -> [0, 1): cheap deterministic per-pixel white noise.
 fn grain_hash(x: i32, y: i32, seed: u32) -> f32 {
@@ -79,28 +83,43 @@ fn grain_hash(x: i32, y: i32, seed: u32) -> f32 {
     (h & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
-/// Build the film-grain tile at `dim`² texels. CRISP FINE grain needs 1 texel per DEVICE pixel, so
-/// the caller sizes `dim` to the backdrop's device pixels and the backdrop draws it ~1:1: magnifying
-/// a smaller tile blurs and enlarges the grain, and minifying a larger one mip-averages it to mush
-/// (both were why the old stretched tile looked soft and coarse). Fine grain is a SINGLE
-/// high-frequency layer (per-pixel white noise), NOT fractal/fBm whose low-frequency octaves read as
-/// cloudy clumps. Encoded SIGNED as one RGBA layer, white where the value is positive and black
-/// where negative with alpha = |value|: composited src-over the lobes lighten and darken
-/// symmetrically, so it textures without greying the gradient (rune has no blend modes). The
-/// backdrop's low overlay opacity keeps the amplitude in the tasteful ~2% range (high amplitude, not
-/// fine cells, is what reads as TV static). Deterministic.
-fn make_grain(dim: u32) -> rune::Pixels {
-    let n = (dim * dim) as usize;
+/// Build the film-grain tile at `dim`² texels, sized by the caller to the backdrop's DEVICE pixels
+/// so it draws ~1:1 (stretching is what made earlier grain soft and oversized on HiDPI). The look
+/// is BLUE NOISE, the modern grainy-gradient fix for "clumpy": start from white noise, then HIGH-PASS
+/// it (subtract each pixel's 8-neighbour mean). Removing the local mean strips the low frequencies
+/// that make white noise clump into random dense/sparse patches, leaving an even, fine stipple whose
+/// amplitude is bell-shaped (most pixels near zero, a few strong) -> subtle, not chunky. `dark` picks
+/// a THEME-ADAPTIVE single polarity: light specks over a dark backdrop, dark specks over a light one
+/// (cleaner than black specks muddying a dark wash); `|residual|` -> alpha, so plain src-over alpha
+/// (rune has no blend modes) textures without greying. The overlay opacity sets the final strength.
+fn make_grain(dim: u32, dark: bool) -> rune::Pixels {
+    let d = dim as usize;
+    let n = d * d;
+    // White-noise field in [0, 1], then high-pass it below.
+    let mut w = vec![0f32; n];
+    for (i, v) in w.iter_mut().enumerate() {
+        *v = grain_hash((i % d) as i32, (i / d) as i32, 0x9e37_79b9);
+    }
+    let di = d as i32;
+    // Toroidal fetch, so the tile has no edge seam.
+    let at = |x: i32, y: i32| w[(y.rem_euclid(di) as usize) * d + x.rem_euclid(di) as usize];
+    let rgb = if dark { 255u8 } else { 0u8 };
     let mut rgba = vec![0u8; n * 4];
     let (chunks, _) = rgba.as_chunks_mut::<4>();
-    let w = dim as i32;
-    for (idx, px) in chunks.iter_mut().enumerate() {
-        let (x, y) = (idx as i32 % w, idx as i32 / w);
-        // Signed per-pixel white noise in [-1, 1): one high-frequency layer, no fBm clumping.
-        let s = grain_hash(x, y, 0x9e37_79b9) * 2.0 - 1.0;
-        let a = (s.abs() * 255.0) as u8;
-        let c = if s >= 0.0 { 255 } else { 0 };
-        *px = [c, c, c, a];
+    for (i, px) in chunks.iter_mut().enumerate() {
+        let (x, y) = ((i % d) as i32, (i / d) as i32);
+        // High-pass = centre minus the mean of its 8 neighbours (a 3x3 Laplacian-of-mean).
+        let neigh = at(x - 1, y - 1)
+            + at(x, y - 1)
+            + at(x + 1, y - 1)
+            + at(x - 1, y)
+            + at(x + 1, y)
+            + at(x - 1, y + 1)
+            + at(x, y + 1)
+            + at(x + 1, y + 1);
+        let hp = w[i] - neigh / 8.0;
+        let a = ((hp * GRAIN_SPREAD).abs().min(1.0) * 255.0) as u8;
+        *px = [rgb, rgb, rgb, a];
     }
     let pixels = rune::Pixels::new();
     pixels.set(dim, dim, rgba);
@@ -210,7 +229,9 @@ pub(crate) struct MediaCache {
     /// side length: `(dim, tile)`. Regenerated only when the bucketed device size changes (a
     /// resize crossing a `GRAIN_BUCKET` boundary), reused as a cheap `Pixels` clone otherwise;
     /// `None` until the backdrop first paints, so tests that never open Now Playing pay nothing.
-    grain: RefCell<Option<(u32, rune::Pixels)>>,
+    /// Keyed `(dim, dark)` since the tile's speck colour is theme-adaptive (light on dark bg, dark
+    /// on light).
+    grain: RefCell<Option<(u32, bool, rune::Pixels)>>,
     /// Memoized content stamp per source key (size-INDEPENDENT, so keyed by `MediaKey` alone, not
     /// bucketed: folding size in here would re-read tags per display size and defeat the
     /// no-per-frame-tag-read goal). Keeps `image` off the tag parser / filesystem on every frame a
@@ -565,17 +586,19 @@ impl MediaCache {
     }
 
     /// The film-grain tile sized for a backdrop of `device_px` (its larger device-pixel side), so
-    /// it draws ~1:1 and stays crisp. Bucketed + clamped, cached, and rebuilt only when the bucket
-    /// changes. Returns a cheap `Pixels` clone (shared `Arc` inside).
-    pub(crate) fn grain(&self, device_px: u32) -> rune::Pixels {
+    /// it draws ~1:1 and stays crisp. `dark` picks the speck polarity for the theme. Bucketed +
+    /// clamped, cached, and rebuilt only when the bucket or polarity changes. Returns a cheap
+    /// `Pixels` clone (shared `Arc` inside).
+    pub(crate) fn grain(&self, device_px: u32, dark: bool) -> rune::Pixels {
         let dim = (device_px / GRAIN_BUCKET * GRAIN_BUCKET).clamp(GRAIN_MIN, GRAIN_MAX);
-        if let Some((d, px)) = self.grain.borrow().as_ref()
+        if let Some((d, dk, px)) = self.grain.borrow().as_ref()
             && *d == dim
+            && *dk == dark
         {
             return px.clone();
         }
-        let px = make_grain(dim);
-        *self.grain.borrow_mut() = Some((dim, px.clone()));
+        let px = make_grain(dim, dark);
+        *self.grain.borrow_mut() = Some((dim, dark, px.clone()));
         px
     }
 

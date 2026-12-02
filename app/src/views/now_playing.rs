@@ -59,10 +59,10 @@ const PAGE_PAD: f32 = 48.0;
 const BACKDROP_TINT: f32 = 0.36;
 
 /// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Deliberately low:
-/// fine grain reads as tasteful film grain only at a small amplitude (~2% of range); turning it up
-/// is what makes even 1-pixel grain look like TV static. The grain is symmetric (lightens + darkens
-/// equally), so it textures the wash without greying it.
-const GRAIN_ALPHA: f32 = 0.085;
+/// fine grain reads as tasteful modern grain only at a small amplitude (~3-5% of range); turning it
+/// up is what makes it look like TV static. The blue-noise, bell-shaped amplitude means most pixels
+/// are near-invisible and only a few specks carry the texture.
+const GRAIN_ALPHA: f32 = 0.16;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue. A theme-aligned
@@ -182,8 +182,9 @@ fn ambient_backdrop(
     let radius = pane_w.unwrap_or(1400.0) * 0.9;
     // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
     // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
+    // Theme-adaptive polarity: light specks over a dark backdrop, dark specks over a light one.
     let grain_px = (pane_w.unwrap_or(1400.0).max(pane_h.unwrap_or(900.0)) * scale) as u32;
-    let grain = s.media.grain(grain_px);
+    let grain = s.media.grain(grain_px, p.bg.luminance() < 0.5);
     el().key("np-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
@@ -211,9 +212,9 @@ fn ambient_backdrop(
                     [(0.0, tint(2, 0.14)), (1.0, Color::TRANSPARENT)],
                 ),
         )
-        // Film grain on top: a device-resolution SIGNED white-noise tile (lightens + darkens
-        // symmetrically, so it textures without greying), drawn ~1:1 so it stays a fine, crisp
-        // grain rather than a stretched, soft one.
+        // Film grain on top: a device-resolution BLUE-NOISE tile (high-passed white noise, so it's
+        // an even fine stipple not clumpy, theme-adaptive polarity), drawn ~1:1 so it stays a fine,
+        // crisp grain rather than a stretched, soft one.
         .child(
             el().key("np-grain")
                 .absolute(0.0, 0.0)

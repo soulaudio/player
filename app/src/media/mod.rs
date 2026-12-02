@@ -52,6 +52,86 @@ const ART_PRESENT_CAP: usize = 16_384;
 /// would otherwise pin the resolution and serve the small thumb for the large request).
 type CacheKey = (MediaKey, Tier, u32);
 
+/// Three dominant cover colours (sRGB, 0..=255), darkest to lightest. Extracted from a cover's
+/// ThumbHash; drives the Now Playing page's ambient gradient.
+pub(crate) type CoverPalette = [[u8; 3]; 3];
+
+/// Side (px) of the monochrome film-grain tile overlaid on the Now Playing backdrop. Kept well
+/// under the pixel atlas (1024) so it shares the atlas with cover textures; the backdrop scales it
+/// across the whole page with `SurfaceFit::Fill`.
+const GRAIN_DIM: u32 = 420;
+
+/// Build the static film-grain tile: `GRAIN_DIM`² monochrome RGBA noise at full alpha (the
+/// backdrop overlay's own opacity sets the strength). Deterministic (fixed-seed xorshift), so it's
+/// one small allocation at startup and never changes.
+fn make_grain() -> rune::Pixels {
+    let n = (GRAIN_DIM * GRAIN_DIM) as usize;
+    let mut rgba = vec![0u8; n * 4];
+    let (chunks, _) = rgba.as_chunks_mut::<4>();
+    // xorshift32, a fixed non-zero seed: cheap, good-enough white noise for grain.
+    let mut state: u32 = 0x9E37_79B9;
+    for px in chunks {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let v = (state >> 24) as u8;
+        *px = [v, v, v, 255];
+    }
+    let pixels = rune::Pixels::new();
+    pixels.set(GRAIN_DIM, GRAIN_DIM, rgba);
+    pixels
+}
+
+/// Extract three dominant colours from a small sRGB RGBA buffer (a decoded ThumbHash) by k-means.
+/// Deterministic (luminance-spread init, fixed iterations), returned darkest-first.
+fn palette_from_rgba(rgba: &[u8]) -> CoverPalette {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let px: Vec<[f32; 3]> = pixels
+        .iter()
+        .filter(|c| c[3] > 24)
+        .map(|c| [f32::from(c[0]), f32::from(c[1]), f32::from(c[2])])
+        .collect();
+    let lum = |p: &[f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    if px.is_empty() {
+        return [[32, 32, 40], [56, 56, 68], [92, 92, 108]];
+    }
+    let mut order: Vec<usize> = (0..px.len()).collect();
+    order.sort_by(|&a, &b| lum(&px[a]).total_cmp(&lum(&px[b])));
+    let mut cen = [
+        px[order[order.len() / 6]],
+        px[order[order.len() / 2]],
+        px[order[order.len() * 5 / 6]],
+    ];
+    for _ in 0..8 {
+        let mut sum = [[0.0f32; 3]; 3];
+        let mut cnt = [0u32; 3];
+        for p in &px {
+            let best = cen
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da: f32 = a.iter().zip(p).map(|(x, y)| (x - y).powi(2)).sum();
+                    let db: f32 = b.iter().zip(p).map(|(x, y)| (x - y).powi(2)).sum();
+                    da.total_cmp(&db)
+                })
+                .map_or(0, |(k, _)| k);
+            for (s, &v) in sum[best].iter_mut().zip(p) {
+                *s += v;
+            }
+            cnt[best] += 1;
+        }
+        for (k, c) in cen.iter_mut().enumerate() {
+            if cnt[k] > 0 {
+                for (cc, &s) in c.iter_mut().zip(&sum[k]) {
+                    *cc = s / cnt[k] as f32;
+                }
+            }
+        }
+    }
+    cen.sort_by(|a, b| lum(a).total_cmp(&lum(b)));
+    cen.map(|c| c.map(|v| v.clamp(0.0, 255.0) as u8))
+}
+
 /// The canonical set of resolution buckets, for enumerating a key's slots in `forget_path`.
 const BUCKETS: [u32; 3] = [128, 256, 512];
 
@@ -96,6 +176,14 @@ pub(crate) struct MediaCache {
     /// ThumbHash placeholder textures, keyed per size slot (each disk entry's sidecar is its own
     /// hash), so a placeholder survives the full thumb's eviction and re-decode.
     placeholders: RefCell<BoundedCache<CacheKey, Image>>,
+    /// Three dominant colours (sRGB) extracted from each cover's ThumbHash, keyed by `MediaKey`
+    /// (size-independent). Drives the Now Playing page's ambient gradient. Filled lazily when a
+    /// placeholder is built (so it rides the decode the cover already does).
+    palettes: RefCell<BoundedCache<MediaKey, CoverPalette>>,
+    /// Static film-grain tile (`GRAIN_DIM`² monochrome noise) overlaid on the Now
+    /// Playing ambient backdrop so the colour gradient reads grainy, not flat.
+    /// Built once at startup; the backdrop draws it with `SurfaceFit::Fill`.
+    grain: rune::Pixels,
     /// Memoized content stamp per source key (size-INDEPENDENT, so keyed by `MediaKey` alone, not
     /// bucketed: folding size in here would re-read tags per display size and defeat the
     /// no-per-frame-tag-read goal). Keeps `image` off the tag parser / filesystem on every frame a
@@ -180,6 +268,8 @@ impl MediaCache {
             failed: RefCell::new(BoundedCache::new(FAILED_CAP)),
             disk: None,
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
+            palettes: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
+            grain: make_grain(),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
             scan_formats: RefCell::new(BoundedCache::new(SCAN_FORMAT_CAP)),
             art_present: Arc::new(Mutex::new(BoundedCache::new(ART_PRESENT_CAP))),
@@ -427,6 +517,9 @@ impl MediaCache {
             return Some(img);
         }
         let (pw, ph, prgba) = disk::placeholder_rgba(hash)?;
+        self.palettes
+            .borrow_mut()
+            .insert(ck.0.clone(), palette_from_rgba(&prgba));
         let img = cache.rgba(pw, ph, prgba);
         self.placeholders
             .borrow_mut()
@@ -436,6 +529,17 @@ impl MediaCache {
 
     fn cached_placeholder(&self, ck: &CacheKey) -> Option<Image> {
         self.placeholders.borrow().get(ck).cloned()
+    }
+
+    /// The three dominant colours for `key`'s cover, once its ThumbHash has been decoded (which the
+    /// normal cover request triggers). `None` until then; the caller falls back to a flat backdrop.
+    pub(crate) fn cover_palette(&self, key: &MediaKey) -> Option<CoverPalette> {
+        self.palettes.borrow().get(key).copied()
+    }
+
+    /// The static film-grain tile for the Now Playing backdrop (see [`make_grain`]).
+    pub(crate) fn grain(&self) -> &rune::Pixels {
+        &self.grain
     }
 
     /// Memoized `stamp_for`: compute the content stamp once per key and cache it (`None`

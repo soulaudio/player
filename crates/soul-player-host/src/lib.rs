@@ -21,6 +21,7 @@ pub mod analyzer;
 pub mod device_transport;
 pub mod eq;
 pub mod generated_cover;
+mod media_remote; // Task 2 fills this in; declare it now so the crate layout is set.
 // Public (not just `mod`) so the crate's own integration tests
 // (`tests/remote_e2e.rs`, a separate crate) can drive the exact same
 // login/fetch_index/RemoteLibrary/DownloadCache path
@@ -86,6 +87,23 @@ pub use soul_player_backend::{
     album_tracklist, disc_track_key, is_unlocated_album_identity_key, journal,
     unlocated_album_identity_key,
 };
+
+/// The sanctioned media layer, re-exported so the app can reach it without a direct
+/// `soul-audio-*` dependency (the app depends only on this crate).
+pub mod media {
+    pub use soul_audio_media::{
+        AlbumKey, ArtSource, DisplaySize, EncodedImage, Image, MediaConfig, MediaEntity,
+        MediaFrame, MediaRequest, MediaStore, RemoteMediaSource, Tier, album_seed, artist_seed,
+        decode_local_image,
+    };
+    // `HostRemote` (the host's `RemoteMediaSource` impl) is re-exported here once
+    // Task 2 defines it in `media_remote`; the placeholder module compiles but has
+    // no public item yet.
+}
+
+/// The core library type, re-exported so the app can name the `Arc<_>` it passes to
+/// `MediaStore::new` without depending on `soul-audio-library` directly.
+pub use soul_audio_library::Library as CoreLibrary;
 
 type Subscriber = Box<dyn Fn(Event) + Send>;
 /// A handler for a background (watcher-triggered) library refresh (see
@@ -2591,6 +2609,18 @@ impl PlayerHandle {
         let lib = self.inner.library.lock().expect("library mutex").clone()?;
         let path = lib.path_of(id)?;
         cover_bytes(&path)
+    }
+
+    /// The current sanctioned core library handle, if one is loaded. Cloned, so the
+    /// caller holds a stable snapshot; it goes stale when the library is swapped
+    /// (every rescan), which is why `MediaCache::rebind_library` re-fetches it.
+    pub fn core_library(&self) -> Option<Arc<CoreLibrary>> {
+        self.inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .map(|l| l.core())
     }
 
     /// The album's side-file listing (roles, dims, names), resolved under the library

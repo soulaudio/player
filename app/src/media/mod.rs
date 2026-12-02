@@ -9,6 +9,7 @@ pub(crate) mod decode;
 pub(crate) mod disk;
 pub(crate) mod key;
 pub(crate) mod pool;
+pub(crate) mod store_wrapper;
 
 pub(crate) use key::{DisplaySize, MediaKey, Tier};
 

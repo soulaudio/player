@@ -165,7 +165,7 @@ fn cell(
 ///
 /// The whole section (header + every disc's caption + every grid row) is ONE
 /// `El::virtual_rows` list over this model, so layout builds only the on-screen window
-/// of rows, which is the ONLY reason [`cell`] -- and so `State::media::scan_image` -- is
+/// of rows, which is the ONLY reason [`cell`] -- and so `State::media_v2::scan_image` -- is
 /// ever called for an off-screen scan: before this, [`section`] built an `El` (and so
 /// scheduled a decode) for every scan unconditionally on first paint, however many were
 /// actually visible. Pure: the row math is unit-tested without a Rune runtime.
@@ -266,7 +266,7 @@ fn scan_row(
 ///
 /// The whole section -- header, captions and every grid row -- is ONE
 /// `El::virtual_rows` list, so only the rows in (and just around) the album page's
-/// scroll viewport are ever built: only a BUILT cell calls `State::media::scan_image`,
+/// scroll viewport are ever built: only a BUILT cell calls `State::media_v2::scan_image`,
 /// so an off-screen scan schedules no decode until it is scrolled near. Grid rows are a
 /// VARIABLE height (`cell_w * aspect`, Task 4's clamp), unlike a browse grid's fixed
 /// square card, so there is no single exact row stride to window by; `cell_w` (a

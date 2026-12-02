@@ -14571,6 +14571,21 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         }
     }
 
+    // `views::scans::overlay` actually renders through `media_v2` (the wrapper), not the old
+    // `s.media`: wire + rebind it the same way `scenes::scene_album_scans` does (a `--scene` runs
+    // before `setup_art` wires/rebinds it too), then warm every scan's full-size texture through
+    // `warm_scan_for_scene` so the viewer's `scan_image` call resolves to a decoded frame instead
+    // of the placeholder.
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.rebind_library(&s.host);
+    let want_v2 = media::CoreDisplaySize {
+        px: 2048.0,
+        scale: 2.0,
+    };
+    for it in &model.items {
+        warm_scan_for_scene(&s, album, it, want_v2);
+    }
+
     s.open_album = Some(AlbumRef {
         key: 0,
         name: "A".into(),
@@ -14970,17 +14985,23 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     let model = s.scan_model(&album).expect("image scans");
     let len = model.items.len();
     assert!(len >= 3, "need at least three scans to have two neighbours");
-    // The full-size media key for item `i` (the same stamp scheme the cache keys on).
-    let full_key = |i: usize| {
-        let it = &model.items[i];
-        media::MediaKey::Scan {
-            source_uid: album.source_uid,
-            album_uid: album.album_uid,
-            index: it.index,
-            stamp: media::key::mix_stamp(it.content_key, it.size, it.mtime_s),
-        }
+    // `prefetch_viewer` now warms through `media_v2` (the wrapper), not the old `s.media`: wire +
+    // rebind it the same way `scenes::warm_scan_for_scene` does, so its `scan_image` calls
+    // actually schedule a decode instead of hitting the unwired/store-less no-op path.
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.rebind_library(&s.host);
+    // The faithful, non-scheduling warmth probe (the old `s.media.cached(key, Full)`): has the
+    // prefetch's decode for item `i` LANDED via `settle`? `warmed_for_test` reads only what the
+    // pool actually completed (recorded in `MediaCache::land`), so the probe never itself warms a
+    // neighbour. Going through `scan_image` instead would `store.get` a cold entry, schedule a
+    // fresh decode, and race `settle` under full-suite parallel load - masking a broken prefetch
+    // and flaking intermittently.
+    let scan_req = |i: usize| media::MediaRequest::Scan {
+        source_uid: album.source_uid,
+        album_uid: album.album_uid,
+        index: model.items[i].index,
     };
-    let keys: Vec<media::MediaKey> = (0..len).map(full_key).collect();
+    let is_warm = |st: &State, i: usize| st.media_v2.warmed_for_test(&scan_req(i));
 
     open_scans_viewer(&mut s, album, 0);
     // Step to the middle: the current page and both neighbours (0, 1, 2) warm. The prefetch
@@ -14988,29 +15009,19 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     // cache assertions.
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(s.scans_viewer.unwrap().cur, 1);
-    s.media.settle();
-    for (i, key) in keys.iter().take(3).enumerate() {
-        assert!(
-            s.media.cached(key.clone(), media::Tier::Full).is_some(),
-            "a step warms neighbour {i}"
-        );
+    s.media_v2.settle();
+    for i in 0..3 {
+        assert!(is_warm(&s, i), "a step warms neighbour {i}");
     }
 
     // Jump to the last page: it clamps (never requests index `len`) and still warms the last
     // page and its left neighbour.
     assert!(viewer_key(&mut s, &Key::End, false));
     assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
-    s.media.settle();
+    s.media_v2.settle();
+    assert!(is_warm(&s, len - 1), "the last page is warm");
     assert!(
-        s.media
-            .cached(keys[len - 1].clone(), media::Tier::Full)
-            .is_some(),
-        "the last page is warm"
-    );
-    assert!(
-        s.media
-            .cached(keys[len - 2].clone(), media::Tier::Full)
-            .is_some(),
+        is_warm(&s, len - 2),
         "the last page's left neighbour is warm"
     );
 }

@@ -247,6 +247,14 @@ pub(crate) struct MediaCache {
     /// (core keys custom art by entity, and these are raw paths with no entity); this is the
     /// wrapper's own memory cache so a steady re-render or a pan/zoom does not re-decode.
     path_tex: RefCell<ByteLru<(PathBuf, u32)>>,
+    /// Test-only: the set of requests whose `full` decode has LANDED via `pump`/`settle` (see
+    /// `land`). The faithful, non-scheduling warmth probe the old `MediaCache::cached` gave the
+    /// prefetch test: recorded at the instant the pool completion lands, so it is immune to the
+    /// extra failure modes a `scan_image`-based probe would add (self-scheduling a cold entry,
+    /// a post-`settle` mem eviction, a headless texture-upload hiccup) - any of which flakes
+    /// under full-suite parallel load.
+    #[cfg(test)]
+    warmed: RefCell<HashSet<MediaRequest>>,
 }
 
 impl Default for MediaCache {
@@ -268,6 +276,8 @@ impl MediaCache {
             art_present: RefCell::new(HashMap::new()),
             present_custom_stems: RefCell::new(HashSet::new()),
             path_tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
+            #[cfg(test)]
+            warmed: RefCell::new(HashSet::new()),
         }
     }
 
@@ -297,6 +307,8 @@ impl MediaCache {
         self.tex.borrow_mut().clear();
         self.placeholders.borrow_mut().clear();
         self.art_present.borrow_mut().clear();
+        #[cfg(test)]
+        self.warmed.borrow_mut().clear();
         let Some(lib) = host.core_library() else {
             self.store = None;
             return;
@@ -433,6 +445,8 @@ impl MediaCache {
             for &b in &BUCKETS {
                 self.tex.borrow_mut().remove(&(req.clone(), b));
             }
+            #[cfg(test)]
+            self.warmed.borrow_mut().insert(req.clone());
         }
     }
 
@@ -695,6 +709,15 @@ impl MediaCache {
     #[cfg(test)]
     pub(crate) fn note_present_for_test(&self, stem: String) {
         self.present_custom_stems.borrow_mut().insert(stem);
+    }
+
+    /// Test-only, NON-SCHEDULING warmth probe: has `req`'s `full` decode landed via `pump`/
+    /// `settle`? Unlike calling `scan_image`/`image` (which would `store.get` a cold entry and
+    /// schedule a fresh decode), this only reads what the pool actually completed, so a test can
+    /// assert the PREFETCH warmed a neighbour without the probe itself warming it.
+    #[cfg(test)]
+    pub(crate) fn warmed_for_test(&self, req: &MediaRequest) -> bool {
+        self.warmed.borrow().contains(req)
     }
 
     #[cfg(test)]

@@ -759,8 +759,9 @@ impl MediaCache {
     /// pool pumps via `AppHandle::update`). Always terminates: every decode lands in `mem`/`failed`
     /// (a panicking one recovers to `Failed`), draining `inflight`.
     // `#[allow(dead_code)]`: Task 10 moved the `--scene` warm driver (the only non-test
-    // production caller) onto `media_v2.settle`; this retained method is now reached only by this
-    // module's tests. Temporary until Task 13 deletes the old `MediaCache`.
+    // production caller) onto `media_v2.settle`; this retained method is now reached only by
+    // tests (this module's own, plus `tests.rs`, `views/player.rs`'s, and `media_bench.rs`).
+    // Temporary until Task 13 deletes the old `MediaCache`.
     #[allow(dead_code)]
     pub(crate) fn settle(&self) {
         loop {

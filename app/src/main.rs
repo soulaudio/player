@@ -674,11 +674,6 @@ struct State {
     /// ([`playlists::PlaylistStore::load`]). Every mutation
     /// (create/rename/delete/reorder) persists through the store itself.
     playlists: playlists::PlaylistStore,
-    /// User-uploaded custom covers for artists/albums (the old app's "Edit
-    /// Artwork"), loaded from `<config>/covers` at startup. A set cover wins
-    /// over the generated/embedded art everywhere that artist/album appears
-    /// (grid cards + detail heroes). Mirrors the playlist custom-cover store.
-    covers: covers::CoverStore,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1064,9 +1059,6 @@ struct State {
     /// `pending_open` (their track ids would be resolved against a library that's about to
     /// be replaced) and are opened when it lands (`apply_startup_scan`).
     startup_scan_pending: bool,
-    /// The incomplete sources last logged as deferring the retirement of legacy
-    /// title-keyed covers (see [`deferral_changed`]); empty when nothing waits.
-    cover_retirement_waiting: Vec<String>,
     /// Whether **exclusive** (bit-perfect) output is requested (persisted), rendered
     /// as a toggle in Settings → Output. Applies to the next playback session; the
     /// device may fall back to shared if it can't open exclusive (reflected live in
@@ -1319,9 +1311,6 @@ impl State {
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
-        // Load user-uploaded custom artist/album covers from `<config>/covers`
-        // (empty if the folder doesn't exist / nothing has been set yet).
-        let covers = covers::CoverStore::load();
         // Seed the per-source status from the host (its configured set, each with
         // live availability). Counts are 0 until the first rescan's WatchUpdate,
         // live edits refresh the full status via apply_watch.
@@ -1388,7 +1377,6 @@ impl State {
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
-            covers,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -1491,7 +1479,6 @@ impl State {
             output_transports: Default::default(),
             pending_open: Vec::new(),
             startup_scan_pending: false,
-            cover_retirement_waiting: Vec::new(),
             exclusive: config::load_output_exclusive(),
             exclusive_strict: config::load_output_exclusive_strict(),
             replaygain_mode,
@@ -2638,17 +2625,13 @@ fn heal_fixes(
 /// Re-attach user data to a root's rebuilt identity BY FILE PATH, after an identity
 /// reset re-minted its `source_uid` (so every stored `(source_uid, uid)` /
 /// `(source_uid, album_uid)` ref is stale). Runs once per reset, from
-/// [`apply_watch`], against the freshly published library:
-///
-/// - **Playlists** re-resolve each stale ref through the locator / audio-key / MBID
-///   fallbacks ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so
-///   the entry points at the same song under its new ref (not missing).
-/// - **Custom album covers** re-attach from `covers/index.tsv` (the path identity a
-///   cover was stored under) to the album's new uid stem
-///   ([`covers::CoverStore::reattach_by_path`]), copied losslessly.
+/// [`apply_watch`], against the freshly published library: playlists re-resolve
+/// each stale ref through the locator / audio-key / MBID fallbacks
+/// ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so the entry
+/// points at the same song under its new ref (not missing).
 ///
 /// Nothing is read through the old uids: the new uids are resolved from the live
-/// catalog, and only a path identity bridges the old and new covers.
+/// catalog.
 fn reattach_after_identity_reset(s: &mut State) {
     // Heal every playlist against the new library. Clone each playlist's entries so
     // the resolve (borrows the host) and the heal (borrows the store mutably) don't
@@ -2663,21 +2646,6 @@ fn reattach_after_identity_reset(s: &mut State) {
         if !fixes.is_empty() {
             s.playlists.heal(id, fixes);
         }
-    }
-    // Re-attach custom album covers by their stable path identity. `grouped_albums`
-    // has already stamped each album's fresh uid identity + path key (the cache was
-    // refilled against the new library above).
-    let albums = s.grouped_albums();
-    let reattached = s.covers.reattach_by_path(
-        albums
-            .iter()
-            .map(|a| (&a.identity, a.identity_key.as_str())),
-    );
-    if reattached > 0 {
-        tracing::info!(
-            reattached,
-            "re-attached custom album covers by path after an identity reset"
-        );
     }
 }
 
@@ -2713,8 +2681,7 @@ fn reconcile_loudness(s: &State) {
 
 /// Whether every configured source has landed: the startup scan landed, no
 /// scan running, no remote connect or reconnect in flight, every listed source enabled and reachable, and every configured
-/// remote listed. Until then an album that showed a legacy title-keyed cover
-/// may still be missing, so the legacy file is not retired yet.
+/// remote listed.
 #[cfg(test)]
 fn source_set_complete(s: &State) -> bool {
     incomplete_sources(s).is_empty()
@@ -2746,9 +2713,8 @@ fn apply_album_identities(
                 source_uid: r.source_uid,
                 album_uid: r.album_uid,
             },
-            _ => covers::AlbumIdentity::new(key.clone()),
+            _ => covers::AlbumIdentity::new(key),
         };
-        album.identity_key = key;
     }
 }
 
@@ -2825,6 +2791,7 @@ pub(crate) fn scan_model_from_views(
 /// source, and each configured remote not listed yet. Remote URLs compare
 /// normalized (`views::settings::normalize_remote_url`, case-insensitive), so a
 /// persisted `http://h/` and a live `http://h` are one source.
+#[cfg(test)]
 fn incomplete_sources(s: &State) -> Vec<String> {
     use views::settings::normalize_remote_url as norm;
     let same = |a: &str, b: &str| norm(a).eq_ignore_ascii_case(norm(b));
@@ -2862,21 +2829,6 @@ fn incomplete_sources(s: &State) -> Vec<String> {
     out
 }
 
-/// Record `now`, the sources a legacy-cover retirement waits for (empty when
-/// none), in `last`; `true` when a non-empty set differs from the one recorded,
-/// i.e. when the deferral is worth logging.
-fn deferral_changed(last: &mut Vec<String>, now: &[String]) -> bool {
-    if now.is_empty() {
-        last.clear();
-        return false;
-    }
-    if last.as_slice() == now {
-        return false;
-    }
-    *last = now.to_vec();
-    true
-}
-
 /// Guards the one-time `album-<slug>` title-cover migration (Task 12, below) so it runs AT
 /// MOST ONCE per process no matter how many times a library swap calls
 /// `adopt_legacy_album_covers` (every rescan, every Sources edit, every remote connect). The
@@ -2885,63 +2837,16 @@ fn deferral_changed(last: &mut Vec<String>, now: &[String]) -> bool {
 /// the one-time re-link has already happened.
 static LEGACY_TITLE_COVER_MIGRATION: std::sync::Once = std::sync::Once::new();
 
-/// Reconcile the custom album covers against the albums now in the library: note
-/// each album's stable path identity (so a freshly-set uid cover is recorded in
-/// `covers/index.tsv` for a post-reset re-attach), then adopt any pre-v9
-/// (`albumid-`/`album-`) covers to their album uid (see
-/// `CoverStore::adopt_identity_covers`). A cheap no-op while the library is empty
-/// and once no legacy covers remain, so every library replacement calls it.
-///
-/// Also runs the ONE-TIME `media::legacy_migrate::migrate_legacy_title_covers` pass (Task 12),
-/// AFTER the `covers::CoverStore` pass above: `covers::CoverStore` still adopts pre-v9 covers
-/// into ITS OWN `album_identity_stem` scheme (and is still the live, authoritative system until
-/// Task 13 deletes it), but core's `CustomStore` (which `media_v2` is migrating onto) recognizes
-/// only the `albumuid-`/`albumid-` stems, never the retired `album-<slug(title)>` title stem.
-/// Ordering matters: `CoverStore::known` is an in-memory map loaded once (at startup / its own
-/// writes) and never re-scans `custom_dir` on its own, so if this migration's plain
-/// `fs::rename` ran FIRST and stole a legacy file out from under it, `CoverStore`'s own
-/// `adopt_identity_covers` would then find its stale entry's file gone, silently treat it as
-/// "vanished out-of-band", and drop it from `known` without ever recording the uid stem the
-/// file had already received, by moving to a different stem it is still able to see, orphaning
-/// the cover from `CoverStore`'s perspective. Running this AFTER means the common case (the pass
-/// above already adopted-and-retired the file) leaves nothing here to find, and the deferred
-/// case (adopted but not yet retired) already has the uid destination written, so this
-/// migration's own "never overwrite" rule skips it and leaves the legacy file for `CoverStore`
-/// to keep tracking. Reuses the SAME album grouping (`albums`, already carrying each album's
-/// fresh identity) so the title stem and the uid/path stem are derived from one consistent
-/// snapshot.
+/// Run the ONE-TIME `media::legacy_migrate::migrate_legacy_title_covers` pass (Task 12)
+/// against the albums now in the library: core's `CustomStore` (reached through `media_v2`)
+/// recognizes only the `albumuid-`/`albumid-` stems, never the retired
+/// `album-<slug(title)>` title stem a pre-identity app wrote, so this re-links any such file
+/// in place, once per process. A cheap no-op while the library is empty.
 pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
     if s.library.is_empty() {
         return;
     }
     let albums = s.grouped_albums();
-    for a in albums.iter() {
-        s.covers.note_album_identity(&a.identity, &a.identity_key);
-    }
-    if s.covers.has_legacy_album_covers() {
-        let incomplete = incomplete_sources(s);
-        let out = s.covers.adopt_identity_covers(
-            albums
-                .iter()
-                .map(|a| (&a.identity, a.identity_key.as_str(), a.name.as_str())),
-            incomplete.is_empty(),
-        );
-        let waiting: &[String] = if out.kept > 0 { &incomplete } else { &[] };
-        if deferral_changed(&mut s.cover_retirement_waiting, waiting) {
-            tracing::info!(
-                incomplete = %incomplete.join(", "),
-                "deferring retirement of pre-v9 album covers until every source has landed"
-            );
-        }
-        if out.adopted > 0 || out.retired > 0 {
-            tracing::info!(
-                adopted = out.adopted,
-                retired = out.retired,
-                kept = out.kept,
-                "migrated pre-v9 album covers to album uids"
-            );
-        }
-    }
     let mut run_legacy_title_cover_migration = false;
     LEGACY_TITLE_COVER_MIGRATION.call_once(|| run_legacy_title_cover_migration = true);
     if run_legacy_title_cover_migration {

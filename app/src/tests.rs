@@ -2789,7 +2789,10 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media_v2
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "no custom cover yet"
     );
 
@@ -2819,7 +2822,10 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
         "the crop dialogue renders"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media_v2
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "picking alone stores no cover (the crop confirm does)"
     );
 }
@@ -2962,7 +2968,10 @@ fn edit_artwork_crop_cancel_sets_no_cover() {
         "cancel closes the crop dialogue"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media_v2
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "cancelling stored no cover"
     );
 }
@@ -2977,7 +2986,8 @@ fn hovering_an_album_hero_reveals_edit_artwork_and_opens_the_manage_dialogue() {
     let mut s = populated_state();
     let album = first_album_name(&s);
     let album_id = album_identity_named(&s, &album);
-    s.covers.clear_album_cover(&album_id);
+    s.media_v2
+        .clear_custom(views::detail_page::entity_of_album(&album_id));
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album));
 
@@ -3830,145 +3840,13 @@ fn same_title_editions_keep_separate_custom_covers() {
     );
 }
 
-#[test]
-fn a_title_keyed_cover_is_adopted_by_both_editions_when_the_library_lands() {
-    let root = same_title_editions_library("legacy_cover_adoption");
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline()); // loads the legacy stem
-    let up = s.host.add_folder(&root).expect("scan");
-    apply_watch(&mut s, up); // adopts
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 2);
-    for id in &eds {
-        assert!(
-            s.covers.album_cover_path(id).is_some(),
-            "{id:?} adopted the cover"
-        );
-    }
-    assert!(!legacy.exists(), "retired");
-    assert!(
-        covers_dir
-            .join("legacy-title-keyed")
-            .join("album-footprints-of-the-traveler.png")
-            .exists(),
-        "kept as a backup"
-    );
-}
-
-/// A legacy cover's retirement waits for the full source set: a local library
-/// landing while a remote is still reconnecting adopts what it can but keeps
-/// the legacy file; once the rest lands (a third edition here, standing in for
-/// the remote's album) that album adopts it too and only then is it retired.
-#[test]
-fn a_title_keyed_cover_is_retired_only_once_every_source_has_landed() {
-    let root = same_title_editions_library("legacy_cover_deferred");
-    let later = std::env::temp_dir().join(format!(
-        "soul_rune_legacy_cover_deferred_later_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&later);
-    test_fixtures::put(
-        &later,
-        "Footprints JP/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Footprints of the Traveler",
-            "ARTIST=HOYO-MiX",
-            "TRACKNUMBER=1",
-            "TITLE=Ichi",
-        ]),
-    );
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    s.remote_reconnecting = vec!["http://later.test".to_string()];
-    let up = s.host.add_folder(&root).expect("scan");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 2);
-    assert!(eds.iter().all(|id| s.covers.album_cover_path(id).is_some()));
-    assert!(
-        legacy.exists(),
-        "not retired while a source is still reconnecting"
-    );
-
-    s.remote_reconnecting.clear();
-    let up = s.host.add_folder(&later).expect("scan the late source");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 3);
-    assert!(
-        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
-        "the late album adopted the cover too"
-    );
-    assert!(!legacy.exists(), "retired once the source set is complete");
-}
-
-/// A source landing while the restored library's startup scan is still
-/// pending (a remote reconnect is the usual case) must not retire a legacy
-/// cover: the local albums that showed it are not in the library yet. Once
-/// the startup scan lands, those albums adopt it and only then is it retired.
-#[test]
-fn a_title_keyed_cover_waits_for_the_startup_scan_before_retiring() {
-    let root = same_title_editions_library("legacy_cover_startup");
-    let early = std::env::temp_dir().join(format!(
-        "soul_rune_legacy_cover_startup_early_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&early);
-    test_fixtures::put(
-        &early,
-        "Footprints JP/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Footprints of the Traveler",
-            "ARTIST=HOYO-MiX",
-            "TRACKNUMBER=1",
-            "TITLE=Ichi",
-        ]),
-    );
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    s.startup_scan_pending = true;
-    let up = s.host.add_folder(&early).expect("scan the early source");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 1, "only the early source's edition so far");
-    assert!(s.covers.album_cover_path(&eds[0]).is_some(), "it adopted");
-    assert!(
-        legacy.exists(),
-        "not retired while the startup scan is still pending"
-    );
-
-    let up = s.host.add_folder(&root).expect("the startup scan");
-    apply_startup_scan(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 3);
-    assert!(
-        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
-        "the startup scan's editions adopted the cover too"
-    );
-    assert!(!legacy.exists(), "retired once the startup scan landed");
-}
-
 /// After an identity reset (a root's durable identity is lost, so a fresh cold
 /// scan mints a new `source_uid`), a playlist entry that pointed at the OLD
 /// `(source_uid, uid)` re-resolves BY FILE PATH and heals to the NEW `TrackRef`
-/// (the same song, not missing), and a custom album cover re-attaches by its
-/// stable path identity to the album's new uid. The one-time notice names the
-/// rebuilt root, and a following NORMAL rescan (no reset) neither re-attaches
-/// nor re-raises the notice.
+/// (the same song, not missing). The one-time notice names the rebuilt root,
+/// and a following NORMAL rescan (no reset) does not re-raise the notice.
 #[test]
-fn playlists_and_covers_reattach_by_path_after_a_reset() {
+fn playlists_reattach_by_path_after_a_reset() {
     let root =
         std::env::temp_dir().join(format!("soul_rune_identity_reset_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -3990,9 +3868,9 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         );
     }
 
-    // First launch: scan, store two playlist entries + a custom album cover, all
-    // keyed to the ORIGINAL source_uid. (Config is this test thread's own temp
-    // dir, so the second launch below shares the playlists + covers on disk.)
+    // First launch: scan, store two playlist entries, all keyed to the ORIGINAL
+    // source_uid. (Config is this test thread's own temp dir, so the second
+    // launch below shares the playlists on disk.)
     // v9 sorts by disc/track within an album, so library[0] is 01.flac (kept)
     // and library[1] is 02.flac (deleted before the reset below).
     let mut s1 = State::new(PlayerHandle::offline());
@@ -4003,15 +3881,6 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
     let pl = s1.playlists.create("My Mix");
     views::add_to_playlist::add_track_to_playlist(&mut s1, kept, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s1, deleted, pl);
-    let old_album = album_identity_named(&s1, "Resettable");
-    assert!(
-        matches!(old_album, covers::AlbumIdentity::Uid { source_uid, .. } if source_uid == old_source_uid),
-        "the album is keyed by its original uid"
-    );
-    assert!(
-        s1.covers
-            .set_album_cover(&old_album, &write_temp_real_png())
-    );
     drop(s1);
 
     // Delete the second track's file BEFORE the reset: after the cold rescan it
@@ -4074,17 +3943,6 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         "the deleted track stays unavailable, not falsely re-attached"
     );
 
-    // The custom cover re-attached by path to the new album uid.
-    let new_album = album_identity_named(&s2, "Resettable");
-    assert!(
-        matches!(&new_album, covers::AlbumIdentity::Uid { source_uid, .. } if *source_uid == new_source_uid),
-        "the album is now keyed by the new uid"
-    );
-    assert!(
-        s2.covers.album_cover_path(&new_album).is_some(),
-        "the custom cover re-attached by its stable path identity"
-    );
-
     // The one-time notice names the rebuilt root; the re-attach one-shot is spent.
     assert_eq!(
         s2.identity_rebuilt_notice.as_deref(),
@@ -4096,19 +3954,12 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         "the re-attach one-shot is consumed"
     );
 
-    // A following NORMAL rescan (unchanged source_uid) does NOT re-attach and
-    // clears the one-time notice: clearing the cover and rescanning must not
-    // resurrect it from the index.
-    s2.covers.clear_album_cover(&new_album);
+    // A following NORMAL rescan (unchanged source_uid) clears the one-time notice.
     let up = s2.host.rescan_sources().expect("a plain rescan");
     apply_watch(&mut s2, up);
     assert!(
         s2.identity_rebuilt_notice.is_none(),
         "a normal rescan clears the one-time notice"
-    );
-    assert!(
-        s2.covers.album_cover_path(&new_album).is_none(),
-        "a normal rescan never re-attaches (a cleared cover stays cleared)"
     );
 }
 
@@ -4628,107 +4479,6 @@ fn e2e_an_id3_prefixed_flac_is_imported_or_skipped_with_a_stable_uid() {
     }
 }
 
-/// A pre-identity, title-keyed custom album cover adopts to the album's
-/// `(source_uid, album_uid)` on the first scan, then is retired.
-#[test]
-fn e2e_a_legacy_title_cover_adopts_to_the_album_uid_on_first_scan() {
-    let root = e2e_lib_dir("cover_adopt");
-    test_fixtures::put(
-        &root,
-        "Al/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Adoptable",
-            "ARTIST=Painter",
-            "TRACKNUMBER=1",
-            "TITLE=Art",
-        ]),
-    );
-    // A pre-identity, title-keyed custom cover on disk.
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-adoptable.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.set_sources(&[(root, true)]).expect("scan");
-    apply_watch(&mut s, up);
-
-    let album = album_identity_named(&s, "Adoptable");
-    assert!(
-        matches!(album, covers::AlbumIdentity::Uid { .. }),
-        "the album keys on its (source_uid, album_uid)"
-    );
-    assert!(
-        s.covers.album_cover_path(&album).is_some(),
-        "the legacy title cover adopted to the album uid"
-    );
-    assert!(
-        !legacy.exists(),
-        "the legacy title cover is retired once every source has landed"
-    );
-}
-
-/// A pre-v9 PATH-IDENTITY custom album cover (the `albumid-<fnv>` stem the brief
-/// names, distinct from the title-keyed `album-<slug>` form above) adopts to the
-/// album's `(source_uid, album_uid)` on launch, then is retired. The stem is the
-/// FNV-1a of the album's stable path-identity key, so the fixture is written
-/// exactly as the pre-v9 app wrote it.
-#[test]
-fn e2e_a_legacy_albumid_path_cover_adopts_to_the_album_uid() {
-    let root = e2e_lib_dir("albumid_adopt");
-    test_fixtures::put(
-        &root,
-        "Adoptable/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=PathAdopt",
-            "ARTIST=Painter",
-            "TRACKNUMBER=1",
-            "TITLE=Art",
-        ]),
-    );
-    // Phase 1: one launch to learn the album's stable path-identity key.
-    let key = {
-        let mut s = State::new(PlayerHandle::offline());
-        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
-        apply_watch(&mut s, up);
-        s.grouped_albums()
-            .iter()
-            .find(|a| a.name == "PathAdopt")
-            .expect("the album is present")
-            .identity_key
-            .clone()
-    };
-    assert!(!key.is_empty(), "the album has a path-identity key");
-    // Write a pre-v9 path-identity cover under the `albumid-<fnv1a64(key)>` stem (the
-    // exact name the pre-v9 app used) BEFORE the store that will adopt it loads.
-    let fnv = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join(format!("albumid-{fnv:016x}.png"));
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    // Phase 2: a fresh launch (the cover store reloads, seeing the legacy file)
-    // scans and adopts the albumid- cover to the album's uid.
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.set_sources(&[(root, true)]).expect("scan");
-    apply_watch(&mut s, up);
-    let album = album_identity_named(&s, "PathAdopt");
-    assert!(
-        matches!(album, covers::AlbumIdentity::Uid { .. }),
-        "the album keys on its (source_uid, album_uid)"
-    );
-    assert!(
-        s.covers.album_cover_path(&album).is_some(),
-        "the albumid-<fnv> path-identity cover adopted to the album uid"
-    );
-    assert!(
-        !legacy.exists(),
-        "the pre-v9 albumid- cover is retired (moved aside) once adopted"
-    );
-}
-
 /// The organizer's in-root move records the journal so the scan keeps the track's
 /// uid (not a ghost + fresh uid); the album cover and the playlist entry follow,
 /// and the journal is truncated once the identity is persisted.
@@ -4754,7 +4504,10 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
     let album = album_identity_named(&s, "Moved");
     assert!(
-        s.covers.set_album_cover(&album, &write_temp_real_png()),
+        s.media_v2.set_custom(
+            views::detail_page::entity_of_album(&album),
+            &write_temp_real_png()
+        ),
         "set a custom album cover"
     );
 
@@ -4788,7 +4541,8 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     // The album cover follows (an in-root move keeps the album uid).
     let album_now = album_identity_named(&s, "Moved");
     assert!(
-        s.covers.album_cover_path(&album_now).is_some(),
+        s.media_v2
+            .has_custom(&views::detail_page::entity_of_album(&album_now)),
         "the custom album cover follows the in-root move"
     );
     // The playlist entry still plays.
@@ -4850,23 +4604,6 @@ fn e2e_a_raw_cross_root_move_is_missing_in_a_and_added_in_b_no_auto_rekey() {
         s.missing.total(),
         1,
         "exactly the one cross-root-moved file is listed as missing"
-    );
-}
-
-/// A deferred legacy-cover retirement is logged once per distinct set of
-/// incomplete sources, not on every library change while it waits.
-#[test]
-fn the_retirement_deferral_is_logged_only_when_the_waiting_set_changes() {
-    let mut last = Vec::new();
-    let a = vec!["http://a.test (reconnecting)".to_string()];
-    assert!(deferral_changed(&mut last, &a), "first deferral");
-    assert!(!deferral_changed(&mut last, &a), "same set again");
-    let b = vec!["http://b.test (unreachable)".to_string()];
-    assert!(deferral_changed(&mut last, &b), "another set");
-    assert!(!deferral_changed(&mut last, &[]), "nothing waiting");
-    assert!(
-        deferral_changed(&mut last, &b),
-        "waiting again after a clear"
     );
 }
 

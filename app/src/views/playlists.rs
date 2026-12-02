@@ -10,7 +10,7 @@ use std::rc::Rc;
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text, text_input};
 
 use crate::State;
-use crate::media::DisplaySize;
+use crate::media::CoreDisplaySize as DisplaySize;
 use crate::playlists::cover::choose_playlist_cover;
 use crate::playlists::{PlaylistCover, PlaylistSummary};
 use crate::theme::Palette;
@@ -34,7 +34,7 @@ use crate::views::player::{cover, cover_from_path};
 /// `PlaylistCover::Placeholder`.
 ///
 /// The art-presence predicate `select_cover` classifies by is now NON-BLOCKING (F1, nav-instant):
-/// `MediaCache::art_confirmed` returns the CONFIRMED answer when the candidate's cover has decoded,
+/// `media_v2.art_confirmed` returns the CONFIRMED answer when the candidate's cover has decoded,
 /// else `false` after scheduling that decode off the UI thread. So on the first frame every
 /// candidate reads "no art yet" and the card classifies as `Placeholder` (never a wrong cover on a
 /// guess); once the covers confirm art it refines to the real Single / Mosaic. An art-less playlist
@@ -58,8 +58,7 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32)
     let want = DisplaySize { px: card_w, scale };
     choose_playlist_cover(custom, &resolved, |id| {
         let seed = crate::views::player::generated_seed_for_track(s, id);
-        s.media
-            .art_confirmed(&s.host, s.app_handle.clone(), id, seed, want)
+        s.media_v2.art_confirmed(id, seed, want)
     })
 }
 
@@ -358,6 +357,10 @@ mod tests {
     use soul_player_host::{PlayerHandle, TrackLocator, TrackSnapshot};
 
     use super::*;
+    // Shadows the outer `CoreDisplaySize as DisplaySize` (needed by the now-rewired
+    // `playlist_cover`'s `media_v2.art_confirmed` call): these tests still drive the OLD
+    // `s.media.art_confirmed`, which takes the old cache's own `DisplaySize`.
+    use crate::media::DisplaySize;
     use crate::playlists::{PlaylistEntry, PlaylistStore};
     use crate::{Route, Tx};
 

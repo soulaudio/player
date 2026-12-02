@@ -1,3 +1,6 @@
+// Transient: MediaKey::CustomCover / Tier::Placeholder are no longer constructed in the non-test
+// build now that production moved to media_v2; this module is deleted in the finalize.
+#![allow(dead_code)]
 #[cfg(test)]
 use std::collections::hash_map::DefaultHasher;
 #[cfg(test)]

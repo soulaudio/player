@@ -176,6 +176,9 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
 
     // `pub(crate)` so `media::MediaCache::forget_path` can invalidate a replaced custom
     // cover across its negative/placeholder/stamp caches (all `BoundedCache`).
+    // Transient `#[allow(dead_code)]`: the old-media `forget_path` (its only caller) is orphaned
+    // now that the Edit-Artwork crop moved to media_v2; removed with old media in the finalize.
+    #[allow(dead_code)]
     pub(crate) fn remove<Q>(&mut self, k: &Q)
     where
         K: Borrow<Q>,

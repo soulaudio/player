@@ -521,6 +521,14 @@ impl MediaCache {
         self.generation.get()
     }
 
+    /// Test-only: bump `generation` deterministically (as a real landed completion would in
+    /// `land`), so a memoized cover-painting view's rebuild-on-bump can be exercised without a
+    /// live decode-pool race.
+    #[cfg(test)]
+    pub(crate) fn bump_generation_for_test(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
     /// CONFIRMED real-art presence for a track/cover id, or `None` until its cover has decoded
     /// once. A non-blocking in-memory read (populated by `pump`/`settle`'s `land` from
     /// `MediaFrame::is_real_art`).

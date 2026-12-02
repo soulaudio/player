@@ -1,3 +1,6 @@
+// Transient: `remove` lost its last non-test caller when production moved to media_v2; this
+// module is deleted in the finalize.
+#![allow(dead_code)]
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::hash::Hash;

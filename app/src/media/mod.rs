@@ -3,6 +3,11 @@
 //! display tier, cached to byte-budgeted memory + a disk thumb cache, with a ThumbHash
 //! placeholder and a blur-up crossfade. Enforced by `crate::arch_tests` (Task 4).
 #![forbid(unsafe_code)]
+// Transient: some old-media items (art_generation, forget_path, bump_generation_for_test and
+// their helpers) are orphaned in the non-test build now that production moved to media_v2 (the
+// queue rail and the Edit-Artwork crop). This whole module is deleted in the finalize, so allow
+// dead code module-wide rather than scaffold per-item for code about to be removed.
+#![allow(dead_code)]
 
 pub(crate) mod cache;
 pub(crate) mod decode;

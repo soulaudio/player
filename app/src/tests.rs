@@ -18607,7 +18607,7 @@ fn a_landed_cover_rebuilds_the_memoized_rows_then_holds() {
     rt.frame(1.0);
     crate::views::queue::reset_row_builds();
     // A cover landing bumps the generation (driven deterministically, no decode-pool race).
-    rt.update(|s: &mut State, _tx: &mut Tx| s.media.bump_generation_for_test());
+    rt.update(|s: &mut State, _tx: &mut Tx| s.media_v2.bump_generation_for_test());
     rt.frame(2.0);
     assert!(
         crate::views::queue::row_builds() > 0,

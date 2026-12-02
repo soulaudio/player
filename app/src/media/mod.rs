@@ -12,7 +12,7 @@ pub(crate) mod pool;
 
 pub(crate) use key::{DisplaySize, MediaKey, Tier};
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -56,26 +56,92 @@ type CacheKey = (MediaKey, Tier, u32);
 /// ThumbHash; drives the Now Playing page's ambient gradient.
 pub(crate) type CoverPalette = [[u8; 3]; 3];
 
-/// Side (px) of the monochrome film-grain tile overlaid on the Now Playing backdrop. Kept well
-/// under the pixel atlas (1024) so it shares the atlas with cover textures; the backdrop scales it
-/// across the whole page with `SurfaceFit::Fill`.
-const GRAIN_DIM: u32 = 420;
+/// Side (px) of the film-grain tile overlaid on the Now Playing backdrop. ABOVE the 1024 pixel
+/// atlas on purpose: a larger-than-atlas image gets its own standalone GPU page (see rune
+/// `pixels.rs`), so the grain never evicts cover thumbs from the shared atlas, and the backdrop
+/// scales it across the page with `SurfaceFit::Fill`.
+const GRAIN_DIM: u32 = 1152;
 
-/// Build the static film-grain tile: `GRAIN_DIM`² monochrome RGBA noise at full alpha (the
-/// backdrop overlay's own opacity sets the strength). Deterministic (fixed-seed xorshift), so it's
-/// one small allocation at startup and never changes.
+/// Coarsest fBm lattice spacing, in tile texels: the base octave; one finer octave halves it to a
+/// ~1.5-texel cell, which (Fill-scaled across the page) reads as ~2-3 px film grain. Bigger cells
+/// read as cloudy mottling, single-pixel cells as digital static, so this sits in between.
+const GRAIN_BASE_CELL: f32 = 3.0;
+
+/// Number of fBm octaves. Two is enough for a filmic grain: the base gives the cell, the finer
+/// octave the fine detail. More octaves reintroduce coarse cloud-like clumping.
+const GRAIN_OCTAVES: u32 = 2;
+
+/// Spreads the (small) fBm output across the alpha range so the grain is visible before the
+/// backdrop's overlay opacity scales it. Low: the grain should texture, not dominate. Clamped to
+/// [-1, 1] after.
+const GRAIN_CONTRAST: f32 = 1.3;
+
+/// Integer hash -> [0, 1): the value-noise lattice sampler. Cheap bit-mix, deterministic.
+fn grain_hash(x: i32, y: i32, seed: u32) -> f32 {
+    let mut h = (x as u32)
+        .wrapping_mul(0x1657_4b0d)
+        .wrapping_add((y as u32).wrapping_mul(0x2a9d_2b57))
+        .wrapping_add(seed.wrapping_mul(0x68e3_1da4));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    (h & 0x00ff_ffff) as f32 / 16_777_216.0
+}
+
+/// Smoothstep-interpolated value noise at `(x, y)` -> [0, 1]. Interpolating between lattice points
+/// (vs. an independent value per pixel) is what makes it SOFT instead of TV static.
+fn grain_value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let (x0, y0) = (x.floor(), y.floor());
+    let (ix, iy) = (x0 as i32, y0 as i32);
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (fx, fy) = (s(x - x0), s(y - y0));
+    let v00 = grain_hash(ix, iy, seed);
+    let v10 = grain_hash(ix + 1, iy, seed);
+    let v01 = grain_hash(ix, iy + 1, seed);
+    let v11 = grain_hash(ix + 1, iy + 1, seed);
+    let a = v00 + (v10 - v00) * fx;
+    let b = v01 + (v11 - v01) * fx;
+    a + (b - a) * fy
+}
+
+/// 3-octave fractal value noise (fBm), signed, roughly zero-mean in [-1, 1] (lacunarity 2, gain
+/// 0.5). Fractal (not white) noise gives the soft, filmic character; the octaves add the natural
+/// clumping real grain has.
+fn grain_fbm(x: f32, y: f32) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 1.0;
+    let mut freq = 1.0;
+    let mut norm = 0.0;
+    for o in 0..GRAIN_OCTAVES {
+        let v = grain_value_noise(x * freq, y * freq, 0x9e37 + o * 0x7f4a);
+        sum += amp * (v * 2.0 - 1.0);
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.0;
+    }
+    sum / norm
+}
+
+/// Build the static film-grain tile: `GRAIN_DIM`² SIGNED fBm noise encoded as a single RGBA layer
+/// that both lightens and darkens symmetrically, so it textures the backdrop without washing it
+/// grey (rune has no blend modes; a flat mid-grey overlay would just lerp the gradient toward
+/// grey). Each texel is WHITE where the noise is positive and BLACK where negative, with alpha =
+/// |noise|: composited src-over, the positive lobe lightens and the negative lobe darkens by equal
+/// expected amounts, so the mean (and hue) is preserved. The backdrop's overlay opacity sets the
+/// final strength. Deterministic; one allocation at startup.
 fn make_grain() -> rune::Pixels {
-    let n = (GRAIN_DIM * GRAIN_DIM) as usize;
-    let mut rgba = vec![0u8; n * 4];
+    let dim = GRAIN_DIM as usize;
+    let mut rgba = vec![0u8; dim * dim * 4];
     let (chunks, _) = rgba.as_chunks_mut::<4>();
-    // xorshift32, a fixed non-zero seed: cheap, good-enough white noise for grain.
-    let mut state: u32 = 0x9E37_79B9;
-    for px in chunks {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let v = (state >> 24) as u8;
-        *px = [v, v, v, 255];
+    for (idx, px) in chunks.iter_mut().enumerate() {
+        let x = (idx % dim) as f32 / GRAIN_BASE_CELL;
+        let y = (idx / dim) as f32 / GRAIN_BASE_CELL;
+        let m = (grain_fbm(x, y) * GRAIN_CONTRAST).clamp(-1.0, 1.0);
+        let a = (m.abs() * 255.0) as u8;
+        let c = if m >= 0.0 { 255 } else { 0 };
+        *px = [c, c, c, a];
     }
     let pixels = rune::Pixels::new();
     pixels.set(GRAIN_DIM, GRAIN_DIM, rgba);
@@ -180,10 +246,12 @@ pub(crate) struct MediaCache {
     /// (size-independent). Drives the Now Playing page's ambient gradient. Filled lazily when a
     /// placeholder is built (so it rides the decode the cover already does).
     palettes: RefCell<BoundedCache<MediaKey, CoverPalette>>,
-    /// Static film-grain tile (`GRAIN_DIM`² monochrome noise) overlaid on the Now
+    /// Static film-grain tile (`GRAIN_DIM`² signed fBm noise) overlaid on the Now
     /// Playing ambient backdrop so the colour gradient reads grainy, not flat.
-    /// Built once at startup; the backdrop draws it with `SurfaceFit::Fill`.
-    grain: rune::Pixels,
+    /// Built LAZILY on first use (the backdrop's first paint) and cached, so the
+    /// ~5 MB tile + generation cost is paid once and only when it's actually
+    /// shown (never in tests that don't open Now Playing). Drawn `SurfaceFit::Fill`.
+    grain: OnceCell<rune::Pixels>,
     /// Memoized content stamp per source key (size-INDEPENDENT, so keyed by `MediaKey` alone, not
     /// bucketed: folding size in here would re-read tags per display size and defeat the
     /// no-per-frame-tag-read goal). Keeps `image` off the tag parser / filesystem on every frame a
@@ -269,7 +337,7 @@ impl MediaCache {
             disk: None,
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             palettes: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
-            grain: make_grain(),
+            grain: OnceCell::new(),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
             scan_formats: RefCell::new(BoundedCache::new(SCAN_FORMAT_CAP)),
             art_present: Arc::new(Mutex::new(BoundedCache::new(ART_PRESENT_CAP))),
@@ -537,9 +605,10 @@ impl MediaCache {
         self.palettes.borrow().get(key).copied()
     }
 
-    /// The static film-grain tile for the Now Playing backdrop (see [`make_grain`]).
+    /// The static film-grain tile for the Now Playing backdrop (see [`make_grain`]), built on
+    /// first use and cached.
     pub(crate) fn grain(&self) -> &rune::Pixels {
-        &self.grain
+        self.grain.get_or_init(make_grain)
     }
 
     /// Memoized `stamp_for`: compute the content stamp once per key and cache it (`None`

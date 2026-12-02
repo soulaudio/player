@@ -51,19 +51,21 @@ const COVER_DECODE_PX: f32 = 1800.0;
 /// the pane's right edge so its scrollbar sits flush there.
 const PAGE_PAD: f32 = 48.0;
 
-/// Veil (alpha) over the ambient gradient so the vivid cover colours stay behind
-/// the foreground. The gradient is built from the cover's 3 DOMINANT COLOURS (via
-/// `media::cover_palette`) as a seeded multi-stop gradient plus a soft blob, NOT
-/// from the cover's shape.
-const BACKDROP_DIM: f32 = 0.52;
+/// How much of the cover's dominant colour each backdrop stop carries: the colour is mixed this
+/// far FROM the theme background TOWARD the cover colour, so the backdrop reads as a muted,
+/// theme-aligned tint (the UI keeps full contrast over it) with the album's hue showing through,
+/// rather than a vivid field fighting the theme. The gradient is built from the cover's 3 DOMINANT
+/// COLOURS (via `media::cover_palette`), NOT from the cover's shape.
+const BACKDROP_TINT: f32 = 0.36;
 
-/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Low: it should
-/// texture the gradient, not wash it grey.
-const GRAIN_ALPHA: f32 = 0.11;
+/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). The grain is
+/// symmetric (lightens + darkens equally), so it never greys the gradient; this stays low so it
+/// textures the wash rather than covering it.
+const GRAIN_ALPHA: f32 = 0.14;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
-/// side; a narrow (mobile) pane stacks the cover over the queue. An ambient
-/// blurred copy of the cover tints the whole page behind the content.
+/// side; a narrow (mobile) pane stacks the cover over the queue. A theme-aligned
+/// grainy gradient from the cover's colours tints the whole page behind the content.
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Key is "now-playing-page", NOT "now-playing": the player panel's
     // now-playing row (sidebar) already owns "now-playing", and sharing it would
@@ -97,9 +99,9 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let hero = cover_hero(s, p, scale, side);
     let queue = queue_panel(s, p, scale, top_offset, queue_pb, queue_w);
     let content = page_content(mobile, hero, queue, top_offset);
-    // Ambient cover wash behind the content (clipped to the page, dimmed for
-    // legibility). The content key stays on the inner node so `detail_is_mobile`
-    // keeps measuring the pane.
+    // Ambient grainy gradient behind the content (clipped to the page, anchored to
+    // the theme bg for contrast). The content key stays on the inner node so
+    // `detail_is_mobile` keeps measuring the pane.
     col()
         .key("np-root")
         .grow(1.0)
@@ -163,39 +165,44 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
     }) else {
         return el().key("np-backdrop-pending");
     };
-    let c = |i: usize, a: f32| srgb8(pal[i], a);
+    // Each stop: the theme background mixed `extra` beyond `BACKDROP_TINT` toward the cover colour.
+    // Staying anchored to `p.bg` keeps the backdrop theme-aligned and high-contrast in both themes.
+    let tint = |i: usize, extra: f32| p.bg.mix(srgb8(pal[i]), (BACKDROP_TINT + extra).min(0.9));
     // A seeded angle + blob spot from the id, so each track reads a bit different.
     let ang = (id % 360) as f32;
     let frac = |m: u32| ((id.wrapping_mul(m) >> 8) % 1000) as f32 / 1000.0;
     let (bx, by) = (0.2 + 0.6 * frac(2_654_435_761), 0.2 + 0.4 * frac(40_503));
-    let radius = pane_w.unwrap_or(1400.0) * 0.85;
+    let radius = pane_w.unwrap_or(1400.0) * 0.9;
     el().key("np-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .clip_rounded(0.0)
-        .fill(c(0, 1.0))
+        .fill(p.bg)
         .linear_gradient(
             ang.to_radians(),
-            [(0.0, c(0, 1.0)), (0.5, c(1, 1.0)), (1.0, c(2, 1.0))],
+            [
+                (0.0, tint(0, 0.0)),
+                (0.5, tint(1, 0.05)),
+                (1.0, tint(2, 0.0)),
+            ],
         )
+        // A soft off-centre colour glow (the strongest cover colour, fading to clear) gives the
+        // flat gradient some depth without a hard shape.
         .child(
             el().key("np-backdrop-blob")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .radial_gradient([bx, by], radius, [(0.0, c(2, 0.7)), (1.0, c(2, 0.0))]),
+                .radial_gradient(
+                    [bx, by],
+                    radius,
+                    [(0.0, tint(2, 0.14)), (1.0, Color::TRANSPARENT)],
+                ),
         )
-        .child(
-            el().key("np-backdrop-veil")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(p.bg.alpha(BACKDROP_DIM)),
-        )
-        // Film grain on top of everything (over the veil, so it isn't dimmed): a
-        // static monochrome noise tile stretched across the page at low opacity,
-        // breaking up the flat gradient into an organic, grainy wash.
+        // Film grain on top: a static SIGNED fBm noise tile (lightens + darkens symmetrically, so
+        // it textures without greying) stretched across the page, turning the flat gradient into an
+        // organic, filmic wash.
         .child(
             el().key("np-grain")
                 .absolute(0.0, 0.0)
@@ -206,15 +213,15 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
         )
 }
 
-/// A cover-palette sRGB byte triple -> a rune `Color` (linear sRGB). Gamma-2.2 decode is close
-/// enough for a backdrop wash.
-fn srgb8(c: [u8; 3], a: f32) -> Color {
+/// A cover-palette sRGB byte triple -> an opaque rune `Color` (linear sRGB). Gamma-2.2 decode is
+/// close enough for a backdrop wash.
+fn srgb8(c: [u8; 3]) -> Color {
     let d = |v: u8| (f32::from(v) / 255.0).powf(2.2);
     Color {
         r: d(c[0]),
         g: d(c[1]),
         b: d(c[2]),
-        a,
+        a: 1.0,
     }
 }
 

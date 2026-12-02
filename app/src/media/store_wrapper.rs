@@ -409,23 +409,29 @@ impl MediaCache {
             return;
         };
         let landed = store.pump();
-        for (req, frame) in landed {
-            // Record art-presence before we move the frame fields.
-            if let Some(id) = art_id_of(&req) {
-                self.art_present
-                    .borrow_mut()
-                    .insert(id, frame.is_real_art());
-            }
-            if frame.full.is_some() {
-                self.generation.set(self.generation.get().wrapping_add(1));
-                // Upload into the bucket the completion most likely targets. The decode's
-                // actual size is not in `pump`, so DROP our stale texture entries for this
-                // request across ALL buckets; the next `image(req, size)` re-resolves (now a
-                // core mem hit) and uploads to the right bucket. This keeps `pump` cheap and
-                // correct without guessing the bucket.
-                for &b in &BUCKETS {
-                    self.tex.borrow_mut().remove(&(req.clone(), b));
-                }
+        for (req, frame) in &landed {
+            self.land(req, frame);
+        }
+    }
+
+    /// The per-completion bookkeeping shared by `pump`/`settle`: record real-art presence for a
+    /// `TrackCover`/`ArtistAvatar` completion from `frame.is_real_art()` (a `Generated` source,
+    /// or no decoded `full` at all, is NOT real art), and on a landed `full` bump `generation`
+    /// (so a memoized cover-painting view refreshes) and drop `req`'s stale texture entry across
+    /// every bucket. The decode's actual size is not in `frame`, so we DROP rather than guess
+    /// the bucket; the next `image(req, size)` re-resolves (now a core mem hit) and uploads to
+    /// the right one. Pure aside from the `RefCell`/`Cell` writes, so a test can drive it
+    /// directly with a synthetic `(MediaRequest, MediaFrame)` and no live `MediaStore`.
+    fn land(&self, req: &MediaRequest, frame: &CoreFrame) {
+        if let Some(id) = art_id_of(req) {
+            self.art_present
+                .borrow_mut()
+                .insert(id, frame.is_real_art());
+        }
+        if frame.full.is_some() {
+            self.generation.set(self.generation.get().wrapping_add(1));
+            for &b in &BUCKETS {
+                self.tex.borrow_mut().remove(&(req.clone(), b));
             }
         }
     }
@@ -459,27 +465,50 @@ impl MediaCache {
                 quiet += 1;
             } else {
                 quiet = 0;
-                // Apply the same bucket-invalidation + bookkeeping `pump` does.
-                for (req, frame) in landed {
-                    if let Some(id) = art_id_of(&req) {
-                        self.art_present
-                            .borrow_mut()
-                            .insert(id, frame.is_real_art());
-                    }
-                    if frame.full.is_some() {
-                        self.generation.set(self.generation.get().wrapping_add(1));
-                        for &b in &BUCKETS {
-                            self.tex.borrow_mut().remove(&(req.clone(), b));
-                        }
-                    }
+                // Apply the same bookkeeping `pump` does, via the shared `land` helper.
+                for (req, frame) in &landed {
+                    self.land(req, frame);
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
+    /// A counter bumped whenever `pump`/`settle` lands >= 1 real completion (see `land`). A
+    /// memoized cover-painting view (e.g. the sidebar queue rail) folds this into its row
+    /// version, so a cover that decodes AFTER the row was first built still streams in: the bump
+    /// invalidates the memo once and the row rebuilds to the sharper tier.
     pub(crate) fn art_generation(&self) -> u64 {
         self.generation.get()
+    }
+
+    /// CONFIRMED real-art presence for a track/cover id, or `None` until its cover has decoded
+    /// once. A non-blocking in-memory read (populated by `pump`/`settle`'s `land` from
+    /// `MediaFrame::is_real_art`).
+    pub(crate) fn art_present_cached(&self, id: u32) -> Option<bool> {
+        self.art_present.borrow().get(&id).copied()
+    }
+
+    /// Non-blocking playlist-cover classification: the confirmed answer if this id's cover has
+    /// decoded, else `false` AFTER scheduling that decode (a `TrackCover` get at `want`, the
+    /// same tile the card shows), so the true answer lands on a later frame. An art-less
+    /// playlist stays `Placeholder`; an arted one refines to Single/Mosaic once its covers
+    /// confirm art. `seed` is unused here (a `TrackCover` get resolves embedded-else-external-
+    /// else-nothing; its `Generated` fallback is NOT real art, which is exactly the
+    /// classification wanted), but kept so the call site passes the seed it already computes,
+    /// in case a later refinement needs it.
+    pub(crate) fn art_confirmed(&self, id: u32, _seed: Option<u64>, want: DisplaySize) -> bool {
+        if let Some(known) = self.art_present_cached(id) {
+            return known;
+        }
+        // Schedule the decode (and ignore the progressive frame); the answer arrives via pump.
+        let _ = self.image(MediaRequest::TrackCover(id), want);
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_art_for_test(&self, id: u32, present: bool) {
+        self.art_present.borrow_mut().insert(id, present);
     }
 
     /// Scan `custom_dir` for present cover stems (called by `rebind_library`). Mirrors core's
@@ -687,12 +716,132 @@ impl MediaCache {
 
 /// The id a cover decode's art-presence is recorded against: the track id for a track cover, the
 /// cover-track id for an artist avatar. `None` for sources with no embedded-art question.
-#[allow(dead_code)] // consumed by `MediaCache::pump`/`settle` once Task 13 wires `MediaCache` in.
+/// Consumed by `MediaCache::land` (shared by `pump`/`settle`).
 fn art_id_of(req: &MediaRequest) -> Option<u32> {
     match req {
         MediaRequest::TrackCover(id) => Some(*id),
         MediaRequest::ArtistAvatar { cover_id, .. } => Some(*cover_id),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+    use soul_player_host::media::{ArtSource, Image as CoreImage};
+
+    #[test]
+    fn art_present_is_none_until_recorded_then_reflects_truth() {
+        let m = MediaCache::new();
+        assert_eq!(m.art_present_cached(5), None);
+        m.record_art_for_test(5, true);
+        assert_eq!(m.art_present_cached(5), Some(true));
+        m.record_art_for_test(9, false);
+        assert_eq!(m.art_present_cached(9), Some(false));
+    }
+
+    /// `land` (the shared `pump`/`settle` bookkeeping) is pure enough to drive with a synthetic
+    /// `(MediaRequest, MediaFrame)`, no live `MediaStore` or GPU needed. A `Generated` source (the
+    /// deterministic fallback) must record `false`; any other source (embedded, external, remote,
+    /// custom) records `true` - the exact signal playlist-cover classification relies on.
+    #[test]
+    fn land_records_generated_as_false_and_any_real_source_as_true_and_bumps_generation() {
+        let m = MediaCache::new();
+        let img = || CoreImage {
+            w: 1,
+            h: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+
+        let gen0 = m.art_generation();
+        m.land(
+            &MediaRequest::TrackCover(11),
+            &CoreFrame {
+                full: Some(img()),
+                placeholder: None,
+                source: Some(ArtSource::Generated),
+            },
+        );
+        assert_eq!(
+            m.art_present_cached(11),
+            Some(false),
+            "a generated fallback is NOT real art"
+        );
+        assert!(
+            m.art_generation() > gen0,
+            "a landed full frame bumps generation"
+        );
+
+        let gen1 = m.art_generation();
+        m.land(
+            &MediaRequest::TrackCover(12),
+            &CoreFrame {
+                full: Some(img()),
+                placeholder: None,
+                source: Some(ArtSource::Embedded),
+            },
+        );
+        assert_eq!(
+            m.art_present_cached(12),
+            Some(true),
+            "an embedded cover IS real art"
+        );
+        assert!(m.art_generation() > gen1);
+
+        // An external cover (no embedded picture, resolved from a sibling file) counts as real
+        // art too, matching the old `host.art`-backed probe (embedded-else-external).
+        m.land(
+            &MediaRequest::ArtistAvatar {
+                cover_id: 13,
+                seed: None,
+            },
+            &CoreFrame {
+                full: Some(img()),
+                placeholder: None,
+                source: Some(ArtSource::External),
+            },
+        );
+        assert_eq!(m.art_present_cached(13), Some(true));
+
+        // A request with no embedded-art question (e.g. a Scan) is not recorded at all.
+        m.land(
+            &MediaRequest::Scan {
+                source_uid: 1,
+                album_uid: 2,
+                index: 0,
+            },
+            &CoreFrame {
+                full: Some(img()),
+                placeholder: None,
+                source: Some(ArtSource::Remote),
+            },
+        );
+        assert_eq!(
+            m.art_present_cached(1),
+            None,
+            "a Scan carries no track/cover id to record against"
+        );
+    }
+
+    /// `art_confirmed` never blocks on a decode: the first ask (nothing recorded yet) returns
+    /// `false` immediately, after scheduling the decode via `image`; a later ask, once `land` has
+    /// recorded the real answer, reflects it without re-scheduling.
+    #[test]
+    fn art_confirmed_is_non_blocking_then_reflects_the_recorded_truth() {
+        let m = MediaCache::new(); // unwired: no store, no GPU
+        let want = DisplaySize {
+            px: 160.0,
+            scale: 2.0,
+        };
+        assert!(
+            !m.art_confirmed(21, None, want),
+            "unknown-yet classifies false for now, never a blocking guess"
+        );
+        m.record_art_for_test(21, true);
+        assert!(
+            m.art_confirmed(21, None, want),
+            "once recorded, the confirmed answer is returned directly"
+        );
     }
 }
 

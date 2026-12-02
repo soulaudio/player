@@ -58,10 +58,11 @@ const PAGE_PAD: f32 = 48.0;
 /// COLOURS (via `media::cover_palette`), NOT from the cover's shape.
 const BACKDROP_TINT: f32 = 0.36;
 
-/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). The grain is
-/// symmetric (lightens + darkens equally), so it never greys the gradient; this stays low so it
-/// textures the wash rather than covering it.
-const GRAIN_ALPHA: f32 = 0.14;
+/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Deliberately low:
+/// fine grain reads as tasteful film grain only at a small amplitude (~2% of range); turning it up
+/// is what makes even 1-pixel grain look like TV static. The grain is symmetric (lightens + darkens
+/// equally), so it textures the wash without greying it.
+const GRAIN_ALPHA: f32 = 0.085;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue. A theme-aligned
@@ -107,7 +108,7 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(ambient_backdrop(s, p, pane_w))
+        .child(ambient_backdrop(s, p, pane_w, pane_h, scale))
         .child(content)
 }
 
@@ -153,7 +154,13 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
 /// colour blob, veiled so the foreground keeps contrast. It's the album's palette
 /// as an abstract gradient, NOT the cover's shape. No current track (or its
 /// palette not decoded yet) -> a flat node, so the page stays clean.
-fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
+fn ambient_backdrop(
+    s: &State,
+    p: &Palette,
+    pane_w: Option<f32>,
+    pane_h: Option<f32>,
+    scale: f32,
+) -> El {
     let Some(id) = s.now_playing_id else {
         return el().key("np-backdrop-none");
     };
@@ -173,6 +180,10 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
     let frac = |m: u32| ((id.wrapping_mul(m) >> 8) % 1000) as f32 / 1000.0;
     let (bx, by) = (0.2 + 0.6 * frac(2_654_435_761), 0.2 + 0.4 * frac(40_503));
     let radius = pane_w.unwrap_or(1400.0) * 0.9;
+    // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
+    // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
+    let grain_px = (pane_w.unwrap_or(1400.0).max(pane_h.unwrap_or(900.0)) * scale) as u32;
+    let grain = s.media.grain(grain_px);
     el().key("np-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
@@ -200,15 +211,15 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
                     [(0.0, tint(2, 0.14)), (1.0, Color::TRANSPARENT)],
                 ),
         )
-        // Film grain on top: a static SIGNED fBm noise tile (lightens + darkens symmetrically, so
-        // it textures without greying) stretched across the page, turning the flat gradient into an
-        // organic, filmic wash.
+        // Film grain on top: a device-resolution SIGNED white-noise tile (lightens + darkens
+        // symmetrically, so it textures without greying), drawn ~1:1 so it stays a fine, crisp
+        // grain rather than a stretched, soft one.
         .child(
             el().key("np-grain")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .pixels_fit(s.media.grain(), rune::SurfaceFit::Fill)
+                .pixels_fit(&grain, rune::SurfaceFit::Fill)
                 .opacity(GRAIN_ALPHA),
         )
 }

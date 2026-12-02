@@ -49,7 +49,7 @@ mod i18n_tests;
 mod logging;
 mod media;
 #[cfg(test)]
-mod media_bench;
+mod perf;
 #[cfg(unix)]
 mod signal_quit;
 mod uninstall;

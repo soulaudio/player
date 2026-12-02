@@ -185,7 +185,7 @@ display-info = "0.5"
 
 [dev-dependencies]
 # The counting pass-through allocator, for the `#[ignore]`d 1M-track profiling run
-# (bench_browse_1m_end_to_end): it measures allocations-per-frame to prove the
+# (perf::nav::bench_nightly_nav_browse_1m): it measures allocations-per-frame to prove the
 # per-frame memoization holds. Installed only in the test build via a SAFE
 # `#[global_allocator]` declaration, so the crate stays `forbid(unsafe_code)`.
 alloc-probe = { path = "../crates/alloc-probe" }

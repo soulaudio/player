@@ -172,9 +172,15 @@ jobs:
           done
           echo "::error::apt-get failed after 5 attempts"; exit 1
 
+      # `cargo xtask perf` (below) builds the ROOT workspace's `xtask` binary too (it is
+      # the root workspace's alias, `app` being its own independent workspace), so this
+      # caches both: `.` (xtask, stable toolchain) and `app` (the UI head + benches,
+      # nightly toolchain). Mirrors perf.yml's identical scoping.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          workspaces: app
+          workspaces: |
+            .
+            app
 
       # app/rust-toolchain.toml pins the nightly (rune uses unstable compiler
       # features); the first cargo invocation auto-installs it. fmt + clippy are
@@ -193,48 +199,57 @@ jobs:
             cargo test
           fi
 
-      # Nav-instant latency gate (nav-latency-report B1): a RELEASE run of the #[ignore]
-      # `bench_nav_first_paint`, whose budget assert FAILS if a browse nav no longer paints
-      # within one 16 ms frame, i.e. if blocking cover I/O or un-memoized grouping creeps back
-      # onto the view build. Release-only (debug is unoptimized, ~50-100x slower, so the assert
-      # is release-gated); the synthetic B1 layer needs no real library, so it is deterministic.
-      # Runs once on Linux (first-paint is a CPU budget); the real-library B2 layer self-skips
-      # when SOUL_MEDIA_BENCH_LIB is absent.
-      - name: Nav first-paint budget (release)
+      # Performance suite, PR tier (nav-latency-report B1 / responsiveness-audit F-Q1 /
+      # Resp-D Fix 1 / decoder-perf Resp-F, consolidated): a RELEASE run of every `bench_pr_*`
+      # test under app/src/perf/ (nav first-paint, queue op latency + steady-tick memo, scans
+      # dedup, decoder parity/alloc/throughput, load warm-vs-cold), driven by `cargo xtask perf
+      # --tier pr` so the local dev command and the CI gate are the exact same invocation. Each
+      # bench hard-asserts a runner-independent invariant or ratio, never an absolute wall-clock
+      # figure, with the sole sanctioned exception of the 16 ms single-frame paint deadline in
+      # `bench_pr_nav_first_paint` (see app/src/perf/mod.rs's gating-philosophy doc comment).
+      # Release-only + deterministic: the synthetic layer needs no real library; `bench_real_*`
+      # benches are a separate, unrun layer (SOUL_MEDIA_BENCH_LIB is stripped by the xtask
+      # outside `--local`). Output is teed to a log so the follow-up step can build a step-summary
+      # table; `set -o pipefail` keeps a non-zero xtask exit failing the job even through the pipe.
+      # `cargo xtask` is the ROOT workspace's alias (`.cargo/config.toml`: `run --package xtask --`);
+      # `app` has its own `[workspace]` marker (an independent workspace, see xtask/src/gate.rs's
+      # module doc), so this step overrides the job's `app` default working-directory back to the
+      # repo root. xtask itself cd's into `app` for the actual `cargo test` invocation.
+      - name: Performance suite (PR tier, release)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_nav_first_paint -- --ignored --nocapture
+        working-directory: .
+        run: |
+          set -o pipefail
+          xvfb-run -a cargo xtask perf --tier pr 2>&1 | tee perf-pr.log
 
-      # Queue-instant latency gate (responsiveness-audit F-Q1): a RELEASE run of the #[ignore]
-      # `bench_queue_op_latency`, whose budget assert FAILS if a queue op (add-album / add-track /
-      # play-next / reorder / remove / clear) or a steady playback tick over a populated queue no
-      # longer repaints within one 16 ms frame, i.e. if the sidebar rail stops windowing +
-      # memoizing its rows and goes back to rebuilding ~150 context rows every frame. It also
-      # asserts the steady tick rebuilds zero rows (the memo holds). Release-only + deterministic
-      # like the nav bench; the real-library layer self-skips when SOUL_MEDIA_BENCH_LIB is absent.
-      - name: Queue op latency budget (release)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_queue_op_latency -- --ignored --nocapture
-
-      # Scans de-duplication gate (Resp-D Fix 1): a RELEASE run of the #[ignore]
-      # `bench_scan_grid_dedup`, whose synthetic layer asserts `build_scan_model` collapses a
-      # purely-duplicate "multi-disc" album (byte-identical `Disc 1 - ` copies) to its single-disc
-      # unique set, so a regression that stopped de-duplicating scans fails here. Release-only +
-      # deterministic (the synthetic layer needs no real library; the real-library layer self-skips
-      # when SOUL_MEDIA_BENCH_LIB is absent and only prints before/after counts and fill wall-clock).
-      - name: Scans dedup gate (release)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_scan_grid_dedup -- --ignored --nocapture
-
-      # Decoder performance gate (decoder-perf Resp-F): a RELEASE run of the #[ignore]
-      # `bench_decoder_perf`, whose synthetic layer asserts the rayon-parallel viewer JXL decoder is
-      # byte-identical to the single-threaded grid decoder (threading never changes pixels; Win 2)
-      # and that the decode-pool width formula stays in 2..=12 (Win 1), so a regression that corrupted
-      # the parallel decode or broke the pool sizing fails here. Release-only + deterministic (the
-      # synthetic layer needs no real library; the real-library layer self-skips and only prints the
-      # before/after decode + grid-fill wall-clocks when SOUL_MEDIA_BENCH_LIB is set).
-      - name: Decoder performance gate (release)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --release bench_decoder_perf -- --ignored --nocapture
+      # Always runs (even after the gate above fails) so a regression's actual numbers are visible
+      # without digging through the raw log: scrapes the `PERF area/name metric=value [n=N]` lines
+      # the perf! macro emits (app/src/perf/mod.rs) into a markdown table in the job's step summary.
+      # Same working-directory override as above: perf-pr.log was written at the repo root.
+      - name: Performance suite summary (release)
+        if: always() && runner.os == 'Linux'
+        working-directory: .
+        run: |
+          {
+            echo "### Performance suite (PR tier)"
+            echo
+            echo "| area/name | metric | value | n |"
+            echo "|---|---|---|---|"
+            if [ -f perf-pr.log ]; then
+              grep -o 'PERF .*' perf-pr.log | while read -r _ area_name rest; do
+                metric=${rest%%=*}
+                value_n=${rest#*=}
+                value=${value_n%% n=*}
+                case "$value_n" in
+                  *" n="*) n=${value_n##* n=} ;;
+                  *) n="" ;;
+                esac
+                echo "| $area_name | $metric | $value | $n |"
+              done
+            else
+              echo "| (no perf-pr.log found) | | | |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # macOS e2e against the system Now Playing service (what Control Center, the lock
       # screen, media keys and AirPods read/drive): the real app autoplays silent tagged

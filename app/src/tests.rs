@@ -4845,6 +4845,46 @@ fn preview_cover_art_resolves_during_a_scan_e2e() {
     );
 }
 
+/// BENCHMARK: the UI-side cost of a streaming scan - the album grouping that is rebuilt
+/// SYNCHRONOUSLY per partial while scanning (see `grouped_albums_ready`). `SOUL_BENCH_N`
+/// sets the track count (default 5000). Prints the per-build time (one build per partial).
+#[test]
+#[ignore = "benchmark: per-partial grouping cost during a scan; run with --ignored --nocapture"]
+fn bench_grouping_during_scan() {
+    let n: usize = std::env::var("SOUL_BENCH_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5000);
+    let albums = (n / 10).max(1); // ~10 tracks per album
+    let artists = (albums / 4).max(1);
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..n as u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i as usize % artists),
+                &format!("Album {}", i as usize % albums),
+            )
+        })
+        .collect();
+
+    // The sync grouping is what runs per partial during a scan: force a cold rebuild each
+    // iteration (as a changing library does) and time it.
+    let iters = 20u32;
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        *s.albums_cache.borrow_mut() = None;
+        let g = s.grouped_albums();
+        std::hint::black_box(&g);
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "\ngrouping during scan (n={n} tracks, {albums} albums):\n  \
+         grouped_albums: {:.2} ms/build  (one sync build per partial, {iters} iters)\n",
+        ms / iters as f64
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]

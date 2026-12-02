@@ -48,6 +48,11 @@ const SCAN_FORMAT_CAP: usize = 16_384;
 /// per-id caches so a long browse of a huge library cannot grow it without end.
 const ART_PRESENT_CAP: usize = 16_384;
 
+/// Max decode completions `pump` lands per call (per frame). Each landing hashes the decoded RGBA
+/// and uploads a texture on the UI thread; capping the drain keeps a burst of covers finishing in
+/// the same frame from hitching it. The overflow lands over the next frames (see `pump`).
+const PUMP_BUDGET: usize = 8;
+
 /// A size-aware cache slot: the source key, its tier, and the resolution bucket (128/256/512,
 /// the same buckets as the disk key, `key::size_bucket`). Folding the bucket in means a 32px
 /// tile and a 176px hero of the SAME source no longer collide on one slot (the first decode
@@ -476,40 +481,17 @@ impl MediaCache {
         disk_key: Option<u64>,
     ) -> MediaFrame {
         let ck = (key, tier, bucket);
-        // Already scheduled: the disk was checked the frame it was first scheduled; don't
-        // re-read it every frame while the decode runs. Just show the placeholder.
+        // Already scheduled: the decode (disk read or source decode) is running on the pool; just
+        // show the placeholder. The disk is NOT touched on the UI thread here - the worker reads
+        // it (see `schedule`), so a cold grid open / fast scroll never blocks the frame on disk I/O.
         if self.inflight.borrow().contains(&ck) {
             return MediaFrame::new(None, self.cached_placeholder(&ck));
-        }
-        if tier == Tier::Thumb
-            && let Some(disk_key) = disk_key
-            && let Some(frame) = self.try_disk(&ck, disk_key)
-        {
-            return frame;
         }
         if self.failed.borrow().get(&ck).is_none() && self.inflight.borrow_mut().insert(ck.clone())
         {
             self.schedule(ck.clone(), host, app_handle, want, content, disk_key);
         }
         MediaFrame::new(None, self.cached_placeholder(&ck))
-    }
-
-    /// A disk hit (Thumb only): upload the stored thumb and decode its ThumbHash sidecar to a
-    /// placeholder, both without touching the source. The expensive decode happened once, long
-    /// ago, possibly in a previous run. NOTE: this is the ONE bit of UI-thread disk work: a
-    /// `std::fs::read` of the small stored thumb + a texture upload, done once per key+size on a
-    /// hit (then memory-served); the source decode, disk write and fsync are all on the worker.
-    fn try_disk(&self, ck: &CacheKey, disk_key: u64) -> Option<MediaFrame> {
-        let disk = self.disk.as_ref()?;
-        let cache = self.cache.as_ref()?;
-        let (w, h, rgba, hash) = disk.get(disk_key)?;
-        let size_bytes = (w as usize) * (h as usize) * 4;
-        let img = cache.rgba(w, h, rgba);
-        self.mem
-            .borrow_mut()
-            .insert(ck.clone(), img.clone(), size_bytes.max(4));
-        let placeholder = self.build_placeholder(ck, cache, &hash);
-        Some(MediaFrame::new(Some(img), placeholder))
     }
 
     /// Return the cached placeholder texture for a slot, building and caching it from `hash` on
@@ -647,28 +629,46 @@ impl MediaCache {
             tok,
             Priority::Visible,
             Box::new(move || {
-                // Recover a panicking decode to `Failed` so the key is negatively cached
-                // (recoverable), never left in-flight (zombied). The worker also catch_unwinds,
-                // as a backstop for a panic outside the decode itself.
-                let (p, present) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        #[cfg(test)]
-                        if let Some(hook) = &hook {
-                            return ((**hook)(), None);
-                        }
-                        produce_fn()
-                    }))
-                    .unwrap_or((Produced::Failed, None));
-                // Record the confirmed art-presence off the UI thread (the one `host.art` read is
-                // in `produce`), so playlist-cover classification can read it non-blocking.
-                if let (Some(b), Some(id)) = (present, art_id) {
-                    lock_art(&art_present).insert(id, b);
-                }
-                // Persist the thumb + ThumbHash sidecar HERE, on the worker, so the UI thread
-                // (`finish`) does no file I/O. The sidecar rides the mailbox so `finish` builds
-                // the placeholder texture without re-hashing or re-reading disk.
-                let hash = persist_thumb(disk.as_deref(), ck.1, &p, disk_key);
-                lock_mailbox(&done).push_back((ck, p, hash, content));
+                // Disk-first, ALL off the UI thread: a Thumb that already has a disk entry is
+                // served by reading the stored thumb HERE on the worker (an `fs::read` + a tiny
+                // JPEG decode), never synchronously on the render thread. Only a real miss falls
+                // through to the source decode. This is what keeps a cold grid open and a fast
+                // scroll from blocking the frame on per-card disk I/O: `resolve` just schedules
+                // this job and paints a placeholder; the thumb (disk-served or freshly decoded)
+                // lands a frame or two later via the mailbox, exactly like a fresh decode.
+                let (produced, hash) = if ck.1 == Tier::Thumb
+                    && let Some(cache) = disk.as_deref()
+                    && let Some(dk) = disk_key
+                    && let Some((w, h, rgba, stored_hash)) = cache.get(dk)
+                {
+                    // A disk hit: no source decode, and no re-persist (the entry + its ThumbHash
+                    // sidecar already exist on disk). The sidecar rides the mailbox so `finish`
+                    // builds the placeholder texture without re-reading disk.
+                    (Produced::Rgba { w, h, rgba }, Some(stored_hash))
+                } else {
+                    // A miss: decode the source. Recover a panicking decode to `Failed` so the key
+                    // is negatively cached (recoverable), never left in-flight (zombied). The
+                    // worker also catch_unwinds, as a backstop for a panic outside the decode.
+                    let (p, present) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            #[cfg(test)]
+                            if let Some(hook) = &hook {
+                                return ((**hook)(), None);
+                            }
+                            produce_fn()
+                        }))
+                        .unwrap_or((Produced::Failed, None));
+                    // Record the confirmed art-presence off the UI thread (the one `host.art` read
+                    // is in `produce`), so playlist-cover classification can read it non-blocking.
+                    if let (Some(b), Some(id)) = (present, art_id) {
+                        lock_art(&art_present).insert(id, b);
+                    }
+                    // Persist the thumb + ThumbHash sidecar HERE, on the worker, so the UI thread
+                    // (`finish`) does no file I/O.
+                    let hash = persist_thumb(disk.as_deref(), ck.1, &p, disk_key);
+                    (p, hash)
+                };
+                lock_mailbox(&done).push_back((ck, produced, hash, content));
                 // Pump on the UI thread (which also redraws). A headless caller (tests/scenes)
                 // has no handle and drives `pump`/`settle` itself; the result just waits.
                 if let Some(h) = app_handle {
@@ -680,12 +680,19 @@ impl MediaCache {
 
     /// Move decodes finished on the pool into `mem`/`failed`. Runs on the UI thread, scheduled by
     /// the decode job via `AppHandle::update` (or called directly by a headless driver).
+    ///
+    /// Bounded to `PUMP_BUDGET` completions per call: each landing hashes its decoded RGBA and
+    /// uploads a texture on the UI thread, so a BURST of decodes finishing together (a cold grid's
+    /// first batch of covers all landing in the same frame) would otherwise spend an unbounded
+    /// slice of one frame here and hitch. The overflow stays in the mailbox and lands over the next
+    /// frames: each worker completion posts its own `AppHandle::update(pump)`, so a redraw is
+    /// already pending; the headless `settle` loop calls `pump` repeatedly, so it drains fully too.
     pub(crate) fn pump(&self) {
-        loop {
+        for _ in 0..PUMP_BUDGET {
             let next = lock_mailbox(&self.done).pop_front();
             match next {
                 Some((ck, produced, hash, content)) => self.finish(ck, produced, hash, content),
-                None => break,
+                None => return,
             }
         }
     }
@@ -815,8 +822,11 @@ impl MediaCache {
             scale: 2.0,
         };
         let bucket = cache_bucket(tier, want);
-        // The disk LOOKUP uses `stamp` directly; `content` only matters if this misses and
-        // schedules (it won't, in the disk-hit tests), so pass `stamp` for both.
+        // Mirror production: `image` memoizes the content stamp (via `content_stamp`) before
+        // resolving, and `finish`'s freshness guard checks a landed decode against it. Seed it so
+        // the disk read / decode that `resolve` now always schedules off the UI thread is not
+        // dropped as stale when it lands via `settle`. Both `content` and the disk lookup use `stamp`.
+        self.stamps.borrow_mut().insert(key.clone(), Some(stamp));
         self.resolve(
             key,
             tier,
@@ -1487,7 +1497,12 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_hit_skips_decode_and_serves_a_placeholder() {
+    fn a_disk_hit_is_served_async_off_the_ui_thread_never_blocking_the_frame() {
+        // The anti-lag invariant: a cover request does NO disk I/O or decode on the UI thread,
+        // even for a cover that is already in the disk cache. `resolve` schedules the disk read on
+        // the pool and paints a placeholder; the stored thumb lands a frame or two later, exactly
+        // like a fresh decode. (Before: `try_disk` did a synchronous `fs::read` + JPEG decode on
+        // the render thread per newly-mounted card, which stacked up and hitched a cold grid open.)
         let tmp = tempfile::tempdir().unwrap();
         let mut media = MediaCache::new();
         media.wire(std::sync::Arc::new(|| {}));
@@ -1498,12 +1513,18 @@ mod tests {
         let hash = disk::thumbhash_of(&rgba, w, h);
         let stamp = key::bytes_stamp(b"seed-bytes");
         media.disk().unwrap().put(stamp, w, h, &rgba, &hash);
-        // A key resolved to that stamp comes back from disk with a placeholder, no decode.
-        let frame = media.image_with_stamp_for_test(MediaKey::Generated(7), Tier::Thumb, stamp);
-        assert!(frame.full.is_some(), "served from disk, not decoded");
+        // The request returns WITHOUT the thumb: no synchronous disk read on the UI thread.
+        let key = MediaKey::Generated(7);
+        let frame = media.image_with_stamp_for_test(key.clone(), Tier::Thumb, stamp);
         assert!(
-            frame.placeholder.is_some(),
-            "thumbhash placeholder available"
+            frame.full.is_none(),
+            "no synchronous disk read on the UI thread: the stored thumb is not served on the request"
+        );
+        // Once the pool worker has read the disk entry, the thumb + its ThumbHash placeholder land.
+        media.settle();
+        assert!(
+            media.cached(key, Tier::Thumb).is_some(),
+            "the disk thumb was read on the worker and landed in memory"
         );
     }
 
@@ -1554,24 +1575,28 @@ mod tests {
             "exactly one cold decode"
         );
 
-        // Second cache (simulated restart): same disk root. The disk hit serves the thumb and
-        // placeholder WITHOUT invoking the decoder again.
+        // Second cache (simulated restart): same disk root. The disk hit is served by the pool
+        // worker (off the UI thread) WITHOUT invoking the decoder again.
         {
             let mut media = MediaCache::new();
             media.wire(std::sync::Arc::new(|| {}));
             media.set_disk_root_for_test(disk_root);
             media.set_decode_hook(Arc::new(rgba_hook));
-            let frame = media.image(key, &PlayerHandle::offline(), None, want());
-            assert!(frame.full.is_some(), "served from disk on a fresh cache");
+            let frame = media.image(key.clone(), &PlayerHandle::offline(), None, want());
             assert!(
-                frame.placeholder.is_some(),
-                "placeholder from the disk sidecar"
+                frame.full.is_none(),
+                "the request does no synchronous disk read; the thumb is not served inline"
+            );
+            media.settle();
+            assert!(
+                media.cached(key, Tier::Thumb).is_some(),
+                "the worker read the disk entry and it landed in memory"
             );
         }
         assert_eq!(
             decodes.load(Ordering::Relaxed),
             1,
-            "the second request read disk and never re-decoded the source"
+            "the second request read disk on the worker and never re-decoded the source"
         );
     }
 
@@ -1588,10 +1613,13 @@ mod tests {
         let stamp = key::bytes_stamp(b"ph-seed");
         media.disk().unwrap().put(stamp, w, h, &rgba, &hash);
         let key = MediaKey::Generated(7);
-        let seeded = media.image_with_stamp_for_test(key.clone(), Tier::Thumb, stamp);
+        // The seed request schedules the disk read; after it lands (settle), the thumb and its
+        // ThumbHash placeholder are cached (the placeholder is built by `finish` from the sidecar).
+        let _ = media.image_with_stamp_for_test(key.clone(), Tier::Thumb, stamp);
+        media.settle();
         assert!(
-            seeded.placeholder.is_some(),
-            "disk hit caches the placeholder"
+            media.cached(key.clone(), Tier::Thumb).is_some(),
+            "the disk thumb landed in memory"
         );
         // Evict the uploaded thumb, emulating memory pressure while the placeholder persists.
         media.evict_mem_for_test();
@@ -1930,16 +1958,20 @@ mod tests {
             media.set_disk_root_for_test(disk_root);
             media.set_decode_hook(Arc::new(jxl_hook));
             let frame = media.scan_image(&item, album, &PlayerHandle::offline(), None, want());
-            assert!(frame.full.is_some(), "the scan thumb is served from disk");
             assert!(
-                frame.placeholder.is_some(),
-                "the ThumbHash placeholder comes from the disk sidecar"
+                frame.full.is_none(),
+                "no synchronous disk read on the UI thread: the scan thumb is not served inline"
+            );
+            media.settle();
+            assert!(
+                media.cached(scan_key(album, &item), Tier::Thumb).is_some(),
+                "the worker read the disk thumb and it landed in memory"
             );
         }
         assert_eq!(
             decodes.load(Ordering::Relaxed),
             1,
-            "the fresh cache read the disk thumb and never re-decoded the scan"
+            "the fresh cache read the disk thumb on the worker and never re-decoded the scan"
         );
     }
 

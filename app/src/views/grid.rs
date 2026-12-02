@@ -110,6 +110,12 @@ pub(crate) fn virtual_grid(
         // the per-row key call, so the grid commits in time independent of its length
         // (a playback tick re-running the view otherwise re-keyed every grid row).
         .virtual_rows_version(0u8)
+        // Mount ~1 viewport of overscan each side (down from rune's default 2.0), so a cold grid
+        // open and a fast scroll don't pre-mount ~5 viewports of off-screen cards that each
+        // schedule a cover decode. 1.0 keeps a full viewport of scroll lookahead (covers stream in
+        // off-thread, so slightly less lookahead is imperceptible); `edge` 0.5 keeps the default
+        // per-commit mount rate so a steady scroll stays smooth.
+        .virtual_overscan(1.0, 0.5)
 }
 
 /// A neutral SKELETON grid, shown while the off-thread album/artist grouping is still
@@ -137,22 +143,25 @@ pub(crate) fn skeleton_grid(
         count,
         1.0,
         caption_h,
-        Rc::new(move |_s: &State, _pos: usize, card_w: f32| {
+        Rc::new(move |_s: &State, pos: usize, card_w: f32| {
             let corner = if circular { card_w * 0.5 } else { radius::MD };
+            // Key every tile by its position: the cards in a row are direct siblings, so a constant
+            // key would collide (rune's "duplicate sibling key" warning) and feed element-identity
+            // reconciliation ambiguous data during exactly the cold-open frames.
             col()
-                .key("skeleton-card")
+                .key(format!("skeleton-card-{pos}"))
                 .gap(space::SM)
                 .min_w(MIN_CARD)
                 .max_w(card_w + FILL_SLOP)
                 .grow(1.0)
                 .child(
-                    el().key("cover-area")
+                    el().key(format!("skeleton-cover-{pos}"))
                         .size(card_w, card_w)
                         .radius(corner)
                         .fill(fill),
                 )
                 .child(
-                    el().key("skeleton-line")
+                    el().key(format!("skeleton-line-{pos}"))
                         .h(10.0)
                         .w(card_w * 0.6)
                         .radius(radius::SM)

@@ -1302,7 +1302,11 @@ mod tests {
         let skeleton_tiles = rt
             .elements()
             .iter()
-            .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("skeleton-card"))
+            })
             .count();
         assert!(
             skeleton_tiles > 0,
@@ -1328,7 +1332,10 @@ mod tests {
         assert_eq!(
             rt.elements()
                 .iter()
-                .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+                .filter(|e| e
+                    .key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("skeleton-card")))
                 .count(),
             0,
             "the skeleton tiles are gone once the real grid paints"

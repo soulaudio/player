@@ -50,16 +50,14 @@ const COVER_DECODE_PX: f32 = 1800.0;
 /// the pane's right edge so its scrollbar sits flush there.
 const PAGE_PAD: f32 = 48.0;
 
-/// Gaussian blur (pt) and dim for the ambient cover backdrop. The cover is
-/// decoded TINY (a handful of px, see `ambient_backdrop`), so only its major
-/// colour regions survive; scaled up + lightly blurred that reads as a smooth
-/// colour gradient, NOT recognizable (blurred) cover art. The veil keeps it a
-/// tint so the foreground stays legible.
-const BACKDROP_BLUR: f32 = 40.0;
-const BACKDROP_DIM: f32 = 0.55;
-/// Device px the ambient backdrop decodes the cover at: tiny on purpose, so the
-/// upscale is a colour wash of the art's main regions rather than its detail.
-const BACKDROP_SRC_PX: f32 = 14.0;
+/// Blur (pt), veil (alpha), and decode size for the ambient backdrop: the cover
+/// is decoded TINY (`BACKDROP_SRC_PX`), so only its major colour regions survive;
+/// scaled up + blurred that reads as a smooth colour gradient OF THE COVER, not
+/// recognizable (blurred) cover art. The veil keeps the foreground legible while
+/// letting plenty of the cover's colour through.
+const BACKDROP_BLUR: f32 = 44.0;
+const BACKDROP_DIM: f32 = 0.5;
+const BACKDROP_SRC_PX: f32 = 12.0;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue. An ambient
@@ -155,8 +153,8 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
         return el().key("np-backdrop-none");
     };
     // Oversize the square cover so it covers the (wider-than-tall) page and the
-    // blur bleeds past the edges rather than showing a seam. Decode small (the
-    // blur hides detail) regardless of that drawn size, so it stays cheap.
+    // blur bleeds past the edges. Decode TINY so only the cover's major colour
+    // regions survive the upscale (a colour gradient, not its detail).
     let size = pane_w.unwrap_or(1200.0).max(900.0) * 1.2;
     let decode_scale = (BACKDROP_SRC_PX / size).max(0.004);
     el().key("np-backdrop")

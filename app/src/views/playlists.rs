@@ -10,7 +10,7 @@ use std::rc::Rc;
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text, text_input};
 
 use crate::State;
-use crate::media::DisplaySize;
+use crate::media::CoreDisplaySize as DisplaySize;
 use crate::playlists::cover::choose_playlist_cover;
 use crate::playlists::{PlaylistCover, PlaylistSummary};
 use crate::theme::Palette;
@@ -58,8 +58,7 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32)
     let want = DisplaySize { px: card_w, scale };
     choose_playlist_cover(custom, &resolved, |id| {
         let seed = crate::views::player::generated_seed_for_track(s, id);
-        s.media
-            .art_confirmed(&s.host, s.app_handle.clone(), id, seed, want)
+        s.media_v2.art_confirmed(id, seed, want)
     })
 }
 
@@ -358,7 +357,6 @@ mod tests {
     use soul_player_host::{PlayerHandle, TrackLocator, TrackSnapshot};
 
     use super::*;
-    use crate::media::CoreDisplaySize as DisplaySize;
     use crate::playlists::{PlaylistEntry, PlaylistStore};
     use crate::{Route, Tx};
 

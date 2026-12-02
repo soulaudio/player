@@ -27,6 +27,12 @@ const COVER_MAX: f32 = 720.0;
 const COVER_FALLBACK: f32 = 560.0;
 const COVER_MOBILE: f32 = 360.0;
 
+/// The queue column's width bounds (pt): it fills what's left beside the cover
+/// after equal side margins, but is capped at `QUEUE_MAX` so rows don't stretch
+/// too wide (titles truncate instead), and floored at `QUEUE_MIN`.
+const QUEUE_MIN: f32 = 300.0;
+const QUEUE_MAX: f32 = 460.0;
+
 /// Estimated height (pt) of the title / artist / album block under the cover,
 /// plus its gap to the cover. Used to (a) bound the cover so the whole pair fits
 /// the pane height and (b) centre the pair vertically. An estimate is fine: it
@@ -62,19 +68,29 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let pane_w = dims.map(|[w, _]| w);
     let pane_h = dims.map(|[_, h]| h);
     let side = cover_side(mobile, pane_w, pane_h);
-    // Centre the cover+text pair vertically, and give the queue's first row the
-    // SAME offset so the two columns sit centred together with top breathing room
-    // (the queue inset lives inside the scroll, so the list still scrolls to the
-    // top). Mobile stacks, so it just takes a small inset.
-    let top_offset = if mobile {
-        space::SM
+    // Centre the cover vertically, and make the queue a bounded box aligned to it:
+    // `top_offset` drops both the cover and the queue's top to the centred line,
+    // and `queue_pb` lifts the queue's bottom up to the cover IMAGE's bottom (the
+    // title/artist sit below the cover on the left, outside the box). The rows
+    // scroll inside that box. Mobile stacks, so the queue just fills below.
+    let (top_offset, queue_pb) = if mobile {
+        (space::SM, 0.0)
+    } else if let Some(h) = pane_h {
+        let off = ((h - (side + COVER_TEXT_H)) / 2.0).max(PAGE_PAD);
+        (off, (h - off - side).max(PAGE_PAD))
     } else {
-        pane_h.map_or(PAGE_PAD, |h| {
-            ((h - (side + COVER_TEXT_H)) / 2.0).max(PAGE_PAD)
-        })
+        (PAGE_PAD, PAGE_PAD)
+    };
+    // Queue width: fill what's left after the cover and EQUAL side margins, but
+    // capped so the track rows don't stretch too wide (long titles truncate
+    // instead). `None` on mobile, where the stacked queue fills the width.
+    let queue_w = if mobile {
+        None
+    } else {
+        pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(QUEUE_MIN, QUEUE_MAX))
     };
     let hero = cover_hero(s, p, scale, side);
-    let queue = queue_panel(s, p, scale, top_offset);
+    let queue = queue_panel(s, p, scale, top_offset, queue_pb, queue_w);
     let content = page_content(mobile, hero, queue, top_offset);
     // Ambient cover wash behind the content (clipped to the page, dimmed for
     // legibility). The content key stays on the inner node so `detail_is_mobile`
@@ -104,23 +120,24 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
             .child(row().key("np-hero-row").justify_center().child(hero))
             .child(queue.grow(1.0))
     } else {
-        // Side by side: the cover column sits vertically centred on the left (its
-        // top padding == the queue's top inset, so the two line up); the queue
-        // runs to the pane's RIGHT EDGE so its scrollbar is flush there (the rows
-        // keep their own right inset so text clears it).
+        // Side by side, centred as one group so the left and right margins match:
+        // the cover column and the (capped-width) queue box sit vertically centred
+        // next to each other, `justify_center` splits the leftover width into equal
+        // side margins.
         row()
             .key("now-playing-page")
             .grow(1.0)
             .min_h(0.0)
+            .justify_center()
             .child(
-                col()
-                    .key("np-hero-wrap")
-                    .pt(top_offset)
-                    .pl(PAGE_PAD)
-                    .pr(space::SECTION)
-                    .child(hero),
+                row()
+                    .key("np-group")
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .gap(space::SECTION)
+                    .child(col().key("np-hero-wrap").pt(top_offset).child(hero))
+                    .child(queue),
             )
-            .child(queue.grow(1.0).min_w(0.0))
     }
 }
 
@@ -209,20 +226,22 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
 }
 
 /// The live play queue: the shared `queue_section` in top-anchored page mode
-/// (soonest-first, top-down, top inset), the same queue the sidebar rail shows on
-/// other routes (the rail hides itself here, so only this instance renders). No
-/// header of its own: the section already labels its bands ("Next in queue" /
-/// "Up Next"). The `np-queue` wrapper carries a unique key (the section's own
-/// root key is "queue") and the grow/min sizing that lets the list fill the
-/// column and run its scrollbar to the pane's right edge.
-fn queue_panel(s: &State, p: &Palette, scale: f32, top_inset: f32) -> El {
-    col()
-        .key("np-queue")
-        .min_h(0.0)
-        .child(crate::views::queue::queue_section(
-            s,
-            p,
-            scale,
-            Some(top_inset),
-        ))
+/// (soonest-first, top-down), the same queue the sidebar rail shows on other
+/// routes (the rail hides itself here, so only this instance renders). No header
+/// of its own: the section already labels its bands ("Next in queue" / "Up Next").
+///
+/// The `np-queue` wrapper makes the queue a bounded box aligned to the cover: `pt`
+/// drops its top to the cover's top, `pb` lifts its bottom to the cover's bottom,
+/// and `width` (`Some` on a wide pane) caps it so rows don't stretch too wide
+/// (titles truncate). The rows scroll inside that box (`Some(0.0)` = top-anchored,
+/// no extra inset on top of `pt`).
+fn queue_panel(s: &State, p: &Palette, scale: f32, pt: f32, pb: f32, width: Option<f32>) -> El {
+    // min_w(0) is essential: without it a long untruncated row title latches the
+    // column's min-content wide and shoves the rest of the app (even the sidebar)
+    // off, rather than truncating.
+    let mut col = col().key("np-queue").pt(pt).pb(pb).min_h(0.0).min_w(0.0);
+    if let Some(w) = width {
+        col = col.w(w);
+    }
+    col.child(crate::views::queue::queue_section(s, p, scale, Some(0.0)))
 }

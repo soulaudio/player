@@ -4582,6 +4582,142 @@ fn the_albums_page_reflects_a_scan_that_adds_an_album() {
     );
 }
 
+/// Removing a local source drops BOTH its tracks from the library (so the Albums page
+/// stops listing them) AND its row from the Sources list, leaving the other source
+/// untouched. The read side goes through the same whole-`Library` swap as a rescan, so
+/// this is the removal mirror of `the_albums_page_reflects_a_scan_that_adds_an_album`.
+#[test]
+fn removing_a_local_source_drops_its_tracks_and_its_row() {
+    let a = e2e_lib_dir("rm-a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("rm-b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a.clone(), true), (b, true)])
+        .expect("scan both sources");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "both albums before the remove"
+    );
+    assert_eq!(s.sources.len(), 2, "both source rows before the remove");
+
+    // Remove source A.
+    let up = s.host.remove_folder(&a).expect("remove source A");
+    apply_watch(&mut s, up);
+
+    // A's album leaves the Albums page; only B remains.
+    let names: Vec<String> = s.grouped_albums().iter().map(|x| x.name.clone()).collect();
+    assert_eq!(
+        names,
+        vec!["Bb".to_string()],
+        "only B's album remains after removing A: {names:?}"
+    );
+    assert_eq!(
+        s.visible_albums("").len(),
+        1,
+        "the Albums page drops the removed source's album"
+    );
+    // A's row is gone; B's stays (matched loosely so path normalisation can't flake it).
+    let roots: Vec<String> = s
+        .sources
+        .iter()
+        .map(|x| x.path.to_string_lossy().to_lowercase())
+        .collect();
+    assert_eq!(
+        s.sources.len(),
+        1,
+        "exactly one source row after the remove"
+    );
+    assert!(
+        roots.iter().all(|p| !p.contains("rm-a")),
+        "the removed source row is gone: {roots:?}"
+    );
+    assert!(
+        roots.iter().any(|p| p.contains("rm-b")),
+        "the kept source row remains: {roots:?}"
+    );
+}
+
+/// Disabling one of two local sources removes ITS tracks from the library (Albums page
+/// stops listing them) while the other source stays, and the disabled source KEEPS its
+/// row (marked not-enabled) rather than being removed; re-enabling brings its tracks
+/// back. Complements `toggling_a_source_disables_it` (basic single-source disable to an
+/// empty library) with the selective + restore path through the Albums projection.
+#[test]
+fn disabling_one_local_source_leaves_the_other_then_re_enabling_restores_it() {
+    let a = e2e_lib_dir("dis-a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("dis-b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a.clone(), true), (b, true)])
+        .expect("scan both sources");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "both albums while both sources are enabled"
+    );
+
+    // Disable A.
+    let up = s
+        .host
+        .set_folder_enabled(&a, false)
+        .expect("disable source A");
+    apply_watch(&mut s, up);
+    let names: Vec<String> = s.grouped_albums().iter().map(|x| x.name.clone()).collect();
+    assert_eq!(
+        names,
+        vec!["Bb".to_string()],
+        "disabling A leaves only B's album on the page: {names:?}"
+    );
+    assert_eq!(
+        s.sources.len(),
+        2,
+        "a disabled source keeps its row (disable is not remove)"
+    );
+    assert!(
+        s.sources
+            .iter()
+            .any(|x| { x.path.to_string_lossy().to_lowercase().contains("dis-a") && !x.enabled }),
+        "A's row remains but is marked disabled"
+    );
+
+    // Re-enable A: its album returns.
+    let up = s
+        .host
+        .set_folder_enabled(&a, true)
+        .expect("re-enable source A");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "re-enabling A restores its album to the Albums page"
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]

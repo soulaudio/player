@@ -28,7 +28,17 @@ pub(crate) enum MediaKey {
     /// whose subject has neither a track nor a stored cover falls back to (the Genre detail,
     /// whose art is always derived from its name). Track-backed pages instead fold the
     /// `host.art`-else-generated decision into `TrackEmbedded`/`Artist`.
+    // `#[allow(dead_code)]`: Task 10 rewired `detail_page.rs`'s Generated hero onto
+    // `MediaRequest::Generated` (via `media_v2`), leaving no production constructor for this
+    // variant (only this module's own tests build it now). Temporary until Task 13 deletes this
+    // enum outright, same as `Artist`/`AlbumCover` above.
+    #[allow(dead_code)]
     Generated(u64),
+    // `#[allow(dead_code)]`: Task 10 rewired the scans grid/viewer + the `--scene` warm driver
+    // onto `media_v2`'s own `scan_image`, so no production code constructs this variant anymore
+    // (only the retired `MediaCache::scan_image` below and this module's tests). Temporary until
+    // Task 13 deletes this enum.
+    #[allow(dead_code)]
     Scan {
         source_uid: u64,
         album_uid: u32,

@@ -767,12 +767,11 @@ pub(crate) fn warm_scan_for_scene(
     s: &State,
     album: AlbumUidRef,
     item: &scans::ScanItem,
-    want: media::DisplaySize,
+    want: media::CoreDisplaySize,
 ) {
-    let host = s.host.clone();
-    let _ = s.media.scan_image(item, album, &host, None, want);
-    s.media.settle();
-    if let Some(img) = s.media.scan_image(item, album, &host, None, want).full {
+    let _ = s.media_v2.scan_image(item, album, want);
+    s.media_v2.settle();
+    if let Some(img) = s.media_v2.scan_image(item, album, want).full {
         let _ = img.wait(); // headless: block until decoded so --snap sees pixels
     }
 }
@@ -815,12 +814,14 @@ pub(crate) fn scene_album_scans(s: &mut State) {
             album: Some(a),
         });
         if let Some(model) = s.scan_model(&a) {
-            // Wire the media cache BEFORE prewarming: a `--scene` runs in `into_parts` BEFORE
-            // `runtime_for` calls `setup_art`, so without this the cache is unwired and `finish`
-            // drops every decode, leaving the snapshot on muted placeholders. A no-op waker is
-            // enough headless; the later `setup_art` re-wire only swaps the `ImageCache`, and the
-            // already-decoded `Image` handles survive it.
-            s.media.wire(std::sync::Arc::new(|| {}));
+            // Wire + rebind the media wrapper BEFORE prewarming: a `--scene` runs in `into_parts`
+            // BEFORE `runtime_for` calls `setup_art` (which normally wires it) and before any
+            // `reapply_sort` (which normally builds its `MediaStore`), so without this the wrapper
+            // is unwired and store-less, `finish` drops every decode, and the snapshot lands on
+            // muted placeholders. A no-op waker is enough headless; the later `setup_art` re-wire
+            // only swaps the `ImageCache`, and the already-decoded `Image` handles survive it.
+            s.media_v2.wire(std::sync::Arc::new(|| {}));
+            s.media_v2.rebind_library(&s.host);
             // Seed the render-only grid's pane width to the snapshot `--size` (1100), so the
             // first laid-out frame already sizes the cells for the captured width; the second
             // frame's measured content width then confirms it.
@@ -830,7 +831,7 @@ pub(crate) fn scene_album_scans(s: &mut State) {
                     s,
                     a,
                     it,
-                    media::DisplaySize {
+                    media::CoreDisplaySize {
                         px: 176.0,
                         scale: 2.0,
                     },
@@ -853,7 +854,7 @@ pub(crate) fn scene_album_scans_viewer(s: &mut State) {
                 s,
                 a,
                 item,
-                media::DisplaySize {
+                media::CoreDisplaySize {
                     px: 2048.0,
                     scale: 2.0,
                 },
@@ -877,7 +878,7 @@ pub(crate) fn scene_album_scans_viewer_next(s: &mut State) {
                 s,
                 a,
                 item,
-                media::DisplaySize {
+                media::CoreDisplaySize {
                     px: 2048.0,
                     scale: 2.0,
                 },

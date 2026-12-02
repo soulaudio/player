@@ -348,6 +348,10 @@ impl MediaCache {
     /// known decompression bomb) is negatively cached WITHOUT any byte fetch, and the view draws the
     /// broken-image icon for it (its `MediaFrame.full` is `None`). This is the scans gallery's one
     /// entry point into the cache (the former standalone scan-art cache's `request`).
+    // `#[allow(dead_code)]`: Task 10 rewired the scans grid/viewer + the `--scene` warm driver
+    // onto `media_v2`'s own `scan_image`; this retained method is now reached only by this
+    // module's tests. Temporary until Task 13 deletes the old `MediaCache`.
+    #[allow(dead_code)]
     pub(crate) fn scan_image(
         &self,
         item: &ScanItem,
@@ -754,6 +758,10 @@ impl MediaCache {
     /// pump the pool and must drive it themselves); the interactive app never calls this (its
     /// pool pumps via `AppHandle::update`). Always terminates: every decode lands in `mem`/`failed`
     /// (a panicking one recovers to `Failed`), draining `inflight`.
+    // `#[allow(dead_code)]`: Task 10 moved the `--scene` warm driver (the only non-test
+    // production caller) onto `media_v2.settle`; this retained method is now reached only by this
+    // module's tests. Temporary until Task 13 deletes the old `MediaCache`.
+    #[allow(dead_code)]
     pub(crate) fn settle(&self) {
         loop {
             self.pump();

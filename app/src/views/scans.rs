@@ -19,7 +19,7 @@ use rune::{Color, Cursor, El, GrowthSpec, SurfaceFit, col, el, icon, row, text};
 use soul_player_host::{ImageFormat, SideRole};
 
 use crate::State;
-use crate::media::{self, DisplaySize, decode::Decode};
+use crate::media::{self, CoreDisplaySize, decode::Decode};
 use crate::scans::{ScanItem, ScanModel, group_by_disc};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -116,15 +116,9 @@ fn cell(
             .radius(radius::SM)
             .fill(p.muted);
     }
-    let host = s.host.clone();
-    let app = s.app_handle.clone();
-    let frame = s.media.scan_image(
-        item,
-        model.album,
-        &host,
-        app,
-        DisplaySize { px: CELL, scale },
-    );
+    let frame = s
+        .media_v2
+        .scan_image(item, model.album, CoreDisplaySize { px: CELL, scale });
     let image = frame.full;
     // The ThumbHash placeholder (a tiny blurred preview) the media slice already returned; drawn
     // while the sharp thumb is still decoding so a revisit fills instantly instead of flashing a
@@ -376,11 +370,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let model = s.scan_model(&v.album)?;
     let len = model.items.len();
     let item = model.items.get(v.cur)?;
-    let host = s.host.clone();
-    let app = s.app_handle.clone();
     let image = s
-        .media
-        .scan_image(item, v.album, &host, app, DisplaySize { px: 2048.0, scale })
+        .media_v2
+        .scan_image(item, v.album, CoreDisplaySize { px: 2048.0, scale })
         .full;
 
     // "Front \u{00b7} 3000\u{00d7}3000 \u{00b7} 1 / 5" (role, dims, position). The dimensions

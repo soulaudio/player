@@ -239,23 +239,12 @@ pub(crate) fn prefetch_viewer(s: &State) {
     let Some(model) = s.scan_model(&v.album) else {
         return;
     };
-    let host = s.host.clone();
     let last = model.items.len().saturating_sub(1);
     for i in [v.cur.saturating_sub(1), v.cur, (v.cur + 1).min(last)] {
         if let Some(item) = model.items.get(i) {
-            let _ = s.media.scan_image(
-                item,
-                v.album,
-                &host,
-                s.app_handle.clone(),
-                media::DisplaySize {
-                    px: 2048.0,
-                    scale: 2.0,
-                },
-            );
-            // Warm the new wrapper's cache too (Task 8), ahead of the viewer itself moving
-            // onto it (Task 10): same request, new signature (no `&host`/`app_handle`, core's
-            // `MediaStore` already owns the host and wakes via `on_ready`).
+            // Warm the wrapper's cache for the shown page and its neighbours (core's
+            // `MediaStore` owns the host and wakes the view via `on_ready` when each
+            // full-size decode lands), so Previous/Next land on a decoded image.
             let _ = s.media_v2.scan_image(
                 item,
                 v.album,

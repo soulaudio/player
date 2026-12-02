@@ -119,20 +119,13 @@ fn hero_artwork(
                 .radius(radius::MD)
                 .clip_rounded(radius::MD)
                 .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
-                .child(crate::views::player::image_el(
-                    s.media.image(
-                        crate::media::MediaKey::Generated(seed),
-                        &s.host,
-                        s.app_handle.clone(),
-                        crate::media::DisplaySize {
-                            px: DETAIL_COVER,
-                            scale,
-                        },
-                    ),
+                .child(crate::views::player::generated(
+                    s,
+                    seed,
                     DETAIL_COVER,
                     radius::MD,
                     p,
-                    rune::SurfaceFit::Fill,
+                    scale,
                 )),
             p,
             radius::MD,

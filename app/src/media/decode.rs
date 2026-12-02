@@ -45,6 +45,10 @@ pub(crate) fn exceeds_pixel_budget(w: u64, h: u64) -> bool {
 /// Whether KNOWN index dimensions are over the pixel budget. `None` (unknown dims, e.g. a
 /// format the indexer could not measure) cannot be pre-judged, so it is not over budget here;
 /// the decoder's own gate backstops it.
+// `#[allow(dead_code)]`: the only non-test caller was the old `MediaCache::scan_image`
+// decodability gate, now dead (Task 10 moved the scans path onto `media_v2`, where core's
+// `retrieve` gates formats itself). Temporary until Task 13 deletes the old module.
+#[allow(dead_code)]
 pub(crate) fn dims_over_budget(dims: Option<(u16, u16)>) -> bool {
     matches!(dims, Some((w, h)) if exceeds_pixel_budget(u64::from(w), u64::from(h)))
 }
@@ -53,6 +57,10 @@ pub(crate) fn dims_over_budget(dims: Option<(u16, u16)>) -> bool {
 /// known decompression bomb. An un-decodable item goes straight to the broken placeholder,
 /// never fetched. Lifted from `scan_art`, where it gated the scan grid; the media module's
 /// scan producer uses it to skip a pointless byte fetch of an AVIF/HEIC/over-size side.
+// `#[allow(dead_code)]`: the only non-test caller was the old `MediaCache::scan_image`
+// decodability gate, now dead (Task 10 moved the scans path onto `media_v2`, where core's
+// `retrieve` gates formats itself). Temporary until Task 13 deletes the old module.
+#[allow(dead_code)]
 pub(crate) fn is_decodable(format: Option<ImageFormat>, dims: Option<(u16, u16)>) -> bool {
     decode_kind(format) != Decode::Broken && !dims_over_budget(dims)
 }

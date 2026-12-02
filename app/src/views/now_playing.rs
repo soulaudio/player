@@ -8,12 +8,13 @@
 //! the existing `player::cover` / `queue::queue_section` building blocks, so the
 //! page stays in sync with the rest of the app for free.
 
-use rune::{Cx, El, col, el, row, text};
+use rune::{Color, Cx, El, col, el, row, text};
 
 use crate::State;
+use crate::media::MediaKey;
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
-use crate::views::player::cover;
+use crate::views::player::{cover, generated_seed_for_track};
 use crate::views::track_row::detail_is_mobile;
 
 /// The hero cover scales with the content pane so it stays big without crowding
@@ -50,14 +51,11 @@ const COVER_DECODE_PX: f32 = 1800.0;
 /// the pane's right edge so its scrollbar sits flush there.
 const PAGE_PAD: f32 = 48.0;
 
-/// Blur (pt), veil (alpha), and decode size for the ambient backdrop: the cover
-/// is decoded TINY (`BACKDROP_SRC_PX`), so only its major colour regions survive;
-/// scaled up + blurred that reads as a smooth colour gradient OF THE COVER, not
-/// recognizable (blurred) cover art. The veil keeps the foreground legible while
-/// letting plenty of the cover's colour through.
-const BACKDROP_BLUR: f32 = 44.0;
-const BACKDROP_DIM: f32 = 0.5;
-const BACKDROP_SRC_PX: f32 = 12.0;
+/// Veil (alpha) over the ambient gradient so the vivid cover colours stay behind
+/// the foreground. The gradient is built from the cover's 3 DOMINANT COLOURS (via
+/// `media::cover_palette`) as a seeded multi-stop gradient plus a soft blob, NOT
+/// from the cover's shape.
+const BACKDROP_DIM: f32 = 0.52;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue. An ambient
@@ -144,26 +142,46 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
     }
 }
 
-/// A big, heavily-blurred copy of the current cover filling the whole page as an
-/// ambient wash, then a near-opaque veil of the theme background so it stays a
-/// faint tint and the foreground (cover, text, queue) keeps full contrast. No
-/// current track -> no wash (an inert empty node), so an idle page stays flat.
+/// An ambient gradient filling the page, built from the cover's THREE DOMINANT
+/// COLOURS (`media::cover_palette`): a seeded multi-stop gradient plus a soft
+/// colour blob, veiled so the foreground keeps contrast. It's the album's palette
+/// as an abstract gradient, NOT the cover's shape. No current track (or its
+/// palette not decoded yet) -> a flat node, so the page stays clean.
 fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
     let Some(id) = s.now_playing_id else {
         return el().key("np-backdrop-none");
     };
-    // Oversize the square cover so it covers the (wider-than-tall) page and the
-    // blur bleeds past the edges. Decode TINY so only the cover's major colour
-    // regions survive the upscale (a colour gradient, not its detail).
-    let size = pane_w.unwrap_or(1200.0).max(900.0) * 1.2;
-    let decode_scale = (BACKDROP_SRC_PX / size).max(0.004);
+    // The cover's three dominant colours. `None` until the cover's ThumbHash has decoded (the hero
+    // triggers it); render a flat node meanwhile, the gradient fades in once it lands.
+    let Some(pal) = s.media.cover_palette(&MediaKey::TrackEmbedded {
+        id,
+        seed: generated_seed_for_track(s, id),
+    }) else {
+        return el().key("np-backdrop-pending");
+    };
+    let c = |i: usize, a: f32| srgb8(pal[i], a);
+    // A seeded angle + blob spot from the id, so each track reads a bit different.
+    let ang = (id % 360) as f32;
+    let frac = |m: u32| ((id.wrapping_mul(m) >> 8) % 1000) as f32 / 1000.0;
+    let (bx, by) = (0.2 + 0.6 * frac(2_654_435_761), 0.2 + 0.4 * frac(40_503));
+    let radius = pane_w.unwrap_or(1400.0) * 0.85;
     el().key("np-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .clip_rounded(0.0)
-        .center()
-        .child(cover(s, Some(id), size, 0.0, p, decode_scale).blur(BACKDROP_BLUR))
+        .fill(c(0, 1.0))
+        .linear_gradient(
+            ang.to_radians(),
+            [(0.0, c(0, 1.0)), (0.5, c(1, 1.0)), (1.0, c(2, 1.0))],
+        )
+        .child(
+            el().key("np-backdrop-blob")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radial_gradient([bx, by], radius, [(0.0, c(2, 0.7)), (1.0, c(2, 0.0))]),
+        )
         .child(
             el().key("np-backdrop-veil")
                 .absolute(0.0, 0.0)
@@ -171,6 +189,18 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
                 .h_full()
                 .fill(p.bg.alpha(BACKDROP_DIM)),
         )
+}
+
+/// A cover-palette sRGB byte triple -> a rune `Color` (linear sRGB). Gamma-2.2 decode is close
+/// enough for a backdrop wash.
+fn srgb8(c: [u8; 3], a: f32) -> Color {
+    let d = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+    Color {
+        r: d(c[0]),
+        g: d(c[1]),
+        b: d(c[2]),
+        a,
+    }
 }
 
 /// The hero cover's side (pt): a fraction of the pane WIDTH, but also bounded by

@@ -17,7 +17,9 @@ use soul_player_host::{AlbumUidRef, Command, TrackView};
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
+use crate::views::detail_page::{
+    ArtworkTarget, HeroArt, detail_actions, detail_hero, entity_of_album,
+};
 use crate::views::grid;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::group_remote_source;
@@ -367,7 +369,7 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             // A remote album draws the server's cover thumbnail (via `MediaKey::AlbumCover`);
             // a local album with no durable ref keeps the `cover_id`-embedded path.
             album: a.album_ref,
-            cover_override: s.covers.album_cover_path(&a.identity),
+            cover_override: s.media_v2.custom_path(&entity_of_album(&a.identity)),
             circular: false,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
@@ -848,7 +850,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     // A user-uploaded custom cover (the old app's "Edit Artwork") wins over the
     // cover-track art, the same precedence the album grid card uses.
-    let art = match s.covers.album_cover_path(&album.identity) {
+    let art = match s.media_v2.custom_path(&entity_of_album(&album.identity)) {
         Some(path) => HeroArt::Image {
             path,
             circular: false,

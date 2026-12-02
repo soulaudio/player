@@ -42,10 +42,15 @@ use crate::config;
 
 /// Accepted custom-cover image extensions, lowercased and without the dot.
 /// Matches `playlists::store::CUSTOM_COVER_EXTENSIONS`.
+// Unused by production code since Task 11 rewired the custom-art call sites onto
+// `media_v2` (the core-backed wrapper); still exercised by this module's own tests.
+// Task 13 deletes this module.
+#[allow(dead_code)]
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 /// Maximum accepted custom-cover source file size: 16 MiB (matches the
 /// playlist custom-cover cap).
+#[allow(dead_code)]
 const COVER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Where retired pre-identity, title-keyed album covers are moved (kept, never
@@ -211,6 +216,7 @@ fn slug(name: &str) -> String {
 }
 
 /// The file stem an artist's avatar is stored under.
+#[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
 fn artist_stem(name: &str) -> String {
     format!("artist-{}", slug(name))
 }
@@ -354,6 +360,7 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
 /// Remove every file in `dir` whose stem is exactly `stem` (best-effort;
 /// ignores I/O errors). Clearing a cover removes every extension it was
 /// saved under.
+#[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
 fn remove_by_stem(dir: &Path, stem: &str) {
     let Ok(read) = list_dir(dir) else {
         return;
@@ -368,6 +375,7 @@ fn remove_by_stem(dir: &Path, stem: &str) {
 
 /// Remove every file in `dir` whose stem is `stem`, except `keep` (the cover
 /// just written). Best-effort, like [`remove_by_stem`].
+#[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
 fn remove_by_stem_except(dir: &Path, stem: &str, keep: &Path) {
     let Ok(read) = list_dir(dir) else {
         return;
@@ -447,6 +455,7 @@ impl CoverStore {
     /// orphan the old file. Returns `true` iff
     /// applied; never panics (an invalid `src` or any I/O failure yields
     /// `false`). Shared by [`Self::set_artist_cover`]/[`Self::set_album_cover`].
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     fn set_cover(&mut self, stem: String, src: &Path) -> bool {
         let Some(ext) = src
             .extension()
@@ -477,6 +486,7 @@ impl CoverStore {
     }
 
     /// Set artist `name`'s custom avatar from the image file `src`.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn set_artist_cover(&mut self, name: &str, src: &Path) -> bool {
         self.set_cover(artist_stem(name), src)
     }
@@ -485,6 +495,7 @@ impl CoverStore {
     /// for a title-only identity (see [`AlbumIdentity::is_located`]). Records the
     /// cover's stable path identity in [`INDEX_FILE`] when known, so it re-attaches
     /// after an identity reset.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn set_album_cover(&mut self, id: &AlbumIdentity, src: &Path) -> bool {
         if !id.is_located() {
             return false;
@@ -530,6 +541,7 @@ impl CoverStore {
 
     /// Record `id`'s `index.tsv` line if it is a uid identity whose path key the
     /// store already knows (from [`note_album_identity`](Self::note_album_identity)).
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     fn maybe_record_index(&mut self, id: &AlbumIdentity) {
         if let AlbumIdentity::Uid { .. } = id {
             let stem = album_identity_stem(id);
@@ -546,16 +558,19 @@ impl CoverStore {
     /// per committing frame. A cover deleted OUT OF BAND (bypassing the store) is handled
     /// downstream rather than stat-gated here: the media module's worker read of the returned
     /// path fails and the tile shows its placeholder, off the UI thread.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     fn cover_path(&self, stem: &str) -> Option<PathBuf> {
         self.known.get(stem).cloned()
     }
 
     /// Artist `name`'s custom avatar path, or `None` if unset/missing.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn artist_cover_path(&self, name: &str) -> Option<PathBuf> {
         self.cover_path(&artist_stem(name))
     }
 
     /// The album's custom cover path, or `None` if unset/missing.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn album_cover_path(&self, id: &AlbumIdentity) -> Option<PathBuf> {
         self.cover_path(&album_identity_stem(id))
     }
@@ -565,6 +580,7 @@ impl CoverStore {
     /// already has a cover, `old`'s stays where it is. The rename stays inside
     /// the covers directory, so it is atomic: the cover exists under exactly one
     /// stem at every moment. `true` iff the cover moved.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn rekey_album_cover(&mut self, old: &AlbumIdentity, new: &AlbumIdentity) -> bool {
         let Some((src, dst_stem, dst)) = self.carry_target(old, new) else {
             return false;
@@ -583,6 +599,7 @@ impl CoverStore {
     /// Copy made a second album), keeping `old`'s. Never overwrites an existing
     /// cover under `new`; written crash-safely ([`copy_into_place`]). `true` iff
     /// copied.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn copy_album_cover(&mut self, old: &AlbumIdentity, new: &AlbumIdentity) -> bool {
         let Some((src, dst_stem, dst)) = self.carry_target(old, new) else {
             return false;
@@ -600,6 +617,7 @@ impl CoverStore {
     /// the new file (same extension). `None` when there is nothing to carry
     /// (no cover, a title-only identity, the same key) or `new` already has a
     /// cover, which is never overwritten.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     fn carry_target(
         &self,
         old: &AlbumIdentity,
@@ -668,17 +686,20 @@ impl CoverStore {
     }
 
     /// Delete the stored cover for `stem` (best-effort) and forget it.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     fn clear_cover(&mut self, stem: &str) {
         remove_by_stem(&self.dir, stem);
         self.known.remove(stem);
     }
 
     /// Clear artist `name`'s custom avatar.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn clear_artist_cover(&mut self, name: &str) {
         self.clear_cover(&artist_stem(name));
     }
 
     /// Clear the album's custom cover.
+    #[allow(dead_code)] // unused since Task 11; Task 13 deletes this module.
     pub(crate) fn clear_album_cover(&mut self, id: &AlbumIdentity) {
         self.clear_cover(&album_identity_stem(id));
     }

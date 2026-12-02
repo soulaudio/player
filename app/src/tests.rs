@@ -2913,7 +2913,10 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
         "the crop state is set (picking opens the crop step, not a direct cover set)"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media_v2
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "no cover is stored until the crop is confirmed"
     );
 
@@ -2928,8 +2931,8 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
     click_key(&mut rt, "artwork-crop-confirm");
     let stored = rt
         .state
-        .covers
-        .album_cover_path(&album_id)
+        .media_v2
+        .custom_path(&views::detail_page::entity_of_album(&album_id))
         .expect("Set as cover stored a cropped cover");
     assert!(
         rt.state.artwork_crop.is_none(),
@@ -3038,7 +3041,8 @@ fn hovering_an_artist_hero_reveals_the_edit_artwork_overlay() {
         .expect("the testdata library has a named artist");
     // A plain avatar (no custom cover) so the hero is the circular
     // `artist-cover`, and sibling tests can't leave a cover behind.
-    s.covers.clear_artist_cover(&artist);
+    s.media_v2
+        .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist);
 
@@ -3093,7 +3097,8 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
         .filter_map(|t| t.artist.as_deref().map(str::to_string))
         .find(|a| !a.is_empty())
         .expect("the testdata library has a named artist");
-    s.covers.clear_artist_cover(&artist);
+    s.media_v2
+        .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist.clone());
 
@@ -3168,8 +3173,8 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
     );
     let stored = rt
         .state
-        .covers
-        .artist_cover_path(&artist)
+        .media_v2
+        .custom_path(&media::MediaEntity::Artist(artist))
         .expect("the artist now has a stored custom cover");
     assert!(stored.exists(), "the stored cover file exists on disk");
     assert_eq!(
@@ -3198,10 +3203,17 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
     let album_id = album_identity_named(&s, &album_name);
     // Pre-set a custom cover so the manage dialogue offers Delete.
     assert!(
-        s.covers.set_album_cover(&album_id, &write_temp_real_png()),
+        s.media_v2.set_custom(
+            views::detail_page::entity_of_album(&album_id),
+            &write_temp_real_png()
+        ),
         "the test PNG is a valid cover"
     );
-    assert!(s.covers.album_cover_path(&album_id).is_some());
+    assert!(
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_some()
+    );
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album_name));
 
@@ -3234,7 +3246,10 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
         "deleting closes the dialogue"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media_v2
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "Delete cleared the custom cover"
     );
 }
@@ -3368,7 +3383,10 @@ fn organize_an_album_with_a_cover(
     let up = s.host.add_folder(&src).expect("scan the source");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Carried");
-    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    assert!(s.media_v2.set_custom(
+        views::detail_page::entity_of_album(&old),
+        &write_temp_real_png()
+    ));
 
     run_organize(&mut s, &src, &dest, template, strategy);
     (s, old)
@@ -3395,11 +3413,15 @@ fn assert_moved_cover(s: &State, old: &covers::AlbumIdentity, template: &str) {
         "{template}: its album root changed"
     );
     assert!(
-        s.covers.album_cover_path(&carried[0].identity).is_some(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&carried[0].identity))
+            .is_some(),
         "{template}: the moved album keeps its cover"
     );
     assert!(
-        s.covers.album_cover_path(old).is_none(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(old))
+            .is_none(),
         "{template}: moved, not copied"
     );
 }
@@ -3413,9 +3435,10 @@ fn an_organize_copy_gives_the_copy_the_custom_album_cover_too() {
     assert_eq!(carried.len(), 2, "the source and the copy");
     assert!(carried.iter().any(|a| a.identity == old));
     assert!(
-        carried
-            .iter()
-            .all(|a| s.covers.album_cover_path(&a.identity).is_some()),
+        carried.iter().all(|a| s
+            .media_v2
+            .custom_path(&views::detail_page::entity_of_album(&a.identity))
+            .is_some()),
         "both show the cover"
     );
 }
@@ -3473,7 +3496,10 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         matches!(before, covers::AlbumIdentity::Uid { .. }),
         "the album is keyed by its uid"
     );
-    assert!(s.covers.set_album_cover(&before, &write_temp_real_png()));
+    assert!(s.media_v2.set_custom(
+        views::detail_page::entity_of_album(&before),
+        &write_temp_real_png()
+    ));
     run_organize(
         &mut s,
         &root.join("Incoming"),
@@ -3487,7 +3513,9 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         "an in-root move keeps the album uid (so the cover carry is a no-op)"
     );
     assert!(
-        s.covers.album_cover_path(&after).is_some(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&after))
+            .is_some(),
         "the cover follows the in-root move, under the same identity"
     );
 
@@ -3508,7 +3536,10 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         .expect("scan A and B");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Xover");
-    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    assert!(s.media_v2.set_custom(
+        views::detail_page::entity_of_album(&old),
+        &write_temp_real_png()
+    ));
     run_organize(
         &mut s,
         &a.join("MoverFolder"),
@@ -3519,11 +3550,15 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
     let new = album_identity_named(&s, "Xover");
     assert_ne!(new, old, "a cross-root move gives the album a new uid");
     assert!(
-        s.covers.album_cover_path(&new).is_some(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&new))
+            .is_some(),
         "the cover is re-keyed to the destination identity"
     );
     assert!(
-        s.covers.album_cover_path(&old).is_none(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&old))
+            .is_none(),
         "re-keyed off the source identity, not duplicated"
     );
 }
@@ -3573,10 +3608,10 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     views::add_to_playlist::add_track_to_playlist(&mut s, mover_id, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s, stayer_id, pl);
     let mover_album = album_identity_named(&s, "Mover");
-    assert!(
-        s.covers
-            .set_album_cover(&mover_album, &write_temp_real_png())
-    );
+    assert!(s.media_v2.set_custom(
+        views::detail_page::entity_of_album(&mover_album),
+        &write_temp_real_png()
+    ));
 
     // Delete Stayer's file and rescan A: it becomes an UNRELATED ghost in A.
     std::fs::remove_file(a.join("StayerFolder/01.flac")).unwrap();
@@ -3604,11 +3639,15 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     };
     assert_ne!(b_source_uid, mover_ref.source_uid, "it moved to root B");
     assert!(
-        s.covers.album_cover_path(&new_album).is_some(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&new_album))
+            .is_some(),
         "the cover re-keyed to the destination album"
     );
     assert!(
-        s.covers.album_cover_path(&mover_album).is_none(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&mover_album))
+            .is_none(),
         "the source album identity no longer holds the cover"
     );
 
@@ -3778,9 +3817,15 @@ fn same_title_editions_keep_separate_custom_covers() {
     assert_ne!(eds[0], eds[1]);
     let target = views::detail_page::ArtworkTarget::Album(eds[0].clone());
     assert!(target.set_cover(&mut s, &write_temp_real_png()));
-    assert!(s.covers.album_cover_path(&eds[0]).is_some());
     assert!(
-        s.covers.album_cover_path(&eds[1]).is_none(),
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&eds[0]))
+            .is_some()
+    );
+    assert!(
+        s.media_v2
+            .custom_path(&views::detail_page::entity_of_album(&eds[1]))
+            .is_none(),
         "the other edition keeps its own art"
     );
 }

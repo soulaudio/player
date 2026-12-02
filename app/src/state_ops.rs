@@ -1208,7 +1208,10 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
     let albums = s.grouped_albums();
     albums
         .iter()
-        .filter(|a| s.covers.album_cover_path(&a.identity).is_some())
+        .filter(|a| {
+            s.media_v2
+                .has_custom(&views::detail_page::entity_of_album(&a.identity))
+        })
         .filter_map(|a| {
             let rep = identity_rep(a);
             let entry = by_id.get(&rep)?;
@@ -1263,10 +1266,12 @@ pub(crate) fn carry_album_covers(
             .collect()
     };
     for (old, new, moved) in resolved {
+        let old_entity = views::detail_page::entity_of_album(&old);
+        let new_entity = views::detail_page::entity_of_album(&new);
         let carried = if moved {
-            s.covers.rekey_album_cover(&old, &new)
+            s.media_v2.rekey_custom(old_entity, new_entity)
         } else {
-            s.covers.copy_album_cover(&old, &new)
+            s.media_v2.copy_custom(old_entity, new_entity)
         };
         tracing::debug!(
             carried,

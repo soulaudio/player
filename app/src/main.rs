@@ -2877,12 +2877,39 @@ fn deferral_changed(last: &mut Vec<String>, now: &[String]) -> bool {
     true
 }
 
+/// Guards the one-time `album-<slug>` title-cover migration (Task 12, below) so it runs AT
+/// MOST ONCE per process no matter how many times a library swap calls
+/// `adopt_legacy_album_covers` (every rescan, every Sources edit, every remote connect). The
+/// migration itself is idempotent (a second run finds no `album-` files left), so a stray extra
+/// run would be harmless, but gating avoids re-scanning `custom_dir` on every later rescan once
+/// the one-time re-link has already happened.
+static LEGACY_TITLE_COVER_MIGRATION: std::sync::Once = std::sync::Once::new();
+
 /// Reconcile the custom album covers against the albums now in the library: note
 /// each album's stable path identity (so a freshly-set uid cover is recorded in
 /// `covers/index.tsv` for a post-reset re-attach), then adopt any pre-v9
 /// (`albumid-`/`album-`) covers to their album uid (see
 /// `CoverStore::adopt_identity_covers`). A cheap no-op while the library is empty
 /// and once no legacy covers remain, so every library replacement calls it.
+///
+/// Also runs the ONE-TIME `media::legacy_migrate::migrate_legacy_title_covers` pass (Task 12),
+/// AFTER the `covers::CoverStore` pass above: `covers::CoverStore` still adopts pre-v9 covers
+/// into ITS OWN `album_identity_stem` scheme (and is still the live, authoritative system until
+/// Task 13 deletes it), but core's `CustomStore` (which `media_v2` is migrating onto) recognizes
+/// only the `albumuid-`/`albumid-` stems, never the retired `album-<slug(title)>` title stem.
+/// Ordering matters: `CoverStore::known` is an in-memory map loaded once (at startup / its own
+/// writes) and never re-scans `custom_dir` on its own, so if this migration's plain
+/// `fs::rename` ran FIRST and stole a legacy file out from under it, `CoverStore`'s own
+/// `adopt_identity_covers` would then find its stale entry's file gone, silently treat it as
+/// "vanished out-of-band", and drop it from `known` without ever recording the uid stem the
+/// file had already received, by moving to a different stem it is still able to see, orphaning
+/// the cover from `CoverStore`'s perspective. Running this AFTER means the common case (the pass
+/// above already adopted-and-retired the file) leaves nothing here to find, and the deferred
+/// case (adopted but not yet retired) already has the uid destination written, so this
+/// migration's own "never overwrite" rule skips it and leaves the legacy file for `CoverStore`
+/// to keep tracking. Reuses the SAME album grouping (`albums`, already carrying each album's
+/// fresh identity) so the title stem and the uid/path stem are derived from one consistent
+/// snapshot.
 pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
     if s.library.is_empty() {
         return;
@@ -2891,30 +2918,46 @@ pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
     for a in albums.iter() {
         s.covers.note_album_identity(&a.identity, &a.identity_key);
     }
-    if !s.covers.has_legacy_album_covers() {
-        return;
-    }
-    let incomplete = incomplete_sources(s);
-    let out = s.covers.adopt_identity_covers(
-        albums
-            .iter()
-            .map(|a| (&a.identity, a.identity_key.as_str(), a.name.as_str())),
-        incomplete.is_empty(),
-    );
-    let waiting: &[String] = if out.kept > 0 { &incomplete } else { &[] };
-    if deferral_changed(&mut s.cover_retirement_waiting, waiting) {
-        tracing::info!(
-            incomplete = %incomplete.join(", "),
-            "deferring retirement of pre-v9 album covers until every source has landed"
+    if s.covers.has_legacy_album_covers() {
+        let incomplete = incomplete_sources(s);
+        let out = s.covers.adopt_identity_covers(
+            albums
+                .iter()
+                .map(|a| (&a.identity, a.identity_key.as_str(), a.name.as_str())),
+            incomplete.is_empty(),
         );
+        let waiting: &[String] = if out.kept > 0 { &incomplete } else { &[] };
+        if deferral_changed(&mut s.cover_retirement_waiting, waiting) {
+            tracing::info!(
+                incomplete = %incomplete.join(", "),
+                "deferring retirement of pre-v9 album covers until every source has landed"
+            );
+        }
+        if out.adopted > 0 || out.retired > 0 {
+            tracing::info!(
+                adopted = out.adopted,
+                retired = out.retired,
+                kept = out.kept,
+                "migrated pre-v9 album covers to album uids"
+            );
+        }
     }
-    if out.adopted > 0 || out.retired > 0 {
-        tracing::info!(
-            adopted = out.adopted,
-            retired = out.retired,
-            kept = out.kept,
-            "migrated pre-v9 album covers to album uids"
+    let mut run_legacy_title_cover_migration = false;
+    LEGACY_TITLE_COVER_MIGRATION.call_once(|| run_legacy_title_cover_migration = true);
+    if run_legacy_title_cover_migration {
+        media::legacy_migrate::migrate_legacy_title_covers(
+            &media::store_wrapper::MediaCache::custom_dir_pub(),
+            albums.iter().map(|a| {
+                (
+                    a.name.clone(),
+                    views::detail_page::entity_of_album(&a.identity),
+                )
+            }),
         );
+        // Re-seed the presence set: `rebind_library` (called by `reapply_sort` just before this
+        // function, from `apply_watch`) already scanned `custom_dir` once; the migration above
+        // may have just renamed a file in place, so re-scan now to pick it up as present.
+        s.media_v2.reload_custom_presence_pub();
     }
 }
 

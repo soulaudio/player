@@ -8,6 +8,7 @@ pub(crate) mod cache;
 pub(crate) mod decode;
 pub(crate) mod disk;
 pub(crate) mod key;
+pub(crate) mod legacy_migrate;
 pub(crate) mod pool;
 pub(crate) mod store_wrapper;
 

@@ -368,6 +368,15 @@ impl MediaCache {
             .join("covers")
     }
 
+    /// `custom_dir`, exposed for the one-time legacy title-cover migration (Task 12), which
+    /// runs from `main.rs` before any `MediaCache` instance necessarily exists yet. Production
+    /// wiring is the ONLY caller; a test must pass an explicit `tempfile::tempdir()` path to
+    /// `legacy_migrate::migrate_legacy_title_covers` instead of this (which resolves to the
+    /// calling thread's real, if test-isolated, config dir, not a disposable one).
+    pub(crate) fn custom_dir_pub() -> std::path::PathBuf {
+        Self::custom_dir()
+    }
+
     /// Decode-pool width (`available_parallelism - 2`, clamped 2..=12), matching the old pool
     /// (`media::pool::pool_size`).
     fn workers() -> usize {
@@ -563,6 +572,15 @@ impl MediaCache {
             }
         }
         *self.present_custom.borrow_mut() = present;
+    }
+
+    /// `reload_custom_presence`, exposed so `main.rs` can re-seed the presence set right after
+    /// the one-time legacy title-cover migration (Task 12) renames files in place on disk: the
+    /// migration runs AFTER `rebind_library` already scanned `custom_dir` once, so without this
+    /// the newly-relinked `albumuid-`/`albumid-` files would not show as present until the next
+    /// library swap.
+    pub(crate) fn reload_custom_presence_pub(&self) {
+        self.reload_custom_presence();
     }
 
     /// Find the on-disk cover file for `stem` in `custom_dir` (any extension), if present. The

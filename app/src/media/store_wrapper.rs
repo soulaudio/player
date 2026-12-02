@@ -5,13 +5,15 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::path::{Path, PathBuf};
 
 use rune::{AppHandle, Image, ImageCache, Waker};
 use soul_player_host::PlayerHandle;
 use soul_player_host::media::{
-    DisplaySize, MediaConfig, MediaFrame as CoreFrame, MediaRequest, MediaStore, Tier,
+    AlbumKey, DisplaySize, MediaConfig, MediaEntity, MediaFrame as CoreFrame, MediaRequest,
+    MediaStore, Tier,
 };
 
 use crate::State;
@@ -146,6 +148,56 @@ pub(crate) struct MediaFrame {
 #[allow(dead_code)] // consumed by `MediaCache::forget`/`pump` once Task 13 wires `MediaCache` in.
 const BUCKETS: [u32; 3] = [128, 256, 512];
 
+/// Accepted custom-cover extensions (lowercased), matching core's `custom::COVER_EXTS`.
+#[allow(dead_code)] // consumed by `MediaCache::reload_custom_presence` once Task 13 wires `MediaCache` in.
+const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
+
+/// FNV-1a 64, byte-identical to core's `custom::fnv1a64` and the old `covers::fnv1a64`, so a
+/// path-identity stem computed here matches one computed by core or the retired app code.
+#[allow(dead_code)] // consumed by `custom_stem` once Task 13 wires `MediaCache` in.
+pub(crate) fn fnv1a64(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Slugify a name for a stem (lowercase, non-alnum -> '-', collapse, trim), matching core's
+/// `custom::slug` byte-for-byte.
+#[allow(dead_code)] // consumed by `custom_stem` once Task 13 wires `MediaCache` in.
+pub(crate) fn slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// The on-disk stem for an entity (matching core's `custom::album_stem`/`artist_stem`), so a
+/// cover written by core (or the retired app `CoverStore`) is recognized in place by the
+/// wrapper's own presence scan without re-deriving the scheme independently.
+#[allow(dead_code)] // consumed by `MediaCache::{has_custom,custom_path,set_custom,...}` once
+// Task 13 wires `MediaCache` in.
+pub(crate) fn custom_stem(entity: &MediaEntity) -> String {
+    match entity {
+        MediaEntity::Album(AlbumKey::Uid {
+            source_uid,
+            album_uid,
+        }) => format!("albumuid-{source_uid:016x}-{album_uid:08x}"),
+        MediaEntity::Album(AlbumKey::Path(k)) => format!("albumid-{:016x}", fnv1a64(k)),
+        MediaEntity::Artist(name) => format!("artist-{}", slug(name)),
+    }
+}
+
 /// The thin app-side wrapper over core's `soul-audio-media::MediaStore`: owns the one piece core
 /// deliberately does NOT (the GPU texture upload + a byte-budgeted LRU of `rune::Image` handles),
 /// so a warm tile is served without re-uploading and without paying core's per-get RGBA clone.
@@ -174,6 +226,13 @@ pub(crate) struct MediaCache {
     /// the id's cover has decoded once. Populated from `pump`'s `MediaFrame::is_real_art`.
     /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
     art_present: RefCell<HashMap<u32, bool>>,
+    /// The in-memory presence set: which entities (by on-disk stem) currently have a custom
+    /// cover. Core exposes NO public "is there a custom cover?" query (`MediaStore::get` on a
+    /// `Custom` request with nothing set resolves to `Failed`, not derived art), so this is the
+    /// ONLY non-blocking custom-vs-derived signal the app has. Seeded by `reload_custom_presence`
+    /// (called from `rebind_library`) and kept in sync by every `set_custom`/`clear_custom`/
+    /// `rekey_custom`/`copy_custom`.
+    present_custom_stems: RefCell<HashSet<String>>,
 }
 
 impl Default for MediaCache {
@@ -193,6 +252,7 @@ impl MediaCache {
             app_handle: None,
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
+            present_custom_stems: RefCell::new(HashSet::new()),
         }
     }
 
@@ -236,6 +296,7 @@ impl MediaCache {
         };
         self.store = Some(MediaStore::new(lib, remote, cfg));
         self.register_on_ready();
+        self.reload_custom_presence();
     }
 
     fn register_on_ready(&mut self) {
@@ -406,6 +467,127 @@ impl MediaCache {
         self.generation.get()
     }
 
+    /// Scan `custom_dir` for present cover stems (called by `rebind_library`). Mirrors core's
+    /// `CustomStore::open` scan but records only stems (never recurses, skips index.tsv/partials).
+    fn reload_custom_presence(&self) {
+        let mut present = HashSet::new();
+        if let Ok(read) = std::fs::read_dir(Self::custom_dir()) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !COVER_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    present.insert(stem.to_string());
+                }
+            }
+        }
+        *self.present_custom_stems.borrow_mut() = present;
+    }
+
+    /// Whether a custom cover is set for `entity` (an in-memory lookup, no per-frame I/O). The
+    /// app uses this to decide custom-vs-derived art per card (core returns `Failed` for a
+    /// `Custom` request with nothing set, so the caller MUST gate on this first).
+    pub(crate) fn has_custom(&self, entity: &MediaEntity) -> bool {
+        self.present_custom_stems
+            .borrow()
+            .contains(&custom_stem(entity))
+    }
+
+    /// The stored custom cover file path for `entity`, if set (scans `custom_dir` for the stem).
+    pub(crate) fn custom_path(&self, entity: &MediaEntity) -> Option<PathBuf> {
+        if !self.has_custom(entity) {
+            return None;
+        }
+        let stem = custom_stem(entity);
+        std::fs::read_dir(Self::custom_dir())
+            .ok()?
+            .flatten()
+            .find_map(|e| {
+                let p = e.path();
+                (p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()))
+                    .then_some(p)
+            })
+    }
+
+    /// Set `entity`'s custom cover from `src`. Delegates file storage to the core store (which
+    /// forgets the `Custom` request internally); updates the presence set and the wrapper's own
+    /// texture cache (core's forget only clears core's own caches, not the wrapper's). Returns
+    /// `true` iff applied.
+    pub(crate) fn set_custom(&mut self, entity: MediaEntity, src: &Path) -> bool {
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        let ok = store.set_custom(entity.clone(), src).is_ok();
+        if ok {
+            self.present_custom_stems
+                .borrow_mut()
+                .insert(custom_stem(&entity));
+            self.forget(&MediaRequest::Custom(entity));
+        }
+        ok
+    }
+
+    /// Clear `entity`'s custom cover. Delegates to the core store; updates the presence set and
+    /// evicts the wrapper's own texture cache for the `Custom` request so a stale texture does
+    /// not survive the clear.
+    pub(crate) fn clear_custom(&mut self, entity: MediaEntity) {
+        if let Some(store) = self.store.as_ref() {
+            let _ = store.clear_custom(entity.clone());
+        }
+        self.present_custom_stems
+            .borrow_mut()
+            .remove(&custom_stem(&entity));
+        self.forget(&MediaRequest::Custom(entity));
+    }
+
+    /// Move the custom cover from `old` to `new` (e.g. a re-bake uid renumber). Delegates to the
+    /// core store; updates the presence set and evicts the wrapper's own texture cache for BOTH
+    /// `Custom` requests. Returns `true` iff a file moved.
+    pub(crate) fn rekey_custom(&mut self, old: MediaEntity, new: MediaEntity) -> bool {
+        let moved = self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.rekey_custom(old.clone(), new.clone()).unwrap_or(false));
+        if moved {
+            let mut p = self.present_custom_stems.borrow_mut();
+            p.remove(&custom_stem(&old));
+            p.insert(custom_stem(&new));
+        }
+        self.forget(&MediaRequest::Custom(old));
+        self.forget(&MediaRequest::Custom(new));
+        moved
+    }
+
+    /// Copy the custom cover from `old` to `new` (organize-Copy), leaving `old` in place.
+    /// Delegates to the core store; updates the presence set and evicts the wrapper's own
+    /// texture cache for BOTH `Custom` requests. Returns `true` iff a file was copied.
+    pub(crate) fn copy_custom(&mut self, old: MediaEntity, new: MediaEntity) -> bool {
+        let copied = self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.copy_custom(old.clone(), new.clone()).unwrap_or(false));
+        if copied {
+            self.present_custom_stems
+                .borrow_mut()
+                .insert(custom_stem(&new));
+        }
+        self.forget(&MediaRequest::Custom(old));
+        self.forget(&MediaRequest::Custom(new));
+        copied
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_present_for_test(&self, stem: String) {
+        self.present_custom_stems.borrow_mut().insert(stem);
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_texture_for_test(&mut self, key: MapKey, size: usize) {
         // A marker-only insert path for the non-GPU forget test: a 1x1 RGBA decodes inline on
@@ -452,6 +634,43 @@ mod core_tests {
         m.forget(&req);
         assert!(!m.has_texture_for_test(&(req.clone(), 128)));
         assert!(!m.has_texture_for_test(&(req, 512)));
+    }
+}
+
+#[cfg(test)]
+mod custom_tests {
+    use super::*;
+    use soul_player_host::media::{AlbumKey, MediaEntity};
+
+    #[test]
+    fn stems_match_the_core_scheme() {
+        let uid = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: 0xABCD_0000_0000_0001,
+            album_uid: 42,
+        });
+        assert_eq!(custom_stem(&uid), "albumuid-abcd000000000001-0000002a");
+        let path = MediaEntity::Album(AlbumKey::Path("ephemeral/Artist/Album".into()));
+        assert!(custom_stem(&path).starts_with("albumid-"));
+        let artist = MediaEntity::Artist("Broke For Free".into());
+        assert_eq!(custom_stem(&artist), "artist-broke-for-free");
+    }
+
+    #[test]
+    fn fnv_matches_reference_vectors() {
+        assert_eq!(fnv1a64(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn presence_set_tracks_known_stems() {
+        // `has_custom`/`note_present_for_test` both take `&self` (the presence set is a
+        // `RefCell`), so no `mut` binding is needed here.
+        let m = MediaCache::new();
+        let e = MediaEntity::Artist("X".into());
+        assert!(!m.has_custom(&e));
+        m.note_present_for_test(custom_stem(&e)); // seeds the in-memory set
+        assert!(m.has_custom(&e));
     }
 }
 

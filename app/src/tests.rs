@@ -185,15 +185,53 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
     );
 }
 
-/// On a track change the hero cover must CROSSFADE, not hard-swap: the outgoing cover stays present
-/// (running its exit opacity transition) while the incoming one enters, so both are on screen at
-/// once mid-transition. Without an `opacity` transition a keyed swap is an instant cut and the old
-/// cover would be gone the very first frame. (In a headless test no cover ever finishes decoding, so
-/// `np_display` never "holds" and the displayed id simply follows `now_playing_id`, which is what
-/// drives the crossfade here.) The backdrop morphs by SPRINGING its gradient colours on a stable
-/// `np-backdrop` element instead, so it has no keyed layers to assert here.
+/// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
+/// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` starts a
+/// fade when the track changes and steps `np_cover_fade` 0 -> 1.
 #[test]
-fn now_playing_cover_and_backdrop_crossfade_on_track_change() {
+fn np_crossfade_starts_on_track_change_and_steps_to_done() {
+    use crate::state_ops::tick_np_crossfade;
+    let mut s = State::new(PlayerHandle::offline());
+
+    // Settle on the first track (a big step completes the fade-in at once).
+    s.now_playing_id = Some(10);
+    assert!(
+        !tick_np_crossfade(&mut s, 1.0),
+        "first fade completes in one big step"
+    );
+    assert_eq!(s.np_cover_shown, Some(10));
+    assert_eq!(s.np_cover_prev, None);
+    assert_eq!(s.np_cover_fade, 1.0);
+
+    // Change track: the old becomes `prev`, the fade restarts and is partway after a small step.
+    s.now_playing_id = Some(20);
+    let still = tick_np_crossfade(&mut s, 0.1);
+    assert_eq!(
+        s.np_cover_prev,
+        Some(10),
+        "the outgoing cover is kept to fade out"
+    );
+    assert_eq!(s.np_cover_shown, Some(20));
+    assert!(
+        s.np_cover_fade > 0.0 && s.np_cover_fade < 1.0,
+        "mid-fade progress: {}",
+        s.np_cover_fade
+    );
+    assert!(still, "still animating mid-fade (keeps the poll waking)");
+
+    // Finish it; a steady tick on the same track does nothing further.
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_fade, 1.0);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.1),
+        "settled: no more animation"
+    );
+}
+
+/// Mid-fade, the page draws BOTH covers: the new one (`np-cover-cur`) and the outgoing one
+/// (`np-cover-prev`) fading out over it, so the change reads as a cross-dissolve, not a cut.
+#[test]
+fn now_playing_draws_both_covers_during_a_crossfade() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -213,39 +251,24 @@ fn now_playing_cover_and_backdrop_crossfade_on_track_change() {
         .map(|t| t.id)
         .find(|&i| i != a)
         .expect("the demo library has a second track");
+    // Put the crossfade explicitly mid-way (small fade so a poll step can't finish it this frame).
+    s.np_cover_prev = Some(a);
+    s.np_cover_shown = Some(b);
+    s.np_cover_fade = 0.2;
 
     let mut rt = Runtime::new(s, view, (1600.0, 900.0), env);
     rt.frame(0.0);
-    rt.frame(0.0); // settle on track A
+    let cur = rt.presented("np-cover-cur");
+    let prev = rt.presented("np-cover-prev");
     assert!(
-        rt.presented(&format!("np-cover-{a}")).is_some(),
-        "track A's cover is on screen before the change"
+        cur.is_some() && prev.is_some(),
+        "both the new (cur) and outgoing (prev) covers draw mid-crossfade: cur={cur:?} prev={prev:?}"
     );
-
-    // Switch to track B, then step a short way into the transition (far less than its duration).
-    rt.update(move |s: &mut State, _tx: &mut Tx| s.now_playing_id = Some(b));
-    rt.frame(0.03);
-    rt.frame(0.06);
-
-    let cover_a = rt.presented(&format!("np-cover-{a}"));
-    let cover_b = rt.presented(&format!("np-cover-{b}"));
+    // The outgoing cover is partway faded out (opacity strictly between 0 and 1).
+    let prev_op = prev.unwrap().1;
     assert!(
-        cover_a.is_some() && cover_b.is_some(),
-        "both covers are present mid-crossfade (A exiting, B entering); a hard swap would \
-         drop A instantly: A={cover_a:?} B={cover_b:?}"
-    );
-    // The outgoing cover is partway faded (opacity strictly between 0 and 1): proof it's mid-exit,
-    // not merely still mounted.
-    let a_op = cover_a.unwrap().1;
-    assert!(
-        a_op > 0.0 && a_op < 1.0,
-        "the outgoing cover is mid-fade, opacity {a_op}"
-    );
-    // The backdrop is a single stable element that springs its colours (no keyed layers): it stays
-    // mounted across the change rather than crossfading.
-    assert!(
-        rt.presented("np-backdrop").is_some(),
-        "the backdrop stays mounted (it morphs by springing its gradient colours)"
+        prev_op > 0.0 && prev_op < 1.0,
+        "the outgoing cover is mid-fade, opacity {prev_op}"
     );
 }
 

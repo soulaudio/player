@@ -695,7 +695,34 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if chips_animating {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
-    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating
+    // Now Playing cover/backdrop crossfade: start a fade when the track changes, then step it to
+    // completion. Driven here (not by a rune `.transition`/spring) because every backend event
+    // commits with `tx.instant()`, which snaps spring-based animations; a progress we step ourselves
+    // every frame always glides. See the `reveal` module for the same rationale.
+    let np_animating = tick_np_crossfade(s, frame_dt);
+    if np_animating {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating || np_animating
+}
+
+/// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
+const NP_FADE_SECS: f32 = 0.4;
+
+/// Advance the Now Playing crossfade: when `now_playing_id` differs from the shown cover, move the
+/// shown one to `prev` and restart the fade; then step `np_cover_fade` 0->1 by one frame of `dt`.
+/// Returns true while still fading, so the caller's poll keeps requesting frames.
+pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
+    if s.now_playing_id != s.np_cover_shown {
+        s.np_cover_prev = s.np_cover_shown;
+        s.np_cover_shown = s.now_playing_id;
+        s.np_cover_fade = 0.0;
+    }
+    if s.np_cover_fade < 1.0 {
+        s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
+        return s.np_cover_fade < 1.0;
+    }
+    false
 }
 
 /// The EQ spectrum half of [`spectrum_poll`] (kept separate so the scan-activity

@@ -91,39 +91,37 @@ fn bench_cover_decode() {
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_cover_decode_media() {
-    // AFTER: today's cover path routed through the media module. A `CustomCover` reads the
-    // file and decodes it DOWN to the 320px tile (Thumb) on the priority pool, instead of the
-    // full-res rune `load_mime` the `bench_cover_decode` baseline above measures. Disk caching
-    // is off under `cfg(test)`, so "cold" is a pure decode; "warm" is a pure memory hit.
-    // CAVEAT: the "cold" ms also includes a `forget_path` + `settle` (pump + thread yield) per
-    // iter, a small fixed overhead on top of the decode, so treat it as an upper bound; the
-    // decode itself is the dominant term and the comparison to the baseline stays directional.
-    use crate::media::{DisplaySize, MediaCache, MediaKey};
+    // AFTER: today's cover path routed through the media wrapper. A path-keyed cover (a
+    // playlist custom cover / file-path hero) decodes SYNCHRONOUSLY via `image_from_path`
+    // (core offers no async arbitrary-path request) down to the 320px tile (Thumb) size,
+    // instead of the full-res rune `load_mime` the `bench_cover_decode` baseline above
+    // measures. Disk caching is off under `cfg(test)`, so "cold" is a pure decode; "warm" is
+    // a pure memory hit. Unlike the old pool-scheduled `CustomCover` path, `image_from_path`
+    // has no pool round-trip, so there is no `settle` to pump here; the "cold" ms is the
+    // decode plus a `forget_path` eviction per iter.
+    use crate::media::{CoreDisplaySize, MediaCacheV2};
     let dir = std::env::temp_dir().join(format!("soul-media-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("cover.jpg");
     std::fs::write(&path, fixture_jpeg(1024)).unwrap();
-    let host = soul_player_host::PlayerHandle::offline();
-    let want = DisplaySize {
+    let want = CoreDisplaySize {
         px: 160.0,
         scale: 2.0,
     };
 
-    let mut media = MediaCache::new();
+    let mut media = MediaCacheV2::new();
     media.wire(std::sync::Arc::new(|| {}));
     // Cold: `forget_path` drops the prior decode so each iter re-reads + re-decodes the 1024px
-    // JPEG down to the 320px tile on the pool (one pool, reused, so no per-iter thread spawn).
+    // JPEG down to the 320px tile.
     time_ms("cover_decode cold (media module, tile-size)", 50, || {
         media.forget_path(&path);
-        let _ = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
-        media.settle();
+        let _ = media.image_from_path(&path, want);
     });
 
     // Warm: decode once, then time pure memory hits (no file read, no decode).
-    let _ = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
-    media.settle();
+    let _ = media.image_from_path(&path, want);
     time_ms("cover_decode warm (media memory hit)", 10_000, || {
-        let f = media.image(MediaKey::CustomCover(path.clone()), &host, None, want);
+        let f = media.image_from_path(&path, want);
         let _ = std::hint::black_box(f.full);
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -907,7 +905,7 @@ fn bench_scan_grid_virtualize_first_paint() {
         syn_total, SYN_N as usize,
         "every distinct-width synthetic scan survives the content dedup"
     );
-    s.media.wire(Arc::new(|| {}));
+    s.media_v2.wire(Arc::new(|| {}));
     s.open_album = Some(crate::AlbumRef {
         key: 0,
         name: "A".into(),
@@ -979,7 +977,7 @@ fn bench_scan_grid_virtualize_first_paint() {
     let host_for_decode = s.host.clone();
 
     let mut s = s;
-    s.media.wire(Arc::new(|| {}));
+    s.media_v2.wire(Arc::new(|| {}));
     s.open_album = Some(crate::AlbumRef {
         key: 0,
         name: "richest".into(),

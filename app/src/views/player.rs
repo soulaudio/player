@@ -937,7 +937,7 @@ mod tests {
     };
     use crate::State;
     use crate::config;
-    use crate::media::{DisplaySize, MediaCache, MediaKey, Tier};
+    use crate::media::{CoreDisplaySize, MediaCacheV2, MediaRequest};
 
     /// The cover caches must stay BOUNDED: browsing a large library decodes one cover
     /// per distinct track id scrolled past, each tens to hundreds of KB, so an
@@ -1154,19 +1154,29 @@ mod tests {
             .expect("arted.flac view")
             .id;
 
-        let mut media = MediaCache::new();
+        let mut media = MediaCacheV2::new();
         media.wire(Arc::new(|| {}));
-        let want = DisplaySize {
+        media.rebind_library(&host);
+        let want = CoreDisplaySize {
             px: 160.0,
             scale: 2.0,
         };
-        // Headless: `image` schedules on the pool; `settle` lands the decode in the cache. A
-        // real embedded cover resolves even with no fallback seed (the embedded art wins).
-        let key = MediaKey::TrackEmbedded { id, seed: None };
-        let _ = media.image(key.clone(), &host, None, want);
-        media.settle();
+        // Headless: `image` schedules on the pool; `settle_until_warmed` lands the decode in
+        // the cache (non-flaky: it waits for THIS request specifically). A real embedded cover
+        // resolves via `TrackCover` (embedded-else-external-else-generated internally).
+        let req = MediaRequest::TrackCover(id);
+        let _ = media.image(req.clone(), want);
+        media.settle_until_warmed(
+            std::slice::from_ref(&req),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(
+            media.warmed_for_test(&req),
+            "the embedded cover decode should land"
+        );
         let image = media
-            .cached(key.clone(), Tier::Thumb)
+            .image(req.clone(), want)
+            .full
             .expect("known embedded art should resolve through the module");
         image.wait().expect("embedded cover should decode");
         assert!(image.is_ready());
@@ -1180,10 +1190,7 @@ mod tests {
         );
 
         // Cached: a second request is a pure memory hit, the same decoded handle.
-        let again = media
-            .image(key, &host, None, want)
-            .full
-            .expect("memoized lookup");
+        let again = media.image(req, want).full.expect("memoized lookup");
         assert_eq!(again.id(), image.id());
     }
 
@@ -1221,7 +1228,8 @@ mod tests {
             .clone()
             .expect("meta.wav has an album tag");
 
-        s.media.wire(Arc::new(|| {}));
+        s.media_v2.wire(Arc::new(|| {}));
+        s.media_v2.rebind_library(&s.host);
         let seed = generated_seed_for_track(&s, a).expect("album seed");
         assert_eq!(Some(seed), album_seed(&album));
         assert_eq!(
@@ -1229,26 +1237,21 @@ mod tests {
             Some(seed),
             "same album, same cover"
         );
-        let want = DisplaySize {
+        let want = CoreDisplaySize {
             px: 160.0,
             scale: 2.0,
         };
-        let _ = s
-            .media
-            .image(MediaKey::Generated(seed), &s.host, None, want);
-        s.media.settle();
-        let image = s
-            .media
-            .cached(MediaKey::Generated(seed), Tier::Thumb)
-            .expect("generated");
+        let req = MediaRequest::Generated(seed);
+        let _ = s.media_v2.image(req.clone(), want);
+        s.media_v2.settle_until_warmed(
+            std::slice::from_ref(&req),
+            std::time::Duration::from_secs(10),
+        );
+        let image = s.media_v2.image(req.clone(), want).full.expect("generated");
         image.wait().expect("generated cover decodes");
         assert!(image.error().is_none());
         assert_eq!(
-            s.media
-                .image(MediaKey::Generated(seed), &s.host, None, want)
-                .full
-                .unwrap()
-                .id(),
+            s.media_v2.image(req, want).full.unwrap().id(),
             image.id(),
             "memoized: one decode per album"
         );

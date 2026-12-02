@@ -723,7 +723,7 @@ fn bench_nav_first_paint() {
     }
 
     fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
-        s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
+        s.media_v2.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
         // NOTE: the warmer is left UNWIRED here, so the `*_ready` accessors build
         // synchronously: this keeps the cold-first-paint a faithful RAW baseline (the
         // one-time O(library) build) and the re-nav the warm steady state. The
@@ -763,7 +763,7 @@ fn bench_nav_first_paint() {
             let cold = t.elapsed();
             // content-ready: pump the visible covers (async decode on the pool) + one frame.
             let t = Instant::now();
-            rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
+            rt.update(|s: &mut State, _tx: &mut Tx| s.media_v2.settle());
             rt.frame(2.0);
             let content_ready = t.elapsed();
             // RE-NAV: leave to Home, then return, repeated; the grouping is now warm, so this
@@ -839,7 +839,7 @@ fn bench_nav_first_paint() {
             ("Home", Route::Home),
         ] {
             let mut s = make();
-            s.media.wire(Arc::new(|| {}));
+            s.media_v2.wire(Arc::new(|| {}));
             s.warmer.wire(); // the off-thread browse-model builder (F-P1)
             let pid = seed_playlist(&mut s, 24);
             // Targets for the detail routes WITHOUT warming the grid grouping: a manual
@@ -870,12 +870,12 @@ fn bench_nav_first_paint() {
             // real album frame kicks) and the covers settle, then measure the warm frame.
             rt.update(|s: &mut State, _tx: &mut Tx| {
                 s.settle_warm();
-                s.media.settle();
+                s.media_v2.settle();
             });
             rt.frame(1.5);
             rt.update(|s: &mut State, _tx: &mut Tx| {
                 s.settle_warm();
-                s.media.settle();
+                s.media_v2.settle();
             });
             // The warm steady-state paint, BEST of three (like the re-nav gate), so a
             // one-off scheduler hiccup does not flake the budget while a real regression
@@ -1047,7 +1047,7 @@ fn bench_queue_op_latency() {
     }
 
     fn run(label: &str, mut s: State) {
-        s.media.wire(Arc::new(|| {}));
+        s.media_v2.wire(Arc::new(|| {}));
         s.sidebar_collapsed = false;
         s.route = Route::Home; // isolate the rail (audit §1b)
         let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
@@ -1065,7 +1065,7 @@ fn bench_queue_op_latency() {
         rt.frame(0.0);
         rt.frame(0.016);
         // Warm covers so a steady tick has no decode landing (the memo holds).
-        rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
+        rt.update(|s: &mut State, _tx: &mut Tx| s.media_v2.settle());
         rt.frame(0.02);
         rt.frame(0.03);
 
@@ -14327,7 +14327,7 @@ fn album_detail_scans_section_goes_pending_then_ready_off_thread() {
         .iter()
         .find_map(|t| t.album_ref)
         .expect("the staged album has a durable ref");
-    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
     s.warmer.wire();
     s.open_album = Some(AlbumRef {
         key: 0,
@@ -14468,18 +14468,18 @@ fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
     // Pre-warm the thumbs through the media pool: schedule each, `settle` until the pool lands
     // them, then re-request (a mem hit) and block on `Image::wait()` so the render sees real
     // textures (the media cache replaces scan_art's former inline decode).
-    s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
-    let want = media::DisplaySize {
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.rebind_library(&s.host);
+    let want = media::CoreDisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media_v2.scan_image(it, album, want);
     }
-    s.media.settle();
+    s.media_v2.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media_v2.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(
                 img.error().is_none(),
@@ -14599,18 +14599,18 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
 
     // Pre-warm the full-size textures through the media pool (schedule, `settle`, then block on
     // `wait`), so the viewer renders a real image, not the decoding placeholder.
-    s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
-    let want = media::DisplaySize {
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.rebind_library(&s.host);
+    let want = media::CoreDisplaySize {
         px: 2048.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media_v2.scan_image(it, album, want);
     }
-    s.media.settle();
+    s.media_v2.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media_v2.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
         }
@@ -14903,8 +14903,10 @@ fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
         .expect("the staged album has a durable ref");
     // Wire the media cache so a headless request schedules on the pool and `finish` can
     // upload; without a wired `ImageCache`, `finish` drops every decode and nothing warms. A
-    // test that needs the decode to have LANDED calls `s.media.settle()` after scheduling.
-    s.media.wire(std::sync::Arc::new(|| {}));
+    // test that needs the decode to have LANDED calls `s.media_v2.settle()` (or, for a
+    // specific request, `settle_until_warmed`) after scheduling, and also binds the store via
+    // `s.media_v2.rebind_library(&s.host)` (this helper only wires the GPU upload side).
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
     (s, album)
 }
 
@@ -15304,20 +15306,20 @@ fn real_library_scans_v1() {
     // media pool decodes off the UI thread; schedule every thumb, `settle` until the pool
     // lands them, then re-request (a mem hit) and block on `Image::wait()`. A `Decode::Broken`
     // or decode-failed side yields `None` (the broken placeholder).
-    s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
-    let want = media::DisplaySize {
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.rebind_library(&s.host);
+    let want = media::CoreDisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     let t = Instant::now();
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media_v2.scan_image(it, album, want);
     }
-    s.media.settle();
+    s.media_v2.settle();
     let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
     for it in &model.items {
-        match s.media.scan_image(it, album, &host, None, want).full {
+        match s.media_v2.scan_image(it, album, want).full {
             Some(img) => {
                 let _ = img.wait();
                 if img.error().is_some() {
@@ -15514,18 +15516,18 @@ fn scans_grid_groups_a_multi_disc_album_into_ordered_disc_captions() {
     );
 
     // Pre-warm the thumbs through the media pool (schedule, `settle`, then block on `wait`).
-    s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
-    let want = media::DisplaySize {
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.rebind_library(&s.host);
+    let want = media::CoreDisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media_v2.scan_image(it, album, want);
     }
-    s.media.settle();
+    s.media_v2.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media_v2.scan_image(it, album, want).full {
             let _ = img.wait();
         }
     }
@@ -15671,7 +15673,7 @@ fn scans_grid_reflows_to_fewer_columns_at_a_narrower_width() {
                 .multi_disc,
             "the reflow fixture is single-disc (one flow, no per-disc split)"
         );
-        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media_v2.wire(std::sync::Arc::new(|| {}));
         s.open_album = Some(AlbumRef {
             key: 0,
             name: "A".into(),
@@ -15772,7 +15774,7 @@ fn scans_grid_virtualizes_builds_only_the_visible_window_and_more_on_scroll() {
         "every distinct-height scan survives the content dedup"
     );
     assert!(!model.multi_disc, "a single folder of scans is single-disc");
-    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
     s.open_album = Some(AlbumRef {
         key: 0,
         name: "A".into(),
@@ -15871,7 +15873,7 @@ fn scans_grid_virtualized_cell_opens_the_viewer_at_its_absolute_model_position()
         .find_map(|t| t.album_ref)
         .expect("the staged album has a durable ref");
     let model = s.scan_model(&album).expect("the album has image scans");
-    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media_v2.wire(std::sync::Arc::new(|| {}));
     s.open_album = Some(AlbumRef {
         key: 0,
         name: "A".into(),

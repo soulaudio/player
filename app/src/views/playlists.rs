@@ -358,6 +358,7 @@ mod tests {
     use soul_player_host::{PlayerHandle, TrackLocator, TrackSnapshot};
 
     use super::*;
+    use crate::media::CoreDisplaySize as DisplaySize;
     use crate::playlists::{PlaylistEntry, PlaylistStore};
     use crate::{Route, Tx};
 
@@ -512,7 +513,7 @@ mod tests {
         let _locale = crate::config::use_test_locale("en");
         let _g = crate::config::use_test_config_dir();
         let mut s = State::new(PlayerHandle::offline());
-        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media_v2.wire(std::sync::Arc::new(|| {}));
         let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
@@ -525,10 +526,10 @@ mod tests {
         ];
         // Confirmed art-less for every candidate (what the worker records for an art-less track).
         for &(id, _) in &resolved {
-            s.media.note_art_present_for_test(id, false);
+            s.media_v2.record_art_for_test(id, false);
         }
         let which = choose_playlist_cover(None, &resolved, |id| {
-            s.media.art_confirmed(&s.host, None, id, None, want)
+            s.media_v2.art_confirmed(id, None, want)
         });
         assert!(
             matches!(which, PlaylistCover::Placeholder),
@@ -544,7 +545,7 @@ mod tests {
         let _locale = crate::config::use_test_locale("en");
         let _g = crate::config::use_test_config_dir();
         let mut s = State::new(PlayerHandle::offline());
-        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media_v2.wire(std::sync::Arc::new(|| {}));
         let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
@@ -557,21 +558,19 @@ mod tests {
             (13, "d".into()),
         ];
         for &(id, _) in &four {
-            s.media.note_art_present_for_test(id, true);
+            s.media_v2.record_art_for_test(id, true);
         }
-        let mosaic = choose_playlist_cover(None, &four, |id| {
-            s.media.art_confirmed(&s.host, None, id, None, want)
-        });
+        let mosaic =
+            choose_playlist_cover(None, &four, |id| s.media_v2.art_confirmed(id, None, want));
         assert!(
             matches!(mosaic, PlaylistCover::Mosaic(ref ids) if *ids == vec![10, 11, 12, 13]),
             "four arted distinct-album candidates classify as a 2x2 mosaic"
         );
         // A single arted candidate -> Single.
         let one: Vec<(u32, String)> = vec![(20, "z".into())];
-        s.media.note_art_present_for_test(20, true);
-        let single = choose_playlist_cover(None, &one, |id| {
-            s.media.art_confirmed(&s.host, None, id, None, want)
-        });
+        s.media_v2.record_art_for_test(20, true);
+        let single =
+            choose_playlist_cover(None, &one, |id| s.media_v2.art_confirmed(id, None, want));
         assert!(
             matches!(single, PlaylistCover::Single(20)),
             "one arted candidate classifies as a single cover"

@@ -26,6 +26,10 @@ use crate::views::scrollbar;
 thread_local! {
     /// Per-render-thread thumb geometry for the sidebar queue scroll viewport.
     static QUEUE_SCROLL_THUMB: Live<[f32; 4]> = Live::new([0.0; 4]);
+    /// A SEPARATE thumb for the Now Playing PAGE queue: it renders at the same time as the sidebar
+    /// rail, and the thumb `Live` + the scrollbar's global geom/visibility are keyed per scrollbar,
+    /// so sharing one would make scrolling one move the other's scrollbar. See `queue_section`.
+    static QUEUE_SCROLL_THUMB_PAGE: Live<[f32; 4]> = Live::new([0.0; 4]);
 }
 
 /// Width of the scroll-edge fade that eases rows into the nav above (Rune
@@ -683,7 +687,11 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
         s.up_next.is_empty() && s.context_ids.is_empty() && (!top_anchored || s.history.is_empty());
     if empty {
         return col()
-            .key("queue")
+            .key(if top_anchored {
+                "np-queue-box"
+            } else {
+                "queue"
+            })
             .grow(1.0)
             .min_h(0.0)
             .child(empty_state(p));
@@ -748,8 +756,27 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     // No horizontal padding on the viewport: the band headers (`px LG`) and rows
     // (grip/spacer gutter + `pr LG`) own their own insets so covers line up and
     // the scrollbar (overlaid at the viewport's right edge) sits flush to the edge.
+    // The page queue and the sidebar rail render at the SAME time, so their scroll viewport key,
+    // scrollbar key and thumb `Live` must be DISTINCT: the thumb `Live` and the scrollbar's global
+    // geom/visibility are keyed per scrollbar, so sharing them makes scrolling one move the other's
+    // scrollbar (and drag-to-scroll target the wrong list).
+    let content_key = if top_anchored {
+        "np-queue-content"
+    } else {
+        "queue-content"
+    };
+    let bar_key = if top_anchored {
+        "np-queue-scrollbar"
+    } else {
+        "queue-scrollbar"
+    };
+    let thumb = if top_anchored {
+        QUEUE_SCROLL_THUMB_PAGE.with(|t| t.clone())
+    } else {
+        QUEUE_SCROLL_THUMB.with(|t| t.clone())
+    };
     let content = col()
-        .key("queue-content")
+        .key(content_key)
         .scroll(ScrollSpec {
             stick_bottom: !top_anchored,
         })
@@ -777,16 +804,14 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     };
 
     col()
-        .key("queue")
+        .key(if top_anchored {
+            "np-queue-box"
+        } else {
+            "queue"
+        })
         .grow(1.0)
         .min_h(0.0)
-        .child(scrollbar::attach(
-            content,
-            "queue-content",
-            &QUEUE_SCROLL_THUMB.with(|t| t.clone()),
-            "queue-scrollbar",
-            p,
-        ))
+        .child(scrollbar::attach(content, content_key, &thumb, bar_key, p))
 }
 
 #[cfg(test)]

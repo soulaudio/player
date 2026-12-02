@@ -942,6 +942,72 @@ pub(crate) fn scene_queue(s: &mut State) {
 /// the large-cover-plus-queue layout.
 pub(crate) fn scene_now_playing(s: &mut State) {
     scene_queue(s);
+    // A few greyed "recently played" rows so the shallow snapshot + a11y sweep
+    // capture the history band (the deep scene buries it under the long context).
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    s.history = ids
+        .iter()
+        .enumerate()
+        .skip(9)
+        .take(3)
+        .map(|(i, &id)| (id, i as u32))
+        .rev()
+        .collect();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
+    s.route = Route::NowPlaying;
+}
+/// Now Playing with a DEEP queue (the whole loaded library upcoming), so `--snap`
+/// shows the page's queue overflowing and scrolling, scrollbar at the right edge.
+pub(crate) fn scene_now_playing_deep(s: &mut State) {
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    if let Some(&first) = ids.first() {
+        s.now_playing_id = Some(first);
+        s.playing = true;
+        s.up_next = ids.iter().skip(1).take(3).copied().collect();
+        s.context_ids = ids.iter().skip(4).copied().collect();
+        s.context_pos = 0;
+        s.context_len = s.library.len() as u32;
+        // A few "recently played" rows (newest first), so --snap and the a11y
+        // sweep capture the greyed history band at the bottom of the page queue.
+        s.history = ids
+            .iter()
+            .enumerate()
+            .skip(8)
+            .take(5)
+            .map(|(i, &id)| (id, i as u32))
+            .rev()
+            .collect();
+    }
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
+    s.route = Route::NowPlaying;
+}
+/// Now Playing with a track playing but NOTHING queued or upcoming, so `--snap`
+/// shows the empty-queue state beside the cover.
+pub(crate) fn scene_now_playing_empty(s: &mut State) {
+    let first = s.library.first().map(|t| t.id);
+    s.now_playing_id = first;
+    s.playing = first.is_some();
+    s.up_next = Vec::new();
+    s.context_ids = Vec::new();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
+    s.route = Route::NowPlaying;
+}
+/// Now Playing with NOTHING playing at all (no current track), so `--snap` shows
+/// the placeholder cover + "nothing playing" copy.
+pub(crate) fn scene_now_playing_idle(s: &mut State) {
+    s.now_playing_id = None;
+    s.playing = false;
+    s.up_next = Vec::new();
+    s.context_ids = Vec::new();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
+    s.route = Route::NowPlaying;
+}
+/// Now Playing on the LIGHT ("day") theme, so `--snap` verifies the ambient cover
+/// wash and foreground contrast hold up on a light background too.
+pub(crate) fn scene_now_playing_light(s: &mut State) {
+    scene_queue(s);
+    s.active_theme = "day".to_string();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
 }
 

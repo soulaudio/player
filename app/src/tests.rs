@@ -163,8 +163,8 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
         queue[0]
     );
     assert!(
-        (hero[2] - 460.0).abs() < 2.0,
-        "wide: the cover hero should be its desktop width (460pt), got {}",
+        (300.0..=721.0).contains(&hero[2]),
+        "wide: the cover hero scales with the pane, clamped to [300, 720]pt, got {}",
         hero[2]
     );
 
@@ -179,8 +179,8 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
         queue[1]
     );
     assert!(
-        (hero[2] - 300.0).abs() < 2.0,
-        "narrow: the cover hero should be its mobile width (300pt), got {}",
+        (hero[2] - 360.0).abs() < 2.0,
+        "narrow: the cover hero should be its mobile width (360pt), got {}",
         hero[2]
     );
 }

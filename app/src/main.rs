@@ -789,6 +789,11 @@ struct State {
     queue_drag: Option<(usize, usize)>,
     context_pos: u32,
     context_len: u32,
+    /// Recently played tracks, NEWEST FIRST: `(track_id, natural context
+    /// position)`, from the backend's `Event::Queue`. Rendered greyed as the Now
+    /// Playing page's "Recently played" band; clicking a row sends
+    /// `Command::Goto(pos)` to rewind to it. Empty elsewhere.
+    history: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
     /// plays. Rendered as the now-playing signal-path line.
@@ -1412,6 +1417,7 @@ impl State {
             shuffle: false,
             repeat: RepeatMode::Off,
             up_next: Vec::new(),
+            history: Vec::new(),
             context_ids: Vec::new(),
             queue_drag: None,
             context_pos: 0,
@@ -2380,6 +2386,7 @@ impl State {
             }
             Event::Queue(q) => {
                 self.up_next = q.up_next_ids.clone();
+                self.history = q.history.clone();
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
@@ -5453,6 +5460,10 @@ fn main() -> anyhow::Result<()> {
             ("settings", scene_settings),
             ("home", scene_home),
             ("now-playing", scene_now_playing),
+            ("now-playing-deep", scene_now_playing_deep),
+            ("now-playing-empty", scene_now_playing_empty),
+            ("now-playing-idle", scene_now_playing_idle),
+            ("now-playing-light", scene_now_playing_light),
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-music-scanning", scene_settings_music_scanning),

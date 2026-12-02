@@ -398,6 +398,11 @@ impl Default for VolumeState {
 /// sidebar only ever shows a scrollable handful.
 const UPCOMING_CONTEXT_CAP: usize = 64;
 
+/// How many recently-played tracks to project for the Now Playing page's
+/// "Recently played" band, newest first. Bounded like the upcoming context so
+/// the snapshot stays small; the page only shows a scrollable recent window.
+const HISTORY_CAP: usize = 64;
+
 /// Project the Up-Next snapshot: the manual queue (`up_next_ids`) and the real
 /// upcoming CONTEXT tracks (`context_ids`) the player will actually play after it,
 /// honouring shuffle, so the UI renders FROM the player instead of guessing from
@@ -416,11 +421,24 @@ pub fn project_queue<K: Sink, D: SeekableDecoder>(player: &ServicePlayer<K, D>) 
     } else {
         q.source_len().saturating_sub(1).min(UPCOMING_CONTEXT_CAP)
     };
+    // `history` is oldest->newest from the snapshot; reverse to newest-first for
+    // the "Recently played" band and cap it. `snapshot(0)` also clones Up-Next,
+    // but this runs only on queue mutation (not per frame), so the extra copy is
+    // cheap next to rendering.
+    let history = q
+        .snapshot(0)
+        .history
+        .iter()
+        .rev()
+        .take(HISTORY_CAP)
+        .map(|&(id, pos)| (id, pos as u32))
+        .collect();
     QueueState {
         up_next_ids: q.upnext_iter().collect(),
         context_ids: q.upcoming_iter().skip(manual).take(context_cap).collect(),
         context_pos: q.pos() as u32,
         context_len: q.source_len() as u32,
+        history,
     }
 }
 
@@ -870,6 +888,33 @@ mod tests {
         assert_eq!(project_queue(&p).up_next_ids, vec![1, 2]);
         apply_command(&mut p, Command::ClearQueue, 0).unwrap();
         assert!(project_queue(&p).up_next_ids.is_empty());
+    }
+
+    #[test]
+    fn project_queue_reports_recently_played_newest_first_with_goto_positions() {
+        let mut p = player();
+        // Distinct ids vs positions, so the test pins BOTH the id (display) and the
+        // natural position (what `Command::Goto` rewinds to).
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![10, 11, 12, 13],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 3);
+        // Nothing has fallen into the past yet.
+        assert!(project_queue(&p).history.is_empty());
+        // Skip forward twice: 10@pos0 then 11@pos1 become history.
+        apply_command(&mut p, Command::Next, 0).unwrap();
+        drive(&mut p, 1);
+        apply_command(&mut p, Command::Next, 0).unwrap();
+        drive(&mut p, 1);
+        // Newest first: the most recently played leads, each paired with its
+        // natural context position for a backward `Goto`.
+        assert_eq!(project_queue(&p).history, vec![(11, 1), (10, 0)]);
     }
 
     #[test]

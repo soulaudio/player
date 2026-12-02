@@ -21,16 +21,17 @@ use crate::views::track_row::detail_is_mobile;
 /// COVER_MAX]`. A stacked (mobile) pane uses the fixed `COVER_MOBILE`, and
 /// `COVER_FALLBACK` covers the first frame before the pane is measured. Component
 /// dimensions, not spacing tokens, so they live here (see rune-layout rule 4).
-const COVER_FRACTION: f32 = 0.42;
+const COVER_FRACTION: f32 = 0.46;
 const COVER_MIN: f32 = 300.0;
-const COVER_MAX: f32 = 560.0;
-const COVER_FALLBACK: f32 = 440.0;
-const COVER_MOBILE: f32 = 320.0;
+const COVER_MAX: f32 = 640.0;
+const COVER_FALLBACK: f32 = 520.0;
+const COVER_MOBILE: f32 = 340.0;
 
 /// Decode the hero cover at this device-px floor so enlarging it stays crisp
 /// regardless of window DPI (mirrors the full-screen viewer): we request this
-/// many device px into the cover box, never below the true scale.
-const COVER_DECODE_PX: f32 = 1400.0;
+/// many device px into the cover box, never below the true scale. A source
+/// smaller than this just decodes to its own native size.
+const COVER_DECODE_PX: f32 = 1800.0;
 
 /// Padding around the cover side of the page so the art breathes (this is a
 /// focused destination, not a dense list). The queue side deliberately runs to
@@ -82,9 +83,10 @@ fn page_content(mobile: bool, hero: El, queue: El) -> El {
             .child(row().key("np-hero-row").justify_center().child(hero))
             .child(queue.grow(1.0))
     } else {
-        // Side by side: the cover column is padded and vertically centred on the
-        // left; the queue runs to the pane's RIGHT EDGE so its scrollbar is flush
-        // there (the queue rows keep their own right inset so text clears it).
+        // Side by side: the cover column is padded and TOP-aligned on the left so
+        // its top meets the queue's first row (the queue's top inset matches
+        // PAGE_PAD); the queue runs to the pane's RIGHT EDGE so its scrollbar is
+        // flush there (the rows keep their own right inset so text clears it).
         row()
             .key("now-playing-page")
             .grow(1.0)
@@ -95,7 +97,6 @@ fn page_content(mobile: bool, hero: El, queue: El) -> El {
                     .pl(PAGE_PAD)
                     .py(PAGE_PAD)
                     .pr(space::SECTION)
-                    .justify_center()
                     .child(hero),
             )
             .child(queue.grow(1.0).min_w(0.0))

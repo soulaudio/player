@@ -91,14 +91,14 @@ pub use soul_player_backend::{
 /// The sanctioned media layer, re-exported so the app can reach it without a direct
 /// `soul-audio-*` dependency (the app depends only on this crate).
 pub mod media {
+    /// The host's `RemoteMediaSource` impl (bridges to `PlayerHandle`'s remote
+    /// cover/side plumbing); see `crate::media_remote`.
+    pub use crate::media_remote::HostRemote;
     pub use soul_audio_media::{
         AlbumKey, ArtSource, DisplaySize, EncodedImage, Image, MediaConfig, MediaEntity,
         MediaFrame, MediaRequest, MediaStore, RemoteMediaSource, Tier, album_seed, artist_seed,
         decode_local_image,
     };
-    // `HostRemote` (the host's `RemoteMediaSource` impl) is re-exported here once
-    // Task 2 defines it in `media_remote`; the placeholder module compiles but has
-    // no public item yet.
 }
 
 /// The core library type, re-exported so the app can name the `Arc<_>` it passes to

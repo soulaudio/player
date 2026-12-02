@@ -57,6 +57,10 @@ const PAGE_PAD: f32 = 48.0;
 /// from the cover's shape.
 const BACKDROP_DIM: f32 = 0.52;
 
+/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Low: it should
+/// texture the gradient, not wash it grey.
+const GRAIN_ALPHA: f32 = 0.11;
+
 /// The Now Playing content page. Wide panes lay the cover and queue side by
 /// side; a narrow (mobile) pane stacks the cover over the queue. An ambient
 /// blurred copy of the cover tints the whole page behind the content.
@@ -188,6 +192,17 @@ fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
                 .w_full()
                 .h_full()
                 .fill(p.bg.alpha(BACKDROP_DIM)),
+        )
+        // Film grain on top of everything (over the veil, so it isn't dimmed): a
+        // static monochrome noise tile stretched across the page at low opacity,
+        // breaking up the flat gradient into an organic, grainy wash.
+        .child(
+            el().key("np-grain")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(s.media.grain(), rune::SurfaceFit::Fill)
+                .opacity(GRAIN_ALPHA),
         )
 }
 

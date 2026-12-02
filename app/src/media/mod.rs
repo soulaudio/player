@@ -56,6 +56,32 @@ type CacheKey = (MediaKey, Tier, u32);
 /// ThumbHash; drives the Now Playing page's ambient gradient.
 pub(crate) type CoverPalette = [[u8; 3]; 3];
 
+/// Side (px) of the monochrome film-grain tile overlaid on the Now Playing backdrop. Kept well
+/// under the pixel atlas (1024) so it shares the atlas with cover textures; the backdrop scales it
+/// across the whole page with `SurfaceFit::Fill`.
+const GRAIN_DIM: u32 = 420;
+
+/// Build the static film-grain tile: `GRAIN_DIM`² monochrome RGBA noise at full alpha (the
+/// backdrop overlay's own opacity sets the strength). Deterministic (fixed-seed xorshift), so it's
+/// one small allocation at startup and never changes.
+fn make_grain() -> rune::Pixels {
+    let n = (GRAIN_DIM * GRAIN_DIM) as usize;
+    let mut rgba = vec![0u8; n * 4];
+    let (chunks, _) = rgba.as_chunks_mut::<4>();
+    // xorshift32, a fixed non-zero seed: cheap, good-enough white noise for grain.
+    let mut state: u32 = 0x9E37_79B9;
+    for px in chunks {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let v = (state >> 24) as u8;
+        *px = [v, v, v, 255];
+    }
+    let pixels = rune::Pixels::new();
+    pixels.set(GRAIN_DIM, GRAIN_DIM, rgba);
+    pixels
+}
+
 /// Extract three dominant colours from a small sRGB RGBA buffer (a decoded ThumbHash) by k-means.
 /// Deterministic (luminance-spread init, fixed iterations), returned darkest-first.
 fn palette_from_rgba(rgba: &[u8]) -> CoverPalette {
@@ -154,6 +180,10 @@ pub(crate) struct MediaCache {
     /// (size-independent). Drives the Now Playing page's ambient gradient. Filled lazily when a
     /// placeholder is built (so it rides the decode the cover already does).
     palettes: RefCell<BoundedCache<MediaKey, CoverPalette>>,
+    /// Static film-grain tile (`GRAIN_DIM`² monochrome noise) overlaid on the Now
+    /// Playing ambient backdrop so the colour gradient reads grainy, not flat.
+    /// Built once at startup; the backdrop draws it with `SurfaceFit::Fill`.
+    grain: rune::Pixels,
     /// Memoized content stamp per source key (size-INDEPENDENT, so keyed by `MediaKey` alone, not
     /// bucketed: folding size in here would re-read tags per display size and defeat the
     /// no-per-frame-tag-read goal). Keeps `image` off the tag parser / filesystem on every frame a
@@ -239,6 +269,7 @@ impl MediaCache {
             disk: None,
             placeholders: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
             palettes: RefCell::new(BoundedCache::new(PLACEHOLDER_CAP)),
+            grain: make_grain(),
             stamps: RefCell::new(BoundedCache::new(STAMP_CAP)),
             scan_formats: RefCell::new(BoundedCache::new(SCAN_FORMAT_CAP)),
             art_present: Arc::new(Mutex::new(BoundedCache::new(ART_PRESENT_CAP))),
@@ -504,6 +535,11 @@ impl MediaCache {
     /// normal cover request triggers). `None` until then; the caller falls back to a flat backdrop.
     pub(crate) fn cover_palette(&self, key: &MediaKey) -> Option<CoverPalette> {
         self.palettes.borrow().get(key).copied()
+    }
+
+    /// The static film-grain tile for the Now Playing backdrop (see [`make_grain`]).
+    pub(crate) fn grain(&self) -> &rune::Pixels {
+        &self.grain
     }
 
     /// Memoized `stamp_for`: compute the content stamp once per key and cache it (`None`

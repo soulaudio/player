@@ -860,7 +860,7 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     } else {
         QUEUE_SCROLL_THUMB.with(|t| t.clone())
     };
-    let content = col()
+    let mut content = col()
         .key(content_key)
         .scroll(ScrollSpec {
             stick_bottom: !top_anchored,
@@ -869,6 +869,12 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
         .grow(1.0)
         .min_h(0.0)
         .pb(space::SM);
+    if top_anchored {
+        // Page queue: keep the first visible row where it is when the bands reshuffle around the
+        // now-playing seam (playing a row moves tracks between Previously-played / Up-next), so
+        // clicking a row doesn't lurch the whole list under the pointer. CSS `overflow-anchor`.
+        content = content.scroll_anchor();
+    }
     let content = if let Some(inset) = top_inset {
         // Page: rows rest `inset` pt below the top (centred with the cover), read
         // top-down from the first header. No leading spacer (the rail's trick).

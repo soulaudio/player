@@ -8,13 +8,13 @@
 //! the existing `player::cover` / `queue::queue_section` building blocks, so the
 //! page stays in sync with the rest of the app for free.
 
-use rune::{Color, Cx, El, col, el, row, text};
+use rune::{Color, Cx, El, SurfaceFit, col, el, row, text};
 
 use crate::State;
-use crate::media::{CoverPalette, DisplaySize, MediaRequest};
+use crate::media::{CoverPalette, DisplaySize, MediaFrame, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
-use crate::views::player::{cover, cover_request};
+use crate::views::player::{cover, cover_request, image_el};
 use crate::views::track_row::detail_is_mobile;
 
 /// The hero cover scales with the content pane so it stays big without crowding
@@ -398,16 +398,34 @@ fn progressive_cover(s: &State, id: Option<u32>, side: f32, p: &Palette, scale: 
             s.np_detail_ready.set(true);
         }
     }
+    // Request a MID tier too, so the progressive base has an intermediate (128 -> 256 -> sharp)
+    // rather than jumping straight from the tiny thumb to sharp. The result is ignored here; the
+    // base below picks whichever tier has landed.
+    if let Some(id) = id {
+        let _ = s.media.image(
+            cover_request(s, id),
+            DisplaySize {
+                px: side,
+                scale: (HERO_MID_PX / side).max(0.1),
+            },
+        );
+    }
+    // BASE: the best resident tier of ANY size, drawn fully opaque. This is the key to never fading
+    // through the dark background: once the crossfade has revealed this cover it always has a tier
+    // (the hold guarantees it), so the base shows a real image, never the muted placeholder, and the
+    // sharp tier dissolves in OVER it.
+    let base = MediaFrame {
+        full: id.and_then(|id| s.media.best_tier(&cover_request(s, id))),
+        placeholder: None,
+    };
     el().key("np-cover-prog")
         .size(side, side)
-        // Mid tier: always visible. Fills in fast (blur-up from the 128 thumb), and stays at this
-        // resolution (its own bucket) while the sharp fades over it.
         .child(
-            cover(s, id, side, radius::XL, p, (HERO_MID_PX / side).max(0.1))
-                .key("np-cover-mid")
+            image_el(base, side, radius::XL, p, SurfaceFit::Fill)
+                .key("np-cover-base")
                 .absolute(0.0, 0.0),
         )
-        // Sharp tier: cross-dissolves in by the eased detail fade once decoded.
+        // Sharp tier: cross-dissolves in over the base by the eased detail fade once decoded.
         .child(
             cover(s, id, side, radius::XL, p, sharp_scale)
                 .key("np-cover-sharp")

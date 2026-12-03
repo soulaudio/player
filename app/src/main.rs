@@ -5870,11 +5870,13 @@ fn main() -> anyhow::Result<()> {
             if s.now_playing_id == prev_track {
                 tx.instant();
             } else if s.route == Route::NowPlaying {
-                // The current track just changed while the full-page queue is open. Keep it on
-                // screen by re-centering the now-playing anchor row: clicking a queue row (or a
-                // natural advance) shifts the Previously-played / Up-next bands around the seam, so
-                // without this the row the user just played scrolls out of view.
-                tx.scroll_center_in("np-queue-box", "queue-now-playing");
+                // The current track just changed while the full-page queue is open. Keep the
+                // now-playing anchor row on screen with the MINIMAL scroll (only if it actually
+                // went out of view): the queue's `scroll_anchor` already holds the list steady as
+                // the Previously-played / Up-next bands reshuffle around the seam, so revealing
+                // (rather than force-centering) avoids lurching the list when the row is still
+                // visible after a click.
+                tx.scroll_into_view_in("np-queue-box", "queue-now-playing");
             }
         });
     });

@@ -559,6 +559,18 @@ impl MediaCache {
         BUCKETS.iter().any(|&b| tex.contains(&(req.clone(), b)))
     }
 
+    /// The best (largest-bucket) resident texture for `req`, or `None` if nothing is cached. The
+    /// progressive cover's opaque BASE layer: it shows whatever tier is available (never the dark
+    /// placeholder once anything has decoded), while the sharp tier cross-dissolves in over it, so
+    /// the "unblur" never dips through the theme background.
+    pub(crate) fn best_tier(&self, req: &MediaRequest) -> Option<Image> {
+        let mut tex = self.tex.borrow_mut();
+        BUCKETS
+            .iter()
+            .rev()
+            .find_map(|&b| tex.get(&(req.clone(), b)))
+    }
+
     /// The best cached texture for `req` at a bucket SMALLER than `bucket`, largest-first (closest
     /// to the requested resolution). The blur-up stand-in while the requested tier decodes; `None`
     /// when nothing smaller is cached yet (e.g. the smallest bucket, or a never-seen request).

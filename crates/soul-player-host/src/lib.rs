@@ -875,6 +875,13 @@ struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
     library: Mutex<Option<Arc<Library>>>,
+    /// A transient PREVIEW library published during a streaming scan (each folder preview),
+    /// checked FIRST by id-resolving reads like [`art`](PlayerHandle::art) so a preview
+    /// album's cover resolves against the same library its views came from, not the stale
+    /// published one. The published `library` above is left untouched (so the commit's
+    /// remap stays correct); this is set per preview and cleared when the final library is
+    /// published. `None` outside a streaming scan.
+    preview_library: Mutex<Option<Arc<Library>>>,
     /// The [`IdRemap`] from the most recent library swap (old generation -> new),
     /// or `None` when no swap has renumbered ids yet. Built in
     /// [`set_library`](PlayerHandle::set_library) and read by
@@ -890,6 +897,11 @@ struct Inner {
     /// including any that are currently disabled or unavailable, so a source is
     /// never lost to a transient outage or a toggle.
     folders: Mutex<Vec<FolderConfig>>,
+    /// The cancel flag of the scan currently running (or last run). A new rescan installs a
+    /// fresh flag and sets the old one, so an in-flight scan aborts and releases the store
+    /// lock promptly instead of blocking the config change that superseded it; an explicit
+    /// [`cancel_scan`](PlayerHandle::cancel_scan) sets it too. `None` before the first scan.
+    scan_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The most recent [`SourceStatus`] set (with real per-source track counts)
     /// produced by [`rescan`](PlayerHandle::rescan). Cached so
     /// [`sources`](PlayerHandle::sources), which seeds UI state at startup,
@@ -1173,9 +1185,11 @@ impl PlayerHandle {
                 mode,
                 player: Mutex::new(None),
                 library: Mutex::new(None),
+                preview_library: Mutex::new(None),
                 last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
+                scan_cancel: Mutex::new(None),
                 last_sources: Mutex::new(Vec::new()),
                 store: Mutex::new(LibraryStore::new()),
                 remotes: Mutex::new(Vec::new()),
@@ -1320,7 +1334,42 @@ impl PlayerHandle {
     /// [`rescan_build`](Self::rescan_build).
     fn rescan_compute(&self) -> anyhow::Result<ScanReport> {
         let cfg = self.inner.folders.lock().expect("folders mutex").clone();
-        self.rescan_build(cfg, None)
+        self.rescan_build(cfg, None, None)
+    }
+
+    /// Like [`rescan_sources`](Self::rescan_sources) (a full rescan of every enabled +
+    /// reachable root), but STREAMING: `on_partial` is called with the growing
+    /// [`TrackView`] list as each source folder finishes baking, so a UI can fill in
+    /// folder-by-folder during the scan, and the progress ticks report one grand total
+    /// across all folders. The returned [`WatchUpdate`] is the final, authoritative
+    /// result (identical to a plain rescan); the partials are a view-only preview.
+    pub fn rescan_sources_streaming(
+        &self,
+        on_partial: &mut dyn FnMut(Vec<TrackView>),
+    ) -> anyhow::Result<WatchUpdate> {
+        let cfg = self.inner.folders.lock().expect("folders mutex").clone();
+        let report = self.rescan_build(cfg, None, Some(on_partial))?;
+        let up = report.update;
+        self.emit_scan_events(report.scan_events);
+        self.emit_skips(report.skipped);
+        self.rearm_watcher();
+        Ok(up)
+    }
+
+    /// Cancel the scan currently running, if any: set its cancel flag so the scan aborts
+    /// cooperatively (within a file), releasing the store lock and committing nothing - the
+    /// current library is kept. A no-op when no scan is in flight. Backs a "Stop" control; a
+    /// superseding config change cancels the in-flight scan the same way (see `rescan_build`).
+    pub fn cancel_scan(&self) {
+        if let Some(cancel) = self
+            .inner
+            .scan_cancel
+            .lock()
+            .expect("scan_cancel mutex")
+            .as_ref()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// A **scoped** rescan: re-read only the roots in `affected` (that are enabled +
@@ -1333,7 +1382,7 @@ impl PlayerHandle {
         affected: &std::collections::HashSet<PathBuf>,
     ) -> anyhow::Result<ScanReport> {
         let cfg = self.inner.folders.lock().expect("folders mutex").clone();
-        self.rescan_build(cfg, Some(affected))
+        self.rescan_build(cfg, Some(affected), None)
     }
 
     /// The scan itself, **without emitting any event**: (incrementally) re-read the
@@ -1347,8 +1396,16 @@ impl PlayerHandle {
         &self,
         cfg: Vec<FolderConfig>,
         affected: Option<&std::collections::HashSet<PathBuf>>,
+        on_partial: Option<&mut dyn FnMut(Vec<TrackView>)>,
     ) -> anyhow::Result<ScanReport> {
         use std::collections::HashSet;
+        // Start clean: retire any streaming preview left over from a prior scan (e.g. one
+        // that errored mid-stream), so id-resolving reads never keep using a dead preview.
+        *self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex") = None;
         // The enabled + reachable subset of the configured set, in configured order:
         // what the store actually re-reads (it decides scoped-vs-full reuse itself).
         let to_scan: Vec<PathBuf> = cfg
@@ -1399,30 +1456,108 @@ impl PlayerHandle {
         // the store checks this right before it mutates and discards the scan if so (a
         // source was added / removed / toggled since, triggering its OWN authoritative
         // rescan; committing this one could resurrect a just-removed source).
-        let still_current = || *self.inner.folders.lock().expect("folders mutex") == cfg;
+        // Install this scan's cancel flag, FIRST signalling any in-flight scan to abort so it
+        // releases the store lock below promptly instead of blocking the config change (or the
+        // Stop) that superseded it. Cooperative cancellation (best practice): the scan polls
+        // the flag and winds down within a file.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(prev) = self
+            .inner
+            .scan_cancel
+            .lock()
+            .expect("scan_cancel mutex")
+            .replace(Arc::clone(&cancel))
+        {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The scan is stale if the configured set changed since `cfg` was snapshotted OR this
+        // scan was cancelled: the store checks this right before it mutates and discards the
+        // scan if so (a source was added / removed / toggled since, triggering its OWN
+        // authoritative rescan; or a cancel/Stop asked to drop this one).
+        let still_current = || {
+            *self.inner.folders.lock().expect("folders mutex") == cfg
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        };
         // Delegate the whole unit of work to the store: the scoped-vs-full reuse
         // decision, scan + bake, persist-identity-before-publish (holding a
         // persist-failed root to its prior bytes), retire de-configured roots, and the
         // one snapshot rebuild. The progress ticks fan out live on the scanning thread.
         let outcome = {
             let mut store = self.inner.store.lock().expect("store mutex");
-            store.rescan(
-                &to_scan,
-                &configured,
-                affected,
-                &loud,
-                ceiling,
-                &target,
-                &mut |p| self.broadcast_scan_progress(Some(p)),
-                &still_current,
-                &*persister,
-            )
+            match on_partial {
+                // Streaming: forward each growing library snapshot the scan publishes as
+                // TrackViews, so the UI fills in folder-by-folder. The core partial
+                // `Library` is wrapped in a backend projection to build views the same
+                // way the final `views()` does (remote + loudness marks included).
+                Some(cb) => {
+                    let mut emit_partial = |core_lib: soul_audio_library::Library| {
+                        let backend = Arc::new(soul_player_backend::library::Library::from_core(
+                            Arc::new(core_lib),
+                        ));
+                        let mut views = backend.views();
+                        self.mark_remote(&mut views);
+                        self.mark_loudness(&mut views);
+                        // Publish the preview so cover-art lookups (`art` -> `path_of`)
+                        // resolve against it, not the stale published library.
+                        *self
+                            .inner
+                            .preview_library
+                            .lock()
+                            .expect("preview_library mutex") = Some(backend);
+                        cb(views);
+                    };
+                    store.rescan_streaming(
+                        &to_scan,
+                        &configured,
+                        affected,
+                        &loud,
+                        ceiling,
+                        &target,
+                        &cancel,
+                        &mut |p| self.broadcast_scan_progress(Some(p)),
+                        &mut emit_partial,
+                        &still_current,
+                        &*persister,
+                    )
+                }
+                None => store.rescan(
+                    &to_scan,
+                    &configured,
+                    affected,
+                    &loud,
+                    ceiling,
+                    &target,
+                    &cancel,
+                    &mut |p| self.broadcast_scan_progress(Some(p)),
+                    &still_current,
+                    &*persister,
+                ),
+            }
         };
         // Terminal tick: the scan is over (whether it succeeded or errored), so retire
         // any progress indicator. Emitted on this same ordered stream *after* every
         // `Some` tick, so the UI's show→hide can't be left stuck.
         self.broadcast_scan_progress(None);
         drop(sampler); // stop the sampler as soon as the scan is done
+        // A cancelled scan returns Err (it bailed before baking): treat it like a stale
+        // result - keep the prior library, drop any preview, surface NO error - classified by
+        // our own cancel flag, so a genuine scan failure still propagates below.
+        if outcome.is_err() && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            *self
+                .inner
+                .preview_library
+                .lock()
+                .expect("preview_library mutex") = None;
+            return Ok(ScanReport {
+                update: WatchUpdate {
+                    views: self.views(),
+                    sources: self.sources(),
+                    remap: None,
+                },
+                scan_events: Vec::new(),
+                skipped: Vec::new(),
+            });
+        }
         let RescanOutcome {
             snapshot,
             committed,
@@ -1439,6 +1574,13 @@ impl PlayerHandle {
         // (the authoritative rescan owns the publish), so discard this result. It
         // neither renumbered the published library nor has committed deltas to report.
         if stale {
+            // Discarded scan: drop any preview it published so reads fall back to the
+            // still-current library.
+            *self
+                .inner
+                .preview_library
+                .lock()
+                .expect("preview_library mutex") = None;
             return Ok(ScanReport {
                 update: WatchUpdate {
                     views: self.views(),
@@ -1493,6 +1635,13 @@ impl PlayerHandle {
         let lib = Arc::new(Library::from_core(snapshot));
         let counts = lib.source_counts(); // (root, n) for the published roots only
         self.set_library(lib);
+        // The authoritative library is now published; retire any streaming preview so
+        // id-resolving reads fall back to it.
+        *self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex") = None;
         // This committed rescan already reconciled every root it covered, so a
         // `hold_rescans` guard need not re-scan them on drop: clear its dirty set
         // (the organizer's own `add_folder` reconcile runs through here, making the
@@ -2606,7 +2755,15 @@ impl PlayerHandle {
 
     /// Raw cover art for a track id (bytes + mime), or `None`.
     pub fn art(&self, id: u32) -> Option<Cover> {
-        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        // A streaming preview, if one is live, resolves ids first (its cover art belongs to
+        // the preview's own tracks); otherwise the published library.
+        let lib = self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex")
+            .clone()
+            .or_else(|| self.inner.library.lock().expect("library mutex").clone())?;
         let path = lib.path_of(id)?;
         cover_bytes(&path)
     }
@@ -4830,7 +4987,7 @@ mod tests {
                 enabled: true,
             },
         ];
-        let report = h.rescan_build(stale_cfg, None).unwrap();
+        let report = h.rescan_build(stale_cfg, None, None).unwrap();
 
         assert_eq!(
             h.views().len(),
@@ -6879,6 +7036,7 @@ mod tests {
             &warm_prior,
             4,
             &target,
+            &std::sync::atomic::AtomicBool::new(false),
             &mut noprog,
         )
         .expect("warm rescan of the real library");

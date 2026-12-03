@@ -1565,54 +1565,58 @@ fn parse_loudness_v2_line(line: &str) -> Option<(u64, TrackLoudness)> {
     ))
 }
 
-/// Read the v2 cache from `path` (the testable core).
+/// Read the v2 cache from `path` (the testable core), deduped by audio key keeping the
+/// LAST line per key. The file is an append-only log (see [`record_loudness_v2_to`]), so a
+/// re-recorded key appears more than once and the newest write - the last - wins. Malformed
+/// lines are skipped. First-seen order is preserved; the value is the last recorded.
 fn load_loudness_v2_from(path: &Path) -> Vec<(u64, TrackLoudness)> {
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    body.lines().filter_map(parse_loudness_v2_line).collect()
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    let mut out: Vec<(u64, TrackLoudness)> = Vec::new();
+    for (key, metrics) in body.lines().filter_map(parse_loudness_v2_line) {
+        if let Some(&i) = at.get(&key) {
+            out[i].1 = metrics;
+        } else {
+            at.insert(key, out.len());
+            out.push((key, metrics));
+        }
+    }
+    out
 }
 
-/// Upsert `(audio_key, metrics)` into the v2 cache at `path` and rewrite it (the
-/// testable core of [`record_loudness_v2`]). Existing lines reload verbatim (keyed
-/// by the audio key) so the upsert dedups.
+/// Record `(audio_key, metrics)` by APPENDING one line (the testable core of
+/// [`record_loudness_v2`]). This runs on the audio pump thread via the analysis-done
+/// callback, so it must be O(1): the previous upsert re-read and rewrote the whole file
+/// per track (O(n), O(n^2) across a library loudness sweep). An append grows the log by one
+/// line; [`load_loudness_v2_from`] dedups by key keeping the last, so a re-analysis still
+/// reads as a single, newest entry. Each analyzed key is written once in normal use (the
+/// backend caches it), so the log stays ~= the unique-track count. A corrupt pre-existing
+/// line is never touched (so it is preserved) and simply skipped on load.
 fn record_loudness_v2_to(
     path: &Path,
     audio_key: u64,
     loudness: &TrackLoudness,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // (optional key, raw line): an unrecognized existing line is kept verbatim (keyless) so
-    // the upsert rewrite never silently drops it.
-    let mut lines: Vec<(Option<u64>, String)> = Vec::new();
-    if let Ok(body) = std::fs::read_to_string(path) {
-        for line in body.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let key = parse_loudness_v2_line(line).map(|(k, _)| k);
-            lines.push((key, line.to_string()));
-        }
+    // The format joins lines with '\n' and leaves NO trailing newline, so separate the new
+    // line with a LEADING '\n' whenever the file is already non-empty. This is correct for a
+    // legacy file the old upsert left without a trailing newline, and keeps the first line
+    // flush to the start (no leading blank line). A cheap length stat, not a full read.
+    let non_empty = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if non_empty {
+        f.write_all(b"\n")?;
     }
-    let fresh = loudness_v2_line(audio_key, loudness);
-    let mut replaced = false;
-    for entry in &mut lines {
-        if entry.0 == Some(audio_key) {
-            entry.1 = fresh.clone();
-            replaced = true;
-        }
-    }
-    if !replaced {
-        lines.push((Some(audio_key), fresh));
-    }
-    let body = lines
-        .iter()
-        .map(|(_, l)| l.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    atomic_write(path, body)
+    f.write_all(loudness_v2_line(audio_key, loudness).as_bytes())?;
+    f.flush()
 }
 
 /// Migrate the legacy path-keyed `loudness_cache.txt` into the audio-key
@@ -3278,8 +3282,8 @@ mod tests {
 
     #[test]
     fn record_loudness_v2_preserves_an_unparseable_existing_line() {
-        // An upsert rewrites the whole file; a corrupt existing line must be kept verbatim,
-        // not silently dropped.
+        // An append never touches the existing lines, so a corrupt one is kept verbatim (and
+        // simply skipped on load), not silently dropped.
         let dir =
             std::env::temp_dir().join(format!("soul_rune_loud_v2keep_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3332,6 +3336,52 @@ mod tests {
             )],
             "only the well-formed line loads; malformed lines are skipped"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_loudness_v2_appends_and_load_keeps_the_newest() {
+        // The write is an append (O(1) on the audio thread), NOT a whole-file rewrite: a
+        // re-record of the same key adds a second line, and the load dedups to the newest.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        let key = 0xABCDu64;
+
+        record_loudness_v2_to(&v2, key, &tl(-9.0)).unwrap();
+        record_loudness_v2_to(&v2, key, &tl(-4.0)).unwrap(); // re-record: a second line
+        let body = std::fs::read_to_string(&v2).unwrap();
+        assert_eq!(
+            body.lines().filter(|l| !l.is_empty()).count(),
+            2,
+            "the second record APPENDS rather than rewriting: {body:?}"
+        );
+        let loaded = load_loudness_v2_from(&v2);
+        assert_eq!(loaded.len(), 1, "load dedups the appended key");
+        assert_eq!(loaded[0].1, tl(-4.0), "the newest (last) record wins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_loudness_v2_separates_from_a_legacy_line_with_no_trailing_newline() {
+        // The old upsert left the file with NO trailing newline; an append must not glue the
+        // new line onto that last one.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2leg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        std::fs::write(&v2, "0000000000000005\t-5\t1\t-1\t2\t3").unwrap(); // no trailing '\n'
+
+        record_loudness_v2_to(&v2, 0xC3, &tl(-2.0)).unwrap();
+        let mut loaded = load_loudness_v2_from(&v2);
+        loaded.sort_by_key(|(k, _)| *k);
+        assert_eq!(
+            loaded.len(),
+            2,
+            "both the legacy line and the appended one parse (not merged into one)"
+        );
+        assert_eq!(loaded[1], (0xC3, tl(-2.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

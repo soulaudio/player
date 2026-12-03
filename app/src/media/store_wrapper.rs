@@ -440,6 +440,15 @@ impl MediaCache {
         self.art_present.borrow_mut().clear();
         #[cfg(test)]
         self.warmed.borrow_mut().clear();
+        // Bump the art generation so EVERY art-versioned `memo` (the album/artist/playlist
+        // cards, the track rows, the queue rail) rebuilds on the next frame. A rescan/reindex/
+        // recache dirties the data AND clears the texture cache above, but a card/row whose
+        // other version fields happen to be unchanged (a recache that refreshes covers without
+        // renumbering ids) would otherwise hold its memo and keep painting the now-evicted
+        // texture (a stale/placeholder cover that never re-requests). One bump here forces the
+        // rebuild, which re-reads the fresh library data and re-requests covers from the new
+        // store. Cheap: a rebind is rare, and a cover landing already bumps this same counter.
+        self.generation.set(self.generation.get().wrapping_add(1));
         let Some(lib) = host.core_library() else {
             self.store = None;
             return;
@@ -1053,6 +1062,23 @@ mod class_tests {
         assert_eq!(m.art_present_cached(5), Some(true));
         m.record_art_for_test(9, false);
         assert_eq!(m.art_present_cached(9), Some(false));
+    }
+
+    /// A library rebind (the one choke point for a rescan / reindex / recache) bumps the art
+    /// generation, so every art-versioned `memo` (the album/artist/playlist cards, the track
+    /// rows, the queue rail) rebuilds on the next frame and re-reads the fresh data + re-requests
+    /// covers from the new store, instead of holding a stale card over the texture the rebind
+    /// just evicted.
+    #[test]
+    fn rebind_library_bumps_generation() {
+        let mut m = MediaCache::new();
+        let host = soul_player_host::PlayerHandle::offline();
+        let gen0 = m.art_generation();
+        m.rebind_library(&host);
+        assert!(
+            m.art_generation() > gen0,
+            "a library rebind invalidates every art-versioned memo"
+        );
     }
 
     /// `land` (the shared `pump`/`settle` bookkeeping) is pure enough to drive with a synthetic

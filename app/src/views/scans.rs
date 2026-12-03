@@ -19,7 +19,7 @@ use rune::{Color, Cursor, El, GrowthSpec, SurfaceFit, col, el, icon, row, text};
 use soul_player_host::{ImageFormat, SideRole};
 
 use crate::State;
-use crate::media::{self, DisplaySize, decode::Decode};
+use crate::media::DisplaySize;
 use crate::scans::{ScanItem, ScanModel, group_by_disc};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -66,6 +66,15 @@ enum CellKind {
     Decoding,
 }
 
+/// Whether a scan's catalog `format` can NEVER decode, so the cell shows the broken icon now
+/// rather than a decoding placeholder. Reproduces core `soul-audio-media::decode`'s Broken
+/// classification (Avif/Heic, or an unknown/absent format); that predicate is `pub(crate)` inside
+/// the pinned crate and not re-exported through the host, so it is mirrored here.
+/// FOLLOWUP: expose core's `is_decodable` through `soul-player-host` and route this through it.
+fn format_is_undecodable(format: Option<ImageFormat>) -> bool {
+    matches!(format, Some(ImageFormat::Avif | ImageFormat::Heic) | None)
+}
+
 /// The cell state for a request outcome: `(a texture came back, that texture errored,
 /// the scan's format)`. An errored or absent-but-undecodable scan is Broken; an absent
 /// decodable scan is still Decoding (its worker has not landed yet). Pure.
@@ -74,7 +83,7 @@ fn cell_kind(has_image: bool, image_errored: bool, format: Option<ImageFormat>) 
         (true, false) => CellKind::Thumb,
         (true, true) => CellKind::Broken,
         (false, _) => {
-            if media::decode::decode_kind(format) == Decode::Broken {
+            if format_is_undecodable(format) {
                 CellKind::Broken
             } else {
                 CellKind::Decoding
@@ -116,15 +125,9 @@ fn cell(
             .radius(radius::SM)
             .fill(p.muted);
     }
-    let host = s.host.clone();
-    let app = s.app_handle.clone();
-    let frame = s.media.scan_image(
-        item,
-        model.album,
-        &host,
-        app,
-        DisplaySize { px: CELL, scale },
-    );
+    let frame = s
+        .media
+        .scan_image(item, model.album, DisplaySize { px: CELL, scale });
     let image = frame.full;
     // The ThumbHash placeholder (a tiny blurred preview) the media slice already returned; drawn
     // while the sharp thumb is still decoding so a revisit fills instantly instead of flashing a
@@ -376,11 +379,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let model = s.scan_model(&v.album)?;
     let len = model.items.len();
     let item = model.items.get(v.cur)?;
-    let host = s.host.clone();
-    let app = s.app_handle.clone();
     let image = s
         .media
-        .scan_image(item, v.album, &host, app, DisplaySize { px: 2048.0, scale })
+        .scan_image(item, v.album, DisplaySize { px: 2048.0, scale })
         .full;
 
     // "Front \u{00b7} 3000\u{00d7}3000 \u{00b7} 1 / 5" (role, dims, position). The dimensions

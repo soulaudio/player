@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use soul_audio_control::Player;
 use soul_audio_core::{DeckError, SampleFormat, SeekableDecoder, Sink};
-use soul_audio_queue::{Repeat, SliceContext, TwoLevelQueue};
+use soul_audio_queue::{Context, Repeat, SliceContext, TwoLevelQueue, shuffle_index};
 
 use crate::types::{
     Command, PlayState, QueueState, ReplayGainMode, SignalPath, SourceFormat, Tick,
@@ -398,6 +398,10 @@ impl Default for VolumeState {
 /// sidebar only ever shows a scrollable handful.
 const UPCOMING_CONTEXT_CAP: usize = 64;
 
+/// How many previously-played tracks to project for the Now Playing page's "Previously played"
+/// band (the most-recent window behind the current position). Bounds what's sent to the UI.
+const HISTORY_CAP: usize = 64;
+
 /// Project the Up-Next snapshot: the manual queue (`up_next_ids`) and the real
 /// upcoming CONTEXT tracks (`context_ids`) the player will actually play after it,
 /// honouring shuffle, so the UI renders FROM the player instead of guessing from
@@ -421,7 +425,35 @@ pub fn project_queue<K: Sink, D: SeekableDecoder>(player: &ServicePlayer<K, D>) 
         context_ids: q.upcoming_iter().skip(manual).take(context_cap).collect(),
         context_pos: q.pos() as u32,
         context_len: q.source_len() as u32,
+        history: project_played(q),
     }
+}
+
+/// "Previously played": the CONTEXT tracks BEHIND the current play position, in play order, each
+/// paired with its natural position (so a click `Goto`s straight back to it). Projected from
+/// POSITION, not a log, so the band un-greys on rewind (fewer tracks sit behind the cursor) and
+/// includes tracks skipped past within the context. Shuffle-correct via [`shuffle_index`] (the seed
+/// only costs a `snapshot` when shuffle is actually on); bounded to the most-recent [`HISTORY_CAP`].
+fn project_played(q: &ServiceQueue) -> Vec<(u32, u32)> {
+    let pos = q.pos();
+    let len = q.source_len();
+    let seed = if q.is_shuffled() {
+        q.snapshot(0).seed
+    } else {
+        None
+    };
+    let start = pos.saturating_sub(HISTORY_CAP);
+    (start..pos)
+        .filter_map(|p| {
+            let natural = match seed {
+                Some(s) => shuffle_index(s, p, len),
+                None => p,
+            };
+            q.context()
+                .handle_at(natural)
+                .map(|id| (id, natural as u32))
+        })
+        .collect()
 }
 
 /// Project the current track's **signal path**, source → decode → ReplayGain →
@@ -870,6 +902,36 @@ mod tests {
         assert_eq!(project_queue(&p).up_next_ids, vec![1, 2]);
         apply_command(&mut p, Command::ClearQueue, 0).unwrap();
         assert!(project_queue(&p).up_next_ids.is_empty());
+    }
+
+    #[test]
+    fn previously_played_is_the_context_behind_the_cursor_and_ungreys_on_rewind() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![10, 11, 12, 13],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 3);
+        // At the start nothing is behind the cursor.
+        assert!(project_queue(&p).history.is_empty());
+
+        // Advance twice: 10@0 then 11@1 fall BEHIND the cursor, oldest-first, with their positions.
+        apply_command(&mut p, Command::Next, 0).unwrap();
+        drive(&mut p, 1);
+        apply_command(&mut p, Command::Next, 0).unwrap();
+        drive(&mut p, 1);
+        assert_eq!(project_queue(&p).history, vec![(10, 0), (11, 1)]);
+
+        // Rewind to pos 1: now only 10@0 is behind the cursor. The band SHRANK (un-greys), proving
+        // it's projected from position, not an append-only log.
+        apply_command(&mut p, Command::Goto(1), 0).unwrap();
+        drive(&mut p, 1);
+        assert_eq!(project_queue(&p).history, vec![(10, 0)]);
     }
 
     #[test]

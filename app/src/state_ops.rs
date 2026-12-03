@@ -695,7 +695,57 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if chips_animating {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
-    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating
+    // Now Playing cover/backdrop crossfade: start a fade when the track changes, then step it to
+    // completion. Driven here (not by a rune `.transition`/spring) because every backend event
+    // commits with `tx.instant()`, which snaps spring-based animations; a progress we step ourselves
+    // every frame always glides. See the `reveal` module for the same rationale.
+    let np_animating = tick_np_crossfade(s, frame_dt);
+    if np_animating {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating || np_animating
+}
+
+/// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
+const NP_FADE_SECS: f32 = 0.22;
+
+/// Advance the Now Playing crossfade. When `now_playing_id` changes: if the new track shares the
+/// SAME cover source (e.g. skipping within an album) just swap it with NO fade; otherwise move the
+/// old cover to `prev` and restart the fade. Then step `np_cover_fade` 0->1 by one frame of `dt`.
+/// Returns true while still fading, so the caller's poll keeps requesting frames.
+pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
+    if s.now_playing_id != s.np_cover_shown {
+        if np_covers_match(s, s.np_cover_shown, s.now_playing_id) {
+            // Same cover: swap the track (title follows) without a crossfade.
+            s.np_cover_shown = s.now_playing_id;
+            s.np_cover_prev = None;
+            s.np_cover_fade = 1.0;
+        } else {
+            s.np_cover_prev = s.np_cover_shown;
+            s.np_cover_shown = s.now_playing_id;
+            s.np_cover_fade = 0.0;
+        }
+    }
+    if s.np_cover_fade < 1.0 {
+        s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
+        return s.np_cover_fade < 1.0;
+    }
+    false
+}
+
+/// Whether tracks `a` and `b` show the SAME cover source (so a change between them needs no
+/// crossfade). Compares the generated-cover seed (album, else artist), which is equal for same-album
+/// tracks and so matches the embedded album art they share; `None`/`None` (nothing playing both
+/// sides) also matches.
+fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            crate::views::player::generated_seed_for_track(s, a)
+                == crate::views::player::generated_seed_for_track(s, b)
+        }
+        _ => false,
+    }
 }
 
 /// The EQ spectrum half of [`spectrum_poll`] (kept separate so the scan-activity
@@ -1210,7 +1260,10 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
     let albums = s.grouped_albums();
     albums
         .iter()
-        .filter(|a| s.covers.album_cover_path(&a.identity).is_some())
+        .filter(|a| {
+            s.media
+                .has_custom(&views::detail_page::entity_of_album(&a.identity))
+        })
         .filter_map(|a| {
             let rep = identity_rep(a);
             let entry = by_id.get(&rep)?;
@@ -1226,7 +1279,7 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
 /// Carry each snapshotted custom album cover to the album's identity AFTER the
 /// rescan: resolve where its representative track landed to the album's new
 /// identity in the live library, then a Move re-keys the cover
-/// ([`CoverStore::rekey_album_cover`], a no-op when an in-root move kept the same
+/// (`MediaCache::rekey_custom`, a no-op when an in-root move kept the same
 /// uid), a Copy copies it, and neither ever overwrites a cover the new identity
 /// already has. A move that did not land (failed/partial) resolves to nothing and
 /// is skipped.
@@ -1265,10 +1318,12 @@ pub(crate) fn carry_album_covers(
             .collect()
     };
     for (old, new, moved) in resolved {
+        let old_entity = views::detail_page::entity_of_album(&old);
+        let new_entity = views::detail_page::entity_of_album(&new);
         let carried = if moved {
-            s.covers.rekey_album_cover(&old, &new)
+            s.media.rekey_custom(old_entity, new_entity)
         } else {
-            s.covers.copy_album_cover(&old, &new)
+            s.media.copy_custom(old_entity, new_entity)
         };
         tracing::debug!(
             carried,
@@ -1345,6 +1400,20 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 /// no-op (no host round-trip) in the default-axis, no-loudness-sort case, the common
 /// one, so an ordinary rescan stays cheap. Precondition: `s.library` is in default
 /// order on entry (as every one of those refreshes leaves it).
+///
+/// Also the ONE place `media.rebind_library` is called (Task 8): every path that
+/// swaps `host`'s underlying `Arc<Library>` lands here EXACTLY once before returning to
+/// the view (`apply_watch`'s callers above; the 8 remote connect/disconnect/toggle/
+/// reconnect paths in `main.rs`, none of which broadcast a `WatchUpdate`; a ghost relink
+/// (`relink_ghost`) DOES broadcast one, so it also funnels through `apply_watch` here).
+/// `PlayerHandle::open_folder` is the one swap site this does NOT cover, it is
+/// unreachable from the running app (test-only; production always goes through
+/// `set_sources`/`rescan_sources`/the remote ops). Rebinding here, unconditionally
+/// (not inside either `if`), re-fetches `host.core_library()`'s fresh `Arc` and clears
+/// the wrapper's own id-keyed caches, so a cover never resolves against a stale bake
+/// after a rescan renumbered ids. Order matters: `s.library`/`s.sources` are already
+/// refreshed by every caller before this runs, so `host.core_library()` always reflects
+/// the swap that just happened.
 pub(crate) fn reapply_sort(s: &mut State) {
     if s.sort_axis != BrowseAxis::ArtistAlbumTrack {
         s.library = s.host.views_by(s.sort_axis);
@@ -1352,6 +1421,7 @@ pub(crate) fn reapply_sort(s: &mut State) {
     if let Some(key) = s.loudness_sort {
         sort_by_loudness(&mut s.library, key);
     }
+    s.media.rebind_library(&s.host);
 }
 
 /// Set the output volume (0..1): clamp, update `State::volume` optimistically so

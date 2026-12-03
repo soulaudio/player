@@ -15,10 +15,13 @@ use rune::{
 use soul_player_host::{Command, TrackView};
 
 use crate::State;
+use crate::media::MediaEntity;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::albums::Album;
-use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
+use crate::views::detail_page::{
+    ArtworkTarget, HeroArt, detail_actions, detail_hero, entity_of_album,
+};
 use crate::views::grid;
 use crate::views::icons;
 use crate::views::media_card::{CardSpec, media_card};
@@ -134,7 +137,7 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             )),
             cover_id: a.cover_id,
             album: None, // an artist avatar is seeded, not a per-album server cover
-            cover_override: s.covers.artist_cover_path(&a.name),
+            cover_override: s.media.custom_path(&MediaEntity::Artist(a.name.clone())),
             circular: true,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
@@ -329,7 +332,10 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // tile, so an overridden artist hero is square (not the circular avatar the
     // generated/embedded art uses); the circular grid card still applies the
     // override. An acceptable minor deviation (the custom image is shown as-is).
-    let art = match s.covers.artist_cover_path(&artist.name) {
+    let art = match s
+        .media
+        .custom_path(&MediaEntity::Artist(artist.name.clone()))
+    {
         Some(path) => HeroArt::Image {
             path,
             circular: true,
@@ -484,7 +490,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         // A remote album in the discography grid draws the server cover
                         // thumbnail, same as the main album grid.
                         album: alb.album_ref,
-                        cover_override: s.covers.album_cover_path(&alb.identity),
+                        cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
                         circular: false,
                         play_ids: alb.ids.clone(),
                         remote_source: alb.remote_source.clone(),
@@ -559,7 +565,7 @@ fn album_row(s: &State, p: &Palette, i: usize, alb: &Album, scale: f32) -> El {
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .child(match s.covers.album_cover_path(&alb.identity) {
+        .child(match s.media.custom_path(&entity_of_album(&alb.identity)) {
             // A custom cover wins here too, so the discography list thumbnail
             // matches the album's grid card and detail hero.
             Some(path) => cover_from_path(s, &path, 48.0, radius::SM, p, scale),
@@ -871,7 +877,8 @@ mod tests {
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
         s.library = vec![tv_album(1, "Bjork", "Debut")];
         s.route = crate::Route::Artists;
-        s.covers.clear_artist_cover("Bjork");
+        s.media
+            .clear_custom(crate::media::MediaEntity::Artist("Bjork".to_string()));
 
         let env = Env {
             system_dark: true,
@@ -885,12 +892,22 @@ mod tests {
         );
 
         // Upload a custom cover: the silhouette + scrim drop so the photo shows.
+        // `s` carries no real scanned library here (`s.library` is set directly, a
+        // lightweight synthetic fixture), so `media`'s core `MediaStore` never
+        // binds (`rebind_library` needs `host.core_library()`, which stays `None`
+        // without a real scan) and `set_custom` has no store to delegate the write
+        // to. Write the cover straight into the SAME (test-isolated, since the
+        // `store_wrapper` dir fix) custom-art dir `media` itself resolves, under
+        // its exact stem, then seed the in-memory presence set the same way a real
+        // `reload_custom_presence` scan would.
         let png = write_tiny_png();
+        let entity = crate::media::MediaEntity::Artist("Bjork".to_string());
+        let stem = crate::media::store_wrapper::custom_stem(&entity);
+        let covers_dir = crate::config::soul_player_dir().unwrap().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        std::fs::copy(&png, covers_dir.join(format!("{stem}.png"))).unwrap();
         rt.update(move |st: &mut State, _tx: &mut rune::Tx| {
-            assert!(
-                st.covers.set_artist_cover("Bjork", &png),
-                "the test PNG is a valid cover"
-            );
+            st.media.note_present_for_test(stem);
         });
         rt.frame(0.0);
         assert!(

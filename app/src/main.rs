@@ -49,7 +49,7 @@ mod i18n_tests;
 mod logging;
 mod media;
 #[cfg(test)]
-mod media_bench;
+mod perf;
 #[cfg(unix)]
 mod signal_quit;
 mod uninstall;
@@ -239,15 +239,15 @@ pub(crate) fn prefetch_viewer(s: &State) {
     let Some(model) = s.scan_model(&v.album) else {
         return;
     };
-    let host = s.host.clone();
     let last = model.items.len().saturating_sub(1);
     for i in [v.cur.saturating_sub(1), v.cur, (v.cur + 1).min(last)] {
         if let Some(item) = model.items.get(i) {
+            // Warm the wrapper's cache for the shown page and its neighbours (core's
+            // `MediaStore` owns the host and wakes the view via `on_ready` when each
+            // full-size decode lands), so Previous/Next land on a decoded image.
             let _ = s.media.scan_image(
                 item,
                 v.album,
-                &host,
-                s.app_handle.clone(),
                 media::DisplaySize {
                     px: 2048.0,
                     scale: 2.0,
@@ -674,11 +674,6 @@ struct State {
     /// ([`playlists::PlaylistStore::load`]). Every mutation
     /// (create/rename/delete/reorder) persists through the store itself.
     playlists: playlists::PlaylistStore,
-    /// User-uploaded custom covers for artists/albums (the old app's "Edit
-    /// Artwork"), loaded from `<config>/covers` at startup. A set cover wins
-    /// over the generated/embedded art everywhere that artist/album appears
-    /// (grid cards + detail heroes). Mirrors the playlist custom-cover store.
-    covers: covers::CoverStore,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -789,6 +784,11 @@ struct State {
     queue_drag: Option<(usize, usize)>,
     context_pos: u32,
     context_len: u32,
+    /// "Previously played": the context tracks BEHIND the current position, OLDEST-first,
+    /// `(track_id, natural position)`, from the backend's `Event::Queue` (projected from position,
+    /// so it un-greys on rewind). Rendered greyed as the Now Playing page's "Previously played"
+    /// band; clicking a row sends `Command::Goto(pos)` to rewind to it. Empty elsewhere.
+    history: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
     /// plays. Rendered as the now-playing signal-path line.
@@ -1070,9 +1070,6 @@ struct State {
     /// `pending_open` (their track ids would be resolved against a library that's about to
     /// be replaced) and are opened when it lands (`apply_startup_scan`).
     startup_scan_pending: bool,
-    /// The incomplete sources last logged as deferring the retirement of legacy
-    /// title-keyed covers (see [`deferral_changed`]); empty when nothing waits.
-    cover_retirement_waiting: Vec<String>,
     /// Whether **exclusive** (bit-perfect) output is requested (persisted), rendered
     /// as a toggle in Settings → Output. Applies to the next playback session; the
     /// device may fall back to shared if it can't open exclusive (reflected live in
@@ -1226,10 +1223,11 @@ struct State {
     /// Last track id a now-playing toast was considered for, independent of the
     /// media session (`media_last_id`) so the toast fires on every platform.
     notify_last_id: Option<u32>,
-    /// The unified media-loading cache (`media::MediaCache`): covers, artists, generated,
-    /// custom images AND the album-scans gallery decode through one priority pool into a
-    /// byte-budgeted LRU + content-addressed disk thumb cache, with ThumbHash placeholders.
-    /// Wired with the app's `Waker` in `setup_art`.
+    /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCache`): covers,
+    /// artists, generated, custom images AND the album-scans gallery resolve through it.
+    /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
+    /// each frame (`view`) so a decode that lands while the app is idle still appears. A later
+    /// step renames this field to `media` and drops the `V2` suffixes crate-wide.
     media: media::MediaCache,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
@@ -1296,6 +1294,15 @@ struct State {
     /// can recover the real per-frame delta (Rune's poll arg is the absolute clock,
     /// not a delta). Drives every manual, time-based animation (the nav reveal).
     reveal_clock: f64,
+    /// Now Playing cover/backdrop crossfade, driven MANUALLY from the poll clock (rune's
+    /// spring/`.transition` animations can't survive the `tx.instant()` every backend event
+    /// commits with, see `spectrum_poll`). `np_cover_shown` is the settled cover id; when
+    /// `now_playing_id` changes the poll moves the old one to `np_cover_prev` and runs
+    /// `np_cover_fade` 0->1. The page renders the new cover under the old one (which fades out) and
+    /// lerps the backdrop colours by the same eased progress.
+    np_cover_shown: Option<u32>,
+    np_cover_prev: Option<u32>,
+    np_cover_fade: f32,
     /// UI language preference ("system"/"en"/"de"/…); drives the global
     /// `rust_i18n` locale via [`apply_locale`]. Changed by Settings → Language.
     locale_pref: String,
@@ -1318,9 +1325,6 @@ impl State {
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
-        // Load user-uploaded custom artist/album covers from `<config>/covers`
-        // (empty if the folder doesn't exist / nothing has been set yet).
-        let covers = covers::CoverStore::load();
         // Seed the per-source status from the host (its configured set, each with
         // live availability). Counts are 0 until the first rescan's WatchUpdate,
         // live edits refresh the full status via apply_watch.
@@ -1387,7 +1391,6 @@ impl State {
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
-            covers,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -1412,6 +1415,7 @@ impl State {
             shuffle: false,
             repeat: RepeatMode::Off,
             up_next: Vec::new(),
+            history: Vec::new(),
             context_ids: Vec::new(),
             queue_drag: None,
             context_pos: 0,
@@ -1491,7 +1495,6 @@ impl State {
             output_transports: Default::default(),
             pending_open: Vec::new(),
             startup_scan_pending: false,
-            cover_retirement_waiting: Vec::new(),
             exclusive: config::load_output_exclusive(),
             exclusive_strict: config::load_output_exclusive_strict(),
             replaygain_mode,
@@ -1558,6 +1561,9 @@ impl State {
             nav_reveal: std::collections::HashMap::new(),
             albums_filters_reveal: 0.0,
             reveal_clock: 0.0,
+            np_cover_shown: None,
+            np_cover_prev: None,
+            np_cover_fade: 1.0,
             locale_pref,
             open_dropdown: None,
             dragging_slider: None,
@@ -2446,6 +2452,7 @@ impl State {
             }
             Event::Queue(q) => {
                 self.up_next = q.up_next_ids.clone();
+                self.history = q.history.clone();
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
@@ -2705,17 +2712,13 @@ fn heal_fixes(
 /// Re-attach user data to a root's rebuilt identity BY FILE PATH, after an identity
 /// reset re-minted its `source_uid` (so every stored `(source_uid, uid)` /
 /// `(source_uid, album_uid)` ref is stale). Runs once per reset, from
-/// [`apply_watch`], against the freshly published library:
-///
-/// - **Playlists** re-resolve each stale ref through the locator / audio-key / MBID
-///   fallbacks ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so
-///   the entry points at the same song under its new ref (not missing).
-/// - **Custom album covers** re-attach from `covers/index.tsv` (the path identity a
-///   cover was stored under) to the album's new uid stem
-///   ([`covers::CoverStore::reattach_by_path`]), copied losslessly.
+/// [`apply_watch`], against the freshly published library: playlists re-resolve
+/// each stale ref through the locator / audio-key / MBID fallbacks
+/// ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so the entry
+/// points at the same song under its new ref (not missing).
 ///
 /// Nothing is read through the old uids: the new uids are resolved from the live
-/// catalog, and only a path identity bridges the old and new covers.
+/// catalog.
 fn reattach_after_identity_reset(s: &mut State) {
     // Heal every playlist against the new library. Clone each playlist's entries so
     // the resolve (borrows the host) and the heal (borrows the store mutably) don't
@@ -2730,21 +2733,6 @@ fn reattach_after_identity_reset(s: &mut State) {
         if !fixes.is_empty() {
             s.playlists.heal(id, fixes);
         }
-    }
-    // Re-attach custom album covers by their stable path identity. `grouped_albums`
-    // has already stamped each album's fresh uid identity + path key (the cache was
-    // refilled against the new library above).
-    let albums = s.grouped_albums();
-    let reattached = s.covers.reattach_by_path(
-        albums
-            .iter()
-            .map(|a| (&a.identity, a.identity_key.as_str())),
-    );
-    if reattached > 0 {
-        tracing::info!(
-            reattached,
-            "re-attached custom album covers by path after an identity reset"
-        );
     }
 }
 
@@ -2780,8 +2768,7 @@ fn reconcile_loudness(s: &State) {
 
 /// Whether every configured source has landed: the startup scan landed, no
 /// scan running, no remote connect or reconnect in flight, every listed source enabled and reachable, and every configured
-/// remote listed. Until then an album that showed a legacy title-keyed cover
-/// may still be missing, so the legacy file is not retired yet.
+/// remote listed.
 #[cfg(test)]
 fn source_set_complete(s: &State) -> bool {
     incomplete_sources(s).is_empty()
@@ -2813,9 +2800,8 @@ fn apply_album_identities(
                 source_uid: r.source_uid,
                 album_uid: r.album_uid,
             },
-            _ => covers::AlbumIdentity::new(key.clone()),
+            _ => covers::AlbumIdentity::new(key),
         };
-        album.identity_key = key;
     }
 }
 
@@ -2892,6 +2878,7 @@ pub(crate) fn scan_model_from_views(
 /// source, and each configured remote not listed yet. Remote URLs compare
 /// normalized (`views::settings::normalize_remote_url`, case-insensitive), so a
 /// persisted `http://h/` and a live `http://h` are one source.
+#[cfg(test)]
 fn incomplete_sources(s: &State) -> Vec<String> {
     use views::settings::normalize_remote_url as norm;
     let same = |a: &str, b: &str| norm(a).eq_ignore_ascii_case(norm(b));
@@ -2929,59 +2916,40 @@ fn incomplete_sources(s: &State) -> Vec<String> {
     out
 }
 
-/// Record `now`, the sources a legacy-cover retirement waits for (empty when
-/// none), in `last`; `true` when a non-empty set differs from the one recorded,
-/// i.e. when the deferral is worth logging.
-fn deferral_changed(last: &mut Vec<String>, now: &[String]) -> bool {
-    if now.is_empty() {
-        last.clear();
-        return false;
-    }
-    if last.as_slice() == now {
-        return false;
-    }
-    *last = now.to_vec();
-    true
-}
+/// Guards the one-time `album-<slug>` title-cover migration (Task 12, below) so it runs AT
+/// MOST ONCE per process no matter how many times a library swap calls
+/// `adopt_legacy_album_covers` (every rescan, every Sources edit, every remote connect). The
+/// migration itself is idempotent (a second run finds no `album-` files left), so a stray extra
+/// run would be harmless, but gating avoids re-scanning `custom_dir` on every later rescan once
+/// the one-time re-link has already happened.
+static LEGACY_TITLE_COVER_MIGRATION: std::sync::Once = std::sync::Once::new();
 
-/// Reconcile the custom album covers against the albums now in the library: note
-/// each album's stable path identity (so a freshly-set uid cover is recorded in
-/// `covers/index.tsv` for a post-reset re-attach), then adopt any pre-v9
-/// (`albumid-`/`album-`) covers to their album uid (see
-/// `CoverStore::adopt_identity_covers`). A cheap no-op while the library is empty
-/// and once no legacy covers remain, so every library replacement calls it.
+/// Run the ONE-TIME `media::legacy_migrate::migrate_legacy_title_covers` pass (Task 12)
+/// against the albums now in the library: core's `CustomStore` (reached through `media`)
+/// recognizes only the `albumuid-`/`albumid-` stems, never the retired
+/// `album-<slug(title)>` title stem a pre-identity app wrote, so this re-links any such file
+/// in place, once per process. A cheap no-op while the library is empty.
 pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
     if s.library.is_empty() {
         return;
     }
     let albums = s.grouped_albums();
-    for a in albums.iter() {
-        s.covers.note_album_identity(&a.identity, &a.identity_key);
-    }
-    if !s.covers.has_legacy_album_covers() {
-        return;
-    }
-    let incomplete = incomplete_sources(s);
-    let out = s.covers.adopt_identity_covers(
-        albums
-            .iter()
-            .map(|a| (&a.identity, a.identity_key.as_str(), a.name.as_str())),
-        incomplete.is_empty(),
-    );
-    let waiting: &[String] = if out.kept > 0 { &incomplete } else { &[] };
-    if deferral_changed(&mut s.cover_retirement_waiting, waiting) {
-        tracing::info!(
-            incomplete = %incomplete.join(", "),
-            "deferring retirement of pre-v9 album covers until every source has landed"
+    let mut run_legacy_title_cover_migration = false;
+    LEGACY_TITLE_COVER_MIGRATION.call_once(|| run_legacy_title_cover_migration = true);
+    if run_legacy_title_cover_migration {
+        media::legacy_migrate::migrate_legacy_title_covers(
+            &media::store_wrapper::MediaCache::custom_dir_pub(),
+            albums.iter().map(|a| {
+                (
+                    a.name.clone(),
+                    views::detail_page::entity_of_album(&a.identity),
+                )
+            }),
         );
-    }
-    if out.adopted > 0 || out.retired > 0 {
-        tracing::info!(
-            adopted = out.adopted,
-            retired = out.retired,
-            kept = out.kept,
-            "migrated pre-v9 album covers to album uids"
-        );
+        // Re-seed the presence set: `rebind_library` (called by `reapply_sort` just before this
+        // function, from `apply_watch`) already scanned `custom_dir` once; the migration above
+        // may have just renamed a file in place, so re-scan now to pick it up as present.
+        s.media.reload_custom_presence_pub();
     }
 }
 
@@ -4292,12 +4260,12 @@ mod state_ops;
 pub(crate) use state_ops::*;
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Drain the media cache's completion mailbox every frame: a decode finishes on the
-    // priority pool, lands its texture + ThumbHash sidecar in the mailbox, and is uploaded
-    // into the cache HERE on the UI thread. A worker also pokes `pump` via `AppHandle::update`
-    // when it finishes, but pumping each frame guarantees a decoded cover appears even for a
-    // request issued before the app handle was wired (`pump` is interior-mutable, so `&State`
-    // suffices and there is no per-frame tag read or disk I/O when the mailbox is empty).
+    // Drain the media wrapper's completion mailbox every frame: a decode finishes on core's
+    // store, lands its texture in the mailbox, and is uploaded into the cache HERE on the UI
+    // thread. `on_ready` already pokes `pump` via `AppHandle::update` when a decode lands, but
+    // pumping each frame guarantees a decoded cover appears even for a request issued before
+    // the first `rebind_library`/`set_app_handle` wired the store up (`pump` is interior-
+    // mutable, so `&State` suffices, and it is a no-op empty drain when nothing landed).
     s.media.pump();
     // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
     // playlist resolution, or scan model lands in its memo cache here on the UI thread,
@@ -5213,9 +5181,11 @@ fn start_taskbar_icon_theming(
     let _ = (hwnd, tray_host, ah);
 }
 
-/// `AppSpec::setup`: wires the app's `Waker` into the unified media cache (covers, artists,
+/// `AppSpec::setup`: wires the app's `Waker` into the media wrapper (covers, artists,
 /// custom/generated images and the album-scans gallery; cheat-sheet §5b/§6a) so a decoded cover
-/// or scan wakes a redraw instead of needing a poll loop.
+/// or scan wakes a redraw instead of needing a poll loop. The wrapper stays idle (`store` is
+/// `None`) until the first `rebind_library` call (`reapply_sort`, below) builds it over the
+/// live library.
 fn setup_art(s: &mut State, waker: Waker) {
     s.media.wire(waker);
     // Spin up the off-thread browse-model builder too (F-P1), so a cold first visit to
@@ -5917,7 +5887,11 @@ fn main() -> anyhow::Result<()> {
     {
         let h = ah.clone();
         ah.update(move |s: &mut State, _tx: &mut Tx| {
-            s.app_handle = Some(h);
+            s.app_handle = Some(h.clone());
+            // Give the new wrapper the handle too (Task 8), so its `on_ready` can schedule a
+            // pump + redraw the moment a decode lands, even before the next frame's manual
+            // pump (`view`) would have drained it anyway.
+            s.media.set_app_handle(h);
             // The event loop runs now: install the menus with the current language
             // and state; that also gives AppKit's app-menu items their labels.
             #[cfg(target_os = "macos")]
@@ -6008,9 +5982,17 @@ fn main() -> anyhow::Result<()> {
             }
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
+            let prev_track = s.now_playing_id;
             s.apply(&ev);
             feed_media_session(s); // publish now-playing changes to the OS session
-            tx.instant(); // don't animate fast-moving numeric fields
+            // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
+            // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing
+            // cover crossfade and backdrop colour morph are driven by `now_playing_id`, and forcing
+            // the whole transaction instant was snapping them (no transition). So keep instant only
+            // while the track is unchanged.
+            if s.now_playing_id == prev_track {
+                tx.instant();
+            }
         });
     });
     // Live filesystem watcher: when files change under a watched root while the app

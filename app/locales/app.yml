@@ -1035,6 +1035,13 @@ queue.upNext:
   zh: '即将播放'
   cs: 'Následuje'
   ja: '次に再生'
+queue.recentlyPlayed:
+  en: 'Previously played'
+  de: 'Zuvor gespielt'
+  es: 'Reproducido antes'
+  zh: '之前播放'
+  cs: 'Dříve přehrané'
+  ja: '前に再生した曲'
 queue.andMore:
   en: '+%{count} more'
   de: '+%{count} weitere'

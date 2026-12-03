@@ -58,8 +58,7 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32)
     let want = DisplaySize { px: card_w, scale };
     choose_playlist_cover(custom, &resolved, |id| {
         let seed = crate::views::player::generated_seed_for_track(s, id);
-        s.media
-            .art_confirmed(&s.host, s.app_handle.clone(), id, seed, want)
+        s.media.art_confirmed(id, seed, want)
     })
 }
 
@@ -525,11 +524,10 @@ mod tests {
         ];
         // Confirmed art-less for every candidate (what the worker records for an art-less track).
         for &(id, _) in &resolved {
-            s.media.note_art_present_for_test(id, false);
+            s.media.record_art_for_test(id, false);
         }
-        let which = choose_playlist_cover(None, &resolved, |id| {
-            s.media.art_confirmed(&s.host, None, id, None, want)
-        });
+        let which =
+            choose_playlist_cover(None, &resolved, |id| s.media.art_confirmed(id, None, want));
         assert!(
             matches!(which, PlaylistCover::Placeholder),
             "no candidate carries art, so the playlist must stay the placeholder tile"
@@ -557,21 +555,17 @@ mod tests {
             (13, "d".into()),
         ];
         for &(id, _) in &four {
-            s.media.note_art_present_for_test(id, true);
+            s.media.record_art_for_test(id, true);
         }
-        let mosaic = choose_playlist_cover(None, &four, |id| {
-            s.media.art_confirmed(&s.host, None, id, None, want)
-        });
+        let mosaic = choose_playlist_cover(None, &four, |id| s.media.art_confirmed(id, None, want));
         assert!(
             matches!(mosaic, PlaylistCover::Mosaic(ref ids) if *ids == vec![10, 11, 12, 13]),
             "four arted distinct-album candidates classify as a 2x2 mosaic"
         );
         // A single arted candidate -> Single.
         let one: Vec<(u32, String)> = vec![(20, "z".into())];
-        s.media.note_art_present_for_test(20, true);
-        let single = choose_playlist_cover(None, &one, |id| {
-            s.media.art_confirmed(&s.host, None, id, None, want)
-        });
+        s.media.record_art_for_test(20, true);
+        let single = choose_playlist_cover(None, &one, |id| s.media.art_confirmed(id, None, want));
         assert!(
             matches!(single, PlaylistCover::Single(20)),
             "one arted candidate classifies as a single cover"

@@ -1356,7 +1356,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-artbake"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
  "image",
@@ -1367,7 +1367,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-catalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
  "serde",
@@ -1377,7 +1377,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-control"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "soul-audio-core",
  "soul-audio-engine",
@@ -1387,7 +1387,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-core"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
 ]
@@ -1395,7 +1395,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-desktop"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "anyhow",
  "embedded-io 0.6.1",
@@ -1406,7 +1406,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-engine"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "soul-audio-core",
 ]
@@ -1414,7 +1414,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-import"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
  "embedded-io-adapters",
@@ -1425,12 +1425,13 @@ dependencies = [
  "soul-audio-playlist",
  "soul-audio-tags",
  "twox-hash",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "soul-audio-index"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-artbake",
@@ -1441,7 +1442,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-library"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "anyhow",
  "embedded-io-adapters",
@@ -1455,12 +1456,12 @@ dependencies = [
 [[package]]
 name = "soul-audio-loudness"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 
 [[package]]
 name = "soul-audio-multicatalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "soul-audio-catalog",
  "soul-audio-index",
@@ -1469,7 +1470,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-playlist"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "serde",
  "soul-audio-catalog",
@@ -1478,7 +1479,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-queue"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "heapless 0.8.0",
  "soul-audio-engine",
@@ -1487,7 +1488,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-repository"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-catalog",
@@ -1498,7 +1499,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-tags"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#4e65a79c6c88837e8af8c942e29a4f8bb5b29109"
+source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#97e9d49769c4a6eb400de788fd29d89c6a1f556a"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-catalog",
@@ -1707,6 +1708,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1859,6 +1866,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "untrusted"

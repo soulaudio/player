@@ -11,7 +11,9 @@ use std::hash::Hash;
 use std::path::Path;
 
 use rune::tok::motion;
-use rune::{Align, Cursor, Cx, El, Icon, Image, SurfaceFit, WheelEvent, col, el, icon, row, text};
+use rune::{
+    Align, Cursor, Cx, El, Icon, Image, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
+};
 use soul_player_host::generated_cover;
 use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
 
@@ -548,8 +550,15 @@ fn now_playing_row(s: &State, now: Option<&TrackView>, p: &Palette, scale: f32) 
                 .role("button")
                 .label(t!("player.nowPlaying").to_string())
                 .cursor(Cursor::Pointer)
-                .on_press(|st: &mut State| {
+                .on_press_tx(|st: &mut State, tx: &mut Tx| {
                     crate::navigate_to(st, crate::Route::NowPlaying, None, None, None, None);
+                    // Rest the page queue at the current track: centre the now-playing
+                    // row so "Up next" sits just below it and "Previously played" is a
+                    // scroll-up, rather than opening buried under a long history band.
+                    // The row is an as-yet-unrealized virtual row in the page we are
+                    // about to build; `scroll_center_in` mounts and reveals it in that
+                    // commit, scoped to the page queue so nothing else is touched.
+                    tx.scroll_center_in("np-queue-box", "queue-now-playing");
                 }),
         )
         .child(text_col)

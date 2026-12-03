@@ -542,33 +542,12 @@ impl MediaCache {
         }
     }
 
-    /// Whether `req` at `want`'s size bucket is ALREADY a resident texture (no `store.get`, no
-    /// scheduling, no LRU touch): the hero's progressive-fade readiness check, so the sharp tier
-    /// only cross-dissolves in once it is genuinely decoded.
-    pub(crate) fn is_cached(&self, req: &MediaRequest, want: DisplaySize) -> bool {
-        self.tex
-            .borrow()
-            .contains(&(req.clone(), cache_bucket(want)))
-    }
-
     /// Whether ANY tier of `req` is a resident texture (no scheduling, no LRU touch): the hero's
     /// track-crossfade readiness, so the outgoing cover only fades out once the incoming one has
     /// something to show (never a fade through the dark backdrop).
     pub(crate) fn has_any_tier(&self, req: &MediaRequest) -> bool {
         let tex = self.tex.borrow();
         BUCKETS.iter().any(|&b| tex.contains(&(req.clone(), b)))
-    }
-
-    /// The best (largest-bucket) resident texture for `req`, or `None` if nothing is cached. The
-    /// progressive cover's opaque BASE layer: it shows whatever tier is available (never the dark
-    /// placeholder once anything has decoded), while the sharp tier cross-dissolves in over it, so
-    /// the "unblur" never dips through the theme background.
-    pub(crate) fn best_tier(&self, req: &MediaRequest) -> Option<Image> {
-        let mut tex = self.tex.borrow_mut();
-        BUCKETS
-            .iter()
-            .rev()
-            .find_map(|&b| tex.get(&(req.clone(), b)))
     }
 
     /// The best cached texture for `req` at a bucket SMALLER than `bucket`, largest-first (closest

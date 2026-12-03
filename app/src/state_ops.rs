@@ -703,19 +703,7 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if np_animating {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
-    // Second cover stage: cross-dissolve the sharp tier over the fast mid tier once it decodes,
-    // so the hero "unblurs" smoothly instead of popping. Driven here (not a rune transition) and
-    // kept ticking while it waits, because a media-pump wake alone does not re-run the poll.
-    let np_detail_animating = tick_np_detail(s, frame_dt);
-    if np_detail_animating {
-        tx.wake_after(std::time::Duration::from_millis(16));
-    }
-    spectrum_poll_inner(s, now, tx)
-        || scanning
-        || nav_animating
-        || chips_animating
-        || np_animating
-        || np_detail_animating
+    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating || np_animating
 }
 
 /// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
@@ -762,43 +750,6 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
         return s.np_cover_fade < 1.0;
     }
     false
-}
-
-/// Seconds for the hero cover's detail cross-dissolve (the mid -> sharp "unblur").
-const NP_DETAIL_SECS: f32 = 0.3;
-/// Give up waking for the sharp tier after this long, so a cover whose full tier never decodes
-/// can't spin the poll forever (the mid tier just stays shown).
-const NP_DETAIL_WAIT_CAP: f32 = 5.0;
-
-/// Advance the hero cover's DETAIL fade: the view draws a fast mid-resolution tier immediately and
-/// reports (via `np_detail_ready`) whether the full-resolution tier has decoded; this ramps
-/// `np_detail_fade` 0->1 only once it has, so the sharp tier cross-dissolves in rather than popping.
-/// Resets on a cover change. Returns true while it still needs frames (ramping, or waiting for the
-/// sharp tier up to `NP_DETAIL_WAIT_CAP`).
-pub(crate) fn tick_np_detail(s: &mut State, dt: f32) -> bool {
-    let id = s.np_cover_shown;
-    if s.np_detail_id != id {
-        s.np_detail_id = id;
-        s.np_detail_fade = 0.0;
-        s.np_detail_wait = 0.0;
-    }
-    if id.is_none() {
-        s.np_detail_fade = 1.0;
-        return false;
-    }
-    if s.np_detail_ready.get() {
-        // Sharp tier decoded: cross-dissolve it in over the mid tier.
-        if s.np_detail_fade < 1.0 {
-            s.np_detail_fade = (s.np_detail_fade + dt / NP_DETAIL_SECS).min(1.0);
-            return s.np_detail_fade < 1.0;
-        }
-        return false;
-    }
-    // Sharp tier not ready yet: hold the mid tier (fade 0) and keep ticking so the ramp begins the
-    // frame after the render reports it ready. Bounded so an undecodable cover can't spin forever.
-    s.np_detail_fade = 0.0;
-    s.np_detail_wait += dt;
-    s.np_detail_wait < NP_DETAIL_WAIT_CAP
 }
 
 /// Whether tracks `a` and `b` show the SAME cover source (so a change between them needs no

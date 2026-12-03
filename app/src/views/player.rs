@@ -9,7 +9,8 @@ use std::path::Path;
 
 use rune::tok::motion;
 use rune::{
-    Align, Cursor, Cx, El, Icon, Image, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
+    Align, Cursor, Cx, El, Icon, Image, SurfaceFit, Transition, Tx, WheelEvent, col, el, icon, row,
+    text,
 };
 use soul_player_host::media::{album_seed, artist_seed};
 use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
@@ -195,20 +196,41 @@ pub(crate) fn image_el(
     // the small inline thumbnails (track rows, now playing, queue) where showing the complete
     // cover matters more. Square art reads identically either way; the choice only bites
     // non-square art (a landscape photo, a non-square embedded picture).
-    let pixels = move |img: &Image| {
-        el().key("cover")
+    let layer = move |img: &Image, key: String| {
+        el().key(key)
             .size(size, size)
             .radius(corner)
             .fill(p.muted)
             .pixels_fit(img.pixels(), fit)
+            .absolute(0.0, 0.0)
     };
-    if let Some(image) = frame.full.as_ref().filter(|i| i.error().is_none()) {
-        return pixels(image);
+    let full = frame.full.as_ref().filter(|i| i.error().is_none());
+    let blur = frame.placeholder.as_ref().filter(|i| i.error().is_none());
+    // Truly nothing decoded yet (no tier, no ThumbHash): the neutral skeleton. Anything else keeps
+    // a cover-like image on screen, so a load or a tier upgrade never flashes the bare background.
+    if full.is_none() && blur.is_none() {
+        return cover_placeholder(size, corner, p);
     }
-    if let Some(ph) = frame.placeholder.as_ref().filter(|i| i.error().is_none()) {
-        return pixels(ph);
+    // Progressive stack: the instant ThumbHash blur as an opaque BACKING, with the decoded tier
+    // cross-dissolving IN over it (and over its own lower tiers, keyed by image id, so each upgrade
+    // fades in). Because the backing is the cover's own blur (never the theme background), the
+    // dissolve never dips to dark. The enter transition plays in commits that call `Tx::animated`
+    // (the media pump does on a decode landing); other commits land it at once, still never dark.
+    let mut stack = el().key("cover").size(size, size).radius(corner);
+    if let Some(blur) = blur {
+        stack = stack.child(layer(blur, "cover-blur".to_string()));
     }
-    cover_placeholder(size, corner, p)
+    if let Some(full) = full {
+        // Key the decoded layer by its image identity, so a tier UPGRADE mounts a new element that
+        // dissolves in over the blur backing (rune keys enter/exit transitions by key).
+        let fid = full.id();
+        let key = format!(
+            "cover-{:016x}",
+            u64::from_le_bytes(fid[0..8].try_into().unwrap_or([0; 8]))
+        );
+        stack = stack.child(layer(full, key).transition(Transition::opacity()));
+    }
+    stack
 }
 
 /// An artist avatar: the cover track's real art if it has any, else the generated cover

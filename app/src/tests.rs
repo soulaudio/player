@@ -185,6 +185,95 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
     );
 }
 
+/// The page queue carries a full accent "now playing" row at the seam between the greyed
+/// "Previously played" band above and the future bands below; it left-aligns with the other
+/// rows' covers and, since it is already the current track, clicking it toggles pause/resume.
+#[test]
+fn the_now_playing_row_anchors_the_page_queue_and_toggles_pause() {
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_width = 240.0;
+    s.sidebar_collapsed = false;
+    seed_demo_library(&mut s);
+    scene_now_playing(&mut s); // route = NowPlaying, seeds now-playing + queue + history
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1600.0, 900.0), env);
+    rt.frame(0.0); // measure the pane width
+    rt.frame(0.0); // pick desktop/mobile, mount the queue rows
+
+    let (now, nop) = rt
+        .presented("queue-now-playing")
+        .expect("the now-playing anchor row renders on the page queue");
+    assert!(nop > 0.01, "the now-playing anchor is visible");
+    // Its cover left-aligns with a history row's cover (both at the pane inset).
+    let now_cover = rt
+        .presented("qcover-now")
+        .expect("the now-playing anchor has a cover")
+        .0;
+    // scene_now_playing seeds the history band at natural positions 9..12.
+    let hist_cover = rt
+        .presented("qcover-h-9")
+        .expect("a history row cover renders")
+        .0;
+    assert!(
+        (now_cover[0] - hist_cover[0]).abs() < 0.5,
+        "the now-playing cover (x={}) left-aligns with the history covers (x={})",
+        now_cover[0],
+        hist_cover[0],
+    );
+    // The anchor sits below the history band and above the future bands.
+    let hist_row = rt
+        .presented("queue-history-9")
+        .expect("history row renders")
+        .0;
+    assert!(
+        now[1] > hist_row[1],
+        "the now-playing anchor (y={}) sits below the Previously-played band (y={})",
+        now[1],
+        hist_row[1],
+    );
+
+    // It is the current track, so clicking it pauses rather than restarting.
+    click(&mut rt, "queue-now-playing");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![Command::TogglePlay],
+        "clicking the now-playing anchor toggles pause/resume",
+    );
+}
+
+/// A track playing with an empty queue still shows its accent now-playing row on the page,
+/// not the "your queue is empty" placeholder (which would contradict the audible playback).
+/// The sidebar rail, which has its own now-playing panel, still reads empty on the same state.
+#[test]
+fn the_page_shows_the_now_playing_row_even_with_an_empty_queue() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    s.library = vec![album_track(1, "Solo")];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    // Nothing queued, nothing upcoming, no history.
+    s.route = Route::NowPlaying;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    // The page builds its row model (the now-playing anchor), rather than short-circuiting to
+    // the empty-queue placeholder, whenever a track is playing. (The left sidebar rail, with its
+    // own now-playing panel, still reads empty on this state; that `queue-empty` is unrelated.)
+    assert!(
+        rt.find("queue-now-playing").is_some(),
+        "a playing track shows its now-playing row on the page, not the empty-queue placeholder",
+    );
+}
+
 /// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
 /// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
 /// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same

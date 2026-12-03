@@ -501,10 +501,37 @@ pub fn cover_from_path(
     p: &Palette,
     scale: f32,
 ) -> El {
+    cover_from_path_impl(s, path, size, corner, p, scale, true)
+}
+
+/// Like [`cover_from_path`] but with the shared renderer's own enter fade DISABLED, for the
+/// full-screen cover viewer: the modal appears as one unit, so a second fade inside it (which, over
+/// the dim backdrop, reads as the cover flickering in from dark and then popping to the sharp tier)
+/// is wrong. The cover shows its best tier at once and sharpens in place.
+pub fn cover_from_path_no_fade(
+    s: &State,
+    path: &Path,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    cover_from_path_impl(s, path, size, corner, p, scale, false)
+}
+
+fn cover_from_path_impl(
+    s: &State,
+    path: &Path,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+    fade_in: bool,
+) -> El {
     let frame = s
         .media
         .image_from_path(path, DisplaySize { px: size, scale });
-    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, fade_in, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered

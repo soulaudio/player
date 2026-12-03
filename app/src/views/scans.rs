@@ -148,7 +148,10 @@ fn cell(
         .on_press(move |st: &mut State| crate::open_scans_viewer(st, album, idx));
     let errored = image.as_ref().is_some_and(|img| img.error().is_some());
     match cell_kind(image.is_some(), errored, item.format) {
+        // The scans gallery has its own progressive path (ThumbHash placeholder below) and
+        // non-square cells; folding it into image_el is a tracked follow-up.
         CellKind::Thumb => base.pixels_fit(
+            // arch-allow: scans gallery (own progressive path)
             image.expect("a Thumb cell has a texture").pixels(),
             SurfaceFit::Fit,
         ),
@@ -159,7 +162,7 @@ fn cell(
         // the disk sidecar already produced it) so the cell fills instantly and refines to the
         // sharp thumb; fall back to the muted box when no placeholder exists yet.
         CellKind::Decoding => match placeholder {
-            Some(ph) => base.pixels_fit(ph.pixels(), SurfaceFit::Fit),
+            Some(ph) => base.pixels_fit(ph.pixels(), SurfaceFit::Fit), // arch-allow: scans gallery blur-up
             None => base,
         },
     }
@@ -406,7 +409,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 .aspect_fit(ratio)
                 .max_w(cap_w)
                 .max_h(cap_h)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                .pixels_fit(img.pixels(), SurfaceFit::Fit) // arch-allow: scans viewer (aspect-fit stage)
         }
         CellKind::Broken => icon(&icons::IMAGE_OFF, 64.0).color(p.text_secondary),
         CellKind::Decoding => el().key("scan-decoding"),

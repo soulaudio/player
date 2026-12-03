@@ -201,7 +201,7 @@ pub(crate) fn image_el(
             .size(size, size)
             .radius(corner)
             .fill(p.muted)
-            .pixels_fit(img.pixels(), fit)
+            .pixels_fit(img.pixels(), fit) // arch-allow: THE shared media renderer (image_el)
             .absolute(0.0, 0.0)
     };
     let full = frame.full.as_ref().filter(|i| i.error().is_none());

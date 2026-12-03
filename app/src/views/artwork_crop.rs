@@ -181,7 +181,10 @@ fn image_layer(s: &State, crop: &ArtworkCrop, key: &str, left: f32, top: f32, p:
     // path-keyed, uncached on disk), not the entity-keyed `MediaStore` path.
     let frame = s.media.image_from_path(&crop.source, want);
     match frame.full {
-        Some(image) if image.error().is_none() => base.pixels_fit(image.pixels(), SurfaceFit::Fill),
+        // The live crop editor draws the source at a pan/zoom transform, not a cover tile.
+        Some(image) if image.error().is_none() => {
+            base.pixels_fit(image.pixels(), SurfaceFit::Fill) // arch-allow: live crop preview (transform)
+        }
         _ => base.fill(p.muted),
     }
 }

@@ -235,7 +235,7 @@ fn ambient_backdrop(
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .pixels_fit(&grain, rune::SurfaceFit::Fill)
+                .pixels_fit(&grain, rune::SurfaceFit::Fill) // arch-allow: decorative grain, not cover art
                 .opacity(GRAIN_ALPHA),
         )
 }

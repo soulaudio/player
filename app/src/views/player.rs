@@ -382,6 +382,22 @@ pub fn cover_hero_progressive(
     };
     let want = DisplaySize { px: size, scale };
     let req = cover_request(s, id);
+    // Warm an intermediate 256px tier so an arted hero climbs 128 -> 256 -> full as the full tier
+    // decodes, rather than sitting on the queue's 128 thumb (the only lower tier) until the slow
+    // full decode lands. 256 is a distinct cache bucket from the full (so it never blocks fetching
+    // it) and decodes far faster, bridging the gap; the full then fades in over it. A generated
+    // cover skips this: its instant synchronous gradient floor is already its low-res stand-in.
+    // (A finer 512 rung is not possible here: it shares the full's bucket, and a cached 512 thumb
+    // would stop the full ever being fetched through the warm-hit short-circuit.)
+    if !matches!(req, MediaRequest::Generated(_)) {
+        let _ = s.media.image(
+            req.clone(),
+            DisplaySize {
+                px: 256.0,
+                scale: 1.0,
+            },
+        );
+    }
     let (sharp, soft) = s.media.image_pair(req.clone(), want);
     let sharp = sharp.filter(|i| i.error().is_none());
     // Soft floor: the low-res tier, else (art-less) the generated gradient. The sharp tier's presence

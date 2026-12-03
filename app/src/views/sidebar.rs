@@ -296,15 +296,10 @@ pub fn sidebar(
             }
             nav
         })
-        .child(if s.route == Route::NowPlaying {
-            // The Now Playing page shows the full queue in the main pane, so the
-            // rail would be a redundant second copy (and a second queue_section
-            // rendering in the same frame as the page's). Hold its space with a
-            // grow spacer so the player panel stays pinned at the bottom.
-            el().key("queue").grow(1.0)
-        } else {
-            queue_section(s, p, scale)
-        })
+        // The rail ("Up Next") always shows, even on the Now Playing route (the
+        // page renders its own copy; the page's queue skips memo so the two
+        // instances don't collide on the global row memo ids).
+        .child(queue_section(s, p, scale, None))
         .child(player_panel(s, p, cx, scale))
         .child(settings_footer(s, p, mode))
 }

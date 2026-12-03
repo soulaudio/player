@@ -100,6 +100,12 @@ enum Row {
         k: u32,
         dragged: bool,
     },
+    /// The "Recently played" history-band eyebrow (Now Playing page only).
+    HistoryHeader,
+    /// A recently-played row (newest first): track `id` at natural context
+    /// position `pos`; `h` is its 1-based slot (a stable key). Greyed; clicking
+    /// rewinds there via `Command::Goto(pos)`. Page-only.
+    History { id: u32, pos: u32, h: u32 },
 }
 
 /// Build the flattened row model, top to bottom: the context band (its header, an optional
@@ -107,39 +113,87 @@ enum Row {
 /// manual band (its header, then the manual rows soonest-at-the-bottom with the drag drop-line at
 /// its target). Pure and cheap (a small `Vec` of ids/indices, never any `El`), so it can run each
 /// frame; the windowing + per-row `memo` keep the actual build bounded.
-fn build_model(s: &State) -> Vec<Row> {
+fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
     let manual_len = s.up_next.len();
+    let total = s.context_ids.len();
+    let shown = total.min(CONTEXT_CAP);
+    let target = s.queue_drag.map(|(_, to)| to);
+    let dragged = |i: usize| s.queue_drag.is_some_and(|(from, _)| from == i);
     let mut rows = Vec::new();
 
-    if !s.context_ids.is_empty() {
-        rows.push(Row::ContextHeader);
-        let total = s.context_ids.len();
-        let shown = total.min(CONTEXT_CAP);
-        if total > CONTEXT_CAP {
-            rows.push(Row::More(total - CONTEXT_CAP));
-        }
-        // Furthest-future (top) down to soonest (bottom), mirroring the old `.take(CAP).rev()`.
-        for j in (0..shown).rev() {
-            rows.push(Row::Context {
-                id: s.context_ids[j],
-                k: (manual_len + j + 1) as u32,
-            });
-        }
-    }
-
-    if manual_len > 0 {
-        rows.push(Row::ManualHeader);
-        let target = s.queue_drag.map(|(_, to)| to);
-        for i in (0..manual_len).rev() {
-            if target == Some(i) {
-                rows.push(Row::DropLine);
+    if top_anchored {
+        // Page (full-page Now Playing): top-down, SOONEST first. The manual band
+        // ("Next in queue", plays next) sits over the context band ("Up next"),
+        // each read soonest-at-the-top like a normal list.
+        if manual_len > 0 {
+            rows.push(Row::ManualHeader);
+            for (i, &id) in s.up_next.iter().enumerate() {
+                if target == Some(i) {
+                    rows.push(Row::DropLine);
+                }
+                rows.push(Row::Manual {
+                    i,
+                    id,
+                    k: (i + 1) as u32,
+                    dragged: dragged(i),
+                });
             }
-            rows.push(Row::Manual {
-                i,
-                id: s.up_next[i],
-                k: (i + 1) as u32,
-                dragged: s.queue_drag.is_some_and(|(from, _)| from == i),
-            });
+        }
+        if total > 0 {
+            rows.push(Row::ContextHeader);
+            for (j, &id) in s.context_ids.iter().take(shown).enumerate() {
+                rows.push(Row::Context {
+                    id,
+                    k: (manual_len + j + 1) as u32,
+                });
+            }
+            if total > CONTEXT_CAP {
+                rows.push(Row::More(total - CONTEXT_CAP));
+            }
+        }
+        // "Recently played" sits below the future bands (newest first): the
+        // actionable up-next/context stay at the top, and scrolling down reveals
+        // the past, greyed and click-to-rewind. Page only (the sidebar rail,
+        // bottom-anchored, never builds this band).
+        if !s.history.is_empty() {
+            rows.push(Row::HistoryHeader);
+            for (hh, &(id, pos)) in s.history.iter().enumerate() {
+                rows.push(Row::History {
+                    id,
+                    pos,
+                    h: (hh + 1) as u32,
+                });
+            }
+        }
+    } else {
+        // Sidebar rail: bottom-up, SOONEST at the bottom (hugging the now-playing
+        // panel below). Context band over manual band, each furthest-future first.
+        if total > 0 {
+            rows.push(Row::ContextHeader);
+            if total > CONTEXT_CAP {
+                rows.push(Row::More(total - CONTEXT_CAP));
+            }
+            // Furthest-future (top) down to soonest (bottom), mirroring the old `.take(CAP).rev()`.
+            for j in (0..shown).rev() {
+                rows.push(Row::Context {
+                    id: s.context_ids[j],
+                    k: (manual_len + j + 1) as u32,
+                });
+            }
+        }
+        if manual_len > 0 {
+            rows.push(Row::ManualHeader);
+            for i in (0..manual_len).rev() {
+                if target == Some(i) {
+                    rows.push(Row::DropLine);
+                }
+                rows.push(Row::Manual {
+                    i,
+                    id: s.up_next[i],
+                    k: (i + 1) as u32,
+                    dragged: dragged(i),
+                });
+            }
         }
     }
 
@@ -156,6 +210,8 @@ fn row_key(row: &Row) -> Cow<'static, str> {
         Row::ManualHeader => Cow::Borrowed("queue-next-in-queue"),
         Row::DropLine => Cow::Borrowed("drop-line"),
         Row::Manual { i, .. } => Cow::Owned(format!("queue-manual-{i}")),
+        Row::HistoryHeader => Cow::Borrowed("queue-recently-played"),
+        Row::History { h, .. } => Cow::Owned(format!("queue-history-{h}")),
     }
 }
 
@@ -181,6 +237,7 @@ fn build_row(
     scale: f32,
     media_gen: u64,
     theme: (u32, u32, u32),
+    memoize: bool,
 ) -> El {
     match row {
         Row::ContextHeader => {
@@ -189,6 +246,12 @@ fn build_row(
         Row::More(n) => more_row(*n, p),
         Row::Context { id, k } => {
             let (id, k) = (*id, *k);
+            // The page queue (which renders in the SAME frame as the sidebar rail)
+            // skips memo: the row memo ids are global, so a second memoized instance
+            // would collide. Its rows are few + virtualized, so a direct build is cheap.
+            if !memoize {
+                return context_row(s, p, scale, id, k);
+            }
             let pal = *p;
             memo(
                 format!("queue-context-{k}"),
@@ -212,6 +275,9 @@ fn build_row(
         Row::DropLine => drop_line(p),
         Row::Manual { i, id, k, dragged } => {
             let (i, id, k, dragged) = (*i, *id, *k, *dragged);
+            if !memoize {
+                return manual_row(s, p, scale, i, id, k, dragged);
+            }
             let pal = *p;
             memo(
                 format!("queue-manual-{i}"),
@@ -222,6 +288,16 @@ fn build_row(
                 },
             )
         }
+        // History rows only ever appear in the page (top-anchored, non-memoized)
+        // model, so they always direct-build, like the other page rows.
+        Row::HistoryHeader => band_header(
+            "queue-recently-played",
+            t!("queue.recentlyPlayed").to_string(),
+            None,
+            p,
+        )
+        .mt(space::SM),
+        Row::History { id, pos, h } => history_row(s, p, scale, *id, *pos, *h),
     }
 }
 
@@ -488,6 +564,48 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
         .on_press(move |st: &mut State| st.host.send(Command::PlayUpcoming(k)))
 }
 
+/// One "Recently played" row: cover + title/artist, GREYED (it's in the past),
+/// click to rewind straight to it (`Command::Goto(pos)`, its natural context
+/// position). Mirrors [`context_row`] minus the forward semantics; `h` is the
+/// 1-based history slot (stable key, since a track can recur in the history).
+fn history_row(s: &State, p: &Palette, scale: f32, id: u32, pos: u32, h: u32) -> El {
+    let body = row()
+        .key(format!("queue-history-body-{h}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(space::NONE)
+        .center_y()
+        .pl(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .child(
+            cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
+                .key(format!("qcover-h-{h}")),
+        )
+        .child(row_text(s, p, id).pl(space::COZY).grow(1.0));
+    let row_name = s
+        .track(id)
+        .and_then(|t| t.title.clone())
+        .unwrap_or_else(|| t!("library.unknown").to_string());
+    row()
+        .key(format!("queue-history-{h}"))
+        .role("button")
+        .label(row_name)
+        .focusable(true)
+        .gap(space::NONE)
+        .center_y()
+        .pr(space::SM)
+        .cursor(Cursor::Pointer)
+        // Greyed: this track already played. The whole row dims so the band reads
+        // as the past; hover still washes the pill so it's clearly clickable.
+        .opacity(fx::DISABLED)
+        .child(el().key(format!("hist-indent-{h}")).w(space::SM))
+        .child(body)
+        .on_press(move |st: &mut State| st.host.send(Command::Goto(pos)))
+}
+
 /// Clear the manual queue (sits beside the "Next in queue" eyebrow).
 fn clear_button(p: &Palette) -> El {
     el().key("clear-queue")
@@ -545,8 +663,24 @@ fn empty_state(p: &Palette) -> El {
 /// except Now Playing, and the Now Playing page on that route (the sidebar hides
 /// its rail there). Keeping it single-instance avoids colliding row `memo` ids in
 /// rune's global memo registry.
-pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
-    if s.up_next.is_empty() && s.context_ids.is_empty() {
+///
+/// `top_inset` picks the layout: the sidebar rail passes `None` (bottom-up,
+/// soonest-at-the-bottom, hugging the now-playing panel beneath it); the Now
+/// Playing page passes `Some(inset)` (top-down, soonest-first, the rows resting
+/// `inset` pt below the top, no bottom-hugging spacer) so the queue reads like a
+/// normal list down the page. The inset lives inside the scroll viewport, so the
+/// list still scrolls up to the very top; it only sets the resting position.
+pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>) -> El {
+    let top_anchored = top_inset.is_some();
+    // The sidebar rail memoizes its rows; the page queue (rendered in the same
+    // frame) skips memo to avoid colliding on the global row memo ids.
+    let memoize = !top_anchored;
+    // On the page, the "Recently played" band alone can carry the view when
+    // nothing is queued or upcoming (the last track just finished). The sidebar
+    // rail never builds history, so there it still reads empty.
+    let empty =
+        s.up_next.is_empty() && s.context_ids.is_empty() && (!top_anchored || s.history.is_empty());
+    if empty {
         return col()
             .key("queue")
             .grow(1.0)
@@ -558,7 +692,7 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     // the bottom (adjacent to now playing) and later tracks stack upward. The flattened model
     // ([`build_model`]) lays the context band (plays last) ABOVE the manual band (plays first),
     // each furthest-future -> soonest, so the whole rail is one virtualized window.
-    let model: Rc<[Row]> = Rc::from(build_model(s));
+    let model: Rc<[Row]> = Rc::from(build_model(s, top_anchored));
     let count = model.len();
     let media_gen = s.media.art_generation();
     let theme = theme_token(p);
@@ -585,7 +719,15 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
             QUEUE_ROW_EST_H,
             move |_s: &State, i: usize| row_key(&key_model[i]),
             move |st: &State, i: usize| {
-                build_row(st, &build_model_rc[i], &pal, scale, media_gen, theme)
+                build_row(
+                    st,
+                    &build_model_rc[i],
+                    &pal,
+                    scale,
+                    media_gen,
+                    theme,
+                    memoize,
+                )
             },
         )
         .virtual_rows_version((
@@ -602,34 +744,43 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     // sibling ABOVE it is fine, so the spacer sits before it. The scroll keeps `grow(1.0)` so it
     // fills the rail and gives the virtual list a BOUNDED viewport to window against (a size-to-
     // content scroll would collapse onto the mounted window and never overflow).
+    // No horizontal padding on the viewport: the band headers (`px LG`) and rows
+    // (grip/spacer gutter + `pr LG`) own their own insets so covers line up and
+    // the scrollbar (overlaid at the viewport's right edge) sits flush to the edge.
+    let content = col()
+        .key("queue-content")
+        .scroll(ScrollSpec {
+            stick_bottom: !top_anchored,
+        })
+        .scroll_edge_fade(FADE_H)
+        .grow(1.0)
+        .min_h(0.0)
+        .pb(space::SM);
+    let content = if let Some(inset) = top_inset {
+        // Page: rows rest `inset` pt below the top (centred with the cover), read
+        // top-down from the first header. No leading spacer (the rail's trick).
+        content.pt(inset).child(rows)
+    } else {
+        // Sidebar rail: a leading flex-grow spacer pushes a short queue to the
+        // BOTTOM (hugging the now-playing panel), collapsing once it overflows. Its
+        // bottom margin restores the old banded rail's `gap MD` to the first header.
+        content
+            .pt(space::SM)
+            .child(
+                el().key("queue-top-spacer")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .mb(space::MD),
+            )
+            .child(rows)
+    };
+
     col()
         .key("queue")
         .grow(1.0)
         .min_h(0.0)
         .child(scrollbar::attach(
-            col()
-                .key("queue-content")
-                // No horizontal padding: the band headers (`px LG`) and rows (grip/spacer gutter +
-                // `pr LG`) own their own insets so covers line up with the now-playing cover.
-                .scroll(ScrollSpec { stick_bottom: true })
-                .scroll_edge_fade(FADE_H)
-                .grow(1.0)
-                .min_h(0.0)
-                .pt(space::SM)
-                .pb(space::SM)
-                // Restores the old banded rail's `gap MD` separation between this spacer and the
-                // first band header below it (visible once the queue is short enough for the
-                // spacer to show). Put on the spacer's own bottom margin, not a `queue-content`
-                // col `.gap()`, so only this one boundary widens; the inter-band gap is already
-                // owned by `rows`' own `gap XXS` plus `ManualHeader.mt(space::SM)` and must stay
-                // untouched here.
-                .child(
-                    el().key("queue-top-spacer")
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .mb(space::MD),
-                )
-                .child(rows),
+            content,
             "queue-content",
             &QUEUE_SCROLL_THUMB.with(|t| t.clone()),
             "queue-scrollbar",
@@ -657,7 +808,15 @@ mod tests {
     }
 
     fn model_keys(s: &State) -> Vec<String> {
-        build_model(s)
+        build_model(s, false)
+            .iter()
+            .map(|r| row_key(r).into_owned())
+            .collect()
+    }
+
+    /// Row keys for the top-anchored page model (soonest-first, top-down).
+    fn page_model_keys(s: &State) -> Vec<String> {
+        build_model(s, true)
             .iter()
             .map(|r| row_key(r).into_owned())
             .collect()
@@ -690,6 +849,61 @@ mod tests {
     }
 
     #[test]
+    fn the_page_model_lays_the_manual_band_over_the_context_band_top_down() {
+        let mut s = queue_state();
+        s.up_next = vec![10, 20]; // manual rows i=0,1
+        s.context_ids = vec![30, 40, 50]; // context rows
+        // Page (top-anchored): soonest-first, top-down, the reverse of the rail.
+        // The manual band ("Next in queue", plays next) sits ABOVE the context
+        // band ("Up next"), each read soonest-at-the-top. `k` (the play-to slot) is
+        // unchanged, so a row's click semantics match the rail's.
+        assert_eq!(
+            page_model_keys(&s),
+            vec![
+                "queue-next-in-queue",
+                "queue-manual-0", // soonest manual (top)
+                "queue-manual-1",
+                "queue-next-from",
+                "queue-context-3", // j=0 (soonest context)
+                "queue-context-4", // j=1
+                "queue-context-5", // j=2
+            ]
+        );
+    }
+
+    #[test]
+    fn the_page_model_appends_a_recently_played_band_but_the_rail_never_does() {
+        let mut s = queue_state();
+        s.up_next = vec![10];
+        s.context_ids = vec![30, 40];
+        // `history` is newest-first: `(id, natural pos)`. The page appends the
+        // "Recently played" band BELOW the future bands, in order; `h` is the
+        // 1-based slot (a stable key).
+        s.history = vec![(90, 8), (80, 7), (70, 6)];
+        assert_eq!(
+            page_model_keys(&s),
+            vec![
+                "queue-next-in-queue",
+                "queue-manual-0",
+                "queue-next-from",
+                "queue-context-2", // j=0 (soonest context)
+                "queue-context-3", // j=1
+                "queue-recently-played",
+                "queue-history-1", // newest played
+                "queue-history-2",
+                "queue-history-3", // oldest shown
+            ]
+        );
+        // The sidebar rail (bottom-up) must NOT build the history band.
+        assert!(
+            !model_keys(&s)
+                .iter()
+                .any(|k| k.starts_with("queue-history") || k == "queue-recently-played"),
+            "history is a Now Playing page band, never the sidebar rail"
+        );
+    }
+
+    #[test]
     fn a_drag_target_inserts_a_single_drop_line_before_its_row() {
         let mut s = queue_state();
         s.up_next = vec![10, 20, 30];
@@ -706,7 +920,7 @@ mod tests {
                 "queue-manual-0",
             ]
         );
-        let dragged = build_model(&s).into_iter().find_map(|r| match r {
+        let dragged = build_model(&s, false).into_iter().find_map(|r| match r {
             Row::Manual { i, dragged, .. } => Some((i, dragged)),
             _ => None,
         });
@@ -716,7 +930,7 @@ mod tests {
             "the top manual row is not the lifted one"
         );
         assert!(
-            build_model(&s).iter().any(|r| matches!(
+            build_model(&s, false).iter().any(|r| matches!(
                 r,
                 Row::Manual {
                     i: 0,
@@ -732,7 +946,7 @@ mod tests {
     fn a_deep_context_caps_the_model_at_the_window_cap_plus_a_more_row() {
         let mut s = queue_state();
         s.context_ids = vec![7; 1000];
-        let model = build_model(&s);
+        let model = build_model(&s, false);
         // header + "+N more" + CONTEXT_CAP context rows.
         assert_eq!(model.len(), CONTEXT_CAP + 2);
         assert!(matches!(model[0], Row::ContextHeader));

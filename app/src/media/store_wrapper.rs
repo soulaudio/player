@@ -142,6 +142,86 @@ pub(crate) struct MediaFrame {
     pub(crate) full: Option<Image>,
 }
 
+/// Three dominant cover colours (sRGB, 0..=255), darkest to lightest. Extracted from a cover's
+/// ThumbHash (core's `MediaFrame.placeholder` RGBA); drives the Now Playing page's ambient gradient.
+pub(crate) type CoverPalette = [[u8; 3]; 3];
+
+/// Side (px) of the monochrome film-grain tile overlaid on the Now Playing backdrop. Kept well
+/// under the pixel atlas (1024) so it shares the atlas with cover textures; the backdrop scales it
+/// across the whole page with `SurfaceFit::Fill`.
+const GRAIN_DIM: u32 = 420;
+
+/// Build the static film-grain tile: `GRAIN_DIM` squared monochrome RGBA noise at full alpha (the
+/// backdrop overlay's own opacity sets the strength). Deterministic (fixed-seed xorshift), so it's
+/// one small allocation at startup and never changes.
+fn make_grain() -> rune::Pixels {
+    let n = (GRAIN_DIM * GRAIN_DIM) as usize;
+    let mut rgba = vec![0u8; n * 4];
+    let (chunks, _) = rgba.as_chunks_mut::<4>();
+    // xorshift32, a fixed non-zero seed: cheap, good-enough white noise for grain.
+    let mut state: u32 = 0x9E37_79B9;
+    for px in chunks {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let v = (state >> 24) as u8;
+        *px = [v, v, v, 255];
+    }
+    let pixels = rune::Pixels::new();
+    pixels.set(GRAIN_DIM, GRAIN_DIM, rgba);
+    pixels
+}
+
+/// Extract three dominant colours from a small sRGB RGBA buffer (a decoded ThumbHash) by k-means.
+/// Deterministic (luminance-spread init, fixed iterations), returned darkest-first.
+fn palette_from_rgba(rgba: &[u8]) -> CoverPalette {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let px: Vec<[f32; 3]> = pixels
+        .iter()
+        .filter(|c| c[3] > 24)
+        .map(|c| [f32::from(c[0]), f32::from(c[1]), f32::from(c[2])])
+        .collect();
+    let lum = |p: &[f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    if px.is_empty() {
+        return [[32, 32, 40], [56, 56, 68], [92, 92, 108]];
+    }
+    let mut order: Vec<usize> = (0..px.len()).collect();
+    order.sort_by(|&a, &b| lum(&px[a]).total_cmp(&lum(&px[b])));
+    let mut cen = [
+        px[order[order.len() / 6]],
+        px[order[order.len() / 2]],
+        px[order[order.len() * 5 / 6]],
+    ];
+    for _ in 0..8 {
+        let mut sum = [[0.0f32; 3]; 3];
+        let mut cnt = [0u32; 3];
+        for p in &px {
+            let best = cen
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da: f32 = a.iter().zip(p).map(|(x, y)| (x - y).powi(2)).sum();
+                    let db: f32 = b.iter().zip(p).map(|(x, y)| (x - y).powi(2)).sum();
+                    da.total_cmp(&db)
+                })
+                .map_or(0, |(k, _)| k);
+            for (s, &v) in sum[best].iter_mut().zip(p) {
+                *s += v;
+            }
+            cnt[best] += 1;
+        }
+        for (k, c) in cen.iter_mut().enumerate() {
+            if cnt[k] > 0 {
+                for (cc, &s) in c.iter_mut().zip(&sum[k]) {
+                    *cc = s / cnt[k] as f32;
+                }
+            }
+        }
+    }
+    cen.sort_by(|a, b| lum(a).total_cmp(&lum(b)));
+    cen.map(|c| c.map(|v| v.clamp(0.0, 255.0) as u8))
+}
+
 /// The three buckets a request can occupy (mirrors core's own `BUCKETS`), for `forget`/`pump`.
 const BUCKETS: [u32; 3] = [128, 256, 512];
 
@@ -208,6 +288,17 @@ pub(crate) struct MediaCache {
     /// ThumbHash placeholder textures, kept separately so they survive a full-thumb eviction.
     /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
     placeholders: RefCell<HashMap<MapKey, Image>>,
+    /// Three dominant colours (sRGB) extracted from each cover's ThumbHash placeholder, keyed by
+    /// `MediaRequest` (size-independent, so a tile and a hero of one source share the entry). Drives
+    /// the Now Playing page's ambient gradient; filled lazily in `absorb` when a placeholder is
+    /// first built, so it rides the decode the cover already does. Palettes are 9 bytes each and are
+    /// cleared by `rebind_library` (same renumbered-id reason as `tex`), so growth is bounded to the
+    /// current library; a plain `HashMap` suffices (no byte budget needed).
+    palettes: RefCell<HashMap<MediaRequest, CoverPalette>>,
+    /// Static film-grain tile (`GRAIN_DIM` squared monochrome noise) overlaid on the Now Playing
+    /// ambient backdrop so the colour gradient reads grainy, not flat. GPU-free to build, so `new`
+    /// makes it once at startup (before `wire`); the backdrop draws it with `SurfaceFit::Fill`.
+    grain: rune::Pixels,
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
     app_handle: Option<AppHandle<State>>,
@@ -255,6 +346,8 @@ impl MediaCache {
             store: None,
             tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
             placeholders: RefCell::new(HashMap::new()),
+            palettes: RefCell::new(HashMap::new()),
+            grain: make_grain(),
             app_handle: None,
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
@@ -290,6 +383,7 @@ impl MediaCache {
     pub(crate) fn rebind_library(&mut self, host: &PlayerHandle) {
         self.tex.borrow_mut().clear();
         self.placeholders.borrow_mut().clear();
+        self.palettes.borrow_mut().clear();
         self.art_present.borrow_mut().clear();
         #[cfg(test)]
         self.warmed.borrow_mut().clear();
@@ -392,11 +486,19 @@ impl MediaCache {
                 placeholder: None,
             };
         };
-        if let Some(ph) = frame.placeholder
-            && !self.placeholders.borrow().contains_key(key)
-        {
-            let img = cache.rgba(ph.w, ph.h, ph.rgba);
-            self.placeholders.borrow_mut().insert(key.clone(), img);
+        if let Some(ph) = frame.placeholder {
+            // Extract the cover's dominant palette from the ThumbHash RGBA BEFORE `cache.rgba`
+            // moves it, keyed by the request alone (size-independent) and computed once per
+            // request. Mirrors main's `palettes.insert(ck.0, palette_from_rgba(..))` that ran
+            // right before the placeholder upload.
+            self.palettes
+                .borrow_mut()
+                .entry(key.0.clone())
+                .or_insert_with(|| palette_from_rgba(&ph.rgba));
+            if !self.placeholders.borrow().contains_key(key) {
+                let img = cache.rgba(ph.w, ph.h, ph.rgba);
+                self.placeholders.borrow_mut().insert(key.clone(), img);
+            }
         }
         let full = frame.full.map(|img| {
             let bytes = (img.w as usize * img.h as usize * 4).max(4);
@@ -414,6 +516,18 @@ impl MediaCache {
 
     fn placeholder_of(&self, key: &MapKey) -> Option<Image> {
         self.placeholders.borrow().get(key).cloned()
+    }
+
+    /// The three dominant colours for `req`'s cover, once its ThumbHash has decoded (which the
+    /// normal cover request triggers via `absorb`). `None` until then; the Now Playing backdrop
+    /// falls back to a flat node.
+    pub(crate) fn cover_palette(&self, req: &MediaRequest) -> Option<CoverPalette> {
+        self.palettes.borrow().get(req).copied()
+    }
+
+    /// The static film-grain tile for the Now Playing backdrop (see [`make_grain`]).
+    pub(crate) fn grain(&self) -> &rune::Pixels {
+        &self.grain
     }
 
     /// Drain every decode that finished on the pool. For each landed real frame, upload it into
@@ -1088,6 +1202,55 @@ mod tests {
         // The reset is real, not cosmetic: a fresh insert right at budget must NOT evict.
         lru.insert(3, mk_img(), 100);
         assert!(lru.get(&3).is_some());
+    }
+
+    /// `palette_from_rgba` is a pure k-means over a ThumbHash RGBA buffer (the old test fed it a
+    /// JXL fixture decoded through the now-deleted app-side `media::decode`; the pure fn is tested
+    /// directly instead). A hand-built buffer with a dark, a mid and a light cluster must yield
+    /// three colours sorted darkest-first, each near its own cluster. Transparent pixels (alpha
+    /// <= 24) are ignored.
+    #[test]
+    fn palette_extracts_three_colours_darkest_first() {
+        // 9 opaque pixels: 3 near-black, 3 mid-grey, 3 near-white.
+        let mut rgba = Vec::new();
+        for _ in 0..3 {
+            rgba.extend_from_slice(&[10, 10, 12, 255]);
+        }
+        for _ in 0..3 {
+            rgba.extend_from_slice(&[120, 122, 118, 255]);
+        }
+        for _ in 0..3 {
+            rgba.extend_from_slice(&[232, 230, 235, 255]);
+        }
+        let pal = palette_from_rgba(&rgba);
+        let lum = |c: [u8; 3]| {
+            0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2])
+        };
+        assert!(
+            lum(pal[0]) <= lum(pal[1]) && lum(pal[1]) <= lum(pal[2]),
+            "palette is returned darkest-first, got {pal:?}"
+        );
+        assert!(
+            pal[0][0] < 60,
+            "the darkest cluster stays dark, got {:?}",
+            pal[0]
+        );
+        assert!(
+            pal[2][0] > 180,
+            "the lightest cluster stays light, got {:?}",
+            pal[2]
+        );
+    }
+
+    /// An empty or fully-transparent buffer has no sampleable pixel, so the palette falls back to
+    /// the fixed neutral triple (never a panic or an out-of-range index into an empty cluster).
+    #[test]
+    fn palette_falls_back_on_no_opaque_pixels() {
+        let fallback: CoverPalette = [[32, 32, 40], [56, 56, 68], [92, 92, 108]];
+        assert_eq!(palette_from_rgba(&[]), fallback);
+        // All-transparent pixels are filtered out too, yielding the same fallback.
+        let transparent = [200u8, 200, 200, 0, 10, 10, 10, 0];
+        assert_eq!(palette_from_rgba(&transparent), fallback);
     }
 
     // A cheap, non-GPU `rune::Image`: `ImageCache::new` + `.rgba` build decoded mip pixel

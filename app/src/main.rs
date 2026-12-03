@@ -49,7 +49,7 @@ mod i18n_tests;
 mod logging;
 mod media;
 #[cfg(test)]
-mod media_bench;
+mod perf;
 #[cfg(unix)]
 mod signal_quit;
 mod uninstall;
@@ -784,6 +784,11 @@ struct State {
     queue_drag: Option<(usize, usize)>,
     context_pos: u32,
     context_len: u32,
+    /// Recently played tracks, NEWEST FIRST: `(track_id, natural context
+    /// position)`, from the backend's `Event::Queue`. Rendered greyed as the Now
+    /// Playing page's "Recently played" band; clicking a row sends
+    /// `Command::Goto(pos)` to rewind to it. Empty elsewhere.
+    history: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
     /// plays. Rendered as the now-playing signal-path line.
@@ -1032,6 +1037,12 @@ struct State {
     /// [`apply_watch`]. Only off-thread scans (the live watcher, a threaded add)
     /// animate it, a scan that blocks the UI thread fills it in one step at the end.
     scan_progress: Option<ScanProgress>,
+    /// The local source ROOT paths currently mid-scan, so each Sources row shows its
+    /// OWN "Scanning…" state (not just the one global title-bar widget): set when a
+    /// scan is kicked off for them (a fresh add, a rescan, an enable toggle) and
+    /// cleared on the completing [`apply_watch`] (or an error). The global
+    /// `scan_progress` carries the aggregate count; this says WHICH sources it covers.
+    scanning_sources: Vec<PathBuf>,
     /// Free-running phase (seconds) advancing while `scan_progress` is `Some`, driven
     /// by the per-frame poll; the activity icon's pulse is a function of it.
     scan_anim: f32,
@@ -1395,6 +1406,7 @@ impl State {
             shuffle: false,
             repeat: RepeatMode::Off,
             up_next: Vec::new(),
+            history: Vec::new(),
             context_ids: Vec::new(),
             queue_drag: None,
             context_pos: 0,
@@ -1460,6 +1472,7 @@ impl State {
             remote_reconnecting: Vec::new(),
             remote_synced_index: std::collections::HashMap::new(),
             scan_progress: None,
+            scanning_sources: Vec::new(),
             scan_anim: 0.0,
             indexing_mode: IndexingMode::from_config(&config::load_indexing_mode()),
             loudness_mode: LoudnessAnalysisMode::from_config(&config::load_loudness_analysis()),
@@ -2361,6 +2374,7 @@ impl State {
             }
             Event::Queue(q) => {
                 self.up_next = q.up_next_ids.clone();
+                self.history = q.history.clone();
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
@@ -2479,8 +2493,10 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     // The source set just changed (e.g. one was removed): a "too many sources" notice from a
     // blocked add is no longer current.
     s.source_limit_notice = false;
-    // A WatchUpdate marks a scan complete, retire the title-bar activity widget.
+    // A WatchUpdate marks a scan complete, retire the title-bar activity widget and
+    // every per-source "Scanning…" line (the fresh `s.sources` now carries real counts).
     s.scan_progress = None;
+    s.scanning_sources.clear();
     adopt_legacy_album_covers(s);
     reconcile_loudness(s);
     // An identity reset this scan (the `Event::LibraryIdentityRebuilt` landed just
@@ -2945,8 +2961,52 @@ pub(crate) fn scan_in_background(
 /// Default failure handler for a background scan: record it. Most scans (a Sources
 /// rescan, enable/disable, add/remove a folder) have no gating to unwind, so the only
 /// bug was the silent drop that made a failure undiagnosable.
-pub(crate) fn log_scan_error(_s: &mut State, e: anyhow::Error) {
+pub(crate) fn log_scan_error(s: &mut State, e: anyhow::Error) {
     tracing::error!(error = %e, "background library scan failed");
+    // The scan that failed never produced a `WatchUpdate`, so reconcile the Sources list
+    // back to the host's truth (dropping any optimistic row for an add that didn't take)
+    // and stop every "Scanning…" line + the title-bar widget, so nothing spins forever.
+    s.sources = s.host.sources();
+    s.scanning_sources.clear();
+    s.scan_progress = None;
+}
+
+/// Mark `paths` (local source roots) as mid-scan, so each shows its own "Scanning…"
+/// line in the Sources card while the background scan runs. De-duplicates, so a root
+/// already scanning isn't listed twice. Cleared by [`apply_watch`] / [`log_scan_error`].
+pub(crate) fn mark_sources_scanning(s: &mut State, paths: impl IntoIterator<Item = PathBuf>) {
+    for p in paths {
+        if !s.scanning_sources.contains(&p) {
+            s.scanning_sources.push(p);
+        }
+    }
+}
+
+/// Optimistically show a freshly added local `root` in the Sources card RIGHT AWAY,
+/// before its (possibly long) background scan returns the real `WatchUpdate`: append a
+/// provisional count-0 row (the completing `apply_watch` replaces `s.sources` with the
+/// real counts) and mark it scanning. A no-op if a row for `root` is already present
+/// (e.g. re-adding an existing root), so it never duplicates. Mirrors how startup paints
+/// count-0 rows from `host.sources()` and the remote path sets `s.sources` on connect.
+pub(crate) fn add_local_source_optimistic(s: &mut State, root: &std::path::Path) {
+    let already = s
+        .sources
+        .iter()
+        .any(|x| matches!(&x.kind, soul_player_host::SourceKind::Local { path } if path == root));
+    if !already {
+        s.sources.push(soul_player_host::SourceStatus {
+            path: root.to_path_buf(),
+            enabled: true,
+            available: true,
+            track_count: 0,
+            kind: soul_player_host::SourceKind::Local {
+                path: root.to_path_buf(),
+            },
+            remote: None,
+            index_skew: None,
+        });
+    }
+    mark_sources_scanning(s, [root.to_path_buf()]);
 }
 
 /// Failure handler for the one-shot startup scan. Besides logging, it must release
@@ -5351,8 +5411,13 @@ fn main() -> anyhow::Result<()> {
             ("settings", scene_settings),
             ("home", scene_home),
             ("now-playing", scene_now_playing),
+            ("now-playing-deep", scene_now_playing_deep),
+            ("now-playing-empty", scene_now_playing_empty),
+            ("now-playing-idle", scene_now_playing_idle),
+            ("now-playing-light", scene_now_playing_light),
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
+            ("settings-music-scanning", scene_settings_music_scanning),
             ("settings-keyboard", scene_settings_keyboard),
             ("settings-audio", scene_settings_audio),
             ("settings-audio-eq", scene_settings_audio_eq),
@@ -5679,6 +5744,15 @@ fn main() -> anyhow::Result<()> {
             // main thread. Results fold in via `apply_and_save` and the title-bar
             // activity widget animates meanwhile, no blocked first paint (#102).
             if needs_startup_scan {
+                // Each configured local root shows its own "Scanning…" line during the
+                // restored library's first scan, not just the global title-bar widget.
+                let local_roots: Vec<PathBuf> = s
+                    .sources
+                    .iter()
+                    .filter(|x| matches!(x.kind, soul_player_host::SourceKind::Local { .. }))
+                    .map(|x| x.path.clone())
+                    .collect();
+                mark_sources_scanning(s, local_roots);
                 scan_in_background(
                     s,
                     |host| host.rescan_sources(),

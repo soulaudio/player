@@ -660,7 +660,9 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // spectrum, so the pill animates even when nothing is playing. The phase
     // rides the absolute clock directly (a constant real-time rate), bounded
     // modulo to stay finite and f32-precise over a long scan.
-    let scanning = s.scan_progress.is_some() || views::settings::any_remote_row_is_loading(s);
+    let scanning = s.scan_progress.is_some()
+        || !s.scanning_sources.is_empty()
+        || views::settings::any_remote_row_is_loading(s);
     if scanning {
         s.scan_anim = (now as f32) % 1000.0;
         tx.wake_after(std::time::Duration::from_millis(16));

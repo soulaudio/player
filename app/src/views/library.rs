@@ -889,5 +889,16 @@ mod tests {
             "a forced re-render stopped rebuilding rows within the frame budget: the shared \
              row's memo holds at steady state (every mounted row reused, no rebuild)"
         );
+        // ...and a library rebind (the one choke point for a rescan/reindex/recache) MUST
+        // invalidate every row. The steady state just proven means a plain re-render rebuilds
+        // nothing, so a rebuild on the very next frame is caused by the rebind ALONE (it bumps
+        // art_generation, which the row version captures): no stale row survives a rescan.
+        crate::views::track_row::reset_track_row_builds();
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| s.media.rebind_library(&s.host));
+        rt.frame(t);
+        assert!(
+            crate::views::track_row::track_row_builds() > 0,
+            "a library rebind invalidated the row memo (every mounted row rebuilt on rescan)"
+        );
     }
 }

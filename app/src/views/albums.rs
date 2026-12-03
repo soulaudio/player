@@ -1274,6 +1274,17 @@ mod tests {
             "a forced re-render stopped rebuilding cards within the frame budget: the shared \
              card's memo holds at steady state (every mounted card reused, no rebuild)"
         );
+        // ...and a library rebind (the one choke point for a rescan/reindex/recache) MUST
+        // invalidate every card. The steady state just proven means a plain re-render rebuilds
+        // nothing, so a rebuild on the very next frame is caused by the rebind ALONE (it bumps
+        // art_generation, which the card version captures): no stale card survives a rescan.
+        crate::views::media_card::reset_card_builds();
+        rt.update(|s: &mut State, _tx: &mut Tx| s.media.rebind_library(&s.host));
+        rt.frame(t);
+        assert!(
+            crate::views::media_card::card_builds() > 0,
+            "a library rebind invalidated the card memo (every mounted card rebuilt on rescan)"
+        );
     }
 
     /// Skeleton-first (F4): the VERY FIRST frame after navigating to Albums paints the page

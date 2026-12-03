@@ -707,10 +707,12 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
-const NP_FADE_SECS: f32 = 0.22;
+const NP_FADE_SECS: f32 = 0.34;
 /// Longest the crossfade holds for the incoming cover to decode before it fades anyway, so a cover
 /// whose art never lands can't pin the old one (or keep waking) forever.
 const NP_COVER_WAIT_CAP: f32 = 3.0;
+/// Seconds for the hero blur-up sharpen (the high-res tier fading in over the low-res one).
+const NP_SHARP_SECS: f32 = 0.3;
 
 /// Advance the Now Playing crossfade. When `now_playing_id` changes: if the new track shares the
 /// SAME cover source (e.g. skipping within an album) just swap it with NO fade; otherwise move the
@@ -726,13 +728,16 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
             s.np_cover_prev = None;
             s.np_cover_fade = 1.0;
         } else {
-            // Different cover source: cross-dissolve the old cover out to reveal the new.
+            // Different cover source: cross-dissolve the old cover out to reveal the new, and reset
+            // the blur-up so the new cover sharpens in from its low-res tier.
             s.np_cover_prev = s.np_cover_shown;
             s.np_cover_shown = s.now_playing_id;
             s.np_cover_fade = 0.0;
             s.np_cover_wait = 0.0;
+            s.np_sharp = 0.0;
         }
     }
+    let mut animating = false;
     if s.np_cover_fade < 1.0 {
         // Hold the crossfade (old cover stays fully opaque on top) until the INCOMING cover has a
         // decoded tier to show, so the old never fades out into a not-yet-decoded, dark new one.
@@ -744,12 +749,20 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
             && s.np_cover_wait < NP_COVER_WAIT_CAP
         {
             s.np_cover_wait += dt;
-            return true;
+            animating = true;
+        } else {
+            s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
+            animating |= s.np_cover_fade < 1.0;
         }
-        s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
-        return s.np_cover_fade < 1.0;
     }
-    false
+    // Blur-up sharpen: fade the sharp (high-res) tier in over the soft (low-res) one, but only once
+    // the sharp tier is actually present (else wait for its off-thread decode to land, which wakes
+    // us), so the cover visibly resolves from low to high resolution instead of popping.
+    if s.np_sharp < 1.0 && s.np_sharp_ready.get() {
+        s.np_sharp = (s.np_sharp + dt / NP_SHARP_SECS).min(1.0);
+        animating |= s.np_sharp < 1.0;
+    }
+    animating
 }
 
 /// Whether tracks `a` and `b` show the SAME cover source (so a change between them needs no
@@ -760,8 +773,19 @@ fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            crate::views::player::generated_seed_for_track(s, a)
-                == crate::views::player::generated_seed_for_track(s, b)
+            // Same cover == same ALBUM: the album's embedded art, or its single generated cover.
+            // Compare the catalog's real album identity (`album_key`), NOT the generated-gradient
+            // seed alone -- two DIFFERENT arted albums by one artist collide on that seed when their
+            // album tag is blank (a live album), which would wrongly PIN the hero to the old cover.
+            // The seed is kept as a tiebreak so two unrelated art-less tracks the catalog happens to
+            // lump under one key (e.g. no album at all) still crossfade.
+            let same_album = match (s.track(a), s.track(b)) {
+                (Some(ta), Some(tb)) => ta.album_key == tb.album_key,
+                _ => false,
+            };
+            same_album
+                && crate::views::player::generated_seed_for_track(s, a)
+                    == crate::views::player::generated_seed_for_track(s, b)
         }
         _ => false,
     }

@@ -14,7 +14,7 @@ use crate::State;
 use crate::media::{CoverPalette, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
-use crate::views::player::{cover, cover_request};
+use crate::views::player::{cover_hero_progressive, cover_no_fade, cover_request};
 use crate::views::track_row::detail_is_mobile;
 
 /// The hero cover scales with the content pane so it stays big without crowding
@@ -332,11 +332,10 @@ fn hero_decode_scale(s: &State, id: Option<u32>, side: f32, scale: f32) -> f32 {
 fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     let e = ease(s.np_cover_fade);
     let fading = s.np_cover_fade < 1.0;
-    // Report whether the INCOMING cover has any decoded tier, so `tick_np_crossfade` holds the old
-    // one on top until it does (never fading out into a not-yet-decoded, dark new cover).
+    // Report whether the INCOMING cover has something to show, so `tick_np_crossfade` holds the old
+    // one on top until it does (never fading out into a not-yet-ready new cover). A generated cover
+    // is ready instantly (its synchronous floor); an arted one waits for a decoded tier.
     s.np_cover_ready.set(match s.np_cover_shown {
-        // A generated cover has an INSTANT synchronous floor (never background), so it is ready the
-        // frame it appears; an arted cover must wait for a decoded tier (else the old one holds).
         Some(id) => {
             let req = cover_request(s, id);
             matches!(req, MediaRequest::Generated(_)) || s.media.has_any_tier(&req)
@@ -344,20 +343,25 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
         None => true,
     });
     let mut r#box = el().key("np-cover-box").size(side, side);
-    // New cover underneath, full while an old cover fades over it; otherwise fade it in.
+    // New cover underneath, full while an old cover fades over it; otherwise fade it in. Each is the
+    // shared hero cover with its OWN rune fade disabled: the only motion is this poll-driven
+    // crossfade, so the new cover is shown opaque and the old fades out on top to reveal it -- the
+    // two never partially overlap onto the backdrop (`tick_np_crossfade` also holds the fade until
+    // the new cover has something to show, so the old never fades out into a blank new one).
     let cur_opacity = if s.np_cover_prev.is_some() && fading {
         1.0
     } else {
         e
     };
     r#box = r#box.child(
-        cover(
+        cover_hero_progressive(
             s,
             s.np_cover_shown,
             side,
             radius::XL,
             p,
             hero_decode_scale(s, s.np_cover_shown, side, scale),
+            ease(s.np_sharp),
         )
         .key("np-cover-cur")
         .absolute(0.0, 0.0)
@@ -366,7 +370,7 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     // The outgoing cover (a track change) fades out on top to reveal the new one.
     if fading && s.np_cover_prev.is_some() {
         r#box = r#box.child(
-            cover(
+            cover_no_fade(
                 s,
                 s.np_cover_prev,
                 side,

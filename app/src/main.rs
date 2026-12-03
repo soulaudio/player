@@ -1320,6 +1320,15 @@ struct State {
     /// Seconds the track crossfade has held waiting for the incoming cover, so it releases rather
     /// than holding (and waking) forever if a cover's art never decodes.
     np_cover_wait: f32,
+    /// The hero's blur-up sharpen progress (0 = the soft low-res tier only, 1 = the sharp high-res
+    /// tier fully faded in OVER it). Poll-driven (rune animates only input-caused commits, and a
+    /// decode landing is a wake), reset to 0 on a track change so each new cover blurs in from its
+    /// low-res tier. Advanced by `tick_np_crossfade` while `np_sharp_ready` is set.
+    np_sharp: f32,
+    /// Whether the hero's SHARP (requested high) tier is decoded and present, set each render by the
+    /// view. The poll advances `np_sharp` only while this is true (so the sharpen fades in exactly as
+    /// the high-res tier lands, not before).
+    np_sharp_ready: std::cell::Cell<bool>,
     /// UI language preference ("system"/"en"/"de"/…); drives the global
     /// `rust_i18n` locale via [`apply_locale`]. Changed by Settings → Language.
     locale_pref: String,
@@ -1583,6 +1592,8 @@ impl State {
             np_cover_fade: 1.0,
             np_cover_ready: std::cell::Cell::new(false),
             np_cover_wait: 0.0,
+            np_sharp: 1.0,
+            np_sharp_ready: std::cell::Cell::new(false),
             locale_pref,
             open_dropdown: None,
             dragging_slider: None,

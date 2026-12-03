@@ -191,6 +191,7 @@ fn seed_from_id(id: u32) -> u64 {
 pub(crate) fn image_el(
     frame: crate::media::MediaFrame,
     floor: Option<Image>,
+    fade_in: bool,
     size: f32,
     corner: f32,
     p: &Palette,
@@ -209,12 +210,14 @@ pub(crate) fn image_el(
             .absolute(0.0, 0.0)
     };
     let full = frame.full.as_ref().filter(|i| i.error().is_none());
-    // The instant blur-up FLOOR: prefer the caller's stand-in (a generated cover's tiny gradient),
-    // else the store's ThumbHash placeholder. Opaque and ALWAYS present whenever we can show the
-    // cover at all, so nothing ever dissolves through the bare backdrop.
-    let floor = floor
+    // The instant blur-up FLOOR: prefer the store's ThumbHash placeholder (an accurate low-res blur
+    // of the real art), else the caller's stand-in (a generated cover's tiny gradient, the
+    // never-muted fallback a cold cover shows instead of the bare backdrop). Opaque and present
+    // whenever we can show the cover at all, so nothing ever dissolves through the backdrop.
+    let floor = frame
+        .placeholder
         .filter(|i| i.error().is_none())
-        .or_else(|| frame.placeholder.filter(|i| i.error().is_none()));
+        .or_else(|| floor.filter(|i| i.error().is_none()));
     // Truly cold: no decoded tier AND no floor (an arted cover on its genuine first load). The
     // neutral skeleton, never the page backdrop; the first tier fades in over it once it lands.
     if full.is_none() && floor.is_none() {
@@ -234,11 +237,22 @@ pub(crate) fn image_el(
         stack = stack.child(layer(floor, "cover-floor"));
     }
     // SHARP: the best decoded tier, STABLE-keyed so a tier upgrade (128 -> 512) swaps pixels in
-    // PLACE (no remount, no exit-fade, no gap). It mounts ONCE, when the first tier lands, with an
-    // opacity enter-transition, so the sharp dissolves in over the floor the first time (the
-    // signature blur-up); later upgrades sharpen in place, and it never unmounts -> never dips dark.
+    // PLACE (no remount, no exit-fade, no gap). `fade_in` gives it an ENTER-ONLY opacity transition
+    // (it dissolves in over the floor the first time it mounts, and NEVER fades OUT to the backdrop
+    // on an eviction/flicker). The hero passes `fade_in = false`: its own poll-driven track
+    // crossfade owns the motion, and a rune enter fade here would duel it and expose the backdrop
+    // between the two, so its sharp mounts instant.
     if let Some(full) = full {
-        stack = stack.child(layer(full, "cover-sharp").transition(Transition::opacity()));
+        let sharp = layer(full, "cover-sharp");
+        let sharp = if fade_in {
+            sharp.transition(Transition::asymmetric(
+                Transition::opacity(),
+                Transition::none(),
+            ))
+        } else {
+            sharp.transition(Transition::none())
+        };
+        stack = stack.child(sharp);
     }
     stack
 }
@@ -266,7 +280,7 @@ pub fn artist_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame, None, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover TILE at `size` pt: the track's decoded art if ready, else its generated
@@ -314,7 +328,92 @@ fn track_cover(
     let req = cover_request(s, id);
     let floor = generated_floor_for(s, &req);
     let frame = s.media.image(req, want);
-    image_el(frame, floor, size, corner, p, fit)
+    // `fade_in = true`: a grid/row cover has no outer crossfade of its own, so the shared renderer's
+    // enter fade is its blur-up. The Now Playing hero uses `cover_no_fade` instead.
+    image_el(frame, floor, true, size, corner, p, fit)
+}
+
+/// A cover (`Fill`) with the shared renderer's own enter fade DISABLED (`fade_in = false`), for a
+/// context that owns the cover's motion itself: the Now Playing hero, whose track change is animated
+/// by the page's poll-driven crossfade ([`crate::tick_np_crossfade`]). A second rune fade inside the
+/// cover would duel that crossfade and flash the backdrop between the two. Tier upgrades still
+/// sharpen in place over the floor.
+pub fn cover_no_fade(
+    s: &State,
+    id: Option<u32>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    let Some(id) = id else {
+        return cover_placeholder(size, corner, p);
+    };
+    let want = DisplaySize { px: size, scale };
+    let req = cover_request(s, id);
+    // The gradient floor is ONLY for a genuinely art-less cover (a `Generated` request); an arted
+    // cover must NEVER flash its (wrong, random) gradient while its real art loads. An arted cover's
+    // never-background floor is its ThumbHash blur (image_el falls back to it); until that exists,
+    // the page's crossfade holds the OLD cover, so the hero still never shows the bare backdrop.
+    let floor = generated_floor_for(s, &req);
+    let frame = s.media.image(req, want);
+    image_el(frame, floor, false, size, corner, p, SurfaceFit::Fill)
+}
+
+/// The Now Playing hero cover as a poll-driven BLUR-UP. It draws the best SMALL cached tier (`soft`:
+/// a sidebar/queue thumb, or the ThumbHash, naturally blurry upscaled) as an opaque floor, and fades
+/// the requested HIGH tier (`sharp`) in over it by `sharp_fade` (0..=1, stepped by the page poll in
+/// [`crate::tick_np_crossfade`]). So the cover visibly resolves from low to high resolution instead
+/// of popping, and never shows the bare backdrop. It reports via `np_sharp_ready` whether the sharp
+/// tier is present, so the poll advances the fade exactly as it lands. An art-less cover uses the
+/// generated gradient as the soft floor (its `sharp` is the generated full).
+pub fn cover_hero_progressive(
+    s: &State,
+    id: Option<u32>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+    sharp_fade: f32,
+) -> El {
+    let Some(id) = id else {
+        s.np_sharp_ready.set(true);
+        return cover_placeholder(size, corner, p);
+    };
+    let want = DisplaySize { px: size, scale };
+    let req = cover_request(s, id);
+    let (sharp, soft) = s.media.image_pair(req.clone(), want);
+    let sharp = sharp.filter(|i| i.error().is_none());
+    // Soft floor: the low-res tier, else (art-less) the generated gradient. The sharp tier's presence
+    // is what the poll waits on, so report it before any early return.
+    let soft = soft
+        .filter(|i| i.error().is_none())
+        .or_else(|| generated_floor_for(s, &req));
+    s.np_sharp_ready.set(sharp.is_some());
+    if sharp.is_none() && soft.is_none() {
+        return cover_placeholder(size, corner, p);
+    }
+    let layer = move |img: &Image, key: &'static str| {
+        el().key(key)
+            .size(size, size)
+            .radius(corner)
+            .pixels_fit(img.pixels(), SurfaceFit::Fill) // arch-allow: shared hero media renderer
+            .absolute(0.0, 0.0)
+    };
+    let mut stack = el()
+        .key("cover")
+        .size(size, size)
+        .radius(corner)
+        .fill(p.muted);
+    if let Some(soft) = soft.as_ref() {
+        stack = stack.child(layer(soft, "cover-floor"));
+    }
+    if let Some(sharp) = sharp.as_ref() {
+        // The high-res tier over the soft floor, its opacity stepped by the poll: a blur-up, never a
+        // pop. No rune transition -- a decode landing is a wake, which rune lands instantly anyway.
+        stack = stack.child(layer(sharp, "cover-sharp").opacity(sharp_fade.clamp(0.0, 1.0)));
+    }
+    stack
 }
 
 /// The instant blur-up floor for a cover request: a tiny synchronous render of the generated
@@ -356,6 +455,7 @@ pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scal
     image_el(
         frame,
         s.media.generated_floor(seed),
+        true,
         size,
         corner,
         p,
@@ -378,7 +478,7 @@ pub fn cover_from_path(
     let frame = s
         .media
         .image_from_path(path, DisplaySize { px: size, scale });
-    image_el(frame, None, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
@@ -403,7 +503,7 @@ pub fn remote_album_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame, None, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a

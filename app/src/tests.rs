@@ -472,6 +472,53 @@ fn np_crossfade_holds_the_old_cover_until_the_new_one_has_a_tier() {
     );
 }
 
+/// Regression: two DIFFERENT albums (different `album_key`) by the SAME artist, both with a blank
+/// album tag (e.g. a live recording), collide on the generated-cover fallback seed (both resolve to
+/// the artist seed). The old `np_covers_match` compared only that seed, so it wrongly treated them
+/// as the same cover and PINNED the hero to the first album's art. The hero must still swap covers.
+#[test]
+fn different_albums_sharing_an_artless_seed_still_swap_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        TrackView {
+            id: 1,
+            artist: Some(std::sync::Arc::from("Black Country, New Road")),
+            album: None,
+            album_key: 10,
+            ..Default::default()
+        },
+        TrackView {
+            id: 2,
+            artist: Some(std::sync::Arc::from("Black Country, New Road")),
+            album: None,
+            album_key: 20,
+            ..Default::default()
+        },
+    ];
+    // Precondition: the two tracks really do collide on the generated seed (the bug's trigger).
+    assert_eq!(
+        generated_seed_for_track(&s, 1),
+        generated_seed_for_track(&s, 2),
+        "the two blank-album tracks must share the generated fallback seed"
+    );
+
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0); // settle on the first album
+    assert_eq!(s.np_cover_shown, Some(1));
+
+    // Switch to the OTHER album: the hero cover must advance (crossfade), not stay pinned to 1.
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(2),
+        "a different album (different album_key) must swap the hero cover"
+    );
+    assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
+}
+
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated
 /// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
 /// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.

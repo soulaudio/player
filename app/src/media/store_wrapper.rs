@@ -565,6 +565,35 @@ impl MediaCache {
         }
     }
 
+    /// A progressive pair for a blur-up renderer: `(sharp, soft)`. `sharp` is the REQUESTED (high)
+    /// tier, `None` until it decodes. `soft` is the best SMALLER cached tier (a sidebar/queue thumb,
+    /// naturally blurry upscaled), else the ThumbHash placeholder: the low-resolution stand-in shown
+    /// instantly and kept UNDER `sharp` as it fades in. Unlike [`image`] (which collapses both into
+    /// one `full`), this keeps them apart so the hero can fade the sharp tier in over the soft one.
+    /// Warm path and scheduling identical to [`image`].
+    pub(crate) fn image_pair(
+        &self,
+        req: MediaRequest,
+        want: DisplaySize,
+    ) -> (Option<Image>, Option<Image>) {
+        let key: MapKey = (req.clone(), cache_bucket(want));
+        if let Some(img) = self.tex.borrow_mut().get(&key) {
+            let soft = self
+                .lower_tier(&req, key.1)
+                .or_else(|| self.placeholder_of(&key));
+            return (Some(img), soft);
+        }
+        let soft = self
+            .lower_tier(&req, key.1)
+            .or_else(|| self.placeholder_of(&key));
+        let Some(store) = self.store.as_ref() else {
+            return (None, soft);
+        };
+        let frame = store.get(req, want);
+        let resolved = self.absorb(&key, frame);
+        (resolved.full, soft.or(resolved.placeholder))
+    }
+
     /// Whether ANY tier of `req` is a resident texture (no scheduling, no LRU touch): the hero's
     /// track-crossfade readiness, so the outgoing cover only fades out once the incoming one has
     /// something to show (never a fade through the dark backdrop).

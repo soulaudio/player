@@ -9,7 +9,7 @@
 //! sweeps) were retired alongside `media::decode`/`media::disk` once production moved onto
 //! core's `soul-audio-media::MediaStore`. What remains compares today's cover path: the
 //! rune-native `ImageCache::load_mime` baseline (`bench_cover_decode`) against the
-//! `media_v2` wrapper's `image_from_path` (`bench_cover_decode_media`), cold and warm.
+//! `media` wrapper's `image_from_path` (`bench_cover_decode_media`), cold and warm.
 #![cfg(test)]
 
 use std::time::Instant;
@@ -46,7 +46,7 @@ pub(crate) fn time_ms(label: &str, iters: u32, mut f: impl FnMut()) -> f64 {
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_cover_decode() {
     // BASELINE of today's cover path: rune ImageCache::load_mime (PNG/JPEG only), full-res,
-    // no downscale; see `bench_cover_decode_media` below for the media_v2 wrapper comparison.
+    // no downscale; see `bench_cover_decode_media` below for the media wrapper comparison.
     let waker: rune::Waker = std::sync::Arc::new(|| {});
     let cache = rune::ImageCache::new(waker);
     let jpeg = fixture_jpeg(1024);
@@ -66,17 +66,17 @@ fn bench_cover_decode_media() {
     // measures. Disk caching is off under `cfg(test)`, so "cold" is a pure decode; "warm" is
     // a pure memory hit. `image_from_path` has no pool round-trip, so there is no `settle` to
     // pump here; the "cold" ms is the decode plus a `forget_path` eviction per iter.
-    use crate::media::{CoreDisplaySize, MediaCacheV2};
+    use crate::media::{DisplaySize, MediaCache};
     let dir = std::env::temp_dir().join(format!("soul-media-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("cover.jpg");
     std::fs::write(&path, fixture_jpeg(1024)).unwrap();
-    let want = CoreDisplaySize {
+    let want = DisplaySize {
         px: 160.0,
         scale: 2.0,
     };
 
-    let mut media = MediaCacheV2::new();
+    let mut media = MediaCache::new();
     media.wire(std::sync::Arc::new(|| {}));
     // Cold: `forget_path` drops the prior decode so each iter re-reads + re-decodes the 1024px
     // JPEG down to the 320px tile.

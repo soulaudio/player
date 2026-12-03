@@ -560,7 +560,7 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32) -> El {
     // each furthest-future -> soonest, so the whole rail is one virtualized window.
     let model: Rc<[Row]> = Rc::from(build_model(s));
     let count = model.len();
-    let media_gen = s.media_v2.art_generation();
+    let media_gen = s.media.art_generation();
     let theme = theme_token(p);
     let pal = *p;
 

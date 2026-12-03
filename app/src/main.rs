@@ -245,10 +245,10 @@ pub(crate) fn prefetch_viewer(s: &State) {
             // Warm the wrapper's cache for the shown page and its neighbours (core's
             // `MediaStore` owns the host and wakes the view via `on_ready` when each
             // full-size decode lands), so Previous/Next land on a decoded image.
-            let _ = s.media_v2.scan_image(
+            let _ = s.media.scan_image(
                 item,
                 v.album,
-                media::CoreDisplaySize {
+                media::DisplaySize {
                     px: 2048.0,
                     scale: 2.0,
                 },
@@ -1212,12 +1212,12 @@ struct State {
     /// Last track id a now-playing toast was considered for, independent of the
     /// media session (`media_last_id`) so the toast fires on every platform.
     notify_last_id: Option<u32>,
-    /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCacheV2`): covers,
+    /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCache`): covers,
     /// artists, generated, custom images AND the album-scans gallery resolve through it.
     /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
     /// each frame (`view`) so a decode that lands while the app is idle still appears. A later
     /// step renames this field to `media` and drops the `V2` suffixes crate-wide.
-    media_v2: media::MediaCacheV2,
+    media: media::MediaCache,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
     /// Task 5; the grid's cell `on_press` already routes here (writes it), but nothing
@@ -1518,7 +1518,7 @@ impl State {
             tray_last_playing: false,
             focused: true,
             notify_last_id: None,
-            media_v2: media::MediaCacheV2::new(),
+            media: media::MediaCache::new(),
             scans_viewer: None,
             cover_viewer: None,
             // A sane desktop default until the first layout measures the real pane.
@@ -2831,7 +2831,7 @@ fn incomplete_sources(s: &State) -> Vec<String> {
 static LEGACY_TITLE_COVER_MIGRATION: std::sync::Once = std::sync::Once::new();
 
 /// Run the ONE-TIME `media::legacy_migrate::migrate_legacy_title_covers` pass (Task 12)
-/// against the albums now in the library: core's `CustomStore` (reached through `media_v2`)
+/// against the albums now in the library: core's `CustomStore` (reached through `media`)
 /// recognizes only the `albumuid-`/`albumid-` stems, never the retired
 /// `album-<slug(title)>` title stem a pre-identity app wrote, so this re-links any such file
 /// in place, once per process. A cheap no-op while the library is empty.
@@ -2855,7 +2855,7 @@ pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
         // Re-seed the presence set: `rebind_library` (called by `reapply_sort` just before this
         // function, from `apply_watch`) already scanned `custom_dir` once; the migration above
         // may have just renamed a file in place, so re-scan now to pick it up as present.
-        s.media_v2.reload_custom_presence_pub();
+        s.media.reload_custom_presence_pub();
     }
 }
 
@@ -4049,7 +4049,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // pumping each frame guarantees a decoded cover appears even for a request issued before
     // the first `rebind_library`/`set_app_handle` wired the store up (`pump` is interior-
     // mutable, so `&State` suffices, and it is a no-op empty drain when nothing landed).
-    s.media_v2.pump();
+    s.media.pump();
     // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
     // playlist resolution, or scan model lands in its memo cache here on the UI thread,
     // so the next view read is a cache hit. Cheap (one mutex peek) when nothing landed.
@@ -4970,7 +4970,7 @@ fn start_taskbar_icon_theming(
 /// `None`) until the first `rebind_library` call (`reapply_sort`, below) builds it over the
 /// live library.
 fn setup_art(s: &mut State, waker: Waker) {
-    s.media_v2.wire(waker);
+    s.media.wire(waker);
     // Spin up the off-thread browse-model builder too (F-P1), so a cold first visit to
     // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy
     // O(library) build in, instead of stalling the UI thread on it.
@@ -5669,7 +5669,7 @@ fn main() -> anyhow::Result<()> {
             // Give the new wrapper the handle too (Task 8), so its `on_ready` can schedule a
             // pump + redraw the moment a decode lands, even before the next frame's manual
             // pump (`view`) would have drained it anyway.
-            s.media_v2.set_app_handle(h);
+            s.media.set_app_handle(h);
             // The event loop runs now: install the menus with the current language
             // and state; that also gives AppKit's app-menu items their labels.
             #[cfg(target_os = "macos")]

@@ -392,10 +392,8 @@ impl ArtworkTarget {
     /// old/new paths this control does.
     pub(crate) fn cover_path(&self, s: &State) -> Option<PathBuf> {
         match self {
-            ArtworkTarget::Album(id) => s.media_v2.custom_path(&entity_of_album(id)),
-            ArtworkTarget::Artist(name) => {
-                s.media_v2.custom_path(&MediaEntity::Artist(name.clone()))
-            }
+            ArtworkTarget::Album(id) => s.media.custom_path(&entity_of_album(id)),
+            ArtworkTarget::Artist(name) => s.media.custom_path(&MediaEntity::Artist(name.clone())),
             ArtworkTarget::Playlist(id) => s.playlists.custom_cover_path(*id),
         }
     }
@@ -405,10 +403,10 @@ impl ArtworkTarget {
     /// (`views::artwork_crop`) can store the CROPPED temp PNG the same way.
     pub(crate) fn set_cover(&self, s: &mut State, src: &Path) -> bool {
         match self {
-            ArtworkTarget::Album(id) => s.media_v2.set_custom(entity_of_album(id), src),
-            ArtworkTarget::Artist(name) => s
-                .media_v2
-                .set_custom(MediaEntity::Artist(name.clone()), src),
+            ArtworkTarget::Album(id) => s.media.set_custom(entity_of_album(id), src),
+            ArtworkTarget::Artist(name) => {
+                s.media.set_custom(MediaEntity::Artist(name.clone()), src)
+            }
             ArtworkTarget::Playlist(id) => s.playlists.set_custom_cover(*id, src),
         }
     }
@@ -416,9 +414,9 @@ impl ArtworkTarget {
     /// Clear this target's custom cover.
     pub(crate) fn clear_cover(&self, s: &mut State) {
         match self {
-            ArtworkTarget::Album(id) => s.media_v2.clear_custom(entity_of_album(id)),
+            ArtworkTarget::Album(id) => s.media.clear_custom(entity_of_album(id)),
             ArtworkTarget::Artist(name) => {
-                s.media_v2.clear_custom(MediaEntity::Artist(name.clone()));
+                s.media.clear_custom(MediaEntity::Artist(name.clone()));
             }
             ArtworkTarget::Playlist(id) => s.playlists.clear_custom_cover(*id),
         }

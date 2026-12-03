@@ -3,7 +3,7 @@
 //! [`AlbumIdentity`] names the album a custom cover or the Task-12 legacy-cover
 //! migration applies to. The on-disk custom-cover store this module used to
 //! define (`CoverStore`) is retired: core's `CustomStore`, reached through the
-//! `media_v2` wrapper ([`crate::media::store_wrapper`]), now serves every
+//! `media` wrapper ([`crate::media::store_wrapper`]), now serves every
 //! custom artist/album cover. `AlbumIdentity` itself is not a duplicate of
 //! anything core owns - it is the app's own mapping from a grouped album to the
 //! durable key ([`views::detail_page::entity_of_album`] maps it onward to

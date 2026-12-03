@@ -1209,7 +1209,7 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
     albums
         .iter()
         .filter(|a| {
-            s.media_v2
+            s.media
                 .has_custom(&views::detail_page::entity_of_album(&a.identity))
         })
         .filter_map(|a| {
@@ -1269,9 +1269,9 @@ pub(crate) fn carry_album_covers(
         let old_entity = views::detail_page::entity_of_album(&old);
         let new_entity = views::detail_page::entity_of_album(&new);
         let carried = if moved {
-            s.media_v2.rekey_custom(old_entity, new_entity)
+            s.media.rekey_custom(old_entity, new_entity)
         } else {
-            s.media_v2.copy_custom(old_entity, new_entity)
+            s.media.copy_custom(old_entity, new_entity)
         };
         tracing::debug!(
             carried,
@@ -1349,7 +1349,7 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 /// one, so an ordinary rescan stays cheap. Precondition: `s.library` is in default
 /// order on entry (as every one of those refreshes leaves it).
 ///
-/// Also the ONE place `media_v2.rebind_library` is called (Task 8): every path that
+/// Also the ONE place `media.rebind_library` is called (Task 8): every path that
 /// swaps `host`'s underlying `Arc<Library>` lands here EXACTLY once before returning to
 /// the view (`apply_watch`'s callers above; the 8 remote connect/disconnect/toggle/
 /// reconnect paths in `main.rs`, none of which broadcast a `WatchUpdate`; a ghost relink
@@ -1369,7 +1369,7 @@ pub(crate) fn reapply_sort(s: &mut State) {
     if let Some(key) = s.loudness_sort {
         sort_by_loudness(&mut s.library, key);
     }
-    s.media_v2.rebind_library(&s.host);
+    s.media.rebind_library(&s.host);
 }
 
 /// Set the output volume (0..1): clamp, update `State::volume` optimistically so

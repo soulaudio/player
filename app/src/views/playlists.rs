@@ -10,7 +10,7 @@ use std::rc::Rc;
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text, text_input};
 
 use crate::State;
-use crate::media::CoreDisplaySize as DisplaySize;
+use crate::media::DisplaySize;
 use crate::playlists::cover::choose_playlist_cover;
 use crate::playlists::{PlaylistCover, PlaylistSummary};
 use crate::theme::Palette;
@@ -58,7 +58,7 @@ fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32)
     let want = DisplaySize { px: card_w, scale };
     choose_playlist_cover(custom, &resolved, |id| {
         let seed = crate::views::player::generated_seed_for_track(s, id);
-        s.media_v2.art_confirmed(id, seed, want)
+        s.media.art_confirmed(id, seed, want)
     })
 }
 
@@ -511,7 +511,7 @@ mod tests {
         let _locale = crate::config::use_test_locale("en");
         let _g = crate::config::use_test_config_dir();
         let mut s = State::new(PlayerHandle::offline());
-        s.media_v2.wire(std::sync::Arc::new(|| {}));
+        s.media.wire(std::sync::Arc::new(|| {}));
         let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
@@ -524,11 +524,10 @@ mod tests {
         ];
         // Confirmed art-less for every candidate (what the worker records for an art-less track).
         for &(id, _) in &resolved {
-            s.media_v2.record_art_for_test(id, false);
+            s.media.record_art_for_test(id, false);
         }
-        let which = choose_playlist_cover(None, &resolved, |id| {
-            s.media_v2.art_confirmed(id, None, want)
-        });
+        let which =
+            choose_playlist_cover(None, &resolved, |id| s.media.art_confirmed(id, None, want));
         assert!(
             matches!(which, PlaylistCover::Placeholder),
             "no candidate carries art, so the playlist must stay the placeholder tile"
@@ -543,7 +542,7 @@ mod tests {
         let _locale = crate::config::use_test_locale("en");
         let _g = crate::config::use_test_config_dir();
         let mut s = State::new(PlayerHandle::offline());
-        s.media_v2.wire(std::sync::Arc::new(|| {}));
+        s.media.wire(std::sync::Arc::new(|| {}));
         let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
@@ -556,19 +555,17 @@ mod tests {
             (13, "d".into()),
         ];
         for &(id, _) in &four {
-            s.media_v2.record_art_for_test(id, true);
+            s.media.record_art_for_test(id, true);
         }
-        let mosaic =
-            choose_playlist_cover(None, &four, |id| s.media_v2.art_confirmed(id, None, want));
+        let mosaic = choose_playlist_cover(None, &four, |id| s.media.art_confirmed(id, None, want));
         assert!(
             matches!(mosaic, PlaylistCover::Mosaic(ref ids) if *ids == vec![10, 11, 12, 13]),
             "four arted distinct-album candidates classify as a 2x2 mosaic"
         );
         // A single arted candidate -> Single.
         let one: Vec<(u32, String)> = vec![(20, "z".into())];
-        s.media_v2.record_art_for_test(20, true);
-        let single =
-            choose_playlist_cover(None, &one, |id| s.media_v2.art_confirmed(id, None, want));
+        s.media.record_art_for_test(20, true);
+        let single = choose_playlist_cover(None, &one, |id| s.media.art_confirmed(id, None, want));
         assert!(
             matches!(single, PlaylistCover::Single(20)),
             "one arted candidate classifies as a single cover"

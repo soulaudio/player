@@ -137,7 +137,7 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             )),
             cover_id: a.cover_id,
             album: None, // an artist avatar is seeded, not a per-album server cover
-            cover_override: s.media_v2.custom_path(&MediaEntity::Artist(a.name.clone())),
+            cover_override: s.media.custom_path(&MediaEntity::Artist(a.name.clone())),
             circular: true,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
@@ -333,7 +333,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // generated/embedded art uses); the circular grid card still applies the
     // override. An acceptable minor deviation (the custom image is shown as-is).
     let art = match s
-        .media_v2
+        .media
         .custom_path(&MediaEntity::Artist(artist.name.clone()))
     {
         Some(path) => HeroArt::Image {
@@ -490,7 +490,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         // A remote album in the discography grid draws the server cover
                         // thumbnail, same as the main album grid.
                         album: alb.album_ref,
-                        cover_override: s.media_v2.custom_path(&entity_of_album(&alb.identity)),
+                        cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
                         circular: false,
                         play_ids: alb.ids.clone(),
                         remote_source: alb.remote_source.clone(),
@@ -565,14 +565,12 @@ fn album_row(s: &State, p: &Palette, i: usize, alb: &Album, scale: f32) -> El {
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .child(
-            match s.media_v2.custom_path(&entity_of_album(&alb.identity)) {
-                // A custom cover wins here too, so the discography list thumbnail
-                // matches the album's grid card and detail hero.
-                Some(path) => cover_from_path(s, &path, 48.0, radius::SM, p, scale),
-                None => cover(s, Some(alb.cover_id), 48.0, radius::SM, p, scale),
-            },
-        )
+        .child(match s.media.custom_path(&entity_of_album(&alb.identity)) {
+            // A custom cover wins here too, so the discography list thumbnail
+            // matches the album's grid card and detail hero.
+            Some(path) => cover_from_path(s, &path, 48.0, radius::SM, p, scale),
+            None => cover(s, Some(alb.cover_id), 48.0, radius::SM, p, scale),
+        })
         .child(
             col()
                 .gap(space::XXS)
@@ -879,7 +877,7 @@ mod tests {
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
         s.library = vec![tv_album(1, "Bjork", "Debut")];
         s.route = crate::Route::Artists;
-        s.media_v2
+        s.media
             .clear_custom(crate::media::MediaEntity::Artist("Bjork".to_string()));
 
         let env = Env {
@@ -895,11 +893,11 @@ mod tests {
 
         // Upload a custom cover: the silhouette + scrim drop so the photo shows.
         // `s` carries no real scanned library here (`s.library` is set directly, a
-        // lightweight synthetic fixture), so `media_v2`'s core `MediaStore` never
+        // lightweight synthetic fixture), so `media`'s core `MediaStore` never
         // binds (`rebind_library` needs `host.core_library()`, which stays `None`
         // without a real scan) and `set_custom` has no store to delegate the write
         // to. Write the cover straight into the SAME (test-isolated, since the
-        // `store_wrapper` dir fix) custom-art dir `media_v2` itself resolves, under
+        // `store_wrapper` dir fix) custom-art dir `media` itself resolves, under
         // its exact stem, then seed the in-memory presence set the same way a real
         // `reload_custom_presence` scan would.
         let png = write_tiny_png();
@@ -909,7 +907,7 @@ mod tests {
         std::fs::create_dir_all(&covers_dir).unwrap();
         std::fs::copy(&png, covers_dir.join(format!("{stem}.png"))).unwrap();
         rt.update(move |st: &mut State, _tx: &mut rune::Tx| {
-            st.media_v2.note_present_for_test(stem);
+            st.media.note_present_for_test(stem);
         });
         rt.frame(0.0);
         assert!(

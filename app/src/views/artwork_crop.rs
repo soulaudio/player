@@ -21,7 +21,7 @@ use rune::{
 };
 
 use crate::State;
-use crate::media::CoreDisplaySize;
+use crate::media::DisplaySize;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
@@ -116,7 +116,7 @@ fn delete_cover(s: &mut State, target: &ArtworkTarget) {
     let old = target.cover_path(s);
     target.clear_cover(s);
     if let Some(old) = old {
-        s.media_v2.forget_path(&old);
+        s.media.forget_path(&old);
     }
     crate::close_artwork_edit(s);
 }
@@ -171,14 +171,14 @@ fn image_layer(s: &State, crop: &ArtworkCrop, key: &str, left: f32, top: f32, p:
     // Request the FULL tier so the crop preview stays sharp as the user zooms in: a device
     // width past the Thumb ceiling forces `tier_for` to Full, which decodes the source at (up
     // to) its native resolution and is not disk-cached, matching the old full-res preview.
-    let want = CoreDisplaySize {
+    let want = DisplaySize {
         px: crop.src_w.max(crop.src_h).max(513) as f32,
         scale: 1.0,
     };
     // The crop preview decodes the raw custom-cover FILE (a path, no catalog entity), so it goes
     // through the wrapper's purpose-built `image_from_path` (Full tier via core `decode_local_image`,
     // path-keyed, uncached on disk), not the entity-keyed `MediaStore` path.
-    let frame = s.media_v2.image_from_path(&crop.source, want);
+    let frame = s.media.image_from_path(&crop.source, want);
     match frame.full {
         Some(image) if image.error().is_none() => base.pixels_fit(image.pixels(), SurfaceFit::Fill),
         _ => base.fill(p.muted),
@@ -468,10 +468,10 @@ fn confirm(s: &mut State) {
         let old = target.cover_path(s);
         if target.set_cover(s, &tmp) {
             if let Some(old) = old {
-                s.media_v2.forget_path(&old);
+                s.media.forget_path(&old);
             }
             if let Some(new) = target.cover_path(s) {
-                s.media_v2.forget_path(&new);
+                s.media.forget_path(&new);
             }
         }
     }

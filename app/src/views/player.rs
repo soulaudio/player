@@ -12,7 +12,7 @@ use rune::{Align, Cursor, Cx, El, Icon, Image, SurfaceFit, WheelEvent, col, el, 
 use soul_player_host::media::{album_seed, artist_seed};
 use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
 
-use crate::media::{CoreDisplaySize as DisplaySize, MediaRequest};
+use crate::media::{DisplaySize, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
@@ -155,13 +155,13 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
         .or_else(|| t.artist.as_deref().and_then(artist_seed))
 }
 
-/// The best tier of a resolved [`MediaFrameV2`](crate::media::MediaFrameV2) available RIGHT
+/// The best tier of a resolved [`MediaFrame`](crate::media::MediaFrame) available RIGHT
 /// NOW: the decoded cover if ready, else its instant ThumbHash placeholder (a ~32px blur-up,
 /// present on a disk hit / revisit), else the neutral skeleton tile. The view never blocks on a
 /// decode, so a browse grid paints its structure + skeleton tiles immediately and fills in as
 /// covers resolve off the store (F4).
 pub(crate) fn image_el(
-    frame: crate::media::MediaFrameV2,
+    frame: crate::media::MediaFrame,
     size: f32,
     corner: f32,
     p: &Palette,
@@ -204,7 +204,7 @@ pub fn artist_cover(
     // generated cover seeded by the ARTIST (not the album, so an art-less artist keeps one look
     // everywhere), all inside the store's off-thread decode. The view gets the best tier
     // instantly and fills in later.
-    let frame = s.media_v2.image(
+    let frame = s.media.image(
         MediaRequest::ArtistAvatar {
             cover_id,
             seed: artist_seed(artist),
@@ -264,11 +264,11 @@ fn track_cover(
     // the first frame, which still requests `TrackCover`; once `pump` lands that decode and
     // records `false`, later frames request `Generated` directly, matching the old progressive
     // behavior (skeleton while an arted track decodes, seeded cover once confirmed art-less).
-    let req = match s.media_v2.art_present_cached(id) {
+    let req = match s.media.art_present_cached(id) {
         Some(false) => MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0)),
         _ => MediaRequest::TrackCover(id),
     };
-    let frame = s.media_v2.image(req, want);
+    let frame = s.media.image(req, want);
     image_el(frame, size, corner, p, fit)
 }
 
@@ -277,7 +277,7 @@ fn track_cover(
 /// UI thread through the same pipeline as every other tile. Shared by the playlist grid + detail
 /// for an empty playlist, mirroring how an art-less album shows its generated cover.
 pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scale: f32) -> El {
-    let frame = s.media_v2.image(
+    let frame = s.media.image(
         MediaRequest::Generated(seed),
         DisplaySize { px: size, scale },
     );
@@ -297,7 +297,7 @@ pub fn cover_from_path(
     scale: f32,
 ) -> El {
     let frame = s
-        .media_v2
+        .media
         .image_from_path(path, DisplaySize { px: size, scale });
     image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
@@ -317,7 +317,7 @@ pub fn remote_album_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    let frame = s.media_v2.image(
+    let frame = s.media.image(
         MediaRequest::AlbumCover {
             source_uid: album.source_uid,
             album_uid: album.album_uid,
@@ -856,7 +856,7 @@ mod tests {
     use super::{generated_seed_for_track, group_remote_source, player_panel, wheel_volume_delta};
     use crate::State;
     use crate::config;
-    use crate::media::{CoreDisplaySize, MediaCacheV2, MediaRequest};
+    use crate::media::{DisplaySize, MediaCache, MediaRequest};
 
     /// A notched mouse wheel steps the researched 5% per notch, up on scroll-up
     /// (dy > 0) and down on scroll-down, regardless of the notch's magnitude.
@@ -1028,10 +1028,10 @@ mod tests {
             .expect("arted.flac view")
             .id;
 
-        let mut media = MediaCacheV2::new();
+        let mut media = MediaCache::new();
         media.wire(Arc::new(|| {}));
         media.rebind_library(&host);
-        let want = CoreDisplaySize {
+        let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
         };
@@ -1079,7 +1079,7 @@ mod tests {
     /// `ALGO_VERSION == 2` (the multi-blob look); so `media_session.rs`'s Now Playing art and
     /// `genres.rs`'s cover (both still calling the app's `generated_cover` directly) now render
     /// a DIFFERENT picture for the same art-less album/artist than this module's
-    /// `media_v2`-routed tiles do. Flagged for the reviewer; fixing it means bumping core's
+    /// `media`-routed tiles do. Flagged for the reviewer; fixing it means bumping core's
     /// `ALGO_VERSION` back in sync, out of this task's scope since `generated.rs` lives in the
     /// external `soul-audio-core` repo.
     #[test]
@@ -1102,8 +1102,8 @@ mod tests {
             .clone()
             .expect("meta.wav has an album tag");
 
-        s.media_v2.wire(Arc::new(|| {}));
-        s.media_v2.rebind_library(&s.host);
+        s.media.wire(Arc::new(|| {}));
+        s.media.rebind_library(&s.host);
         let seed = generated_seed_for_track(&s, a).expect("album seed");
         assert_eq!(Some(seed), album_seed(&album));
         assert_eq!(
@@ -1111,21 +1111,21 @@ mod tests {
             Some(seed),
             "same album, same cover"
         );
-        let want = CoreDisplaySize {
+        let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
         };
         let req = MediaRequest::Generated(seed);
-        let _ = s.media_v2.image(req.clone(), want);
-        s.media_v2.settle_until_warmed(
+        let _ = s.media.image(req.clone(), want);
+        s.media.settle_until_warmed(
             std::slice::from_ref(&req),
             std::time::Duration::from_secs(10),
         );
-        let image = s.media_v2.image(req.clone(), want).full.expect("generated");
+        let image = s.media.image(req.clone(), want).full.expect("generated");
         image.wait().expect("generated cover decodes");
         assert!(image.error().is_none());
         assert_eq!(
-            s.media_v2.image(req, want).full.unwrap().id(),
+            s.media.image(req, want).full.unwrap().id(),
             image.id(),
             "memoized: one decode per album"
         );

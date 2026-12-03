@@ -334,7 +334,7 @@ impl MediaCache {
     fn register_on_ready(&mut self) {
         if let (Some(store), Some(ah)) = (self.store.as_mut(), self.app_handle.clone()) {
             store.on_ready(Box::new(move || {
-                ah.update(|s: &mut State, _tx: &mut rune::Tx| s.media_v2.pump());
+                ah.update(|s: &mut State, _tx: &mut rune::Tx| s.media.pump());
             }));
         }
     }

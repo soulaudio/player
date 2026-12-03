@@ -723,7 +723,7 @@ fn bench_nav_first_paint() {
     }
 
     fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
-        s.media_v2.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
+        s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
         // NOTE: the warmer is left UNWIRED here, so the `*_ready` accessors build
         // synchronously: this keeps the cold-first-paint a faithful RAW baseline (the
         // one-time O(library) build) and the re-nav the warm steady state. The
@@ -763,7 +763,7 @@ fn bench_nav_first_paint() {
             let cold = t.elapsed();
             // content-ready: pump the visible covers (async decode on the pool) + one frame.
             let t = Instant::now();
-            rt.update(|s: &mut State, _tx: &mut Tx| s.media_v2.settle());
+            rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
             rt.frame(2.0);
             let content_ready = t.elapsed();
             // RE-NAV: leave to Home, then return, repeated; the grouping is now warm, so this
@@ -839,7 +839,7 @@ fn bench_nav_first_paint() {
             ("Home", Route::Home),
         ] {
             let mut s = make();
-            s.media_v2.wire(Arc::new(|| {}));
+            s.media.wire(Arc::new(|| {}));
             s.warmer.wire(); // the off-thread browse-model builder (F-P1)
             let pid = seed_playlist(&mut s, 24);
             // Targets for the detail routes WITHOUT warming the grid grouping: a manual
@@ -870,12 +870,12 @@ fn bench_nav_first_paint() {
             // real album frame kicks) and the covers settle, then measure the warm frame.
             rt.update(|s: &mut State, _tx: &mut Tx| {
                 s.settle_warm();
-                s.media_v2.settle();
+                s.media.settle();
             });
             rt.frame(1.5);
             rt.update(|s: &mut State, _tx: &mut Tx| {
                 s.settle_warm();
-                s.media_v2.settle();
+                s.media.settle();
             });
             // The warm steady-state paint, BEST of three (like the re-nav gate), so a
             // one-off scheduler hiccup does not flake the budget while a real regression
@@ -1047,7 +1047,7 @@ fn bench_queue_op_latency() {
     }
 
     fn run(label: &str, mut s: State) {
-        s.media_v2.wire(Arc::new(|| {}));
+        s.media.wire(Arc::new(|| {}));
         s.sidebar_collapsed = false;
         s.route = Route::Home; // isolate the rail (audit §1b)
         let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
@@ -1065,7 +1065,7 @@ fn bench_queue_op_latency() {
         rt.frame(0.0);
         rt.frame(0.016);
         // Warm covers so a steady tick has no decode landing (the memo holds).
-        rt.update(|s: &mut State, _tx: &mut Tx| s.media_v2.settle());
+        rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
         rt.frame(0.02);
         rt.frame(0.03);
 
@@ -2790,7 +2790,7 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     rt.frame(0.0);
     assert!(
         rt.state
-            .media_v2
+            .media
             .custom_path(&views::detail_page::entity_of_album(&album_id))
             .is_none(),
         "no custom cover yet"
@@ -2823,7 +2823,7 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     );
     assert!(
         rt.state
-            .media_v2
+            .media
             .custom_path(&views::detail_page::entity_of_album(&album_id))
             .is_none(),
         "picking alone stores no cover (the crop confirm does)"
@@ -2920,7 +2920,7 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
     );
     assert!(
         rt.state
-            .media_v2
+            .media
             .custom_path(&views::detail_page::entity_of_album(&album_id))
             .is_none(),
         "no cover is stored until the crop is confirmed"
@@ -2937,7 +2937,7 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
     click_key(&mut rt, "artwork-crop-confirm");
     let stored = rt
         .state
-        .media_v2
+        .media
         .custom_path(&views::detail_page::entity_of_album(&album_id))
         .expect("Set as cover stored a cropped cover");
     assert!(
@@ -2969,7 +2969,7 @@ fn edit_artwork_crop_cancel_sets_no_cover() {
     );
     assert!(
         rt.state
-            .media_v2
+            .media
             .custom_path(&views::detail_page::entity_of_album(&album_id))
             .is_none(),
         "cancelling stored no cover"
@@ -2986,7 +2986,7 @@ fn hovering_an_album_hero_reveals_edit_artwork_and_opens_the_manage_dialogue() {
     let mut s = populated_state();
     let album = first_album_name(&s);
     let album_id = album_identity_named(&s, &album);
-    s.media_v2
+    s.media
         .clear_custom(views::detail_page::entity_of_album(&album_id));
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album));
@@ -3051,7 +3051,7 @@ fn hovering_an_artist_hero_reveals_the_edit_artwork_overlay() {
         .expect("the testdata library has a named artist");
     // A plain avatar (no custom cover) so the hero is the circular
     // `artist-cover`, and sibling tests can't leave a cover behind.
-    s.media_v2
+    s.media
         .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist);
@@ -3107,7 +3107,7 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
         .filter_map(|t| t.artist.as_deref().map(str::to_string))
         .find(|a| !a.is_empty())
         .expect("the testdata library has a named artist");
-    s.media_v2
+    s.media
         .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist.clone());
@@ -3183,7 +3183,7 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
     );
     let stored = rt
         .state
-        .media_v2
+        .media
         .custom_path(&media::MediaEntity::Artist(artist))
         .expect("the artist now has a stored custom cover");
     assert!(stored.exists(), "the stored cover file exists on disk");
@@ -3213,14 +3213,14 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
     let album_id = album_identity_named(&s, &album_name);
     // Pre-set a custom cover so the manage dialogue offers Delete.
     assert!(
-        s.media_v2.set_custom(
+        s.media.set_custom(
             views::detail_page::entity_of_album(&album_id),
             &write_temp_real_png()
         ),
         "the test PNG is a valid cover"
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&album_id))
             .is_some()
     );
@@ -3257,7 +3257,7 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
     );
     assert!(
         rt.state
-            .media_v2
+            .media
             .custom_path(&views::detail_page::entity_of_album(&album_id))
             .is_none(),
         "Delete cleared the custom cover"
@@ -3393,7 +3393,7 @@ fn organize_an_album_with_a_cover(
     let up = s.host.add_folder(&src).expect("scan the source");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Carried");
-    assert!(s.media_v2.set_custom(
+    assert!(s.media.set_custom(
         views::detail_page::entity_of_album(&old),
         &write_temp_real_png()
     ));
@@ -3423,13 +3423,13 @@ fn assert_moved_cover(s: &State, old: &covers::AlbumIdentity, template: &str) {
         "{template}: its album root changed"
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&carried[0].identity))
             .is_some(),
         "{template}: the moved album keeps its cover"
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(old))
             .is_none(),
         "{template}: moved, not copied"
@@ -3446,7 +3446,7 @@ fn an_organize_copy_gives_the_copy_the_custom_album_cover_too() {
     assert!(carried.iter().any(|a| a.identity == old));
     assert!(
         carried.iter().all(|a| s
-            .media_v2
+            .media
             .custom_path(&views::detail_page::entity_of_album(&a.identity))
             .is_some()),
         "both show the cover"
@@ -3506,7 +3506,7 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         matches!(before, covers::AlbumIdentity::Uid { .. }),
         "the album is keyed by its uid"
     );
-    assert!(s.media_v2.set_custom(
+    assert!(s.media.set_custom(
         views::detail_page::entity_of_album(&before),
         &write_temp_real_png()
     ));
@@ -3523,7 +3523,7 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         "an in-root move keeps the album uid (so the cover carry is a no-op)"
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&after))
             .is_some(),
         "the cover follows the in-root move, under the same identity"
@@ -3546,7 +3546,7 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         .expect("scan A and B");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Xover");
-    assert!(s.media_v2.set_custom(
+    assert!(s.media.set_custom(
         views::detail_page::entity_of_album(&old),
         &write_temp_real_png()
     ));
@@ -3560,13 +3560,13 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
     let new = album_identity_named(&s, "Xover");
     assert_ne!(new, old, "a cross-root move gives the album a new uid");
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&new))
             .is_some(),
         "the cover is re-keyed to the destination identity"
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&old))
             .is_none(),
         "re-keyed off the source identity, not duplicated"
@@ -3618,7 +3618,7 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     views::add_to_playlist::add_track_to_playlist(&mut s, mover_id, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s, stayer_id, pl);
     let mover_album = album_identity_named(&s, "Mover");
-    assert!(s.media_v2.set_custom(
+    assert!(s.media.set_custom(
         views::detail_page::entity_of_album(&mover_album),
         &write_temp_real_png()
     ));
@@ -3649,13 +3649,13 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     };
     assert_ne!(b_source_uid, mover_ref.source_uid, "it moved to root B");
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&new_album))
             .is_some(),
         "the cover re-keyed to the destination album"
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&mover_album))
             .is_none(),
         "the source album identity no longer holds the cover"
@@ -3828,12 +3828,12 @@ fn same_title_editions_keep_separate_custom_covers() {
     let target = views::detail_page::ArtworkTarget::Album(eds[0].clone());
     assert!(target.set_cover(&mut s, &write_temp_real_png()));
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&eds[0]))
             .is_some()
     );
     assert!(
-        s.media_v2
+        s.media
             .custom_path(&views::detail_page::entity_of_album(&eds[1]))
             .is_none(),
         "the other edition keeps its own art"
@@ -4504,7 +4504,7 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
     let album = album_identity_named(&s, "Moved");
     assert!(
-        s.media_v2.set_custom(
+        s.media.set_custom(
             views::detail_page::entity_of_album(&album),
             &write_temp_real_png()
         ),
@@ -4541,7 +4541,7 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     // The album cover follows (an in-root move keeps the album uid).
     let album_now = album_identity_named(&s, "Moved");
     assert!(
-        s.media_v2
+        s.media
             .has_custom(&views::detail_page::entity_of_album(&album_now)),
         "the custom album cover follows the in-root move"
     );
@@ -14064,7 +14064,7 @@ fn album_detail_scans_section_goes_pending_then_ready_off_thread() {
         .iter()
         .find_map(|t| t.album_ref)
         .expect("the staged album has a durable ref");
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media.wire(std::sync::Arc::new(|| {}));
     s.warmer.wire();
     s.open_album = Some(AlbumRef {
         key: 0,
@@ -14205,18 +14205,18 @@ fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
     // Pre-warm the thumbs through the media pool: schedule each, `settle` until the pool lands
     // them, then re-request (a mem hit) and block on `Image::wait()` so the render sees real
     // textures (the media cache replaces scan_art's former inline decode).
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
-    s.media_v2.rebind_library(&s.host);
-    let want = media::CoreDisplaySize {
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media_v2.scan_image(it, album, want);
+        let _ = s.media.scan_image(it, album, want);
     }
-    s.media_v2.settle();
+    s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media_v2.scan_image(it, album, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(
                 img.error().is_none(),
@@ -14336,31 +14336,31 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
 
     // Pre-warm the full-size textures through the media pool (schedule, `settle`, then block on
     // `wait`), so the viewer renders a real image, not the decoding placeholder.
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
-    s.media_v2.rebind_library(&s.host);
-    let want = media::CoreDisplaySize {
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want = media::DisplaySize {
         px: 2048.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media_v2.scan_image(it, album, want);
+        let _ = s.media.scan_image(it, album, want);
     }
-    s.media_v2.settle();
+    s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media_v2.scan_image(it, album, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
         }
     }
 
-    // `views::scans::overlay` actually renders through `media_v2` (the wrapper), not the old
+    // `views::scans::overlay` actually renders through `media` (the wrapper), not the old
     // `s.media`: wire + rebind it the same way `scenes::scene_album_scans` does (a `--scene` runs
     // before `setup_art` wires/rebinds it too), then warm every scan's full-size texture through
     // `warm_scan_for_scene` so the viewer's `scan_image` call resolves to a decoded frame instead
     // of the placeholder.
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
-    s.media_v2.rebind_library(&s.host);
-    let want_v2 = media::CoreDisplaySize {
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want_v2 = media::DisplaySize {
         px: 2048.0,
         scale: 2.0,
     };
@@ -14640,10 +14640,10 @@ fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
         .expect("the staged album has a durable ref");
     // Wire the media cache so a headless request schedules on the pool and `finish` can
     // upload; without a wired `ImageCache`, `finish` drops every decode and nothing warms. A
-    // test that needs the decode to have LANDED calls `s.media_v2.settle()` (or, for a
+    // test that needs the decode to have LANDED calls `s.media.settle()` (or, for a
     // specific request, `settle_until_warmed`) after scheduling, and also binds the store via
-    // `s.media_v2.rebind_library(&s.host)` (this helper only wires the GPU upload side).
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    // `s.media.rebind_library(&s.host)` (this helper only wires the GPU upload side).
+    s.media.wire(std::sync::Arc::new(|| {}));
     (s, album)
 }
 
@@ -14769,11 +14769,11 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     let model = s.scan_model(&album).expect("image scans");
     let len = model.items.len();
     assert!(len >= 3, "need at least three scans to have two neighbours");
-    // `prefetch_viewer` now warms through `media_v2` (the wrapper), not the old `s.media`: wire +
+    // `prefetch_viewer` now warms through `media` (the wrapper), not the old `s.media`: wire +
     // rebind it the same way `scenes::warm_scan_for_scene` does, so its `scan_image` calls
     // actually schedule a decode instead of hitting the unwired/store-less no-op path.
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
-    s.media_v2.rebind_library(&s.host);
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
     // The faithful, non-scheduling warmth probe (the old `s.media.cached(key, Full)`): has the
     // prefetch's decode for item `i` LANDED via `settle`? `warmed_for_test` reads only what the
     // pool actually completed (recorded in `MediaCache::land`), so the probe never itself warms a
@@ -14785,7 +14785,7 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
         album_uid: album.album_uid,
         index: model.items[i].index,
     };
-    let is_warm = |st: &State, i: usize| st.media_v2.warmed_for_test(&scan_req(i));
+    let is_warm = |st: &State, i: usize| st.media.warmed_for_test(&scan_req(i));
 
     open_scans_viewer(&mut s, album, 0);
     // Step to the middle: the current page and both neighbours (0, 1, 2) warm. The prefetch
@@ -14795,7 +14795,7 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     assert_eq!(s.scans_viewer.unwrap().cur, 1);
     // Pump until the three scheduled decodes LAND (not a single `settle`, whose quiet-pump
     // early-exit can return before a load-starved pool starts them - the residual flake source).
-    s.media_v2.settle_until_warmed(
+    s.media.settle_until_warmed(
         &[scan_req(0), scan_req(1), scan_req(2)],
         std::time::Duration::from_secs(10),
     );
@@ -14807,7 +14807,7 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     // page and its left neighbour.
     assert!(viewer_key(&mut s, &Key::End, false));
     assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
-    s.media_v2.settle_until_warmed(
+    s.media.settle_until_warmed(
         &[scan_req(len - 2), scan_req(len - 1)],
         std::time::Duration::from_secs(10),
     );
@@ -15043,20 +15043,20 @@ fn real_library_scans_v1() {
     // media pool decodes off the UI thread; schedule every thumb, `settle` until the pool
     // lands them, then re-request (a mem hit) and block on `Image::wait()`. A `Decode::Broken`
     // or decode-failed side yields `None` (the broken placeholder).
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
-    s.media_v2.rebind_library(&s.host);
-    let want = media::CoreDisplaySize {
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     let t = Instant::now();
     for it in &model.items {
-        let _ = s.media_v2.scan_image(it, album, want);
+        let _ = s.media.scan_image(it, album, want);
     }
-    s.media_v2.settle();
+    s.media.settle();
     let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
     for it in &model.items {
-        match s.media_v2.scan_image(it, album, want).full {
+        match s.media.scan_image(it, album, want).full {
             Some(img) => {
                 let _ = img.wait();
                 if img.error().is_some() {
@@ -15253,18 +15253,18 @@ fn scans_grid_groups_a_multi_disc_album_into_ordered_disc_captions() {
     );
 
     // Pre-warm the thumbs through the media pool (schedule, `settle`, then block on `wait`).
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
-    s.media_v2.rebind_library(&s.host);
-    let want = media::CoreDisplaySize {
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media_v2.scan_image(it, album, want);
+        let _ = s.media.scan_image(it, album, want);
     }
-    s.media_v2.settle();
+    s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media_v2.scan_image(it, album, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
         }
     }
@@ -15410,7 +15410,7 @@ fn scans_grid_reflows_to_fewer_columns_at_a_narrower_width() {
                 .multi_disc,
             "the reflow fixture is single-disc (one flow, no per-disc split)"
         );
-        s.media_v2.wire(std::sync::Arc::new(|| {}));
+        s.media.wire(std::sync::Arc::new(|| {}));
         s.open_album = Some(AlbumRef {
             key: 0,
             name: "A".into(),
@@ -15511,7 +15511,7 @@ fn scans_grid_virtualizes_builds_only_the_visible_window_and_more_on_scroll() {
         "every distinct-height scan survives the content dedup"
     );
     assert!(!model.multi_disc, "a single folder of scans is single-disc");
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media.wire(std::sync::Arc::new(|| {}));
     s.open_album = Some(AlbumRef {
         key: 0,
         name: "A".into(),
@@ -15610,7 +15610,7 @@ fn scans_grid_virtualized_cell_opens_the_viewer_at_its_absolute_model_position()
         .find_map(|t| t.album_ref)
         .expect("the staged album has a durable ref");
     let model = s.scan_model(&album).expect("the album has image scans");
-    s.media_v2.wire(std::sync::Arc::new(|| {}));
+    s.media.wire(std::sync::Arc::new(|| {}));
     s.open_album = Some(AlbumRef {
         key: 0,
         name: "A".into(),
@@ -18346,7 +18346,7 @@ fn a_landed_cover_rebuilds_the_memoized_rows_then_holds() {
     rt.frame(1.0);
     crate::views::queue::reset_row_builds();
     // A cover landing bumps the generation (driven deterministically, no decode-pool race).
-    rt.update(|s: &mut State, _tx: &mut Tx| s.media_v2.bump_generation_for_test());
+    rt.update(|s: &mut State, _tx: &mut Tx| s.media.bump_generation_for_test());
     rt.frame(2.0);
     assert!(
         crate::views::queue::row_builds() > 0,

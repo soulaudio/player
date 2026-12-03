@@ -767,11 +767,11 @@ pub(crate) fn warm_scan_for_scene(
     s: &State,
     album: AlbumUidRef,
     item: &scans::ScanItem,
-    want: media::CoreDisplaySize,
+    want: media::DisplaySize,
 ) {
-    let _ = s.media_v2.scan_image(item, album, want);
-    s.media_v2.settle();
-    if let Some(img) = s.media_v2.scan_image(item, album, want).full {
+    let _ = s.media.scan_image(item, album, want);
+    s.media.settle();
+    if let Some(img) = s.media.scan_image(item, album, want).full {
         let _ = img.wait(); // headless: block until decoded so --snap sees pixels
     }
 }
@@ -820,8 +820,8 @@ pub(crate) fn scene_album_scans(s: &mut State) {
             // is unwired and store-less, `finish` drops every decode, and the snapshot lands on
             // muted placeholders. A no-op waker is enough headless; the later `setup_art` re-wire
             // only swaps the `ImageCache`, and the already-decoded `Image` handles survive it.
-            s.media_v2.wire(std::sync::Arc::new(|| {}));
-            s.media_v2.rebind_library(&s.host);
+            s.media.wire(std::sync::Arc::new(|| {}));
+            s.media.rebind_library(&s.host);
             // Seed the render-only grid's pane width to the snapshot `--size` (1100), so the
             // first laid-out frame already sizes the cells for the captured width; the second
             // frame's measured content width then confirms it.
@@ -831,7 +831,7 @@ pub(crate) fn scene_album_scans(s: &mut State) {
                     s,
                     a,
                     it,
-                    media::CoreDisplaySize {
+                    media::DisplaySize {
                         px: 176.0,
                         scale: 2.0,
                     },
@@ -854,7 +854,7 @@ pub(crate) fn scene_album_scans_viewer(s: &mut State) {
                 s,
                 a,
                 item,
-                media::CoreDisplaySize {
+                media::DisplaySize {
                     px: 2048.0,
                     scale: 2.0,
                 },
@@ -878,7 +878,7 @@ pub(crate) fn scene_album_scans_viewer_next(s: &mut State) {
                 s,
                 a,
                 item,
-                media::CoreDisplaySize {
+                media::DisplaySize {
                     px: 2048.0,
                     scale: 2.0,
                 },

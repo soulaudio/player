@@ -959,6 +959,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     i,
                     &row_spec(number),
                     scale,
+                    &format!("track-{}", t.id),
                 ));
                 i += 1;
             }

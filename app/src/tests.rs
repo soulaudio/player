@@ -274,6 +274,57 @@ fn the_page_shows_the_now_playing_row_even_with_an_empty_queue() {
     );
 }
 
+/// The hero cover's DETAIL fade (the mid -> sharp "unblur") holds at 0 while the sharp tier is not
+/// yet decoded (so it never pops in early), ramps 0->1 once the view reports it ready, and resets on
+/// a cover change. It is poll-driven because rune transitions don't animate on a media-pump wake.
+#[test]
+fn np_detail_fade_waits_for_the_sharp_tier_then_ramps_and_resets() {
+    use crate::state_ops::tick_np_detail;
+    let mut s = State::new(PlayerHandle::offline());
+    s.np_cover_shown = Some(5);
+    // Sharp tier not decoded: the fade holds at 0 (mid tier shown) and keeps ticking to catch it.
+    s.np_detail_ready.set(false);
+    assert!(
+        tick_np_detail(&mut s, 0.1),
+        "keeps waking while it waits for the sharp tier"
+    );
+    assert_eq!(
+        s.np_detail_fade, 0.0,
+        "holds the mid tier until the sharp is ready"
+    );
+    // Sharp tier decoded: the fade ramps 0 -> 1.
+    s.np_detail_ready.set(true);
+    assert!(tick_np_detail(&mut s, 0.1));
+    assert!(
+        s.np_detail_fade > 0.0 && s.np_detail_fade < 1.0,
+        "ramps once the sharp tier is ready: {}",
+        s.np_detail_fade
+    );
+    tick_np_detail(&mut s, 1.0); // a big step completes it
+    assert_eq!(s.np_detail_fade, 1.0);
+    assert!(!tick_np_detail(&mut s, 0.1), "settled -> stops waking");
+    // A cover change restarts the fade for the new cover.
+    s.np_cover_shown = Some(9);
+    tick_np_detail(&mut s, 0.0);
+    assert_eq!(s.np_detail_fade, 0.0, "a new cover restarts the unblur");
+}
+
+/// The detail fade gives up waking after the wait cap, so a cover whose sharp tier never decodes
+/// can't spin the poll forever (the mid tier just stays shown).
+#[test]
+fn np_detail_fade_stops_waking_after_the_wait_cap() {
+    use crate::state_ops::tick_np_detail;
+    let mut s = State::new(PlayerHandle::offline());
+    s.np_cover_shown = Some(5);
+    s.np_detail_ready.set(false); // never becomes ready
+    let mut ticks = 0;
+    while tick_np_detail(&mut s, 0.5) {
+        ticks += 1;
+        assert!(ticks < 100, "must give up, not spin forever");
+    }
+    assert!(ticks > 0, "it did wait a while before giving up");
+}
+
 /// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
 /// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
 /// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same

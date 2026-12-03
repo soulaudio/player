@@ -279,20 +279,23 @@ fn track_cover(
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    // Known-art-less tracks go straight to the seeded generated cover (no flash); otherwise
-    // request the track cover (embedded/external), which decodes on the worker. Core's
-    // `TrackCover` folds embedded-else-generated in but carries no seed (unlike the old folded
-    // `TrackEmbedded { id, seed }`), and resolves to `Failed` for an art-less track, so this
-    // two-phase resolve is the app-side replacement: the art-presence cache is cold (`None`) on
-    // the first frame, which still requests `TrackCover`; once `pump` lands that decode and
-    // records `false`, later frames request `Generated` directly, matching the old progressive
-    // behavior (skeleton while an arted track decodes, seeded cover once confirmed art-less).
-    let req = match s.media.art_present_cached(id) {
+    let frame = s.media.image(cover_request(s, id), want);
+    image_el(frame, size, corner, p, fit)
+}
+
+/// The media request for track `id`'s cover. Known-art-less tracks go straight to the seeded
+/// generated cover (no flash); otherwise request the track cover (embedded/external), which decodes
+/// on the worker. Core's `TrackCover` folds embedded-else-generated in but carries no seed (unlike
+/// the old folded `TrackEmbedded { id, seed }`), and resolves to `Failed` for an art-less track, so
+/// this two-phase resolve is the app-side replacement: the art-presence cache is cold (`None`) on
+/// the first frame, which still requests `TrackCover`; once `pump` lands that decode and records
+/// `false`, later frames request `Generated` directly, matching the old progressive behavior
+/// (skeleton while an arted track decodes, seeded cover once confirmed art-less).
+pub(crate) fn cover_request(s: &State, id: u32) -> MediaRequest {
+    match s.media.art_present_cached(id) {
         Some(false) => MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0)),
         _ => MediaRequest::TrackCover(id),
-    };
-    let frame = s.media.image(req, want);
-    image_el(frame, size, corner, p, fit)
+    }
 }
 
 /// A rounded cover box at `size` pt showing the generated gradient for `seed` (the deterministic

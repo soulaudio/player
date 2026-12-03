@@ -11,10 +11,10 @@
 use rune::{Color, Cx, El, col, el, row, text};
 
 use crate::State;
-use crate::media::{CoverPalette, MediaRequest};
+use crate::media::{CoverPalette, DisplaySize, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
-use crate::views::player::cover;
+use crate::views::player::{cover, cover_request};
 use crate::views::track_row::detail_is_mobile;
 
 /// The hero cover scales with the content pane so it stays big without crowding
@@ -332,28 +332,20 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     let e = ease(s.np_cover_fade);
     let fading = s.np_cover_fade < 1.0;
     let mut r#box = el().key("np-cover-box").size(side, side);
-    // New cover underneath. Full while an old cover is fading over it; otherwise fade it in. Each
-    // cover is requested at a resolution matched to whether it is real art or a generated gradient
-    // (see `hero_decode_scale`), so a gradient never waits on a slow full-size render.
+    // The CURRENT cover: a progressive stack (fast mid tier + sharp tier cross-dissolving in).
+    // Full while an old cover is fading over it; otherwise fade it in with the track crossfade.
     let cur_opacity = if s.np_cover_prev.is_some() && fading {
         1.0
     } else {
         e
     };
     r#box = r#box.child(
-        cover(
-            s,
-            s.np_cover_shown,
-            side,
-            radius::XL,
-            p,
-            hero_decode_scale(s, s.np_cover_shown, side, scale),
-        )
-        .key("np-cover-cur")
-        .absolute(0.0, 0.0)
-        .opacity(cur_opacity),
+        progressive_cover(s, s.np_cover_shown, side, p, scale)
+            .key("np-cover-cur")
+            .absolute(0.0, 0.0)
+            .opacity(cur_opacity),
     );
-    // Old cover on top, fading out to reveal the new.
+    // The OUTGOING cover (a track change): a single sharp layer fading out on top to reveal the new.
     if fading && s.np_cover_prev.is_some() {
         r#box = r#box.child(
             cover(
@@ -370,6 +362,48 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
         );
     }
     r#box
+}
+
+/// Device px for the hero's MID tier: a fast intermediate shown immediately UNDER the sharp tier,
+/// so the cover reads before the full render finishes. 256 folds to the 256 size bucket, distinct
+/// from the sharp tier's 512 bucket, so the base holds this mid resolution (itself blur-up from the
+/// 128 thumb the queue row already loaded) while the sharp cross-dissolves over it.
+const HERO_MID_PX: f32 = 256.0;
+
+/// The current hero cover as a PROGRESSIVE stack: a fast mid-resolution tier (`HERO_MID_PX`) drawn
+/// immediately, with the full-resolution tier (sized by art-presence, see `hero_decode_scale`)
+/// cross-dissolving in over it once decoded. The dissolve is poll-driven (`np_detail_fade`), since
+/// rune transitions don't animate on a media-pump wake; this sets `np_detail_ready` so the poll only
+/// ramps the fade when the sharp tier is actually resident (never a pop before it is ready).
+fn progressive_cover(s: &State, id: Option<u32>, side: f32, p: &Palette, scale: f32) -> El {
+    let sharp_scale = hero_decode_scale(s, id, side, scale);
+    // Report whether the sharp tier is already decoded, so the poll knows when to start the fade.
+    s.np_detail_ready.set(match id {
+        Some(id) => s.media.is_cached(
+            &cover_request(s, id),
+            DisplaySize {
+                px: side,
+                scale: sharp_scale,
+            },
+        ),
+        None => true,
+    });
+    el().key("np-cover-prog")
+        .size(side, side)
+        // Mid tier: always visible. Fills in fast (blur-up from the 128 thumb), and stays at this
+        // resolution (its own bucket) while the sharp fades over it.
+        .child(
+            cover(s, id, side, radius::XL, p, (HERO_MID_PX / side).max(0.1))
+                .key("np-cover-mid")
+                .absolute(0.0, 0.0),
+        )
+        // Sharp tier: cross-dissolves in by the eased detail fade once decoded.
+        .child(
+            cover(s, id, side, radius::XL, p, sharp_scale)
+                .key("np-cover-sharp")
+                .absolute(0.0, 0.0)
+                .opacity(ease(s.np_detail_fade)),
+        )
 }
 
 /// The live play queue: the shared `queue_section` in top-anchored page mode

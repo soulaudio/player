@@ -1303,6 +1303,18 @@ struct State {
     np_cover_shown: Option<u32>,
     np_cover_prev: Option<u32>,
     np_cover_fade: f32,
+    /// Now Playing hero DETAIL fade (the second, progressive stage of the cover load): the hero
+    /// draws a fast mid-resolution tier immediately, then cross-dissolves the full-resolution tier
+    /// over it once it decodes, so the cover "unblurs" smoothly instead of popping. `np_detail_id`
+    /// is the cover id the fade belongs to (reset when it changes); `np_detail_fade` runs 0->1 only
+    /// while `np_detail_ready` says the sharp tier is actually decoded (set each render by the view,
+    /// read by the poll), so the sharp never pops in before it is ready.
+    np_detail_id: Option<u32>,
+    np_detail_fade: f32,
+    np_detail_ready: std::cell::Cell<bool>,
+    /// Seconds the detail fade has waited for the sharp tier to decode, so the poll stops ticking
+    /// (rather than spinning forever) if a cover's full tier never lands.
+    np_detail_wait: f32,
     /// UI language preference ("system"/"en"/"de"/…); drives the global
     /// `rust_i18n` locale via [`apply_locale`]. Changed by Settings → Language.
     locale_pref: String,
@@ -1564,6 +1576,10 @@ impl State {
             np_cover_shown: None,
             np_cover_prev: None,
             np_cover_fade: 1.0,
+            np_detail_id: None,
+            np_detail_fade: 1.0,
+            np_detail_ready: std::cell::Cell::new(false),
+            np_detail_wait: 0.0,
             locale_pref,
             open_dropdown: None,
             dragging_slider: None,

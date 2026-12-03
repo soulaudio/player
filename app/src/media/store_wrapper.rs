@@ -99,6 +99,11 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
             None
         }
     }
+    /// Whether `k` is resident, WITHOUT touching LRU recency (a read-only peek for the hero's
+    /// progressive-fade readiness check, which must not reorder eviction).
+    pub(crate) fn contains(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
     pub(crate) fn insert(&mut self, k: K, img: Image, size_bytes: usize) {
         if let Some((_, old)) = self.map.remove(&k) {
             self.bytes -= old;
@@ -535,6 +540,15 @@ impl MediaCache {
             full: resolved.full.or(lower),
             placeholder: resolved.placeholder,
         }
+    }
+
+    /// Whether `req` at `want`'s size bucket is ALREADY a resident texture (no `store.get`, no
+    /// scheduling, no LRU touch): the hero's progressive-fade readiness check, so the sharp tier
+    /// only cross-dissolves in once it is genuinely decoded.
+    pub(crate) fn is_cached(&self, req: &MediaRequest, want: DisplaySize) -> bool {
+        self.tex
+            .borrow()
+            .contains(&(req.clone(), cache_bucket(want)))
     }
 
     /// The best cached texture for `req` at a bucket SMALLER than `bucket`, largest-first (closest

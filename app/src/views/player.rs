@@ -5,19 +5,16 @@
 //! it at.
 #![forbid(unsafe_code)]
 
-use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
 use std::path::Path;
 
 use rune::tok::motion;
 use rune::{
     Align, Cursor, Cx, El, Icon, Image, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
 };
-use soul_player_host::generated_cover;
+use soul_player_host::media::{album_seed, artist_seed};
 use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
 
-use crate::media::{DisplaySize, MediaKey};
+use crate::media::{DisplaySize, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
@@ -133,67 +130,6 @@ const ROW_GAP: f32 = space::SM;
 const BTN_SIZE: f32 = 32.0;
 const PLAY_SIZE: f32 = 40.0;
 
-/// A size-bounded insertion-ordered (FIFO) cache: at most `cap` live entries; inserting
-/// a NEW key past the cap evicts the oldest-inserted one. Used for the decoded-cover
-/// caches so browsing a large library can't grow them without bound. FIFO (not strict
-/// LRU) keeps reads borrow-free (`get` is `&self`), and under a forward scroll the
-/// oldest-inserted cover is also the least likely to be revisited.
-pub(crate) struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
-    /// Keys in insertion order; the front is the next eviction victim.
-    order: VecDeque<K>,
-    cap: usize,
-}
-
-impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
-    // `pub(crate)` so the unified media module (`crate::media`) reuses this same FIFO-bounded
-    // cache for its negative / has-art / placeholder / stamp caches rather than duplicating it.
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            cap: cap.max(1),
-        }
-    }
-
-    pub(crate) fn get<Q>(&self, k: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.get(k)
-    }
-
-    pub(crate) fn insert(&mut self, k: K, v: V) {
-        if !self.map.contains_key(&k) {
-            self.order.push_back(k.clone());
-            while self.order.len() > self.cap {
-                if let Some(evict) = self.order.pop_front() {
-                    self.map.remove(&evict);
-                }
-            }
-        }
-        self.map.insert(k, v);
-    }
-
-    // `pub(crate)` so `media::MediaCache::forget_path` can invalidate a replaced custom
-    // cover across its negative/placeholder/stamp caches (all `BoundedCache`).
-    pub(crate) fn remove<Q>(&mut self, k: &Q)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if self.map.remove(k).is_some() {
-            self.order.retain(|x| x.borrow() != k);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
-    }
-}
-
 fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -212,7 +148,9 @@ fn cover_placeholder(size: f32, corner: f32, p: &Palette) -> El {
 }
 
 /// The seed of the generated cover for track `id` when it has no art: its album (by title,
-/// matching how the library groups albums), else its artist; `None` when it has neither.
+/// matching how the library groups albums), else its artist, else its title, else a hash of its
+/// id. `Some` for any existing track (so an art-less track always shows a generated gradient, not
+/// the bare placeholder); `None` only when the id names no track.
 pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
     let t = s.track(id)?;
     // A track that EXISTS always gets a generated-cover seed, so an art-less track shows our
@@ -223,9 +161,9 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
     Some(
         t.album
             .as_deref()
-            .and_then(generated_cover::album_seed)
-            .or_else(|| t.artist.as_deref().and_then(generated_cover::artist_seed))
-            .or_else(|| t.title.as_deref().and_then(generated_cover::album_seed))
+            .and_then(album_seed)
+            .or_else(|| t.artist.as_deref().and_then(artist_seed))
+            .or_else(|| t.title.as_deref().and_then(album_seed))
             .unwrap_or_else(|| seed_from_id(id)),
     )
 }
@@ -240,10 +178,11 @@ fn seed_from_id(id: u32) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The best tier of a resolved [`MediaFrame`] available RIGHT NOW: the decoded cover if ready,
-/// else its instant ThumbHash placeholder (a ~32px blur-up, present on a disk hit / revisit),
-/// else the neutral skeleton tile. The view never blocks on a decode, so a browse grid paints its
-/// structure + skeleton tiles immediately and fills in as covers resolve off the pool (F4).
+/// The best tier of a resolved [`MediaFrame`](crate::media::MediaFrame) available RIGHT
+/// NOW: the decoded cover if ready, else its instant ThumbHash placeholder (a ~32px blur-up,
+/// present on a disk hit / revisit), else the neutral skeleton tile. The view never blocks on a
+/// decode, so a browse grid paints its structure + skeleton tiles immediately and fills in as
+/// covers resolve off the store (F4).
 pub(crate) fn image_el(
     frame: crate::media::MediaFrame,
     size: f32,
@@ -283,17 +222,16 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the `Artist`
-    // key resolves the cover track's real art if it carries any, else the generated cover seeded
-    // by the ARTIST (not the album, so an art-less artist keeps one look everywhere), all inside
-    // the module's off-thread `produce`. The view gets the best tier instantly and fills in later.
+    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the
+    // `ArtistAvatar` request resolves the cover track's real art if it carries any, else the
+    // generated cover seeded by the ARTIST (not the album, so an art-less artist keeps one look
+    // everywhere), all inside the store's off-thread decode. The view gets the best tier
+    // instantly and fills in later.
     let frame = s.media.image(
-        MediaKey::Artist {
+        MediaRequest::ArtistAvatar {
             cover_id,
-            seed: generated_cover::artist_seed(artist),
+            seed: artist_seed(artist),
         },
-        &s.host,
-        s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
     image_el(frame, size, corner, p, SurfaceFit::Fill)
@@ -341,15 +279,19 @@ fn track_cover(
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    let frame = s.media.image(
-        MediaKey::TrackEmbedded {
-            id,
-            seed: generated_seed_for_track(s, id),
-        },
-        &s.host,
-        s.app_handle.clone(),
-        want,
-    );
+    // Known-art-less tracks go straight to the seeded generated cover (no flash); otherwise
+    // request the track cover (embedded/external), which decodes on the worker. Core's
+    // `TrackCover` folds embedded-else-generated in but carries no seed (unlike the old folded
+    // `TrackEmbedded { id, seed }`), and resolves to `Failed` for an art-less track, so this
+    // two-phase resolve is the app-side replacement: the art-presence cache is cold (`None`) on
+    // the first frame, which still requests `TrackCover`; once `pump` lands that decode and
+    // records `false`, later frames request `Generated` directly, matching the old progressive
+    // behavior (skeleton while an arted track decodes, seeded cover once confirmed art-less).
+    let req = match s.media.art_present_cached(id) {
+        Some(false) => MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0)),
+        _ => MediaRequest::TrackCover(id),
+    };
+    let frame = s.media.image(req, want);
     image_el(frame, size, corner, p, fit)
 }
 
@@ -359,9 +301,7 @@ fn track_cover(
 /// for an empty playlist, mirroring how an art-less album shows its generated cover.
 pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scale: f32) -> El {
     let frame = s.media.image(
-        MediaKey::Generated(seed),
-        &s.host,
-        s.app_handle.clone(),
+        MediaRequest::Generated(seed),
         DisplaySize { px: size, scale },
     );
     image_el(frame, size, corner, p, SurfaceFit::Fill)
@@ -379,21 +319,19 @@ pub fn cover_from_path(
     p: &Palette,
     scale: f32,
 ) -> El {
-    let frame = s.media.image(
-        MediaKey::CustomCover(path.to_path_buf()),
-        &s.host,
-        s.app_handle.clone(),
-        DisplaySize { px: size, scale },
-    );
+    let frame = s
+        .media
+        .image_from_path(path, DisplaySize { px: size, scale });
     image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
-/// cover thumbnail (`MediaKey::AlbumCover` -> `host.cover_thumb`), resolved off the UI thread
-/// like every other tile (the module returns the best tier instantly and fetches the rest on
-/// the worker). Used only for a remote album card (`media_card`), where `host.art` has no local
-/// file to read; a LOCAL album keeps the embedded / generated [`cover`] path. A failed fetch
-/// (no server cover, offline) resolves to the neutral placeholder, never a wrong image.
+/// cover thumbnail (`MediaRequest::AlbumCover` -> core's `RemoteMediaSource`), resolved off
+/// the UI thread like every other tile (the store returns the best tier instantly and fetches
+/// the rest on the worker). Used only for a remote album card (`media_card`), where `host.art`
+/// has no local file to read; a LOCAL album keeps the embedded / generated [`cover`] path. A
+/// failed fetch (no server cover, offline) resolves to the neutral placeholder, never a wrong
+/// image.
 pub fn remote_album_cover(
     s: &State,
     album: AlbumUidRef,
@@ -403,16 +341,10 @@ pub fn remote_album_cover(
     scale: f32,
 ) -> El {
     let frame = s.media.image(
-        MediaKey::AlbumCover {
+        MediaRequest::AlbumCover {
             source_uid: album.source_uid,
             album_uid: album.album_uid,
-            // A remote cover carries no cheap content version to stamp; its (source_uid,
-            // album_uid) identity keys the tile, and the server thumbnail is treated as
-            // stable for the session (it is re-fetched on a fresh run, never disk-persisted).
-            stamp: 0,
         },
-        &s.host,
-        s.app_handle.clone(),
         DisplaySize { px: size, scale },
     );
     image_el(frame, size, corner, p, SurfaceFit::Fill)
@@ -951,58 +883,10 @@ mod tests {
     use rune::{Cx, El, Env, Mods, Runtime, Tx, WheelEvent};
     use soul_player_host::PlayerHandle;
 
-    use super::{
-        BoundedCache, generated_seed_for_track, group_remote_source, player_panel,
-        wheel_volume_delta,
-    };
+    use super::{generated_seed_for_track, group_remote_source, player_panel, wheel_volume_delta};
     use crate::State;
     use crate::config;
-    use crate::media::{DisplaySize, MediaCache, MediaKey, Tier};
-
-    /// The cover caches must stay BOUNDED: browsing a large library decodes one cover
-    /// per distinct track id scrolled past, each tens to hundreds of KB, so an
-    /// unbounded cache grows monotonically toward an OOM over a session. A new key past
-    /// the cap evicts the oldest-inserted entry; the cache never exceeds `cap`.
-    #[test]
-    fn bounded_cache_evicts_the_oldest_past_the_cap() {
-        let mut c: BoundedCache<u32, u32> = BoundedCache::new(3);
-        c.insert(1, 10);
-        c.insert(2, 20);
-        c.insert(3, 30);
-        assert_eq!(c.len(), 3);
-
-        // A fourth distinct key evicts the oldest (1), staying at the cap.
-        c.insert(4, 40);
-        assert_eq!(c.len(), 3, "the cache never grows past its cap");
-        assert!(c.get(&1).is_none(), "the oldest-inserted entry was evicted");
-        assert_eq!(c.get(&4), Some(&40), "the newest entry is kept");
-        assert_eq!(c.get(&2), Some(&20), "a mid entry still present");
-
-        // Re-inserting an existing key updates its value without growing or evicting.
-        c.insert(2, 22);
-        assert_eq!(c.len(), 3);
-        assert_eq!(c.get(&2), Some(&22), "an existing key is updated in place");
-        assert_eq!(c.get(&3), Some(&30), "re-insert evicts nothing");
-
-        // After a removal the slot is freed, so a new key does not evict.
-        c.remove(&3);
-        assert_eq!(c.len(), 2);
-        c.insert(5, 50);
-        assert_eq!(c.len(), 3);
-        assert_eq!(c.get(&4), Some(&40), "no eviction while under the cap");
-    }
-
-    /// A tiny cap is clamped to at least 1 so `insert` can never divide the working set
-    /// to nothing (or loop forever evicting).
-    #[test]
-    fn bounded_cache_cap_is_at_least_one() {
-        let mut c: BoundedCache<u32, u32> = BoundedCache::new(0);
-        c.insert(1, 10);
-        c.insert(2, 20);
-        assert_eq!(c.len(), 1, "cap 0 is clamped to 1");
-        assert_eq!(c.get(&2), Some(&20));
-        assert!(c.get(&1).is_none());
-    }
+    use crate::media::{DisplaySize, MediaCache, MediaRequest};
 
     /// A notched mouse wheel steps the researched 5% per notch, up on scroll-up
     /// (dy > 0) and down on scroll-down, regardless of the notch's magnitude.
@@ -1176,17 +1060,27 @@ mod tests {
 
         let mut media = MediaCache::new();
         media.wire(Arc::new(|| {}));
+        media.rebind_library(&host);
         let want = DisplaySize {
             px: 160.0,
             scale: 2.0,
         };
-        // Headless: `image` schedules on the pool; `settle` lands the decode in the cache. A
-        // real embedded cover resolves even with no fallback seed (the embedded art wins).
-        let key = MediaKey::TrackEmbedded { id, seed: None };
-        let _ = media.image(key.clone(), &host, None, want);
-        media.settle();
+        // Headless: `image` schedules on the pool; `settle_until_warmed` lands the decode in
+        // the cache (non-flaky: it waits for THIS request specifically). A real embedded cover
+        // resolves via `TrackCover` (embedded-else-external-else-generated internally).
+        let req = MediaRequest::TrackCover(id);
+        let _ = media.image(req.clone(), want);
+        media.settle_until_warmed(
+            std::slice::from_ref(&req),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(
+            media.warmed_for_test(&req),
+            "the embedded cover decode should land"
+        );
         let image = media
-            .cached(key.clone(), Tier::Thumb)
+            .image(req.clone(), want)
+            .full
             .expect("known embedded art should resolve through the module");
         image.wait().expect("embedded cover should decode");
         assert!(image.is_ready());
@@ -1200,18 +1094,21 @@ mod tests {
         );
 
         // Cached: a second request is a pure memory hit, the same decoded handle.
-        let again = media
-            .image(key, &host, None, want)
-            .full
-            .expect("memoized lookup");
+        let again = media.image(req, want).full.expect("memoized lookup");
         assert_eq!(again.id(), image.id());
     }
 
     /// An album with no art (no embedded picture, no folder image) gets the generated cover:
     /// every track of it shares one decoded image, it decodes, and it's the album's seed.
+    ///
+    /// The seed itself is checked against core's `soul_player_host::media::album_seed` (Task 9
+    /// moved `generated_seed_for_track` onto it). Core and the app now agree: both pin
+    /// `ALGO_VERSION == 2` (the multi-blob look), so `media_session.rs`'s Now Playing art and
+    /// `genres.rs`'s cover (still calling the app's `generated_cover` directly) render the same
+    /// picture for a given art-less album/artist as this module's `media`-routed tiles do.
     #[test]
     fn art_less_tracks_get_their_albums_generated_cover() {
-        use soul_player_host::generated_cover as gc;
+        use soul_player_host::media::album_seed;
         let dir = std::env::temp_dir().join(format!("soul-gen-cover-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // meta.wav carries tags but no picture; two copies = one art-less album.
@@ -1230,8 +1127,9 @@ mod tests {
             .expect("meta.wav has an album tag");
 
         s.media.wire(Arc::new(|| {}));
+        s.media.rebind_library(&s.host);
         let seed = generated_seed_for_track(&s, a).expect("album seed");
-        assert_eq!(Some(seed), gc::album_seed(&album));
+        assert_eq!(Some(seed), album_seed(&album));
         assert_eq!(
             generated_seed_for_track(&s, b),
             Some(seed),
@@ -1241,22 +1139,17 @@ mod tests {
             px: 160.0,
             scale: 2.0,
         };
-        let _ = s
-            .media
-            .image(MediaKey::Generated(seed), &s.host, None, want);
-        s.media.settle();
-        let image = s
-            .media
-            .cached(MediaKey::Generated(seed), Tier::Thumb)
-            .expect("generated");
+        let req = MediaRequest::Generated(seed);
+        let _ = s.media.image(req.clone(), want);
+        s.media.settle_until_warmed(
+            std::slice::from_ref(&req),
+            std::time::Duration::from_secs(10),
+        );
+        let image = s.media.image(req.clone(), want).full.expect("generated");
         image.wait().expect("generated cover decodes");
         assert!(image.error().is_none());
         assert_eq!(
-            s.media
-                .image(MediaKey::Generated(seed), &s.host, None, want)
-                .full
-                .unwrap()
-                .id(),
+            s.media.image(req, want).full.unwrap().id(),
             image.id(),
             "memoized: one decode per album"
         );

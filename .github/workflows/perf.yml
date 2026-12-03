@@ -3,7 +3,7 @@ name: Performance suite (nightly)
 # The PR-tier gate lives in ci.yml's `rune` job (one `cargo xtask perf --tier pr` step,
 # reusing that job's existing checkout + toolchain + cache). This workflow is ONLY the
 # nightly tier: the bigger `bench_nightly_*` scale reports (1M-track browse, 10k-track
-# queue load, 2000-scan dedup, decode-churn, 1M-row scroll), which are too slow to gate
+# queue load, 2000-scan dedup, 1M-row scroll), which are too slow to gate
 # every PR on but are worth tracking over time. It runs on a schedule (and on demand via
 # workflow_dispatch) rather than on push/pull_request.
 on:

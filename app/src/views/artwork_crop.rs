@@ -6,7 +6,8 @@
 //!
 //! Storage stays NON-DESTRUCTIVE: confirming crops the source to a square,
 //! re-encodes it to a fresh temp PNG, and copies THAT into the custom-cover
-//! store (`crate::covers::CoverStore`); the music files are never touched.
+//! store (`MediaCache::set_custom`, backed by core's `CustomStore`); the music
+//! files are never touched.
 //!
 //! The dialogue is a centered, dim-backdrop modal mounted in `main.rs`'s overlay
 //! layer (like `add_to_playlist::overlay`), driven entirely off
@@ -21,7 +22,7 @@ use rune::{
 };
 
 use crate::State;
-use crate::media::{DisplaySize, MediaKey};
+use crate::media::DisplaySize;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
@@ -175,12 +176,10 @@ fn image_layer(s: &State, crop: &ArtworkCrop, key: &str, left: f32, top: f32, p:
         px: crop.src_w.max(crop.src_h).max(513) as f32,
         scale: 1.0,
     };
-    let frame = s.media.image(
-        MediaKey::CustomCover(crop.source.clone()),
-        &s.host,
-        s.app_handle.clone(),
-        want,
-    );
+    // The crop preview decodes the raw custom-cover FILE (a path, no catalog entity), so it goes
+    // through the wrapper's purpose-built `image_from_path` (Full tier via core `decode_local_image`,
+    // path-keyed, uncached on disk), not the entity-keyed `MediaStore` path.
+    let frame = s.media.image_from_path(&crop.source, want);
     match frame.full {
         Some(image) if image.error().is_none() => base.pixels_fit(image.pixels(), SurfaceFit::Fill),
         _ => base.fill(p.muted),

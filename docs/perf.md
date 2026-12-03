@@ -1,7 +1,7 @@
 # Performance suite
 
 soul-player-ng's performance suite lives under `app/src/perf/` (`nav.rs`, `queue.rs`,
-`scans.rs`, `decode.rs`, `load.rs`). Every bench is a normal `#[cfg(test)] #[ignore]`
+`scans.rs`, `load.rs`). Every bench is a normal `#[cfg(test)] #[ignore]`
 test in the `soul-player-rune` binary, so it never runs as part of a plain `cargo test`
 and only runs on demand, in release mode, via `cargo xtask perf`.
 
@@ -47,7 +47,7 @@ PERF <area>/<name> <metric>=<value> [n=<n>]
 For example:
 
 ```
-PERF decode/jxl ratio=5.8
+PERF scans/dedup unique=35 n=70
 PERF nav/browse built=42 n=50000
 ```
 
@@ -61,9 +61,9 @@ regardless of which bench emitted the line. `perf::parse_perf_line` round-trips 
 ## Gating philosophy
 
 A bench may hard-`assert!` only a runner-independent invariant or ratio: an allocation
-count that must stay O(window) and not O(library size), a dedup ratio, a decoded image
-being byte-identical across a single-threaded and a parallel code path, a cache hit
-returning the same `Rc`, and so on.
+count that must stay O(window) and not O(library size), a dedup collapsing byte-identical
+scans to one survivor, a virtualized grid building only its on-screen window of cells (not
+one per library item), a cache hit returning the same `Rc`, and so on.
 
 A bench must NEVER assert an absolute wall-clock millisecond figure as a pass/fail
 gate. CI runners vary too widely in speed for a millisecond threshold to be both tight
@@ -81,9 +81,9 @@ artifact) decides whether a trend is worth acting on.
 
 ## Adding a bench
 
-1. Pick the area file it belongs to (`nav.rs`, `queue.rs`, `scans.rs`, `decode.rs`,
-   `load.rs`), or add a new one under `app/src/perf/` and register it in
-   `app/src/perf/mod.rs` if the area is new.
+1. Pick the area file it belongs to (`nav.rs`, `queue.rs`, `scans.rs`, `load.rs`), or
+   add a new one under `app/src/perf/` and register it in `app/src/perf/mod.rs` if the
+   area is new.
 2. Name the function by tier: `bench_pr_<area>_<name>` for a fast PR-tier gate,
    `bench_nightly_<area>_<name>` for a slower nightly-only scale report, or
    `bench_real_<area>_<name>` for a benchmark that needs a real on-disk library
@@ -118,29 +118,29 @@ artifact) decides whether a trend is worth acting on.
 ## Fixture approach
 
 Almost every fixture a bench needs is generated at runtime, not committed to the repo:
-synthetic libraries come from `app/src/perf/gen.rs`'s generators, and raster images
-(JPEG, PNG, WebP) come from `app/src/perf/decode.rs`'s `fixture_jpeg` / `fixture_png` /
-`fixture_webp`, which build a small in-memory image with the `image` crate and encode
-it on the fly. This keeps the repo free of binary blobs and makes every fixture
-trivially inspectable from the code that builds it.
+synthetic libraries come from `app/src/perf/gen.rs`'s generators, and raster scan images
+are built in memory with the `image` crate on the fly (`scans.rs`'s `synth_scan_runtime`
+encodes distinct-width PNGs per scan). This keeps the repo free of binary blobs and makes
+every fixture trivially inspectable from the code that builds it.
 
 The one exception is `app/src/perf/testdata/tiny.jxl`, a tiny (2x2) checked-in JPEG XL
 fixture. It is committed because there is no JXL encoder dependency in this codebase to
-generate one at runtime; it exists purely so the decode benches have a real JXL byte
-stream to exercise, and its decoded pixels are pinned against a known-expected value in
-`media::decode`'s own tests so a corrupting change to the JXL path is still caught.
+generate one at runtime; it gives the app's scan-model tests (`app/src/tests.rs`) a real
+JXL side image to stage so the scan pipeline is exercised against an actual JXL stream.
 
 ## Coverage and follow-ups
 
 A few matrix refinements are intentionally not covered yet. These are follow-ups, not
 defects:
 
-1. Large-dimension decode-to-tier coverage (`bench_pr_decode_downsample`) is proven at
-   2048px. A 4K/8K source decode is a future nightly add.
-2. Concurrent decode (`bench_pr_load_concurrent_decode`) gates on all-jobs-complete at
-   `pool_size()` width. The core-count-dependent speedup sweep was intentionally
-   dropped from the hard gate, since it is not runner-independent.
-3. Decode allocation (`bench_pr_decode_alloc`) is measured per single cold decode, not
-   under a full 50/1000-item grid fill.
-4. Nightly library nav (`bench_nightly_nav_browse_1m`) is benched at 1M tracks, which
+1. The app-side media-perf benches were REMOVED: the `decode` area in full
+   (`app/src/perf/decode.rs`), the warm-vs-cold / concurrent-decode / decode-churn
+   `load` benches, and the `scans` real-library decode baseline (`bench_real_scans_grid`
+   and its `timed_decode_fill` helper). The media migration moved image decode, the
+   byte-budgeted cache and the decode pool into core's sealed
+   `soul-audio-media::MediaStore`, so there is nothing at the app level left to measure.
+   Media-perf regression gating should be re-established in `soul-audio-core` (which owns
+   the store); optionally, a coarse end-to-end app bench (cover / scan load latency
+   through the `store_wrapper::MediaCache`) can be re-added here later.
+2. Nightly library nav (`bench_nightly_nav_browse_1m`) is benched at 1M tracks, which
    subsumes a 500k run.

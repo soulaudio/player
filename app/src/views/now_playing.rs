@@ -44,7 +44,16 @@ const COVER_TEXT_H: f32 = 96.0;
 /// regardless of window DPI (mirrors the full-screen viewer): we request this
 /// many device px into the cover box, never below the true scale. A source
 /// smaller than this just decodes to its own native size.
-const COVER_DECODE_PX: f32 = 1800.0;
+/// Max device px for a hero cover with REAL embedded art: the container resolution (`side *
+/// scale`), capped so a very large window doesn't ask for a needlessly huge decode. Sharp at every
+/// realistic hero size, and an embedded JPEG/PNG decodes to it quickly.
+const HERO_ART_MAX_PX: f32 = 1440.0;
+/// Device px for a GENERATED (or not-yet-classified) hero cover: the Thumb tier (<=512), which
+/// renders fast AND is disk-cached. A generated gradient is smooth (no detail), so it reads
+/// identically upscaled to hero size; this deliberately NEVER asks core for a full-resolution
+/// generated render, whose per-pixel `libm` maths costs seconds at 1800px. The store's blur-up
+/// still fills in from the already-cached 128 thumb the instant the page opens.
+const HERO_GEN_PX: f32 = 512.0;
 
 /// Padding around the cover side of the page so the art breathes (this is a
 /// focused destination, not a dense list). The queue side deliberately runs to
@@ -265,9 +274,6 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
     // while the song text still updates track to track. Across albums they switch together, since
     // the crossfade advances `np_cover_shown` to the current track.
     let track = s.now_playing_id.and_then(|i| s.track(i));
-    // Request COVER_DECODE_PX device px into the `side` box (never below the true
-    // DPI), so a big cover is a sharp decode, not the grid thumbnail upscaled.
-    let decode_scale = (COVER_DECODE_PX / side).max(scale);
 
     let title = track
         .and_then(|t| t.title.clone())
@@ -297,8 +303,23 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
         .key("np-hero")
         .w(side)
         .gap(space::LG)
-        .child(cover_crossfade(s, side, p, decode_scale))
+        .child(cover_crossfade(s, side, p, scale))
         .child(info)
+}
+
+/// The device-px-per-point scale to request for the hero cover of `id`. A track with CONFIRMED
+/// embedded art gets the full container resolution (sharp); a generated cover, or one not yet
+/// classified, gets the fast Thumb tier (`HERO_GEN_PX`) so the slow full-size generated render is
+/// never triggered. The store's blur-up fills the gap with the already-cached smaller tier, and an
+/// unknown track that turns out to have art upgrades to the sharp tier once its presence is learned.
+fn hero_decode_scale(s: &State, id: Option<u32>, side: f32, scale: f32) -> f32 {
+    let real_art = id.and_then(|i| s.media.art_present_cached(i)) == Some(true);
+    let target = if real_art {
+        (side * scale).min(HERO_ART_MAX_PX)
+    } else {
+        HERO_GEN_PX
+    };
+    (target / side).max(0.1)
 }
 
 /// The hero cover, MANUALLY cross-dissolving on a track change (rune's own transitions are snapped
@@ -307,29 +328,45 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
 /// fades out ON TOP, so the new is revealed with no dip through the backdrop (a symmetric fade would
 /// let the backdrop show through at the midpoint). Keyed `np-cover-cur`/`np-cover-prev` (stable, so
 /// only the opacity moves). On the very first cover (no `prev`) the new fades in by `e`.
-fn cover_crossfade(s: &State, side: f32, p: &Palette, decode_scale: f32) -> El {
+fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     let e = ease(s.np_cover_fade);
     let fading = s.np_cover_fade < 1.0;
     let mut r#box = el().key("np-cover-box").size(side, side);
-    // New cover underneath. Full while an old cover is fading over it; otherwise fade it in.
+    // New cover underneath. Full while an old cover is fading over it; otherwise fade it in. Each
+    // cover is requested at a resolution matched to whether it is real art or a generated gradient
+    // (see `hero_decode_scale`), so a gradient never waits on a slow full-size render.
     let cur_opacity = if s.np_cover_prev.is_some() && fading {
         1.0
     } else {
         e
     };
     r#box = r#box.child(
-        cover(s, s.np_cover_shown, side, radius::XL, p, decode_scale)
-            .key("np-cover-cur")
-            .absolute(0.0, 0.0)
-            .opacity(cur_opacity),
+        cover(
+            s,
+            s.np_cover_shown,
+            side,
+            radius::XL,
+            p,
+            hero_decode_scale(s, s.np_cover_shown, side, scale),
+        )
+        .key("np-cover-cur")
+        .absolute(0.0, 0.0)
+        .opacity(cur_opacity),
     );
     // Old cover on top, fading out to reveal the new.
     if fading && s.np_cover_prev.is_some() {
         r#box = r#box.child(
-            cover(s, s.np_cover_prev, side, radius::XL, p, decode_scale)
-                .key("np-cover-prev")
-                .absolute(0.0, 0.0)
-                .opacity(1.0 - e),
+            cover(
+                s,
+                s.np_cover_prev,
+                side,
+                radius::XL,
+                p,
+                hero_decode_scale(s, s.np_cover_prev, side, scale),
+            )
+            .key("np-cover-prev")
+            .absolute(0.0, 0.0)
+            .opacity(1.0 - e),
         );
     }
     r#box

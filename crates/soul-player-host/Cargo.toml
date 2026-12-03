@@ -165,3 +165,4 @@ alloc-probe = { path = "../alloc-probe" }
 soul-server = { path = "../soul-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 axum = "0.7"
+

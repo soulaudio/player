@@ -3986,6 +3986,386 @@ fn e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them() {
     );
 }
 
+/// CROSS-REPO e2e: a streaming rescan (app -> host -> core `scan_many_incremental_streaming`)
+/// publishes the library growing FOLDER-BY-FOLDER (`on_partial` fires once per source folder
+/// with the cumulative views), and the final `WatchUpdate` carries the whole library. This
+/// exercises the real core streaming path through the host against real files on disk.
+#[test]
+fn rescan_sources_streaming_fills_folder_by_folder_e2e() {
+    let a = e2e_lib_dir("hstream_a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &a,
+        "Aa/02.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=2", "TITLE=A2"]),
+    );
+    let b = e2e_lib_dir("hstream_b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(a, true), (b, true)])
+        .expect("configure the two sources");
+
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .rescan_sources_streaming(&mut |views| partial_counts.push(views.len()))
+        .expect("streaming rescan");
+
+    assert_eq!(
+        partial_counts,
+        vec![2, 3],
+        "the library is published folder-by-folder: folder A (2), then A+B (3): {partial_counts:?}"
+    );
+    assert_eq!(
+        final_up.views.len(),
+        3,
+        "the final WatchUpdate carries the whole library"
+    );
+}
+
+/// `apply_partial` grows the displayed library as streaming partials arrive, WITHOUT
+/// clearing the scan UI (the scan is still running), and is monotonic (a smaller partial
+/// never shrinks the view before it grows past the old count).
+#[test]
+fn apply_partial_grows_the_library_and_keeps_the_scan_ui() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 3,
+    });
+    s.scanning_sources = vec![PathBuf::from("D:\\Music")];
+
+    // A partial fills the (empty) library...
+    apply_partial(&mut s, vec![album_track(0, "A1"), album_track(1, "A2")]);
+    assert_eq!(s.library.len(), 2, "the partial fills the library");
+    assert!(
+        s.scan_progress.is_some() && !s.scanning_sources.is_empty(),
+        "the scan UI stays while the scan is still running"
+    );
+
+    // ...a smaller partial is ignored (never shrinks)...
+    apply_partial(&mut s, vec![album_track(0, "A1")]);
+    assert_eq!(
+        s.library.len(),
+        2,
+        "a smaller partial never shrinks the view"
+    );
+
+    // ...a larger partial grows it.
+    apply_partial(
+        &mut s,
+        vec![
+            album_track(0, "A1"),
+            album_track(1, "A2"),
+            album_track(2, "B1"),
+        ],
+    );
+    assert_eq!(s.library.len(), 3, "a larger partial grows the view");
+}
+
+/// CROSS-REPO e2e through the APP primitive: `scan_in_background_streaming` (synchronous
+/// in tests) drives the real host streaming scan, applies each partial, then the final.
+/// The library ends complete, proving the whole app -> host -> core chain.
+#[test]
+fn scan_in_background_streaming_applies_partials_then_the_final_e2e() {
+    let a = e2e_lib_dir("appstream_a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("appstream_b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a, true), (b, true)])
+        .expect("configure");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.library.len(),
+        2,
+        "both tracks present after the initial scan"
+    );
+
+    // Drive a streaming rescan through the app primitive (synchronous: applies partials
+    // in order, then the final).
+    crate::scan_in_background_streaming(
+        &mut s,
+        |host, on_partial| host.rescan_sources_streaming(on_partial),
+        crate::apply_partial,
+        apply_watch,
+        crate::log_scan_error,
+    );
+    assert_eq!(
+        s.library.len(),
+        2,
+        "the streaming rescan lands the full library through the app chain"
+    );
+}
+
+/// CROSS-REPO e2e (Phase B): a fresh scan of a SINGLE folder streams WITHIN the folder -
+/// the host publishes partials with intermediate track counts below the full total as
+/// files are indexed, not just one publish at the end. Exercises the core cold
+/// within-folder preview path through the host against real files.
+#[test]
+fn a_cold_single_folder_scan_streams_within_the_folder_e2e() {
+    let root = e2e_lib_dir("within_folder_e2e");
+    let host = PlayerHandle::offline();
+    // Configure the (empty) folder first, so its prior cache has zero tracks: a later scan
+    // of it is COLD (nothing to reconcile), which is when within-folder previews run.
+    host.set_sources(&[(root.clone(), true)])
+        .expect("configure the empty folder");
+    // Drop 16 tracks in, then stream-scan.
+    for n in 0..16 {
+        test_fixtures::put(
+            &root,
+            &format!("Al/{n:02}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Al",
+                "ARTIST=Ar",
+                "TRACKNUMBER=1",
+                "TITLE=T",
+            ]),
+        );
+    }
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .rescan_sources_streaming(&mut |views| partial_counts.push(views.len()))
+        .expect("streaming cold scan");
+
+    assert_eq!(
+        final_up.views.len(),
+        16,
+        "all 16 tracks in the final library"
+    );
+    assert!(
+        partial_counts.iter().any(|&n| n > 0 && n < 16),
+        "the folder fills WITHIN itself (intermediate counts below 16): {partial_counts:?}"
+    );
+    assert!(
+        partial_counts.windows(2).all(|w| w[0] <= w[1]),
+        "within-folder previews grow monotonically: {partial_counts:?}"
+    );
+}
+
+/// e2e (the real wired-warmer scenario): WHILE a scan is live, the album/artist grouping
+/// must be available IMMEDIATELY so the grid fills in with each partial, instead of the
+/// async warmer flashing a skeleton it can't rebuild fast enough. When NOT scanning, the
+/// same wired warmer stays async (skeleton-first, no first-paint stall).
+#[test]
+fn groupings_build_synchronously_during_a_scan_e2e() {
+    let root = e2e_lib_dir("grouping_during_scan");
+    test_fixtures::put(
+        &root,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &root,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    let up = host.set_sources(&[(root, true)]).expect("scan");
+    let mut s = State::new(host);
+    s.warmer.wire(); // async off-thread warmer, exactly as the running app uses
+    s.library = up.views;
+
+    // MID-SCAN (a scan is live): the grouping is available at once, NO settle_warm.
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 2,
+    });
+    assert_eq!(
+        s.grouped_albums_ready().map(|g| g.len()),
+        Some(2),
+        "during a scan the album grouping builds synchronously (no skeleton)"
+    );
+    assert_eq!(
+        s.grouped_artists_ready().map(|g| g.len()),
+        Some(2),
+        "and the artist grouping too"
+    );
+
+    // NOT scanning: the SAME wired warmer is async (skeleton until the build lands).
+    s.scan_progress = None;
+    s.scanning_sources.clear();
+    *s.albums_cache.borrow_mut() = None;
+    assert!(
+        s.grouped_albums_ready().is_none(),
+        "without a scan the grouping is async (skeleton first)"
+    );
+    s.settle_warm();
+    assert_eq!(
+        s.grouped_albums_ready().map(|g| g.len()),
+        Some(2),
+        "and fills in once the async build lands"
+    );
+}
+
+/// e2e: the full Albums PAGE renders its grid (not a skeleton) during a scan - the search
+/// box renders only on the ready-grouping path, so its presence proves the grid shows.
+#[test]
+fn the_albums_page_renders_the_grid_during_a_scan_e2e() {
+    let root = e2e_lib_dir("albums_page_during_scan");
+    test_fixtures::put(
+        &root,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &root,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    let up = host.set_sources(&[(root, true)]).expect("scan");
+    let mut s = State::new(host);
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.library = up.views;
+    s.route = Route::Albums;
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 2,
+    });
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("albums-search").is_some(),
+        "the Albums grid (not a skeleton) renders during a scan"
+    );
+}
+
+/// e2e (covers): while a streaming scan is running, `host.art` for a PREVIEW track resolves
+/// against the preview library (so its cover loads), instead of the stale published library
+/// (which would give the wrong path or none). Regression guard for the "art doesn't load on
+/// streamed albums" bug.
+#[test]
+fn preview_cover_art_resolves_during_a_scan_e2e() {
+    let root = e2e_lib_dir("preview_covers");
+    let host = PlayerHandle::offline();
+    // Configure the empty folder first, so the later scan is COLD (streams previews).
+    host.set_sources(&[(root.clone(), true)])
+        .expect("configure the empty folder");
+    // Add tracks WITH embedded cover art.
+    for n in 0..4 {
+        test_fixtures::put(
+            &root,
+            &format!("Al/{n:02}.flac"),
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=Al",
+                "ARTIST=Ar",
+                "TRACKNUMBER=1",
+                "TITLE=T",
+            ]),
+        );
+    }
+    let mut saw_partial = false;
+    let mut art_ok_during_scan = false;
+    host.rescan_sources_streaming(&mut |views| {
+        saw_partial = true;
+        if let Some(v) = views.first()
+            && host.art(v.id).is_some()
+        {
+            art_ok_during_scan = true;
+        }
+    })
+    .expect("streaming cold scan");
+    assert!(saw_partial, "at least one preview landed");
+    assert!(
+        art_ok_during_scan,
+        "cover art resolves for a preview track during the scan (via the preview library)"
+    );
+}
+
+/// Stopping a scan cancels it (a safe no-op host-side when nothing is in flight) and clears
+/// the scanning UI at once, so the Stop control responds immediately.
+#[test]
+fn stop_scan_cancels_the_scan_and_clears_the_scanning_ui() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 3,
+        total: 10,
+    });
+    s.scanning_sources.push(std::path::PathBuf::from("/music"));
+
+    crate::stop_scan(&mut s);
+
+    assert!(
+        s.scan_progress.is_none(),
+        "the progress indicator is cleared"
+    );
+    assert!(
+        s.scanning_sources.is_empty(),
+        "the scanning rows are cleared"
+    );
+}
+
+/// BENCHMARK: the UI-side cost of a streaming scan - the album grouping that is rebuilt
+/// SYNCHRONOUSLY per partial while scanning (see `grouped_albums_ready`). `SOUL_BENCH_N`
+/// sets the track count (default 5000). Prints the per-build time (one build per partial).
+#[test]
+#[ignore = "benchmark: per-partial grouping cost during a scan; run with --ignored --nocapture"]
+fn bench_grouping_during_scan() {
+    let n: usize = std::env::var("SOUL_BENCH_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5000);
+    let albums = (n / 10).max(1); // ~10 tracks per album
+    let artists = (albums / 4).max(1);
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..n as u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i as usize % artists),
+                &format!("Album {}", i as usize % albums),
+            )
+        })
+        .collect();
+
+    // The sync grouping is what runs per partial during a scan: force a cold rebuild each
+    // iteration (as a changing library does) and time it.
+    let iters = 20u32;
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        *s.albums_cache.borrow_mut() = None;
+        let g = s.grouped_albums();
+        std::hint::black_box(&g);
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "\ngrouping during scan (n={n} tracks, {albums} albums):\n  \
+         grouped_albums: {:.2} ms/build  (one sync build per partial, {iters} iters)\n",
+        ms / iters as f64
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]

@@ -1672,9 +1672,26 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_albums());
         }
+        // During a scan the library changes faster than the async warmer can rebuild the
+        // O(library) grouping, so the async path would just flash a skeleton on every
+        // partial. Build SYNCHRONOUSLY while a scan is live so the grid fills in with each
+        // partial (memoized per fingerprint, so one build per partial, not per frame);
+        // normal navigation keeps the async, skeleton-first path (no first-paint stall).
+        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
+            return Some(self.grouped_albums());
+        }
         self.warmer
             .ensure_albums(fp, &self.host, self.library_arc(), self.app_handle.clone());
-        None
+        // Stale-while-revalidate: while the off-thread rebuild runs, show the LAST-built
+        // grouping (if any) rather than a skeleton, so a CHANGING library (a streaming
+        // scan that lands a new partial every tick) fills in progressively instead of
+        // flashing a skeleton on every partial - a completed build would otherwise be
+        // discarded the instant the next partial moves the fingerprint. Only a cold first
+        // load (no grouping built yet) paints the skeleton.
+        self.albums_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// The artist grouping if READY, else `None` after scheduling the off-thread build
@@ -1689,9 +1706,19 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_artists());
         }
+        // Build synchronously while a scan is live so the Artists grid fills in with each
+        // partial (see `grouped_albums_ready`); normal navigation keeps the async path.
+        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
+            return Some(self.grouped_artists());
+        }
         self.warmer
             .ensure_artists(fp, self.library_arc(), self.app_handle.clone());
-        None
+        // Stale-while-revalidate (see `grouped_albums_ready`): show the last-built grouping
+        // while the rebuild runs, so a streaming scan fills the Artists page progressively.
+        self.artists_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// The resolved playlist if READY, else `None` after scheduling the off-thread
@@ -1774,13 +1801,31 @@ impl State {
         for r in self.warmer.drain() {
             match r {
                 warm::WarmResult::Albums { fp, albums } => {
-                    if fp == self.library_fingerprint() {
+                    // Accept this build if it is the CURRENT library, OR the cached grouping
+                    // is already stale (not the current library). During a STREAMING scan
+                    // the fingerprint moves every partial, so an exact match rarely lands in
+                    // time; taking the latest completed build (while `grouped_albums_ready`
+                    // shows the last one) fills the grid in progressively instead of
+                    // discarding every intermediate build and only updating at the end.
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .albums_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
                         let rc: std::rc::Rc<[views::albums::Album]> = albums.into();
                         *self.albums_cache.borrow_mut() = Some((fp, rc));
                     }
                 }
                 warm::WarmResult::Artists { fp, artists } => {
-                    if fp == self.library_fingerprint() {
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .artists_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
                         let rc: std::rc::Rc<[views::artists::Artist]> = artists.into();
                         *self.artists_cache.borrow_mut() = Some((fp, rc));
                     }
@@ -2144,7 +2189,20 @@ impl State {
     /// it a cache hit while scrolling or re-rendering at a fixed query/filter. `q`
     /// must already be lowercased, matching the caller's `album_search`.
     pub(crate) fn visible_albums(&self, q: &str) -> std::rc::Rc<[usize]> {
-        let fp = self.library_fingerprint();
+        // Filter the grouping the page is ACTUALLY showing (via `grouped_albums_ready`,
+        // which is the last-built one - possibly a partial during a streaming scan), keyed
+        // by THAT grouping's fingerprint, so the visible indices always match the displayed
+        // grouping and a scan never forces a synchronous O(library) regroup per frame. An
+        // unwired warmer builds the current grouping synchronously, so this is unchanged
+        // for tests/headless.
+        let Some(grouped) = self.grouped_albums_ready() else {
+            return std::rc::Rc::from([]);
+        };
+        let fp = self
+            .albums_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(cfp, _)| *cfp);
         if let Some((cfp, cq, cfilter, vis)) = self.visible_albums_cache.borrow().as_ref()
             && *cfp == fp
             && cq == q
@@ -2152,7 +2210,6 @@ impl State {
         {
             return vis.clone();
         }
-        let grouped = self.grouped_albums();
         let genre_filter = &self.album_genre_filter;
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
@@ -2198,14 +2255,23 @@ impl State {
     /// Mirrors [`visible_albums`](Self::visible_albums): the search otherwise allocated
     /// a lowercased `String` per artist every frame over the whole grouping.
     pub(crate) fn visible_artists(&self, q: &str) -> std::rc::Rc<[usize]> {
-        let fp = self.library_fingerprint();
+        // Filter the grouping the page is actually showing (the last-built one), keyed by
+        // its fingerprint, so a streaming scan never forces a synchronous regroup and the
+        // indices match the displayed grouping (see `visible_albums`).
+        let Some(grouped) = self.grouped_artists_ready() else {
+            return std::rc::Rc::from([]);
+        };
+        let fp = self
+            .artists_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(cfp, _)| *cfp);
         if let Some((cfp, cq, vis)) = self.visible_artists_cache.borrow().as_ref()
             && *cfp == fp
             && cq == q
         {
             return vis.clone();
         }
-        let grouped = self.grouped_artists();
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
             .enumerate()
@@ -2970,6 +3036,75 @@ pub(crate) fn scan_in_background(
     }
 }
 
+/// Like [`scan_in_background`], but STREAMING: `op` is handed an `on_partial` callback
+/// it invokes with the growing library views as each source folder finishes baking, so
+/// the UI fills in folder-by-folder DURING the scan. Each partial is marshalled to the
+/// UI thread and applied via `apply_partial`; the final [`WatchUpdate`] lands through
+/// `apply_final` (the authoritative result). Falls back to synchronous (collect the
+/// partials, then apply them in order, then the final) when there is no `app_handle`,
+/// so headless tests exercise the same path.
+pub(crate) fn scan_in_background_streaming(
+    s: &mut State,
+    op: impl FnOnce(
+        &PlayerHandle,
+        &mut dyn FnMut(Vec<soul_player_host::TrackView>),
+    ) -> anyhow::Result<WatchUpdate>
+    + Send
+    + 'static,
+    apply_partial: fn(&mut State, Vec<soul_player_host::TrackView>),
+    apply_final: fn(&mut State, WatchUpdate),
+    on_err: fn(&mut State, anyhow::Error),
+) {
+    match s.app_handle.clone() {
+        Some(handle) => {
+            let host = s.host.clone();
+            let h2 = handle.clone();
+            std::thread::spawn(move || {
+                let mut on_partial = |views: Vec<soul_player_host::TrackView>| {
+                    h2.update(move |s: &mut State, _tx: &mut Tx| apply_partial(s, views));
+                };
+                match op(&host, &mut on_partial) {
+                    Ok(up) => handle.update(move |s: &mut State, _tx: &mut Tx| apply_final(s, up)),
+                    Err(e) => handle.update(move |s: &mut State, _tx: &mut Tx| on_err(s, e)),
+                }
+            });
+        }
+        None => {
+            // Synchronous (no app_handle, e.g. tests): can't borrow `s` while `s.host`
+            // is borrowed by `op`, so collect the partials, then apply them in order
+            // once the scan returns, then the final update.
+            let mut collected: Vec<Vec<soul_player_host::TrackView>> = Vec::new();
+            let r = {
+                let mut on_partial =
+                    |views: Vec<soul_player_host::TrackView>| collected.push(views);
+                op(&s.host, &mut on_partial)
+            };
+            for views in collected {
+                apply_partial(s, views);
+            }
+            match r {
+                Ok(up) => apply_final(s, up),
+                Err(e) => on_err(s, e),
+            }
+        }
+    }
+}
+
+/// Apply ONE streaming partial from an in-progress scan: grow the displayed library so
+/// Albums / Tracks / Artists fill in folder-by-folder while the scan runs. Deliberately
+/// minimal: it does NOT clear the scan UI (`scan_progress` / `scanning_sources` stay, the
+/// scan is still going) and does NOT persist or remap (the completing [`apply_watch`]
+/// replaces this with the authoritative library). Monotonic: a partial smaller than the
+/// current library is ignored, so an in-place rescan never momentarily SHRINKS the view
+/// before it grows past the old count.
+pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackView>) {
+    if views.len() < s.library.len() {
+        return;
+    }
+    s.library = views;
+    reapply_sort(s);
+}
+
 /// Default failure handler for a background scan: record it. Most scans (a Sources
 /// rescan, enable/disable, add/remove a folder) have no gating to unwind, so the only
 /// bug was the silent drop that made a failure undiagnosable.
@@ -2992,6 +3127,16 @@ pub(crate) fn mark_sources_scanning(s: &mut State, paths: impl IntoIterator<Item
             s.scanning_sources.push(p);
         }
     }
+}
+
+/// Stop the scan currently running: cancel it cooperatively (the scan aborts within a file,
+/// commits nothing, and keeps the current library) and clear the scanning UI at once so the
+/// control responds immediately. The aborting background scan lands a graceful result that
+/// reconciles state. A no-op when nothing is scanning (`cancel_scan` is itself a no-op then).
+pub(crate) fn stop_scan(s: &mut State) {
+    s.host.cancel_scan();
+    s.scan_progress = None;
+    s.scanning_sources.clear();
 }
 
 /// Optimistically show a freshly added local `root` in the Sources card RIGHT AWAY,
@@ -5765,9 +5910,13 @@ fn main() -> anyhow::Result<()> {
                     .map(|x| x.path.clone())
                     .collect();
                 mark_sources_scanning(s, local_roots);
-                scan_in_background(
+                // Streaming: the restored library fills in folder-by-folder as the scan
+                // runs (each folder's partial lands via `apply_partial`), instead of
+                // appearing all at once when the whole scan completes.
+                scan_in_background_streaming(
                     s,
-                    |host| host.rescan_sources(),
+                    |host, on_partial| host.rescan_sources_streaming(on_partial),
+                    apply_partial,
                     apply_startup_scan,
                     startup_scan_failed,
                 );

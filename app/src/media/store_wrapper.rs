@@ -516,14 +516,37 @@ impl MediaCache {
                 placeholder: self.placeholder_of(&key),
             };
         }
+        // Progressive blur-up: while the requested (larger) tier is still decoding, stand in with
+        // the best SMALLER cached tier of the SAME request. A big hero's 512-bucket is a miss on
+        // first show, but the sidebar / queue already loaded this track's 128-bucket thumb, so the
+        // view draws that upscaled (a soft preview) INSTANTLY instead of popping from the music-note
+        // placeholder, then swaps to the sharp tier the frame it lands. Makes covers (embedded AND
+        // generated gradients) appear snappy on a track change even before the full render finishes.
+        let lower = self.lower_tier(&req, key.1);
         let Some(store) = self.store.as_ref() else {
             return MediaFrame {
-                full: None,
+                full: lower,
                 placeholder: self.placeholder_of(&key),
             };
         };
         let frame = store.get(req, want);
-        self.absorb(&key, frame)
+        let resolved = self.absorb(&key, frame);
+        MediaFrame {
+            full: resolved.full.or(lower),
+            placeholder: resolved.placeholder,
+        }
+    }
+
+    /// The best cached texture for `req` at a bucket SMALLER than `bucket`, largest-first (closest
+    /// to the requested resolution). The blur-up stand-in while the requested tier decodes; `None`
+    /// when nothing smaller is cached yet (e.g. the smallest bucket, or a never-seen request).
+    fn lower_tier(&self, req: &MediaRequest, bucket: u32) -> Option<Image> {
+        let mut tex = self.tex.borrow_mut();
+        BUCKETS
+            .iter()
+            .rev()
+            .filter(|&&b| b < bucket)
+            .find_map(|&b| tex.get(&(req.clone(), b)))
     }
 
     /// Upload a core frame's raw RGBA into the texture caches and return the app frame.
@@ -982,6 +1005,15 @@ impl MediaCache {
     pub(crate) fn has_texture_for_test(&self, key: &MapKey) -> bool {
         self.placeholders.borrow().contains_key(key)
     }
+
+    /// Seed a real marker texture into the `tex` LRU at `key` (a 1x1 RGBA via rune's inline fast
+    /// path, so no live GPU), for the progressive blur-up test to stand in for a decoded tier.
+    #[cfg(test)]
+    pub(crate) fn seed_tex_for_test(&mut self, key: MapKey) {
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let marker = cache.rgba(1, 1, vec![1, 2, 3, 255]);
+        self.tex.borrow_mut().insert(key, marker, 4);
+    }
 }
 
 /// The id a cover decode's art-presence is recorded against: the track id for a track cover, the
@@ -1119,6 +1151,31 @@ mod class_tests {
 mod core_tests {
     use super::*;
     use soul_player_host::media::MediaRequest;
+
+    #[test]
+    fn a_full_tier_miss_blurs_up_from_a_cached_smaller_tier() {
+        // A hero-sized request (bucket 512) whose sharp tier has not decoded yet stands in with the
+        // SAME track's already-cached smaller thumb (bucket 128, loaded by the sidebar/queue), so
+        // the view draws a soft upscaled preview instead of the bare placeholder. Store-less
+        // wrapper: `image` returns that lower tier as `full`.
+        let mut m = MediaCache::new();
+        let req = MediaRequest::TrackCover(7);
+        m.seed_tex_for_test((req.clone(), 128)); // the small thumb the queue row already loaded
+        let hero = DisplaySize {
+            px: 560.0,
+            scale: 2.0,
+        }; // 1120 device px -> Full tier -> bucket 512
+        assert_eq!(cache_bucket(hero), 512, "a hero is the 512 bucket");
+        assert!(
+            m.image(req, hero).full.is_some(),
+            "a Full-tier miss blurs up from the cached 128-bucket thumb",
+        );
+        // With nothing smaller cached, there is no stand-in (the bare-placeholder path is unchanged).
+        assert!(
+            m.image(MediaRequest::TrackCover(8), hero).full.is_none(),
+            "no lower tier cached -> no blur-up stand-in",
+        );
+    }
 
     #[test]
     fn forget_drops_texture_and_placeholder_entries_for_all_buckets() {

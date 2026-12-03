@@ -185,6 +185,116 @@ fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
     );
 }
 
+/// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
+/// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
+/// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same
+/// album), the "don't crossfade when the cover doesn't change" case.
+#[test]
+fn np_crossfade_fades_across_albums_but_not_within_one() {
+    use crate::state_ops::tick_np_crossfade;
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    let a = ids[0];
+    let seed_a = generated_seed_for_track(&s, a);
+    let other_album = ids
+        .iter()
+        .copied()
+        .find(|&i| generated_seed_for_track(&s, i) != seed_a)
+        .expect("a track in a different album (different cover)");
+
+    // Settle on `a` (a big step completes the fade-in at once).
+    s.now_playing_id = Some(a);
+    assert!(
+        !tick_np_crossfade(&mut s, 1.0),
+        "first fade completes in one big step"
+    );
+    assert_eq!(s.np_cover_shown, Some(a));
+    assert_eq!(s.np_cover_fade, 1.0);
+
+    // DIFFERENT album -> crossfade: the old becomes `prev`, the fade restarts and is partway.
+    s.now_playing_id = Some(other_album);
+    let still = tick_np_crossfade(&mut s, 0.05);
+    assert_eq!(
+        s.np_cover_prev,
+        Some(a),
+        "the outgoing cover is kept to fade out"
+    );
+    assert_eq!(s.np_cover_shown, Some(other_album));
+    assert!(
+        s.np_cover_fade > 0.0 && s.np_cover_fade < 1.0,
+        "mid-fade progress: {}",
+        s.np_cover_fade
+    );
+    assert!(still, "still animating mid-fade (keeps the poll waking)");
+    tick_np_crossfade(&mut s, 1.0); // finish
+
+    // SAME album as the current -> NO crossfade: swap instantly, fade stays settled, no `prev`.
+    let cur = s.np_cover_shown.unwrap();
+    let same_as_cur = ids
+        .iter()
+        .copied()
+        .find(|&i| i != cur && generated_seed_for_track(&s, i) == generated_seed_for_track(&s, cur))
+        .expect("another track in the current album");
+    s.now_playing_id = Some(same_as_cur);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.05),
+        "same-album change does not animate"
+    );
+    assert_eq!(
+        s.np_cover_shown,
+        Some(same_as_cur),
+        "the track still switches"
+    );
+    assert_eq!(s.np_cover_prev, None, "no outgoing cover to fade");
+    assert_eq!(s.np_cover_fade, 1.0, "no crossfade within an album");
+}
+
+/// Mid-fade, the page draws BOTH covers: the new one (`np-cover-cur`) and the outgoing one
+/// (`np-cover-prev`) fading out over it, so the change reads as a cross-dissolve, not a cut.
+#[test]
+fn now_playing_draws_both_covers_during_a_crossfade() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_width = 240.0;
+    s.sidebar_collapsed = false;
+    seed_demo_library(&mut s);
+    scene_now_playing(&mut s);
+    let a = s
+        .now_playing_id
+        .expect("the scene seeds a now-playing track");
+    let b = s
+        .library
+        .iter()
+        .map(|t| t.id)
+        .find(|&i| i != a)
+        .expect("the demo library has a second track");
+    // Put the crossfade explicitly mid-way (small fade so a poll step can't finish it this frame).
+    s.np_cover_prev = Some(a);
+    s.np_cover_shown = Some(b);
+    s.np_cover_fade = 0.2;
+
+    let mut rt = Runtime::new(s, view, (1600.0, 900.0), env);
+    rt.frame(0.0);
+    let cur = rt.presented("np-cover-cur");
+    let prev = rt.presented("np-cover-prev");
+    assert!(
+        cur.is_some() && prev.is_some(),
+        "both the new (cur) and outgoing (prev) covers draw mid-crossfade: cur={cur:?} prev={prev:?}"
+    );
+    // The outgoing cover is partway faded out (opacity strictly between 0 and 1).
+    let prev_op = prev.unwrap().1;
+    assert!(
+        prev_op > 0.0 && prev_op < 1.0,
+        "the outgoing cover is mid-fade, opacity {prev_op}"
+    );
+}
+
 /// Repro for "the artists grid is glitchy and constantly moving". The same missing
 /// `min_w(0)` lets the grid's own width feed back into the width it is measured at,
 /// so the layout never converges and the cards jitter frame to frame. At a FIXED

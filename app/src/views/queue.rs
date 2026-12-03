@@ -26,6 +26,10 @@ use crate::views::scrollbar;
 thread_local! {
     /// Per-render-thread thumb geometry for the sidebar queue scroll viewport.
     static QUEUE_SCROLL_THUMB: Live<[f32; 4]> = Live::new([0.0; 4]);
+    /// A SEPARATE thumb for the Now Playing PAGE queue: it renders at the same time as the sidebar
+    /// rail, and the thumb `Live` + the scrollbar's global geom/visibility are keyed per scrollbar,
+    /// so sharing one would make scrolling one move the other's scrollbar. See `queue_section`.
+    static QUEUE_SCROLL_THUMB_PAGE: Live<[f32; 4]> = Live::new([0.0; 4]);
 }
 
 /// Width of the scroll-edge fade that eases rows into the nav above (Rune
@@ -122,9 +126,21 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
     let mut rows = Vec::new();
 
     if top_anchored {
-        // Page (full-page Now Playing): top-down, SOONEST first. The manual band
-        // ("Next in queue", plays next) sits over the context band ("Up next"),
-        // each read soonest-at-the-top like a normal list.
+        // Page (full-page Now Playing): top-down. "Recently played" (the past, greyed and
+        // click-to-rewind) sits at the TOP, so scrolling up through the list reads back in time;
+        // below it the actionable future bands, the manual band ("Next in queue", plays next) over
+        // the context band ("Up next"), each soonest-at-the-top. Page only (the sidebar rail,
+        // bottom-anchored, never builds the history band).
+        if !s.history.is_empty() {
+            rows.push(Row::HistoryHeader);
+            // `s.history` is the context tracks BEHIND the current position, OLDEST-played first
+            // (projected from position, so it un-greys on rewind). Show in that order so the list
+            // reads as a forward timeline down into "Up next". Keyed by natural position (stable,
+            // unique per context track).
+            for &(id, pos) in &s.history {
+                rows.push(Row::History { id, pos, h: pos });
+            }
+        }
         if manual_len > 0 {
             rows.push(Row::ManualHeader);
             for (i, &id) in s.up_next.iter().enumerate() {
@@ -149,20 +165,6 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
             }
             if total > CONTEXT_CAP {
                 rows.push(Row::More(total - CONTEXT_CAP));
-            }
-        }
-        // "Recently played" sits below the future bands (newest first): the
-        // actionable up-next/context stay at the top, and scrolling down reveals
-        // the past, greyed and click-to-rewind. Page only (the sidebar rail,
-        // bottom-anchored, never builds this band).
-        if !s.history.is_empty() {
-            rows.push(Row::HistoryHeader);
-            for (hh, &(id, pos)) in s.history.iter().enumerate() {
-                rows.push(Row::History {
-                    id,
-                    pos,
-                    h: (hh + 1) as u32,
-                });
             }
         }
     } else {
@@ -682,7 +684,11 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
         s.up_next.is_empty() && s.context_ids.is_empty() && (!top_anchored || s.history.is_empty());
     if empty {
         return col()
-            .key("queue")
+            .key(if top_anchored {
+                "np-queue-box"
+            } else {
+                "queue"
+            })
             .grow(1.0)
             .min_h(0.0)
             .child(empty_state(p));
@@ -747,8 +753,27 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     // No horizontal padding on the viewport: the band headers (`px LG`) and rows
     // (grip/spacer gutter + `pr LG`) own their own insets so covers line up and
     // the scrollbar (overlaid at the viewport's right edge) sits flush to the edge.
+    // The page queue and the sidebar rail render at the SAME time, so their scroll viewport key,
+    // scrollbar key and thumb `Live` must be DISTINCT: the thumb `Live` and the scrollbar's global
+    // geom/visibility are keyed per scrollbar, so sharing them makes scrolling one move the other's
+    // scrollbar (and drag-to-scroll target the wrong list).
+    let content_key = if top_anchored {
+        "np-queue-content"
+    } else {
+        "queue-content"
+    };
+    let bar_key = if top_anchored {
+        "np-queue-scrollbar"
+    } else {
+        "queue-scrollbar"
+    };
+    let thumb = if top_anchored {
+        QUEUE_SCROLL_THUMB_PAGE.with(|t| t.clone())
+    } else {
+        QUEUE_SCROLL_THUMB.with(|t| t.clone())
+    };
     let content = col()
-        .key("queue-content")
+        .key(content_key)
         .scroll(ScrollSpec {
             stick_bottom: !top_anchored,
         })
@@ -776,16 +801,14 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     };
 
     col()
-        .key("queue")
+        .key(if top_anchored {
+            "np-queue-box"
+        } else {
+            "queue"
+        })
         .grow(1.0)
         .min_h(0.0)
-        .child(scrollbar::attach(
-            content,
-            "queue-content",
-            &QUEUE_SCROLL_THUMB.with(|t| t.clone()),
-            "queue-scrollbar",
-            p,
-        ))
+        .child(scrollbar::attach(content, content_key, &thumb, bar_key, p))
 }
 
 #[cfg(test)]
@@ -872,26 +895,26 @@ mod tests {
     }
 
     #[test]
-    fn the_page_model_appends_a_recently_played_band_but_the_rail_never_does() {
+    fn the_page_model_puts_previously_played_at_the_top_oldest_first_but_the_rail_never_does() {
         let mut s = queue_state();
         s.up_next = vec![10];
         s.context_ids = vec![30, 40];
-        // `history` is newest-first: `(id, natural pos)`. The page appends the
-        // "Recently played" band BELOW the future bands, in order; `h` is the
-        // 1-based slot (a stable key).
-        s.history = vec![(90, 8), (80, 7), (70, 6)];
+        // `history` is the context behind the cursor, OLDEST-first `(id, natural pos)`. The page puts
+        // the "Previously played" band at the TOP in that order (a forward timeline into "Up next"),
+        // keyed by natural position.
+        s.history = vec![(70, 6), (80, 7), (90, 8)];
         assert_eq!(
             page_model_keys(&s),
             vec![
+                "queue-recently-played",
+                "queue-history-6", // oldest played (70 @ pos 6)
+                "queue-history-7", // (80 @ pos 7)
+                "queue-history-8", // most-recently played (90 @ pos 8), just above Up next
                 "queue-next-in-queue",
                 "queue-manual-0",
                 "queue-next-from",
                 "queue-context-2", // j=0 (soonest context)
                 "queue-context-3", // j=1
-                "queue-recently-played",
-                "queue-history-1", // newest played
-                "queue-history-2",
-                "queue-history-3", // oldest shown
             ]
         );
         // The sidebar rail (bottom-up) must NOT build the history band.

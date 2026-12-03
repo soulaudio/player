@@ -1,6 +1,3 @@
-// Transient: `cancel` lost its last non-test caller when production moved to media_v2; this
-// module is deleted in the finalize.
-#![allow(dead_code)]
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -9,6 +6,10 @@ type DecodeJob = Box<dyn FnOnce() + Send + 'static>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
     Visible,
+    /// Background upkeep, served only after every `Visible` job. Retained for the pool's generic
+    /// two-priority design and its priority-ordering tests; the sole current production consumer
+    /// (`warm.rs`) submits only `Visible`, so in a non-test build this variant is unconstructed.
+    #[allow(dead_code)]
     Idle,
 }
 
@@ -33,25 +34,13 @@ impl Queue {
     }
 }
 
-/// Bounded priority decode pool: Visible (grid/now-playing tiles) ahead of Idle (background
-/// upkeep, e.g. the startup disk-cache prune), with cancellation of scrolled-away work. Size =
-/// clamp(available_parallelism - 2, 2..=12), leaving several cores for UI + audio (rune runs its
-/// own pool for its built-in formats).
+/// Bounded priority worker pool: Visible jobs ahead of Idle (background upkeep). Size =
+/// clamp(available_parallelism - 2, 2..=12), leaving several cores for UI + audio (rune runs
+/// its own pool for its built-in formats). A generic utility, no longer media-specific: core's
+/// `soul-audio-media::MediaStore` schedules its own decodes now, so the one remaining consumer
+/// is `warm.rs`'s off-thread browse-model builder (`Warmer`).
 pub(crate) struct PoolHandle {
     shared: Arc<(Mutex<Queue>, Condvar)>,
-}
-
-/// The pool width: one decode worker per core, less a couple reserved for the UI + audio threads,
-/// capped at 12. The pool provides GRID throughput (many different scans decoding at once = the
-/// cold grid fill): a single lone image is unchanged by this (see the viewer-tier rayon runner in
-/// `decode::decode_jxl_rgba_parallel`). The flat ceiling of 6 used here previously wasted ~10 cores
-/// on a 16-core box during a grid fill; growing it to 12 roughly doubles grid throughput there
-/// while still leaving >=4 cores free. Small boxes are ~unchanged (a 4-core box: 2, an 8-core: 6),
-/// and `saturating_sub(2)` keeps a conservative audio/UI headroom on small/old hardware. The cap
-/// of 12 also bounds transient decode memory (~44 MB per 4072x2716 RGBA frame in flight).
-pub(crate) fn pool_size() -> usize {
-    let n = std::thread::available_parallelism().map_or(4, |p| p.get());
-    n.saturating_sub(2).clamp(2, 12)
 }
 
 impl PoolHandle {
@@ -106,32 +95,6 @@ impl PoolHandle {
         }
         cv.notify_one();
     }
-
-    pub(crate) fn cancel(&self, token: u64) {
-        let (lock, _cv) = &*self.shared;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // Only remember a cancellation for a token that is actually still queued. A `cancelled`
-        // entry is cleared only when its exact token is later dequeued (`Queue::pop`), so
-        // recording a token that already ran, finished, or was never queued would leak forever,
-        // and scroll-cancellation (Task 4) would grow the set without bound.
-        let still_queued = q
-            .visible
-            .iter()
-            .chain(q.idle.iter())
-            .any(|(t, _)| *t == token);
-        if still_queued {
-            q.cancelled.insert(token);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cancelled_len(&self) -> usize {
-        let (lock, _cv) = &*self.shared;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancelled
-            .len()
-    }
 }
 
 impl Drop for PoolHandle {
@@ -149,40 +112,7 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn pool_size_is_clamped() {
-        assert!((2..=12).contains(&pool_size()));
-    }
-
-    /// The pool-size formula: `clamp(available_parallelism - 2, 2..=12)`. Pinned on representative
-    /// core counts so the "grow the ceiling with the machine, keep small boxes conservative"
-    /// intent (decoder-perf Win 1) cannot silently regress. Small boxes (2-8 cores) stay at or
-    /// below the old flat ceiling of 6; big boxes grow to the new ceiling of 12 (leaving >=4 cores
-    /// for audio/UI), instead of wasting them on the old hard cap of 6.
-    #[test]
-    fn pool_size_formula_grows_the_ceiling_with_the_machine() {
-        let sized = |n: usize| n.saturating_sub(2).clamp(2, 12);
-        assert_eq!(sized(1), 2, "a 1-core box floors at 2");
-        assert_eq!(sized(2), 2, "a 2-core box floors at 2");
-        assert_eq!(sized(4), 2, "a 4-core box stays conservative for audio/UI");
-        assert_eq!(
-            sized(8),
-            6,
-            "an 8-core box is unchanged from the old ceiling"
-        );
-        assert_eq!(
-            sized(16),
-            12,
-            "a 16-core box doubles to the new ceiling of 12"
-        );
-        assert_eq!(
-            sized(64),
-            12,
-            "a huge box is capped at 12 (memory + diminishing returns)"
-        );
-    }
-
-    #[test]
-    fn visible_runs_before_idle_and_cancel_skips() {
+    fn visible_runs_before_idle() {
         let pool = PoolHandle::new(1); // single worker => deterministic order
         let (tx, rx) = mpsc::channel::<&'static str>();
         // Block the one worker on a gate so we can enqueue out of priority order first.
@@ -210,11 +140,9 @@ mod tests {
                 a.send("idle").ok();
             }),
         );
-        pool.submit(3, Priority::Idle, Box::new(|| {})); // will be cancelled
-        pool.cancel(3);
         let v = tx.clone();
         pool.submit(
-            4,
+            3,
             Priority::Visible,
             Box::new(move || {
                 v.send("visible").ok();
@@ -228,11 +156,6 @@ mod tests {
             "visible jumps ahead of queued idle"
         );
         assert_eq!(rx.recv().unwrap(), "idle");
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err(),
-            "cancelled never ran"
-        );
     }
 
     #[test]
@@ -255,22 +178,6 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             "alive",
             "the worker survived the panic and ran the next job"
-        );
-    }
-
-    #[test]
-    fn cancel_of_unqueued_tokens_does_not_grow_the_cancelled_set() {
-        // Cancelling a token that already ran, finished, or was never queued must not leak into
-        // the `cancelled` set (it is otherwise only cleared when its exact token is dequeued), or
-        // scroll-cancellation (Task 4) would grow it without bound.
-        let pool = PoolHandle::new(2);
-        for t in 0..10_000u64 {
-            pool.cancel(t); // none of these tokens are queued
-        }
-        assert_eq!(
-            pool.cancelled_len(),
-            0,
-            "cancelling never-queued tokens must not accumulate"
         );
     }
 }

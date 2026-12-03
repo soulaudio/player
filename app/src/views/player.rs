@@ -5,9 +5,6 @@
 //! it at.
 #![forbid(unsafe_code)]
 
-use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
 use std::path::Path;
 
 use rune::tok::motion;
@@ -131,70 +128,6 @@ const ROW_GAP: f32 = space::SM;
 const BTN_SIZE: f32 = 32.0;
 const PLAY_SIZE: f32 = 40.0;
 
-/// A size-bounded insertion-ordered (FIFO) cache: at most `cap` live entries; inserting
-/// a NEW key past the cap evicts the oldest-inserted one. Used for the decoded-cover
-/// caches so browsing a large library can't grow them without bound. FIFO (not strict
-/// LRU) keeps reads borrow-free (`get` is `&self`), and under a forward scroll the
-/// oldest-inserted cover is also the least likely to be revisited.
-pub(crate) struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
-    /// Keys in insertion order; the front is the next eviction victim.
-    order: VecDeque<K>,
-    cap: usize,
-}
-
-impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
-    // `pub(crate)` so the unified media module (`crate::media`) reuses this same FIFO-bounded
-    // cache for its negative / has-art / placeholder / stamp caches rather than duplicating it.
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            cap: cap.max(1),
-        }
-    }
-
-    pub(crate) fn get<Q>(&self, k: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.get(k)
-    }
-
-    pub(crate) fn insert(&mut self, k: K, v: V) {
-        if !self.map.contains_key(&k) {
-            self.order.push_back(k.clone());
-            while self.order.len() > self.cap {
-                if let Some(evict) = self.order.pop_front() {
-                    self.map.remove(&evict);
-                }
-            }
-        }
-        self.map.insert(k, v);
-    }
-
-    // `pub(crate)` so `media::MediaCache::forget_path` can invalidate a replaced custom
-    // cover across its negative/placeholder/stamp caches (all `BoundedCache`).
-    // Transient `#[allow(dead_code)]`: the old-media `forget_path` (its only caller) is orphaned
-    // now that the Edit-Artwork crop moved to media_v2; removed with old media in the finalize.
-    #[allow(dead_code)]
-    pub(crate) fn remove<Q>(&mut self, k: &Q)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if self.map.remove(k).is_some() {
-            self.order.retain(|x| x.borrow() != k);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
-    }
-}
-
 fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -222,12 +155,13 @@ pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
         .or_else(|| t.artist.as_deref().and_then(artist_seed))
 }
 
-/// The best tier of a resolved [`MediaFrame`] available RIGHT NOW: the decoded cover if ready,
-/// else its instant ThumbHash placeholder (a ~32px blur-up, present on a disk hit / revisit),
-/// else the neutral skeleton tile. The view never blocks on a decode, so a browse grid paints its
-/// structure + skeleton tiles immediately and fills in as covers resolve off the pool (F4).
+/// The best tier of a resolved [`MediaFrameV2`](crate::media::MediaFrameV2) available RIGHT
+/// NOW: the decoded cover if ready, else its instant ThumbHash placeholder (a ~32px blur-up,
+/// present on a disk hit / revisit), else the neutral skeleton tile. The view never blocks on a
+/// decode, so a browse grid paints its structure + skeleton tiles immediately and fills in as
+/// covers resolve off the store (F4).
 pub(crate) fn image_el(
-    frame: crate::media::MediaFrame,
+    frame: crate::media::MediaFrameV2,
     size: f32,
     corner: f32,
     p: &Palette,
@@ -254,18 +188,6 @@ pub(crate) fn image_el(
     cover_placeholder(size, corner, p)
 }
 
-/// Adapt `media_v2`'s (`MediaCacheV2`) progressive frame to the shape [`image_el`] draws.
-/// `MediaFrameV2` and the old `MediaFrame` carry the identical `{ full, placeholder }` fields
-/// (the wrapper mirrors the old cache's shape on purpose) but are distinct nominal types, so the
-/// rewired helpers below funnel through here rather than widening `image_el`'s own signature -
-/// `detail_page.rs`'s still-not-rewired `image_el` call (Task 10) keeps compiling unchanged.
-fn frame_v2(f: crate::media::MediaFrameV2) -> crate::media::MediaFrame {
-    crate::media::MediaFrame {
-        full: f.full,
-        placeholder: f.placeholder,
-    }
-}
-
 /// An artist avatar: the cover track's real art if it has any, else the generated cover
 /// seeded by the **artist** (not the album), so an art-less artist keeps one look everywhere.
 pub fn artist_cover(
@@ -289,7 +211,7 @@ pub fn artist_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover TILE at `size` pt: the track's decoded art if ready, else its generated
@@ -347,7 +269,7 @@ fn track_cover(
         _ => MediaRequest::TrackCover(id),
     };
     let frame = s.media_v2.image(req, want);
-    image_el(frame_v2(frame), size, corner, p, fit)
+    image_el(frame, size, corner, p, fit)
 }
 
 /// A rounded cover box at `size` pt showing the generated gradient for `seed` (the deterministic
@@ -359,7 +281,7 @@ pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scal
         MediaRequest::Generated(seed),
         DisplaySize { px: size, scale },
     );
-    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -377,7 +299,7 @@ pub fn cover_from_path(
     let frame = s
         .media_v2
         .image_from_path(path, DisplaySize { px: size, scale });
-    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
@@ -402,7 +324,7 @@ pub fn remote_album_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame_v2(frame), size, corner, p, SurfaceFit::Fill)
+    image_el(frame, size, corner, p, SurfaceFit::Fill)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a
@@ -931,58 +853,10 @@ mod tests {
     use rune::{Cx, El, Env, Mods, Runtime, Tx, WheelEvent};
     use soul_player_host::PlayerHandle;
 
-    use super::{
-        BoundedCache, generated_seed_for_track, group_remote_source, player_panel,
-        wheel_volume_delta,
-    };
+    use super::{generated_seed_for_track, group_remote_source, player_panel, wheel_volume_delta};
     use crate::State;
     use crate::config;
     use crate::media::{CoreDisplaySize, MediaCacheV2, MediaRequest};
-
-    /// The cover caches must stay BOUNDED: browsing a large library decodes one cover
-    /// per distinct track id scrolled past, each tens to hundreds of KB, so an
-    /// unbounded cache grows monotonically toward an OOM over a session. A new key past
-    /// the cap evicts the oldest-inserted entry; the cache never exceeds `cap`.
-    #[test]
-    fn bounded_cache_evicts_the_oldest_past_the_cap() {
-        let mut c: BoundedCache<u32, u32> = BoundedCache::new(3);
-        c.insert(1, 10);
-        c.insert(2, 20);
-        c.insert(3, 30);
-        assert_eq!(c.len(), 3);
-
-        // A fourth distinct key evicts the oldest (1), staying at the cap.
-        c.insert(4, 40);
-        assert_eq!(c.len(), 3, "the cache never grows past its cap");
-        assert!(c.get(&1).is_none(), "the oldest-inserted entry was evicted");
-        assert_eq!(c.get(&4), Some(&40), "the newest entry is kept");
-        assert_eq!(c.get(&2), Some(&20), "a mid entry still present");
-
-        // Re-inserting an existing key updates its value without growing or evicting.
-        c.insert(2, 22);
-        assert_eq!(c.len(), 3);
-        assert_eq!(c.get(&2), Some(&22), "an existing key is updated in place");
-        assert_eq!(c.get(&3), Some(&30), "re-insert evicts nothing");
-
-        // After a removal the slot is freed, so a new key does not evict.
-        c.remove(&3);
-        assert_eq!(c.len(), 2);
-        c.insert(5, 50);
-        assert_eq!(c.len(), 3);
-        assert_eq!(c.get(&4), Some(&40), "no eviction while under the cap");
-    }
-
-    /// A tiny cap is clamped to at least 1 so `insert` can never divide the working set
-    /// to nothing (or loop forever evicting).
-    #[test]
-    fn bounded_cache_cap_is_at_least_one() {
-        let mut c: BoundedCache<u32, u32> = BoundedCache::new(0);
-        c.insert(1, 10);
-        c.insert(2, 20);
-        assert_eq!(c.len(), 1, "cap 0 is clamped to 1");
-        assert_eq!(c.get(&2), Some(&20));
-        assert!(c.get(&1).is_none());
-    }
 
     /// A notched mouse wheel steps the researched 5% per notch, up on scroll-up
     /// (dy > 0) and down on scroll-down, regardless of the notch's magnitude.

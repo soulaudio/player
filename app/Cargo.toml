@@ -85,8 +85,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.jxl_transforms]
 opt-level = 3
-[profile.dev.package.jpeg-decoder]
-opt-level = 3
 [profile.dev.package.rune]
 opt-level = 3
 
@@ -156,26 +154,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # only decoder for the format. Replaced `jxl-oxide 0.12` (a per-scan ~5-6x cold
 # win once fed a real rayon `JxlParallelRunner`; see `media/decode.rs`).
 jxl = "0.8"
-# The rayon-backed `JxlParallelRunner` for `jxl` (the lower-level `process()`
-# loop takes a parallel runner; feeding it rayon is what turns a ~470 ms single-
-# threaded scan decode into ~90-110 ms). Already transitive via the old
-# jxl-oxide/jxl-render graph, so no new supply-chain surface; made direct here.
-# MIT OR Apache-2.0, clears the policy gate.
-rayon = "1"
-# libjpeg-style scaled JPEG decode (1/8,1/4,1/2 IDCT) for the JPEG cover/scan
-# path: `image`'s `zune-jpeg` backend has no reduced-res decode, so a cover
-# decoded for a small tile pays a full-res IDCT. Same org as `image`
-# (image-rs), MIT OR Apache-2.0, clears the policy gate. Used only by
-# `media/decode.rs`'s JPEG-at-scale path; `image` stays the decoder for
-# every other format.
-jpeg-decoder = "0.3"
-# ThumbHash: a ~23-byte perceptual hash computed from a decoded thumbnail, decoded
-# back to a ~32px blurred RGBA placeholder shown instantly under a still-loading
-# image (the blur-up crossfade lands in a later task). Pure Rust, ZERO dependencies,
-# MIT (already on `deny.app.toml`'s allow-list), so it clears the licence/source/ban
-# gates with no new entry. Stored in the disk thumb cache's sidecar and computed
-# app-side, so no core/.soulidx format change is needed.
-thumbhash = "0.1"
 # Enumerate connected monitors (stateless `DisplayInfo::all()`, no event loop) to
 # clamp a restored window on-screen when a display was unplugged / resized. Its
 # Windows backend uses `windows 0.62` (our exact pin, no version split) and it's

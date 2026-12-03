@@ -19,7 +19,7 @@ use rune::{Color, Cursor, El, GrowthSpec, SurfaceFit, col, el, icon, row, text};
 use soul_player_host::{ImageFormat, SideRole};
 
 use crate::State;
-use crate::media::{self, CoreDisplaySize, decode::Decode};
+use crate::media::CoreDisplaySize;
 use crate::scans::{ScanItem, ScanModel, group_by_disc};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -66,6 +66,15 @@ enum CellKind {
     Decoding,
 }
 
+/// Whether a scan's catalog `format` can NEVER decode, so the cell shows the broken icon now
+/// rather than a decoding placeholder. Reproduces core `soul-audio-media::decode`'s Broken
+/// classification (Avif/Heic, or an unknown/absent format); that predicate is `pub(crate)` inside
+/// the pinned crate and not re-exported through the host, so it is mirrored here.
+/// FOLLOWUP: expose core's `is_decodable` through `soul-player-host` and route this through it.
+fn format_is_undecodable(format: Option<ImageFormat>) -> bool {
+    matches!(format, Some(ImageFormat::Avif | ImageFormat::Heic) | None)
+}
+
 /// The cell state for a request outcome: `(a texture came back, that texture errored,
 /// the scan's format)`. An errored or absent-but-undecodable scan is Broken; an absent
 /// decodable scan is still Decoding (its worker has not landed yet). Pure.
@@ -74,7 +83,7 @@ fn cell_kind(has_image: bool, image_errored: bool, format: Option<ImageFormat>) 
         (true, false) => CellKind::Thumb,
         (true, true) => CellKind::Broken,
         (false, _) => {
-            if media::decode::decode_kind(format) == Decode::Broken {
+            if format_is_undecodable(format) {
                 CellKind::Broken
             } else {
                 CellKind::Decoding

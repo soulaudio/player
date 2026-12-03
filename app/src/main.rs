@@ -1212,17 +1212,11 @@ struct State {
     /// Last track id a now-playing toast was considered for, independent of the
     /// media session (`media_last_id`) so the toast fires on every platform.
     notify_last_id: Option<u32>,
-    /// The unified media-loading cache (`media::MediaCache`): covers, artists, generated,
-    /// custom images AND the album-scans gallery decode through one priority pool into a
-    /// byte-budgeted LRU + content-addressed disk thumb cache, with ThumbHash placeholders.
-    /// Wired with the app's `Waker` in `setup_art`.
-    media: media::MediaCache,
-    /// The new core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCacheV2`),
-    /// being incrementally adopted in place of `media` above (Tasks 8-13): wired, given the
-    /// `AppHandle`, rebound on every library swap, and pumped alongside `media` (`setup_art`,
-    /// `reapply_sort`, `view`), so it is already warm for whichever view a later task (9-11)
-    /// points at it. Nothing reads its output yet; once every call site is migrated, Task 13
-    /// deletes `media`/the old `media::*` modules and this field takes over the `media` name.
+    /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCacheV2`): covers,
+    /// artists, generated, custom images AND the album-scans gallery resolve through it.
+    /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
+    /// each frame (`view`) so a decode that lands while the app is idle still appears. A later
+    /// step renames this field to `media` and drops the `V2` suffixes crate-wide.
     media_v2: media::MediaCacheV2,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
@@ -1524,7 +1518,6 @@ impl State {
             tray_last_playing: false,
             focused: true,
             notify_last_id: None,
-            media: media::MediaCache::new(),
             media_v2: media::MediaCacheV2::new(),
             scans_viewer: None,
             cover_viewer: None,
@@ -4050,18 +4043,12 @@ mod state_ops;
 pub(crate) use state_ops::*;
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Drain the media cache's completion mailbox every frame: a decode finishes on the
-    // priority pool, lands its texture + ThumbHash sidecar in the mailbox, and is uploaded
-    // into the cache HERE on the UI thread. A worker also pokes `pump` via `AppHandle::update`
-    // when it finishes, but pumping each frame guarantees a decoded cover appears even for a
-    // request issued before the app handle was wired (`pump` is interior-mutable, so `&State`
-    // suffices and there is no per-frame tag read or disk I/O when the mailbox is empty).
-    s.media.pump();
-    // Drain the new wrapper's mailbox too (Task 8), same reasoning: `on_ready` already pokes
-    // it via `AppHandle::update` when a decode lands, but pumping every frame guarantees a
-    // decoded cover appears even for a request issued before the first `rebind_library`/
-    // `set_app_handle` wired the store up. A no-op (empty drain) while `media_v2` is unwired
-    // or idle, since no view requests through it yet.
+    // Drain the media wrapper's completion mailbox every frame: a decode finishes on core's
+    // store, lands its texture in the mailbox, and is uploaded into the cache HERE on the UI
+    // thread. `on_ready` already pokes `pump` via `AppHandle::update` when a decode lands, but
+    // pumping each frame guarantees a decoded cover appears even for a request issued before
+    // the first `rebind_library`/`set_app_handle` wired the store up (`pump` is interior-
+    // mutable, so `&State` suffices, and it is a no-op empty drain when nothing landed).
     s.media_v2.pump();
     // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
     // playlist resolution, or scan model lands in its memo cache here on the UI thread,
@@ -4977,13 +4964,12 @@ fn start_taskbar_icon_theming(
     let _ = (hwnd, tray_host, ah);
 }
 
-/// `AppSpec::setup`: wires the app's `Waker` into the unified media cache (covers, artists,
+/// `AppSpec::setup`: wires the app's `Waker` into the media wrapper (covers, artists,
 /// custom/generated images and the album-scans gallery; cheat-sheet §5b/§6a) so a decoded cover
-/// or scan wakes a redraw instead of needing a poll loop.
+/// or scan wakes a redraw instead of needing a poll loop. The wrapper stays idle (`store` is
+/// `None`) until the first `rebind_library` call (`reapply_sort`, below) builds it over the
+/// live library.
 fn setup_art(s: &mut State, waker: Waker) {
-    s.media.wire(waker.clone());
-    // Wire the new wrapper too (Task 8): it stays idle (`store` is `None`) until the first
-    // `rebind_library` call (`reapply_sort`, below) builds it over the live library.
     s.media_v2.wire(waker);
     // Spin up the off-thread browse-model builder too (F-P1), so a cold first visit to
     // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy

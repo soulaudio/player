@@ -19,9 +19,11 @@
 //! fresh `index.toml`; it never opens another playlist's file.
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use soul_player_host::{HexU64, TrackLocator, TrackRef};
@@ -164,6 +166,18 @@ pub struct PlaylistStore {
     playlists: BTreeMap<PlaylistId, Loaded>,
     order: Vec<PlaylistId>,
     next_id: PlaylistId,
+    /// Bumped by [`Self::persist_manifest`], which every real mutation (create, rename,
+    /// delete, entry add/remove/move, description, custom cover, heal, rekey) already
+    /// runs through exactly when something changed, so it's a single safe choke point
+    /// for invalidating [`Self::list`]'s cache rather than a bump hand-added at every
+    /// mutating call site (easy to miss one and leave `list()` stale forever).
+    revision: u64,
+    /// [`Self::list`]'s memoized result, keyed by `revision`. The Playlists grid calls
+    /// `list()` once for the page PLUS once per visible card (`State::playlist_cover_ids`
+    /// re-derives its own fingerprint from the full list on every call, cache hit or not),
+    /// so an O(playlists) rebuild per call was an O(playlists²) cost every frame; this
+    /// makes every call but the first (per mutation) a cheap `Rc` clone.
+    list_cache: RefCell<Option<(u64, Rc<[PlaylistSummary]>)>>,
 }
 
 /// A lightweight row for a listing UI: no need to pull every entry of every
@@ -216,6 +230,21 @@ fn slug_of_folder(folder: &str, id: PlaylistId) -> String {
 fn read_playlist_file(folder_dir: &Path) -> Option<Playlist> {
     let body = fs::read_to_string(folder_dir.join("playlist.toml")).ok()?;
     toml::from_str(&body).ok()
+}
+
+/// Clear `playlist.custom_cover` if the file it names is missing from `folder_dir`
+/// (e.g. deleted out of band, bypassing the store). Called ONCE per playlist, at LOAD
+/// time, so [`PlaylistStore::custom_cover_path`] can trust the in-memory field with NO
+/// per-call stat, mirroring `CoverStore::cover_path`'s "F5 dropped the per-call is_file
+/// stat" (the store's OWN mutations, `set_custom_cover`/`clear_custom_cover`, already
+/// keep the field correct in between loads, since they only set it after a successful
+/// copy and clear it unconditionally on delete).
+fn validate_custom_cover(folder_dir: &Path, playlist: &mut Playlist) {
+    if let Some(name) = &playlist.custom_cover
+        && !folder_dir.join(name).is_file()
+    {
+        playlist.custom_cover = None;
+    }
 }
 
 /// Write `playlist` as `<dir>/<folder>/playlist.toml`, creating the folder if
@@ -280,7 +309,7 @@ impl PlaylistStore {
         {
             return store;
         }
-        let rebuilt = Self::rebuild_from_folders(&dir);
+        let mut rebuilt = Self::rebuild_from_folders(&dir);
         rebuilt.persist_manifest();
         rebuilt
     }
@@ -296,7 +325,9 @@ impl PlaylistStore {
         let mut order = Vec::with_capacity(entries.len());
         for e in entries {
             let folder = folder_name(&e.slug, e.id);
-            let playlist = read_playlist_file(&dir.join(&folder))?;
+            let folder_dir = dir.join(&folder);
+            let mut playlist = read_playlist_file(&folder_dir)?;
+            validate_custom_cover(&folder_dir, &mut playlist);
             playlists.insert(e.id, Loaded { folder, playlist });
             order.push(e.id);
         }
@@ -305,6 +336,7 @@ impl PlaylistStore {
             playlists,
             order,
             next_id,
+            ..Default::default()
         })
     }
 
@@ -323,7 +355,8 @@ impl PlaylistStore {
                 let Some(folder) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
-                if let Some(playlist) = read_playlist_file(&path) {
+                if let Some(mut playlist) = read_playlist_file(&path) {
+                    validate_custom_cover(&path, &mut playlist);
                     found.push((folder, playlist));
                 }
             }
@@ -340,11 +373,16 @@ impl PlaylistStore {
             playlists,
             order,
             next_id,
+            ..Default::default()
         }
     }
 
     /// Rewrite `index.toml` from the current in-memory state (best-effort).
-    fn persist_manifest(&self) {
+    fn persist_manifest(&mut self) {
+        // Every real mutation runs through here exactly when something `list()`'s
+        // summaries could depend on changed, so this is the single safe choke point
+        // for invalidating its cache (see the `revision`/`list_cache` doc comments).
+        self.revision = self.revision.wrapping_add(1);
         let dir = playlist_store_path();
         if fs::create_dir_all(&dir).is_err() {
             return;
@@ -572,9 +610,21 @@ impl PlaylistStore {
         self.playlists.get(&id).map(|l| &l.playlist)
     }
 
-    /// Every loaded playlist as a lightweight summary, in manifest order.
-    pub fn list(&self) -> Vec<PlaylistSummary> {
-        self.order
+    /// Every loaded playlist as a lightweight summary, in manifest order. Memoized by
+    /// `revision` (see the field doc): the Playlists grid's page-level call plus its
+    /// per-card cover lookup (`State::playlist_cover_ids`, which re-derives its own
+    /// fingerprint from the full list on EVERY call, cache hit or not) made this
+    /// O(playlists) rebuild run ~once per visible card per frame, i.e. O(playlists²); a
+    /// steady frame (no create/rename/delete/entry/cover mutation since) is now a cheap
+    /// `Rc` clone instead.
+    pub fn list(&self) -> Rc<[PlaylistSummary]> {
+        if let Some((rev, cached)) = self.list_cache.borrow().as_ref()
+            && *rev == self.revision
+        {
+            return cached.clone();
+        }
+        let built: Rc<[PlaylistSummary]> = self
+            .order
             .iter()
             .filter_map(|id| {
                 let loaded = self.playlists.get(id)?;
@@ -586,7 +636,9 @@ impl PlaylistStore {
                     custom_cover: self.custom_cover_path(*id),
                 })
             })
-            .collect()
+            .collect();
+        *self.list_cache.borrow_mut() = Some((self.revision, built.clone()));
+        built
     }
 
     /// Validate `src` (an accepted image extension, lowercased, and at most
@@ -639,14 +691,18 @@ impl PlaylistStore {
         self.mutate(id, |p| p.custom_cover = None);
     }
 
-    /// The absolute path to playlist `id`'s current cover file, if
-    /// `custom_cover` is set AND that file still exists on disk (a
-    /// set-but-missing file, e.g. deleted out-of-band, resolves to `None`).
+    /// The absolute path to playlist `id`'s current cover file, if `custom_cover` is
+    /// set. A single map lookup with NO filesystem stat: `custom_cover` is validated
+    /// once at load time ([`validate_custom_cover`]) and kept correct in between loads
+    /// by every mutation (`set_custom_cover` only sets it after the copy succeeds;
+    /// `clear_custom_cover` always clears it), so a browse grid's per-card, several-
+    /// times-a-frame call trusts it, mirroring `CoverStore::cover_path`'s "F5 dropped
+    /// the per-call is_file stat". A cover deleted OUT OF BAND is caught on the NEXT
+    /// load, not instantly (same tradeoff `CoverStore` makes).
     pub fn custom_cover_path(&self, id: PlaylistId) -> Option<PathBuf> {
         let loaded = self.playlists.get(&id)?;
         let name = loaded.playlist.custom_cover.as_ref()?;
-        let path = playlist_store_path().join(&loaded.folder).join(name);
-        path.is_file().then_some(path)
+        Some(playlist_store_path().join(&loaded.folder).join(name))
     }
 }
 

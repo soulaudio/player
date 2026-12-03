@@ -310,6 +310,11 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
     }
 }
 
+/// Max depth of the navigation back-stack. Deep enough that Back covers any realistic
+/// drill-down, bounded so an endless card-to-card walk cannot grow `nav_history` without end
+/// over a long session (it is only otherwise cleared by a top-level sidebar click).
+const NAV_HISTORY_CAP: usize = 64;
+
 /// One entry in the navigation back-stack: a full location (route + which
 /// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
 #[derive(Clone, PartialEq)]
@@ -353,6 +358,14 @@ pub(crate) fn navigate_to(
     let current = here(s);
     if current != target {
         s.nav_history.push(current);
+        // Cap the back-stack depth. An endless card-to-card walk (album -> artist link -> another
+        // album -> ...) only ever pushes here, and the stack is fully cleared only by a top-level
+        // sidebar click, so without a cap the Vec grows unbounded over a long browsing session.
+        // Back only ever walks the most-recent entries; drop the oldest beyond the cap.
+        if s.nav_history.len() > NAV_HISTORY_CAP {
+            let overflow = s.nav_history.len() - NAV_HISTORY_CAP;
+            s.nav_history.drain(0..overflow);
+        }
     }
     s.route = route;
     s.open_album = open_album;
@@ -2290,7 +2303,7 @@ impl State {
         let summaries = self.playlists.list();
         let lib_fp = self.library_fingerprint();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for sum in &summaries {
+        for sum in summaries.iter() {
             sum.id.hash(&mut h);
             for loc in &sum.cover {
                 loc.key().hash(&mut h);
@@ -2307,7 +2320,7 @@ impl State {
         // then slice the flat result back out per playlist.
         let mut all_locs: Vec<soul_player_host::TrackLocator> = Vec::new();
         let mut spans: Vec<(soul_player_host::PlaylistId, usize, usize)> = Vec::new();
-        for sum in &summaries {
+        for sum in summaries.iter() {
             let start = all_locs.len();
             all_locs.extend(sum.cover.iter().cloned());
             spans.push((sum.id, start, sum.cover.len()));

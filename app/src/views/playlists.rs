@@ -124,6 +124,37 @@ fn playlist_cover_el(
 /// has a durable id (unlike an album, keyed by name/slot), so a specific playlist
 /// stays addressable across filtering.
 fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32, scale: f32) -> El {
+    use crate::views::queue::theme_token;
+    // Memoized like album_card/artist_card: a steady re-render (a playback tick, or a scroll
+    // commit over already-built cards) reuses the card instead of rebuilding its ~10 format!/
+    // clone/El nodes. The version captures everything the card's appearance depends on; a playlist
+    // has a durable id, so the card stays addressable across filtering/reorder.
+    let version = (
+        summary.id,
+        summary.count,
+        summary.name.clone(),
+        summary.custom_cover.clone(),
+        summary.cover.len(),
+        s.media.art_generation(),
+        theme_token(p),
+        card_w.to_bits(),
+        scale.to_bits(),
+    );
+    rune::memo(
+        format!("playlist-card-{}", summary.id),
+        version,
+        move || playlist_card_inner(s, p, summary, card_w, scale),
+    )
+}
+
+fn playlist_card_inner(
+    s: &State,
+    p: &Palette,
+    summary: &PlaylistSummary,
+    card_w: f32,
+    scale: f32,
+) -> El {
+    crate::views::media_card::note_card_build();
     let id = summary.id;
     let which = playlist_cover(s, summary, card_w, scale);
     let seed = soul_player_host::generated_cover::playlist_seed(&summary.name).unwrap_or(0);
@@ -251,7 +282,7 @@ pub fn new_playlist_overlay(s: &State, p: &Palette) -> Option<El> {
 const PLAYLIST_CAPTION_H: f32 = 48.0;
 
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
-    let summaries: Rc<[PlaylistSummary]> = s.playlists.list().into();
+    let summaries: Rc<[PlaylistSummary]> = s.playlists.list();
     let q = s.playlist_search.text.to_lowercase();
     // Search narrows to a list of INDICES into `summaries`, so the grid can be
     // virtualized (only on-screen cards mount) the same way the Albums grid is.

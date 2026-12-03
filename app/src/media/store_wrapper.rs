@@ -22,17 +22,14 @@ use crate::State;
 use crate::scans::ScanItem;
 
 /// Decoded-texture memory budget (bytes). 160 MB, matching the old `MediaCache::MEM_BUDGET`.
-#[allow(dead_code)] // wired into `ByteLru::new(MEM_BUDGET)` once Task 4 lands.
 pub(crate) const MEM_BUDGET: usize = 160 * 1024 * 1024;
 
 /// The texture-cache slot: a request plus the resolution bucket, so a 40pt tile and a 460pt
 /// hero of the SAME source never collide on one texture. The request is core's `MediaRequest`.
-#[allow(dead_code)] // indexes `ByteLru`/`MediaCache::tex` once Task 4 lands.
 pub(crate) type MapKey = (soul_player_host::media::MediaRequest, u32);
 
 /// The display-size to tier rule (ported from the deleted `media/key.rs`): a tile (<= 512
 /// device px) draws Thumb; a larger request draws Full.
-#[allow(dead_code)] // consumed by `MediaCache::image`/`cache_bucket` once Task 4 lands.
 pub(crate) fn tier_for(want: DisplaySize) -> Tier {
     if (want.px * want.scale).round() <= 512.0 {
         Tier::Thumb
@@ -42,7 +39,6 @@ pub(crate) fn tier_for(want: DisplaySize) -> Tier {
 }
 
 /// Target longest-side pixels for a tier (device px).
-#[allow(dead_code)] // consumed by `MediaCache::schedule`/`cache_bucket` once Task 4 lands.
 pub(crate) fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     let dev = (want.px * want.scale).round();
     match tier {
@@ -53,7 +49,6 @@ pub(crate) fn target_px(tier: Tier, want: DisplaySize) -> u32 {
 }
 
 /// Fold a thumb target to a canonical bucket (128/256/512).
-#[allow(dead_code)] // consumed by `cache_bucket` once Task 4 lands.
 pub(crate) fn size_bucket(target: u32) -> u32 {
     match target {
         0..=128 => 128,
@@ -65,7 +60,6 @@ pub(crate) fn size_bucket(target: u32) -> u32 {
 /// The bucket a request folds to (the wrapper's texture-cache granularity). Full-tier
 /// requests also fold through `size_bucket(target_px(..))`, so a 460pt hero and a 2048pt
 /// viewer page of the same source keep separate textures.
-#[allow(dead_code)] // consumed by `MediaCache::image`'s `MapKey` construction once Task 4 lands.
 pub(crate) fn cache_bucket(want: DisplaySize) -> u32 {
     size_bucket(target_px(tier_for(want), want))
 }
@@ -80,7 +74,6 @@ pub(crate) fn path_key(path: &Path, want: DisplaySize) -> (PathBuf, u32) {
 
 /// A byte-budgeted LRU of decoded `rune::Image` textures (ported from the deleted
 /// `media/cache.rs`). Evicts the least-recently-used entry once total bytes exceed budget.
-#[allow(dead_code)] // consumed by `MediaCache::tex` once Task 4 lands.
 pub(crate) struct ByteLru<K: Eq + Hash + Clone> {
     map: HashMap<K, (Image, usize)>,
     order: VecDeque<K>,
@@ -89,7 +82,6 @@ pub(crate) struct ByteLru<K: Eq + Hash + Clone> {
 }
 
 impl<K: Eq + Hash + Clone> ByteLru<K> {
-    #[allow(dead_code)] // consumed by `MediaCache::new` once Task 4 lands.
     pub(crate) fn new(budget_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -98,7 +90,6 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
             budget: budget_bytes.max(1),
         }
     }
-    #[allow(dead_code)] // consumed by `MediaCache::image` once Task 4 lands.
     pub(crate) fn get(&mut self, k: &K) -> Option<Image> {
         if let Some((img, _)) = self.map.get(k) {
             let img = img.clone();
@@ -108,7 +99,6 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
             None
         }
     }
-    #[allow(dead_code)] // consumed by `MediaCache::absorb` once Task 4 lands.
     pub(crate) fn insert(&mut self, k: K, img: Image, size_bytes: usize) {
         if let Some((_, old)) = self.map.remove(&k) {
             self.bytes -= old;
@@ -125,7 +115,6 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
             }
         }
     }
-    #[allow(dead_code)] // consumed by `MediaCache::forget`/`pump` once Task 4 lands.
     pub(crate) fn remove(&mut self, k: &K) {
         if let Some((_, b)) = self.map.remove(k) {
             self.bytes -= b;
@@ -148,24 +137,19 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
 
 /// The app-side progressive frame: already-GPU-uploaded `rune::Image` handles (cheap to clone).
 /// Mirrors the old `media::mod::MediaFrame` shape the app's views already expect.
-#[allow(dead_code)] // constructed by `MediaCache::image`; consumed once Task 13 wires `MediaCache`
-// into `State` in place of the old wrapper.
 pub(crate) struct MediaFrame {
     pub(crate) placeholder: Option<Image>,
     pub(crate) full: Option<Image>,
 }
 
 /// The three buckets a request can occupy (mirrors core's own `BUCKETS`), for `forget`/`pump`.
-#[allow(dead_code)] // consumed by `MediaCache::forget`/`pump` once Task 13 wires `MediaCache` in.
 const BUCKETS: [u32; 3] = [128, 256, 512];
 
 /// Accepted custom-cover extensions (lowercased), matching core's `custom::COVER_EXTS`.
-#[allow(dead_code)] // consumed by `MediaCache::reload_custom_presence` once Task 13 wires `MediaCache` in.
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 /// FNV-1a 64, byte-identical to core's `custom::fnv1a64` and the old `covers::fnv1a64`, so a
 /// path-identity stem computed here matches one computed by core or the retired app code.
-#[allow(dead_code)] // consumed by `custom_stem` once Task 13 wires `MediaCache` in.
 pub(crate) fn fnv1a64(s: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
@@ -177,7 +161,6 @@ pub(crate) fn fnv1a64(s: &str) -> u64 {
 
 /// Slugify a name for a stem (lowercase, non-alnum -> '-', collapse, trim), matching core's
 /// `custom::slug` byte-for-byte.
-#[allow(dead_code)] // consumed by `custom_stem` once Task 13 wires `MediaCache` in.
 pub(crate) fn slug(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -196,8 +179,6 @@ pub(crate) fn slug(name: &str) -> String {
 /// The on-disk stem for an entity (matching core's `custom::album_stem`/`artist_stem`), so a
 /// cover written by core (or the retired app `CoverStore`) is recognized in place by the
 /// wrapper's own presence scan without re-deriving the scheme independently.
-#[allow(dead_code)] // consumed by `MediaCache::{has_custom,custom_path,set_custom,...}` once
-// Task 13 wires `MediaCache` in.
 pub(crate) fn custom_stem(entity: &MediaEntity) -> String {
     match entity {
         MediaEntity::Album(AlbumKey::Uid {
@@ -214,7 +195,6 @@ pub(crate) fn custom_stem(entity: &MediaEntity) -> String {
 /// so a warm tile is served without re-uploading and without paying core's per-get RGBA clone.
 /// `store` is `None` until a library first loads (and again whenever `rebind_library` is not yet
 /// called after a library swap).
-#[allow(dead_code)] // wired into `State` in place of the old `media::MediaCache` by Task 13.
 pub(crate) struct MediaCache {
     /// The rune GPU upload handle; `None` until `wire`.
     cache: Option<ImageCache>,
@@ -268,7 +248,6 @@ impl Default for MediaCache {
     }
 }
 
-#[allow(dead_code)] // wired into `State` in place of the old `media::MediaCache` by Task 13.
 impl MediaCache {
     pub(crate) fn new() -> Self {
         Self {

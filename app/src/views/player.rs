@@ -1072,16 +1072,10 @@ mod tests {
     /// every track of it shares one decoded image, it decodes, and it's the album's seed.
     ///
     /// The seed itself is checked against core's `soul_player_host::media::album_seed` (Task 9
-    /// moved `generated_seed_for_track` onto it), NOT the app's own (soon-deleted, Task 13)
-    /// `generated_cover::album_seed`. CONCERN found while rewiring: the two currently disagree,
-    /// because core's ported `soul-audio-media::generated` is still pinned at
-    /// `ALGO_VERSION == 1` while the app's `generated_cover.rs` has since bumped to
-    /// `ALGO_VERSION == 2` (the multi-blob look); so `media_session.rs`'s Now Playing art and
-    /// `genres.rs`'s cover (both still calling the app's `generated_cover` directly) now render
-    /// a DIFFERENT picture for the same art-less album/artist than this module's
-    /// `media`-routed tiles do. Flagged for the reviewer; fixing it means bumping core's
-    /// `ALGO_VERSION` back in sync, out of this task's scope since `generated.rs` lives in the
-    /// external `soul-audio-core` repo.
+    /// moved `generated_seed_for_track` onto it). Core and the app now agree: both pin
+    /// `ALGO_VERSION == 2` (the multi-blob look), so `media_session.rs`'s Now Playing art and
+    /// `genres.rs`'s cover (still calling the app's `generated_cover` directly) render the same
+    /// picture for a given art-less album/artist as this module's `media`-routed tiles do.
     #[test]
     fn art_less_tracks_get_their_albums_generated_cover() {
         use soul_player_host::media::album_seed;

@@ -1227,7 +1227,7 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
 /// Carry each snapshotted custom album cover to the album's identity AFTER the
 /// rescan: resolve where its representative track landed to the album's new
 /// identity in the live library, then a Move re-keys the cover
-/// ([`CoverStore::rekey_album_cover`], a no-op when an in-root move kept the same
+/// (`MediaCache::rekey_custom`, a no-op when an in-root move kept the same
 /// uid), a Copy copies it, and neither ever overwrites a cover the new identity
 /// already has. A move that did not land (failed/partial) resolves to nothing and
 /// is skipped.

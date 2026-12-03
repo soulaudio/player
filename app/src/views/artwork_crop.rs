@@ -6,7 +6,8 @@
 //!
 //! Storage stays NON-DESTRUCTIVE: confirming crops the source to a square,
 //! re-encodes it to a fresh temp PNG, and copies THAT into the custom-cover
-//! store (`crate::covers::CoverStore`); the music files are never touched.
+//! store (`MediaCache::set_custom`, backed by core's `CustomStore`); the music
+//! files are never touched.
 //!
 //! The dialogue is a centered, dim-backdrop modal mounted in `main.rs`'s overlay
 //! layer (like `add_to_playlist::overlay`), driven entirely off

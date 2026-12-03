@@ -391,7 +391,16 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     };
     for (i, &id) in artist.ids.iter().take(shown).enumerate() {
         if let Some(t) = s.track(id) {
-            top = top.child(track_row(s, p, t, &top_ids, i, &top_spec, scale));
+            top = top.child(track_row(
+                s,
+                p,
+                t,
+                &top_ids,
+                i,
+                &top_spec,
+                scale,
+                &format!("track-{}", t.id),
+            ));
         }
     }
     if artist.ids.len() > 5 {

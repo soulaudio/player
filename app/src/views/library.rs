@@ -317,14 +317,16 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     std::borrow::Cow::Owned(format!("track-{}", key_lib[key_vis[i]].id))
                 },
                 move |s: &State, i: usize| {
+                    let t = &build_lib[build_vis[i]];
                     track_row(
                         s,
                         &pal,
-                        &build_lib[build_vis[i]],
+                        t,
                         &build_ids,
                         i,
                         &spec,
                         scale,
+                        &format!("track-{}", t.id),
                     )
                 },
             )
@@ -830,5 +832,62 @@ mod tests {
                 vis.len(),
             );
         }
+    }
+
+    /// A steady re-render (a playback tick re-running the view with nothing a row depends
+    /// on changed) reuses every mounted track row: the shared row's `memo` holds, so the
+    /// build probe does not advance. Mirrors the album grid's
+    /// `a_steady_rerender_rebuilds_no_album_cards`. Without the row memo, every mounted row
+    /// rebuilt its text/cells/menu closures on every frame (the runtime re-runs the whole
+    /// view each playback tick), the dominant per-frame cost on a long track list.
+    #[test]
+    fn a_steady_rerender_reuses_every_mounted_row() {
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            let scale = cx.env().scale;
+            track_list(s, &p, cx, scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = (0..40u32).map(|i| tv(i, Some("FLAC"))).collect();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1400.0, 720.0), env);
+        // Reach the steady state the running app settles into a few frames after a page
+        // opens: run frames, draining the cover-decode pool each time, until the pane-width
+        // tier and the cover generation stop advancing. A Tracks row shows a cover, and a row
+        // CORRECTLY rebuilds when its cover lands (`art_generation` bumps), so the "memo
+        // holds" claim only applies once every visible cover is at rest.
+        // Drive to the steady state the running app reaches a few frames after a page opens:
+        // force a full view re-run each frame (as a playback tick does) and drain the decode
+        // pool, until a re-run rebuilds NO rows. The virtual window, the pane-width tier and
+        // the covers all settle within a few frames; once they have, the shared row's memo
+        // holds and a re-run reuses every mounted row. A regression (an unstable version, or
+        // the memo removed) never reaches 0 and trips the frame budget below.
+        let mut built_any = false;
+        let mut t = 0.0f64;
+        let mut steady = false;
+        for _ in 0..30 {
+            // `update` is queued (applied at the next frame's start), so settle BEFORE the
+            // frame that must observe a fully drained pool.
+            rt.update(|s: &mut State, _tx: &mut rune::Tx| s.media.settle());
+            rt.invalidate();
+            crate::views::track_row::reset_track_row_builds();
+            rt.frame(t);
+            t += 1.0;
+            let builds = crate::views::track_row::track_row_builds();
+            built_any |= builds > 0;
+            if builds == 0 {
+                steady = true;
+                break;
+            }
+        }
+        assert!(built_any, "the list built its visible rows at least once");
+        assert!(
+            steady,
+            "a forced re-render stopped rebuilding rows within the frame budget: the shared \
+             row's memo holds at steady state (every mounted row reused, no rebuild)"
+        );
     }
 }

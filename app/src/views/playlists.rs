@@ -123,6 +123,40 @@ fn playlist_cover_el(
 /// has a durable id (unlike an album, keyed by name/slot), so a specific playlist
 /// stays addressable across filtering.
 fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32, scale: f32) -> El {
+    use crate::views::queue::theme_token;
+    // Memoized like the album/artist cards (`media_card`): the playlists grid re-runs its
+    // build closure for every mounted card on a scroll-remount and every playback tick. The
+    // version captures everything the card draws: identity, the title and track count, the
+    // custom-cover path, the mosaic's size, the cover generation (a tile landing), the theme,
+    // and the responsive dimensions. `cover.len()` stands in for the mosaic (a reorder of the
+    // first few cover tracks without a count change is a negligible, nav-refreshed staleness).
+    let version = (
+        summary.id,
+        summary.count,
+        summary.name.as_str(),
+        summary.custom_cover.as_deref(),
+        summary.cover.len(),
+        s.media.art_generation(),
+        theme_token(p),
+        card_w.to_bits(),
+        scale.to_bits(),
+    );
+    rune::memo(
+        format!("playlist-card-{}", summary.id),
+        version,
+        move || playlist_card_inner(s, p, summary, card_w, scale),
+    )
+}
+
+/// A playlist card's real build (a `memo` MISS): see [`playlist_card`] for the memoization,
+/// which keys the result `playlist-card-{id}`.
+fn playlist_card_inner(
+    s: &State,
+    p: &Palette,
+    summary: &PlaylistSummary,
+    card_w: f32,
+    scale: f32,
+) -> El {
     let id = summary.id;
     let which = playlist_cover(s, summary, card_w, scale);
     let seed = soul_player_host::generated_cover::playlist_seed(&summary.name).unwrap_or(0);
@@ -145,7 +179,7 @@ fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32,
             seed,
         ));
     col()
-        .key(format!("playlist-card-{id}"))
+        // No `.key(...)`: the `playlist_card` wrapper's `memo` applies `playlist-card-{id}`.
         .role("button")
         .label(summary.name.clone())
         .focusable(true)

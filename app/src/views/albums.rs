@@ -905,6 +905,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     i,
                     &row_spec(number),
                     scale,
+                    &format!("track-{}", t.id),
                 ));
                 i += 1;
             }
@@ -1220,6 +1221,58 @@ mod tests {
         assert!(
             (1..60).contains(&rows),
             "the grid windows its rows at 100k tracks, got {rows}"
+        );
+    }
+
+    /// A steady re-render (a playback tick re-running the view with nothing a card depends on
+    /// changed) reuses every mounted album card: the shared `media_card`'s `memo` holds, so
+    /// the build probe does not advance. Without it, every mounted card rebuilt its artwork +
+    /// text + overlay closures on every scroll-remount commit and every frame (the dominant
+    /// per-frame cost on a full grid).
+    #[test]
+    fn a_steady_rerender_rebuilds_no_cards() {
+        use rune::{Env, Runtime, Tx};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            albums_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = synth_library(240); // ~20 albums
+        s.route = crate::Route::Albums;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        // Drive to steady state: force a view re-run each frame, landing the off-thread album
+        // grouping and draining the decode pool, until a re-run rebuilds NO cards (the grid
+        // window, the pane-width tier, and the covers have all settled, so the memo holds). A
+        // regression (an unstable version, or the memo removed) never reaches 0 and trips the
+        // frame budget below.
+        let mut built_any = false;
+        let mut t = 0.0f64;
+        let mut steady = false;
+        for _ in 0..30 {
+            rt.update(|s: &mut State, _tx: &mut Tx| {
+                s.settle_warm();
+                s.media.settle();
+            });
+            rt.invalidate();
+            crate::views::media_card::reset_card_builds();
+            rt.frame(t);
+            t += 1.0;
+            let builds = crate::views::media_card::card_builds();
+            built_any |= builds > 0;
+            if builds == 0 {
+                steady = true;
+                break;
+            }
+        }
+        assert!(built_any, "the grid built its visible cards at least once");
+        assert!(
+            steady,
+            "a forced re-render stopped rebuilding cards within the frame budget: the shared \
+             card's memo holds at steady state (every mounted card reused, no rebuild)"
         );
     }
 

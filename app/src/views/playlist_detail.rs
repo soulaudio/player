@@ -466,12 +466,12 @@ fn entry_row(
     let track_el = resolved.and_then(|tid| s.track(tid)).map_or_else(
         || unavailable_row(p, i, entry),
         |t| {
-            // The shared track row, re-keyed to `playlist-row-{i}`: its own `track-{id}`
-            // key would collide for a track added to the playlist twice, so the entry's
-            // position owns the key (the inner cells sit under this unique parent, so
-            // their id-based keys never collide as siblings). Lean config: no cover (the
-            // playlist hero carries art), no artist/album columns (the reorder controls
-            // would overflow them at narrow widths), numbered by position.
+            // The shared track row, keyed `playlist-row-{i}` (passed as `row_key`, which the
+            // row's `memo` applies): its own `track-{id}` key would collide for a track added
+            // to the playlist twice, so the entry's position owns the key (the inner cells sit
+            // under this unique parent, so their id-based keys never collide as siblings). Lean
+            // config: no cover (the playlist hero carries art), no artist/album columns (the
+            // reorder controls would overflow them at narrow widths), numbered by position.
             track_row(
                 s,
                 p,
@@ -486,8 +486,8 @@ fn entry_row(
                     width: RowWidth::Standard,
                 },
                 scale,
+                &format!("playlist-row-{i}"),
             )
-            .key(format!("playlist-row-{i}"))
             .grow(1.0)
         },
     );

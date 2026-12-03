@@ -124,9 +124,53 @@ fn dr_cell(t: &TrackView, p: &Palette) -> El {
         .w(44.0)
 }
 
-/// One track row. `ids` is the id list of the *currently visible* (possibly
-/// filtered) tracks, so playing starts a context over exactly what's on screen;
-/// `index` is the row's position within it.
+#[cfg(test)]
+thread_local! {
+    /// Counts actual track-row BUILDS (each `memo` MISS), so a test can assert the shared
+    /// row's memo holds: a steady re-render (e.g. a playback tick re-running the view) over
+    /// an unchanged library/theme/playback reuses every mounted row and must not advance
+    /// this. Test-only, so the shipped binary carries no counter. Mirrors
+    /// `views::media_card::CARD_BUILDS`.
+    static TRACK_ROW_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of track-row builds since the last [`reset_track_row_builds`]. Test-only probe for
+/// the "a steady re-render does not rebuild the rows" assertion (the list's memo holding).
+#[cfg(test)]
+pub(crate) fn track_row_builds() -> u64 {
+    TRACK_ROW_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the track-row-build probe (see [`track_row_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_track_row_builds() {
+    TRACK_ROW_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the track-row-build probe from inside a row's `memo` closure (a cache miss = a real
+/// build).
+#[inline]
+fn note_track_row_build() {
+    #[cfg(test)]
+    TRACK_ROW_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+/// One track row, memoized. `ids` is the id list of the *currently visible* (possibly
+/// filtered) tracks, so playing starts a context over exactly what's on screen; `index` is
+/// the row's position within it. `row_key` is the element key this row is mounted and found
+/// by AND the `memo` cache id, so it must be unique within the list: the Tracks / Genre /
+/// Album-detail / Artist lists pass `track-{id}` (a track appears once); a playlist, which
+/// can list a track twice, passes its position `playlist-row-{i}`. `memo` applies `row_key`
+/// as the built row's key, so the inner build sets none.
+///
+/// Memoized because a playback tick (or any unrelated state change) re-runs the whole view
+/// every frame; without this, every mounted row rebuilds its text/cells/menu closures each
+/// time. The version tuple captures everything the row's APPEARANCE and its play/menu
+/// closures depend on (identity + position, playback state, theme/scale, the cover
+/// generation, the displayed metadata and loudness, and the column spec); when unchanged,
+/// `memo` reuses the mounted row. The tuple is nested because `Hash` is only implemented
+/// for tuples up to arity 12.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_row(
     s: &State,
     p: &Palette,
@@ -135,7 +179,61 @@ pub(crate) fn track_row(
     index: usize,
     spec: &TrackRow,
     scale: f32,
+    row_key: &str,
 ) -> El {
+    use crate::views::queue::theme_token;
+    let version = (
+        (t.id, index, ids.len()),
+        (
+            s.now_playing_id == Some(t.id),
+            s.playing,
+            s.show_loudness_columns,
+        ),
+        (theme_token(p), scale.to_bits(), s.media.art_generation()),
+        (
+            t.title.as_deref(),
+            t.artist.as_deref(),
+            t.album.as_deref(),
+            t.format.as_deref(),
+            t.remote_source.as_deref(),
+        ),
+        (
+            t.duration_secs.to_bits(),
+            t.loudness
+                .map(|l| (l.dr.to_bits(), l.integrated_lufs.to_bits())),
+        ),
+        (
+            spec.show_cover,
+            spec.show_artist,
+            spec.show_album,
+            match spec.width {
+                RowWidth::Compact => 0u8,
+                RowWidth::Standard => 1,
+                RowWidth::Wide => 2,
+            },
+            match spec.number {
+                TrackNumber::RowIndex => (0u8, 0u32),
+                TrackNumber::Explicit(n) => (1u8, n),
+            },
+        ),
+    );
+    rune::memo(row_key.to_string(), version, move || {
+        track_row_inner(s, p, t, ids, index, spec, scale)
+    })
+}
+
+/// The track row's real build (a `memo` MISS): see [`track_row`] for the memoization and the
+/// `row_key` that keys the result.
+fn track_row_inner(
+    s: &State,
+    p: &Palette,
+    t: &TrackView,
+    ids: &std::rc::Rc<[u32]>,
+    index: usize,
+    spec: &TrackRow,
+    scale: f32,
+) -> El {
+    note_track_row_build();
     let compact = spec.width == RowWidth::Compact;
     let playing = s.now_playing_id == Some(t.id);
     // Share the ONE play-context list by `Rc`, never a per-row `Vec` copy: a Tracks /
@@ -221,8 +319,9 @@ pub(crate) fn track_row(
     }
     let title_col = title_col.child(title_block);
 
+    // No `.key(...)` here: the `track_row` wrapper's `memo` applies `row_key` as this row's
+    // key (its `track-{id}` or `playlist-row-{i}`), which would otherwise be replaced anyway.
     let mut r = row()
-        .key(format!("track-{}", t.id))
         .role("button")
         .label(row_label)
         .focusable(true)
@@ -559,6 +658,7 @@ mod tests {
             0,
             &TRACKS_SPEC,
             2.0,
+            &format!("track-{}", s.library[0].id),
         )
     }
 
@@ -572,6 +672,7 @@ mod tests {
             0,
             &ALBUM_SPEC,
             2.0,
+            &format!("track-{}", s.library[0].id),
         )
     }
 

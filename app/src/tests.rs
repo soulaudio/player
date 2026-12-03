@@ -121,6 +121,80 @@ fn shrinking_the_window_reflows_the_album_grid_and_keeps_the_controls_in_view() 
     );
 }
 
+/// A non-full LAST row of the album grid must left-align its cards under the columns of the
+/// full rows above. Regression for the `grid::FILL_SLOP` cap leaking into a partial row: with
+/// fewer cards than `cols` sharing the full-width row, each grew to its `card_w + FILL_SLOP`
+/// max (the full rows sit at exactly `card_w`), so every column past the first crept right of
+/// the rows above by a growing multiple of `FILL_SLOP`. Rects are `[x, y, w, h]`.
+#[test]
+fn the_album_grids_partial_last_row_aligns_with_the_columns_above() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s); // 20 albums
+    s.route = Route::Albums;
+    // A wide window so the grid runs several columns and 20 albums leave a partial last row.
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    // Every visible album card's rect.
+    let mut cards: Vec<[f32; 4]> = Vec::new();
+    for slot in 0..20 {
+        if let Some((r, op)) = rt.presented(&format!("album-{slot}"))
+            && op > 0.01
+        {
+            cards.push(r);
+        }
+    }
+    assert!(cards.len() >= 12, "the demo album grid renders its cards");
+    // Bucket cards into rows by their top y (rows are ~a card height apart; same-row cards
+    // share a top edge), then order each row left to right.
+    let row_key = |y: f32| (y / 8.0).round() as i32;
+    cards.sort_by(|a, b| {
+        row_key(a[1])
+            .cmp(&row_key(b[1]))
+            .then(a[0].partial_cmp(&b[0]).unwrap())
+    });
+    let first_key = row_key(cards[0][1]);
+    let first_row: Vec<[f32; 4]> = cards
+        .iter()
+        .copied()
+        .filter(|c| row_key(c[1]) == first_key)
+        .collect();
+    let cols = first_row.len();
+    assert!(
+        cols >= 6,
+        "expected a multi-column grid, got {cols} columns"
+    );
+    let last_key = row_key(cards.last().unwrap()[1]);
+    let last_row: Vec<[f32; 4]> = cards
+        .iter()
+        .copied()
+        .filter(|c| row_key(c[1]) == last_key)
+        .collect();
+    assert!(
+        last_row.len() < cols,
+        "test needs a PARTIAL last row: {cols} columns but the last row has {} cards",
+        last_row.len()
+    );
+
+    // Each last-row card's left edge must sit under the same column of the full first row.
+    for (col, card) in last_row.iter().enumerate() {
+        let want_x = first_row[col][0];
+        let got_x = card[0];
+        assert!(
+            (got_x - want_x).abs() < 0.5,
+            "the last row's column {col} card is at x={got_x:.2} but the column above it is at \
+             x={want_x:.2} (drift {:.2}pt): a partial last row must align with the grid",
+            got_x - want_x
+        );
+    }
+}
+
 /// The Now Playing page lays the big cover and the live queue side by side on a
 /// wide pane and stacks them (cover above the queue) on a narrow one, the
 /// responsive two-column layout the feature is built around. Both windows stay

@@ -851,6 +851,37 @@ fn empty_library_points_to_sources() {
     );
 }
 
+/// Pressing the empty-state "Add source" button must land the user on the Music
+/// Data tab (where sources are actually added), not merely on Settings at
+/// whatever tab was last open, matching the title-bar's "open sources settings".
+#[test]
+fn add_source_button_opens_the_music_data_tab() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        State::new(PlayerHandle::offline()),
+        view,
+        (1100.0, 720.0),
+        env,
+    );
+    // Start on a DIFFERENT settings tab, so the assertion proves the button
+    // actively selects Music Data rather than coasting on the default tab.
+    rt.state.settings_tab = SettingsTab::Appearance;
+    rt.frame(0.0);
+    click_key(&mut rt, "go-to-sources");
+    assert!(
+        matches!(rt.state.route, Route::Settings),
+        "Add source navigates into Settings"
+    );
+    assert_eq!(
+        rt.state.settings_tab,
+        SettingsTab::MusicData,
+        "Add source selects the Music Data (sources) tab, not the last-used tab"
+    );
+}
+
 /// A running scan paints the title-bar activity widget; a wide window shows the
 /// full set (icon + label + bar + count).
 #[test]

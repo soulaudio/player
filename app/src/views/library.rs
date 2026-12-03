@@ -271,7 +271,14 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     .hover(p.bg.alpha(fx::HOVER_FILL))
                     .press(p.bg.alpha(fx::PRESS_FILL))
                     .child(text(t!("library.addSource").to_string()).color(p.bg))
-                    .on_press(|s: &mut State| s.route = crate::Route::Settings),
+                    .on_press(|s: &mut State| {
+                        // Land on the Music Data tab (where sources live), not just
+                        // whatever Settings tab was last open, mirroring the titlebar's
+                        // "open sources settings". `set_settings_tab` also refreshes
+                        // remote health on the way in.
+                        s.route = crate::Route::Settings;
+                        crate::set_settings_tab(s, crate::SettingsTab::MusicData);
+                    }),
             );
     }
     let q = s.library_search.text.to_lowercase();

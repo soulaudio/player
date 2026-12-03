@@ -150,11 +150,10 @@ fn cell(
     match cell_kind(image.is_some(), errored, item.format) {
         // The scans gallery has its own progressive path (ThumbHash placeholder below) and
         // non-square cells; folding it into image_el is a tracked follow-up.
-        CellKind::Thumb => base.pixels_fit(
-            // arch-allow: scans gallery (own progressive path)
-            image.expect("a Thumb cell has a texture").pixels(),
-            SurfaceFit::Fit,
-        ),
+        CellKind::Thumb => {
+            let tex = image.expect("a Thumb cell has a texture");
+            base.pixels_fit(tex.pixels(), SurfaceFit::Fit) // arch-allow: scans gallery
+        }
         CellKind::Broken => base
             .center()
             .child(icon(&icons::IMAGE_OFF, (cell_w * 0.35).round()).color(p.text_secondary)),

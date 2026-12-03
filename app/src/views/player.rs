@@ -179,13 +179,18 @@ fn seed_from_id(id: u32) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The best tier of a resolved [`MediaFrame`](crate::media::MediaFrame) available RIGHT
-/// NOW: the decoded cover if ready, else its instant ThumbHash placeholder (a ~32px blur-up,
-/// present on a disk hit / revisit), else the neutral skeleton tile. The view never blocks on a
-/// decode, so a browse grid paints its structure + skeleton tiles immediately and fills in as
-/// covers resolve off the store (F4).
+/// THE shared progressive cover renderer: a never-background blur-up stack. From the resolved
+/// [`MediaFrame`](crate::media::MediaFrame) plus an optional instant `floor`, it paints an opaque
+/// cover-coloured FLOOR that is always present (so a load or a tier upgrade never flashes the
+/// backdrop) with the sharp decoded tier dissolving in over it. The view never blocks on a decode;
+/// a cold arted cover shows the neutral skeleton and fills in as the store resolves it off-thread.
+///
+/// `floor` is the caller's instant stand-in when the store has no ThumbHash yet: a generated
+/// cover's tiny synchronous gradient (byte-identical to the store's full render, so the sharp tier
+/// swaps in as a pure sharpen). Embedded covers pass `None` and fall back to the frame's ThumbHash.
 pub(crate) fn image_el(
     frame: crate::media::MediaFrame,
+    floor: Option<Image>,
     size: f32,
     corner: f32,
     p: &Palette,
@@ -196,39 +201,44 @@ pub(crate) fn image_el(
     // the small inline thumbnails (track rows, now playing, queue) where showing the complete
     // cover matters more. Square art reads identically either way; the choice only bites
     // non-square art (a landscape photo, a non-square embedded picture).
-    let layer = move |img: &Image, key: String| {
+    let layer = move |img: &Image, key: &'static str| {
         el().key(key)
             .size(size, size)
             .radius(corner)
-            .fill(p.muted)
             .pixels_fit(img.pixels(), fit) // arch-allow: THE shared media renderer (image_el)
             .absolute(0.0, 0.0)
     };
     let full = frame.full.as_ref().filter(|i| i.error().is_none());
-    let blur = frame.placeholder.as_ref().filter(|i| i.error().is_none());
-    // Truly nothing decoded yet (no tier, no ThumbHash): the neutral skeleton. Anything else keeps
-    // a cover-like image on screen, so a load or a tier upgrade never flashes the bare background.
-    if full.is_none() && blur.is_none() {
+    // The instant blur-up FLOOR: prefer the caller's stand-in (a generated cover's tiny gradient),
+    // else the store's ThumbHash placeholder. Opaque and ALWAYS present whenever we can show the
+    // cover at all, so nothing ever dissolves through the bare backdrop.
+    let floor = floor
+        .filter(|i| i.error().is_none())
+        .or_else(|| frame.placeholder.filter(|i| i.error().is_none()));
+    // Truly cold: no decoded tier AND no floor (an arted cover on its genuine first load). The
+    // neutral skeleton, never the page backdrop; the first tier fades in over it once it lands.
+    if full.is_none() && floor.is_none() {
         return cover_placeholder(size, corner, p);
     }
-    // Progressive stack: the instant ThumbHash blur as an opaque BACKING, with the decoded tier
-    // cross-dissolving IN over it (and over its own lower tiers, keyed by image id, so each upgrade
-    // fades in). Because the backing is the cover's own blur (never the theme background), the
-    // dissolve never dips to dark. The enter transition plays in commits that call `Tx::animated`
-    // (the media pump does on a decode landing); other commits land it at once, still never dark.
-    let mut stack = el().key("cover").size(size, size).radius(corner);
-    if let Some(blur) = blur {
-        stack = stack.child(layer(blur, "cover-blur".to_string()));
+    // A rounded, clipped box filled with the neutral skeleton (the ultimate floor, so even a
+    // letterboxed `Fit` cover mats onto the skeleton, never the backdrop).
+    let mut stack = el()
+        .key("cover")
+        .size(size, size)
+        .radius(corner)
+        .fill(p.muted);
+    // FLOOR: stable-keyed, opaque, NO transition. It must persist unbroken under the sharp tier so
+    // no frame is ever without a cover-like image (the fix for a generated cover flashing dark on a
+    // switch). A generated floor is the same gradient as the full tier, just soft.
+    if let Some(floor) = floor.as_ref() {
+        stack = stack.child(layer(floor, "cover-floor"));
     }
+    // SHARP: the best decoded tier, STABLE-keyed so a tier upgrade (128 -> 512) swaps pixels in
+    // PLACE (no remount, no exit-fade, no gap). It mounts ONCE, when the first tier lands, with an
+    // opacity enter-transition, so the sharp dissolves in over the floor the first time (the
+    // signature blur-up); later upgrades sharpen in place, and it never unmounts -> never dips dark.
     if let Some(full) = full {
-        // Key the decoded layer by its image identity, so a tier UPGRADE mounts a new element that
-        // dissolves in over the blur backing (rune keys enter/exit transitions by key).
-        let fid = full.id();
-        let key = format!(
-            "cover-{:016x}",
-            u64::from_le_bytes(fid[0..8].try_into().unwrap_or([0; 8]))
-        );
-        stack = stack.child(layer(full, key).transition(Transition::opacity()));
+        stack = stack.child(layer(full, "cover-sharp").transition(Transition::opacity()));
     }
     stack
 }
@@ -256,7 +266,7 @@ pub fn artist_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover TILE at `size` pt: the track's decoded art if ready, else its generated
@@ -301,8 +311,22 @@ fn track_cover(
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    let frame = s.media.image(cover_request(s, id), want);
-    image_el(frame, size, corner, p, fit)
+    let req = cover_request(s, id);
+    let floor = generated_floor_for(s, &req);
+    let frame = s.media.image(req, want);
+    image_el(frame, floor, size, corner, p, fit)
+}
+
+/// The instant blur-up floor for a cover request: a tiny synchronous render of the generated
+/// gradient when the request IS a generated cover (an art-less track/album/artist/playlist), so it
+/// shows its gradient the frame it appears instead of flashing the backdrop; `None` for an embedded
+/// request (whose floor is the store's ThumbHash, applied inside [`image_el`]) so an arted cover is
+/// never briefly painted with a wrong gradient.
+fn generated_floor_for(s: &State, req: &MediaRequest) -> Option<Image> {
+    match req {
+        MediaRequest::Generated(seed) => s.media.generated_floor(*seed),
+        _ => None,
+    }
 }
 
 /// The media request for track `id`'s cover. Known-art-less tracks go straight to the seeded
@@ -329,7 +353,14 @@ pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scal
         MediaRequest::Generated(seed),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(
+        frame,
+        s.media.generated_floor(seed),
+        size,
+        corner,
+        p,
+        SurfaceFit::Fill,
+    )
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -347,7 +378,7 @@ pub fn cover_from_path(
     let frame = s
         .media
         .image_from_path(path, DisplaySize { px: size, scale });
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
@@ -372,7 +403,7 @@ pub fn remote_album_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, size, corner, p, SurfaceFit::Fill)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a

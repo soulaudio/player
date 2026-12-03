@@ -335,7 +335,12 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     // Report whether the INCOMING cover has any decoded tier, so `tick_np_crossfade` holds the old
     // one on top until it does (never fading out into a not-yet-decoded, dark new cover).
     s.np_cover_ready.set(match s.np_cover_shown {
-        Some(id) => s.media.has_any_tier(&cover_request(s, id)),
+        // A generated cover has an INSTANT synchronous floor (never background), so it is ready the
+        // frame it appears; an arted cover must wait for a decoded tier (else the old one holds).
+        Some(id) => {
+            let req = cover_request(s, id);
+            matches!(req, MediaRequest::Generated(_)) || s.media.has_any_tier(&req)
+        }
         None => true,
     });
     let mut r#box = el().key("np-cover-box").size(side, side);

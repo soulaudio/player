@@ -24,6 +24,11 @@ use crate::scans::ScanItem;
 /// Decoded-texture memory budget (bytes). 160 MB, matching the old `MediaCache::MEM_BUDGET`.
 pub(crate) const MEM_BUDGET: usize = 160 * 1024 * 1024;
 
+/// Side (device px) of the synchronous generated-cover FLOOR render (see
+/// [`MediaCache::generated_floor`]). Tiny: it only ever draws upscaled-and-soft beneath the full
+/// tier, so it is sub-millisecond to render and a smooth gradient upscales cleanly.
+const GEN_FLOOR_PX: u32 = 32;
+
 /// The texture-cache slot: a request plus the resolution bucket, so a 40pt tile and a 460pt
 /// hero of the SAME source never collide on one texture. The request is core's `MediaRequest`.
 pub(crate) type MapKey = (soul_player_host::media::MediaRequest, u32);
@@ -352,6 +357,14 @@ pub(crate) struct MediaCache {
     /// the backdrop first paints, so tests that never open Now Playing pay nothing. Library-
     /// independent (pure noise), so `rebind_library` deliberately does NOT clear it.
     grain: RefCell<Option<(u32, bool, rune::Pixels)>>,
+    /// Memoized tiny synchronous renders of generated-cover gradients, keyed by SEED: the instant,
+    /// never-background blur-up FLOOR under a generated cover's full decode. Core's generated render
+    /// is the verbatim, byte-identical port of the one this calls (`generated_cover::render_rgba`),
+    /// so the floor is the SAME gradient at a low resolution -- the sharp tier swaps in as a pure
+    /// sharpen, never a content change. Keyed by seed (not a track id), so it is library-independent
+    /// and, like `grain`, deliberately NOT cleared by `rebind_library`; growth is bounded to the
+    /// number of distinct art-less names, each a GEN_FLOOR_PX-square texture.
+    gen_floor: RefCell<HashMap<u64, Image>>,
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
     app_handle: Option<AppHandle<State>>,
@@ -401,6 +414,7 @@ impl MediaCache {
             placeholders: RefCell::new(HashMap::new()),
             palettes: RefCell::new(HashMap::new()),
             grain: RefCell::new(None),
+            gen_floor: RefCell::new(HashMap::new()),
             app_handle: None,
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
@@ -616,6 +630,24 @@ impl MediaCache {
     /// falls back to a flat node.
     pub(crate) fn cover_palette(&self, req: &MediaRequest) -> Option<CoverPalette> {
         self.palettes.borrow().get(req).copied()
+    }
+
+    /// A tiny ([`GEN_FLOOR_PX`]-square) synchronous render of the generated gradient for `seed`,
+    /// memoized by seed. The instant, never-background blur-up FLOOR a generated cover draws under
+    /// its full decode, so switching to an art-less track shows its gradient the FRAME it appears
+    /// instead of flashing the backdrop while the off-thread render runs. Byte-identical algo to the
+    /// store's own generated decode (core's `generated.rs` is the verbatim port of this crate's
+    /// `generated_cover`), so the full tier swaps in as a pure sharpen, never a content change.
+    /// `None` only before the GPU cache is wired (tests); otherwise cheap, rendered once per seed.
+    pub(crate) fn generated_floor(&self, seed: u64) -> Option<Image> {
+        if let Some(img) = self.gen_floor.borrow().get(&seed) {
+            return Some(img.clone());
+        }
+        let cache = self.cache.as_ref()?;
+        let rgba = soul_player_host::generated_cover::render_rgba(seed, GEN_FLOOR_PX);
+        let img = cache.rgba(GEN_FLOOR_PX, GEN_FLOOR_PX, rgba);
+        self.gen_floor.borrow_mut().insert(seed, img.clone());
+        Some(img)
     }
 
     /// The film-grain tile sized for a backdrop of `device_px` (its larger device-pixel side), so

@@ -451,6 +451,14 @@ impl Library {
         Library { inner }
     }
 
+    /// The inner sanctioned `soul_audio_library::Library`, cloned (`Arc`). The media
+    /// layer (`soul-audio-media::MediaStore`) is built over this handle; it is rebuilt
+    /// whenever this `Library` is swapped (every rescan mints a fresh one).
+    #[must_use]
+    pub fn core(&self) -> Arc<soul_audio_library::Library> {
+        Arc::clone(&self.inner)
+    }
+
     /// Scan + bake a single watched folder, read back through the shared index,
     /// the `N = 1` case of [`scan_many`](Library::scan_many).
     pub fn scan(root: &Path) -> anyhow::Result<Library> {
@@ -1382,6 +1390,18 @@ mod tests {
     #[test]
     fn index_format_version_constant_matches_core() {
         assert_eq!(INDEX_FORMAT_VERSION, soul_audio_index::FORMAT_VERSION);
+    }
+
+    /// A library built from source bytes exposes its inner core handle by clone.
+    #[test]
+    fn core_exposes_the_inner_soul_audio_library() {
+        let lib = Library::scan_many(&[]).expect("empty scan");
+        let core = lib.core();
+        assert_eq!(
+            core.len(),
+            lib.len(),
+            "the core handle sees the same catalog"
+        );
     }
 
     /// Quantifies the memory the `Arc<str>` interning of `TrackView`'s

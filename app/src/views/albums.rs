@@ -17,7 +17,9 @@ use soul_player_host::{AlbumUidRef, Command, TrackView};
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
+use crate::views::detail_page::{
+    ArtworkTarget, HeroArt, detail_actions, detail_hero, entity_of_album,
+};
 use crate::views::grid;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::group_remote_source;
@@ -48,11 +50,6 @@ pub(crate) struct Album {
     /// fallback; `State::grouped_albums` stamps the real one (a uid when the
     /// album has an [`album_ref`](Self::album_ref), else a path identity) from the host.
     pub(crate) identity: crate::covers::AlbumIdentity,
-    /// The album's stable path identity key ([`soul_player_host::album_identity_key`]:
-    /// album folder + title). Kept alongside `identity` so a uid cover can be
-    /// adopted from, and re-attached to, its pre-uid path-identity file. Stamped by
-    /// `State::grouped_albums`; the fallback until then is the title-only key.
-    pub(crate) identity_key: String,
     pub(crate) name: String,
     /// The album artist, falling back to the first track's artist.
     pub(crate) artist: String,
@@ -149,8 +146,7 @@ pub(crate) fn group_albums(library: &[TrackView]) -> Vec<Album> {
                 // Every member of one album shares the same (source_uid, album_uid),
                 // so the first track's ref identifies the album durably.
                 album_ref: t.album_ref,
-                identity: crate::covers::AlbumIdentity::new(unlocated.clone()),
-                identity_key: unlocated,
+                identity: crate::covers::AlbumIdentity::new(unlocated),
                 name,
                 artist,
                 disc_count: t.disc_count.max(1),
@@ -367,7 +363,7 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             // A remote album draws the server's cover thumbnail (via `MediaKey::AlbumCover`);
             // a local album with no durable ref keeps the `cover_id`-embedded path.
             album: a.album_ref,
-            cover_override: s.covers.album_cover_path(&a.identity),
+            cover_override: s.media.custom_path(&entity_of_album(&a.identity)),
             circular: false,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
@@ -848,7 +844,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     // A user-uploaded custom cover (the old app's "Edit Artwork") wins over the
     // cover-track art, the same precedence the album grid card uses.
-    let art = match s.covers.album_cover_path(&album.identity) {
+    let art = match s.media.custom_path(&entity_of_album(&album.identity)) {
         Some(path) => HeroArt::Image {
             path,
             circular: false,
@@ -1441,7 +1437,6 @@ mod tests {
             key: 1,
             album_ref: None,
             identity: crate::covers::AlbumIdentity::new(String::new()),
-            identity_key: String::new(),
             name: "x".into(),
             artist: "y".into(),
             disc_count: 1,

@@ -61,6 +61,9 @@ soul-audio-multicatalog = { git = "https://github.com/soulaudio/soul-audio-core"
 # `Playlist`/`PlaylistEntry`/`PlaylistCover`/etc. from the host without a
 # direct core git dep of its own.
 soul-audio-playlist = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
+# The sanctioned media layer (MediaStore/MediaConfig/decode/art pipeline), re-exported
+# from `media` so the app reaches it without a direct soul-audio-* dependency.
+soul-audio-media = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 anyhow = "1"
 # Real-input FFT for the EQ spectrum analyzer (std host only, the no_std core
 # never sees it). Wraps rustfft with an r2c API and reused buffers.

@@ -11,10 +11,10 @@
 use rune::{Color, Cx, El, col, el, row, text};
 
 use crate::State;
-use crate::media::{CoverPalette, MediaKey};
+use crate::media::{CoverPalette, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
-use crate::views::player::{cover, generated_seed_for_track};
+use crate::views::player::cover;
 use crate::views::track_row::detail_is_mobile;
 
 /// The hero cover scales with the content pane so it stays big without crowding
@@ -176,14 +176,10 @@ fn ambient_backdrop(
     pane_h: Option<f32>,
     scale: f32,
 ) -> El {
-    let pal_of = |id: Option<u32>| {
-        id.and_then(|id| {
-            s.media.cover_palette(&MediaKey::TrackEmbedded {
-                id,
-                seed: generated_seed_for_track(s, id),
-            })
-        })
-    };
+    // The cover's palette is keyed by the request alone; an art-less track requests `Generated`
+    // (no placeholder, so no palette) and keeps the flat theme wash, which is the intended look.
+    let pal_of =
+        |id: Option<u32>| id.and_then(|id| s.media.cover_palette(&MediaRequest::TrackCover(id)));
     let pal_cur = pal_of(s.np_cover_shown);
     let pal_prev = pal_of(s.np_cover_prev);
     let e = ease(s.np_cover_fade);

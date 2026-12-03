@@ -2245,7 +2245,10 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "no custom cover yet"
     );
 
@@ -2275,7 +2278,10 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
         "the crop dialogue renders"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "picking alone stores no cover (the crop confirm does)"
     );
 }
@@ -2369,7 +2375,10 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
         "the crop state is set (picking opens the crop step, not a direct cover set)"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "no cover is stored until the crop is confirmed"
     );
 
@@ -2384,8 +2393,8 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
     click_key(&mut rt, "artwork-crop-confirm");
     let stored = rt
         .state
-        .covers
-        .album_cover_path(&album_id)
+        .media
+        .custom_path(&views::detail_page::entity_of_album(&album_id))
         .expect("Set as cover stored a cropped cover");
     assert!(
         rt.state.artwork_crop.is_none(),
@@ -2415,7 +2424,10 @@ fn edit_artwork_crop_cancel_sets_no_cover() {
         "cancel closes the crop dialogue"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "cancelling stored no cover"
     );
 }
@@ -2430,7 +2442,8 @@ fn hovering_an_album_hero_reveals_edit_artwork_and_opens_the_manage_dialogue() {
     let mut s = populated_state();
     let album = first_album_name(&s);
     let album_id = album_identity_named(&s, &album);
-    s.covers.clear_album_cover(&album_id);
+    s.media
+        .clear_custom(views::detail_page::entity_of_album(&album_id));
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album));
 
@@ -2494,7 +2507,8 @@ fn hovering_an_artist_hero_reveals_the_edit_artwork_overlay() {
         .expect("the testdata library has a named artist");
     // A plain avatar (no custom cover) so the hero is the circular
     // `artist-cover`, and sibling tests can't leave a cover behind.
-    s.covers.clear_artist_cover(&artist);
+    s.media
+        .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist);
 
@@ -2549,7 +2563,8 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
         .filter_map(|t| t.artist.as_deref().map(str::to_string))
         .find(|a| !a.is_empty())
         .expect("the testdata library has a named artist");
-    s.covers.clear_artist_cover(&artist);
+    s.media
+        .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist.clone());
 
@@ -2624,8 +2639,8 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
     );
     let stored = rt
         .state
-        .covers
-        .artist_cover_path(&artist)
+        .media
+        .custom_path(&media::MediaEntity::Artist(artist))
         .expect("the artist now has a stored custom cover");
     assert!(stored.exists(), "the stored cover file exists on disk");
     assert_eq!(
@@ -2654,10 +2669,17 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
     let album_id = album_identity_named(&s, &album_name);
     // Pre-set a custom cover so the manage dialogue offers Delete.
     assert!(
-        s.covers.set_album_cover(&album_id, &write_temp_real_png()),
+        s.media.set_custom(
+            views::detail_page::entity_of_album(&album_id),
+            &write_temp_real_png()
+        ),
         "the test PNG is a valid cover"
     );
-    assert!(s.covers.album_cover_path(&album_id).is_some());
+    assert!(
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_some()
+    );
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album_name));
 
@@ -2690,7 +2712,10 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
         "deleting closes the dialogue"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "Delete cleared the custom cover"
     );
 }
@@ -2824,7 +2849,10 @@ fn organize_an_album_with_a_cover(
     let up = s.host.add_folder(&src).expect("scan the source");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Carried");
-    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&old),
+        &write_temp_real_png()
+    ));
 
     run_organize(&mut s, &src, &dest, template, strategy);
     (s, old)
@@ -2851,11 +2879,15 @@ fn assert_moved_cover(s: &State, old: &covers::AlbumIdentity, template: &str) {
         "{template}: its album root changed"
     );
     assert!(
-        s.covers.album_cover_path(&carried[0].identity).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&carried[0].identity))
+            .is_some(),
         "{template}: the moved album keeps its cover"
     );
     assert!(
-        s.covers.album_cover_path(old).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(old))
+            .is_none(),
         "{template}: moved, not copied"
     );
 }
@@ -2869,9 +2901,10 @@ fn an_organize_copy_gives_the_copy_the_custom_album_cover_too() {
     assert_eq!(carried.len(), 2, "the source and the copy");
     assert!(carried.iter().any(|a| a.identity == old));
     assert!(
-        carried
-            .iter()
-            .all(|a| s.covers.album_cover_path(&a.identity).is_some()),
+        carried.iter().all(|a| s
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&a.identity))
+            .is_some()),
         "both show the cover"
     );
 }
@@ -2929,7 +2962,10 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         matches!(before, covers::AlbumIdentity::Uid { .. }),
         "the album is keyed by its uid"
     );
-    assert!(s.covers.set_album_cover(&before, &write_temp_real_png()));
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&before),
+        &write_temp_real_png()
+    ));
     run_organize(
         &mut s,
         &root.join("Incoming"),
@@ -2943,7 +2979,9 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         "an in-root move keeps the album uid (so the cover carry is a no-op)"
     );
     assert!(
-        s.covers.album_cover_path(&after).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&after))
+            .is_some(),
         "the cover follows the in-root move, under the same identity"
     );
 
@@ -2964,7 +3002,10 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         .expect("scan A and B");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Xover");
-    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&old),
+        &write_temp_real_png()
+    ));
     run_organize(
         &mut s,
         &a.join("MoverFolder"),
@@ -2975,11 +3016,15 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
     let new = album_identity_named(&s, "Xover");
     assert_ne!(new, old, "a cross-root move gives the album a new uid");
     assert!(
-        s.covers.album_cover_path(&new).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&new))
+            .is_some(),
         "the cover is re-keyed to the destination identity"
     );
     assert!(
-        s.covers.album_cover_path(&old).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&old))
+            .is_none(),
         "re-keyed off the source identity, not duplicated"
     );
 }
@@ -3029,10 +3074,10 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     views::add_to_playlist::add_track_to_playlist(&mut s, mover_id, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s, stayer_id, pl);
     let mover_album = album_identity_named(&s, "Mover");
-    assert!(
-        s.covers
-            .set_album_cover(&mover_album, &write_temp_real_png())
-    );
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&mover_album),
+        &write_temp_real_png()
+    ));
 
     // Delete Stayer's file and rescan A: it becomes an UNRELATED ghost in A.
     std::fs::remove_file(a.join("StayerFolder/01.flac")).unwrap();
@@ -3060,11 +3105,15 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     };
     assert_ne!(b_source_uid, mover_ref.source_uid, "it moved to root B");
     assert!(
-        s.covers.album_cover_path(&new_album).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&new_album))
+            .is_some(),
         "the cover re-keyed to the destination album"
     );
     assert!(
-        s.covers.album_cover_path(&mover_album).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&mover_album))
+            .is_none(),
         "the source album identity no longer holds the cover"
     );
 
@@ -3234,152 +3283,26 @@ fn same_title_editions_keep_separate_custom_covers() {
     assert_ne!(eds[0], eds[1]);
     let target = views::detail_page::ArtworkTarget::Album(eds[0].clone());
     assert!(target.set_cover(&mut s, &write_temp_real_png()));
-    assert!(s.covers.album_cover_path(&eds[0]).is_some());
     assert!(
-        s.covers.album_cover_path(&eds[1]).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&eds[0]))
+            .is_some()
+    );
+    assert!(
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&eds[1]))
+            .is_none(),
         "the other edition keeps its own art"
     );
-}
-
-#[test]
-fn a_title_keyed_cover_is_adopted_by_both_editions_when_the_library_lands() {
-    let root = same_title_editions_library("legacy_cover_adoption");
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline()); // loads the legacy stem
-    let up = s.host.add_folder(&root).expect("scan");
-    apply_watch(&mut s, up); // adopts
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 2);
-    for id in &eds {
-        assert!(
-            s.covers.album_cover_path(id).is_some(),
-            "{id:?} adopted the cover"
-        );
-    }
-    assert!(!legacy.exists(), "retired");
-    assert!(
-        covers_dir
-            .join("legacy-title-keyed")
-            .join("album-footprints-of-the-traveler.png")
-            .exists(),
-        "kept as a backup"
-    );
-}
-
-/// A legacy cover's retirement waits for the full source set: a local library
-/// landing while a remote is still reconnecting adopts what it can but keeps
-/// the legacy file; once the rest lands (a third edition here, standing in for
-/// the remote's album) that album adopts it too and only then is it retired.
-#[test]
-fn a_title_keyed_cover_is_retired_only_once_every_source_has_landed() {
-    let root = same_title_editions_library("legacy_cover_deferred");
-    let later = std::env::temp_dir().join(format!(
-        "soul_rune_legacy_cover_deferred_later_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&later);
-    test_fixtures::put(
-        &later,
-        "Footprints JP/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Footprints of the Traveler",
-            "ARTIST=HOYO-MiX",
-            "TRACKNUMBER=1",
-            "TITLE=Ichi",
-        ]),
-    );
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    s.remote_reconnecting = vec!["http://later.test".to_string()];
-    let up = s.host.add_folder(&root).expect("scan");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 2);
-    assert!(eds.iter().all(|id| s.covers.album_cover_path(id).is_some()));
-    assert!(
-        legacy.exists(),
-        "not retired while a source is still reconnecting"
-    );
-
-    s.remote_reconnecting.clear();
-    let up = s.host.add_folder(&later).expect("scan the late source");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 3);
-    assert!(
-        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
-        "the late album adopted the cover too"
-    );
-    assert!(!legacy.exists(), "retired once the source set is complete");
-}
-
-/// A source landing while the restored library's startup scan is still
-/// pending (a remote reconnect is the usual case) must not retire a legacy
-/// cover: the local albums that showed it are not in the library yet. Once
-/// the startup scan lands, those albums adopt it and only then is it retired.
-#[test]
-fn a_title_keyed_cover_waits_for_the_startup_scan_before_retiring() {
-    let root = same_title_editions_library("legacy_cover_startup");
-    let early = std::env::temp_dir().join(format!(
-        "soul_rune_legacy_cover_startup_early_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&early);
-    test_fixtures::put(
-        &early,
-        "Footprints JP/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Footprints of the Traveler",
-            "ARTIST=HOYO-MiX",
-            "TRACKNUMBER=1",
-            "TITLE=Ichi",
-        ]),
-    );
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    s.startup_scan_pending = true;
-    let up = s.host.add_folder(&early).expect("scan the early source");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 1, "only the early source's edition so far");
-    assert!(s.covers.album_cover_path(&eds[0]).is_some(), "it adopted");
-    assert!(
-        legacy.exists(),
-        "not retired while the startup scan is still pending"
-    );
-
-    let up = s.host.add_folder(&root).expect("the startup scan");
-    apply_startup_scan(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 3);
-    assert!(
-        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
-        "the startup scan's editions adopted the cover too"
-    );
-    assert!(!legacy.exists(), "retired once the startup scan landed");
 }
 
 /// After an identity reset (a root's durable identity is lost, so a fresh cold
 /// scan mints a new `source_uid`), a playlist entry that pointed at the OLD
 /// `(source_uid, uid)` re-resolves BY FILE PATH and heals to the NEW `TrackRef`
-/// (the same song, not missing), and a custom album cover re-attaches by its
-/// stable path identity to the album's new uid. The one-time notice names the
-/// rebuilt root, and a following NORMAL rescan (no reset) neither re-attaches
-/// nor re-raises the notice.
+/// (the same song, not missing). The one-time notice names the rebuilt root,
+/// and a following NORMAL rescan (no reset) does not re-raise the notice.
 #[test]
-fn playlists_and_covers_reattach_by_path_after_a_reset() {
+fn playlists_reattach_by_path_after_a_reset() {
     let root =
         std::env::temp_dir().join(format!("soul_rune_identity_reset_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -3401,9 +3324,9 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         );
     }
 
-    // First launch: scan, store two playlist entries + a custom album cover, all
-    // keyed to the ORIGINAL source_uid. (Config is this test thread's own temp
-    // dir, so the second launch below shares the playlists + covers on disk.)
+    // First launch: scan, store two playlist entries, all keyed to the ORIGINAL
+    // source_uid. (Config is this test thread's own temp dir, so the second
+    // launch below shares the playlists on disk.)
     // v9 sorts by disc/track within an album, so library[0] is 01.flac (kept)
     // and library[1] is 02.flac (deleted before the reset below).
     let mut s1 = State::new(PlayerHandle::offline());
@@ -3414,15 +3337,6 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
     let pl = s1.playlists.create("My Mix");
     views::add_to_playlist::add_track_to_playlist(&mut s1, kept, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s1, deleted, pl);
-    let old_album = album_identity_named(&s1, "Resettable");
-    assert!(
-        matches!(old_album, covers::AlbumIdentity::Uid { source_uid, .. } if source_uid == old_source_uid),
-        "the album is keyed by its original uid"
-    );
-    assert!(
-        s1.covers
-            .set_album_cover(&old_album, &write_temp_real_png())
-    );
     drop(s1);
 
     // Delete the second track's file BEFORE the reset: after the cold rescan it
@@ -3485,17 +3399,6 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         "the deleted track stays unavailable, not falsely re-attached"
     );
 
-    // The custom cover re-attached by path to the new album uid.
-    let new_album = album_identity_named(&s2, "Resettable");
-    assert!(
-        matches!(&new_album, covers::AlbumIdentity::Uid { source_uid, .. } if *source_uid == new_source_uid),
-        "the album is now keyed by the new uid"
-    );
-    assert!(
-        s2.covers.album_cover_path(&new_album).is_some(),
-        "the custom cover re-attached by its stable path identity"
-    );
-
     // The one-time notice names the rebuilt root; the re-attach one-shot is spent.
     assert_eq!(
         s2.identity_rebuilt_notice.as_deref(),
@@ -3507,19 +3410,12 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         "the re-attach one-shot is consumed"
     );
 
-    // A following NORMAL rescan (unchanged source_uid) does NOT re-attach and
-    // clears the one-time notice: clearing the cover and rescanning must not
-    // resurrect it from the index.
-    s2.covers.clear_album_cover(&new_album);
+    // A following NORMAL rescan (unchanged source_uid) clears the one-time notice.
     let up = s2.host.rescan_sources().expect("a plain rescan");
     apply_watch(&mut s2, up);
     assert!(
         s2.identity_rebuilt_notice.is_none(),
         "a normal rescan clears the one-time notice"
-    );
-    assert!(
-        s2.covers.album_cover_path(&new_album).is_none(),
-        "a normal rescan never re-attaches (a cleared cover stays cleared)"
     );
 }
 
@@ -4039,107 +3935,6 @@ fn e2e_an_id3_prefixed_flac_is_imported_or_skipped_with_a_stable_uid() {
     }
 }
 
-/// A pre-identity, title-keyed custom album cover adopts to the album's
-/// `(source_uid, album_uid)` on the first scan, then is retired.
-#[test]
-fn e2e_a_legacy_title_cover_adopts_to_the_album_uid_on_first_scan() {
-    let root = e2e_lib_dir("cover_adopt");
-    test_fixtures::put(
-        &root,
-        "Al/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Adoptable",
-            "ARTIST=Painter",
-            "TRACKNUMBER=1",
-            "TITLE=Art",
-        ]),
-    );
-    // A pre-identity, title-keyed custom cover on disk.
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-adoptable.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.set_sources(&[(root, true)]).expect("scan");
-    apply_watch(&mut s, up);
-
-    let album = album_identity_named(&s, "Adoptable");
-    assert!(
-        matches!(album, covers::AlbumIdentity::Uid { .. }),
-        "the album keys on its (source_uid, album_uid)"
-    );
-    assert!(
-        s.covers.album_cover_path(&album).is_some(),
-        "the legacy title cover adopted to the album uid"
-    );
-    assert!(
-        !legacy.exists(),
-        "the legacy title cover is retired once every source has landed"
-    );
-}
-
-/// A pre-v9 PATH-IDENTITY custom album cover (the `albumid-<fnv>` stem the brief
-/// names, distinct from the title-keyed `album-<slug>` form above) adopts to the
-/// album's `(source_uid, album_uid)` on launch, then is retired. The stem is the
-/// FNV-1a of the album's stable path-identity key, so the fixture is written
-/// exactly as the pre-v9 app wrote it.
-#[test]
-fn e2e_a_legacy_albumid_path_cover_adopts_to_the_album_uid() {
-    let root = e2e_lib_dir("albumid_adopt");
-    test_fixtures::put(
-        &root,
-        "Adoptable/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=PathAdopt",
-            "ARTIST=Painter",
-            "TRACKNUMBER=1",
-            "TITLE=Art",
-        ]),
-    );
-    // Phase 1: one launch to learn the album's stable path-identity key.
-    let key = {
-        let mut s = State::new(PlayerHandle::offline());
-        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
-        apply_watch(&mut s, up);
-        s.grouped_albums()
-            .iter()
-            .find(|a| a.name == "PathAdopt")
-            .expect("the album is present")
-            .identity_key
-            .clone()
-    };
-    assert!(!key.is_empty(), "the album has a path-identity key");
-    // Write a pre-v9 path-identity cover under the `albumid-<fnv1a64(key)>` stem (the
-    // exact name the pre-v9 app used) BEFORE the store that will adopt it loads.
-    let fnv = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join(format!("albumid-{fnv:016x}.png"));
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    // Phase 2: a fresh launch (the cover store reloads, seeing the legacy file)
-    // scans and adopts the albumid- cover to the album's uid.
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.set_sources(&[(root, true)]).expect("scan");
-    apply_watch(&mut s, up);
-    let album = album_identity_named(&s, "PathAdopt");
-    assert!(
-        matches!(album, covers::AlbumIdentity::Uid { .. }),
-        "the album keys on its (source_uid, album_uid)"
-    );
-    assert!(
-        s.covers.album_cover_path(&album).is_some(),
-        "the albumid-<fnv> path-identity cover adopted to the album uid"
-    );
-    assert!(
-        !legacy.exists(),
-        "the pre-v9 albumid- cover is retired (moved aside) once adopted"
-    );
-}
-
 /// The organizer's in-root move records the journal so the scan keeps the track's
 /// uid (not a ghost + fresh uid); the album cover and the playlist entry follow,
 /// and the journal is truncated once the identity is persisted.
@@ -4165,7 +3960,10 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
     let album = album_identity_named(&s, "Moved");
     assert!(
-        s.covers.set_album_cover(&album, &write_temp_real_png()),
+        s.media.set_custom(
+            views::detail_page::entity_of_album(&album),
+            &write_temp_real_png()
+        ),
         "set a custom album cover"
     );
 
@@ -4199,7 +3997,8 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     // The album cover follows (an in-root move keeps the album uid).
     let album_now = album_identity_named(&s, "Moved");
     assert!(
-        s.covers.album_cover_path(&album_now).is_some(),
+        s.media
+            .has_custom(&views::detail_page::entity_of_album(&album_now)),
         "the custom album cover follows the in-root move"
     );
     // The playlist entry still plays.
@@ -4261,23 +4060,6 @@ fn e2e_a_raw_cross_root_move_is_missing_in_a_and_added_in_b_no_auto_rekey() {
         s.missing.total(),
         1,
         "exactly the one cross-root-moved file is listed as missing"
-    );
-}
-
-/// A deferred legacy-cover retirement is logged once per distinct set of
-/// incomplete sources, not on every library change while it waits.
-#[test]
-fn the_retirement_deferral_is_logged_only_when_the_waiting_set_changes() {
-    let mut last = Vec::new();
-    let a = vec!["http://a.test (reconnecting)".to_string()];
-    assert!(deferral_changed(&mut last, &a), "first deferral");
-    assert!(!deferral_changed(&mut last, &a), "same set again");
-    let b = vec!["http://b.test (unreachable)".to_string()];
-    assert!(deferral_changed(&mut last, &b), "another set");
-    assert!(!deferral_changed(&mut last, &[]), "nothing waiting");
-    assert!(
-        deferral_changed(&mut last, &b),
-        "waiting again after a clear"
     );
 }
 
@@ -14050,17 +13832,17 @@ fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
     // them, then re-request (a mem hit) and block on `Image::wait()` so the render sees real
     // textures (the media cache replaces scan_art's former inline decode).
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(
                 img.error().is_none(),
@@ -14181,20 +13963,35 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     // Pre-warm the full-size textures through the media pool (schedule, `settle`, then block on
     // `wait`), so the viewer renders a real image, not the decoding placeholder.
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 2048.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
         }
+    }
+
+    // `views::scans::overlay` actually renders through `media` (the wrapper), not the old
+    // `s.media`: wire + rebind it the same way `scenes::scene_album_scans` does (a `--scene` runs
+    // before `setup_art` wires/rebinds it too), then warm every scan's full-size texture through
+    // `warm_scan_for_scene` so the viewer's `scan_image` call resolves to a decoded frame instead
+    // of the placeholder.
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want_v2 = media::DisplaySize {
+        px: 2048.0,
+        scale: 2.0,
+    };
+    for it in &model.items {
+        warm_scan_for_scene(&s, album, it, want_v2);
     }
 
     s.open_album = Some(AlbumRef {
@@ -14469,7 +14266,9 @@ fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
         .expect("the staged album has a durable ref");
     // Wire the media cache so a headless request schedules on the pool and `finish` can
     // upload; without a wired `ImageCache`, `finish` drops every decode and nothing warms. A
-    // test that needs the decode to have LANDED calls `s.media.settle()` after scheduling.
+    // test that needs the decode to have LANDED calls `s.media.settle()` (or, for a
+    // specific request, `settle_until_warmed`) after scheduling, and also binds the store via
+    // `s.media.rebind_library(&s.host)` (this helper only wires the GPU upload side).
     s.media.wire(std::sync::Arc::new(|| {}));
     (s, album)
 }
@@ -14596,17 +14395,23 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     let model = s.scan_model(&album).expect("image scans");
     let len = model.items.len();
     assert!(len >= 3, "need at least three scans to have two neighbours");
-    // The full-size media key for item `i` (the same stamp scheme the cache keys on).
-    let full_key = |i: usize| {
-        let it = &model.items[i];
-        media::MediaKey::Scan {
-            source_uid: album.source_uid,
-            album_uid: album.album_uid,
-            index: it.index,
-            stamp: media::key::mix_stamp(it.content_key, it.size, it.mtime_s),
-        }
+    // `prefetch_viewer` now warms through `media` (the wrapper), not the old `s.media`: wire +
+    // rebind it the same way `scenes::warm_scan_for_scene` does, so its `scan_image` calls
+    // actually schedule a decode instead of hitting the unwired/store-less no-op path.
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    // The faithful, non-scheduling warmth probe (the old `s.media.cached(key, Full)`): has the
+    // prefetch's decode for item `i` LANDED via `settle`? `warmed_for_test` reads only what the
+    // pool actually completed (recorded in `MediaCache::land`), so the probe never itself warms a
+    // neighbour. Going through `scan_image` instead would `store.get` a cold entry, schedule a
+    // fresh decode, and race `settle` under full-suite parallel load - masking a broken prefetch
+    // and flaking intermittently.
+    let scan_req = |i: usize| media::MediaRequest::Scan {
+        source_uid: album.source_uid,
+        album_uid: album.album_uid,
+        index: model.items[i].index,
     };
-    let keys: Vec<media::MediaKey> = (0..len).map(full_key).collect();
+    let is_warm = |st: &State, i: usize| st.media.warmed_for_test(&scan_req(i));
 
     open_scans_viewer(&mut s, album, 0);
     // Step to the middle: the current page and both neighbours (0, 1, 2) warm. The prefetch
@@ -14614,29 +14419,27 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     // cache assertions.
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(s.scans_viewer.unwrap().cur, 1);
-    s.media.settle();
-    for (i, key) in keys.iter().take(3).enumerate() {
-        assert!(
-            s.media.cached(key.clone(), media::Tier::Full).is_some(),
-            "a step warms neighbour {i}"
-        );
+    // Pump until the three scheduled decodes LAND (not a single `settle`, whose quiet-pump
+    // early-exit can return before a load-starved pool starts them - the residual flake source).
+    s.media.settle_until_warmed(
+        &[scan_req(0), scan_req(1), scan_req(2)],
+        std::time::Duration::from_secs(10),
+    );
+    for i in 0..3 {
+        assert!(is_warm(&s, i), "a step warms neighbour {i}");
     }
 
     // Jump to the last page: it clamps (never requests index `len`) and still warms the last
     // page and its left neighbour.
     assert!(viewer_key(&mut s, &Key::End, false));
     assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
-    s.media.settle();
-    assert!(
-        s.media
-            .cached(keys[len - 1].clone(), media::Tier::Full)
-            .is_some(),
-        "the last page is warm"
+    s.media.settle_until_warmed(
+        &[scan_req(len - 2), scan_req(len - 1)],
+        std::time::Duration::from_secs(10),
     );
+    assert!(is_warm(&s, len - 1), "the last page is warm");
     assert!(
-        s.media
-            .cached(keys[len - 2].clone(), media::Tier::Full)
-            .is_some(),
+        is_warm(&s, len - 2),
         "the last page's left neighbour is warm"
     );
 }
@@ -14867,19 +14670,19 @@ fn real_library_scans_v1() {
     // lands them, then re-request (a mem hit) and block on `Image::wait()`. A `Decode::Broken`
     // or decode-failed side yields `None` (the broken placeholder).
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     let t = Instant::now();
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
     for it in &model.items {
-        match s.media.scan_image(it, album, &host, None, want).full {
+        match s.media.scan_image(it, album, want).full {
             Some(img) => {
                 let _ = img.wait();
                 if img.error().is_some() {
@@ -15077,17 +14880,17 @@ fn scans_grid_groups_a_multi_disc_album_into_ordered_disc_captions() {
 
     // Pre-warm the thumbs through the media pool (schedule, `settle`, then block on `wait`).
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
         }
     }

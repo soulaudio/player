@@ -34,16 +34,11 @@
 #[path = "gen.rs"]
 pub(crate) mod generators;
 
-// Load composites (task 6): bigger-library / image-load-under-concurrency benches -- warm-vs-
-// cold cache-hit speedup, a concurrent decode-pool burst, cache boundedness under decode churn,
-// and a 1M-track Albums-grid scroll report. See `load`'s own module doc for the breakdown.
+// Load composites (task 6): the 1M-track Albums-grid scroll report. The former warm-vs-cold /
+// concurrent-decode / decode-churn benches measured the app-side media decode + byte-budgeted
+// cache that the media migration moved into core (`soul-audio-media`'s sealed `MediaStore`), so
+// they were removed here; media-perf gating now belongs to core. See `load`'s module doc.
 pub(crate) mod load;
-
-// Decode benchmarks (migrated out of the old release-bench module, which is now deleted): the
-// PR-tier synthetic/tiny-fixture gates (`bench_pr_decode_*`, including the always-run parity
-// half of the old combined decoder-perf bench) and the real-library layer (`bench_real_decode_*`,
-// self-skips).
-pub(crate) mod decode;
 
 // Navigation / library-browse scale benches (migrated out of `main.rs`): the
 // PR-tier gates (`bench_pr_*`) and the nightly 1M-track reports (`bench_nightly_*`).

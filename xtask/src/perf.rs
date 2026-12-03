@@ -217,9 +217,9 @@ mod tests {
     fn count_results_reads_pass_and_fail_lines() {
         let output = "\
 running 2 tests
-PERF decode/jxl ratio=5.8
-test perf::decode::bench_pr_decode_jxl ... ok
-test perf::decode::bench_pr_decode_cover ... FAILED
+PERF scans/dedup unique=35
+test perf::scans::bench_pr_scans_dedup ... ok
+test perf::scans::bench_pr_scans_virtualize ... FAILED
 
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out
 ";
@@ -244,10 +244,10 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out
     fn count_results_handles_single_threaded_nocapture_format() {
         let output = "\
 running 2 tests
-test perf::decode::bench_pr_decode_alloc ... PERF decode/cold_alloc allocs=9
-PERF decode/cold_alloc mb=1.88378
+test perf::scans::bench_pr_scans_dedup ... PERF scans/dedup unique=35
+PERF scans/dedup n=70
 ok
-test perf::decode::bench_pr_decode_cover ... PERF decode/cover_decode_cold_fullres ms_per_iter=30.68
+test perf::scans::bench_pr_scans_virtualize ... PERF scans/virtualize built=9
 ok
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.05s

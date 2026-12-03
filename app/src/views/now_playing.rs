@@ -11,7 +11,7 @@
 use rune::{Color, Cx, El, col, el, row, text};
 
 use crate::State;
-use crate::media::MediaRequest;
+use crate::media::{CoverPalette, MediaRequest};
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
 use crate::views::player::cover;
@@ -51,19 +51,26 @@ const COVER_DECODE_PX: f32 = 1800.0;
 /// the pane's right edge so its scrollbar sits flush there.
 const PAGE_PAD: f32 = 48.0;
 
-/// Veil (alpha) over the ambient gradient so the vivid cover colours stay behind
-/// the foreground. The gradient is built from the cover's 3 DOMINANT COLOURS (via
-/// `media::cover_palette`) as a seeded multi-stop gradient plus a soft blob, NOT
-/// from the cover's shape.
-const BACKDROP_DIM: f32 = 0.52;
+/// How much of the cover's dominant colour each backdrop stop carries: the colour is mixed this
+/// far FROM the theme background TOWARD the cover colour, so the backdrop reads as a muted,
+/// theme-aligned tint (the UI keeps full contrast over it) with the album's hue showing through,
+/// rather than a vivid field fighting the theme. The gradient is built from the cover's 3 DOMINANT
+/// COLOURS (via `media::cover_palette`), NOT from the cover's shape.
+const BACKDROP_TINT: f32 = 0.36;
 
-/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Low: it should
-/// texture the gradient, not wash it grey.
-const GRAIN_ALPHA: f32 = 0.11;
+/// Radial-glow centre (fractions of the pane). Fixed across tracks: only the stop COLOURS differ
+/// between tracks, so the gradient springs cleanly; moving the glow per track would read as a jump.
+const BACKDROP_BLOB: [f32; 2] = [0.72, 0.28];
+
+/// Opacity of the film-grain overlay on the backdrop (see `media::make_grain`). Deliberately low:
+/// fine grain reads as tasteful modern grain only at a small amplitude (~3-5% of range); turning it
+/// up is what makes it look like TV static. The blue-noise, bell-shaped amplitude means most pixels
+/// are near-invisible and only a few specks carry the texture.
+const GRAIN_ALPHA: f32 = 0.16;
 
 /// The Now Playing content page. Wide panes lay the cover and queue side by
-/// side; a narrow (mobile) pane stacks the cover over the queue. An ambient
-/// blurred copy of the cover tints the whole page behind the content.
+/// side; a narrow (mobile) pane stacks the cover over the queue. A theme-aligned
+/// grainy gradient from the cover's colours tints the whole page behind the content.
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Key is "now-playing-page", NOT "now-playing": the player panel's
     // now-playing row (sidebar) already owns "now-playing", and sharing it would
@@ -94,19 +101,29 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(QUEUE_MIN, QUEUE_MAX))
     };
+    // The hero cover + backdrop crossfade on a track change, driven by the poll-stepped
+    // `np_cover_fade` (0 just switched -> 1 settled). `cover_hero` / `ambient_backdrop` read the
+    // `np_cover_shown` / `np_cover_prev` / `np_cover_fade` state directly.
     let hero = cover_hero(s, p, scale, side);
     let queue = queue_panel(s, p, scale, top_offset, queue_pb, queue_w);
     let content = page_content(mobile, hero, queue, top_offset);
-    // Ambient cover wash behind the content (clipped to the page, dimmed for
-    // legibility). The content key stays on the inner node so `detail_is_mobile`
-    // keeps measuring the pane.
+    // Ambient grainy gradient behind the content (clipped to the page, anchored to
+    // the theme bg for contrast). The content key stays on the inner node so
+    // `detail_is_mobile` keeps measuring the pane.
     col()
         .key("np-root")
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(ambient_backdrop(s, p, pane_w))
+        .child(ambient_backdrop(s, p, pane_w, pane_h, scale))
         .child(content)
+}
+
+/// Smoothstep ease-in-out for the crossfade progress `t` (0..1): slow at both ends, so the cover
+/// dissolve and backdrop colour morph accelerate in and settle out rather than running linearly.
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// The cover + queue content, laid out for the given width. Keyed
@@ -146,74 +163,83 @@ fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
     }
 }
 
-/// An ambient gradient filling the page, built from the cover's THREE DOMINANT
-/// COLOURS (`media::cover_palette`): a seeded multi-stop gradient plus a soft
-/// colour blob, veiled so the foreground keeps contrast. It's the album's palette
-/// as an abstract gradient, NOT the cover's shape. No current track (or its
-/// palette not decoded yet) -> a flat node, so the page stays clean.
-fn ambient_backdrop(s: &State, p: &Palette, pane_w: Option<f32>) -> El {
-    let Some(id) = s.now_playing_id else {
-        return el().key("np-backdrop-none");
+/// An ambient gradient filling the page, built from the shown cover's THREE DOMINANT COLOURS: a
+/// vertical gradient plus a soft colour blob. It's the album's palette as an abstract gradient, NOT
+/// the cover's shape. On a track change the stop colours are LERPed from the outgoing cover's
+/// palette to the new one by the poll-stepped, eased `np_cover_fade` (manual, because rune's colour
+/// spring is snapped by the `tx.instant()` every event commits with). A missing palette (not decoded
+/// yet) reads as the flat theme wash and lerps into the real colours once it lands.
+fn ambient_backdrop(
+    s: &State,
+    p: &Palette,
+    pane_w: Option<f32>,
+    pane_h: Option<f32>,
+    scale: f32,
+) -> El {
+    // The cover's palette is keyed by the request alone; an art-less track requests `Generated`
+    // (no placeholder, so no palette) and keeps the flat theme wash, which is the intended look.
+    let pal_of =
+        |id: Option<u32>| id.and_then(|id| s.media.cover_palette(&MediaRequest::TrackCover(id)));
+    let pal_cur = pal_of(s.np_cover_shown);
+    let pal_prev = pal_of(s.np_cover_prev);
+    let e = ease(s.np_cover_fade);
+    // Each stop: the theme background mixed `extra` beyond `BACKDROP_TINT` toward the cover colour
+    // (anchored to `p.bg` to stay theme-aligned and high-contrast), LERPed prev -> current by `e`.
+    let one = |pal: Option<CoverPalette>, i: usize, extra: f32| match pal {
+        Some(pal) => p.bg.mix(srgb8(pal[i]), (BACKDROP_TINT + extra).min(0.9)),
+        None => p.bg,
     };
-    // The cover's three dominant colours. `None` until the cover's ThumbHash has decoded (the hero
-    // triggers it via `MediaRequest::TrackCover`); render a flat node meanwhile, the gradient fades
-    // in once it lands. An art-less track never populates a palette (its `TrackCover` resolves to
-    // no placeholder), so it keeps the flat backdrop.
-    let Some(pal) = s.media.cover_palette(&MediaRequest::TrackCover(id)) else {
-        return el().key("np-backdrop-pending");
-    };
-    let c = |i: usize, a: f32| srgb8(pal[i], a);
-    // A seeded angle + blob spot from the id, so each track reads a bit different.
-    let ang = (id % 360) as f32;
-    let frac = |m: u32| ((id.wrapping_mul(m) >> 8) % 1000) as f32 / 1000.0;
-    let (bx, by) = (0.2 + 0.6 * frac(2_654_435_761), 0.2 + 0.4 * frac(40_503));
-    let radius = pane_w.unwrap_or(1400.0) * 0.85;
+    let tint = |i: usize, extra: f32| one(pal_prev, i, extra).mix(one(pal_cur, i, extra), e);
+    let radius = pane_w.unwrap_or(1400.0) * 0.9;
+    // Size the grain tile to the backdrop's larger DEVICE dimension so it draws ~1:1 and stays a
+    // crisp fine grain (stretching a fixed tile is what made it soft and oversized on HiDPI).
+    // Theme-adaptive polarity: light specks over a dark backdrop, dark specks over a light one.
+    let grain_px = (pane_w.unwrap_or(1400.0).max(pane_h.unwrap_or(900.0)) * scale) as u32;
+    let grain = s.media.grain(grain_px, p.bg.luminance() < 0.5);
     el().key("np-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .clip_rounded(0.0)
-        .fill(c(0, 1.0))
-        .linear_gradient(
-            ang.to_radians(),
-            [(0.0, c(0, 1.0)), (0.5, c(1, 1.0)), (1.0, c(2, 1.0))],
-        )
+        .fill(p.bg)
+        // Vertical gradient (mid tint at the top, darkest at the bottom); its stop colours SPRING
+        // between palettes on this stable element.
+        .gradient(tint(1, 0.06), tint(0, 0.0))
+        // A soft off-centre colour glow (the lightest cover colour, fading to clear) adds depth; its
+        // stops spring too.
         .child(
             el().key("np-backdrop-blob")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .radial_gradient([bx, by], radius, [(0.0, c(2, 0.7)), (1.0, c(2, 0.0))]),
+                .radial_gradient(
+                    BACKDROP_BLOB,
+                    radius,
+                    [(0.0, tint(2, 0.16)), (1.0, Color::TRANSPARENT)],
+                ),
         )
-        .child(
-            el().key("np-backdrop-veil")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(p.bg.alpha(BACKDROP_DIM)),
-        )
-        // Film grain on top of everything (over the veil, so it isn't dimmed): a
-        // static monochrome noise tile stretched across the page at low opacity,
-        // breaking up the flat gradient into an organic, grainy wash.
+        // Film grain on top: a device-resolution BLUE-NOISE tile (high-passed white noise, so it's
+        // an even fine stipple not clumpy, theme-adaptive polarity), drawn ~1:1 so it stays a fine,
+        // crisp grain rather than a stretched, soft one.
         .child(
             el().key("np-grain")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .pixels_fit(s.media.grain(), rune::SurfaceFit::Fill)
+                .pixels_fit(&grain, rune::SurfaceFit::Fill)
                 .opacity(GRAIN_ALPHA),
         )
 }
 
-/// A cover-palette sRGB byte triple -> a rune `Color` (linear sRGB). Gamma-2.2 decode is close
-/// enough for a backdrop wash.
-fn srgb8(c: [u8; 3], a: f32) -> Color {
+/// A cover-palette sRGB byte triple -> an opaque rune `Color` (linear sRGB). Gamma-2.2 decode is
+/// close enough for a backdrop wash.
+fn srgb8(c: [u8; 3]) -> Color {
     let d = |v: u8| (f32::from(v) / 255.0).powf(2.2);
     Color {
         r: d(c[0]),
         g: d(c[1]),
         b: d(c[2]),
-        a,
+        a: 1.0,
     }
 }
 
@@ -234,7 +260,8 @@ fn cover_side(mobile: bool, pane_w: Option<f32>, pane_h: Option<f32>) -> f32 {
 /// cover's `side`) so the text truncates to the cover rather than stretching the
 /// layout. The cover decodes at a high device-px floor so it stays sharp.
 fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
-    let id = s.now_playing_id;
+    // The title/artist follow the SHOWN cover so the whole hero changes together.
+    let id = s.np_cover_shown;
     let track = id.and_then(|i| s.track(i));
     // Request COVER_DECODE_PX device px into the `side` box (never below the true
     // DPI), so a big cover is a sharp decode, not the grid thumbnail upscaled.
@@ -268,20 +295,42 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
         .key("np-hero")
         .w(side)
         .gap(space::LG)
-        .child(cover_crossfade(s, id, side, p, decode_scale))
+        .child(cover_crossfade(s, side, p, decode_scale))
         .child(info)
 }
 
-/// The hero cover wrapped so a track change CROSSFADES between the two images
-/// instead of snapping: the cover is keyed by the track id and positioned
-/// absolute in a fixed box, so on a change rune fades the old one out (exit) as
-/// the new one fades in (enter), overlapping in place.
-fn cover_crossfade(s: &State, id: Option<u32>, side: f32, p: &Palette, decode_scale: f32) -> El {
-    el().key("np-cover-box").size(side, side).child(
-        cover(s, id, side, radius::XL, p, decode_scale)
-            .key(format!("np-cover-{}", id.unwrap_or(0)))
-            .absolute(0.0, 0.0),
-    )
+/// The hero cover, MANUALLY cross-dissolving on a track change (rune's own transitions are snapped
+/// by the `tx.instant()` every event commits with, see `state_ops::tick_np_crossfade`). The NEW
+/// cover (`np_cover_shown`) is drawn at full opacity UNDERNEATH, and the OLD one (`np_cover_prev`)
+/// fades out ON TOP, so the new is revealed with no dip through the backdrop (a symmetric fade would
+/// let the backdrop show through at the midpoint). Keyed `np-cover-cur`/`np-cover-prev` (stable, so
+/// only the opacity moves). On the very first cover (no `prev`) the new fades in by `e`.
+fn cover_crossfade(s: &State, side: f32, p: &Palette, decode_scale: f32) -> El {
+    let e = ease(s.np_cover_fade);
+    let fading = s.np_cover_fade < 1.0;
+    let mut r#box = el().key("np-cover-box").size(side, side);
+    // New cover underneath. Full while an old cover is fading over it; otherwise fade it in.
+    let cur_opacity = if s.np_cover_prev.is_some() && fading {
+        1.0
+    } else {
+        e
+    };
+    r#box = r#box.child(
+        cover(s, s.np_cover_shown, side, radius::XL, p, decode_scale)
+            .key("np-cover-cur")
+            .absolute(0.0, 0.0)
+            .opacity(cur_opacity),
+    );
+    // Old cover on top, fading out to reveal the new.
+    if fading && s.np_cover_prev.is_some() {
+        r#box = r#box.child(
+            cover(s, s.np_cover_prev, side, radius::XL, p, decode_scale)
+                .key("np-cover-prev")
+                .absolute(0.0, 0.0)
+                .opacity(1.0 - e),
+        );
+    }
+    r#box
 }
 
 /// The live play queue: the shared `queue_section` in top-anchored page mode

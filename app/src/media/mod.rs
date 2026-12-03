@@ -14,4 +14,4 @@ pub(crate) mod store_wrapper;
 pub(crate) use soul_player_host::media::DisplaySize;
 pub(crate) use soul_player_host::media::{MediaEntity, MediaRequest};
 pub(crate) use store_wrapper::MediaCache;
-pub(crate) use store_wrapper::MediaFrame;
+pub(crate) use store_wrapper::{CoverPalette, MediaFrame};

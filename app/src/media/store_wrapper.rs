@@ -146,29 +146,74 @@ pub(crate) struct MediaFrame {
 /// ThumbHash (core's `MediaFrame.placeholder` RGBA); drives the Now Playing page's ambient gradient.
 pub(crate) type CoverPalette = [[u8; 3]; 3];
 
-/// Side (px) of the monochrome film-grain tile overlaid on the Now Playing backdrop. Kept well
-/// under the pixel atlas (1024) so it shares the atlas with cover textures; the backdrop scales it
-/// across the whole page with `SurfaceFit::Fill`.
-const GRAIN_DIM: u32 = 420;
+/// The grain tile is sized to the backdrop's DEVICE pixels so it draws ~1:1 (see [`make_grain`]):
+/// its side is the backdrop's larger device dimension, bucketed to `GRAIN_BUCKET` (so routine
+/// resizes reuse the tile), and clamped to `[GRAIN_MIN, GRAIN_MAX]`. The max bounds memory (a
+/// `GRAIN_MAX` squared RGBA tile) and keeps it above the 1024 pixel atlas so it gets its own
+/// standalone GPU page (never evicting cover thumbs); beyond it the tile mildly magnifies on huge
+/// HiDPI panes.
+const GRAIN_MIN: u32 = 512;
+const GRAIN_MAX: u32 = 2048;
+const GRAIN_BUCKET: u32 = 256;
 
-/// Build the static film-grain tile: `GRAIN_DIM` squared monochrome RGBA noise at full alpha (the
-/// backdrop overlay's own opacity sets the strength). Deterministic (fixed-seed xorshift), so it's
-/// one small allocation at startup and never changes.
-fn make_grain() -> rune::Pixels {
-    let n = (GRAIN_DIM * GRAIN_DIM) as usize;
+/// Spreads the (small) high-pass residual across the alpha range so the grain is visible before the
+/// backdrop's overlay opacity scales it. Clamped to [0, 1] after.
+const GRAIN_SPREAD: f32 = 1.5;
+
+/// Integer hash -> [0, 1): cheap deterministic per-pixel white noise.
+fn grain_hash(x: i32, y: i32, seed: u32) -> f32 {
+    let mut h = (x as u32)
+        .wrapping_mul(0x1657_4b0d)
+        .wrapping_add((y as u32).wrapping_mul(0x2a9d_2b57))
+        .wrapping_add(seed.wrapping_mul(0x68e3_1da4));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    (h & 0x00ff_ffff) as f32 / 16_777_216.0
+}
+
+/// Build the film-grain tile at `dim` squared texels, sized by the caller to the backdrop's DEVICE pixels
+/// so it draws ~1:1 (stretching is what made earlier grain soft and oversized on HiDPI). The look
+/// is BLUE NOISE, the modern grainy-gradient fix for "clumpy": start from white noise, then HIGH-PASS
+/// it (subtract each pixel's 8-neighbour mean). Removing the local mean strips the low frequencies
+/// that make white noise clump into random dense/sparse patches, leaving an even, fine stipple whose
+/// amplitude is bell-shaped (most pixels near zero, a few strong) -> subtle, not chunky. `dark` picks
+/// a THEME-ADAPTIVE single polarity: light specks over a dark backdrop, dark specks over a light one
+/// (cleaner than black specks muddying a dark wash); `|residual|` -> alpha, so plain src-over alpha
+/// (rune has no blend modes) textures without greying. The overlay opacity sets the final strength.
+fn make_grain(dim: u32, dark: bool) -> rune::Pixels {
+    let d = dim as usize;
+    let n = d * d;
+    // White-noise field in [0, 1], then high-pass it below.
+    let mut w = vec![0f32; n];
+    for (i, v) in w.iter_mut().enumerate() {
+        *v = grain_hash((i % d) as i32, (i / d) as i32, 0x9e37_79b9);
+    }
+    let di = d as i32;
+    // Toroidal fetch, so the tile has no edge seam.
+    let at = |x: i32, y: i32| w[(y.rem_euclid(di) as usize) * d + x.rem_euclid(di) as usize];
+    let rgb = if dark { 255u8 } else { 0u8 };
     let mut rgba = vec![0u8; n * 4];
     let (chunks, _) = rgba.as_chunks_mut::<4>();
-    // xorshift32, a fixed non-zero seed: cheap, good-enough white noise for grain.
-    let mut state: u32 = 0x9E37_79B9;
-    for px in chunks {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let v = (state >> 24) as u8;
-        *px = [v, v, v, 255];
+    for (i, px) in chunks.iter_mut().enumerate() {
+        let (x, y) = ((i % d) as i32, (i / d) as i32);
+        // High-pass = centre minus the mean of its 8 neighbours (a 3x3 Laplacian-of-mean).
+        let neigh = at(x - 1, y - 1)
+            + at(x, y - 1)
+            + at(x + 1, y - 1)
+            + at(x - 1, y)
+            + at(x + 1, y)
+            + at(x - 1, y + 1)
+            + at(x, y + 1)
+            + at(x + 1, y + 1);
+        let hp = w[i] - neigh / 8.0;
+        let a = ((hp * GRAIN_SPREAD).abs().min(1.0) * 255.0) as u8;
+        *px = [rgb, rgb, rgb, a];
     }
     let pixels = rune::Pixels::new();
-    pixels.set(GRAIN_DIM, GRAIN_DIM, rgba);
+    pixels.set(dim, dim, rgba);
     pixels
 }
 
@@ -295,10 +340,13 @@ pub(crate) struct MediaCache {
     /// cleared by `rebind_library` (same renumbered-id reason as `tex`), so growth is bounded to the
     /// current library; a plain `HashMap` suffices (no byte budget needed).
     palettes: RefCell<HashMap<MediaRequest, CoverPalette>>,
-    /// Static film-grain tile (`GRAIN_DIM` squared monochrome noise) overlaid on the Now Playing
-    /// ambient backdrop so the colour gradient reads grainy, not flat. GPU-free to build, so `new`
-    /// makes it once at startup (before `wire`); the backdrop draws it with `SurfaceFit::Fill`.
-    grain: rune::Pixels,
+    /// Film-grain tile for the Now Playing backdrop, built on demand sized to the backdrop's
+    /// DEVICE pixels (so it draws ~1:1 and stays crisp, see [`make_grain`]) and cached by that
+    /// side length + theme polarity: `(dim, dark, tile)`. Regenerated only when the bucketed
+    /// device size or polarity changes, reused as a cheap `Pixels` clone otherwise; `None` until
+    /// the backdrop first paints, so tests that never open Now Playing pay nothing. Library-
+    /// independent (pure noise), so `rebind_library` deliberately does NOT clear it.
+    grain: RefCell<Option<(u32, bool, rune::Pixels)>>,
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
     app_handle: Option<AppHandle<State>>,
@@ -347,7 +395,7 @@ impl MediaCache {
             tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
             placeholders: RefCell::new(HashMap::new()),
             palettes: RefCell::new(HashMap::new()),
-            grain: make_grain(),
+            grain: RefCell::new(None),
             app_handle: None,
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
@@ -525,9 +573,21 @@ impl MediaCache {
         self.palettes.borrow().get(req).copied()
     }
 
-    /// The static film-grain tile for the Now Playing backdrop (see [`make_grain`]).
-    pub(crate) fn grain(&self) -> &rune::Pixels {
-        &self.grain
+    /// The film-grain tile sized for a backdrop of `device_px` (its larger device-pixel side), so
+    /// it draws ~1:1 and stays crisp. `dark` picks the speck polarity for the theme. Bucketed +
+    /// clamped, cached, and rebuilt only when the bucket or polarity changes. Returns a cheap
+    /// `Pixels` clone (shared `Arc` inside).
+    pub(crate) fn grain(&self, device_px: u32, dark: bool) -> rune::Pixels {
+        let dim = (device_px / GRAIN_BUCKET * GRAIN_BUCKET).clamp(GRAIN_MIN, GRAIN_MAX);
+        if let Some((d, dk, px)) = self.grain.borrow().as_ref()
+            && *d == dim
+            && *dk == dark
+        {
+            return px.clone();
+        }
+        let px = make_grain(dim, dark);
+        *self.grain.borrow_mut() = Some((dim, dark, px.clone()));
+        px
     }
 
     /// Drain every decode that finished on the pool. For each landed real frame, upload it into

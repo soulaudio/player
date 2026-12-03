@@ -457,10 +457,11 @@ pub struct QueueState {
     pub context_pos: u32,
     /// The total number of tracks in the context.
     pub context_len: u32,
-    /// Recently played tracks, NEWEST FIRST: `(track_id, natural context
-    /// position)`. The position feeds [`Command::Goto`] so clicking a played row
-    /// on the Now Playing page rewinds straight to it. Bounded (newest
-    /// `HISTORY_CAP`), projected from the sequencer's `prev` history.
+    /// "Previously played": the context tracks BEHIND the current play position, OLDEST-played
+    /// first, each `(track_id, natural context position)`. Projected from POSITION (not a log), so
+    /// it un-greys on rewind and includes tracks skipped past within the context; shuffle-correct.
+    /// The position feeds [`Command::Goto`] so clicking a row rewinds straight to it. Bounded to the
+    /// most-recent `HISTORY_CAP`.
     pub history: Vec<(u32, u32)>,
 }
 

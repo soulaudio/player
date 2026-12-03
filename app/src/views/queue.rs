@@ -26,6 +26,10 @@ use crate::views::scrollbar;
 thread_local! {
     /// Per-render-thread thumb geometry for the sidebar queue scroll viewport.
     static QUEUE_SCROLL_THUMB: Live<[f32; 4]> = Live::new([0.0; 4]);
+    /// A SEPARATE thumb for the Now Playing PAGE queue: it renders at the same time as the sidebar
+    /// rail, and the thumb `Live` + the scrollbar's global geom/visibility are keyed per scrollbar,
+    /// so sharing one would make scrolling one move the other's scrollbar. See `queue_section`.
+    static QUEUE_SCROLL_THUMB_PAGE: Live<[f32; 4]> = Live::new([0.0; 4]);
 }
 
 /// Width of the scroll-edge fade that eases rows into the nav above (Rune
@@ -106,6 +110,9 @@ enum Row {
     /// position `pos`; `h` is its 1-based slot (a stable key). Greyed; clicking
     /// rewinds there via `Command::Goto(pos)`. Page-only.
     History { id: u32, pos: u32, h: u32 },
+    /// The CURRENT track, as the accent anchor between "Previously played" and the
+    /// future bands (the seam of the timeline, and the jump-to-now target). Page-only.
+    NowPlaying { id: u32 },
 }
 
 /// Build the flattened row model, top to bottom: the context band (its header, an optional
@@ -122,9 +129,25 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
     let mut rows = Vec::new();
 
     if top_anchored {
-        // Page (full-page Now Playing): top-down, SOONEST first. The manual band
-        // ("Next in queue", plays next) sits over the context band ("Up next"),
-        // each read soonest-at-the-top like a normal list.
+        // Page (full-page Now Playing): top-down. "Recently played" (the past, greyed and
+        // click-to-rewind) sits at the TOP, so scrolling up through the list reads back in time;
+        // below it the actionable future bands, the manual band ("Next in queue", plays next) over
+        // the context band ("Up next"), each soonest-at-the-top. Page only (the sidebar rail,
+        // bottom-anchored, never builds the history band).
+        if !s.history.is_empty() {
+            rows.push(Row::HistoryHeader);
+            // `s.history` is the context tracks BEHIND the current position, OLDEST-played first
+            // (projected from position, so it un-greys on rewind). Show in that order so the list
+            // reads as a forward timeline down into "Up next". Keyed by natural position (stable,
+            // unique per context track).
+            for &(id, pos) in &s.history {
+                rows.push(Row::History { id, pos, h: pos });
+            }
+        }
+        // The current track anchors the seam between past and future (accent, the jump-to-now row).
+        if let Some(id) = s.now_playing_id {
+            rows.push(Row::NowPlaying { id });
+        }
         if manual_len > 0 {
             rows.push(Row::ManualHeader);
             for (i, &id) in s.up_next.iter().enumerate() {
@@ -149,20 +172,6 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
             }
             if total > CONTEXT_CAP {
                 rows.push(Row::More(total - CONTEXT_CAP));
-            }
-        }
-        // "Recently played" sits below the future bands (newest first): the
-        // actionable up-next/context stay at the top, and scrolling down reveals
-        // the past, greyed and click-to-rewind. Page only (the sidebar rail,
-        // bottom-anchored, never builds this band).
-        if !s.history.is_empty() {
-            rows.push(Row::HistoryHeader);
-            for (hh, &(id, pos)) in s.history.iter().enumerate() {
-                rows.push(Row::History {
-                    id,
-                    pos,
-                    h: (hh + 1) as u32,
-                });
             }
         }
     } else {
@@ -212,6 +221,7 @@ fn row_key(row: &Row) -> Cow<'static, str> {
         Row::Manual { i, .. } => Cow::Owned(format!("queue-manual-{i}")),
         Row::HistoryHeader => Cow::Borrowed("queue-recently-played"),
         Row::History { h, .. } => Cow::Owned(format!("queue-history-{h}")),
+        Row::NowPlaying { .. } => Cow::Borrowed("queue-now-playing"),
     }
 }
 
@@ -298,6 +308,7 @@ fn build_row(
         )
         .mt(space::SM),
         Row::History { id, pos, h } => history_row(s, p, scale, *id, *pos, *h),
+        Row::NowPlaying { id } => now_playing_row(s, p, scale, *id),
     }
 }
 
@@ -606,6 +617,82 @@ fn history_row(s: &State, p: &Palette, scale: f32, id: u32, pos: u32, h: u32) ->
         .on_press(move |st: &mut State| st.host.send(Command::Goto(pos)))
 }
 
+/// The current track as the accent anchor at the seam between "Previously played"
+/// (above) and the upcoming bands (below): a full row (cover + title/artist) washed
+/// in the accent colour with a play/pause state glyph, so the page queue reads as one
+/// continuous past -> NOW -> up-next timeline and gives the page scroll a rest point.
+/// Clicking toggles pause/resume (it is already the current track). Page only.
+fn now_playing_row(s: &State, p: &Palette, scale: f32, id: u32) -> El {
+    let (title, artist) = match s.track(id) {
+        Some(t) => (
+            t.title
+                .clone()
+                .unwrap_or_else(|| t!("library.unknown").to_string()),
+            t.artist.as_deref().unwrap_or_default().to_string(),
+        ),
+        None => (t!("library.unknown").to_string(), String::new()),
+    };
+    // The accent state glyph (pause while playing, play when paused), mirroring the
+    // shared track row's now-playing control; it sits on the right like the ✕.
+    let glyph = text(if s.playing { "⏸" } else { "▶" })
+        .key("queue-now-glyph")
+        .font(type_::ITEM)
+        .color(p.accent)
+        .align(Align::Center)
+        .w(20.0);
+    // The persistent accent wash marks the current track, as the shared track row's
+    // `bg-accent/20`; the title takes the accent colour to match.
+    let body = row()
+        .key("queue-now-body")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(space::NONE)
+        .center_y()
+        .pl(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .fill(p.accent.alpha(0.2))
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .child(cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale).key("qcover-now"))
+        .child(
+            col()
+                .key("qrow-text-now")
+                .gap(space::XXS)
+                .grow(1.0)
+                .min_w(0.0)
+                .pl(space::COZY)
+                .child(
+                    text(title.clone())
+                        .font(type_::ITEM)
+                        .color(p.accent)
+                        .truncate(),
+                )
+                .child(
+                    text(artist)
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary.alpha(0.7))
+                        .truncate(),
+                ),
+        )
+        .child(glyph);
+    row()
+        .key("queue-now-playing")
+        .role("button")
+        .label(format!("{}: {}", t!("player.nowPlaying"), title))
+        .focusable(true)
+        // Match the other page rows: an 8 pt leading spacer (mirrors the manual rows'
+        // grip gutter) so this cover lands at the 16 pt pane inset, aligned with the
+        // history/context covers above and below.
+        .gap(space::NONE)
+        .center_y()
+        .pr(space::SM)
+        .cursor(Cursor::Pointer)
+        .child(el().key("now-indent").w(space::SM))
+        .child(body)
+        .on_press(move |st: &mut State| st.host.send(Command::TogglePlay))
+}
+
 /// Clear the manual queue (sits beside the "Next in queue" eyebrow).
 fn clear_button(p: &Palette) -> El {
     el().key("clear-queue")
@@ -675,14 +762,21 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     // The sidebar rail memoizes its rows; the page queue (rendered in the same
     // frame) skips memo to avoid colliding on the global row memo ids.
     let memoize = !top_anchored;
-    // On the page, the "Recently played" band alone can carry the view when
-    // nothing is queued or upcoming (the last track just finished). The sidebar
-    // rail never builds history, so there it still reads empty.
-    let empty =
-        s.up_next.is_empty() && s.context_ids.is_empty() && (!top_anchored || s.history.is_empty());
+    // On the page, the "Previously played" band OR the accent now-playing row alone
+    // can carry the view when nothing is queued or upcoming (a track playing with an
+    // empty queue, or the last track just finished): showing "your queue is empty"
+    // while a track plays would contradict itself. The sidebar rail never builds
+    // either, so there it still reads empty on the same emptiness.
+    let empty = s.up_next.is_empty()
+        && s.context_ids.is_empty()
+        && (!top_anchored || (s.history.is_empty() && s.now_playing_id.is_none()));
     if empty {
         return col()
-            .key("queue")
+            .key(if top_anchored {
+                "np-queue-box"
+            } else {
+                "queue"
+            })
             .grow(1.0)
             .min_h(0.0)
             .child(empty_state(p));
@@ -747,8 +841,27 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     // No horizontal padding on the viewport: the band headers (`px LG`) and rows
     // (grip/spacer gutter + `pr LG`) own their own insets so covers line up and
     // the scrollbar (overlaid at the viewport's right edge) sits flush to the edge.
+    // The page queue and the sidebar rail render at the SAME time, so their scroll viewport key,
+    // scrollbar key and thumb `Live` must be DISTINCT: the thumb `Live` and the scrollbar's global
+    // geom/visibility are keyed per scrollbar, so sharing them makes scrolling one move the other's
+    // scrollbar (and drag-to-scroll target the wrong list).
+    let content_key = if top_anchored {
+        "np-queue-content"
+    } else {
+        "queue-content"
+    };
+    let bar_key = if top_anchored {
+        "np-queue-scrollbar"
+    } else {
+        "queue-scrollbar"
+    };
+    let thumb = if top_anchored {
+        QUEUE_SCROLL_THUMB_PAGE.with(|t| t.clone())
+    } else {
+        QUEUE_SCROLL_THUMB.with(|t| t.clone())
+    };
     let content = col()
-        .key("queue-content")
+        .key(content_key)
         .scroll(ScrollSpec {
             stick_bottom: !top_anchored,
         })
@@ -776,16 +889,14 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     };
 
     col()
-        .key("queue")
+        .key(if top_anchored {
+            "np-queue-box"
+        } else {
+            "queue"
+        })
         .grow(1.0)
         .min_h(0.0)
-        .child(scrollbar::attach(
-            content,
-            "queue-content",
-            &QUEUE_SCROLL_THUMB.with(|t| t.clone()),
-            "queue-scrollbar",
-            p,
-        ))
+        .child(scrollbar::attach(content, content_key, &thumb, bar_key, p))
 }
 
 #[cfg(test)]
@@ -872,34 +983,63 @@ mod tests {
     }
 
     #[test]
-    fn the_page_model_appends_a_recently_played_band_but_the_rail_never_does() {
+    fn the_page_model_puts_previously_played_at_the_top_oldest_first_but_the_rail_never_does() {
         let mut s = queue_state();
+        s.now_playing_id = Some(99);
         s.up_next = vec![10];
         s.context_ids = vec![30, 40];
-        // `history` is newest-first: `(id, natural pos)`. The page appends the
-        // "Recently played" band BELOW the future bands, in order; `h` is the
-        // 1-based slot (a stable key).
-        s.history = vec![(90, 8), (80, 7), (70, 6)];
+        // `history` is the context behind the cursor, OLDEST-first `(id, natural pos)`. The page puts
+        // the "Previously played" band at the TOP in that order (a forward timeline into "Up next"),
+        // keyed by natural position, then the accent now-playing row at the seam, then the future bands.
+        s.history = vec![(70, 6), (80, 7), (90, 8)];
         assert_eq!(
             page_model_keys(&s),
             vec![
+                "queue-recently-played",
+                "queue-history-6",   // oldest played (70 @ pos 6)
+                "queue-history-7",   // (80 @ pos 7)
+                "queue-history-8",   // most-recently played (90 @ pos 8)
+                "queue-now-playing", // the current track, the seam between past and future
                 "queue-next-in-queue",
                 "queue-manual-0",
                 "queue-next-from",
                 "queue-context-2", // j=0 (soonest context)
                 "queue-context-3", // j=1
-                "queue-recently-played",
-                "queue-history-1", // newest played
-                "queue-history-2",
-                "queue-history-3", // oldest shown
             ]
         );
-        // The sidebar rail (bottom-up) must NOT build the history band.
+        // The sidebar rail (bottom-up) must NOT build the history band nor the now-playing row.
         assert!(
-            !model_keys(&s)
-                .iter()
-                .any(|k| k.starts_with("queue-history") || k == "queue-recently-played"),
-            "history is a Now Playing page band, never the sidebar rail"
+            !model_keys(&s).iter().any(|k| k.starts_with("queue-history")
+                || k == "queue-recently-played"
+                || k == "queue-now-playing"),
+            "history and the now-playing anchor are Now Playing page bands, never the sidebar rail"
+        );
+    }
+
+    #[test]
+    fn the_now_playing_row_anchors_the_page_at_the_seam_and_only_when_a_track_plays() {
+        let mut s = queue_state();
+        s.up_next = vec![10];
+        s.context_ids = vec![30];
+        // No current track (stopped, empty library): no seam row, even on the page.
+        assert!(
+            !page_model_keys(&s).iter().any(|k| k == "queue-now-playing"),
+            "no now-playing anchor when nothing is playing"
+        );
+        // With a current track, exactly one accent anchor sits directly above the first
+        // future band (here "Next in queue"), with no history yet.
+        s.now_playing_id = Some(99);
+        let keys = page_model_keys(&s);
+        assert_eq!(
+            keys.iter().filter(|k| *k == "queue-now-playing").count(),
+            1,
+            "exactly one now-playing anchor"
+        );
+        let now = keys.iter().position(|k| k == "queue-now-playing").unwrap();
+        assert_eq!(
+            keys[now + 1],
+            "queue-next-in-queue",
+            "the anchor sits directly above the first future band"
         );
     }
 

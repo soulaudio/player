@@ -784,10 +784,10 @@ struct State {
     queue_drag: Option<(usize, usize)>,
     context_pos: u32,
     context_len: u32,
-    /// Recently played tracks, NEWEST FIRST: `(track_id, natural context
-    /// position)`, from the backend's `Event::Queue`. Rendered greyed as the Now
-    /// Playing page's "Recently played" band; clicking a row sends
-    /// `Command::Goto(pos)` to rewind to it. Empty elsewhere.
+    /// "Previously played": the context tracks BEHIND the current position, OLDEST-first,
+    /// `(track_id, natural position)`, from the backend's `Event::Queue` (projected from position,
+    /// so it un-greys on rewind). Rendered greyed as the Now Playing page's "Previously played"
+    /// band; clicking a row sends `Command::Goto(pos)` to rewind to it. Empty elsewhere.
     history: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
@@ -1294,6 +1294,15 @@ struct State {
     /// can recover the real per-frame delta (Rune's poll arg is the absolute clock,
     /// not a delta). Drives every manual, time-based animation (the nav reveal).
     reveal_clock: f64,
+    /// Now Playing cover/backdrop crossfade, driven MANUALLY from the poll clock (rune's
+    /// spring/`.transition` animations can't survive the `tx.instant()` every backend event
+    /// commits with, see `spectrum_poll`). `np_cover_shown` is the settled cover id; when
+    /// `now_playing_id` changes the poll moves the old one to `np_cover_prev` and runs
+    /// `np_cover_fade` 0->1. The page renders the new cover under the old one (which fades out) and
+    /// lerps the backdrop colours by the same eased progress.
+    np_cover_shown: Option<u32>,
+    np_cover_prev: Option<u32>,
+    np_cover_fade: f32,
     /// UI language preference ("system"/"en"/"de"/…); drives the global
     /// `rust_i18n` locale via [`apply_locale`]. Changed by Settings → Language.
     locale_pref: String,
@@ -1552,6 +1561,9 @@ impl State {
             nav_reveal: std::collections::HashMap::new(),
             albums_filters_reveal: 0.0,
             reveal_clock: 0.0,
+            np_cover_shown: None,
+            np_cover_prev: None,
+            np_cover_fade: 1.0,
             locale_pref,
             open_dropdown: None,
             dragging_slider: None,
@@ -5821,9 +5833,17 @@ fn main() -> anyhow::Result<()> {
             }
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
+            let prev_track = s.now_playing_id;
             s.apply(&ev);
             feed_media_session(s); // publish now-playing changes to the OS session
-            tx.instant(); // don't animate fast-moving numeric fields
+            // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
+            // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing
+            // cover crossfade and backdrop colour morph are driven by `now_playing_id`, and forcing
+            // the whole transaction instant was snapping them (no transition). So keep instant only
+            // while the track is unchanged.
+            if s.now_playing_id == prev_track {
+                tx.instant();
+            }
         });
     });
     // Live filesystem watcher: when files change under a watched root while the app

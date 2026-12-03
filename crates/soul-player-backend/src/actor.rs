@@ -724,6 +724,8 @@ fn pump_thread<K, Mk, Pk, Ev>(
             loudness.set_paused(loudness_mode.should_pause(tick.state == PlayState::Playing));
             let cur_id = tick.now_playing_id;
             on_event(Event::Tick(tick));
+            // The queue state now carries its own "Previously played" (the context tracks behind the
+            // current position, projected shuffle-correct from POSITION so it un-greys on rewind).
             on_event(Event::Queue(project_queue(&player)));
             // Attach the current track's cached loudness metrics to the signal path
             // (the pure projection can't reach the actor's cache). Re-emitted every

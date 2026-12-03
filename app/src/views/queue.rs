@@ -228,7 +228,7 @@ fn row_key(row: &Row) -> Cow<'static, str> {
 /// A theme token for the row `memo` version: the palette is fully determined by light/dark, which
 /// a user theme preference can flip without the window's environment (`system_dark`) changing, so
 /// it must join the version or a reused row would keep stale colours.
-fn theme_token(p: &Palette) -> (u32, u32, u32) {
+pub(crate) fn theme_token(p: &Palette) -> (u32, u32, u32) {
     (p.bg.r.to_bits(), p.fg.r.to_bits(), p.accent.r.to_bits())
 }
 

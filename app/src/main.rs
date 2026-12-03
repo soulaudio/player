@@ -310,6 +310,11 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
     }
 }
 
+/// Upper bound on the navigation back-stack. Deep browsing (every album/artist/genre visited
+/// in a session) would otherwise grow `nav_history` without bound; a user never steps back
+/// through more than a handful of entries, so the oldest beyond this are dropped.
+const NAV_HISTORY_CAP: usize = 64;
+
 /// One entry in the navigation back-stack: a full location (route + which
 /// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
 #[derive(Clone, PartialEq)]
@@ -353,6 +358,10 @@ pub(crate) fn navigate_to(
     let current = here(s);
     if current != target {
         s.nav_history.push(current);
+        if s.nav_history.len() > NAV_HISTORY_CAP {
+            let overflow = s.nav_history.len() - NAV_HISTORY_CAP;
+            s.nav_history.drain(0..overflow);
+        }
     }
     s.route = route;
     s.open_album = open_album;

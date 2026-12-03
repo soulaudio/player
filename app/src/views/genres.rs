@@ -346,14 +346,16 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     Cow::Owned(format!("track-{}", key_lib[key_idxs[i]].id))
                 },
                 move |s: &State, i: usize| {
+                    let t = &build_lib[build_idxs[i]];
                     track_row(
                         s,
                         &pal,
-                        &build_lib[build_idxs[i]],
+                        t,
                         &build_ids,
                         i,
                         &spec,
                         scale,
+                        &format!("track-{}", t.id),
                     )
                 },
             )

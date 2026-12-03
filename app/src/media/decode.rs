@@ -174,7 +174,7 @@ pub(crate) fn decode_jxl_rgba(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>
 /// [`decode_pool`] (a [`RayonRunner`]), not the global rayon pool. Same contract/output as
 /// [`decode_jxl_rgba`]; ~5-6x faster on a large scan.
 ///
-/// Threading topology (resolved by `media_bench::bench_decoder_*`): the decode pool provides grid
+/// Threading topology (resolved by `perf::decode::bench_real_decode_fullres`): the decode pool provides grid
 /// throughput with single-threaded decodes (Win 1 raised its width), and ONLY the viewer tier
 /// (`Tier::Full`, px=2048 - one image, usually alone) gets the capped rayon runner. Giving every
 /// pool worker its own runner would oversubscribe, so the two levers are kept separate:
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn decode_jxl_rgba_decodes_the_tiny_fixture() {
-        let (w, h, rgba) = decode_jxl_rgba(include_bytes!("../testdata/tiny.jxl")).unwrap();
+        let (w, h, rgba) = decode_jxl_rgba(include_bytes!("../perf/testdata/tiny.jxl")).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(rgba.len(), 16);
         // Every pixel is fully opaque (the fixture has no alpha channel -> opaque 255).
@@ -444,7 +444,7 @@ mod tests {
     /// so the Full-tier path and the Thumb-tier path are guaranteed to agree.
     #[test]
     fn decode_jxl_rgba_parallel_matches_single_threaded_exactly() {
-        let bytes = include_bytes!("../testdata/tiny.jxl");
+        let bytes = include_bytes!("../perf/testdata/tiny.jxl");
         let single = decode_jxl_rgba(bytes).unwrap();
         let parallel = decode_jxl_rgba_parallel(bytes).unwrap();
         assert_eq!(
@@ -479,7 +479,7 @@ mod tests {
     /// within <=1/255 per channel on this fixture - see the decoder report.)
     #[test]
     fn decode_jxl_rgba_tiny_fixture_pixels_are_pinned() {
-        let (_, _, rgba) = decode_jxl_rgba(include_bytes!("../testdata/tiny.jxl")).unwrap();
+        let (_, _, rgba) = decode_jxl_rgba(include_bytes!("../perf/testdata/tiny.jxl")).unwrap();
         assert_eq!(
             rgba, EXPECTED_TINY_RGBA,
             "the fixture decodes to the pinned pixels"
@@ -498,7 +498,7 @@ mod tests {
         ));
     }
 
-    /// The 16-byte RGBA the `jxl`-crate decoder produces for `testdata/tiny.jxl`: a 2x2 of clean,
+    /// The 16-byte RGBA the `jxl`-crate decoder produces for `perf/testdata/tiny.jxl`: a 2x2 of clean,
     /// opaque primaries (red, green, blue, yellow). The fixture is lossless, so these are exact and
     /// match what the prior jxl-oxide decoder produced (no color delta on a lossless primary image;
     /// see the decoder report's parity note). Captured from `jxl` 0.8.

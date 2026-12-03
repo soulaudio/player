@@ -453,9 +453,19 @@ fn generated_floor_for(s: &State, req: &MediaRequest) -> Option<Image> {
 /// `false`, later frames request `Generated` directly, matching the old progressive behavior
 /// (skeleton while an arted track decodes, seeded cover once confirmed art-less).
 pub(crate) fn cover_request(s: &State, id: u32) -> MediaRequest {
-    match s.media.art_present_cached(id) {
-        Some(false) => MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0)),
-        _ => MediaRequest::TrackCover(id),
+    // A genuinely art-less track goes STRAIGHT to the generated gradient, with NO `TrackCover`
+    // probe decode first. The LOCAL catalog's decode-free `has_art` flag (the track's own art, or
+    // its album's folder cover) answers instantly; the probe-populated `art_present_cached` stays
+    // as the fallback for a REMOTE track (whose catalog may not bake art ids) or any track the flag
+    // can't speak for yet. Otherwise request the real per-track cover.
+    let known_art_less = s
+        .track(id)
+        .is_some_and(|t| t.remote_source.is_none() && !t.has_art)
+        || s.media.art_present_cached(id) == Some(false);
+    if known_art_less {
+        MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0))
+    } else {
+        MediaRequest::TrackCover(id)
     }
 }
 

@@ -559,6 +559,15 @@ pub struct TrackView {
     /// `Library::views_by`.
     #[serde(default)]
     pub album_ref: Option<AlbumUidRef>,
+    /// Whether this track resolves to a REAL cover (its own embedded/track art, or the album's
+    /// folder cover), as opposed to falling back to our generated gradient. A DECODE-FREE signal
+    /// read straight from the baked catalog (`TrackRec::art_id != 0 || AlbumRec::art_id != 0`), so
+    /// the UI can request the generated cover IMMEDIATELY for a known-art-less track instead of
+    /// paying a `TrackCover` probe decode first. The local catalog projection fills it; the host's
+    /// remote projection leaves it `false` (the app ignores it for remote tracks and probes as
+    /// before, since a remote catalog may not bake art ids). Defaults `false`.
+    #[serde(default)]
+    pub has_art: bool,
 }
 
 impl TrackView {

@@ -17,8 +17,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use soul_audio_catalog::{
-    AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, SideRole,
-    StrRef, TrackRef,
+    AlbumId, BrowseAxis, Catalog, CatalogError, FLAG_HAS_EMBEDDED_ART, ImageFormat, SideDetail,
+    SideKind, SideRole, StrRef, TrackRef,
 };
 use soul_audio_desktop::{OwnedDecoder, open_track};
 use soul_audio_import::{ScanCache, ScanProgress, SkippedGroup};
@@ -967,6 +967,10 @@ impl Library {
             // The album's stable uid, memoized per (compound) album id like the other
             // album-level fields: `None` on an ephemeral source that mints no uids.
             let mut album_uids: HashMap<u32, Option<u32>> = HashMap::new();
+            // Whether each album has a representative cover (`AlbumRec::art_id != 0` = embedded or
+            // folder art), memoized per album so a track with no track-level art still reports
+            // `has_art` when its album has a folder cover. Decode-free (one catalog read per album).
+            let mut album_art: HashMap<u32, bool> = HashMap::new();
             // The handful of distinct FORMAT labels ("FLAC", "MP3", …), interned so a
             // million tracks share ~10 `Arc<str>` instead of allocating a label each.
             let mut formats: HashMap<Box<str>, Arc<str>> = HashMap::new();
@@ -1031,6 +1035,13 @@ impl Library {
                     }),
                     _ => None,
                 };
+                // Decode-free art presence: the track's own art, else its album's folder cover.
+                // Lets the UI skip the TrackCover probe and show the generated gradient at once for
+                // a genuinely art-less track.
+                let has_art = t.flags & FLAG_HAS_EMBEDDED_ART != 0
+                    || *album_art.entry(t.album).or_insert_with(|| {
+                        cat.album(t.album).map(|a| a.art_id != 0).unwrap_or(false)
+                    });
                 out.push(TrackView {
                     id,
                     title: resolve(cat, t.title),
@@ -1056,6 +1067,7 @@ impl Library {
                     disc_subtitle,
                     uid,
                     album_ref,
+                    has_art,
                 });
             }
             out

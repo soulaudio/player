@@ -472,51 +472,65 @@ fn np_crossfade_holds_the_old_cover_until_the_new_one_has_a_tier() {
     );
 }
 
-/// Regression: two DIFFERENT albums (different `album_key`) by the SAME artist, both with a blank
-/// album tag (e.g. a live recording), collide on the generated-cover fallback seed (both resolve to
-/// the artist seed). The old `np_covers_match` compared only that seed, so it wrongly treated them
-/// as the same cover and PINNED the hero to the first album's art. The hero must still swap covers.
+/// Regression: two ARTED tracks the catalog folds into ONE album (same `album_key`) but carrying
+/// DIFFERENT embedded pictures (per-track art, or a compilation). The hero paints per-track art
+/// (`TrackCover(id)`), so it MUST swap. The old `np_covers_match` compared `album_key` and wrongly
+/// treated them as the same cover, pinning the hero to the first track's art while the text changed.
 #[test]
-fn different_albums_sharing_an_artless_seed_still_swap_the_hero_cover() {
+fn per_track_art_in_one_album_still_swaps_the_hero_cover() {
     use crate::state_ops::tick_np_crossfade;
-    use crate::views::player::generated_seed_for_track;
+    let arted = |id: u32| TrackView {
+        id,
+        artist: Some(std::sync::Arc::from("Black Country, New Road")),
+        album: Some(std::sync::Arc::from("Live at Bush Hall")),
+        album_key: 10, // SAME album
+        has_art: true, // each has its OWN embedded picture
+        ..Default::default()
+    };
     let mut s = State::new(PlayerHandle::offline());
-    s.library = vec![
-        TrackView {
-            id: 1,
-            artist: Some(std::sync::Arc::from("Black Country, New Road")),
-            album: None,
-            album_key: 10,
-            ..Default::default()
-        },
-        TrackView {
-            id: 2,
-            artist: Some(std::sync::Arc::from("Black Country, New Road")),
-            album: None,
-            album_key: 20,
-            ..Default::default()
-        },
-    ];
-    // Precondition: the two tracks really do collide on the generated seed (the bug's trigger).
-    assert_eq!(
-        generated_seed_for_track(&s, 1),
-        generated_seed_for_track(&s, 2),
-        "the two blank-album tracks must share the generated fallback seed"
-    );
+    s.library = vec![arted(1), arted(2)];
 
     s.now_playing_id = Some(1);
-    tick_np_crossfade(&mut s, 1.0); // settle on the first album
+    tick_np_crossfade(&mut s, 1.0); // settle on track 1
     assert_eq!(s.np_cover_shown, Some(1));
 
-    // Switch to the OTHER album: the hero cover must advance (crossfade), not stay pinned to 1.
+    // Jump to another track of the SAME album: per-track art means the hero must advance, not pin.
     s.now_playing_id = Some(2);
     tick_np_crossfade(&mut s, 0.01);
     assert_eq!(
         s.np_cover_shown,
         Some(2),
-        "a different album (different album_key) must swap the hero cover"
+        "per-track art in one album must swap the hero cover"
     );
     assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
+}
+
+/// Two ART-LESS tracks of the SAME album show the SAME generated gradient, so the hero is correctly
+/// HELD (no crossfade) when skipping between them: the counterpart to the per-track-art case above.
+#[test]
+fn art_less_tracks_of_one_album_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let art_less = |id: u32| TrackView {
+        id,
+        artist: Some(std::sync::Arc::from("Some Artist")),
+        album: Some(std::sync::Arc::from("Untitled")),
+        album_key: 7,
+        has_art: false, // both fall back to the album's generated gradient
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![art_less(1), art_less(2)];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "art-less same-album tracks share one gradient; the hero holds"
+    );
+    assert_eq!(s.np_cover_prev, None, "no crossfade for the same cover");
 }
 
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated

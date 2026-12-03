@@ -773,19 +773,16 @@ fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            // Same cover == same ALBUM: the album's embedded art, or its single generated cover.
-            // Compare the catalog's real album identity (`album_key`), NOT the generated-gradient
-            // seed alone -- two DIFFERENT arted albums by one artist collide on that seed when their
-            // album tag is blank (a live album), which would wrongly PIN the hero to the old cover.
-            // The seed is kept as a tiebreak so two unrelated art-less tracks the catalog happens to
-            // lump under one key (e.g. no album at all) still crossfade.
-            let same_album = match (s.track(a), s.track(b)) {
-                (Some(ta), Some(tb)) => ta.album_key == tb.album_key,
-                _ => false,
-            };
-            same_album
-                && crate::views::player::generated_seed_for_track(s, a)
-                    == crate::views::player::generated_seed_for_track(s, b)
+            // Same cover == the two tracks resolve to the SAME media request the hero actually
+            // paints. NOT an `album_key` compare: the hero paints per-TRACK art (`TrackCover(id)`),
+            // and `album_key` is not 1:1 with cover identity -- two tracks the catalog folds into one
+            // album can carry DIFFERENT embedded pictures (per-track art, a compilation), so an
+            // album-key match wrongly PINS the hero to the old cover. Comparing `cover_request`
+            // holds only when the covers are genuinely identical: two art-less tracks of one album
+            // (same generated seed), or the same track; two arted tracks always differ (distinct
+            // `TrackCover` ids) and so crossfade, which is correct for per-track art and at worst a
+            // redundant (invisible) dissolve when they happen to share one album picture.
+            crate::views::player::cover_request(s, a) == crate::views::player::cover_request(s, b)
         }
         _ => false,
     }

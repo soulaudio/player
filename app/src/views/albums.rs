@@ -512,7 +512,14 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // Responsive grid (the old app's `grid-cols-2 sm:3 md:4 lg:5 xl:6 2xl:8`). Read
     // the page's laid-out width; the first frame has no prior layout, so fall back
     // to a sensible desktop width.
-    let pane = cx.layout_size("albums").map_or(820.0, |[w, _]| w);
+    // Frame-1 fallback: the already-measured content-pane width (known on a nav because the
+    // "content" wrapper stays mounted), not a hardcoded guess. A wrong guess makes `card_w` differ
+    // from the real width, and since `card_w` is in each card's memo version, the layout-settle
+    // re-measure then rebuilds every visible card - a full second build on every page open. Seeding
+    // the real width avoids that: one build per open, not two.
+    let pane = cx
+        .layout_size("albums")
+        .map_or_else(|| s.content_pane_w_full(), |[w, _]| w);
     // The grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (the
     // group + identity stamp is O(library); on the real library it stalls the first
     // paint ~100-500 ms if built synchronously, see F-P1). Until it lands, paint a

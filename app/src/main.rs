@@ -1942,6 +1942,18 @@ impl State {
         (outer - 2.0 * crate::ui::space::PANE).max(views::scans::CELL)
     }
 
+    /// The FULL logical width of the content pane (the stable `"content"` wrapper's measured
+    /// width over `ui_zoom`), WITHOUT the detail-pane padding `content_pane_w` subtracts. A grid
+    /// page fills this pane (`grow(1.0)`), so this equals what `cx.layout_size("<page>")` measures
+    /// once laid out - but it is known on the FIRST frame of a navigation (the `"content"` wrapper
+    /// stays mounted across routes), so a page can use it as its frame-1 fallback instead of a
+    /// hardcoded guess. That avoids the layout-settle re-commit: a wrong guess makes `card_w`
+    /// differ from the real width, and since `card_w` is baked into each card's memo version, the
+    /// settle pass rebuilds every visible card. Seeding the correct width means one build, not two.
+    pub(crate) fn content_pane_w_full(&self) -> f32 {
+        (self.content_pane_w_px.get() / self.ui_zoom).max(1.0)
+    }
+
     /// The open Artist detail page's discography: the artist's own tracks grouped into
     /// albums and sorted chronologically (via [`views::albums::discography_of`]),
     /// memoized by (library fingerprint, artist name, album-year source). Building it

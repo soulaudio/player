@@ -265,7 +265,12 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let q = s.artist_search.text.to_lowercase();
     // Reuse the albums grid's responsive column rule; read this page's own pane
     // width (first frame has no prior layout → a sensible desktop fallback).
-    let pane = cx.layout_size("artists").map_or(820.0, |[w, _]| w);
+    // Frame-1 fallback: the already-measured content-pane width (see albums_page) so the first
+    // build of a reopened page uses the real width and the layout-settle does not rebuild every
+    // card a second time.
+    let pane = cx
+        .layout_size("artists")
+        .map_or_else(|| s.content_pane_w_full(), |[w, _]| w);
     // Grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (F-P1):
     // paint a skeleton grid until it lands so the first visit never stalls on the
     // O(library) group. Search then narrows the ready grouping to a list of INDICES.
@@ -452,7 +457,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // card grid (default) or a compact row list.
     let pane = cx
         .layout_size("artist-discography")
-        .map_or(820.0, |[w, _]| w);
+        .map_or_else(|| s.content_pane_w_full(), |[w, _]| w);
     let card_w = grid::columns(pane, grid::MIN_CARD, space::GUTTER).1;
     let toggle = |key: &str, glyph: &'static rune::Icon, label: String, active: bool| {
         let want_list = key == "disc-toggle-list";

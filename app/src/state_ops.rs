@@ -720,6 +720,9 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 /// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
 const NP_FADE_SECS: f32 = 0.22;
+/// Longest the crossfade holds for the incoming cover to decode before it fades anyway, so a cover
+/// whose art never lands can't pin the old one (or keep waking) forever.
+const NP_COVER_WAIT_CAP: f32 = 3.0;
 
 /// Advance the Now Playing crossfade. When `now_playing_id` changes: if the new track shares the
 /// SAME cover source (e.g. skipping within an album) just swap it with NO fade; otherwise move the
@@ -739,9 +742,22 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
             s.np_cover_prev = s.np_cover_shown;
             s.np_cover_shown = s.now_playing_id;
             s.np_cover_fade = 0.0;
+            s.np_cover_wait = 0.0;
         }
     }
     if s.np_cover_fade < 1.0 {
+        // Hold the crossfade (old cover stays fully opaque on top) until the INCOMING cover has a
+        // decoded tier to show, so the old never fades out into a not-yet-decoded, dark new one.
+        // The incoming cover is requested by the hero (and the queue) each frame, so it lands soon;
+        // keep ticking meanwhile. A fresh fade-in (no outgoing cover) never needs to hold, and the
+        // hold is bounded so a cover whose art never decodes still releases.
+        if s.np_cover_prev.is_some()
+            && !s.np_cover_ready.get()
+            && s.np_cover_wait < NP_COVER_WAIT_CAP
+        {
+            s.np_cover_wait += dt;
+            return true;
+        }
         s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
         return s.np_cover_fade < 1.0;
     }

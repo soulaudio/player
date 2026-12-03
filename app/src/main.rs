@@ -1303,6 +1303,14 @@ struct State {
     np_cover_shown: Option<u32>,
     np_cover_prev: Option<u32>,
     np_cover_fade: f32,
+    /// Whether the INCOMING cover (`np_cover_shown`) already has a decoded tier to show, set each
+    /// render by the view. The track crossfade holds (keeps the old cover fully opaque on top)
+    /// until this is true, so the outgoing cover never fades out into a not-yet-decoded (dark) new
+    /// one. Read by the poll's `tick_np_crossfade`.
+    np_cover_ready: std::cell::Cell<bool>,
+    /// Seconds the track crossfade has held waiting for the incoming cover, so it releases rather
+    /// than holding (and waking) forever if a cover's art never decodes.
+    np_cover_wait: f32,
     /// Now Playing hero DETAIL fade (the second, progressive stage of the cover load): the hero
     /// draws a fast mid-resolution tier immediately, then cross-dissolves the full-resolution tier
     /// over it once it decodes, so the cover "unblurs" smoothly instead of popping. `np_detail_id`
@@ -1576,6 +1584,8 @@ impl State {
             np_cover_shown: None,
             np_cover_prev: None,
             np_cover_fade: 1.0,
+            np_cover_ready: std::cell::Cell::new(false),
+            np_cover_wait: 0.0,
             np_detail_id: None,
             np_detail_fade: 1.0,
             np_detail_ready: std::cell::Cell::new(false),
@@ -5859,6 +5869,12 @@ fn main() -> anyhow::Result<()> {
             // while the track is unchanged.
             if s.now_playing_id == prev_track {
                 tx.instant();
+            } else if s.route == Route::NowPlaying {
+                // The current track just changed while the full-page queue is open. Keep it on
+                // screen by re-centering the now-playing anchor row: clicking a queue row (or a
+                // natural advance) shifts the Previously-played / Up-next bands around the seam, so
+                // without this the row the user just played scrolls out of view.
+                tx.scroll_center_in("np-queue-box", "queue-now-playing");
             }
         });
     });

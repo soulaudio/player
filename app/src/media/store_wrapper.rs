@@ -551,6 +551,14 @@ impl MediaCache {
             .contains(&(req.clone(), cache_bucket(want)))
     }
 
+    /// Whether ANY tier of `req` is a resident texture (no scheduling, no LRU touch): the hero's
+    /// track-crossfade readiness, so the outgoing cover only fades out once the incoming one has
+    /// something to show (never a fade through the dark backdrop).
+    pub(crate) fn has_any_tier(&self, req: &MediaRequest) -> bool {
+        let tex = self.tex.borrow();
+        BUCKETS.iter().any(|&b| tex.contains(&(req.clone(), b)))
+    }
+
     /// The best cached texture for `req` at a bucket SMALLER than `bucket`, largest-first (closest
     /// to the requested resolution). The blur-up stand-in while the requested tier decodes; `None`
     /// when nothing smaller is cached yet (e.g. the smallest bucket, or a never-seen request).

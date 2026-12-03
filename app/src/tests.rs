@@ -354,7 +354,10 @@ fn np_crossfade_fades_across_albums_but_not_within_one() {
     assert_eq!(s.np_cover_fade, 1.0);
 
     // DIFFERENT album -> crossfade: the old becomes `prev`, the fade restarts and is partway.
+    // The incoming cover is decoded (`np_cover_ready`), so the crossfade runs rather than holding
+    // the old on top (the hold is exercised separately below).
     s.now_playing_id = Some(other_album);
+    s.np_cover_ready.set(true);
     let still = tick_np_crossfade(&mut s, 0.05);
     assert_eq!(
         s.np_cover_prev,
@@ -397,6 +400,53 @@ fn np_crossfade_fades_across_albums_but_not_within_one() {
     );
     assert_eq!(s.np_cover_prev, None, "no outgoing cover to fade");
     assert_eq!(s.np_cover_fade, 1.0, "no crossfade within an album");
+}
+
+/// The cross-album crossfade HOLDS the outgoing cover fully opaque until the incoming one has a
+/// decoded tier (`np_cover_ready`), so the old never fades out into a not-yet-decoded (dark) new
+/// cover. The hold is bounded so an undecodable cover still releases.
+#[test]
+fn np_crossfade_holds_the_old_cover_until_the_new_one_has_a_tier() {
+    use crate::state_ops::tick_np_crossfade;
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    let a = ids[0];
+    let seed_a = generated_seed_for_track(&s, a);
+    let b = ids
+        .iter()
+        .copied()
+        .find(|&i| generated_seed_for_track(&s, i) != seed_a)
+        .expect("a different-album track");
+    s.now_playing_id = Some(a);
+    tick_np_crossfade(&mut s, 1.0); // settle on a
+
+    // Change to b, but b's cover has NOT decoded: the fade HOLDS at 0 (old cover stays on top).
+    s.now_playing_id = Some(b);
+    s.np_cover_ready.set(false);
+    assert!(
+        tick_np_crossfade(&mut s, 0.05),
+        "keeps waking while it holds"
+    );
+    assert_eq!(
+        s.np_cover_fade, 0.0,
+        "the old cover holds; it never fades out into a dark, undecoded new cover"
+    );
+    assert_eq!(
+        s.np_cover_prev,
+        Some(a),
+        "the old cover is still the one shown"
+    );
+
+    // Once b's cover has a tier, the crossfade runs.
+    s.np_cover_ready.set(true);
+    tick_np_crossfade(&mut s, 0.05);
+    assert!(
+        s.np_cover_fade > 0.0,
+        "the crossfade runs once the incoming cover is ready: {}",
+        s.np_cover_fade
+    );
 }
 
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated

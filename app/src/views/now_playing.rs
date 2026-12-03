@@ -377,17 +377,27 @@ const HERO_MID_PX: f32 = 256.0;
 /// ramps the fade when the sharp tier is actually resident (never a pop before it is ready).
 fn progressive_cover(s: &State, id: Option<u32>, side: f32, p: &Palette, scale: f32) -> El {
     let sharp_scale = hero_decode_scale(s, id, side, scale);
-    // Report whether the sharp tier is already decoded, so the poll knows when to start the fade.
-    s.np_detail_ready.set(match id {
-        Some(id) => s.media.is_cached(
-            &cover_request(s, id),
-            DisplaySize {
-                px: side,
-                scale: sharp_scale,
-            },
-        ),
-        None => true,
-    });
+    // Report, for the poll's two cover animations: whether this (incoming) cover has ANY decoded
+    // tier yet (so the track crossfade holds the old cover until it does, never fading into dark),
+    // and whether its SHARP tier is decoded (so the mid -> sharp cross-dissolve only ramps once it
+    // is). `None` (nothing playing) counts as ready so neither animation stalls.
+    match id {
+        Some(id) => {
+            let req = cover_request(s, id);
+            s.np_cover_ready.set(s.media.has_any_tier(&req));
+            s.np_detail_ready.set(s.media.is_cached(
+                &req,
+                DisplaySize {
+                    px: side,
+                    scale: sharp_scale,
+                },
+            ));
+        }
+        None => {
+            s.np_cover_ready.set(true);
+            s.np_detail_ready.set(true);
+        }
+    }
     el().key("np-cover-prog")
         .size(side, side)
         // Mid tier: always visible. Fills in fast (blur-up from the 128 thumb), and stays at this

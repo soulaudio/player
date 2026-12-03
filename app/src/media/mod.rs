@@ -962,6 +962,13 @@ fn persist_thumb(
     Some(hash)
 }
 
+/// The resolution a generated cover is rendered at, whatever the requested tier. A generated cover
+/// is a smooth gradient with no high-frequency detail (the grain rides a fixed 512-unit grid), so
+/// rendering it larger buys nothing but latency: a bigger request is served this size and upscaled,
+/// which reads identically. 512 matches the grain grid exactly (1:1, crispest) and renders in a
+/// frame or two even for the hero, where a full 1800px PNG round-trip was visibly slow.
+const GENERATED_COVER_MAX_PX: u32 = 512;
+
 /// Off-UI-thread byte fetch + decode per key variant. `format` carries a scan side's catalog
 /// format (from `scan_formats`); it is `None` for every non-scan key. Returns the decoded result
 /// plus, for an embedded-cover / artist-avatar key, whether the source actually carried an embedded
@@ -976,11 +983,18 @@ fn produce(
     want: DisplaySize,
     format: Option<ImageFormat>,
 ) -> (Produced, Option<bool>) {
-    let encoded = |seed: u64| Produced::Encoded {
-        bytes: generated_cover::render_png(seed, max_px),
-        mime: "image/png".into(),
-        px: want.px,
-        scale: want.scale,
+    // A generated cover is a smooth gradient (low-frequency blobs + a fixed 512-grid grain), with
+    // NO high-frequency detail to resolve, so it is rendered small, straight to RGBA, and upscaled
+    // to fit. This skips the PNG encode+decode round-trip AND the full-resolution gradient pass the
+    // hero's big (1800px) request would otherwise run, so an art-less track's cover appears near-
+    // instantly even at hero size, where it reads identically to a native-resolution render.
+    let generated = |seed: u64| {
+        let px = max_px.clamp(1, GENERATED_COVER_MAX_PX);
+        Produced::Rgba {
+            w: px,
+            h: px,
+            rgba: generated_cover::render_rgba(seed, px),
+        }
     };
     match key {
         // The embedded picture if the track carries one, else the generated cover for `seed`
@@ -995,7 +1009,7 @@ fn produce(
             ),
             None => (
                 match seed {
-                    Some(s) => encoded(*s),
+                    Some(s) => generated(*s),
                     None => Produced::Failed,
                 },
                 Some(false),
@@ -1008,7 +1022,7 @@ fn produce(
             ),
             None => (
                 match seed {
-                    Some(s) => encoded(*s),
+                    Some(s) => generated(*s),
                     None => Produced::Failed,
                 },
                 Some(false),
@@ -1021,7 +1035,7 @@ fn produce(
             };
             (p, None)
         }
-        MediaKey::Generated(seed) => (encoded(*seed), None),
+        MediaKey::Generated(seed) => (generated(*seed), None),
         MediaKey::Scan { .. } | MediaKey::AlbumCover { .. } => {
             (produce_remote(host, key, max_px, want, format), None)
         }
@@ -1423,6 +1437,37 @@ mod tests {
             .expect("the artist seed fallback decoded");
         assert!(aimg.wait().is_ok() && aimg.error().is_none());
         assert_eq!(media.art_present_cached(88), Some(false));
+    }
+
+    /// A generated cover is a smooth gradient with no detail to resolve, so it is rendered at a
+    /// capped resolution and upscaled, however large the request: a hero-sized (Full-tier) request
+    /// for an art-less track still produces a small texture, straight from RGBA (no PNG round-trip),
+    /// so it appears near-instantly rather than running a full 1800px render + encode + decode.
+    #[test]
+    fn a_generated_cover_renders_capped_resolution_however_large_the_request() {
+        let mut media = MediaCache::new();
+        media.wire(std::sync::Arc::new(|| {}));
+        let host = PlayerHandle::offline(); // host.art is always None -> the seed fallback
+        // A hero-sized request (720pt * 3x = 2160 device px -> Full tier, which would otherwise
+        // decode at ~1800px).
+        let want = DisplaySize {
+            px: 720.0,
+            scale: 3.0,
+        };
+        let key = MediaKey::TrackEmbedded {
+            id: 5,
+            seed: Some(0x00AB_CDEF),
+        };
+        let _ = media.image(key.clone(), &host, None, want);
+        media.settle();
+        let img = media
+            .cached(key, Tier::Full)
+            .expect("the generated cover decoded at the Full tier");
+        let [w, h] = img.wait().expect("a decoded texture has known dimensions");
+        assert!(
+            w <= GENERATED_COVER_MAX_PX && h <= GENERATED_COVER_MAX_PX,
+            "a generated cover is capped at {GENERATED_COVER_MAX_PX}px however large the request, got {w}x{h}",
+        );
     }
 
     /// `art_confirmed` is the non-blocking playlist predicate: it returns the CONFIRMED answer when

@@ -716,11 +716,14 @@ const NP_FADE_SECS: f32 = 0.22;
 pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
     if s.now_playing_id != s.np_cover_shown {
         if np_covers_match(s, s.np_cover_shown, s.now_playing_id) {
-            // Same cover: swap the track (title follows) without a crossfade.
-            s.np_cover_shown = s.now_playing_id;
+            // Same cover source (e.g. another track on the same album): keep `np_cover_shown`
+            // where it is so the hero cover stays a decoded cache HIT and never blinks through a
+            // re-decode. Only the title/artist change, and those follow the live `now_playing_id`
+            // in `cover_hero`. End any in-progress fade so the current cover shows fully.
             s.np_cover_prev = None;
             s.np_cover_fade = 1.0;
         } else {
+            // Different cover source: cross-dissolve the old cover out to reveal the new.
             s.np_cover_prev = s.np_cover_shown;
             s.np_cover_shown = s.now_playing_id;
             s.np_cover_fade = 0.0;

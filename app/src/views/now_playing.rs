@@ -264,9 +264,11 @@ fn cover_side(mobile: bool, pane_w: Option<f32>, pane_h: Option<f32>) -> f32 {
 /// cover's `side`) so the text truncates to the cover rather than stretching the
 /// layout. The cover decodes at a high device-px floor so it stays sharp.
 fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
-    // The title/artist follow the SHOWN cover so the whole hero changes together.
-    let id = s.np_cover_shown;
-    let track = id.and_then(|i| s.track(i));
+    // The title/artist/album follow the LIVE current track, not the shown cover: within an album
+    // the cover is held (`np_cover_shown` lags so it stays a decoded cache hit and never blinks),
+    // while the song text still updates track to track. Across albums they switch together, since
+    // the crossfade advances `np_cover_shown` to the current track.
+    let track = s.now_playing_id.and_then(|i| s.track(i));
     // Request COVER_DECODE_PX device px into the `side` box (never below the true
     // DPI), so a big cover is a sharp decode, not the grid thumbnail upscaled.
     let decode_scale = (COVER_DECODE_PX / side).max(scale);

@@ -215,10 +215,29 @@ fn cover_placeholder(size: f32, corner: f32, p: &Palette) -> El {
 /// matching how the library groups albums), else its artist; `None` when it has neither.
 pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
     let t = s.track(id)?;
-    t.album
-        .as_deref()
-        .and_then(generated_cover::album_seed)
-        .or_else(|| t.artist.as_deref().and_then(generated_cover::artist_seed))
+    // A track that EXISTS always gets a generated-cover seed, so an art-less track shows our
+    // generated gradient instead of the bare music-note placeholder. Prefer the album (so an
+    // album's tracks share one cover), then the artist, then the track title; a track with no
+    // text metadata at all falls back to a stable hash of its id, so it still gets a distinct
+    // gradient rather than the placeholder.
+    Some(
+        t.album
+            .as_deref()
+            .and_then(generated_cover::album_seed)
+            .or_else(|| t.artist.as_deref().and_then(generated_cover::artist_seed))
+            .or_else(|| t.title.as_deref().and_then(generated_cover::album_seed))
+            .unwrap_or_else(|| seed_from_id(id)),
+    )
+}
+
+/// A well-mixed, deterministic seed from a track id (SplitMix64 finalizer), the last-resort
+/// generated-cover seed for a track carrying no album / artist / title text at all. Avoids the
+/// dull gradient a raw small integer would produce.
+fn seed_from_id(id: u32) -> u64 {
+    let mut z = u64::from(id).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// The best tier of a resolved [`MediaFrame`] available RIGHT NOW: the decoded cover if ready,

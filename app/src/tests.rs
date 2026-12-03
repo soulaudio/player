@@ -331,13 +331,54 @@ fn np_crossfade_fades_across_albums_but_not_within_one() {
         !tick_np_crossfade(&mut s, 0.05),
         "same-album change does not animate"
     );
+    // The shown cover is HELD at the album's current cover (NOT advanced to `same_as_cur`), so the
+    // hero image stays a decoded cache hit and never blinks through a re-decode; only the title/
+    // artist change, and those follow `now_playing_id` in `cover_hero`.
     assert_eq!(
         s.np_cover_shown,
+        Some(cur),
+        "the cover is held within the album (no re-decode blink)"
+    );
+    assert_ne!(
+        s.np_cover_shown,
         Some(same_as_cur),
-        "the track still switches"
+        "the cover is NOT re-resolved for the same-album track"
     );
     assert_eq!(s.np_cover_prev, None, "no outgoing cover to fade");
     assert_eq!(s.np_cover_fade, 1.0, "no crossfade within an album");
+}
+
+/// Every existing track gets a generated-cover seed, so an art-less track shows our generated
+/// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
+/// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.
+#[test]
+fn an_art_less_track_always_has_a_generated_cover_seed() {
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    // A track stripped of ALL text metadata: previously this yielded `None` (-> music-note tile).
+    let mut bare = album_track(1, "x");
+    bare.album = None;
+    bare.artist = None;
+    bare.title = None;
+    // A second bare track with a different id gets a DISTINCT gradient (its own seed).
+    let mut bare2 = album_track(2, "y");
+    bare2.album = None;
+    bare2.artist = None;
+    bare2.title = None;
+    s.library = vec![bare, bare2];
+    assert!(
+        generated_seed_for_track(&s, 1).is_some(),
+        "a track with no album/artist/title still gets a generated-cover seed",
+    );
+    assert_ne!(
+        generated_seed_for_track(&s, 1),
+        generated_seed_for_track(&s, 2),
+        "two metadata-less tracks get distinct id-derived gradients",
+    );
+    assert!(
+        generated_seed_for_track(&s, 999).is_none(),
+        "a nonexistent track id has no seed (nothing to show)",
+    );
 }
 
 /// Mid-fade, the page draws BOTH covers: the new one (`np-cover-cur`) and the outgoing one

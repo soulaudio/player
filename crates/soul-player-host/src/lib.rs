@@ -879,6 +879,11 @@ struct Inner {
     /// including any that are currently disabled or unavailable, so a source is
     /// never lost to a transient outage or a toggle.
     folders: Mutex<Vec<FolderConfig>>,
+    /// The cancel flag of the scan currently running (or last run). A new rescan installs a
+    /// fresh flag and sets the old one, so an in-flight scan aborts and releases the store
+    /// lock promptly instead of blocking the config change that superseded it; an explicit
+    /// [`cancel_scan`](PlayerHandle::cancel_scan) sets it too. `None` before the first scan.
+    scan_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The most recent [`SourceStatus`] set (with real per-source track counts)
     /// produced by [`rescan`](PlayerHandle::rescan). Cached so
     /// [`sources`](PlayerHandle::sources), which seeds UI state at startup,
@@ -1166,6 +1171,7 @@ impl PlayerHandle {
                 last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
+                scan_cancel: Mutex::new(None),
                 last_sources: Mutex::new(Vec::new()),
                 store: Mutex::new(LibraryStore::new()),
                 remotes: Mutex::new(Vec::new()),
@@ -1332,6 +1338,22 @@ impl PlayerHandle {
         Ok(up)
     }
 
+    /// Cancel the scan currently running, if any: set its cancel flag so the scan aborts
+    /// cooperatively (within a file), releasing the store lock and committing nothing - the
+    /// current library is kept. A no-op when no scan is in flight. Backs a "Stop" control; a
+    /// superseding config change cancels the in-flight scan the same way (see `rescan_build`).
+    pub fn cancel_scan(&self) {
+        if let Some(cancel) = self
+            .inner
+            .scan_cancel
+            .lock()
+            .expect("scan_cancel mutex")
+            .as_ref()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// A **scoped** rescan: re-read only the roots in `affected` (that are enabled +
     /// reachable) and reuse every other root's cached baked bytes verbatim, the
     /// watcher's smart path. Byte-identical to a full rescan because each root bakes
@@ -1416,7 +1438,28 @@ impl PlayerHandle {
         // the store checks this right before it mutates and discards the scan if so (a
         // source was added / removed / toggled since, triggering its OWN authoritative
         // rescan; committing this one could resurrect a just-removed source).
-        let still_current = || *self.inner.folders.lock().expect("folders mutex") == cfg;
+        // Install this scan's cancel flag, FIRST signalling any in-flight scan to abort so it
+        // releases the store lock below promptly instead of blocking the config change (or the
+        // Stop) that superseded it. Cooperative cancellation (best practice): the scan polls
+        // the flag and winds down within a file.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(prev) = self
+            .inner
+            .scan_cancel
+            .lock()
+            .expect("scan_cancel mutex")
+            .replace(Arc::clone(&cancel))
+        {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The scan is stale if the configured set changed since `cfg` was snapshotted OR this
+        // scan was cancelled: the store checks this right before it mutates and discards the
+        // scan if so (a source was added / removed / toggled since, triggering its OWN
+        // authoritative rescan; or a cancel/Stop asked to drop this one).
+        let still_current = || {
+            *self.inner.folders.lock().expect("folders mutex") == cfg
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        };
         // Delegate the whole unit of work to the store: the scoped-vs-full reuse
         // decision, scan + bake, persist-identity-before-publish (holding a
         // persist-failed root to its prior bytes), retire de-configured roots, and the
@@ -1452,6 +1495,7 @@ impl PlayerHandle {
                         &loud,
                         ceiling,
                         &target,
+                        &cancel,
                         &mut |p| self.broadcast_scan_progress(Some(p)),
                         &mut emit_partial,
                         &still_current,
@@ -1465,6 +1509,7 @@ impl PlayerHandle {
                     &loud,
                     ceiling,
                     &target,
+                    &cancel,
                     &mut |p| self.broadcast_scan_progress(Some(p)),
                     &still_current,
                     &*persister,
@@ -1476,6 +1521,25 @@ impl PlayerHandle {
         // `Some` tick, so the UI's show→hide can't be left stuck.
         self.broadcast_scan_progress(None);
         drop(sampler); // stop the sampler as soon as the scan is done
+        // A cancelled scan returns Err (it bailed before baking): treat it like a stale
+        // result - keep the prior library, drop any preview, surface NO error - classified by
+        // our own cancel flag, so a genuine scan failure still propagates below.
+        if outcome.is_err() && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            *self
+                .inner
+                .preview_library
+                .lock()
+                .expect("preview_library mutex") = None;
+            return Ok(ScanReport {
+                update: WatchUpdate {
+                    views: self.views(),
+                    sources: self.sources(),
+                    remap: None,
+                },
+                scan_events: Vec::new(),
+                skipped: Vec::new(),
+            });
+        }
         let RescanOutcome {
             snapshot,
             committed,
@@ -6942,6 +7006,7 @@ mod tests {
             &warm_prior,
             4,
             &target,
+            &std::sync::atomic::AtomicBool::new(false),
             &mut noprog,
         )
         .expect("warm rescan of the real library");

@@ -100,6 +100,21 @@ pub(crate) fn virtual_grid(
                 for pos in start..end {
                     row_el = row_el.child(build_card(s, pos, card_w));
                 }
+                // Pad a PARTIAL last row with invisible, same-sized flex spacers so its cards get
+                // the exact `card_w` fair share a full row does, instead of growing to their
+                // `card_w + FILL_SLOP` max (fewer cards in the full-width row each hit the cap),
+                // and so line up under the columns above. Each spacer carries a card's flex sizing
+                // AND its `card_w` basis, so a partial row distributes identically to a full one;
+                // a full row (`end - start == cols`) adds none.
+                for i in (end - start)..cols {
+                    row_el = row_el.child(
+                        el().key(format!("{key}-row-{r}-pad-{i}"))
+                            .w(card_w)
+                            .min_w(MIN_CARD)
+                            .max_w(card_w + FILL_SLOP)
+                            .grow(1.0),
+                    );
+                }
                 row_el
             },
         )

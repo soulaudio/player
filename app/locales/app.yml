@@ -1484,6 +1484,13 @@ settings.rescan:
   zh: '重新扫描'
   cs: 'Znovu načíst'
   ja: '再スキャン'
+settings.stopScan:
+  en: 'Stop'
+  de: 'Stopp'
+  es: 'Detener'
+  zh: '停止'
+  cs: 'Zastavit'
+  ja: '停止'
 settings.addSource:
   en: '+ Add Source'
   de: '+ Quelle hinzufügen'

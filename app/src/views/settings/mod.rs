@@ -292,7 +292,7 @@ fn music_data_card(s: &State, p: &Palette) -> El {
                 row()
                     .gap(space::SM)
                     .items_center()
-                    .child(rescan_button(p))
+                    .child(rescan_button(s, p))
                     .child(add_source_trigger(p)),
             ),
     );

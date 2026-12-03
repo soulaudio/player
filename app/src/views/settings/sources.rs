@@ -347,7 +347,25 @@ pub(crate) fn add_music_row(s: &State, p: &Palette) -> El {
 /// Re-aggregate the current watched set, picks up files added/removed on disk
 /// and roots that came back online. The set is unchanged, so no save (apply_watch,
 /// not apply_and_save).
-pub(crate) fn rescan_button(p: &Palette) -> El {
+pub(crate) fn rescan_button(s: &State, p: &Palette) -> El {
+    // While a scan is running, this control becomes a Stop button that cancels it: the scan
+    // held the store lock for its whole run, so this is how a scan is stopped (and how a
+    // source removed mid-scan takes effect without waiting for the scan to finish).
+    if s.scan_progress.is_some() || !s.scanning_sources.is_empty() {
+        return el()
+            .key("stop-scan")
+            .role("button")
+            .label(t!("settings.stopScan").to_string())
+            .focusable(true)
+            .px(space::MD)
+            .py(space::SM)
+            .radius(radius::SM)
+            .fill(p.muted)
+            .center()
+            .cursor(Cursor::Pointer)
+            .child(text(t!("settings.stopScan").to_string()).color(p.fg))
+            .on_press(|s: &mut State| crate::stop_scan(s));
+    }
     el().key("rescan-sources")
         .role("button")
         .label(t!("settings.rescan").to_string())

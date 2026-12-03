@@ -4845,6 +4845,30 @@ fn preview_cover_art_resolves_during_a_scan_e2e() {
     );
 }
 
+/// Stopping a scan cancels it (a safe no-op host-side when nothing is in flight) and clears
+/// the scanning UI at once, so the Stop control responds immediately.
+#[test]
+fn stop_scan_cancels_the_scan_and_clears_the_scanning_ui() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 3,
+        total: 10,
+    });
+    s.scanning_sources.push(std::path::PathBuf::from("/music"));
+
+    crate::stop_scan(&mut s);
+
+    assert!(
+        s.scan_progress.is_none(),
+        "the progress indicator is cleared"
+    );
+    assert!(
+        s.scanning_sources.is_empty(),
+        "the scanning rows are cleared"
+    );
+}
+
 /// BENCHMARK: the UI-side cost of a streaming scan - the album grouping that is rebuilt
 /// SYNCHRONOUSLY per partial while scanning (see `grouped_albums_ready`). `SOUL_BENCH_N`
 /// sets the track count (default 5000). Prints the per-build time (one build per partial).

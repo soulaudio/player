@@ -3161,6 +3161,16 @@ pub(crate) fn mark_sources_scanning(s: &mut State, paths: impl IntoIterator<Item
     }
 }
 
+/// Stop the scan currently running: cancel it cooperatively (the scan aborts within a file,
+/// commits nothing, and keeps the current library) and clear the scanning UI at once so the
+/// control responds immediately. The aborting background scan lands a graceful result that
+/// reconciles state. A no-op when nothing is scanning (`cancel_scan` is itself a no-op then).
+pub(crate) fn stop_scan(s: &mut State) {
+    s.host.cancel_scan();
+    s.scan_progress = None;
+    s.scanning_sources.clear();
+}
+
 /// Optimistically show a freshly added local `root` in the Sources card RIGHT AWAY,
 /// before its (possibly long) background scan returns the real `WatchUpdate`: append a
 /// provisional count-0 row (the completing `apply_watch` replaces `s.sources` with the

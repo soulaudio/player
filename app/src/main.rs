@@ -789,10 +789,10 @@ struct State {
     queue_drag: Option<(usize, usize)>,
     context_pos: u32,
     context_len: u32,
-    /// Recently played tracks, NEWEST FIRST: `(track_id, natural context
-    /// position)`, from the backend's `Event::Queue`. Rendered greyed as the Now
-    /// Playing page's "Recently played" band; clicking a row sends
-    /// `Command::Goto(pos)` to rewind to it. Empty elsewhere.
+    /// "Previously played": the context tracks BEHIND the current position, OLDEST-first,
+    /// `(track_id, natural position)`, from the backend's `Event::Queue` (projected from position,
+    /// so it un-greys on rewind). Rendered greyed as the Now Playing page's "Previously played"
+    /// band; clicking a row sends `Command::Goto(pos)` to rewind to it. Empty elsewhere.
     history: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing

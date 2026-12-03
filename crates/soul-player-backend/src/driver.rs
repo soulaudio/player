@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use soul_audio_control::Player;
 use soul_audio_core::{DeckError, SampleFormat, SeekableDecoder, Sink};
-use soul_audio_queue::{Repeat, SliceContext, TwoLevelQueue};
+use soul_audio_queue::{Context, Repeat, SliceContext, TwoLevelQueue, shuffle_index};
 
 use crate::types::{
     Command, PlayState, QueueState, ReplayGainMode, SignalPath, SourceFormat, Tick,
@@ -398,80 +398,9 @@ impl Default for VolumeState {
 /// sidebar only ever shows a scrollable handful.
 const UPCOMING_CONTEXT_CAP: usize = 64;
 
-/// How many recently-played tracks to project for the Now Playing page's
-/// "Recently played" band, newest first. The actor keeps the full play log; this
-/// bounds what's sent to / shown in the UI (a scrollable recent window).
+/// How many previously-played tracks to project for the Now Playing page's "Previously played"
+/// band (the most-recent window behind the current position). Bounds what's sent to the UI.
 const HISTORY_CAP: usize = 64;
-
-/// Fold the live current track into the actor's append-only play log. When the
-/// track id changes, the one we just left is recorded with the natural position
-/// it played at; `last` tracks the live current `(id, pos)`. This is the FULL
-/// chronological history (every track that was current, so skips and jumps are
-/// all captured in play order), UNLIKE the sequencer's `prev` stack which is
-/// popped by `prev` and cleared on reshuffle. Capped at `cap` (oldest dropped).
-pub fn record_play_history(
-    log: &mut Vec<(u32, u32)>,
-    last: &mut Option<(u32, u32)>,
-    now: Option<(u32, u32)>,
-    cap: usize,
-) {
-    if now.map(|(id, _)| id) != last.map(|(id, _)| id)
-        && let Some(prev) = *last
-    {
-        push_capped(log, prev, cap);
-    }
-    *last = now;
-}
-
-/// Append `entry` to the play log, dropping the oldest past `cap`.
-fn push_capped(log: &mut Vec<(u32, u32)>, entry: (u32, u32), cap: usize) {
-    log.push(entry);
-    if log.len() > cap {
-        log.remove(0);
-    }
-}
-
-/// Record a "click ahead in the queue" (`PlayUpcoming`) into the play log: the track that was
-/// playing PLUS every track SKIPPED past (the upcoming rows before the newly-current one), in queue
-/// order, so the Now Playing "Recently played" band includes the skipped songs. `before`/`after` are
-/// the `(id, pos)` current track before/after the command and `before_up` the pre-command upcoming
-/// list (manual queue then context). Sets `last` to the new current so the per-tick
-/// [`record_play_history`] does not re-record the old one. A no-op if the current did not advance.
-pub fn record_skipped_history(
-    log: &mut Vec<(u32, u32)>,
-    last: &mut Option<(u32, u32)>,
-    before: Option<(u32, u32)>,
-    before_up: &[u32],
-    after: Option<(u32, u32)>,
-    cap: usize,
-) {
-    if after.map(|(id, _)| id) == before.map(|(id, _)| id) {
-        return;
-    }
-    // The track that was playing.
-    if let Some(prev) = before {
-        push_capped(log, prev, cap);
-    }
-    // The tracks skipped past: everything in the old upcoming list before the new current. Their
-    // natural position is approximated contiguously from the old position, which is exact for a
-    // non-shuffled context (enough for a `Goto` rewind) and best-effort otherwise, as `Goto` already
-    // is for shuffle/manual rows.
-    if let (Some((_, before_pos)), Some((after_id, _))) = (before, after)
-        && let Some(idx) = before_up.iter().position(|&x| x == after_id)
-    {
-        for (j, &skipped) in before_up[..idx].iter().enumerate() {
-            push_capped(log, (skipped, before_pos + 1 + j as u32), cap);
-        }
-    }
-    *last = after;
-}
-
-/// The "Recently played" band's view of the play `log`: newest first, capped to
-/// [`HISTORY_CAP`] for display.
-#[must_use]
-pub fn project_history(log: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    log.iter().rev().take(HISTORY_CAP).copied().collect()
-}
 
 /// Project the Up-Next snapshot: the manual queue (`up_next_ids`) and the real
 /// upcoming CONTEXT tracks (`context_ids`) the player will actually play after it,
@@ -496,12 +425,35 @@ pub fn project_queue<K: Sink, D: SeekableDecoder>(player: &ServicePlayer<K, D>) 
         context_ids: q.upcoming_iter().skip(manual).take(context_cap).collect(),
         context_pos: q.pos() as u32,
         context_len: q.source_len() as u32,
-        // Filled by the actor from its append-only play log (see
-        // `record_play_history` / `project_history`); the pure queue projection
-        // can't reach that actor state, and the sequencer's own `prev` stack is
-        // not a full chronological log.
-        history: Vec::new(),
+        history: project_played(q),
     }
+}
+
+/// "Previously played": the CONTEXT tracks BEHIND the current play position, in play order, each
+/// paired with its natural position (so a click `Goto`s straight back to it). Projected from
+/// POSITION, not a log, so the band un-greys on rewind (fewer tracks sit behind the cursor) and
+/// includes tracks skipped past within the context. Shuffle-correct via [`shuffle_index`] (the seed
+/// only costs a `snapshot` when shuffle is actually on); bounded to the most-recent [`HISTORY_CAP`].
+fn project_played(q: &ServiceQueue) -> Vec<(u32, u32)> {
+    let pos = q.pos();
+    let len = q.source_len();
+    let seed = if q.is_shuffled() {
+        q.snapshot(0).seed
+    } else {
+        None
+    };
+    let start = pos.saturating_sub(HISTORY_CAP);
+    (start..pos)
+        .filter_map(|p| {
+            let natural = match seed {
+                Some(s) => shuffle_index(s, p, len),
+                None => p,
+            };
+            q.context()
+                .handle_at(natural)
+                .map(|id| (id, natural as u32))
+        })
+        .collect()
 }
 
 /// Project the current track's **signal path**, source → decode → ReplayGain →
@@ -953,76 +905,33 @@ mod tests {
     }
 
     #[test]
-    fn play_history_records_every_track_change_in_order_and_projects_newest_first() {
-        let mut log = Vec::new();
-        let mut last = None;
-        // First track playing: nothing in history yet (it's the current track).
-        record_play_history(&mut log, &mut last, Some((10, 0)), 8);
-        assert!(log.is_empty());
-        // A steady tick on the same track adds nothing.
-        record_play_history(&mut log, &mut last, Some((10, 0)), 8);
-        assert!(log.is_empty());
-        // Advance 10@0 -> 11@1 -> 12@2: each track we leave is recorded with its pos.
-        record_play_history(&mut log, &mut last, Some((11, 1)), 8);
-        record_play_history(&mut log, &mut last, Some((12, 2)), 8);
-        assert_eq!(log, vec![(10, 0), (11, 1)]);
-        // A JUMP (e.g. Goto back to 10@0) still just records the track we left (12@2),
-        // so the log stays a full chronological play order including jumps.
-        record_play_history(&mut log, &mut last, Some((10, 0)), 8);
-        assert_eq!(log, vec![(10, 0), (11, 1), (12, 2)]);
-        // Projection is newest-first (distinct ids vs positions prove both are carried).
-        assert_eq!(project_history(&log), vec![(12, 2), (11, 1), (10, 0)]);
-    }
+    fn previously_played_is_the_context_behind_the_cursor_and_ungreys_on_rewind() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![10, 11, 12, 13],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 3);
+        // At the start nothing is behind the cursor.
+        assert!(project_queue(&p).history.is_empty());
 
-    #[test]
-    fn play_history_drops_the_oldest_past_the_cap() {
-        let mut log = Vec::new();
-        let mut last = None;
-        for i in 0..10u32 {
-            record_play_history(&mut log, &mut last, Some((i, i)), 4);
-        }
-        // Current is 9; the log kept only the newest 4 of the left-behind tracks.
-        assert_eq!(log, vec![(5, 5), (6, 6), (7, 7), (8, 8)]);
-    }
+        // Advance twice: 10@0 then 11@1 fall BEHIND the cursor, oldest-first, with their positions.
+        apply_command(&mut p, Command::Next, 0).unwrap();
+        drive(&mut p, 1);
+        apply_command(&mut p, Command::Next, 0).unwrap();
+        drive(&mut p, 1);
+        assert_eq!(project_queue(&p).history, vec![(10, 0), (11, 1)]);
 
-    #[test]
-    fn clicking_ahead_logs_the_old_current_plus_the_skipped_rows() {
-        // Track 10 @pos0 is current; upcoming is 11,12,13 (@pos1,2,3). Click the 3rd (13),
-        // skipping 11 and 12.
-        let mut log = Vec::new();
-        let mut last = Some((10u32, 0u32));
-        record_skipped_history(
-            &mut log,
-            &mut last,
-            Some((10, 0)),
-            &[11, 12, 13],
-            Some((13, 3)),
-            64,
-        );
-        // The old current then the skipped rows in queue order (13 is the new current, not logged).
-        assert_eq!(log, vec![(10, 0), (11, 1), (12, 2)]);
-        assert_eq!(last, Some((13, 3)), "last advances to the new current");
-        assert_eq!(project_history(&log), vec![(12, 2), (11, 1), (10, 0)]);
-    }
-
-    #[test]
-    fn clicking_the_immediate_next_logs_only_the_old_current() {
-        let mut log = Vec::new();
-        let mut last = Some((10u32, 0u32));
-        record_skipped_history(
-            &mut log,
-            &mut last,
-            Some((10, 0)),
-            &[11, 12],
-            Some((11, 1)),
-            64,
-        );
-        assert_eq!(
-            log,
-            vec![(10, 0)],
-            "nothing skipped, just the track that was playing"
-        );
-        assert_eq!(last, Some((11, 1)));
+        // Rewind to pos 1: now only 10@0 is behind the cursor. The band SHRANK (un-greys), proving
+        // it's projected from position, not an append-only log.
+        apply_command(&mut p, Command::Goto(1), 0).unwrap();
+        drive(&mut p, 1);
+        assert_eq!(project_queue(&p).history, vec![(10, 0)]);
     }
 
     #[test]

@@ -942,8 +942,8 @@ pub(crate) fn scene_queue(s: &mut State) {
 /// the large-cover-plus-queue layout.
 pub(crate) fn scene_now_playing(s: &mut State) {
     scene_queue(s);
-    // A few greyed "recently played" rows so the shallow snapshot + a11y sweep
-    // capture the history band (the deep scene buries it under the long context).
+    // A few greyed "previously played" rows (oldest-first, `(id, pos)`) so the shallow snapshot +
+    // a11y sweep capture the history band (the deep scene buries it under the long context).
     let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
     s.history = ids
         .iter()
@@ -951,7 +951,6 @@ pub(crate) fn scene_now_playing(s: &mut State) {
         .skip(9)
         .take(3)
         .map(|(i, &id)| (id, i as u32))
-        .rev()
         .collect();
     s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
@@ -967,15 +966,14 @@ pub(crate) fn scene_now_playing_deep(s: &mut State) {
         s.context_ids = ids.iter().skip(4).copied().collect();
         s.context_pos = 0;
         s.context_len = s.library.len() as u32;
-        // A few "recently played" rows (newest first), so --snap and the a11y
-        // sweep capture the greyed history band at the bottom of the page queue.
+        // A few "previously played" rows (oldest-first, `(id, pos)`), so --snap and the a11y
+        // sweep capture the greyed history band at the top of the page queue.
         s.history = ids
             .iter()
             .enumerate()
             .skip(8)
             .take(5)
             .map(|(i, &id)| (id, i as u32))
-            .rev()
             .collect();
     }
     s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config

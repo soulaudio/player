@@ -133,15 +133,12 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
         // bottom-anchored, never builds the history band).
         if !s.history.is_empty() {
             rows.push(Row::HistoryHeader);
-            // `s.history` is newest-first; show it OLDEST-first here so the list reads as one
-            // forward timeline (oldest at the very top, most-recently-played just above "Up next").
-            let n = s.history.len();
-            for (rank, &(id, pos)) in s.history.iter().rev().enumerate() {
-                rows.push(Row::History {
-                    id,
-                    pos,
-                    h: (n - rank) as u32,
-                });
+            // `s.history` is the context tracks BEHIND the current position, OLDEST-played first
+            // (projected from position, so it un-greys on rewind). Show in that order so the list
+            // reads as a forward timeline down into "Up next". Keyed by natural position (stable,
+            // unique per context track).
+            for &(id, pos) in &s.history {
+                rows.push(Row::History { id, pos, h: pos });
             }
         }
         if manual_len > 0 {
@@ -898,20 +895,21 @@ mod tests {
     }
 
     #[test]
-    fn the_page_model_puts_recently_played_at_the_top_oldest_first_but_the_rail_never_does() {
+    fn the_page_model_puts_previously_played_at_the_top_oldest_first_but_the_rail_never_does() {
         let mut s = queue_state();
         s.up_next = vec![10];
         s.context_ids = vec![30, 40];
-        // `history` is newest-first: `(id, natural pos)`. The page puts the "Recently played" band
-        // at the TOP, shown OLDEST-first (a forward timeline into "Up next"); `h` keys stay unique.
-        s.history = vec![(90, 8), (80, 7), (70, 6)];
+        // `history` is the context behind the cursor, OLDEST-first `(id, natural pos)`. The page puts
+        // the "Previously played" band at the TOP in that order (a forward timeline into "Up next"),
+        // keyed by natural position.
+        s.history = vec![(70, 6), (80, 7), (90, 8)];
         assert_eq!(
             page_model_keys(&s),
             vec![
                 "queue-recently-played",
-                "queue-history-3", // oldest played (70)
-                "queue-history-2", // (80)
-                "queue-history-1", // most-recently played (90), just above Up next
+                "queue-history-6", // oldest played (70 @ pos 6)
+                "queue-history-7", // (80 @ pos 7)
+                "queue-history-8", // most-recently played (90 @ pos 8), just above Up next
                 "queue-next-in-queue",
                 "queue-manual-0",
                 "queue-next-from",

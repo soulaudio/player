@@ -22,8 +22,8 @@ use soul_audio_engine::{Engine, Provided};
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
     apply_replay_gain, classify_pump_error, handle_device_lost, maybe_apply_output_change,
-    maybe_switch_native_rate, project_history, project_queue, project_signal_path, project_tick,
-    queue_for, rebuild_output_sink, record_play_history, record_skipped_history,
+    maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
+    rebuild_output_sink,
 };
 use crate::library::TrackSource;
 use crate::loudness::LoudnessCache;
@@ -360,17 +360,6 @@ fn pump_thread<K, Mk, Pk, Ev>(
     // it every tick churned the pump thread; resolve it once per track change.
     let mut sp_key_cache: Option<(u32, Option<PathBuf>)> = None;
 
-    // Append-only chronological play log for the Now Playing "Recently played" band:
-    // `play_log` accumulates every track that stops being current (with the position it
-    // played at), so skips and jumps are all captured in play order; `last_cur` tracks the
-    // live current `(id, pos)`. Capped at `PLAY_LOG_CAP` (oldest dropped). See
-    // `record_play_history`; this is deliberately separate from the sequencer's `prev` stack.
-    const PLAY_LOG_CAP: usize = 512;
-    // How far ahead a "click in the queue" (PlayUpcoming) scan looks for the skipped rows to log.
-    const PLAY_LOG_SKIP_CAP: usize = 128;
-    let mut play_log: Vec<(u32, u32)> = Vec::new();
-    let mut last_cur: Option<(u32, u32)> = None;
-
     loop {
         // 1. Drain commands.
         let mut changed = false;
@@ -431,28 +420,6 @@ fn pump_thread<K, Mk, Pk, Ev>(
                     // `apply_command` consumes it: a failure of such a command means the user
                     // got silence and should be told why.
                     let starts_playback = command_starts_playback(&applied);
-                    // A "click ahead in the queue" (PlayUpcoming) consumes the rows above the clicked
-                    // one without ever making them current, so `record_play_history` (per-tick) would
-                    // miss them. Capture the current track + upcoming list BEFORE applying, so the
-                    // skipped songs can be folded into the play history after (the user wants them in
-                    // Recently played). Cheap: only for PlayUpcoming.
-                    let skip_capture = matches!(applied, Command::PlayUpcoming(_));
-                    let before = skip_capture
-                        .then(|| {
-                            player
-                                .current()
-                                .map(|id| (id, player.sequencer().pos() as u32))
-                        })
-                        .flatten();
-                    let before_up: Vec<u32> = if skip_capture {
-                        player
-                            .sequencer()
-                            .upcoming_iter()
-                            .take(PLAY_LOG_SKIP_CAP)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
                     if let Err(e) = apply_command(&mut player, applied, seed) {
                         tracing::warn!(error = ?e, "command error");
                         if starts_playback {
@@ -462,19 +429,6 @@ fn pump_thread<K, Mk, Pk, Ev>(
                                 unsupported: deck_error_is_unsupported(&e),
                             });
                         }
-                    }
-                    if skip_capture {
-                        let after = player
-                            .current()
-                            .map(|id| (id, player.sequencer().pos() as u32));
-                        record_skipped_history(
-                            &mut play_log,
-                            &mut last_cur,
-                            before,
-                            &before_up,
-                            after,
-                            PLAY_LOG_CAP,
-                        );
                     }
                     changed = true;
                 }
@@ -770,13 +724,9 @@ fn pump_thread<K, Mk, Pk, Ev>(
             loudness.set_paused(loudness_mode.should_pause(tick.state == PlayState::Playing));
             let cur_id = tick.now_playing_id;
             on_event(Event::Tick(tick));
-            // Fold the current track into the append-only play log, then project it
-            // (newest-first) as the queue state's "Recently played" history.
-            let now_cur = cur_id.map(|id| (id, player.sequencer().pos() as u32));
-            record_play_history(&mut play_log, &mut last_cur, now_cur, PLAY_LOG_CAP);
-            let mut queue_state = project_queue(&player);
-            queue_state.history = project_history(&play_log);
-            on_event(Event::Queue(queue_state));
+            // The queue state now carries its own "Previously played" (the context tracks behind the
+            // current position, projected shuffle-correct from POSITION so it un-greys on rewind).
+            on_event(Event::Queue(project_queue(&player)));
             // Attach the current track's cached loudness metrics to the signal path
             // (the pure projection can't reach the actor's cache). Re-emitted every
             // tick, so it fills in within ~125 ms of the background analysis landing.

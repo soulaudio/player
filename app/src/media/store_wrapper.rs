@@ -577,7 +577,12 @@ impl MediaCache {
         want: DisplaySize,
     ) -> (Option<Image>, Option<Image>) {
         let key: MapKey = (req.clone(), cache_bucket(want));
-        if let Some(img) = self.tex.borrow_mut().get(&key) {
+        // Bind the warm hit in its OWN statement so the `tex` borrow is released at the `;` BEFORE
+        // `lower_tier` (which re-borrows `tex`); an `if let self.tex.borrow_mut()...` would hold the
+        // borrow through the body and double-borrow-panic. `image` is safe only because it calls
+        // `lower_tier` AFTER the `if let`, not inside it.
+        let warm = self.tex.borrow_mut().get(&key);
+        if let Some(img) = warm {
             let soft = self
                 .lower_tier(&req, key.1)
                 .or_else(|| self.placeholder_of(&key));

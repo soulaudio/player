@@ -75,12 +75,20 @@ pub(crate) fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     }
 }
 
-/// Fold a thumb target to a canonical bucket (128/256/512).
+/// Fold a target (longest-side device px) to a canonical cache bucket. Thumb targets fold to
+/// 128/256/512; Full targets (>= 1024) get their OWN larger buckets (1024/2048/4096) rather than
+/// all collapsing onto the 512 ceiling. Without the Full buckets a hero or a full-screen viewer
+/// (Full tier, 1024..8192 px) shared bucket 512 with a grid thumbnail, so its request WARM-HIT the
+/// small cached thumb and never decoded its full tier (a permanently-soft hero on any HiDPI scale).
+/// Must stay in sync with [`BUCKETS`].
 pub(crate) fn size_bucket(target: u32) -> u32 {
     match target {
         0..=128 => 128,
         129..=256 => 256,
-        _ => 512,
+        257..=512 => 512,
+        513..=1024 => 1024,
+        1025..=2048 => 2048,
+        _ => 4096,
     }
 }
 
@@ -352,8 +360,11 @@ fn palette_from_rgba(rgba: &[u8]) -> CoverPalette {
     cen.map(|c| c.map(|v| v.clamp(0.0, 255.0) as u8))
 }
 
-/// The three buckets a request can occupy (mirrors core's own `BUCKETS`), for `forget`/`pump`.
-const BUCKETS: [u32; 3] = [128, 256, 512];
+/// The buckets a request can occupy, for `forget`/`pump`/`lower_tier`/`has_any_tier`. The 128/256/
+/// 512 Thumb tiers mirror core's own `BUCKETS`; 1024/2048/4096 are the Full-tier buckets (hero,
+/// cover viewer, scan viewer) kept distinct from the 512 Thumb ceiling. Must stay in sync with
+/// [`size_bucket`].
+const BUCKETS: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
 
 /// Accepted custom-cover extensions (lowercased), matching core's `custom::COVER_EXTS`.
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
@@ -1408,8 +1419,12 @@ mod core_tests {
         let hero = DisplaySize {
             px: 560.0,
             scale: 2.0,
-        }; // 1120 device px -> Full tier -> bucket 512
-        assert_eq!(cache_bucket(hero), 512, "a hero is the 512 bucket");
+        }; // 1120 device px -> Full tier -> bucket 2048
+        assert_eq!(
+            cache_bucket(hero),
+            2048,
+            "a Full-tier hero is its own bucket"
+        );
         assert!(
             m.image(req, hero).full.is_some(),
             "a Full-tier miss blurs up from the cached 128-bucket thumb",
@@ -1496,10 +1511,26 @@ mod tests {
             }),
             soul_player_host::media::Tier::Full
         );
-        // Buckets fold a continuous thumb target to 128/256/512.
+        // Thumb targets fold to 128/256/512; Full targets get their OWN larger buckets (so a hero
+        // or viewer never collapses onto the 512 Thumb ceiling and warm-hits a grid thumbnail).
         assert_eq!(size_bucket(64), 128);
         assert_eq!(size_bucket(129), 256);
         assert_eq!(size_bucket(512), 512);
+        assert_eq!(size_bucket(1024), 1024);
+        assert_eq!(size_bucket(1120), 2048);
+        assert_eq!(size_bucket(4096), 4096);
+        // The crux of the fix: a 512px grid thumb and a Full-tier hero land in DIFFERENT buckets,
+        // so the hero decodes its own full tier instead of serving the cached 512 thumbnail.
+        assert_ne!(
+            cache_bucket(DisplaySize {
+                px: 256.0,
+                scale: 2.0
+            }), // 512 device px -> Thumb -> 512
+            cache_bucket(DisplaySize {
+                px: 460.0,
+                scale: 2.0
+            }) // 920 device px -> Full -> 1024
+        );
         // A small thumb and a big hero of the same source fold to different buckets.
         assert_ne!(
             cache_bucket(DisplaySize {
@@ -1581,35 +1612,54 @@ mod tests {
 
     #[test]
     fn one_album_cover_decode_serves_the_hero_and_the_detail_page() {
-        // The exact bug-b scenario: a cover decoded for the Now Playing hero must be an instant
-        // cache HIT when the SAME album opens on the detail page, not a re-decode from a low tier.
-        // Both are large heroes, so they fold to the one Full/512 bucket, and cover_request routes
-        // both surfaces to the SAME AlbumCover key -> one decode serves both.
+        // The exact bug-b scenario: a cover decoded for one surface must be reused when the SAME
+        // album opens on another, not re-decoded from a low tier. cover_request routes every surface
+        // to the one AlbumCover key; two surfaces at the same Full bucket are a DIRECT warm hit, and
+        // a larger surface reuses the smaller cached tier as its instant blur-up stand-in.
         let mut m = MediaCache::new();
         let req = MediaRequest::AlbumCover {
             source_uid: 7,
             album_uid: 42,
         };
+        // Two heroes of different point sizes that still fold to the same Full bucket (1024).
         let hero = DisplaySize {
+            px: 400.0,
+            scale: 2.0,
+        }; // 800 dev -> Full -> 1024
+        let detail = DisplaySize {
             px: 460.0,
             scale: 2.0,
-        };
-        let detail = DisplaySize {
-            px: 520.0,
-            scale: 2.0,
-        };
+        }; // 920 dev -> Full -> 1024
+        assert_eq!(cache_bucket(hero), 1024);
         assert_eq!(
             cache_bucket(hero),
             cache_bucket(detail),
-            "both large heroes share one cache bucket"
+            "two large heroes share one Full bucket"
         );
         // Stand in for the hero's landed decode at that key.
         m.seed_tex_for_test((req.clone(), cache_bucket(hero)));
-        // The detail page asks for the SAME AlbumCover: a warm hit, the full tier present, no store
-        // touched (the warm path returns before `store.get`), so no re-decode from a low tier.
+        // The detail hero asks for the SAME AlbumCover at the same bucket: a direct warm hit, full
+        // tier present, no store touched (the warm path returns before `store.get`).
         assert!(
-            m.image(req, detail).full.is_some(),
-            "the detail page reuses the hero's cached album cover"
+            m.image(req.clone(), detail).full.is_some(),
+            "the detail hero reuses the hero's cached album cover"
+        );
+        // A LARGER surface (the full-screen viewer, bucket 2048) misses its own bucket but reuses
+        // the cached 1024 tier as the soft blur-up stand-in, so it shows the cover instantly (then
+        // sharpens) instead of popping from the bare placeholder.
+        let viewer = DisplaySize {
+            px: 560.0,
+            scale: 2.0,
+        }; // 1120 dev -> Full -> 2048
+        assert_eq!(cache_bucket(viewer), 2048);
+        let (sharp, soft) = m.image_pair(req, viewer);
+        assert!(
+            sharp.is_none(),
+            "the 2048 tier is not decoded yet (no store)"
+        );
+        assert!(
+            soft.is_some(),
+            "but the cached 1024 tier stands in as the blur-up"
         );
     }
 

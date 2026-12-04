@@ -18945,3 +18945,159 @@ fn building_the_state_leaves_the_global_locale_alone() {
     let _s = State::new(PlayerHandle::offline());
     assert_eq!(&*rust_i18n::locale(), "cs");
 }
+
+/// Manual empirical diagnostic (not run in CI): point `SOUL_SCAN_PROBE_DIR` at a real music library
+/// and this scans it, then for every album with side-image SCANS reports whether each loads, how
+/// long the batch takes to decode, and the decoded resolution at the grid-THUMB tier vs the
+/// full-screen VIEWER tier, then a WARM re-request (should be a pure cache hit, ~0). A viewer stuck
+/// on the thumbnail (the bucket-collision bug) shows up as `thumb == full` dims for a large scan.
+/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --bin soul-player scan_library_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "manual: set SOUL_SCAN_PROBE_DIR to a real library path"]
+fn scan_library_probe() {
+    use crate::media::DisplaySize;
+    use std::time::{Duration, Instant};
+
+    let Ok(dir) = std::env::var("SOUL_SCAN_PROBE_DIR") else {
+        eprintln!("SKIP: set SOUL_SCAN_PROBE_DIR to a library path");
+        return;
+    };
+    let host = PlayerHandle::offline();
+    let t0 = Instant::now();
+    host.set_sources(&[(std::path::PathBuf::from(&dir), true)])
+        .expect("scan the probe library");
+    let mut s = State::new(host);
+    eprintln!(
+        "\nscanned {} tracks from {dir} in {:?}",
+        s.library.len(),
+        t0.elapsed()
+    );
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+
+    // Distinct albums, first-seen order, with a readable name from a member track.
+    let mut albums: Vec<(soul_player_host::AlbumUidRef, String)> = Vec::new();
+    for t in &s.library {
+        if let Some(a) = t.album_ref
+            && !albums.iter().any(|(x, _)| *x == a)
+        {
+            let name = t.album.as_deref().unwrap_or("?").to_string();
+            albums.push((a, name));
+        }
+    }
+
+    let thumb = DisplaySize {
+        px: 176.0,
+        scale: 2.0,
+    }; // a grid cell -> Thumb -> bucket 512
+    let viewer = DisplaySize {
+        px: 2048.0,
+        scale: 1.0,
+    }; // the full-screen viewer -> Full tier (own bucket after the fix)
+
+    // Drain the EXACT requested tier (`image_pair`'s `sharp`, NOT `image().full`, which stands in
+    // with the lower-tier thumb blur-up while the real tier is still decoding), timing request ->
+    // full-res-landed. Returns ([w,h], ms), or None on timeout/error.
+    let drain_sharp = |s: &State,
+                       a: soul_player_host::AlbumUidRef,
+                       idx: u32,
+                       want: DisplaySize|
+     -> Option<([u32; 2], u128)> {
+        let req = crate::media::MediaRequest::Scan {
+            source_uid: a.source_uid,
+            album_uid: a.album_uid,
+            index: idx,
+        };
+        let t = Instant::now();
+        let deadline = t + Duration::from_secs(20);
+        loop {
+            let (sharp, _) = s.media.image_pair(req.clone(), want);
+            if let Some(img) = sharp {
+                return img.wait().ok().map(|d| (d, t.elapsed().as_millis()));
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            s.media.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // Only measure the real galleries (>1 scan), capped so the run stays quick on a huge library.
+    let mut rich = 0u32;
+    let (mut thumb_ms, mut thumb_px, mut view_ms, mut view_px) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (a, name) in &albums {
+        let Some(model) = s.scan_model(a) else {
+            continue;
+        };
+        if model.items.len() < 2 {
+            continue;
+        }
+        rich += 1;
+        if rich > 10 {
+            break;
+        }
+        let mut per: Vec<String> = Vec::new();
+        for it in &model.items {
+            // THUMB (grid cell) then VIEWER (full-screen), each the real tier.
+            let th = drain_sharp(&s, *a, it.index, thumb);
+            let vw = drain_sharp(&s, *a, it.index, viewer);
+            if let Some(([tw, th_], tms)) = th {
+                thumb_px.push(tw.max(th_));
+                thumb_ms.push(tms);
+            }
+            match vw {
+                Some(([w, h], ms)) => {
+                    view_px.push(w.max(h));
+                    view_ms.push(ms);
+                    per.push(format!("{w}x{h}/{ms}ms"));
+                }
+                None => per.push("MISS".into()),
+            }
+        }
+        // Warm re-request of every viewer tier -> pure cache hit.
+        let wt = Instant::now();
+        for it in &model.items {
+            let _ = s.media.image_pair(
+                crate::media::MediaRequest::Scan {
+                    source_uid: a.source_uid,
+                    album_uid: a.album_uid,
+                    index: it.index,
+                },
+                viewer,
+            );
+        }
+        eprintln!(
+            "[{name}] {} scans | warm {:?} | viewer tiers: {}",
+            model.items.len(),
+            wt.elapsed(),
+            per.join(", ")
+        );
+    }
+    let stat = |mut v: Vec<u128>| -> (u128, u128) {
+        v.sort_unstable();
+        (
+            v.get(v.len() / 2).copied().unwrap_or(0),
+            v.last().copied().unwrap_or(0),
+        )
+    };
+    let statp = |mut v: Vec<u32>| -> (u32, u32) {
+        v.sort_unstable();
+        (
+            v.get(v.len() / 2).copied().unwrap_or(0),
+            v.last().copied().unwrap_or(0),
+        )
+    };
+    let (tm_med, tm_max) = stat(thumb_ms);
+    let (tp_med, tp_max) = statp(thumb_px);
+    let (vm_med, vm_max) = stat(view_ms);
+    let (vp_med, vp_max) = statp(view_px);
+    eprintln!("\n=== SUMMARY (first {rich} galleries with >1 scan) ===");
+    eprintln!(
+        "THUMB tier: decode median {tm_med}ms / max {tm_max}ms; resolution median {tp_med}px / max {tp_max}px"
+    );
+    eprintln!(
+        "VIEWER tier: decode median {vm_med}ms / max {vm_max}ms; resolution median {vp_med}px / max {vp_max}px"
+    );
+}

@@ -1436,12 +1436,8 @@ fn credit_list(
     (0..count)
         .filter_map(|i| get(i).ok())
         .map(|c| ArtistCredit {
-            name: resolve(cat, c.credited_name)
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from("")),
-            join_phrase: resolve(cat, c.join_phrase)
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from("")),
+            name: resolve(cat, c.credited_name).map_or_else(|| Arc::from(""), Arc::from),
+            join_phrase: resolve(cat, c.join_phrase).map_or_else(|| Arc::from(""), Arc::from),
             role: c.role as u8,
         })
         .collect()

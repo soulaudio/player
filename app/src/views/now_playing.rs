@@ -32,6 +32,13 @@ const COVER_MAX: f32 = 720.0;
 const COVER_FALLBACK: f32 = 560.0;
 const COVER_MOBILE: f32 = 360.0;
 
+/// The context column (More-from-artist + Scans) beside the cover on a wide pane: it
+/// fills what's left after the cover and EQUAL side margins, but is CAPPED so the whole
+/// cover+context group reads as a centred block (not stretched edge to edge), and FLOORED
+/// so the card grid keeps a couple of columns.
+const CONTEXT_MIN: f32 = 300.0;
+const CONTEXT_MAX: f32 = 520.0;
+
 /// Estimated height (pt) of the title / artist / album block under the cover,
 /// plus its gap to the cover. Used to (a) bound the cover so the whole pair fits
 /// the pane height and (b) centre the pair vertically. An estimate is fine: it
@@ -77,14 +84,14 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let pane_h = dims.map(|[_, h]| h);
     let side = cover_side(mobile, pane_w, pane_h);
 
-    // The context column's own width: the pane minus the cover + the group gap + page
-    // padding on a wide pane, or the full content width when it stacks under the cover.
-    let ctx_avail = if mobile {
+    // The context column's own width: capped on a wide pane (so the cover+context group
+    // stays a centred block), or the full content width when it stacks under the cover.
+    let ctx_w = if mobile {
         pane_w.map(|w| w - 2.0 * PAGE_PAD)
     } else {
-        pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).max(grid::MIN_CARD))
+        pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(CONTEXT_MIN, CONTEXT_MAX))
     };
-    let context = context_column(s, p, scale, ctx_avail);
+    let context = context_column(s, p, scale, ctx_w);
 
     // Cover (with its navigational title/artist/album, crossfaded on a track change by
     // the poll-stepped `np_cover_fade`) on the left; the context column to the right on a
@@ -101,15 +108,22 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
         c
     } else {
-        let mut r = row()
+        // Cover + context as ONE centred group with equal left/right margins: the context
+        // has a bounded width, so a wide pane shows margins rather than stretching it to
+        // the edge, and `justify_center` splits the leftover width evenly.
+        let mut group = row()
             .key("np-top")
             .min_w(0.0)
             .gap(space::SECTION)
             .child(col().key("np-hero-wrap").child(hero));
         if let Some(ctx) = context {
-            r = r.child(ctx.grow(1.0).min_w(0.0));
+            group = group.child(ctx.w(ctx_w.unwrap_or(CONTEXT_MAX)).min_w(0.0));
         }
-        r
+        row()
+            .key("np-top-center")
+            .w_full()
+            .justify_center()
+            .child(group)
     };
 
     let mut content = col()

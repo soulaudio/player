@@ -418,6 +418,11 @@ pub(crate) struct MediaCache {
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
     app_handle: Option<AppHandle<State>>,
+    /// Set once `register_on_ready` has wired the store's `on_ready` callback. While false the
+    /// per-frame `view()` pump ([`pump_fallback`](Self::pump_fallback)) drains the mailbox; once
+    /// true `on_ready` is the sole drainer and the per-frame pump steps aside (so it can't pre-drain
+    /// a landing on an instant frame and eat the blur-up enter fade during a scan).
+    on_ready_wired: Cell<bool>,
     /// Bumped each time a real cover tier lands (queue-rail memo invalidation).
     generation: Cell<u64>,
     /// CONFIRMED real-art presence per track/cover id (playlist classification). `None` until
@@ -466,6 +471,7 @@ impl MediaCache {
             grain: RefCell::new(None),
             gen_floor: RefCell::new(ByteLru::new(GEN_FLOOR_BUDGET)),
             app_handle: None,
+            on_ready_wired: Cell::new(false),
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
             present_custom: RefCell::new(HashMap::new()),
@@ -533,17 +539,31 @@ impl MediaCache {
     fn register_on_ready(&mut self) {
         if let (Some(store), Some(ah)) = (self.store.as_mut(), self.app_handle.clone()) {
             store.on_ready(Box::new(move || {
-                ah.update(|s: &mut State, tx: &mut rune::Tx| {
-                    s.media.pump();
+                // `update_if`, NOT `update`: core fires `on_ready` once PER completion, from up to
+                // `workers` pool threads, but the FIRST pump in a burst drains the whole mailbox, so
+                // every later `on_ready` in that burst lands nothing. `update` always forces a
+                // commit + redraw, so a streaming scan became a storm of empty animated frames.
+                // Returning `pump`'s landed-count as the `update_if` flag makes an empty pump a true
+                // no-op (no re-run, no redraw), and only stamps the commit animated when a tier
+                // actually landed.
+                ah.update_if(|s: &mut State, tx: &mut rune::Tx| {
+                    let landed = s.media.pump();
                     // A decode landing is a WAKE (not input-caused), so rune would mount the
                     // freshly decoded cover instantly. Mark this commit animated so the shared
                     // renderer's blur-up enter fade plays as each tier lands -- the smooth
                     // low-to-high dissolve, universally: grids, rows, the album-detail hero, the
                     // cover viewer. The Now Playing hero opts out (its sharp is `Transition::none`
                     // and it runs its own poll crossfade), so this never double-animates it.
-                    tx.animated();
+                    if landed > 0 {
+                        tx.animated();
+                    }
+                    landed > 0
                 });
             }));
+            // `on_ready` is now the authoritative drainer (it fires on every completion), so the
+            // per-frame `view()` pump can step down to a pre-wiring-only fallback: see
+            // [`pump_fallback`](Self::pump_fallback).
+            self.on_ready_wired.set(true);
         }
     }
 
@@ -776,13 +796,30 @@ impl MediaCache {
     /// the texture cache (so the next `image` warm-hits it), bump `generation`, and record
     /// real-art presence for `TrackCover`/`ArtistAvatar` requests. Called from the `on_ready`
     /// callback's `AppHandle::update`.
-    pub(crate) fn pump(&self) {
+    /// Drain core's completion mailbox, apply [`land`](Self::land) to each, and return how many
+    /// completions landed (so `on_ready`'s `update_if` can skip the redraw when nothing did).
+    pub(crate) fn pump(&self) -> usize {
         let Some(store) = self.store.as_ref() else {
-            return;
+            return 0;
         };
         let landed = store.pump();
         for (req, frame) in &landed {
             self.land(req, frame);
+        }
+        landed.len()
+    }
+
+    /// The per-frame `view()` drain, a FALLBACK to `on_ready`. Once `register_on_ready` has wired
+    /// the store's `on_ready` callback, THAT is the authoritative drainer (it fires on every
+    /// completion and commits animated), so pumping again here every frame only races ahead of it:
+    /// on the instant frames a library scan pins at 60fps, the per-frame pump would land the decode
+    /// and mount the cover on an instant commit BEFORE the animated `on_ready` update runs, so the
+    /// blur-up enter fade never played (exactly during a streaming scan, the case it exists for).
+    /// So this pumps only BEFORE `on_ready` is wired (a request issued before the first
+    /// `rebind_library`/`set_app_handle`); afterwards it is a no-op and `on_ready` owns draining.
+    pub(crate) fn pump_fallback(&self) {
+        if !self.on_ready_wired.get() {
+            self.pump();
         }
     }
 

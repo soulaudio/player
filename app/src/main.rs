@@ -4290,13 +4290,13 @@ mod state_ops;
 pub(crate) use state_ops::*;
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Drain the media wrapper's completion mailbox every frame: a decode finishes on core's
-    // store, lands its texture in the mailbox, and is uploaded into the cache HERE on the UI
-    // thread. `on_ready` already pokes `pump` via `AppHandle::update` when a decode lands, but
-    // pumping each frame guarantees a decoded cover appears even for a request issued before
-    // the first `rebind_library`/`set_app_handle` wired the store up (`pump` is interior-
-    // mutable, so `&State` suffices, and it is a no-op empty drain when nothing landed).
-    s.media.pump();
+    // Drain the media wrapper's completion mailbox for a request issued BEFORE the store's
+    // `on_ready` callback was wired (the first `rebind_library`/`set_app_handle`). Once wired,
+    // `on_ready` is the authoritative drainer (it fires on every completion and commits animated),
+    // so this steps aside: draining again here every frame would, on the instant frames a scan
+    // pins at 60fps, land the decode on an instant commit before the animated `on_ready` update and
+    // eat the cover's blur-up enter fade. `pump` is interior-mutable, so `&State` suffices.
+    s.media.pump_fallback();
     // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
     // playlist resolution, or scan model lands in its memo cache here on the UI thread,
     // so the next view read is a cache hit. Cheap (one mutex peek) when nothing landed.

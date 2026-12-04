@@ -1809,12 +1809,18 @@ mod tests {
         let mut v = wav(rate, frames);
         let data_len = frames as usize * 4; // channels(2) * bits(16)/8
         let header_len = v.len() - data_len;
+        // Mix the seed into the HIGH bits so it survives the `>> 16` truncation:
+        // adding the small seed directly only touched bits that get shifted out,
+        // making every seed's signal nearly identical. Multiplying by a large odd
+        // constant spreads it across the top bits, so each track is genuinely
+        // distinct (a cue split returning the wrong whole track is now caught).
+        let seed_hi = seed.wrapping_mul(0x9E37_79B1);
         for i in 0..frames {
             // A cheap LCG-ish mix: non-constant, seed-distinct, and L != R.
-            let l = ((i.wrapping_mul(2_654_435_761).wrapping_add(seed)) >> 16) as i16;
+            let l = ((i.wrapping_mul(2_654_435_761).wrapping_add(seed_hi)) >> 16) as i16;
             let r = ((i
                 .wrapping_mul(2_654_435_761)
-                .wrapping_add(seed)
+                .wrapping_add(seed_hi)
                 .wrapping_add(0x9E37_79B9))
                 >> 16) as i16;
             let off = header_len + (i as usize) * 4;
@@ -4007,6 +4013,41 @@ mod tests {
         );
     }
 
+    /// "Open containing folder" on a cue virtual track resolves to the album
+    /// folder. Every virtual track of one image shares the image file's path
+    /// (there is no per-track file), so the app's
+    /// `containing_folder(host.locator_of(id))` (`app/src/views/track_menu.rs`)
+    /// opens the folder holding the image.
+    #[test]
+    fn open_containing_folder_of_a_virtual_track_is_the_album_folder() {
+        let lib = library_with_a_cue_image();
+        let views = lib.views();
+        assert_eq!(views.len(), 3, "a cue image bakes into 3 virtual tracks");
+        for v in &views {
+            match lib
+                .locator_of(v.id)
+                .expect("a virtual track has a local locator")
+            {
+                TrackLocator::Local { path } => {
+                    assert!(
+                        path.ends_with("Album.wav"),
+                        "a virtual track's locator points at the shared image file, not a per-track file: {path}"
+                    );
+                    let folder = std::path::Path::new(&path)
+                        .parent()
+                        .and_then(std::path::Path::file_name)
+                        .and_then(|n| n.to_str());
+                    assert_eq!(
+                        folder,
+                        Some("Album"),
+                        "the containing folder is the album folder"
+                    );
+                }
+                TrackLocator::Remote { .. } => panic!("a local cue image must not be remote"),
+            }
+        }
+    }
+
     /// Decode track `id` from `source` to exhaustion via
     /// [`TrackSource::open_playback`] (unlike `host`'s `format_matrix_e2e`
     /// `decode_all`, which calls `open_decoder` and so never resolves a
@@ -4196,6 +4237,7 @@ mod tests {
         let separate_src: Arc<dyn TrackSource> = Arc::new(separate_lib);
         let image_src: Arc<dyn TrackSource> = Arc::new(image_lib);
 
+        let mut reference_tracks: Vec<Vec<i32>> = Vec::new();
         for (separate_title, image_title) in SEPARATE_TITLES.into_iter().zip(IMAGE_TITLES) {
             let separate_view = separate_views
                 .iter()
@@ -4234,7 +4276,26 @@ mod tests {
                 virtual_cover, separate_cover,
                 "{image_title}: cue-split track's cover must match the separately-split track's"
             );
+
+            reference_tracks.push(separate_samples);
         }
+
+        // Guard the signal itself: the 3 tracks must be genuinely distinct audio.
+        // Otherwise "sample-exact" would still hold even if a cue split returned
+        // the wrong (equal-length) track; `wav_signal` mixes the seed into the
+        // high bits precisely so this holds.
+        assert_ne!(
+            reference_tracks[0], reference_tracks[1],
+            "tracks 1 and 2 must be distinct signals"
+        );
+        assert_ne!(
+            reference_tracks[1], reference_tracks[2],
+            "tracks 2 and 3 must be distinct signals"
+        );
+        assert_ne!(
+            reference_tracks[0], reference_tracks[2],
+            "tracks 1 and 3 must be distinct signals"
+        );
     }
 
     /// Env-gated local check (no fixture is checked in; there is nothing for

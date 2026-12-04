@@ -367,3 +367,80 @@ fn the_view_io_walker_flags_blocking_media_and_file_calls() {
     assert!(offending_view_io("for e in std::fs::read_dir(dir)? {").is_none());
     assert!(offending_view_io("let n = tracks.len();").is_none());
 }
+
+/// The brace-balanced body (including the outer `{}`) of the first free fn whose
+/// definition starts with `sig`, for scanning one function in isolation. A textual
+/// matcher: it assumes the fn has no `{`/`}` inside a string or char literal (true of
+/// `handle_key`), so it is a test fixture, not a general parser.
+fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
+    let start = src.find(sig).unwrap_or_else(|| panic!("`{sig}` not found"));
+    let open = start + src[start..].find('{').expect("the function has a body");
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    for i in open..bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[open..=i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced braces in `{sig}`");
+}
+
+/// Every key-triggered ACTION in `handle_key` must route through the rebindable shortcut
+/// table (`s.shortcuts.action_for` -> `dispatch_shortcut`), so Settings -> Keyboard is the
+/// single source of truth for bindings. This flags any `Key::` pattern-match in
+/// `handle_key` NOT marked `// arch-allow:` -- the sanctioned non-action exceptions are
+/// keybind-capture cancel, modal Escape dismissal, the "/" search focus, and the
+/// non-rebindable zoom chords, each carrying the marker with a reason. A new ad-hoc
+/// `if key == 'x' { do_thing() }` must instead become a `ShortcutAction`.
+#[test]
+fn keyboard_actions_route_through_the_shortcut_table() {
+    let main = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+    )
+    .expect("read main.rs");
+    let body = fn_body(&main, "fn handle_key(");
+    let mut offenders = Vec::new();
+    // A `Key::` match is exempt when `// arch-allow: <reason>` sits on its own line OR on the
+    // line directly above/below it: rustfmt relocates a comment written after an opening `{`
+    // onto the first line INSIDE the block, so a block-explaining marker legitimately lands
+    // one line off the match it annotates.
+    let lines: Vec<&str> = body.lines().collect();
+    for (n, line) in lines.iter().enumerate() {
+        let code = line.split("//").next().unwrap_or(line);
+        if !code.contains("Key::") {
+            continue;
+        }
+        let adjacent_marked = (n > 0 && lines[n - 1].contains("arch-allow:"))
+            || lines.get(n + 1).is_some_and(|l| l.contains("arch-allow:"));
+        if !line.contains("arch-allow:") && !adjacent_marked {
+            offenders.push(format!("  handle_key +{}: {}", n, line.trim()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "keyboard ACTIONS must go through the rebindable shortcut table (register a \
+         ShortcutAction in shortcuts.rs), not ad-hoc Key:: handling in handle_key; a genuine \
+         non-action exception carries `// arch-allow: <reason>`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Pin `fn_body`: it returns the brace-balanced block and stops at the matching close.
+#[test]
+fn fn_body_extracts_a_brace_balanced_block() {
+    let src = "lead\nfn handle_key(a) -> bool {\n    if a { nest() } else { 0 }\n}\ntrailing {";
+    let body = fn_body(src, "fn handle_key(");
+    assert!(
+        body.starts_with('{') && body.ends_with('}'),
+        "body is the braced block"
+    );
+    assert!(body.contains("nest()"), "includes the inner block");
+    assert!(!body.contains("trailing"), "stops at the matching brace");
+}

@@ -60,10 +60,11 @@ const HERO_GEN_PX: f32 = 256.0;
 const PAGE_PAD: f32 = 48.0;
 
 /// The Now Playing content page: the big hero cover with navigational
-/// title/artist/album, then a "More from this artist" discography strip and the
-/// album's "Scans" gallery (each shown only when there's something to show). The
-/// whole page scrolls as one column; the scans gallery is virtualized, so it is
-/// always the LAST child of the scroll viewport.
+/// title/artist/album on the left, a "More from this artist" strip + the album's
+/// "Scans" to the RIGHT (stacked under the cover on a narrow pane), and -- when the
+/// current track has lyrics -- a full-height lyrics band you scroll DOWN to reach.
+/// The whole page is one vertical scroll; the right-column scans use the compact
+/// non-virtualized strip (the virtualized `scans::section` can't be a non-last child).
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // The outer viewport is keyed "now-playing-page", NOT "now-playing": the player
     // panel's now-playing row (sidebar) already owns "now-playing", and sharing it
@@ -76,39 +77,67 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let pane_h = dims.map(|[_, h]| h);
     let side = cover_side(mobile, pane_w, pane_h);
 
-    // The hero cover crossfades on a track change, driven by the poll-stepped
-    // `np_cover_fade` (0 just switched -> 1 settled). `cover_hero` reads the
-    // `np_cover_shown` / `np_cover_prev` / `np_cover_fade` state directly.
+    // The context column's own width: the pane minus the cover + the group gap + page
+    // padding on a wide pane, or the full content width when it stacks under the cover.
+    let ctx_avail = if mobile {
+        pane_w.map(|w| w - 2.0 * PAGE_PAD)
+    } else {
+        pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).max(grid::MIN_CARD))
+    };
+    let context = context_column(s, p, scale, ctx_avail);
+
+    // Cover (with its navigational title/artist/album, crossfaded on a track change by
+    // the poll-stepped `np_cover_fade`) on the left; the context column to the right on a
+    // wide pane, or stacked beneath on a narrow one.
+    let hero = cover_hero(s, p, scale, side);
+    let top = if mobile {
+        let mut c = col()
+            .key("np-top")
+            .min_w(0.0)
+            .gap(space::SECTION)
+            .child(row().key("np-hero-row").justify_center().child(hero));
+        if let Some(ctx) = context {
+            c = c.child(ctx);
+        }
+        c
+    } else {
+        let mut r = row()
+            .key("np-top")
+            .min_w(0.0)
+            .gap(space::SECTION)
+            .child(col().key("np-hero-wrap").child(hero));
+        if let Some(ctx) = context {
+            r = r.child(ctx.grow(1.0).min_w(0.0));
+        }
+        r
+    };
+
     let mut content = col()
         .key("np-content")
         .min_w(0.0)
         .padding(PAGE_PAD)
         .gap(space::SECTION)
-        .child(
-            row()
-                .key("np-hero-row")
-                .justify_center()
-                .child(cover_hero(s, p, scale, side)),
+        .child(top);
+    // Lyrics (when the current track has them) reveal in a band BELOW the fold: a full
+    // screen-height section you scroll down to, sharing `lyrics::section` with the mic's
+    // full-page view so the two stay in sync. Its own internal scroll centres the active
+    // line, so it needs a bounded height -- a screenful here.
+    if let Some(lyrics) = crate::views::lyrics::section(s, p, cx) {
+        let band_h = pane_h.unwrap_or(COVER_MAX);
+        content = content.child(
+            col()
+                .key("np-lyrics")
+                .w_full()
+                .h(band_h)
+                .min_h(0.0)
+                .gap(space::MD)
+                .child(
+                    text(t!("lyrics.title").to_string())
+                        .font(type_::SECTION)
+                        .color(p.text_secondary),
+                )
+                .child(lyrics.grow(1.0)),
         );
-    if let Some(more) = more_from_artist(s, p, pane_w, scale) {
-        content = content.child(more);
-    }
-    // The album's "Scans" gallery, when it has any. `scans::section` is a virtualized
-    // growth stack, so it must be the scroll viewport's LAST child; its heading sits
-    // above it as a plain sibling. `Pending`/`Ready(None)` render nothing.
-    if let Some(album) = s
-        .now_playing_id
-        .and_then(|i| s.track(i))
-        .and_then(|t| t.album_ref)
-        && let crate::ScanReady::Ready(Some(model)) = s.scan_model_ready(&album)
-    {
-        content = content
-            .child(
-                text(t!("nowPlaying.scans").to_string())
-                    .font(type_::HEADING)
-                    .color(p.fg),
-            )
-            .child(crate::views::scans::section(s, p, scale, &model));
     }
 
     // Plain theme background behind the content; the outer node keeps the measured
@@ -126,6 +155,53 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 })
                 .scroll_edge_fade(24.0),
         )
+}
+
+/// The right-hand context column: "More from this artist" over the album's "Scans"
+/// strip. `None` when the track has neither (so the hero fills the page alone).
+fn context_column(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Option<El> {
+    let more = more_from_artist(s, p, avail, scale);
+    let scans = scans_strip(s, p, scale, avail);
+    if more.is_none() && scans.is_none() {
+        return None;
+    }
+    let mut c = col().key("np-context").min_w(0.0).gap(space::SECTION);
+    if let Some(m) = more {
+        c = c.child(m);
+    }
+    if let Some(sc) = scans {
+        c = c.child(sc);
+    }
+    Some(c)
+}
+
+/// The album's "Scans" as a compact strip (the non-virtualized `scans::preview_strip`),
+/// for the context column. `None` when the track's album has no scans (or is unresolved);
+/// the model builds off-thread, so a `Pending` album shows nothing until it lands.
+fn scans_strip(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Option<El> {
+    let album = s
+        .now_playing_id
+        .and_then(|i| s.track(i))
+        .and_then(|t| t.album_ref)?;
+    let crate::ScanReady::Ready(Some(model)) = s.scan_model_ready(&album) else {
+        return None;
+    };
+    // ~4 thumbnails across the column, floored and capped so they stay legible.
+    let cell_w = (avail.unwrap_or(360.0) / 4.0 - space::SM).clamp(72.0, 132.0);
+    Some(
+        col()
+            .key("np-scans")
+            .min_w(0.0)
+            .gap(space::SM)
+            .child(
+                text(t!("nowPlaying.scans").to_string())
+                    .font(type_::HEADING)
+                    .color(p.fg),
+            )
+            .child(crate::views::scans::preview_strip(
+                s, p, scale, &model, cell_w, 12,
+            )),
+    )
 }
 
 /// Smoothstep ease-in-out for the crossfade progress `t` (0..1): slow at both ends, so the cover
@@ -308,7 +384,7 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
 /// playing album excluded), each opening its album page. `None` when the track has
 /// no artist or the artist has only this one album. Reuses the shared `media_card`
 /// and the memoized `artist_discography` selector so it costs no per-frame grouping.
-fn more_from_artist(s: &State, p: &Palette, pane_w: Option<f32>, scale: f32) -> Option<El> {
+fn more_from_artist(s: &State, p: &Palette, avail: Option<f32>, scale: f32) -> Option<El> {
     let track = s.now_playing_id.and_then(|i| s.track(i))?;
     let artist_name = track
         .album_artist
@@ -327,10 +403,9 @@ fn more_from_artist(s: &State, p: &Palette, pane_w: Option<f32>, scale: f32) -> 
     if others.is_empty() {
         return None;
     }
-    // Card width from the content pane (viewport width minus the page padding), the
-    // same responsive grid the albums / discography grids use.
-    let avail = pane_w.unwrap_or(820.0) - 2.0 * PAGE_PAD;
-    let card_w = grid::columns(avail, grid::MIN_CARD, space::GUTTER).1;
+    // Card width from the column's own width (`avail`), the same responsive grid the
+    // albums / discography grids use.
+    let card_w = grid::columns(avail.unwrap_or(600.0), grid::MIN_CARD, space::GUTTER).1;
     let mut grid_el = row()
         .key("np-more-grid")
         .role("grid")

@@ -105,6 +105,12 @@ pub mod media {
 /// `MediaStore::new` without depending on `soul-audio-library` directly.
 pub use soul_audio_library::Library as CoreLibrary;
 
+/// The lyric model + parsers, re-exported so the app names `Lyrics` / `LyricLine` /
+/// `LyricWord` / `LyricsKind` (and the parse entry points) through the host, without a
+/// direct `soul-audio-lyrics` dependency. The lyrics UI reads these off
+/// [`PlayerHandle::lyrics_for`].
+pub use soul_audio_lyrics as lyrics;
+
 type Subscriber = Box<dyn Fn(Event) + Send>;
 /// A handler for a background (watcher-triggered) library refresh (see
 /// [`PlayerHandle::on_watch_update`]).
@@ -2807,6 +2813,27 @@ impl PlayerHandle {
                 .library()
                 .core(),
         )
+    }
+
+    /// The parsed lyrics for track `id` (paired `.lrc`/`.txt` side file first, else the
+    /// embedded lyric tag), or `None` when the track has none or no library is open.
+    /// Reads a side file off disk, so the app fetches this off the UI thread (its
+    /// single-slot lyrics cache, on a now-playing change), never inline in a view.
+    pub fn lyrics_for(&self, id: u32) -> Option<lyrics::Lyrics> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.lyrics_for(id)
+    }
+
+    /// Whether track `id` has any lyrics (a paired side file or an embedded lyric tag),
+    /// `false` when it has none or no library is open. Cheap and catalog-only (no disk
+    /// read), so a view can gate a lyrics affordance synchronously.
+    pub fn has_lyrics(&self, id: u32) -> bool {
+        self.inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .is_some_and(|lib| lib.has_lyrics(id))
     }
 
     /// The album's side-file listing (roles, dims, names), resolved under the library

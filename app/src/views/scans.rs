@@ -328,6 +328,30 @@ pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &Rc<ScanModel>)
         .virtual_rows_version(0u8)
 }
 
+/// A compact, NON-virtualized scans row for embedding OUTSIDE the album page (the Now
+/// Playing right column): up to `max` of the album's scans as [`cell`]s wrapping at the
+/// container width, each opening the fullscreen viewer. Unlike [`section`] this is not a
+/// growth stack, so it can sit among siblings in a scroll (the section must be a scroll's
+/// LAST child). Cells keep each scan's own aspect (`cell` derives the height), so the row
+/// wraps like a contact sheet.
+pub(crate) fn preview_strip(
+    s: &State,
+    p: &Palette,
+    scale: f32,
+    model: &ScanModel,
+    cell_w: f32,
+    max: usize,
+) -> El {
+    let mut strip = row()
+        .key("np-scans-strip")
+        .flex_wrap()
+        .gaps(space::SM, space::SM);
+    for (idx, item) in model.items.iter().take(max).enumerate() {
+        strip = strip.child(cell(s, p, scale, model, item, idx, cell_w));
+    }
+    strip
+}
+
 /// The viewer stage's image aspect ratio (width / height) and its native-size caps in
 /// logical points. Prefers the scan's recorded pixel dimensions; falls back to the decoded
 /// texture's size. The caps are the native size in points (pixels / scale), so the stage's

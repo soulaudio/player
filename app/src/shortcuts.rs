@@ -23,11 +23,17 @@ pub(crate) enum ShortcutAction {
     Mute,
     Shuffle,
     RepeatCycle,
+    /// Nudge the lyrics sync offset earlier / later, or reset it. These act only on the
+    /// lyrics page (see `dispatch_shortcut`); registered here so they are rebindable and
+    /// show in Settings -> Keyboard like every other binding.
+    LyricsSyncEarlier,
+    LyricsSyncLater,
+    LyricsSyncReset,
 }
 
 impl ShortcutAction {
     /// Every action, in display order.
-    pub(crate) const ALL: [ShortcutAction; 8] = [
+    pub(crate) const ALL: [ShortcutAction; 11] = [
         Self::PlayPause,
         Self::Next,
         Self::Prev,
@@ -36,6 +42,9 @@ impl ShortcutAction {
         Self::Mute,
         Self::Shuffle,
         Self::RepeatCycle,
+        Self::LyricsSyncEarlier,
+        Self::LyricsSyncLater,
+        Self::LyricsSyncReset,
     ];
 
     /// The stable id used as this action's key in the config file. Never change these, old
@@ -50,6 +59,9 @@ impl ShortcutAction {
             Self::Mute => "mute",
             Self::Shuffle => "shuffle",
             Self::RepeatCycle => "repeat",
+            Self::LyricsSyncEarlier => "lyrics-sync-earlier",
+            Self::LyricsSyncLater => "lyrics-sync-later",
+            Self::LyricsSyncReset => "lyrics-sync-reset",
         }
     }
 
@@ -64,6 +76,9 @@ impl ShortcutAction {
             Self::Mute => "settings.kbdMute",
             Self::Shuffle => "settings.kbdShuffle",
             Self::RepeatCycle => "settings.kbdRepeat",
+            Self::LyricsSyncEarlier => "settings.kbdLyricsEarlier",
+            Self::LyricsSyncLater => "settings.kbdLyricsLater",
+            Self::LyricsSyncReset => "settings.kbdLyricsReset",
         }
     }
 
@@ -79,6 +94,9 @@ impl ShortcutAction {
             Self::Mute => "ctrl+m",
             Self::Shuffle => "s",
             Self::RepeatCycle => "r",
+            Self::LyricsSyncEarlier => "=",
+            Self::LyricsSyncLater => "-",
+            Self::LyricsSyncReset => "0",
         }
     }
 

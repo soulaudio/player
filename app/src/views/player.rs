@@ -878,7 +878,7 @@ fn transport_button(
         .focusable(enabled)
         .size(BTN_SIZE, BTN_SIZE)
         .center()
-        .radius(BTN_SIZE * 0.5)
+        .radius(radius::MD)
         .child(icon(ic, 16.0).color(p.text_secondary));
     if enabled {
         base.cursor(Cursor::Pointer)
@@ -910,7 +910,7 @@ fn play_pause_button(s: &State, p: &Palette) -> El {
         .focusable(enabled)
         .size(PLAY_SIZE, PLAY_SIZE)
         .center()
-        .radius(PLAY_SIZE * 0.5)
+        .radius(radius::LG)
         .fill(p.primary)
         .motion(motion::SNAPPY)
         .child(icon(ic, 18.0).color(p.bg));
@@ -945,7 +945,7 @@ fn shuffle_button(s: &State, p: &Palette) -> El {
         .focusable(enabled)
         .size(BTN_SIZE, BTN_SIZE)
         .center()
-        .radius(BTN_SIZE * 0.5)
+        .radius(radius::MD)
         .child(icon(&icons::SHUFFLE, 14.0).color(if s.shuffle {
             p.accent
         } else {
@@ -975,7 +975,7 @@ fn repeat_button(s: &State, p: &Palette) -> El {
         .focusable(enabled)
         .size(BTN_SIZE, BTN_SIZE)
         .center()
-        .radius(BTN_SIZE * 0.5)
+        .radius(radius::MD)
         .child(icon(ic, 14.0).color(if on { p.accent } else { p.text_secondary }));
     if enabled {
         base.cursor(Cursor::Pointer)
@@ -994,9 +994,45 @@ fn repeat_button(s: &State, p: &Palette) -> El {
     }
 }
 
-/// Shuffle/prev/play/next/repeat in one row. At 32+32+48+32+32 = 176pt of
-/// buttons plus 4 gaps, this must stay under the sidebar's ~248pt content
-/// width (`ROW_GAP` keeps the 4 gaps to 32pt, for 208pt total).
+/// The lyrics toggle: a microphone that opens the full-page synced-lyrics view
+/// (`Route::Lyrics`) for the now-playing track, highlighted (accent) while that page
+/// is open. Disabled with no track, like its transport-row siblings. Same 32pt glyph
+/// button shape as `shuffle_button` / `repeat_button`.
+fn lyrics_button(s: &State, p: &Palette) -> El {
+    let active = s.route == crate::Route::Lyrics;
+    let enabled = s.now_playing_id.is_some();
+    let base = el()
+        .key("lyrics-toggle")
+        .role("button")
+        .label(t!("lyrics.title").to_string())
+        .focusable(enabled)
+        .size(BTN_SIZE, BTN_SIZE)
+        .center()
+        // Square-ish (rounded), not circular, matching the Settings gear / heart.
+        .radius(radius::MD)
+        .child(icon(&icons::MIC, 16.0).color(if active { p.primary } else { p.text_secondary }));
+    if !enabled {
+        base.opacity(fx::DISABLED)
+    } else if active {
+        // On the lyrics page: the same accent wash the Settings gear shows on /settings.
+        base.fill(p.accent.alpha(0.2))
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut State| {
+                crate::navigate_to(st, crate::Route::Lyrics, None, None, None, None);
+            })
+    } else {
+        base.cursor(Cursor::Pointer)
+            .hover(p.fg.alpha(fx::HOVER))
+            .press(p.fg.alpha(fx::PRESS))
+            .on_press(|st: &mut State| {
+                crate::navigate_to(st, crate::Route::Lyrics, None, None, None, None);
+            })
+    }
+}
+
+/// Shuffle/prev/play/next/repeat plus the lyrics toggle in one row. At
+/// 32+32+40+32+32+32 = 200pt of buttons plus 5 gaps (`ROW_GAP` = 8pt, 40pt), that
+/// is 240pt, still under the sidebar's ~248pt content width.
 fn transport_row(s: &State, p: &Palette) -> El {
     // With no current track every control is disabled, as the old app's
     // PlaybackControls (`disabled={!hasCurrentTrack}` on all five).
@@ -1024,6 +1060,7 @@ fn transport_row(s: &State, p: &Palette) -> El {
             |st: &mut State| st.host.send(Command::Next),
         ))
         .child(repeat_button(s, p))
+        .child(lyrics_button(s, p))
 }
 
 /// The volume slider likewise fills whatever's left of the row; see

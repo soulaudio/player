@@ -37,6 +37,15 @@ pub static SHUFFLE: Icon = stroke_icon!(
 /// indicator; it pulses (opacity) while a library scan runs.
 pub static ACTIVITY: Icon = stroke_icon!("activity", r#"<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>"#);
 
+/// Lucide "mic-vocal" (the vintage/stage vocal mic): a round head on a diagonal
+/// handle, matching the microphone glyph Spotify uses for its lyrics button (not the
+/// condenser-capsule `mic`). Drives the transport-row lyrics toggle. Source:
+/// lucide.dev/icons/mic-vocal.
+pub static MIC: Icon = stroke_icon!(
+    "mic-vocal",
+    r#"<path d="m12 8-9.04 9.06a2.82 2.82 0 1 0 3.98 3.98L16 12"/><circle cx="17" cy="7" r="5"/>"#
+);
+
 /// Lucide "user": a person silhouette, for the circular artist-card avatar
 /// (the original overlays this profile glyph on the artist's artwork). Source:
 /// lucide.dev/icons/user.

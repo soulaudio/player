@@ -3896,11 +3896,19 @@ mod tests {
     /// `AUDIO` tracks at 1-minute `INDEX 01` boundaries), through the
     /// identity-minting incremental scan -- the exact path a real cue rip
     /// takes through the app. `soul_audio_library::Library::scan_many_incremental`
-    /// wires `soul_audio_import::cue_segmenter()` internally (core pin
-    /// 2df6345), so this ONE physical file must bake as 3 virtual track
+    /// wires `soul_audio_import::cue_segmenter()` internally (core main),
+    /// so this ONE physical file must bake as 3 virtual track
     /// rows, not 1 whole-file track.
     fn library_with_a_cue_image() -> Library {
-        let root = tmpdir("cue_image");
+        // Unique root per call: `tmpdir` keys only on (pid, name) and wipes the dir
+        // on entry, so two tests sharing this fixture (`a_cue_image_scans_*`,
+        // `open_containing_folder_*`) would race on one `cue_image` dir under cargo's
+        // parallel runner. A per-call sequence number isolates each.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = tmpdir(&format!(
+            "cue_image_{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let album = root.join("Album");
         std::fs::create_dir(&album).unwrap();
         // 125s of (silent) audio: holds two full 60s segments plus a short
@@ -3912,7 +3920,13 @@ mod tests {
         .unwrap();
         std::fs::write(
             album.join("Album.cue"),
-            b"FILE \"Album.wav\" WAVE\n\
+            // Disc-level TITLE / PERFORMER precede the first TRACK: these are the
+            // album name and album artist the scan must stamp on every virtual track
+            // (a single-file image over an untagged WAV has no album tag of its own,
+            // so without the cue's disc metadata the album bakes as "Unknown").
+            b"PERFORMER \"Test Artist\"\n\
+              TITLE \"Cue Split Demo\"\n\
+              FILE \"Album.wav\" WAVE\n\
               TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
               TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 01:00:00\n\
               TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 02:00:00\n",
@@ -3983,6 +3997,25 @@ mod tests {
         assert_ne!(one.id, two.id, "distinct ids per virtual track");
         assert_ne!(two.id, three.id, "distinct ids per virtual track");
         assert_ne!(one.id, three.id, "distinct ids per virtual track");
+
+        // Album metadata: every virtual track carries the cue sheet's DISC-level
+        // TITLE / PERFORMER as its album / album artist. The image is an untagged
+        // WAV with no album tag of its own, so these can only come from the cue --
+        // without the fix the album bakes as "Unknown" (mapped to `None` here).
+        // The display path (Albums grid / album-detail header / Tracks ALBUM
+        // column) reads exactly these fields, so this guards the user-visible name.
+        for v in [one, two, three] {
+            assert_eq!(
+                v.album.as_deref(),
+                Some("Cue Split Demo"),
+                "the album name is the cue's disc TITLE, not Unknown: {v:#?}"
+            );
+            assert_eq!(
+                v.album_artist.as_deref(),
+                Some("Test Artist"),
+                "the album artist is the cue's disc PERFORMER: {v:#?}"
+            );
+        }
 
         let rate = u64::from(CUE_IMAGE_RATE);
         assert_eq!(

@@ -68,4 +68,8 @@ snap album-scans-viewer-next album-scans-viewer-next dark "$scans_data_native" 1
 # A cue image scanned into virtual tracks: the default Tracks view lists the split
 # (3 tracks Alpha / Bravo / Charlie, each the cue's own INDEX-bounded region).
 snap cue-split - dark "$cue_split_native" 1100x760 --frames 4
+# The cue album's detail page: proves the disc TITLE/PERFORMER name the album
+# ("Cue Split Demo" / "Test Artist", not "Unknown") and that the sibling front.png
+# resolves as the hero cover (the scene prewarms it so the snap sees real pixels).
+snap cue-album-detail album-detail dark "$cue_split_native" 1100x760 --frames 6
 echo "Done. Open the PNGs to inspect the rendered UI."

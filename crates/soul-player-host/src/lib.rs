@@ -79,7 +79,8 @@ pub use soul_audio_playlist::{
 };
 use soul_player_backend::RelinkError;
 pub use soul_player_backend::{
-    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
+    AlbumUidRef, ArtistCredit, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason,
+    IDENTITY_VERSION,
     IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState,
     QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
     ScanStatePersister, SideKind, SideRole, SideView, SignalPath, SkipReason, SkippedGroup,

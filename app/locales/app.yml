@@ -2415,6 +2415,20 @@ settings.loudnessColumnsDesc:
   zh: '在曲目列表中显示每首曲目的 DR 和响度 (LUFS)。DR 为波峰因数，与 Dynamic Range Database 一致。'
   cs: 'DR a hlasitost (LUFS) u každé skladby v seznamu. DR je činitel výkmitu, shodný s Dynamic Range Database.'
   ja: 'トラック一覧に各トラックの DR とラウドネス (LUFS) を表示します。DR はクレストファクターで、Dynamic Range Database と一致します。'
+settings.artistGrouping:
+  en: 'Album artists only'
+  de: 'Nur Albuminterpreten'
+  es: 'Solo artistas del álbum'
+  zh: '仅专辑艺人'
+  cs: 'Jen interpreti alba'
+  ja: 'アルバムアーティストのみ'
+settings.artistGroupingDesc:
+  en: 'List only album artists under Artists, hiding one-off featured guests. Off lists every credited performer, so a feature appears under both artists.'
+  de: 'Unter Künstler nur Albuminterpreten anzeigen und einmalige Gastbeiträge ausblenden. Aus zeigt jeden mitwirkenden Interpreten, sodass ein Feature bei beiden Künstlern erscheint.'
+  es: 'Muestra solo los artistas del álbum en Artistas, ocultando las colaboraciones puntuales. Desactivado muestra a todos los intérpretes acreditados, así una colaboración aparece en ambos artistas.'
+  zh: '在"艺人"中仅列出专辑艺人，隐藏一次性的客串嘉宾。关闭时列出所有参与演出者，因此合作曲目会出现在两位艺人名下。'
+  cs: 'V sekci Umělci zobrazit jen interprety alba a skrýt jednorázové hosty. Vypnuto zobrazí všechny uvedené interprety, takže spolupráce se objeví u obou umělců.'
+  ja: '「アーティスト」にアルバムアーティストのみを表示し、単発の参加ゲストを隠します。オフにするとクレジットされた全演奏者を表示し、フィーチャリング曲は両方のアーティストに表示されます。'
 settings.on:
   en: 'On'
   de: 'Ein'

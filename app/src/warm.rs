@@ -211,12 +211,16 @@ impl Warmer {
     pub(crate) fn ensure_artists(
         &self,
         fp: u64,
+        album_artists_only: bool,
         lib: Arc<[TrackView]>,
         ah: Option<AppHandle<State>>,
     ) {
         let done = self.done.clone();
+        // `fp` is the caller's `artists_fingerprint` (library fingerprint salted by
+        // `album_artists_only`), so the two grouping modes get distinct `WarmKey`s and
+        // cache slots; the worker still needs the bool itself to pick the grouping.
         self.spawn(WarmKey::Artists(fp), ah, move || {
-            let artists = crate::build_grouped_artists(&lib);
+            let artists = crate::build_grouped_artists(&lib, album_artists_only);
             lock(&done).push_back(WarmResult::Artists { fp, artists });
         });
     }

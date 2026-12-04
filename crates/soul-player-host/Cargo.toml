@@ -36,6 +36,9 @@ soul-player-backend = { path = "../soul-player-backend" }
 # own `caches` / `source_bytes` maps. A direct path dep (matching the backend's) rather
 # than git+patch because this crate is not published to the git source yet.
 soul-audio-library = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+# The pure lyric model + parsers, re-exported as `soul_player_host::lyrics` so the app
+# names `Lyrics`/`LyricLine`/... through the host without a direct core dep.
+soul-audio-lyrics = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 # The catalog's on-disk `LoudnessRec` the store stamps a bake with: a rescan converts
 # the host's live `TrackLoudness` map into it before handing the scan to the store.
 soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }

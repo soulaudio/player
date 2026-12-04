@@ -47,6 +47,7 @@ mod covers;
 #[cfg(test)]
 mod i18n_tests;
 mod logging;
+mod lyrics;
 mod media;
 #[cfg(test)]
 mod perf;
@@ -156,6 +157,9 @@ pub(crate) enum Route {
     /// The full-page Now Playing view (large cover + the live play queue),
     /// reached by clicking the now-playing row in the player panel.
     NowPlaying,
+    /// The full-page synced-lyrics view (Spotify-style), reached by the sidebar
+    /// microphone. Shows the now-playing track's lyrics; `State::lyrics` holds them.
+    Lyrics,
     Settings,
 }
 
@@ -756,6 +760,48 @@ struct State {
     position_secs: f64,
     duration_secs: f64,
     playing: bool,
+    /// A frame-interpolated playhead (seconds): snapped to `position_secs` on every
+    /// 8 Hz `Tick`, advanced by the frame delta in between while playing. The lyrics
+    /// highlight + auto-scroll read THIS (via `views::lyrics::active_line`) so a line
+    /// lights on time instead of up to one tick (~125 ms) late.
+    playhead_interp: f64,
+    /// The single-slot lyrics cache for the now-playing track (an off-thread fetch
+    /// kicked on every track change). The lyrics surfaces read it; `None`-slot means
+    /// loading, absent, or nothing playing. See [`crate::lyrics::LyricsCache`].
+    lyrics: crate::lyrics::LyricsCache,
+    /// The lyrics auto-scroll, stepped by hand (backend ticks commit with `tx.instant()`,
+    /// which snaps rune's own scroll glide, so we animate it ourselves like the Now
+    /// Playing crossfade). `lyrics_scroll_y` is the current offset; the view stashes the
+    /// offset that centres the active line in `lyrics_target_y` (a `Cell`, written from
+    /// the pure view) and `lyrics_scroll_poll` springs the former toward it each frame.
+    /// `lyrics_scroll_primed` is cleared on a track change / leaving the surface so the
+    /// first frame snaps instead of gliding from a stale position.
+    lyrics_scroll_y: f32,
+    lyrics_target_y: std::cell::Cell<f32>,
+    lyrics_scroll_primed: bool,
+    /// The active lyric line the scroll poll last saw, so it re-renders the lyric list
+    /// ONLY when the active line changes (for the highlight + a fresh centre target),
+    /// not every frame. The scroll glide itself only repaints (cheap `scroll_to_y`), so
+    /// forcing a full rebuild per frame is what made the animation stutter.
+    lyrics_active: Option<usize>,
+    /// Whether the lyrics auto-scroll (follow the active line). A manual wheel/scroll
+    /// PAUSES it (so it stops yanking back to the active line while you read ahead);
+    /// clicking a lyric line resumes it (and a track change). See `lyrics_scroll_poll`.
+    lyrics_autoscroll: bool,
+    /// The lyric line the pointer is currently over (tracked via each line's
+    /// `on_hover_change`), so the view can brighten it by opacity. `None` when not
+    /// hovering any line.
+    lyrics_hovered: Option<usize>,
+    /// A user sync nudge (milliseconds) added to the playhead when picking the active
+    /// lyric line, so a `.lrc` timed to a different master than this file can be pulled
+    /// into alignment live (`+` leads / earlier, `-` lags / later, `0` resets, on the
+    /// lyrics page). Positive = lyrics appear sooner. See `views::lyrics::active_line`.
+    lyrics_nudge_ms: i32,
+    /// Whether the sync popover's offset value is being typed, and the edit buffer
+    /// (mirrors `eq_edit`/`eq_edit_buf`): double-clicking the value opens it, Enter or
+    /// blur commits the parsed seconds via `commit_lyrics_sync`.
+    lyrics_sync_editing: bool,
+    lyrics_sync_buf: rune::TextEdit,
     /// Whether the window is maximized (or full screen), so the title bar can
     /// show the RESTORE glyph in place of maximize, the same swap Windows
     /// makes on its native caption button.
@@ -1417,6 +1463,17 @@ impl State {
             position_secs: 0.0,
             duration_secs: 0.0,
             playing: false,
+            playhead_interp: 0.0,
+            lyrics: crate::lyrics::LyricsCache::default(),
+            lyrics_scroll_y: 0.0,
+            lyrics_target_y: std::cell::Cell::new(0.0),
+            lyrics_scroll_primed: false,
+            lyrics_active: None,
+            lyrics_autoscroll: true,
+            lyrics_hovered: None,
+            lyrics_nudge_ms: 0,
+            lyrics_sync_editing: false,
+            lyrics_sync_buf: rune::TextEdit::new(""),
             maximized: false,
             play_state: PlayState::Stopped,
             volume: 1.0,
@@ -2413,6 +2470,9 @@ impl State {
                 let track_changed = self.now_playing_id != t.now_playing_id;
                 self.now_playing_id = t.now_playing_id;
                 self.position_secs = t.position_secs;
+                // Snap the interpolated playhead to the authoritative tick; the frame
+                // poll advances it from here between ticks (see `playhead_interp`).
+                self.playhead_interp = t.position_secs;
                 if track_changed && self.dragging_slider.as_deref() != Some("seek") {
                     self.scrub_secs = None;
                 }
@@ -4398,6 +4458,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // the page to the top" bug). A constant structure keeps every scroll viewport's
     // identity, and thus its offset, stable whether or not an overlay is open.
     let mut overlays = views::settings::settings_overlays(s, &p, cx);
+    overlays.extend(views::lyrics::sync_overlay(s, &p));
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
@@ -4514,6 +4575,7 @@ fn content_pane(
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
         Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
         Route::NowPlaying => views::now_playing::page(s, p, cx, scale).grow(1.0),
+        Route::Lyrics => views::lyrics::page(s, p, cx).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
@@ -5269,6 +5331,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.kbd_capturing = None;
         } else {
             if matches!(ev.key, Key::Escape) {
+                // arch-allow: Escape cancels keybind capture, not an action
                 s.kbd_capturing = None;
             } else if let Some(chord) = shortcuts::event_to_chord(ev) {
                 match s
@@ -5295,6 +5358,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // An open dropdown is light-dismiss (no modal): Escape closes it. Its backdrop
     // handles the outside-press + scroll dismissals.
     if s.open_dropdown.is_some() && matches!(ev.key, Key::Escape) {
+        // arch-allow: modal light-dismiss
         close_dropdown(s);
         return true;
     }
@@ -5312,12 +5376,13 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The track context menu is light-dismiss too: Escape closes it (its backdrop handles
     // the outside-press + scroll dismissals).
     if s.track_menu.is_some() && matches!(ev.key, Key::Escape) {
+        // arch-allow: modal light-dismiss
         views::track_menu::close_track_menu(s);
         return true;
     }
     // Focus the Tracks filter with "/" (a focused field then consumes keys itself); not a
     // rebindable transport action, and route-specific, so it stays a dedicated branch.
-    if let Key::Text(t) = &ev.key
+    if let Key::Text(t) = &ev.key // arch-allow: route-specific search focus, not a rebindable action
         && t == "/"
         && matches!(s.route, Route::Library)
     {
@@ -5333,9 +5398,9 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
     // 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`. Not rebindable.
     match &ev.key {
-        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
-        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
-        Key::Command('0') => set_zoom(s, 1.0),
+        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)), // arch-allow: non-rebindable content zoom chord
+        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)), // arch-allow: non-rebindable content zoom chord
+        Key::Command('0') => set_zoom(s, 1.0), // arch-allow: non-rebindable content zoom chord
         _ => return false,
     }
     true
@@ -5360,6 +5425,62 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
             };
             s.host.send(Command::SetRepeat(next));
         }
+        // The lyrics sync nudge acts only on the lyrics page (where the Sync control
+        // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound
+        // globally but a no-op elsewhere, so the key is free on every other page.
+        A::LyricsSyncEarlier => {
+            if s.route == Route::Lyrics {
+                set_lyrics_sync(s, s.lyrics_nudge_ms + LYRICS_SYNC_STEP_MS);
+            }
+        }
+        A::LyricsSyncLater => {
+            if s.route == Route::Lyrics {
+                set_lyrics_sync(s, s.lyrics_nudge_ms - LYRICS_SYNC_STEP_MS);
+            }
+        }
+        A::LyricsSyncReset => {
+            if s.route == Route::Lyrics {
+                set_lyrics_sync(s, 0);
+            }
+        }
+    }
+}
+
+/// One nudge step for the lyrics sync offset (ms), and the clamp bound.
+pub(crate) const LYRICS_SYNC_STEP_MS: i32 = 100;
+const LYRICS_SYNC_MAX_MS: i32 = 30_000;
+
+/// Clamp and set the lyrics sync nudge (ms); the shared path for the rebindable keybinds
+/// (`dispatch_shortcut`) and the Sync popover's -, + and reset buttons.
+pub(crate) fn set_lyrics_sync(s: &mut State, nudge_ms: i32) {
+    s.lyrics_nudge_ms = nudge_ms.clamp(-LYRICS_SYNC_MAX_MS, LYRICS_SYNC_MAX_MS);
+}
+
+/// Open the sync popover's value for typing (double-click): seed the buffer with the
+/// current offset in seconds and select-all, so typing replaces it. Mirrors
+/// `eq_edit_start`.
+pub(crate) fn lyrics_sync_edit_start(s: &mut State) {
+    commit_lyrics_sync(s);
+    let secs = s.lyrics_nudge_ms as f32 / 1000.0;
+    s.lyrics_sync_buf = rune::TextEdit::new(format!("{secs:.1}"));
+    s.lyrics_sync_buf.focused = true;
+    s.lyrics_sync_buf.anchor = 0; // caret at end, anchor at start => select-all
+    s.lyrics_sync_editing = true;
+}
+
+/// Commit the typed sync offset: parse the buffer as seconds (a trailing `s` is fine)
+/// and apply it clamped, then close the editor. A non-finite or unparsable value leaves
+/// the offset unchanged. Mirrors `commit_eq_edit`.
+pub(crate) fn commit_lyrics_sync(s: &mut State) {
+    if !s.lyrics_sync_editing {
+        return;
+    }
+    s.lyrics_sync_editing = false;
+    let txt = s.lyrics_sync_buf.text.trim().trim_end_matches('s').trim();
+    if let Ok(secs) = txt.parse::<f32>()
+        && secs.is_finite()
+    {
+        set_lyrics_sync(s, (secs * 1000.0).round() as i32);
     }
 }
 
@@ -6001,6 +6122,16 @@ fn main() -> anyhow::Result<()> {
             // while the track is unchanged.
             if s.now_playing_id == prev_track {
                 tx.instant();
+            } else {
+                // Track changed: refresh the single-slot lyrics cache (kicks an
+                // off-thread fetch + parse for the new track) and reset the centred
+                // line so the new lyrics auto-centre from the top.
+                s.lyrics_scroll_primed = false;
+                s.lyrics_active = None;
+                s.lyrics_autoscroll = true;
+                s.lyrics_hovered = None;
+                s.lyrics
+                    .sync_now_playing(s.now_playing_id, &s.host, s.app_handle.as_ref());
             }
         });
     });

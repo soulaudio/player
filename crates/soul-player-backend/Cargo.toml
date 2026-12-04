@@ -32,6 +32,9 @@ soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", bra
 # so the backend never constructs a raw reader or bakes directly. Path dep: not
 # yet on the core crate's git main.
 soul-audio-library = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+# The pure lyric model + parsers. Named here so the `Library::lyrics_for` delegate can
+# return `soul_audio_lyrics::Lyrics` (the actual read/parse lives in soul-audio-library).
+soul-audio-lyrics = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
 soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
 # Portable no_std playlist model (durable locators + snapshots, editable
 # playlists, cover selection), shared with the DAP firmware; `types.rs`

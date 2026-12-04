@@ -544,17 +544,18 @@ fn arted_tracks_in_different_albums_swap_the_hero_cover() {
     assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
 }
 
-/// An ARTED track on an EPHEMERAL source (`source_uid == 0`, no durable `album_ref`) can't form an
-/// `AlbumCover` key, so it falls back to a per-track `TrackCover(id)`. Two such tracks differ, so
-/// the hero swaps (the rare drop-in-folder case, where per-album dedup isn't available).
+/// Two ARTED tracks of ONE album on an EPHEMERAL source (`source_uid == 0`, no durable `album_ref`)
+/// route to distinct per-track `TrackCover(id)`s, yet they show the SAME album cover, so the hero
+/// still HOLDS: `np_covers_match`'s same-`album_key` fallback catches them even though their
+/// requests differ. (Regression guard for a scan/drop-in library re-fading on every same-album skip.)
 #[test]
-fn arted_tracks_without_album_identity_swap_the_hero_cover() {
+fn arted_tracks_without_album_identity_still_hold_the_hero_cover() {
     use crate::state_ops::tick_np_crossfade;
     let arted = |id: u32| TrackView {
         id,
         album: Some(std::sync::Arc::from("Live at Bush Hall")),
-        album_key: 10,
-        has_art: true, // real art, but album_ref is None (ephemeral) -> per-track TrackCover
+        album_key: 10, // SAME album, but album_ref is None (ephemeral) -> per-track TrackCover
+        has_art: true,
         ..Default::default()
     };
     let mut s = State::new(PlayerHandle::offline());
@@ -563,13 +564,19 @@ fn arted_tracks_without_album_identity_swap_the_hero_cover() {
     tick_np_crossfade(&mut s, 1.0);
     assert_eq!(s.np_cover_shown, Some(1));
     s.now_playing_id = Some(2);
-    tick_np_crossfade(&mut s, 0.01);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.01),
+        "same-album tracks share one cover even without album_ref; the hero holds (no animation)"
+    );
     assert_eq!(
         s.np_cover_shown,
-        Some(2),
-        "per-track covers (no album identity) swap the hero"
+        Some(1),
+        "the shared album cover is held (no re-decode blink)"
     );
-    assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
+    assert_eq!(
+        s.np_cover_prev, None,
+        "no crossfade for one shared album cover"
+    );
 }
 
 /// Two ART-LESS tracks of the SAME album show the SAME generated gradient, so the hero is correctly

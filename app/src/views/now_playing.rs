@@ -310,13 +310,14 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
         .child(info)
 }
 
-/// The device-px-per-point scale to request for the hero cover of `id`. A track with CONFIRMED
-/// embedded art gets the full container resolution (sharp); a generated cover, or one not yet
-/// classified, gets the fast Thumb tier (`HERO_GEN_PX`) so the slow full-size generated render is
-/// never triggered. The store's blur-up fills the gap with the already-cached smaller tier, and an
-/// unknown track that turns out to have art upgrades to the sharp tier once its presence is learned.
+/// The device-px-per-point scale to request for the hero cover of `id`. A REAL cover (an
+/// embedded/album request) gets the full container resolution so the hero is sharp; a generated
+/// gradient gets only the fast Thumb tier (`HERO_GEN_PX`), since a full-size per-pixel gradient
+/// render is slow and pointless (it upscales cleanly). Keyed off `cover_request`, NOT
+/// `art_present_cached`: covers now route through `AlbumCover`, for which `land` never records an
+/// art-presence entry, so the old presence check left every arted hero stuck on the 256px thumb.
 fn hero_decode_scale(s: &State, id: Option<u32>, side: f32, scale: f32) -> f32 {
-    let real_art = id.and_then(|i| s.media.art_present_cached(i)) == Some(true);
+    let real_art = id.is_some_and(|i| !matches!(cover_request(s, i), MediaRequest::Generated(_)));
     let target = if real_art {
         (side * scale).min(HERO_ART_MAX_PX)
     } else {
@@ -408,4 +409,55 @@ fn queue_panel(s: &State, p: &Palette, scale: f32, pt: f32, pb: f32, width: Opti
         col = col.w(w);
     }
     col.child(crate::views::queue::queue_section(s, p, scale, Some(0.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soul_player_host::{AlbumUidRef, PlayerHandle, TrackView};
+
+    #[test]
+    fn arted_hero_requests_full_res_art_less_requests_the_thumb() {
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = vec![
+            TrackView {
+                id: 1,
+                album: Some(std::sync::Arc::from("A")),
+                album_key: 1,
+                album_ref: Some(AlbumUidRef {
+                    source_uid: 7,
+                    album_uid: 1,
+                }),
+                has_art: true, // -> AlbumCover (real art)
+                ..Default::default()
+            },
+            TrackView {
+                id: 2,
+                album: Some(std::sync::Arc::from("B")),
+                album_key: 2,
+                has_art: false, // -> Generated (art-less)
+                ..Default::default()
+            },
+        ];
+        let (side, scale) = (400.0_f32, 2.0_f32);
+        let arted = hero_decode_scale(&s, Some(1), side, scale);
+        let art_less = hero_decode_scale(&s, Some(2), side, scale);
+        // The fix: an arted hero asks for the FULL container resolution (AlbumCover records no
+        // art-presence, so the old presence check wrongly pinned it to the 256px thumb).
+        assert!(
+            (arted * side - (side * scale).min(HERO_ART_MAX_PX)).abs() < 1.0,
+            "arted hero requests full res, got {}px",
+            arted * side
+        );
+        // Art-less: only the fast Thumb tier (no pointless full-size gradient render).
+        assert!(
+            (art_less * side - HERO_GEN_PX).abs() < 1.0,
+            "art-less hero requests the thumb, got {}px",
+            art_less * side
+        );
+        assert!(
+            arted > art_less,
+            "arted requests a higher resolution than art-less"
+        );
+    }
 }

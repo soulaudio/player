@@ -765,19 +765,39 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
     animating
 }
 
-/// Whether tracks `a` and `b` resolve to the SAME cover request (so a change between them needs no
-/// crossfade and the hero just holds its decoded cache hit). Compares [`cover_request`] directly:
-/// same-album arted tracks now share one `AlbumCover` key and art-less same-album tracks share one
-/// `Generated` seed, so both HOLD (skipping within an album never re-decodes the one shared
-/// picture); different albums (or distinct per-track `TrackCover`s on an ephemeral source) differ
-/// and cross-dissolve. Robust for remote too: a remote album's tracks share its `AlbumCover`, so the
-/// hero holds rather than risking the wrong per-track art. `None`/`None` (nothing playing either
-/// side) also matches.
+/// Whether tracks `a` and `b` show the SAME cover (so a change between them needs no crossfade and
+/// the hero just holds its decoded cache hit). Holds when they resolve to the same [`cover_request`]
+/// (same-album arted tracks share one `AlbumCover` key, art-less same-album tracks share one
+/// `Generated` seed), AND as a fallback when both are in the same album with a real cover even
+/// though they route to distinct per-track `TrackCover`s: that happens on an EPHEMERAL source (no
+/// durable `album_ref`), where every track of one album still shows that album's shared cover, so
+/// skipping between them must not re-fade. Different albums differ on both tests and cross-dissolve.
+/// Robust for remote too (a remote album's tracks share its `AlbumCover`). `None`/`None` matches.
 fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
+    use crate::media::MediaRequest;
     use crate::views::player::cover_request;
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a == b || cover_request(s, a) == cover_request(s, b),
+        (Some(a), Some(b)) => {
+            if a == b {
+                return true;
+            }
+            let (ra, rb) = (cover_request(s, a), cover_request(s, b));
+            if ra == rb {
+                return true;
+            }
+            // Same album, both real art, but per-track requests (ephemeral source): one shared album
+            // cover, so hold. A `Generated` request means genuinely art-less, which the seed compare
+            // above already settled, so exclude it here.
+            match (s.track(a), s.track(b)) {
+                (Some(ta), Some(tb)) => {
+                    ta.album_key == tb.album_key
+                        && !matches!(ra, MediaRequest::Generated(_))
+                        && !matches!(rb, MediaRequest::Generated(_))
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }

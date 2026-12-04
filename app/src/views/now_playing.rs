@@ -8,7 +8,7 @@
 //! the existing `player::cover` / `queue::queue_section` building blocks, so the
 //! page stays in sync with the rest of the app for free.
 
-use rune::{Color, Cx, El, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, col, el, row, text};
 
 use crate::State;
 use crate::media::{CoverPalette, MediaRequest};
@@ -107,6 +107,46 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let hero = cover_hero(s, p, scale, side);
     let queue = queue_panel(s, p, scale, top_offset, queue_pb, queue_w);
     let content = page_content(mobile, hero, queue, top_offset);
+    let backdrop = ambient_backdrop(s, p, pane_w, pane_h, scale);
+    // When the current track has lyrics, the page SCROLLS: the cover + queue fill the
+    // first screen, and the lyrics reveal in a band below it (scroll down; the sidebar
+    // microphone opens the same lyrics full-page). With no lyrics loaded the page is
+    // the fixed cover + queue exactly as before (no scroll, no behaviour change).
+    let body = if let Some(lyrics) = crate::views::lyrics::section(s, p, cx) {
+        let screen_h = pane_h.unwrap_or(COVER_FALLBACK + COVER_TEXT_H + 2.0 * PAGE_PAD);
+        let first = col()
+            .key("np-first-screen")
+            .w_full()
+            .min_h(0.0)
+            .h(screen_h)
+            .child(content);
+        let band = col()
+            .key("np-lyrics-band")
+            .w_full()
+            .h(screen_h)
+            .min_h(0.0)
+            .px(PAGE_PAD)
+            .pt(PAGE_PAD)
+            .gap(space::LG)
+            .child(
+                text(t!("lyrics.title").to_string())
+                    .font(type_::SECTION)
+                    .color(p.text_secondary),
+            )
+            .child(lyrics.grow(1.0));
+        col()
+            .key("np-scroll")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(first)
+            .child(band)
+    } else {
+        content
+    };
     // Ambient grainy gradient behind the content (clipped to the page, anchored to
     // the theme bg for contrast). The content key stays on the inner node so
     // `detail_is_mobile` keeps measuring the pane.
@@ -115,8 +155,8 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(ambient_backdrop(s, p, pane_w, pane_h, scale))
-        .child(content)
+        .child(backdrop)
+        .child(body)
 }
 
 /// Smoothstep ease-in-out for the crossfade progress `t` (0..1): slow at both ends, so the cover

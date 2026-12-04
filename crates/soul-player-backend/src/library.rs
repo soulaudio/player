@@ -17,8 +17,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use soul_audio_catalog::{
-    AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, SideRole,
-    StrRef, TrackId, TrackRef,
+    AlbumId, ArtistCreditRec, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind,
+    SideRole, StrRef, TrackId, TrackRef,
 };
 use soul_audio_core::SeekableDecoder;
 use soul_audio_desktop::{OwnedDecoder, open_track, open_track_range};
@@ -26,7 +26,9 @@ use soul_audio_import::{ScanCache, ScanProgress, SkippedGroup};
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
 
-use crate::types::{AlbumUidRef, TrackLocator, TrackLoudness, TrackSegment, TrackView};
+use crate::types::{
+    AlbumUidRef, ArtistCredit, TrackLocator, TrackLoudness, TrackSegment, TrackView,
+};
 
 /// A decoder the player can play: either a whole-file [`OwnedDecoder`], or a
 /// [`soul_audio_core::SubRange`] presenting one range of a shared image file as its
@@ -1159,6 +1161,11 @@ impl Library {
                     }),
                     _ => None,
                 };
+                // Multi-value credit/genre lists (empty when single, so the UI
+                // falls back to the single artist/album_artist/genre fields).
+                let track_artists =
+                    credit_list(cat, cat.track_artist_count(id), |i| cat.track_artist(id, i));
+                let track_genres = genre_list(cat, id);
                 out.push(TrackView {
                     id,
                     title: resolve(cat, t.title),
@@ -1185,6 +1192,10 @@ impl Library {
                     uid,
                     album_ref,
                     segment: track_segment_of(cat, id),
+                    artists: track_artists,
+                    album_artists: meta.album_artists.clone(),
+                    genres: track_genres,
+                    compilation: meta.compilation,
                 });
             }
             out
@@ -1376,6 +1387,10 @@ struct AlbumMeta {
     release_date: u32,
     disc_count: u16,
     album_artist: Option<Arc<str>>,
+    /// Product-level artist credit (empty when a single album-artist).
+    album_artists: Vec<ArtistCredit>,
+    /// Various-Artists / compilation release (flag or "Various Artists" album-artist).
+    compilation: bool,
 }
 
 /// Resolve `album`'s shared fields, interning the album artist through the same
@@ -1400,7 +1415,48 @@ fn album_meta(
         release_date: a.release_date.0,
         disc_count: a.disc_count.max(1),
         album_artist,
+        album_artists: credit_list(cat, cat.album_artist_count(album), |i| {
+            cat.album_artist(album, i)
+        }),
+        compilation: cat.album_is_compilation(album),
     }
+}
+
+/// Project an artist-credit list (track- or album-level) for the UI, EMPTY when
+/// there is a single credit (the caller's single `artist`/`album_artist` is the
+/// primary and suffices, so a single-artist library costs nothing extra).
+fn credit_list(
+    cat: &MultiCatalog,
+    count: u32,
+    get: impl Fn(u32) -> Result<ArtistCreditRec, CatalogError>,
+) -> Vec<ArtistCredit> {
+    if count <= 1 {
+        return Vec::new();
+    }
+    (0..count)
+        .filter_map(|i| get(i).ok())
+        .map(|c| ArtistCredit {
+            name: resolve(cat, c.credited_name)
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from("")),
+            join_phrase: resolve(cat, c.join_phrase)
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from("")),
+            role: c.role as u8,
+        })
+        .collect()
+}
+
+/// The track's full genre list for the UI, EMPTY when single-genre.
+fn genre_list(cat: &MultiCatalog, id: u32) -> Vec<Arc<str>> {
+    let count = cat.track_genre_count(id);
+    if count <= 1 {
+        return Vec::new();
+    }
+    (0..count)
+        .filter_map(|i| cat.track_genre(id, i).ok())
+        .filter_map(|g| genre_name(cat, g).map(Arc::from))
+        .collect()
 }
 
 /// An uppercased codec/container label for the Tracks table's FORMAT badge,

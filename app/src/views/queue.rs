@@ -225,11 +225,37 @@ fn row_key(row: &Row) -> Cow<'static, str> {
     }
 }
 
-/// A theme token for the row `memo` version: the palette is fully determined by light/dark, which
-/// a user theme preference can flip without the window's environment (`system_dark`) changing, so
-/// it must join the version or a reused row would keep stale colours.
-pub(crate) fn theme_token(p: &Palette) -> (u32, u32, u32) {
-    (p.bg.r.to_bits(), p.fg.r.to_bits(), p.accent.r.to_bits())
+/// A theme token for the row/card `memo` version: the palette is fully determined by the active
+/// theme, which a user preference (or a live custom-theme edit) can change WITHOUT the window's
+/// environment (`system_dark`) changing, so it must join the version or a reused row would keep
+/// stale colours. Hashes ALL 13 palette colours across ALL channels: rows/cards render many tokens
+/// (`text_secondary`, `muted`, `format_*`, ...), and an earlier version folded only the red channel
+/// of `bg`/`fg`/`accent`, so editing any other token (or only the green/blue of those three) in the
+/// theme editor left every memoized row/card painting the old colour until an unrelated bump.
+pub(crate) fn theme_token(p: &Palette) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in [
+        p.bg,
+        p.fg,
+        p.card,
+        p.primary,
+        p.accent,
+        p.muted,
+        p.border,
+        p.text_secondary,
+        p.online,
+        p.warning,
+        p.danger,
+        p.format_lossless,
+        p.format_dsd,
+    ] {
+        c.r.to_bits().hash(&mut h);
+        c.g.to_bits().hash(&mut h);
+        c.b.to_bits().hash(&mut h);
+        c.a.to_bits().hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Build one model row into its `El`. The two heavy rows (context/manual, each a cover + two
@@ -246,7 +272,7 @@ fn build_row(
     p: &Palette,
     scale: f32,
     media_gen: u64,
-    theme: (u32, u32, u32),
+    theme: u64,
     memoize: bool,
 ) -> El {
     match row {

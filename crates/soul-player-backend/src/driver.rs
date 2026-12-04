@@ -16,7 +16,7 @@ use crate::types::{
 
 /// The desktop player: unbounded (`VecDeque`) Up-Next/history, `SliceContext`
 /// over `u32` track ids, `PRELOAD = 2`. Generic over the sink `K` and decoder
-/// `D` (production: `CpalSink`/`OwnedDecoder`; tests: `NullSink`/`ConstDecoder`).
+/// `D` (production: `CpalSink`/`PlaybackDecoder`; tests: `NullSink`/`ConstDecoder`).
 pub type ServicePlayer<K, D> =
     Player<K, D, SliceContext<u32, Vec<u32>>, VecDeque<u32>, VecDeque<(u32, usize)>, 2>;
 

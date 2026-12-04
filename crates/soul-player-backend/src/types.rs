@@ -559,6 +559,23 @@ pub struct TrackView {
     /// `Library::views_by`.
     #[serde(default)]
     pub album_ref: Option<AlbumUidRef>,
+    /// The track's sample range within a shared image file, for a cue-sheet virtual
+    /// track (a single-file rip cut by a cue sheet). `None` for an ordinary track
+    /// that plays its whole file. Filled by `Library::views_by` from the catalog's
+    /// `Catalog::segment`.
+    #[serde(default)]
+    pub segment: Option<TrackSegment>,
+}
+
+/// The sample range a cue-sheet virtual track plays within its shared image file.
+/// Mirrors `soul_audio_catalog::Segment`, trimmed to what playback needs: an
+/// absolute start sample and an optional frame count (`None` = to end of file).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackSegment {
+    /// First sample (per channel) of the track within the image file.
+    pub start_sample: u64,
+    /// Length of the range in frames. `None` = to end of file.
+    pub frames: Option<u64>,
 }
 
 impl TrackView {

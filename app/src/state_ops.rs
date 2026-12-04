@@ -646,6 +646,11 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // delta, see `AppSpec::poll`. Recover the real time this frame covered for the
     // manual, time-based animations (clamped so an idle gap can't teleport them).
     let frame_dt = views::reveal::frame_delta(now, &mut s.reveal_clock);
+    // Advance the interpolated playhead while playing so the lyrics highlight + scroll
+    // track smoothly between the 8 Hz ticks (each `Tick` snaps it back to the truth).
+    if s.playing {
+        s.playhead_interp += f64::from(frame_dt);
+    }
     // Keep the title bar's maximize/restore glyph honest. Piggybacks on frames
     // that were going to happen anyway and never ASKS for one: maximizing,
     // restoring or going full screen always resizes the window, which draws a
@@ -703,7 +708,80 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if np_animating {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
-    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating || np_animating
+    // Auto-scroll the lyrics to keep the active line centred while a lyrics surface is open.
+    let lyrics_scrolling = lyrics_scroll_poll(s, tx, frame_dt);
+    spectrum_poll_inner(s, now, tx)
+        || scanning
+        || nav_animating
+        || chips_animating
+        || np_animating
+        || lyrics_scrolling
+}
+
+/// Per-frame fraction the lyrics scroll closes toward its target (an exponential
+/// approach, no overshoot): the rate in the `1 - e^(-rate*dt)` step. ~9 settles the
+/// glide in roughly a third of a second.
+const LYRIC_SCROLL_RATE: f32 = 9.0;
+
+/// Auto-scroll the lyrics to keep the active line centred (Spotify-style), stepped by
+/// hand so it GLIDES smoothly. Backend ticks commit with `tx.instant()`, which snaps
+/// rune's own scroll glide, so (like the Now Playing crossfade above) we spring the
+/// offset ourselves: the pure view stashes the offset that centres the active line in
+/// `lyrics_target_y`, and this eases `lyrics_scroll_y` toward it and applies it with an
+/// INSTANT `scroll_to_y` each frame. Acts only on a lyrics surface with SYNCED lyrics;
+/// the first frame after a track change / entry snaps (primed), later frames glide.
+/// Returns whether it asked for a redraw.
+pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> bool {
+    let scope = match s.route {
+        Route::Lyrics => crate::views::lyrics::PAGE_SCROLL_KEY,
+        Route::NowPlaying => crate::views::lyrics::NP_SCROLL_KEY,
+        _ => {
+            s.lyrics_scroll_primed = false;
+            return false;
+        }
+    };
+    // The active line, computed here too so a CHANGE forces a view rebuild (for the new
+    // highlight + a fresh centre target). Between changes the lyric list is NOT rebuilt,
+    // only the scroll offset repaints, which is what keeps the glide cheap.
+    let active = match s.lyrics.current() {
+        Some(l) if l.is_synced() => crate::views::lyrics::active_line(s, l),
+        _ => {
+            s.lyrics_scroll_primed = false;
+            return false;
+        }
+    };
+    let active_changed = active != s.lyrics_active;
+    s.lyrics_active = active;
+    // Paused by a manual scroll: keep the highlight current (re-render on a line change)
+    // but DO NOT follow -- leave the viewport where the user put it until they click a
+    // line to resume (a track change also resumes, reset in the Tick handler).
+    if !s.lyrics_autoscroll {
+        if s.playing {
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+        return active_changed;
+    }
+    let target = s.lyrics_target_y.get();
+    let was_primed = s.lyrics_scroll_primed;
+    if was_primed {
+        let a = 1.0 - (-LYRIC_SCROLL_RATE * frame_dt).exp();
+        s.lyrics_scroll_y += (target - s.lyrics_scroll_y) * a;
+    } else {
+        s.lyrics_scroll_y = target;
+        s.lyrics_scroll_primed = true;
+    }
+    let moving = (target - s.lyrics_scroll_y).abs() > 0.5;
+    // Repaint the viewport only while the scroll is actually moving (or the first snap);
+    // a settled scroll needs no per-frame `scroll_to_y`, so idle playback does not churn.
+    if moving || !was_primed {
+        tx.scroll_to_y(scope, s.lyrics_scroll_y);
+    }
+    if s.playing || moving {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    // Re-render the lyric list ONLY on an active-line change (or the first frame); the
+    // scroll glide between changes just repaints the moved viewport, no rebuild.
+    active_changed || !was_primed
 }
 
 /// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
@@ -782,6 +860,16 @@ pub(crate) fn spectrum_poll_inner(s: &mut State, _now: f64, tx: &mut Tx) -> bool
             tx.wake_after(std::time::Duration::from_millis(50));
         } else {
             commit_profile_rename(s);
+            return true;
+        }
+    }
+    // Same blur-commit for the sync popover's typed offset: once its field loses focus
+    // (click away, close the popover, Escape) commit the parsed seconds and close it.
+    if s.lyrics_sync_editing {
+        if s.lyrics_sync_buf.focused {
+            tx.wake_after(std::time::Duration::from_millis(50));
+        } else {
+            crate::commit_lyrics_sync(s);
             return true;
         }
     }

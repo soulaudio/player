@@ -5331,7 +5331,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.kbd_capturing = None;
         } else {
             if matches!(ev.key, Key::Escape) {
-                // arch-allow: cancels keybind capture, not an action
+                // arch-allow: Escape cancels keybind capture, not an action
                 s.kbd_capturing = None;
             } else if let Some(chord) = shortcuts::event_to_chord(ev) {
                 match s

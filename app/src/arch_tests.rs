@@ -344,12 +344,19 @@ fn keyboard_actions_route_through_the_shortcut_table() {
     .expect("read main.rs");
     let body = fn_body(&main, "fn handle_key(");
     let mut offenders = Vec::new();
-    for (n, line) in body.lines().enumerate() {
-        if line.contains("arch-allow:") {
-            continue; // sanctioned non-action key handling, reason on the line
-        }
+    // A `Key::` match is exempt when `// arch-allow: <reason>` sits on its own line OR on the
+    // line directly above/below it: rustfmt relocates a comment written after an opening `{`
+    // onto the first line INSIDE the block, so a block-explaining marker legitimately lands
+    // one line off the match it annotates.
+    let lines: Vec<&str> = body.lines().collect();
+    for (n, line) in lines.iter().enumerate() {
         let code = line.split("//").next().unwrap_or(line);
-        if code.contains("Key::") {
+        if !code.contains("Key::") {
+            continue;
+        }
+        let adjacent_marked = (n > 0 && lines[n - 1].contains("arch-allow:"))
+            || lines.get(n + 1).is_some_and(|l| l.contains("arch-allow:"));
+        if !line.contains("arch-allow:") && !adjacent_marked {
             offenders.push(format!("  handle_key +{}: {}", n, line.trim()));
         }
     }

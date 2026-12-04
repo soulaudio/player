@@ -39,6 +39,14 @@ const VP_W_FALLBACK: f32 = 1000.0;
 const FONT_FACTOR: f32 = 0.037;
 const FONT_MIN: f32 = 30.0;
 const FONT_MAX: f32 = 52.0;
+
+/// A `type_` token resized to `size` (keeping its weight and family), for the responsive
+/// lyric type. A free fn, not an inline `TextStyle { size, ..type_::DISPLAY }` at the call
+/// site: rustfmt wraps the struct-update across lines, which hides the `type_::` anchor from
+/// the design-token arch test's per-line scan; a fn call keeps it on the `.font(` line.
+fn resized(base: TextStyle, size: f32) -> TextStyle {
+    TextStyle { size, ..base }
+}
 /// The text block is a centred column this fraction of the viewport wide, capped, so
 /// lines wrap at a comfortable measure. The cap is generous so a big screen gets a
 /// wide column (not a narrow ribbon), while a huge ultrawide still stays readable.
@@ -52,8 +60,6 @@ const PAST_ALPHA: f32 = 0.3;
 const FUTURE_ALPHA: f32 = 0.55;
 const HOVER_ALPHA: f32 = 0.85;
 const PLAIN_ALPHA: f32 = 0.6;
-/// Status-message type (loading / no lyrics / nothing playing).
-const STATUS_FONT: TextStyle = TextStyle::new(22.0, 600.0);
 
 /// The key of lyric line `i`. Shared by both surfaces (only one is ever mounted at a
 /// time, so the keys never collide) so `tx.scroll_center_in(scope, line_key(i))`
@@ -346,7 +352,7 @@ fn status(p: &Palette, msg: &str) -> El {
         .child(
             row().w_full().justify_center().child(
                 text(msg.to_string())
-                    .font(STATUS_FONT)
+                    .font(type_::HEADING)
                     .color(p.text_secondary.alpha(0.6)),
             ),
         )
@@ -363,7 +369,6 @@ fn lyrics_scroll(s: &State, lyrics: &Lyrics, p: &Palette, scope: &str, cx: &Cx<S
     let vp_w = vp.map_or(VP_W_FALLBACK, |d| d[0]);
     let vp_h = vp.map_or(VP_H_FALLBACK, |d| d[1]);
     let font_px = (vp_w * FONT_FACTOR).clamp(FONT_MIN, FONT_MAX);
-    let font = TextStyle::new(font_px, 700.0).lh(font_px * 1.3);
     // A FIXED-width lyric column (so long lines WRAP at this measure instead of running
     // off the right edge), capped and floored, then centred in the viewport by the
     // justify-centre row below. `max(space::XL)` keeps side breathing room when narrow.
@@ -403,7 +408,7 @@ fn lyrics_scroll(s: &State, lyrics: &Lyrics, p: &Palette, scope: &str, cx: &Cx<S
             active,
             hovered,
             lyrics.offset_ms,
-            font,
+            font_px,
             gap,
         ));
     }
@@ -457,7 +462,7 @@ fn line_el(
     active: Option<usize>,
     hovered: Option<usize>,
     offset_ms: i32,
-    font: TextStyle,
+    font_px: f32,
     gap: f32,
 ) -> El {
     // A blank line (a stanza break in the `.lrc`) keeps a gap so the song's rhythm reads.
@@ -479,7 +484,7 @@ fn line_el(
     // `.w_full()` ON THE TEXT (not just the cell) is what bounds it so `.wrap()` wraps
     // at the column measure instead of overflowing right (see `queue::empty`).
     let body = text(display.to_string())
-        .font(font)
+        .font(resized(type_::DISPLAY, font_px).lh(font_px * 1.3))
         .color(p.fg.alpha(alpha))
         .w_full()
         .wrap();

@@ -505,3 +505,76 @@ fn remote_track_composes_with_a_playlist_locator_and_greys_when_disabled() {
         "re-enabling the remote restores resolution"
     );
 }
+
+/// Regression (soul-player-ng#533): a connected remote album's cover must FETCH from the server.
+/// Builds the `MediaStore` exactly as the app's `store_wrapper::rebind_library` does and requests
+/// the remote album's `AlbumCover`. The bug: the store is built over the local+remote AGGREGATE
+/// core library, so core's `retrieve` resolves `album_id_for(remote) = Some` and takes the LOCAL
+/// `track_cover` branch (a `remote:{url}#i` sentinel path that fs-fails) instead of the remote
+/// `fetch_cover` branch, leaving the cover blank. `arted.flac` carries an embedded PICTURE, so the
+/// server's `/v0/thumb/.../cover` has a real cover to serve.
+#[test]
+fn remote_album_cover_fetches_from_the_server() {
+    use std::time::{Duration, Instant};
+
+    use soul_player_host::media::{
+        DisplaySize, HostRemote, MediaConfig, MediaRequest, MediaStore, RemoteMediaSource,
+    };
+
+    let server = start_server(&["arted.flac"]);
+    let handle = PlayerHandle::offline();
+    let tokens = oauth_login(&server.url, "e2e", "pw");
+    handle
+        .add_remote_source_with_tokens(&server.url, tokens)
+        .expect("add + sync the remote source over the wire");
+
+    let views = handle.views();
+    assert!(
+        !views.is_empty(),
+        "the remote track synced into the library"
+    );
+    let album = views[0]
+        .album_ref
+        .expect("a synced remote track carries a durable album_ref");
+
+    // Build the media store the SAME way the app head does (store_wrapper::rebind_library).
+    let core_lib = handle
+        .core_library_local()
+        .expect("a connected handle exposes a local core library");
+    let remote: Arc<dyn RemoteMediaSource> = Arc::new(HostRemote::new(handle));
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let custom_dir = tempfile::tempdir().expect("custom dir");
+    let store = MediaStore::new(
+        core_lib,
+        remote,
+        MediaConfig {
+            cache_dir: cache_dir.path().to_path_buf(),
+            custom_dir: custom_dir.path().to_path_buf(),
+            mem_budget: 64 * 1024 * 1024,
+            workers: 2,
+        },
+    );
+
+    let req = MediaRequest::AlbumCover {
+        source_uid: album.source_uid,
+        album_uid: album.album_uid,
+    };
+    let want = DisplaySize {
+        px: 256.0,
+        scale: 1.0,
+    };
+
+    // The fetch is async (HTTP); request, then pump until the full tier lands or a timeout.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut frame = store.get(req.clone(), want);
+    while frame.full.is_none() && Instant::now() < deadline {
+        for _ in &store.pump() {}
+        std::thread::sleep(Duration::from_millis(10));
+        frame = store.get(req.clone(), want);
+    }
+    assert!(
+        frame.full.is_some(),
+        "a connected remote album cover must FETCH from the server and decode, not resolve to a \
+         blank local sentinel path"
+    );
+}

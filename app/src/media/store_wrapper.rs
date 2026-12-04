@@ -560,7 +560,12 @@ impl MediaCache {
         // rebuild, which re-reads the fresh library data and re-requests covers from the new
         // store. Cheap: a rebind is rare, and a cover landing already bumps this same counter.
         self.generation.set(self.generation.get().wrapping_add(1));
-        let Some(lib) = host.core_library() else {
+        // The LOCAL-only library, NOT the local+remote aggregate: with the aggregate, a remote
+        // album resolves `album_id_for = Some` and core's cover `retrieve` takes the local
+        // (sentinel-path) branch for it instead of fetching from the server, so remote covers come
+        // up blank. Over a local-only library a remote album resolves to `None` -> the server fetch
+        // (via `HostRemote` below), while local covers still resolve locally. See soul-player-ng#533.
+        let Some(lib) = host.core_library_local() else {
             self.store = None;
             return;
         };

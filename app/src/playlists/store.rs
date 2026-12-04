@@ -583,7 +583,10 @@ impl PlaylistStore {
                     name: loaded.playlist.name.clone(),
                     count: loaded.playlist.entries.len(),
                     cover: manifest_cover(&loaded.playlist.entries),
-                    custom_cover: self.custom_cover_path(*id),
+                    // Stat-free (hot path: the grid page rebuilds summaries every frame, and
+                    // `playlist_cover_ids` re-lists to fingerprint). The renderer falls back when
+                    // the file is missing; see `custom_cover_record_path`.
+                    custom_cover: self.custom_cover_record_path(*id),
                 })
             })
             .collect()
@@ -639,14 +642,28 @@ impl PlaylistStore {
         self.mutate(id, |p| p.custom_cover = None);
     }
 
-    /// The absolute path to playlist `id`'s current cover file, if
-    /// `custom_cover` is set AND that file still exists on disk (a
-    /// set-but-missing file, e.g. deleted out-of-band, resolves to `None`).
-    pub fn custom_cover_path(&self, id: PlaylistId) -> Option<PathBuf> {
+    /// The absolute path to playlist `id`'s custom cover straight from the persisted record,
+    /// WITHOUT an existence stat. The stat-free counterpart to
+    /// [`custom_cover_path`](Self::custom_cover_path), for the per-frame [`list`](Self::list) hot
+    /// path: the grid page rebuilds its summaries every frame, so an `is_file` syscall per playlist
+    /// per frame is a needless (and on a network drive, janky) FS cost. A set-but-missing file
+    /// resolves to the path here; the cover renderer (`cover_from_path`) falls back to the
+    /// placeholder when it can't be read, so the only visible effect of a cover deleted OUT OF BAND
+    /// (not via the app, which clears the record) is the grid showing the placeholder instead of the
+    /// track-art mosaic until it is re-set.
+    fn custom_cover_record_path(&self, id: PlaylistId) -> Option<PathBuf> {
         let loaded = self.playlists.get(&id)?;
         let name = loaded.playlist.custom_cover.as_ref()?;
-        let path = playlist_store_path().join(&loaded.folder).join(name);
-        path.is_file().then_some(path)
+        Some(playlist_store_path().join(&loaded.folder).join(name))
+    }
+
+    /// The absolute path to playlist `id`'s current cover file, if `custom_cover` is set AND that
+    /// file still exists on disk (a set-but-missing file, e.g. deleted out-of-band, resolves to
+    /// `None`). Stats the filesystem, so it is NOT for a per-frame-per-playlist loop (see
+    /// [`custom_cover_record_path`](Self::custom_cover_record_path)); the single-playlist detail
+    /// pages, which show the custom cover directly, use it.
+    pub fn custom_cover_path(&self, id: PlaylistId) -> Option<PathBuf> {
+        self.custom_cover_record_path(id).filter(|p| p.is_file())
     }
 }
 

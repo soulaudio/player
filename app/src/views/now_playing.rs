@@ -1,24 +1,28 @@
-//! Now Playing page: the current track's large cover art on the left and the
-//! live play queue (now playing + up next) on the right. Opened by clicking the
-//! now-playing row in the player panel; `navigate_to` back returns the previous
-//! page.
+//! Now Playing page: the current track's large cover art with its title, artist,
+//! and album (each navigational), plus a "More from this artist" discography strip
+//! and the album's "Scans" gallery. Opened by clicking the now-playing row in the
+//! player panel; `navigate_to` back returns the previous page.
 //!
-//! This is the full-page expansion of the sidebar `NowPlayingPanel`, mirroring
-//! the old soul-player's now-playing destination. The cover and the queue are
-//! the existing `player::cover` / `queue::queue_section` building blocks, so the
-//! page stays in sync with the rest of the app for free.
+//! This is the full-page expansion of the sidebar `NowPlayingPanel`. The cover is
+//! the shared `player::cover_hero_progressive` building block and the album strip
+//! reuses `media_card` + the `artist_discography` selector, so the page stays in
+//! sync with the rest of the app for free.
 
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cursor, Cx, El, ScrollSpec, col, el, row, text};
 
 use crate::State;
 use crate::media::MediaRequest;
 use crate::theme::Palette;
 use crate::ui::{radius, space, type_};
+use crate::views::albums::Album;
+use crate::views::detail_page::entity_of_album;
+use crate::views::grid;
+use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::{cover_hero_progressive, cover_no_fade, cover_request};
 use crate::views::track_row::detail_is_mobile;
 
-/// The hero cover scales with the content pane so it stays big without crowding
-/// the queue: `COVER_FRACTION` of the pane width, clamped to `[COVER_MIN,
+/// The hero cover scales with the content pane so it stays big without filling
+/// the whole width: `COVER_FRACTION` of the pane width, clamped to `[COVER_MIN,
 /// COVER_MAX]`. A stacked (mobile) pane uses the fixed `COVER_MOBILE`, and
 /// `COVER_FALLBACK` covers the first frame before the pane is measured. Component
 /// dimensions, not spacing tokens, so they live here (see rune-layout rule 4).
@@ -27,12 +31,6 @@ const COVER_MIN: f32 = 300.0;
 const COVER_MAX: f32 = 720.0;
 const COVER_FALLBACK: f32 = 560.0;
 const COVER_MOBILE: f32 = 360.0;
-
-/// The queue column's width bounds (pt): it fills what's left beside the cover
-/// after equal side margins, but is capped at `QUEUE_MAX` so rows don't stretch
-/// too wide (titles truncate instead), and floored at `QUEUE_MIN`.
-const QUEUE_MIN: f32 = 300.0;
-const QUEUE_MAX: f32 = 460.0;
 
 /// Estimated height (pt) of the title / artist / album block under the cover,
 /// plus its gap to the cover. Used to (a) bound the cover so the whole pair fits
@@ -57,58 +55,77 @@ const HERO_ART_MAX_PX: f32 = 1440.0;
 /// ~4x sooner. The store's blur-up still fills in from the already-cached 128 thumb immediately.
 const HERO_GEN_PX: f32 = 256.0;
 
-/// Padding around the cover side of the page so the art breathes (this is a
-/// focused destination, not a dense list). The queue side deliberately runs to
-/// the pane's right edge so its scrollbar sits flush there.
+/// Padding around the page content so the art and sections breathe (this is a
+/// focused destination, not a dense list).
 const PAGE_PAD: f32 = 48.0;
 
-/// The Now Playing content page. Wide panes lay the cover and queue side by
-/// side; a narrow (mobile) pane stacks the cover over the queue.
+/// The Now Playing content page: the big hero cover with navigational
+/// title/artist/album, then a "More from this artist" discography strip and the
+/// album's "Scans" gallery (each shown only when there's something to show). The
+/// whole page scrolls as one column; the scans gallery is virtualized, so it is
+/// always the LAST child of the scroll viewport.
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
-    // Key is "now-playing-page", NOT "now-playing": the player panel's
-    // now-playing row (sidebar) already owns "now-playing", and sharing it would
-    // make `detail_is_mobile` read that narrow row's width and always fold.
+    // The outer viewport is keyed "now-playing-page", NOT "now-playing": the player
+    // panel's now-playing row (sidebar) already owns "now-playing", and sharing it
+    // would make `detail_is_mobile` read that narrow row's width and always fold.
+    // Its measured size is the viewport (not the scrolling content), so the hero's
+    // `cover_side` reads the true pane height.
     let mobile = detail_is_mobile(cx, "now-playing-page");
     let dims = cx.layout_size("now-playing-page");
     let pane_w = dims.map(|[w, _]| w);
     let pane_h = dims.map(|[_, h]| h);
     let side = cover_side(mobile, pane_w, pane_h);
-    // Centre the cover vertically, and make the queue a bounded box aligned to it:
-    // `top_offset` drops both the cover and the queue's top to the centred line,
-    // and `queue_pb` lifts the queue's bottom up to the cover IMAGE's bottom (the
-    // title/artist sit below the cover on the left, outside the box). The rows
-    // scroll inside that box. Mobile stacks, so the queue just fills below.
-    let (top_offset, queue_pb) = if mobile {
-        (space::SM, 0.0)
-    } else if let Some(h) = pane_h {
-        let off = ((h - (side + COVER_TEXT_H)) / 2.0).max(PAGE_PAD);
-        (off, (h - off - side).max(PAGE_PAD))
-    } else {
-        (PAGE_PAD, PAGE_PAD)
-    };
-    // Queue width: fill what's left after the cover and EQUAL side margins, but
-    // capped so the track rows don't stretch too wide (long titles truncate
-    // instead). `None` on mobile, where the stacked queue fills the width.
-    let queue_w = if mobile {
-        None
-    } else {
-        pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(QUEUE_MIN, QUEUE_MAX))
-    };
+
     // The hero cover crossfades on a track change, driven by the poll-stepped
     // `np_cover_fade` (0 just switched -> 1 settled). `cover_hero` reads the
     // `np_cover_shown` / `np_cover_prev` / `np_cover_fade` state directly.
-    let hero = cover_hero(s, p, scale, side);
-    let queue = queue_panel(s, p, scale, top_offset, queue_pb, queue_w);
-    let content = page_content(mobile, hero, queue, top_offset);
-    // Plain theme background behind the content; the content key stays on the inner
-    // node so `detail_is_mobile` keeps measuring the pane.
+    let mut content = col()
+        .key("np-content")
+        .min_w(0.0)
+        .padding(PAGE_PAD)
+        .gap(space::SECTION)
+        .child(
+            row()
+                .key("np-hero-row")
+                .justify_center()
+                .child(cover_hero(s, p, scale, side)),
+        );
+    if let Some(more) = more_from_artist(s, p, pane_w, scale) {
+        content = content.child(more);
+    }
+    // The album's "Scans" gallery, when it has any. `scans::section` is a virtualized
+    // growth stack, so it must be the scroll viewport's LAST child; its heading sits
+    // above it as a plain sibling. `Pending`/`Ready(None)` render nothing.
+    if let Some(album) = s
+        .now_playing_id
+        .and_then(|i| s.track(i))
+        .and_then(|t| t.album_ref)
+        && let crate::ScanReady::Ready(Some(model)) = s.scan_model_ready(&album)
+    {
+        content = content
+            .child(
+                text(t!("nowPlaying.scans").to_string())
+                    .font(type_::HEADING)
+                    .color(p.fg),
+            )
+            .child(crate::views::scans::section(s, p, scale, &model));
+    }
+
+    // Plain theme background behind the content; the outer node keeps the measured
+    // key so `detail_is_mobile` and `cover_side` read the viewport, not the content.
     col()
-        .key("np-root")
+        .key("now-playing-page")
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
         .fill(p.bg)
-        .child(content)
+        .child(
+            content
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0),
+        )
 }
 
 /// Smoothstep ease-in-out for the crossfade progress `t` (0..1): slow at both ends, so the cover
@@ -116,43 +133,6 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-/// The cover + queue content, laid out for the given width. Keyed
-/// "now-playing-page" (the node `detail_is_mobile` measures). `top_offset`
-/// vertically centres the cover (its own top padding) to match the queue's first
-/// row, so the two columns read as one centred pair.
-fn page_content(mobile: bool, hero: El, queue: El, top_offset: f32) -> El {
-    if mobile {
-        // Stacked: the cover centred over the queue, generous padding around.
-        col()
-            .key("now-playing-page")
-            .grow(1.0)
-            .min_h(0.0)
-            .padding(PAGE_PAD)
-            .gap(space::SECTION)
-            .child(row().key("np-hero-row").justify_center().child(hero))
-            .child(queue.grow(1.0))
-    } else {
-        // Side by side, centred as one group so the left and right margins match:
-        // the cover column and the (capped-width) queue box sit vertically centred
-        // next to each other, `justify_center` splits the leftover width into equal
-        // side margins.
-        row()
-            .key("now-playing-page")
-            .grow(1.0)
-            .min_h(0.0)
-            .justify_center()
-            .child(
-                row()
-                    .key("np-group")
-                    .min_h(0.0)
-                    .min_w(0.0)
-                    .gap(space::SECTION)
-                    .child(col().key("np-hero-wrap").pt(top_offset).child(hero))
-                    .child(queue),
-            )
-    }
 }
 
 /// The hero cover's side (pt): a fraction of the pane WIDTH, but also bounded by
@@ -177,29 +157,63 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
     // while the song text still updates track to track. Across albums they switch together, since
     // the crossfade advances `np_cover_shown` to the current track.
     let track = s.now_playing_id.and_then(|i| s.track(i));
+    // Navigation targets built from the live track: the title and the album name open
+    // the album page, the artist opens the artist page. Cloned per clickable label.
+    let album_nav = track.and_then(|t| {
+        t.album.as_deref().map(|n| crate::AlbumRef {
+            key: t.album_key,
+            name: n.to_string(),
+            album: t.album_ref,
+        })
+    });
+    let artist_nav = track.and_then(|t| t.artist.as_deref().map(str::to_string));
 
     let title = track
         .and_then(|t| t.title.clone())
         .unwrap_or_else(|| t!("player.nothingPlaying").to_string());
-    let mut info = col()
-        .key("np-info")
-        .gap(space::XXS)
-        .child(text(title).font(type_::DISPLAY).color(p.fg).truncate());
+    let mut title_el = text(title).font(type_::DISPLAY).color(p.fg).truncate();
+    if let Some(a) = album_nav.clone() {
+        title_el = title_el
+            .cursor(Cursor::Pointer)
+            .on_press(move |st: &mut State| {
+                crate::navigate_to(st, crate::Route::Album, Some(a.clone()), None, None, None);
+            });
+    }
+    let mut info = col().key("np-info").gap(space::XXS).child(title_el);
     if let Some(artist) = track.and_then(|t| t.artist.as_deref()) {
-        info = info.child(
-            text(artist)
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate(),
-        );
+        let mut artist_el = text(artist.to_string())
+            .font(type_::ITEM)
+            .color(p.text_secondary)
+            .truncate();
+        if let Some(name) = artist_nav {
+            artist_el = artist_el
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut State| {
+                    crate::navigate_to(
+                        st,
+                        crate::Route::Artist,
+                        None,
+                        Some(name.clone()),
+                        None,
+                        None,
+                    );
+                });
+        }
+        info = info.child(artist_el);
     }
     if let Some(album) = track.and_then(|t| t.album.as_deref()) {
-        info = info.child(
-            text(album)
-                .font(type_::CAPTION)
-                .color(p.text_secondary)
-                .truncate(),
-        );
+        let mut album_el = text(album.to_string())
+            .font(type_::CAPTION)
+            .color(p.text_secondary)
+            .truncate();
+        if let Some(a) = album_nav {
+            album_el = album_el
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut State| {
+                    crate::navigate_to(st, crate::Route::Album, Some(a.clone()), None, None, None);
+                });
+        }
+        info = info.child(album_el);
     }
 
     col()
@@ -290,25 +304,81 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     r#box
 }
 
-/// The live play queue: the shared `queue_section` in top-anchored page mode
-/// (soonest-first, top-down), the same queue the sidebar rail shows on other
-/// routes (the rail hides itself here, so only this instance renders). No header
-/// of its own: the section already labels its bands ("Next in queue" / "Up Next").
-///
-/// The `np-queue` wrapper makes the queue a bounded box aligned to the cover: `pt`
-/// drops its top to the cover's top, `pb` lifts its bottom to the cover's bottom,
-/// and `width` (`Some` on a wide pane) caps it so rows don't stretch too wide
-/// (titles truncate). The rows scroll inside that box (`Some(0.0)` = top-anchored,
-/// no extra inset on top of `pt`).
-fn queue_panel(s: &State, p: &Palette, scale: f32, pt: f32, pb: f32, width: Option<f32>) -> El {
-    // min_w(0) is essential: without it a long untruncated row title latches the
-    // column's min-content wide and shoves the rest of the app (even the sidebar)
-    // off, rather than truncating.
-    let mut col = col().key("np-queue").pt(pt).pb(pb).min_h(0.0).min_w(0.0);
-    if let Some(w) = width {
-        col = col.w(w);
+/// "More from {artist}": a wrapping grid of the current artist's OTHER albums (the
+/// playing album excluded), each opening its album page. `None` when the track has
+/// no artist or the artist has only this one album. Reuses the shared `media_card`
+/// and the memoized `artist_discography` selector so it costs no per-frame grouping.
+fn more_from_artist(s: &State, p: &Palette, pane_w: Option<f32>, scale: f32) -> Option<El> {
+    let track = s.now_playing_id.and_then(|i| s.track(i))?;
+    let artist_name = track
+        .album_artist
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .or(track.artist.as_deref())?
+        .to_string();
+    let cur_key = track.album_key;
+    let artists = s.grouped_artists();
+    let artist = artists.iter().find(|a| a.name == artist_name)?;
+    let discography = s.artist_discography(&artist.name, artist.ids(), s.album_year);
+    let others: Vec<&Album> = discography
+        .iter()
+        .filter(|alb| alb.key != cur_key)
+        .collect();
+    if others.is_empty() {
+        return None;
     }
-    col.child(crate::views::queue::queue_section(s, p, scale, Some(0.0)))
+    // Card width from the content pane (viewport width minus the page padding), the
+    // same responsive grid the albums / discography grids use.
+    let avail = pane_w.unwrap_or(820.0) - 2.0 * PAGE_PAD;
+    let card_w = grid::columns(avail, grid::MIN_CARD, space::GUTTER).1;
+    let mut grid_el = row()
+        .key("np-more-grid")
+        .role("grid")
+        .flex_wrap()
+        .gaps(space::MD, space::GUTTER);
+    for (slot, alb) in others.iter().enumerate() {
+        let open = alb.open_ref();
+        grid_el = grid_el.child(media_card(
+            s,
+            p,
+            CardSpec {
+                key: format!("np-more-{slot}"),
+                label: alb.name.clone(),
+                title: alb.name.clone(),
+                subtitle: None,
+                cover_id: alb.cover_id,
+                album: alb.album_ref,
+                cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
+                circular: false,
+                play_ids: alb.ids.clone(),
+                remote_source: alb.remote_source.clone(),
+            },
+            card_w,
+            scale,
+            move |st: &mut State| {
+                crate::navigate_to(
+                    st,
+                    crate::Route::Album,
+                    Some(open.clone()),
+                    None,
+                    None,
+                    None,
+                );
+            },
+        ));
+    }
+    Some(
+        col()
+            .key("np-more")
+            .min_w(0.0)
+            .gap(space::SM)
+            .child(
+                text(t!("nowPlaying.moreFromArtist", artist => artist_name).to_string())
+                    .font(type_::HEADING)
+                    .color(p.fg),
+            )
+            .child(grid_el),
+    )
 }
 
 #[cfg(test)]

@@ -754,6 +754,22 @@ player.nothingPlaying:
   zh: '未播放'
   cs: 'Nic se nepřehrává'
   ja: '再生していません'
+# Now Playing page: the "More from {artist}" discography strip and the "Scans"
+# gallery heading, both below the hero cover.
+nowPlaying.moreFromArtist:
+  en: 'More from %{artist}'
+  de: 'Mehr von %{artist}'
+  es: 'Más de %{artist}'
+  zh: '%{artist} 的更多作品'
+  cs: 'Více od %{artist}'
+  ja: '%{artist} の他の作品'
+nowPlaying.scans:
+  en: 'Scans'
+  de: 'Scans'
+  es: 'Escaneos'
+  zh: '扫描件'
+  cs: 'Skeny'
+  ja: 'スキャン'
 player.mute:
   en: 'Mute'
   de: 'Stumm'

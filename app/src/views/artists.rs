@@ -45,6 +45,14 @@ pub(crate) struct Artist {
     album_count: usize,
 }
 
+impl Artist {
+    /// The member track ids. Exposed so callers outside this module (the Now Playing
+    /// "more from artist" grid) can pass them to [`crate::State::artist_discography`].
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
 /// Group the flat library by artist, preserving first-seen (library) order so
 /// the grid follows the baked sort. Tracks with no artist fall under "Unknown".
 pub(crate) fn group_artists(library: &[TrackView]) -> Vec<Artist> {

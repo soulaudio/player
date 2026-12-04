@@ -31,6 +31,11 @@ const ICON_TILE: f32 = 120.0;
 pub(crate) enum HeroArt {
     /// A cover drawn from a member track id; `circular` clips it to a circle.
     Cover { id: u32, circular: bool },
+    /// A circular ARTIST avatar: the cover track's real art if any, else a gradient seeded by the
+    /// ARTIST name (`seed`), rendered through the same `ArtistAvatar` request the grid card uses so
+    /// an art-less artist shows ONE look on both. Not pressable (no full-screen viewer for an
+    /// avatar), but still carries the Edit-Artwork overlay.
+    Avatar { cover_id: u32, seed: Option<u64> },
     /// A cover drawn from an image file on disk (a custom artist/album/playlist
     /// cover), rendered via the same path-keyed cache the Playlists list page
     /// uses. `circular` clips it to a circle (a custom artist avatar) so an
@@ -78,6 +83,31 @@ fn hero_artwork(
                         crate::open_cover_viewer(s, HeroArt::Cover { id, circular });
                     })
                     .child(cover(s, Some(id), DETAIL_COVER, corner, p, scale)),
+                p,
+                corner,
+                artwork,
+            )
+        }
+        HeroArt::Avatar { cover_id, seed } => {
+            // Circular; rendered through the shared `ArtistAvatar` path so it matches the grid card
+            // (real art else artist-seeded gradient). No `on_press`/viewer (an avatar gradient has
+            // nothing to show full-screen), but it keeps the Edit-Artwork hover overlay.
+            let corner = DETAIL_COVER * 0.5;
+            with_artwork_overlay(
+                el().key(format!("{prefix}-cover"))
+                    .size(DETAIL_COVER, DETAIL_COVER)
+                    .radius(corner)
+                    .clip_rounded(corner)
+                    .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
+                    .child(crate::views::player::artist_avatar(
+                        s,
+                        cover_id,
+                        seed,
+                        DETAIL_COVER,
+                        corner,
+                        p,
+                        scale,
+                    )),
                 p,
                 corner,
                 artwork,

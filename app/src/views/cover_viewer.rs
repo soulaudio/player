@@ -42,8 +42,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
         HeroArt::Image { path, .. } => {
             cover_from_path_no_fade(s, path, size, radius::LG, p, decode_scale)
         }
-        // `open_cover_viewer` never stores these, but keep the match total.
-        HeroArt::Generated { .. } | HeroArt::Icon(_) => return None,
+        // `open_cover_viewer` never stores these (an avatar / gradient / icon has nothing to show
+        // full-screen), but keep the match total.
+        HeroArt::Avatar { .. } | HeroArt::Generated { .. } | HeroArt::Icon(_) => return None,
     };
     let panel = el()
         .key("cover-viewer-image")

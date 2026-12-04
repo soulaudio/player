@@ -340,9 +340,12 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             path,
             circular: true,
         },
-        None => HeroArt::Cover {
-            id: artist.cover_id,
-            circular: true,
+        // The same `ArtistAvatar` request the grid card uses (seeded by the ARTIST name), so an
+        // art-less artist shows ONE gradient on both its card and its hero. Previously the hero
+        // routed through `cover_request` and fell back to the album-name gradient, differing.
+        None => HeroArt::Avatar {
+            cover_id: artist.cover_id,
+            seed: soul_player_host::media::artist_seed(&artist.name),
         },
     };
     let hero = detail_hero(

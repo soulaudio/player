@@ -268,16 +268,26 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the
-    // `ArtistAvatar` request resolves the cover track's real art if it carries any, else the
-    // generated cover seeded by the ARTIST (not the album, so an art-less artist keeps one look
-    // everywhere), all inside the store's off-thread decode. The view gets the best tier
-    // instantly and fills in later.
+    artist_avatar(s, cover_id, artist_seed(artist), size, corner, p, scale)
+}
+
+/// The shared [`MediaRequest::ArtistAvatar`] render (the grid card AND the artist detail hero): one
+/// request, resolved off the UI thread (F1, no synchronous `has_art` probe) -- the cover track's
+/// real art if it carries any, else the generated cover seeded by `seed` (the ARTIST, not the
+/// album, so an art-less artist keeps ONE look across its card and its hero; the detail hero used
+/// to route through `cover_request` and fall back to the album-name gradient, so it differed from
+/// the card). The view gets the best tier instantly and fills in later.
+pub fn artist_avatar(
+    s: &State,
+    cover_id: u32,
+    seed: Option<u64>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
     let frame = s.media.image(
-        MediaRequest::ArtistAvatar {
-            cover_id,
-            seed: artist_seed(artist),
-        },
+        MediaRequest::ArtistAvatar { cover_id, seed },
         DisplaySize { px: size, scale },
     );
     image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)

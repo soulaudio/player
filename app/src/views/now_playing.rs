@@ -51,9 +51,11 @@ const HERO_ART_MAX_PX: f32 = 1440.0;
 /// Device px for a GENERATED (or not-yet-classified) hero cover: the Thumb tier (<=512), which
 /// renders fast AND is disk-cached. A generated gradient is smooth (no detail), so it reads
 /// identically upscaled to hero size; this deliberately NEVER asks core for a full-resolution
-/// generated render, whose per-pixel `libm` maths costs seconds at 1800px. The store's blur-up
-/// still fills in from the already-cached 128 thumb the instant the page opens.
-const HERO_GEN_PX: f32 = 512.0;
+/// generated render, whose per-pixel `libm` maths costs ~500 ns/px (a 512px render is ~116 ms, a
+/// 1440px one ~700 ms, benchmarked). 256px renders in ~32 ms and, being a smooth gradient, upscales
+/// to the hero indistinguishably from 512 (only the grain softens), so the generated hero resolves
+/// ~4x sooner. The store's blur-up still fills in from the already-cached 128 thumb immediately.
+const HERO_GEN_PX: f32 = 256.0;
 
 /// Padding around the cover side of the page so the art breathes (this is a
 /// focused destination, not a dense list). The queue side deliberately runs to

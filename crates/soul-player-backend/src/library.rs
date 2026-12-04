@@ -3828,4 +3828,132 @@ mod tests {
         let remap = IdRemap::new(Arc::new(old), Arc::new(new));
         assert_eq!(remap.get(0), None, "a ghosted track does not remap");
     }
+
+    /// A single-file cue image's sample rate for the fixture below: low
+    /// enough that the real (non-faked) zero-fill WAV payload stays a few
+    /// MB even though the cue's `INDEX 01` gaps are a full real-world
+    /// minute apart.
+    const CUE_IMAGE_RATE: u32 = 8_000;
+
+    /// Build a non-ephemeral `Library` over one temp root holding a
+    /// single-file cue image (`Album.wav` + a sidecar `Album.cue` naming 3
+    /// `AUDIO` tracks at 1-minute `INDEX 01` boundaries), through the
+    /// identity-minting incremental scan -- the exact path a real cue rip
+    /// takes through the app. `soul_audio_library::Library::scan_many_incremental`
+    /// wires `soul_audio_import::cue_segmenter()` internally (core pin
+    /// 2df6345), so this ONE physical file must bake as 3 virtual track
+    /// rows, not 1 whole-file track.
+    fn library_with_a_cue_image() -> Library {
+        let root = tmpdir("cue_image");
+        let album = root.join("Album");
+        std::fs::create_dir(&album).unwrap();
+        // 125s of (silent) audio: holds two full 60s segments plus a short
+        // unbounded tail for track 3.
+        std::fs::write(
+            album.join("Album.wav"),
+            wav(CUE_IMAGE_RATE, CUE_IMAGE_RATE * 125),
+        )
+        .unwrap();
+        std::fs::write(
+            album.join("Album.cue"),
+            b"FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 01:00:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 02:00:00\n",
+        )
+        .unwrap();
+        let target = AtomicUsize::new(1);
+        Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .expect("incremental scan of a cue image")
+        .library
+    }
+
+    /// The true app-level end-to-end proof (PR2 task 3): a REAL cue image,
+    /// scanned through the app's own `Library::scan_many_incremental` facade
+    /// (not a mock catalog), bakes into 3 segmented `TrackView` rows that
+    /// group under one album rather than collapsing by their shared file
+    /// path. This closes the loop the core PR could not prove on its own:
+    /// core's decode crate can't also scan.
+    #[test]
+    fn a_cue_image_scans_into_segmented_track_views() {
+        let lib = library_with_a_cue_image();
+        let views = lib.views_by(BrowseAxis::Album);
+        assert_eq!(
+            views.len(),
+            3,
+            "one cue image must bake into exactly 3 virtual track rows, not 1 whole-file track: {views:#?}"
+        );
+        // The catalog's own album identity (what `album_side_views` and the
+        // host's album listing read from) also sees ONE album, not 3 -- the
+        // shared image path doesn't fragment it either.
+        assert_eq!(
+            lib.album_entries().len(),
+            1,
+            "the 3 virtual tracks still belong to a single catalog album"
+        );
+
+        let one = views
+            .iter()
+            .find(|v| v.title.as_deref() == Some("One"))
+            .expect("track 1 titled from the cue sheet");
+        let two = views
+            .iter()
+            .find(|v| v.title.as_deref() == Some("Two"))
+            .expect("track 2 titled from the cue sheet");
+        let three = views
+            .iter()
+            .find(|v| v.title.as_deref() == Some("Three"))
+            .expect("track 3 titled from the cue sheet");
+
+        // Step 2: grouped under ONE album, keyed exactly how the UI's own
+        // `group_albums` groups rows (`TrackView::album_key`) -- the shared
+        // source file must not collapse the 3 virtual tracks into fewer rows.
+        assert_eq!(
+            one.album_key, two.album_key,
+            "all 3 virtual tracks share one album"
+        );
+        assert_eq!(
+            two.album_key, three.album_key,
+            "all 3 virtual tracks share one album"
+        );
+        // Each is its own distinct row, not the same track row repeated.
+        assert_ne!(one.id, two.id, "distinct ids per virtual track");
+        assert_ne!(two.id, three.id, "distinct ids per virtual track");
+        assert_ne!(one.id, three.id, "distinct ids per virtual track");
+
+        let rate = u64::from(CUE_IMAGE_RATE);
+        assert_eq!(
+            one.segment,
+            Some(TrackSegment {
+                start_sample: 0,
+                frames: Some(rate * 60),
+            }),
+            "track 1 runs INDEX 00:00:00 -> 01:00:00, a full real-world minute"
+        );
+        assert_eq!(
+            two.segment,
+            Some(TrackSegment {
+                start_sample: rate * 60,
+                frames: Some(rate * 60),
+            }),
+            "track 2 runs INDEX 01:00:00 -> 02:00:00"
+        );
+        assert_eq!(
+            three.segment.map(|s| s.frames),
+            Some(None),
+            "the last track in the image runs to EOF, not a fixed length"
+        );
+        assert_eq!(
+            three.segment.map(|s| s.start_sample),
+            Some(rate * 120),
+            "track 3 starts at INDEX 02:00:00"
+        );
+    }
 }

@@ -21,8 +21,30 @@ use soul_player_host::{AlbumUidRef, PlayerHandle};
 use crate::State;
 use crate::scans::ScanItem;
 
-/// Decoded-texture memory budget (bytes). 160 MB, matching the old `MediaCache::MEM_BUDGET`.
+/// Decoded-texture memory budget (bytes) for the main catalog-cover LRU (`tex`). 160 MB, matching
+/// the old `MediaCache::MEM_BUDGET`.
 pub(crate) const MEM_BUDGET: usize = 160 * 1024 * 1024;
+
+/// Memory budget (bytes) for the arbitrary-file texture LRU (`path_tex`): playlist custom covers,
+/// file-path detail heroes, the crop preview. Far smaller than `tex`'s budget because only a handful
+/// of these are ever live at once; the old code reused the full 160 MB `tex` budget here, letting
+/// `path_tex` balloon to a second 160 MB. A single oversize entry (e.g. a large crop preview) still
+/// survives alone via the LRU's keep-at-least-one guard.
+pub(crate) const PATH_TEX_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Memory budget (bytes) for the ThumbHash placeholder LRU (`placeholders`). These are tiny
+/// (~ThumbHash-sized) GPU textures, but the map was UNBOUNDED and only ever cleared by a library
+/// rebind, so browsing a huge library pinned one placeholder texture per visited cover forever. A
+/// modest cap (thousands of placeholders) keeps the low-res stand-in warm for recently seen covers
+/// while bounding growth; an evicted placeholder whose full tier is gone just re-decodes on request.
+const PLACEHOLDER_BUDGET: usize = 16 * 1024 * 1024;
+
+/// Memory budget (bytes) for the generated-cover FLOOR LRU (`gen_floor`). Each entry is a single
+/// [`GEN_FLOOR_PX`]-square texture (~4 KB). The map was UNBOUNDED and NEVER cleared (not even on
+/// rebind, since it is seed-keyed and library-independent), so over a long session it accumulated one
+/// texture per distinct art-less name. A cap bounds it; an evicted floor is sub-millisecond to
+/// re-render on demand.
+const GEN_FLOOR_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Side (device px) of the synchronous generated-cover FLOOR render (see
 /// [`MediaCache::generated_floor`]). Tiny: it only ever draws upscaled-and-soft beneath the full
@@ -69,6 +91,23 @@ pub(crate) fn cache_bucket(want: DisplaySize) -> u32 {
     size_bucket(target_px(tier_for(want), want))
 }
 
+/// Cap a `Generated` cover request at the top Thumb bucket (512 device px). A generated cover is a
+/// smooth gradient that upscales cleanly, but is per-pixel `libm` to render, so a large art-less
+/// hero or a full-screen art-less viewer would otherwise ask for a Full tier (up to 8192px) and pay
+/// a ~half-second render for no visible gain. Clamping also folds every generated size onto one 512
+/// bucket, so one render/texture serves the grid tile, the hero and the viewer. Non-generated
+/// requests pass through unchanged (real art genuinely needs its high tier).
+fn effective_want(req: &MediaRequest, want: DisplaySize) -> DisplaySize {
+    if matches!(req, MediaRequest::Generated(_)) && want.px * want.scale > 512.0 {
+        DisplaySize {
+            px: 512.0,
+            scale: 1.0,
+        }
+    } else {
+        want
+    }
+}
+
 /// The texture-cache key for an arbitrary local-file image: (path, size bucket). Used by
 /// `MediaCache::image_from_path`/`forget_path` (a playlist custom cover, a file-path detail
 /// hero, the crop preview) - these are raw paths with no catalog entity, so they cannot share
@@ -108,6 +147,12 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     /// progressive-fade readiness check, which must not reorder eviction).
     pub(crate) fn contains(&self, k: &K) -> bool {
         self.map.contains_key(k)
+    }
+    /// Clone `k`'s image WITHOUT touching LRU recency. The O(1) read for the per-frame placeholder
+    /// and generated-floor lookups, which must not pay the O(n) recency reorder on every visible
+    /// cover (these caches only need a size CAP, not true recency; they evict in insertion order).
+    pub(crate) fn peek(&self, k: &K) -> Option<Image> {
+        self.map.get(k).map(|(img, _)| img.clone())
     }
     pub(crate) fn insert(&mut self, k: K, img: Image, size_bytes: usize) {
         if let Some((_, old)) = self.map.remove(&k) {
@@ -341,8 +386,11 @@ pub(crate) struct MediaCache {
     /// stale cover for whatever request now owns the reassigned id.
     tex: RefCell<ByteLru<MapKey>>,
     /// ThumbHash placeholder textures, kept separately so they survive a full-thumb eviction.
-    /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
-    placeholders: RefCell<HashMap<MapKey, Image>>,
+    /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`. A byte-budgeted LRU
+    /// ([`PLACEHOLDER_BUDGET`]) so browsing a huge library can't pin one placeholder per visited
+    /// cover forever; reads ([`placeholder_of`](Self::placeholder_of)) use `peek` (no recency
+    /// reorder), so entries evict in insertion order.
+    placeholders: RefCell<ByteLru<MapKey>>,
     /// Three dominant colours (sRGB) extracted from each cover's ThumbHash placeholder, keyed by
     /// `MediaRequest` (size-independent, so a tile and a hero of one source share the entry). Drives
     /// the Now Playing page's ambient gradient; filled lazily in `absorb` when a placeholder is
@@ -362,9 +410,11 @@ pub(crate) struct MediaCache {
     /// is the verbatim, byte-identical port of the one this calls (`generated_cover::render_rgba`),
     /// so the floor is the SAME gradient at a low resolution -- the sharp tier swaps in as a pure
     /// sharpen, never a content change. Keyed by seed (not a track id), so it is library-independent
-    /// and, like `grain`, deliberately NOT cleared by `rebind_library`; growth is bounded to the
-    /// number of distinct art-less names, each a GEN_FLOOR_PX-square texture.
-    gen_floor: RefCell<HashMap<u64, Image>>,
+    /// and, like `grain`, deliberately NOT cleared by `rebind_library`. A byte-budgeted LRU
+    /// ([`GEN_FLOOR_BUDGET`]) so a long session can't accumulate one texture per distinct art-less
+    /// name without bound; an evicted floor is sub-millisecond to re-render. Reads use `peek` (no
+    /// recency reorder), so entries evict in insertion order.
+    gen_floor: RefCell<ByteLru<u64>>,
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
     app_handle: Option<AppHandle<State>>,
@@ -411,15 +461,15 @@ impl MediaCache {
             cache: None,
             store: None,
             tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
-            placeholders: RefCell::new(HashMap::new()),
+            placeholders: RefCell::new(ByteLru::new(PLACEHOLDER_BUDGET)),
             palettes: RefCell::new(HashMap::new()),
             grain: RefCell::new(None),
-            gen_floor: RefCell::new(HashMap::new()),
+            gen_floor: RefCell::new(ByteLru::new(GEN_FLOOR_BUDGET)),
             app_handle: None,
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
             present_custom: RefCell::new(HashMap::new()),
-            path_tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
+            path_tex: RefCell::new(ByteLru::new(PATH_TEX_BUDGET)),
             #[cfg(test)]
             warmed: RefCell::new(HashSet::new()),
         }
@@ -546,8 +596,15 @@ impl MediaCache {
     /// hit returns immediately (no `store.get`, no clone). Cold/pending: ask the store, upload
     /// any landed `full`, cache it, and return.
     pub(crate) fn image(&self, req: MediaRequest, want: DisplaySize) -> MediaFrame {
+        let want = effective_want(&req, want);
         let key: MapKey = (req.clone(), cache_bucket(want));
-        if let Some(img) = self.tex.borrow_mut().get(&key) {
+        // Bind the warm hit in its OWN statement so the `tex` borrow is dropped at the `;` before
+        // any helper runs (`placeholder_of`, `lower_tier`), mirroring `image_pair`. Resolving it
+        // inside an `if let self.tex.borrow_mut()...` would hold the borrow through the body; this
+        // body only happens to touch a DIFFERENT cell today, so an inline form would be one careless
+        // edit from the double-borrow panic `image_pair` was fixed for.
+        let warm = self.tex.borrow_mut().get(&key);
+        if let Some(img) = warm {
             return MediaFrame {
                 full: Some(img),
                 placeholder: self.placeholder_of(&key),
@@ -585,6 +642,7 @@ impl MediaCache {
         req: MediaRequest,
         want: DisplaySize,
     ) -> (Option<Image>, Option<Image>) {
+        let want = effective_want(&req, want);
         let key: MapKey = (req.clone(), cache_bucket(want));
         // Bind the warm hit in its OWN statement so the `tex` borrow is released at the `;` BEFORE
         // `lower_tier` (which re-borrows `tex`); an `if let self.tex.borrow_mut()...` would hold the
@@ -645,9 +703,12 @@ impl MediaCache {
                 .borrow_mut()
                 .entry(key.0.clone())
                 .or_insert_with(|| palette_from_rgba(&ph.rgba));
-            if !self.placeholders.borrow().contains_key(key) {
+            if !self.placeholders.borrow().contains(key) {
+                let bytes = (ph.w as usize * ph.h as usize * 4).max(4);
                 let img = cache.rgba(ph.w, ph.h, ph.rgba);
-                self.placeholders.borrow_mut().insert(key.clone(), img);
+                self.placeholders
+                    .borrow_mut()
+                    .insert(key.clone(), img, bytes);
             }
         }
         let full = frame.full.map(|img| {
@@ -665,7 +726,7 @@ impl MediaCache {
     }
 
     fn placeholder_of(&self, key: &MapKey) -> Option<Image> {
-        self.placeholders.borrow().get(key).cloned()
+        self.placeholders.borrow().peek(key)
     }
 
     /// The three dominant colours for `req`'s cover, once its ThumbHash has decoded (which the
@@ -683,13 +744,14 @@ impl MediaCache {
     /// `generated_cover`), so the full tier swaps in as a pure sharpen, never a content change.
     /// `None` only before the GPU cache is wired (tests); otherwise cheap, rendered once per seed.
     pub(crate) fn generated_floor(&self, seed: u64) -> Option<Image> {
-        if let Some(img) = self.gen_floor.borrow().get(&seed) {
-            return Some(img.clone());
+        if let Some(img) = self.gen_floor.borrow().peek(&seed) {
+            return Some(img);
         }
         let cache = self.cache.as_ref()?;
         let rgba = soul_player_host::generated_cover::render_rgba(seed, GEN_FLOOR_PX);
         let img = cache.rgba(GEN_FLOOR_PX, GEN_FLOOR_PX, rgba);
-        self.gen_floor.borrow_mut().insert(seed, img.clone());
+        let bytes = (GEN_FLOOR_PX as usize * GEN_FLOOR_PX as usize * 4).max(4);
+        self.gen_floor.borrow_mut().insert(seed, img.clone(), bytes);
         Some(img)
     }
 
@@ -1094,13 +1156,14 @@ impl MediaCache {
         // live GPU or window, yet still stands in for a real uploaded texture at this key.
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let marker = cache.rgba(1, 1, vec![1, 2, 3, 255]);
-        self.placeholders.borrow_mut().insert(key, marker);
-        let _ = size;
+        self.placeholders
+            .borrow_mut()
+            .insert(key, marker, size.max(4));
     }
 
     #[cfg(test)]
     pub(crate) fn has_texture_for_test(&self, key: &MapKey) -> bool {
-        self.placeholders.borrow().contains_key(key)
+        self.placeholders.borrow().contains(key)
     }
 
     /// Seed a real marker texture into the `tex` LRU at `key` (a 1x1 RGBA via rune's inline fast
@@ -1381,6 +1444,34 @@ mod tests {
                 scale: 2.0
             })
         );
+    }
+
+    #[test]
+    fn generated_requests_clamp_to_one_thumb_bucket_but_real_art_does_not() {
+        let huge = DisplaySize {
+            px: 2048.0,
+            scale: 2.0,
+        };
+        // A generated cover never renders above 512 device px (a cheap gradient that upscales),
+        // so a huge art-less hero/viewer never triggers a ~half-second Full render.
+        let g = effective_want(&MediaRequest::Generated(7), huge);
+        assert!(
+            g.px * g.scale <= 512.0,
+            "generated clamped to <= 512 device px"
+        );
+        // ... and every LARGE generated size folds onto the one 512 bucket, so a single render
+        // serves a big hero AND a full-screen viewer (small tiles keep their own smaller bucket).
+        let hero = DisplaySize {
+            px: 460.0,
+            scale: 2.0,
+        }; // 920 device px
+        assert_eq!(
+            cache_bucket(effective_want(&MediaRequest::Generated(7), huge)),
+            cache_bucket(effective_want(&MediaRequest::Generated(7), hero)),
+        );
+        // Real art is NOT clamped: it genuinely needs its high tier.
+        let real = effective_want(&MediaRequest::TrackCover(1), huge);
+        assert_eq!(real.px * real.scale, huge.px * huge.scale);
     }
 
     #[test]

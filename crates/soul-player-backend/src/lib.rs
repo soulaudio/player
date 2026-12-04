@@ -76,5 +76,6 @@ pub use soul_audio_import::{
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{
     AlbumUidRef, Command, Event, LoudnessAnalysisMode, PlayState, QueueState, RepeatMode,
-    ReplayGainMode, SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackView,
+    ReplayGainMode, SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackSegment,
+    TrackView,
 };

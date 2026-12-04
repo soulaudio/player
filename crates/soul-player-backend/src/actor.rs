@@ -2,7 +2,7 @@
 //! - **pump**: owns the `Player` + sink, drains the command channel, services
 //!   decoder opens, pumps one block per cycle, and emits throttled state.
 //! - **loader**: resolves `id → path` against the current `Library` and opens
-//!   the (large, `Send`) `OwnedDecoder` off the pump thread.
+//!   the (large, `Send`) `PlaybackDecoder` off the pump thread.
 //!
 //! Sink-generic via a factory run ON the pump thread, so a `!Send` device sink
 //! (`CpalSink`) works and this crate never names `cpal`.
@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use soul_audio_control::Player;
 use soul_audio_core::{Deck, DeckError, DecodeError, Progress, Quality, Sink, SinkError};
-use soul_audio_desktop::OwnedDecoder;
 use soul_audio_engine::{Engine, Provided};
 
 use crate::driver::{
@@ -25,7 +24,7 @@ use crate::driver::{
     maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
     rebuild_output_sink,
 };
-use crate::library::TrackSource;
+use crate::library::{PlaybackDecoder, TrackSource};
 use crate::loudness::LoudnessCache;
 use crate::types::{Command, Event, LoudnessAnalysisMode, PlayState, ReplayGainMode};
 
@@ -86,7 +85,7 @@ fn track_failure_action(
     }
 }
 
-/// Classify a loader open failure (an `anyhow::Error` from [`TrackSource::open_decoder`])
+/// Classify a loader open failure (an `anyhow::Error` from [`TrackSource::open_playback`])
 /// for the `unsupported` flag on [`Event::PlaybackFailed`]: true only when the error
 /// chain carries a decode "unsupported" (a gated-off codec like AAC), so it reads as
 /// "this build can't decode that format" rather than the generic failure a remote
@@ -189,24 +188,26 @@ impl Drop for AudioPlayer {
     }
 }
 
-/// The loader thread: `id → (ReplayGain tags, OwnedDecoder)`, sent back to the
+/// The loader thread: `id → (ReplayGain tags, PlaybackDecoder)`, sent back to the
 /// pump. The RG tags are read here, on the loader thread, so the pump's hot loop
 /// never touches the filesystem for them; they ride the same message as the
 /// decoder, keyed to the id, and the pump banks them for when the track becomes
 /// current (see [`pump_thread`]).
 ///
-/// The decoder itself opens via [`TrackSource::open_decoder`], NOT a direct
-/// `path_of` + `open_track`, a local `Library` resolves that straight to
-/// `open_track` (the trait's default), but a remote source (the host's
-/// `RemoteLibrary`) overrides it to STREAM over HTTP Range instead of
-/// downloading the whole file first. RG tags still go through `path_of` (see
+/// The decoder itself opens via [`TrackSource::open_playback`], NOT a direct
+/// `path_of` + `open_track`: a local `Library` resolves that to `open_track` for
+/// an ordinary track, or `open_track_range` (a [`PlaybackDecoder::Range`]) for a
+/// cue-sheet virtual track; a remote source (the host's `RemoteLibrary`) keeps
+/// the trait's default (its tracks are never segmented) but overrides
+/// `open_decoder` underneath it to STREAM over HTTP Range instead of downloading
+/// the whole file first. RG tags still go through `path_of` (see
 /// [`read_rg_tags`]): a local path reads tags straight off disk, and a remote
 /// one resolves through the existing download-cache fetch, the same tag
 /// source remote playback already used before streaming, kept as-is so RG
 /// never regresses for either kind of track.
 fn loader_thread(
     req_rx: Receiver<u32>,
-    res_tx: Sender<(u32, RgInfo, anyhow::Result<OwnedDecoder>)>,
+    res_tx: Sender<(u32, RgInfo, anyhow::Result<PlaybackDecoder>)>,
     library: Arc<Mutex<Arc<dyn TrackSource>>>,
 ) {
     for id in req_rx {
@@ -215,7 +216,7 @@ fn loader_thread(
             let rg = lib
                 .path_of(id)
                 .map_or_else(RgInfo::default, |path| read_rg_tags(&path));
-            (rg, lib.open_decoder(id))
+            (rg, lib.open_playback(id))
         };
         if res_tx.send((id, rg, opened)).is_err() {
             break; // pump gone
@@ -279,14 +280,14 @@ fn pump_thread<K, Mk, Pk, Ev>(
     let rate = sink.stream_info().sample_rate;
     let deck = Deck::new(sink, Quality::Hq);
     let engine = Engine::new(deck, queue_for(Vec::new()));
-    let mut player: ServicePlayer<K, OwnedDecoder> =
+    let mut player: ServicePlayer<K, PlaybackDecoder> =
         Player::new(engine, u64::from(rate).saturating_mul(3)); // ~3 s prev threshold
 
     let (req_tx, req_rx) = mpsc::channel::<u32>();
-    let (res_tx, res_rx) = mpsc::channel::<(u32, RgInfo, anyhow::Result<OwnedDecoder>)>();
+    let (res_tx, res_rx) = mpsc::channel::<(u32, RgInfo, anyhow::Result<PlaybackDecoder>)>();
     let loader = {
         let lib = Arc::clone(&library);
-        // Same 64 MiB rationale as the pump: `open_track` builds an
+        // Same 64 MiB rationale as the pump: `open_playback` builds an
         // `OwnedDecoder` (the big `AnyDecoder`) here, off the pump thread.
         thread::Builder::new()
             .name("player-loader".into())
@@ -861,6 +862,7 @@ mod tests {
     use super::*;
     use crate::library::Library;
     use crate::testutil::NullSink;
+    use soul_audio_desktop::OwnedDecoder;
     use std::path::PathBuf;
     use std::sync::mpsc::RecvTimeoutError;
 

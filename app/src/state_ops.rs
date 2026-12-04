@@ -772,18 +772,19 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
 fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => {
-            // Same cover == the two tracks resolve to the SAME media request the hero actually
-            // paints. NOT an `album_key` compare: the hero paints per-TRACK art (`TrackCover(id)`),
-            // and `album_key` is not 1:1 with cover identity -- two tracks the catalog folds into one
-            // album can carry DIFFERENT embedded pictures (per-track art, a compilation), so an
-            // album-key match wrongly PINS the hero to the old cover. Comparing `cover_request`
-            // holds only when the covers are genuinely identical: two art-less tracks of one album
-            // (same generated seed), or the same track; two arted tracks always differ (distinct
-            // `TrackCover` ids) and so crossfade, which is correct for per-track art and at worst a
-            // redundant (invisible) dissolve when they happen to share one album picture.
-            crate::views::player::cover_request(s, a) == crate::views::player::cover_request(s, b)
-        }
+        (Some(a), Some(b)) => match (s.track(a), s.track(b)) {
+            // Same cover == same ALBUM and NEITHER track embeds its own picture, so both show the
+            // album's one shared cover (or, art-less, its one generated gradient). Then the hero
+            // HOLDS: skipping between these tracks must not reload or re-decode an identical cover,
+            // only the text changes. A track that embeds its OWN art has a unique per-track cover,
+            // so it still crossfades even within one album (fixes the per-track-art pin). This
+            // needs the per-track `has_embedded_art` flag, NOT a `TrackCover(id)` compare (which
+            // differs per id and so would needlessly re-fade every same-album change).
+            (Some(ta), Some(tb)) => {
+                ta.album_key == tb.album_key && !ta.has_embedded_art && !tb.has_embedded_art
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

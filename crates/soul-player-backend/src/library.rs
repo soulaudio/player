@@ -1038,7 +1038,8 @@ impl Library {
                 // Decode-free art presence: the track's own art, else its album's folder cover.
                 // Lets the UI skip the TrackCover probe and show the generated gradient at once for
                 // a genuinely art-less track.
-                let has_art = t.flags & FLAG_HAS_EMBEDDED_ART != 0
+                let has_embedded_art = t.flags & FLAG_HAS_EMBEDDED_ART != 0;
+                let has_art = has_embedded_art
                     || *album_art.entry(t.album).or_insert_with(|| {
                         cat.album(t.album).map(|a| a.art_id != 0).unwrap_or(false)
                     });
@@ -1068,6 +1069,7 @@ impl Library {
                     uid,
                     album_ref,
                     has_art,
+                    has_embedded_art,
                 });
             }
             out

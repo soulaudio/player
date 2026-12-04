@@ -483,8 +483,9 @@ fn per_track_art_in_one_album_still_swaps_the_hero_cover() {
         id,
         artist: Some(std::sync::Arc::from("Black Country, New Road")),
         album: Some(std::sync::Arc::from("Live at Bush Hall")),
-        album_key: 10, // SAME album
-        has_art: true, // each has its OWN embedded picture
+        album_key: 10,          // SAME album
+        has_art: true,          // each has a real cover ...
+        has_embedded_art: true, // ... its OWN embedded picture (unique per track)
         ..Default::default()
     };
     let mut s = State::new(PlayerHandle::offline());

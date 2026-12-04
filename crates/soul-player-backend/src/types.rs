@@ -561,13 +561,20 @@ pub struct TrackView {
     pub album_ref: Option<AlbumUidRef>,
     /// Whether this track resolves to a REAL cover (its own embedded/track art, or the album's
     /// folder cover), as opposed to falling back to our generated gradient. A DECODE-FREE signal
-    /// read straight from the baked catalog (`TrackRec::art_id != 0 || AlbumRec::art_id != 0`), so
-    /// the UI can request the generated cover IMMEDIATELY for a known-art-less track instead of
+    /// read straight from the baked catalog (`FLAG_HAS_EMBEDDED_ART`, else `AlbumRec::art_id != 0`),
+    /// so the UI can request the generated cover IMMEDIATELY for a known-art-less track instead of
     /// paying a `TrackCover` probe decode first. The local catalog projection fills it; the host's
     /// remote projection leaves it `false` (the app ignores it for remote tracks and probes as
     /// before, since a remote catalog may not bake art ids). Defaults `false`.
     #[serde(default)]
     pub has_art: bool,
+    /// Whether this track carries its OWN embedded picture (`FLAG_HAS_EMBEDDED_ART`), as opposed to
+    /// falling back to the album's shared folder cover. Decode-free (the baked flag). Distinguishes
+    /// a per-track cover (unique) from the album-wide cover (shared), so the Now Playing hero holds
+    /// the cover unchanged when skipping between tracks that share one album picture, yet swaps it
+    /// for an album whose tracks each embed different art. Defaults `false`.
+    #[serde(default)]
+    pub has_embedded_art: bool,
 }
 
 impl TrackView {

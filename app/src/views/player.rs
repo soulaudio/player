@@ -445,27 +445,42 @@ fn generated_floor_for(s: &State, req: &MediaRequest) -> Option<Image> {
 }
 
 /// The media request for track `id`'s cover. Known-art-less tracks go straight to the seeded
-/// generated cover (no flash); otherwise request the track cover (embedded/external), which decodes
-/// on the worker. Core's `TrackCover` folds embedded-else-generated in but carries no seed (unlike
-/// the old folded `TrackEmbedded { id, seed }`), and resolves to `Failed` for an art-less track, so
-/// this two-phase resolve is the app-side replacement: the art-presence cache is cold (`None`) on
-/// the first frame, which still requests `TrackCover`; once `pump` lands that decode and records
-/// `false`, later frames request `Generated` directly, matching the old progressive behavior
-/// (skeleton while an arted track decodes, seeded cover once confirmed art-less).
+/// generated cover (no flash); an arted track routes through its ALBUM's durable cover key so every
+/// surface shares one cache entry per album; an art-less local track uses the generated gradient.
+///
+/// Routing the cover through [`MediaRequest::AlbumCover`] (not a per-track `TrackCover(id)`) is what
+/// makes the cache reusable across surfaces: the Now Playing hero, the album detail hero, the grid
+/// card, the track rows and the full-screen viewer all resolve the SAME album to the SAME key, so a
+/// cover already decoded on one page is an instant cache HIT on the next (and only one disk thumb is
+/// stored per album, not one per track). Core resolves a local `AlbumCover` via the album's
+/// representative track (embedded-else-folder-else-generated), identical pixels to the old per-track
+/// request. It also means `land` never records a per-track `art_present` entry for these covers
+/// (`art_id_of` returns `None` for `AlbumCover`), so a transient remote fetch failure recovers on
+/// the next frame instead of pinning the track to the gradient for the session.
+///
+/// The decode-free `has_art` flag answers art-less for a LOCAL track instantly (no probe decode);
+/// the probe-populated `art_present_cached` stays as the fallback for a track the flag can't speak
+/// for yet (a corrupt local picture that fails to decode records `false` and flips to the gradient).
 pub(crate) fn cover_request(s: &State, id: u32) -> MediaRequest {
-    // A genuinely art-less track goes STRAIGHT to the generated gradient, with NO `TrackCover`
-    // probe decode first. The LOCAL catalog's decode-free `has_art` flag (the track's own art, or
-    // its album's folder cover) answers instantly; the probe-populated `art_present_cached` stays
-    // as the fallback for a REMOTE track (whose catalog may not bake art ids) or any track the flag
-    // can't speak for yet. Otherwise request the real per-track cover.
-    let known_art_less = s
-        .track(id)
-        .is_some_and(|t| t.remote_source.is_none() && !t.has_art)
-        || s.media.art_present_cached(id) == Some(false);
+    let Some(t) = s.track(id) else {
+        return MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0));
+    };
+    // A genuinely art-less LOCAL track (decode-free flag), or any track a prior probe confirmed
+    // art-less, goes STRAIGHT to the seeded generated gradient -- no probe decode, no flash.
+    let known_art_less =
+        (t.remote_source.is_none() && !t.has_art) || s.media.art_present_cached(id) == Some(false);
     if known_art_less {
-        MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0))
-    } else {
-        MediaRequest::TrackCover(id)
+        return MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0));
+    }
+    // Otherwise route through the album's durable cover key (shared across all surfaces). Fall back
+    // to the per-track cover only when the track has no durable album identity (an ephemeral
+    // `source_uid == 0`, e.g. `Library::scan`), where no `AlbumCover` key can be formed.
+    match t.album_ref {
+        Some(a) => MediaRequest::AlbumCover {
+            source_uid: a.source_uid,
+            album_uid: a.album_uid,
+        },
+        None => MediaRequest::TrackCover(id),
     }
 }
 

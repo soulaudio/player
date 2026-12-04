@@ -187,10 +187,11 @@ fn ambient_backdrop(
     pane_h: Option<f32>,
     scale: f32,
 ) -> El {
-    // The cover's palette is keyed by the request alone; an art-less track requests `Generated`
-    // (no placeholder, so no palette) and keeps the flat theme wash, which is the intended look.
-    let pal_of =
-        |id: Option<u32>| id.and_then(|id| s.media.cover_palette(&MediaRequest::TrackCover(id)));
+    // The cover's palette is keyed by its resolved `cover_request` (the SAME key the hero decodes
+    // under), so the backdrop reads the palette the cover already extracted -- an arted track via
+    // its shared `AlbumCover`, an art-less track via `Generated` (no placeholder, so no palette),
+    // which keeps the flat theme wash, the intended look.
+    let pal_of = |id: Option<u32>| id.and_then(|id| s.media.cover_palette(&cover_request(s, id)));
     let pal_cur = pal_of(s.np_cover_shown);
     let pal_prev = pal_of(s.np_cover_prev);
     let e = ease(s.np_cover_fade);

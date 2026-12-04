@@ -765,26 +765,19 @@ pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
     animating
 }
 
-/// Whether tracks `a` and `b` show the SAME cover source (so a change between them needs no
-/// crossfade). Compares the generated-cover seed (album, else artist), which is equal for same-album
-/// tracks and so matches the embedded album art they share; `None`/`None` (nothing playing both
-/// sides) also matches.
+/// Whether tracks `a` and `b` resolve to the SAME cover request (so a change between them needs no
+/// crossfade and the hero just holds its decoded cache hit). Compares [`cover_request`] directly:
+/// same-album arted tracks now share one `AlbumCover` key and art-less same-album tracks share one
+/// `Generated` seed, so both HOLD (skipping within an album never re-decodes the one shared
+/// picture); different albums (or distinct per-track `TrackCover`s on an ephemeral source) differ
+/// and cross-dissolve. Robust for remote too: a remote album's tracks share its `AlbumCover`, so the
+/// hero holds rather than risking the wrong per-track art. `None`/`None` (nothing playing either
+/// side) also matches.
 fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
+    use crate::views::player::cover_request;
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => match (s.track(a), s.track(b)) {
-            // Same cover == same ALBUM and NEITHER track embeds its own picture, so both show the
-            // album's one shared cover (or, art-less, its one generated gradient). Then the hero
-            // HOLDS: skipping between these tracks must not reload or re-decode an identical cover,
-            // only the text changes. A track that embeds its OWN art has a unique per-track cover,
-            // so it still crossfades even within one album (fixes the per-track-art pin). This
-            // needs the per-track `has_embedded_art` flag, NOT a `TrackCover(id)` compare (which
-            // differs per id and so would needlessly re-fade every same-album change).
-            (Some(ta), Some(tb)) => {
-                ta.album_key == tb.album_key && !ta.has_embedded_art && !tb.has_embedded_art
-            }
-            _ => false,
-        },
+        (Some(a), Some(b)) => a == b || cover_request(s, a) == cover_request(s, b),
         _ => false,
     }
 }

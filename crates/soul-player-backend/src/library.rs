@@ -1069,7 +1069,6 @@ impl Library {
                     uid,
                     album_ref,
                     has_art,
-                    has_embedded_art,
                 });
             }
             out

@@ -472,20 +472,23 @@ fn np_crossfade_holds_the_old_cover_until_the_new_one_has_a_tier() {
     );
 }
 
-/// Regression: two ARTED tracks the catalog folds into ONE album (same `album_key`) but carrying
-/// DIFFERENT embedded pictures (per-track art, or a compilation). The hero paints per-track art
-/// (`TrackCover(id)`), so it MUST swap. The old `np_covers_match` compared `album_key` and wrongly
-/// treated them as the same cover, pinning the hero to the first track's art while the text changed.
+/// Regression (bug a + b): two ARTED tracks of ONE album now resolve to a single durable
+/// `AlbumCover` key (via [`album_ref`](soul_player_host::TrackView::album_ref)), so skipping between
+/// them HOLDS the hero -- no re-decode, no fade, an instant cache hit -- instead of re-loading one
+/// shared album picture per track. (They formerly keyed per track id and needlessly re-faded.)
 #[test]
-fn per_track_art_in_one_album_still_swaps_the_hero_cover() {
+fn arted_tracks_sharing_an_album_hold_the_hero_cover() {
     use crate::state_ops::tick_np_crossfade;
     let arted = |id: u32| TrackView {
         id,
         artist: Some(std::sync::Arc::from("Black Country, New Road")),
         album: Some(std::sync::Arc::from("Live at Bush Hall")),
-        album_key: 10,          // SAME album
-        has_art: true,          // each has a real cover ...
-        has_embedded_art: true, // ... its OWN embedded picture (unique per track)
+        album_key: 10, // SAME album ...
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 1,
+            album_uid: 10, // ... SAME durable album identity -> one AlbumCover key
+        }),
+        has_art: true,
         ..Default::default()
     };
     let mut s = State::new(PlayerHandle::offline());
@@ -495,13 +498,76 @@ fn per_track_art_in_one_album_still_swaps_the_hero_cover() {
     tick_np_crossfade(&mut s, 1.0); // settle on track 1
     assert_eq!(s.np_cover_shown, Some(1));
 
-    // Jump to another track of the SAME album: per-track art means the hero must advance, not pin.
+    // Jump to another track of the SAME album: both request the one shared AlbumCover, so the hero
+    // holds its decoded cache hit (only the text follows `now_playing_id`).
+    s.now_playing_id = Some(2);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.01),
+        "same-album arted tracks share one AlbumCover; the hero holds (no animation)"
+    );
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "the shared album cover is HELD (no re-decode blink)"
+    );
+    assert_eq!(s.np_cover_prev, None, "no crossfade for one shared cover");
+}
+
+/// Two ARTED tracks in DIFFERENT albums resolve to different `AlbumCover` keys, so the hero
+/// cross-dissolves between them (the counterpart to the same-album hold above).
+#[test]
+fn arted_tracks_in_different_albums_swap_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32, album_uid: u32, album: &str| TrackView {
+        id,
+        album: Some(std::sync::Arc::from(album)),
+        album_key: album_uid,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 1,
+            album_uid,
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1, 10, "First"), arted(2, 20, "Second")];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
     s.now_playing_id = Some(2);
     tick_np_crossfade(&mut s, 0.01);
     assert_eq!(
         s.np_cover_shown,
         Some(2),
-        "per-track art in one album must swap the hero cover"
+        "different albums have different covers; the hero swaps"
+    );
+    assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
+}
+
+/// An ARTED track on an EPHEMERAL source (`source_uid == 0`, no durable `album_ref`) can't form an
+/// `AlbumCover` key, so it falls back to a per-track `TrackCover(id)`. Two such tracks differ, so
+/// the hero swaps (the rare drop-in-folder case, where per-album dedup isn't available).
+#[test]
+fn arted_tracks_without_album_identity_swap_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("Live at Bush Hall")),
+        album_key: 10,
+        has_art: true, // real art, but album_ref is None (ephemeral) -> per-track TrackCover
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2)];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(2),
+        "per-track covers (no album identity) swap the hero"
     );
     assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
 }
@@ -532,6 +598,84 @@ fn art_less_tracks_of_one_album_hold_the_hero_cover() {
         "art-less same-album tracks share one gradient; the hero holds"
     );
     assert_eq!(s.np_cover_prev, None, "no crossfade for the same cover");
+}
+
+/// Cross-surface cache reuse (bug b): every track of one arted album resolves to the SAME
+/// `AlbumCover` request, so the Now Playing hero, the album detail hero, the grid card, the track
+/// rows and the full-screen viewer all key the cache identically. A cover decoded on one surface is
+/// an instant cache HIT on the next, and only one thumb is stored per album (not one per track id).
+#[test]
+fn arted_album_tracks_share_one_cover_request_across_surfaces() {
+    use crate::media::MediaRequest;
+    use crate::views::player::cover_request;
+    let arted = |id: u32| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("OK Computer")),
+        album_key: 42,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid: 42,
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2), arted(3)];
+    let r1 = cover_request(&s, 1);
+    assert_eq!(
+        r1,
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 42,
+        },
+        "an arted track routes through its album's durable cover key"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        r1,
+        "every track of the album shares ONE request ..."
+    );
+    assert_eq!(
+        cover_request(&s, 3),
+        r1,
+        "... so all surfaces hit one cache entry"
+    );
+}
+
+/// `cover_request` routing: an art-less LOCAL track goes straight to its seeded `Generated` gradient
+/// (no probe decode), and an arted track with no durable album identity (ephemeral `source_uid == 0`)
+/// falls back to the per-track `TrackCover`.
+#[test]
+fn cover_request_routes_art_less_to_generated_and_ephemeral_to_track_cover() {
+    use crate::media::MediaRequest;
+    use crate::views::player::{cover_request, generated_seed_for_track};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        TrackView {
+            id: 1,
+            album: Some(std::sync::Arc::from("Untitled")),
+            album_key: 1,
+            has_art: false, // local art-less -> Generated, no probe
+            ..Default::default()
+        },
+        TrackView {
+            id: 2,
+            album: Some(std::sync::Arc::from("Bootleg")),
+            album_key: 2,
+            has_art: true, // arted, but album_ref is None (ephemeral) -> TrackCover
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        cover_request(&s, 1),
+        MediaRequest::Generated(generated_seed_for_track(&s, 1).unwrap()),
+        "art-less local track -> seeded generated gradient"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        MediaRequest::TrackCover(2),
+        "arted ephemeral track (no album_ref) -> per-track cover"
+    );
 }
 
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated

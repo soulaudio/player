@@ -758,12 +758,15 @@ impl MediaCache {
         if let Some(ph) = frame.placeholder {
             // Extract the cover's dominant palette from the ThumbHash RGBA BEFORE `cache.rgba`
             // moves it, keyed by the request alone (size-independent) and computed once per
-            // request. Mirrors main's `palettes.insert(ck.0, palette_from_rgba(..))` that ran
-            // right before the placeholder upload.
-            self.palettes
-                .borrow_mut()
-                .entry(key.0.clone())
-                .or_insert_with(|| palette_from_rgba(&ph.rgba));
+            // request. Only the Now Playing backdrop reads this (via `cover_request`, which emits
+            // AlbumCover/TrackCover/Generated/Custom), so skip the k-means for a `Scan` request: its
+            // palette is never queried, and a big scan would run it per side for nothing.
+            if !matches!(key.0, MediaRequest::Scan { .. }) {
+                self.palettes
+                    .borrow_mut()
+                    .entry(key.0.clone())
+                    .or_insert_with(|| palette_from_rgba(&ph.rgba));
+            }
             if !self.placeholders.borrow().contains(key) {
                 let bytes = (ph.w as usize * ph.h as usize * 4).max(4);
                 let img = cache.rgba(ph.w, ph.h, ph.rgba);
@@ -1143,7 +1146,11 @@ impl MediaCache {
     /// render of each bucket pays the decode.
     pub(crate) fn image_from_path(&self, path: &Path, want: DisplaySize) -> MediaFrame {
         let key = path_key(path, want);
-        if let Some(img) = self.path_tex.borrow_mut().get(&key) {
+        // Bind the warm hit in its own statement so the `path_tex` borrow drops before the body
+        // (mirrors `image`/`image_pair`): an inline `if let self.path_tex.borrow_mut()...` would
+        // hold the borrow through the block, one careless edit from the double-borrow panic.
+        let warm = self.path_tex.borrow_mut().get(&key);
+        if let Some(img) = warm {
             return MediaFrame {
                 full: Some(img),
                 placeholder: None,

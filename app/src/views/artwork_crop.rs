@@ -478,6 +478,9 @@ fn confirm(s: &mut State) {
                 s.media.forget_path(&new);
             }
         }
+        // `set_cover` COPIES `tmp` into the store, so the crop's temp PNG is now dead; remove it so
+        // a confirmed crop doesn't leave a file behind in the system temp dir on every edit.
+        let _ = std::fs::remove_file(&tmp);
     }
     crate::close_artwork_crop(s);
 }

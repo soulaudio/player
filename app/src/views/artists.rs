@@ -45,28 +45,75 @@ pub(crate) struct Artist {
     album_count: usize,
 }
 
-/// Group the flat library by artist, preserving first-seen (library) order so
-/// the grid follows the baked sort. Tracks with no artist fall under "Unknown".
-pub(crate) fn group_artists(library: &[TrackView]) -> Vec<Artist> {
+/// `soul_audio_catalog::ArtistRole` codes that name a PERFORMING artist (worth its own
+/// Artists-grid entry): Main (1), Featured (2), Performer (3), Remixer (4). Composer (5)
+/// and Producer (6) are credits-only roles, never turned into browsable artist cards.
+fn is_performer(role: u8) -> bool {
+    matches!(role, 1..=4)
+}
+
+/// The artist names a track is attributed to for grouping, in credit order and
+/// de-duplicated:
+///   - `album_artists_only`: the album's product-level (album-artist) credit(s), so a
+///     one-off guest on a single track never earns its own card - only album-artists do.
+///   - otherwise: every PERFORMING credit, so `"A feat. B"` lands under both A and B.
+///
+/// In both modes an empty multi-credit list falls back to the single
+/// `album_artist`/`artist` field (then the "Unknown" bucket), so a single-artist,
+/// single-credit library groups exactly as it did before credits existed.
+fn attribution_names(t: &TrackView, album_artists_only: bool) -> Vec<String> {
+    let multi = if album_artists_only {
+        &t.album_artists
+    } else {
+        &t.artists
+    };
+    let mut names: Vec<String> = Vec::new();
+    for c in multi.iter().filter(|c| is_performer(c.role)) {
+        let n = c.name.as_ref();
+        if !n.is_empty() && !names.iter().any(|existing| existing == n) {
+            names.push(n.to_string());
+        }
+    }
+    if !names.is_empty() {
+        return names;
+    }
+    // Empty multi-credit list (the common single-artist case) or one carrying only
+    // non-performer roles: fall back to the single primary field.
+    let single = if album_artists_only {
+        t.album_artist.as_deref().or(t.artist.as_deref())
+    } else {
+        t.artist.as_deref()
+    };
+    match single.filter(|a| !a.is_empty()) {
+        Some(a) => vec![a.to_string()],
+        None => vec![t!("library.unknown").to_string()],
+    }
+}
+
+/// Group the flat library by artist, preserving first-seen (library) order so the grid
+/// follows the baked sort. A track is attributed to every artist that
+/// [`attribution_names`] yields for it, so with multi-artist credits one track can
+/// belong to several artists (`"A feat. B"` under both A and B); `album_artists_only`
+/// restricts the grouping to album-artists. Tracks with no artist fall under "Unknown".
+pub(crate) fn group_artists(library: &[TrackView], album_artists_only: bool) -> Vec<Artist> {
     let mut artists: Vec<Artist> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for t in library {
-        let name = t
-            .artist
-            .as_deref()
-            .filter(|a| !a.is_empty())
-            .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
-        let i = *index.entry(name.clone()).or_insert_with(|| {
-            artists.push(Artist {
-                name,
-                cover_id: t.id,
-                ids: Vec::new(),
-                remote_source: None, // resolved below, once every member track is known
-                album_count: 0,      // resolved below from the member tracks' albums
+        // `attribution_names` already de-dupes within a track, so each (track, artist)
+        // pair pushes the id at most once.
+        for name in attribution_names(t, album_artists_only) {
+            let i = *index.entry(name.clone()).or_insert_with(|| {
+                artists.push(Artist {
+                    name,
+                    cover_id: t.id,
+                    ids: Vec::new(),
+                    remote_source: None, // resolved below, once every member track is known
+                    album_count: 0,      // resolved below from the member tracks' albums
+                });
+                artists.len() - 1
             });
-            artists.len() - 1
-        });
-        artists[i].ids.push(t.id);
+            artists[i].ids.push(t.id);
+        }
     }
     // See `group_albums`' matching second pass: a track id -> remote_source map
     // avoids an O(n²) `library.iter().find` per id.
@@ -450,14 +497,30 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .child(icon(glyph, 18.0).color(if active { p.fg } else { p.text_secondary }))
             .on_press(move |st: &mut State| st.discography_list = want_list)
     };
+    // Split the discography (BEFORE the header, so its title can adapt): albums where
+    // this artist is a product-level (album-artist) main stay under Discography; albums
+    // where they appear only through track-level credits (features, compilation tracks)
+    // move to "Appears On", matching the Spotify/Roon master rule. A collab album (two
+    // album-artists) is in both artists' discographies. Partition keeps the chronological
+    // order from `discography_of`; the grid/list toggle in the header drives both.
+    let (own, appears): (Vec<&Album>, Vec<&Album>) = discography
+        .iter()
+        .partition(|alb| is_album_artist_of(s, alb, &artist.name));
+    // A guest-only artist (no own albums) gets an "Appears On" titled section directly,
+    // rather than an empty "Discography" header above the appearances.
+    let only_appears = own.is_empty() && !appears.is_empty();
     let header = row()
         .key("artist-disc-header")
         .center_y()
         .child(
-            text(t!("artist.discography").to_string())
-                .font(type_::HEADING)
-                .color(p.fg)
-                .grow(1.0),
+            text(if only_appears {
+                t!("artist.appearsOn").to_string()
+            } else {
+                t!("artist.discography").to_string()
+            })
+            .font(type_::HEADING)
+            .color(p.fg)
+            .grow(1.0),
         )
         .child(toggle(
             "disc-toggle-grid",
@@ -471,55 +534,30 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             t!("artist.viewList").to_string(),
             s.discography_list,
         ));
+
     let mut disc = col().key("artist-discography").gap(space::SM).child(header);
-    if !discography.is_empty() {
-        if s.discography_list {
-            let mut list = col().key("artist-disc-list").role("list").gap(space::XXS);
-            for (i, alb) in discography.iter().enumerate() {
-                list = list.child(album_row(s, p, i, alb, scale));
-            }
-            disc = disc.child(list);
-        } else {
-            let mut grid_el = row()
-                .key("artist-disc-grid")
-                .role("grid")
-                .flex_wrap()
-                .gaps(space::MD, space::GUTTER);
-            for (slot, alb) in discography.iter().enumerate() {
-                let open = alb.open_ref();
-                grid_el = grid_el.child(media_card(
-                    s,
-                    p,
-                    CardSpec {
-                        key: format!("artist-disc-{slot}"),
-                        label: alb.name.clone(),
-                        title: alb.name.clone(),
-                        subtitle: None,
-                        cover_id: alb.cover_id,
-                        // A remote album in the discography grid draws the server cover
-                        // thumbnail, same as the main album grid.
-                        album: alb.album_ref,
-                        cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
-                        circular: false,
-                        play_ids: alb.ids.clone(),
-                        remote_source: alb.remote_source.clone(),
-                    },
-                    card_w,
-                    scale,
-                    move |st: &mut State| {
-                        crate::navigate_to(
-                            st,
-                            crate::Route::Album,
-                            Some(open.clone()),
-                            None,
-                            None,
-                            None,
-                        );
-                    },
-                ));
-            }
-            disc = disc.child(grid_el);
+    if !own.is_empty() {
+        disc = disc.child(discography_body(s, p, &own, card_w, scale, "artist-disc"));
+    }
+    if !appears.is_empty() {
+        // With own albums, Appears On is a second titled section; without them, the
+        // header above already reads "Appears On", so skip the duplicate subheader.
+        if !only_appears {
+            disc = disc.child(
+                text(t!("artist.appearsOn").to_string())
+                    .font(type_::HEADING)
+                    .color(p.fg)
+                    .pt(space::SECTION),
+            );
         }
+        disc = disc.child(discography_body(
+            s,
+            p,
+            &appears,
+            card_w,
+            scale,
+            "artist-appears",
+        ));
     }
 
     col()
@@ -545,9 +583,88 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         )
 }
 
+/// Whether `artist_name` is a PRODUCT-level (album-artist) main of `alb`, as opposed to
+/// appearing only through track-level credits. Album-artist is album-level (consistent
+/// across the album's tracks), so a representative track's album-artist attribution
+/// decides it. Drives the Discography (true) vs Appears On (false) split: a collab album
+/// with two album-artists is `true` for both (first-class in each discography); a feature
+/// or compilation track is `false` for the guest (it lands under Appears On). Mirrors the
+/// grouping's own `attribution_names(_, album_artists_only = true)`.
+fn is_album_artist_of(s: &State, alb: &Album, artist_name: &str) -> bool {
+    alb.ids
+        .first()
+        .and_then(|id| s.track(*id))
+        .is_some_and(|t| attribution_names(t, true).iter().any(|n| n == artist_name))
+}
+
+/// Render a set of `albums` as either the responsive card grid (default) or the compact
+/// row list, per `s.discography_list`. `key_prefix` namespaces every child key so the
+/// Discography and Appears-On sections never produce a duplicate key (which crashes
+/// Rune). Shared by both sections so they stay visually identical.
+fn discography_body(
+    s: &State,
+    p: &Palette,
+    albums: &[&Album],
+    card_w: f32,
+    scale: f32,
+    key_prefix: &str,
+) -> El {
+    if s.discography_list {
+        let mut list = col()
+            .key(format!("{key_prefix}-list"))
+            .role("list")
+            .gap(space::XXS);
+        for (i, &alb) in albums.iter().enumerate() {
+            list = list.child(album_row(s, p, format!("{key_prefix}-row-{i}"), alb, scale));
+        }
+        list
+    } else {
+        let mut grid_el = row()
+            .key(format!("{key_prefix}-grid"))
+            .role("grid")
+            .flex_wrap()
+            .gaps(space::MD, space::GUTTER);
+        for (slot, &alb) in albums.iter().enumerate() {
+            let open = alb.open_ref();
+            grid_el = grid_el.child(media_card(
+                s,
+                p,
+                CardSpec {
+                    key: format!("{key_prefix}-{slot}"),
+                    label: alb.name.clone(),
+                    title: alb.name.clone(),
+                    subtitle: None,
+                    cover_id: alb.cover_id,
+                    // A remote album in the discography grid draws the server cover
+                    // thumbnail, same as the main album grid.
+                    album: alb.album_ref,
+                    cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
+                    circular: false,
+                    play_ids: alb.ids.clone(),
+                    remote_source: alb.remote_source.clone(),
+                },
+                card_w,
+                scale,
+                move |st: &mut State| {
+                    crate::navigate_to(
+                        st,
+                        crate::Route::Album,
+                        Some(open.clone()),
+                        None,
+                        None,
+                        None,
+                    );
+                },
+            ));
+        }
+        grid_el
+    }
+}
+
 /// One Discography row (list mode): a small square cover, the album name, and
-/// "{n} tracks · {duration}". Opens the album via the back-stack.
-fn album_row(s: &State, p: &Palette, i: usize, alb: &Album, scale: f32) -> El {
+/// "{n} tracks · {duration}". Opens the album via the back-stack. `key` is passed in
+/// (not derived from an index) so the Discography and Appears-On lists never collide.
+fn album_row(s: &State, p: &Palette, key: String, alb: &Album, scale: f32) -> El {
     let total: f64 = alb
         .ids
         .iter()
@@ -561,7 +678,7 @@ fn album_row(s: &State, p: &Palette, i: usize, alb: &Album, scale: f32) -> El {
     );
     let open = alb.open_ref();
     row()
-        .key(format!("artist-disc-row-{i}"))
+        .key(key)
         .role("button")
         .label(alb.name.clone())
         .focusable(true)
@@ -614,6 +731,24 @@ fn album_row(s: &State, p: &Palette, i: usize, alb: &Album, scale: f32) -> El {
 mod tests {
     use super::*;
     use crate::Tx;
+    use soul_player_host::ArtistCredit;
+
+    /// Build a track with an explicit multi-artist credit list (`(name, role)` pairs,
+    /// role per `soul_audio_catalog::ArtistRole`): the single `artist` field is seeded
+    /// from `primary` as the fallback. Used by the multi-artist grouping tests.
+    fn tv_credits(id: u32, primary: &str, credits: &[(&str, u8)]) -> TrackView {
+        TrackView {
+            artists: credits
+                .iter()
+                .map(|(n, role)| ArtistCredit {
+                    name: (*n).into(),
+                    join_phrase: " feat. ".into(),
+                    role: *role,
+                })
+                .collect(),
+            ..tv(id, primary)
+        }
+    }
 
     fn tv(id: u32, artist: &str) -> TrackView {
         TrackView {
@@ -669,7 +804,7 @@ mod tests {
             tv_album(4, "Bach", "Goldberg"),
         ];
         let src = crate::config::AlbumYearSource::Original;
-        for artist in group_artists(&lib) {
+        for artist in group_artists(&lib, false) {
             let by_name = albums_of_artist(&lib, &artist.name, src);
             let subset: Vec<TrackView> = artist
                 .ids
@@ -698,7 +833,7 @@ mod tests {
             tv(3, "Bach"),
             tv(4, ""), // no artist → Unknown
         ];
-        let artists = group_artists(&lib);
+        let artists = group_artists(&lib, false);
         // First-seen order: Bach, Satie, Unknown.
         assert_eq!(artists.len(), 3);
         assert_eq!(artists[0].name, "Bach");
@@ -710,6 +845,98 @@ mod tests {
         assert_eq!(artists[2].ids, vec![4]);
     }
 
+    /// In the default (all-credits) grouping, a `"A feat. B"` track - primary A plus a
+    /// Featured B credit - appears under BOTH A and B, the core multi-artist behaviour.
+    #[test]
+    fn a_featured_credit_lands_under_both_artists() {
+        // Roles: 1 = Main, 2 = Featured.
+        let lib = vec![tv(1, "A"), tv_credits(2, "A", &[("A", 1), ("B", 2)])];
+        let artists = group_artists(&lib, false);
+        let a = artists.iter().find(|x| x.name == "A").expect("artist A");
+        let b = artists.iter().find(|x| x.name == "B").expect("artist B");
+        assert_eq!(a.ids, vec![1, 2], "A has its own track and the feature");
+        assert_eq!(b.ids, vec![2], "B appears only on the feature track");
+    }
+
+    /// With `album_artists_only`, a one-off featured guest never earns a card: a feature
+    /// on an album by A is grouped under A (the album-artist) only, not under the guest.
+    #[test]
+    fn album_artists_only_hides_a_featured_guest() {
+        let mut feat = tv_credits(2, "A", &[("A", 1), ("B", 2)]);
+        feat.album_artist = Some("A".into());
+        let mut solo = tv(1, "A");
+        solo.album_artist = Some("A".into());
+        let lib = vec![solo, feat];
+        // All-credits: B is a browsable artist.
+        assert!(group_artists(&lib, false).iter().any(|x| x.name == "B"));
+        // Album-artists-only: only A, carrying both tracks.
+        let only = group_artists(&lib, true);
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].name, "A");
+        assert_eq!(only[0].ids, vec![1, 2]);
+    }
+
+    /// A credit with a non-performing role (Composer = 5) does not create its own artist
+    /// card; the track still groups under its performing primary.
+    #[test]
+    fn a_composer_only_credit_makes_no_card() {
+        let lib = vec![tv_credits(1, "A", &[("A", 1), ("C", 5)])];
+        let artists = group_artists(&lib, false);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "A");
+        assert!(
+            artists.iter().all(|x| x.name != "C"),
+            "composer earns no card"
+        );
+    }
+
+    /// A credit list that names the same performer twice attributes the track to that
+    /// artist once (no duplicate id).
+    #[test]
+    fn a_repeated_credit_name_counts_once() {
+        let lib = vec![tv_credits(1, "A", &[("A", 1), ("A", 2)])];
+        let artists = group_artists(&lib, false);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].ids, vec![1], "one id, not two");
+    }
+
+    /// The Discography vs Appears-On split keys on ALBUM-artist attribution, not track
+    /// credits: on A's album with a feature by B, A is an album-artist (Discography) and
+    /// B only features (Appears On). This is exactly `attribution_names(_, true)`, which
+    /// `is_album_artist_of` consults for a representative track of each album.
+    #[test]
+    fn album_artist_attribution_separates_discography_from_features() {
+        let mut feat = tv_credits(1, "A", &[("A", 1), ("B", 2)]);
+        feat.album_artist = Some("A".into());
+        let album_mains = attribution_names(&feat, true);
+        assert!(album_mains.iter().any(|n| n == "A"), "A is an album-artist");
+        assert!(
+            !album_mains.iter().any(|n| n == "B"),
+            "B only features (a track credit), so it lands under Appears On"
+        );
+    }
+
+    /// A collaboration album with two album-artists is first-class in BOTH discographies:
+    /// album-level attribution names both, so `is_album_artist_of` is true for each.
+    #[test]
+    fn a_collab_album_is_in_both_discographies() {
+        let mut collab = tv(1, "A");
+        collab.album_artists = vec![
+            ArtistCredit {
+                name: "A".into(),
+                join_phrase: " & ".into(),
+                role: 1,
+            },
+            ArtistCredit {
+                name: "B".into(),
+                join_phrase: "".into(),
+                role: 1,
+            },
+        ];
+        let mains = attribution_names(&collab, true);
+        assert!(mains.iter().any(|n| n == "A") && mains.iter().any(|n| n == "B"));
+    }
+
     /// An artist's `remote_source` is the unanimous host across every one of
     /// its tracks; a mix of remote and local (or two different hosts) has no
     /// consensus and must show no badge.
@@ -719,7 +946,7 @@ mod tests {
         remote1.remote_source = Some("h".to_string());
         let mut remote2 = tv(2, "Bach");
         remote2.remote_source = Some("h".to_string());
-        let all_remote = group_artists(&[remote1, remote2]);
+        let all_remote = group_artists(&[remote1, remote2], false);
         assert_eq!(
             all_remote[0].remote_source,
             Some("h".to_string()),
@@ -729,13 +956,13 @@ mod tests {
         let mut remote = tv(3, "Satie");
         remote.remote_source = Some("h".to_string());
         let local = tv(4, "Satie");
-        let mixed = group_artists(&[remote, local]);
+        let mixed = group_artists(&[remote, local], false);
         assert_eq!(
             mixed[0].remote_source, None,
             "a local track in the mix breaks consensus"
         );
 
-        let all_local = group_artists(&[tv(5, "Satie"), tv(6, "Satie")]);
+        let all_local = group_artists(&[tv(5, "Satie"), tv(6, "Satie")], false);
         assert_eq!(all_local[0].remote_source, None, "all local -> no badge");
     }
 
@@ -744,15 +971,15 @@ mod tests {
     #[test]
     fn filter_artists_matches_name_case_insensitively() {
         let lib = [tv(1, "Bach"), tv(2, "Satie"), tv(3, "Beck")];
-        let matched = filter_artists(group_artists(&lib), "ba");
+        let matched = filter_artists(group_artists(&lib, false), "ba");
         assert_eq!(
             matched.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
             vec!["Bach"],
             "a lowercased substring query keeps only the matching artist"
         );
-        let empty_query = filter_artists(group_artists(&lib), "");
+        let empty_query = filter_artists(group_artists(&lib, false), "");
         assert_eq!(empty_query.len(), 3, "an empty query keeps every artist");
-        let no_match = filter_artists(group_artists(&lib), "zzz");
+        let no_match = filter_artists(group_artists(&lib, false), "zzz");
         assert!(no_match.is_empty(), "no match keeps nobody");
     }
 
@@ -956,7 +1183,7 @@ mod tests {
             tv_album(2, "Bach", "Goldberg"),
             tv_album(3, "Satie", "Gymnopedies"),
         ];
-        let ids = group_artists(&s.library)
+        let ids = group_artists(&s.library, false)
             .into_iter()
             .find(|a| a.name == "Bach")
             .expect("a Bach artist")

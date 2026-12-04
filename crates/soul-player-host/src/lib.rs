@@ -79,13 +79,13 @@ pub use soul_audio_playlist::{
 };
 use soul_player_backend::RelinkError;
 pub use soul_player_backend::{
-    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
-    IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState,
-    QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
-    ScanStatePersister, SideKind, SideRole, SideView, SignalPath, SkipReason, SkippedGroup,
-    SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef, TrackView, album_identity_key,
-    album_tracklist, disc_track_key, is_unlocated_album_identity_key, journal,
-    unlocated_album_identity_key,
+    AlbumUidRef, ArtistCredit, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason,
+    IDENTITY_VERSION, IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata,
+    NoopPersister, PlayState, QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION,
+    ScanCache, ScanPhase, ScanProgress, ScanStatePersister, SideKind, SideRole, SideView,
+    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef,
+    TrackView, album_identity_key, album_tracklist, disc_track_key,
+    is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
 };
 
 /// The sanctioned media layer, re-exported so the app can reach it without a direct

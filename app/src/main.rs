@@ -906,9 +906,13 @@ struct State {
     /// LUFS). `None` = the plain baked-axis order. Loudness is joined from the live cache,
     /// not a baked axis, so this sort runs in memory and is re-applied on each refresh.
     loudness_sort: Option<LoudnessKey>,
-    /// Set when a `TrackLoudnessAnalyzed` event arrives; the next Tick re-fetches the library
+    /// Set when a `TrackLoudnessAnalyzed` event arrives; a later Tick re-fetches the library
     /// so the loudness/DR column fills in, coalescing a sweep's event burst.
     loudness_dirty: bool,
+    /// When the library was last re-fetched for loudness. A full sweep keeps `loudness_dirty`
+    /// set every tick, so the re-fetch (an O(library) `views_by` + re-group) is THROTTLED to a
+    /// few Hz against this, not run at the full 8 Hz tick rate during the whole sweep.
+    loudness_last_refresh: Option<std::time::Instant>,
     /// The background loudness sweep's remaining work (from `Tick.analysis_pending`), shown as
     /// an "Analyzing N tracks" line in the Settings loudness section while > 0.
     analysis_pending: u32,
@@ -1481,6 +1485,7 @@ impl State {
             sort_axis: BrowseAxis::ArtistAlbumTrack,
             loudness_sort: None,
             loudness_dirty: false,
+            loudness_last_refresh: None,
             analysis_pending: 0,
             sources,
             remote_health_refreshing: false,
@@ -2467,10 +2472,17 @@ impl State {
                 macos_menu::sync(self);
                 // Background loudness sweep progress, for the Settings "Analyzing N" line.
                 self.analysis_pending = t.analysis_pending;
-                // Fresh loudness analysis arrived since the last tick: re-fetch the library
-                // so the loudness/DR column fills in. Coalesced here (≤ tick rate) so a
-                // full-library sweep doesn't re-project per track.
-                if self.loudness_dirty {
+                // Fresh loudness analysis arrived since the last tick: re-fetch the library so the
+                // loudness/DR column fills in. A full-library sweep sets `loudness_dirty` EVERY
+                // tick, and the re-fetch is O(library) (a `views_by` Vec + the fingerprint moves, so
+                // every grouping/snapshot cache rebuilds), so throttle it to ~2.5 Hz rather than
+                // running it 8x/sec for the whole sweep. The dirty flag stays set until the throttle
+                // window opens, so no analyzed result is dropped, only coalesced.
+                if self.loudness_dirty
+                    && self
+                        .loudness_last_refresh
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                {
                     self.library = self.host.views_by(self.sort_axis);
                     // Re-apply an active loudness sort so freshly-analyzed tracks slot into
                     // their place (and drop out of the un-analyzed tail) as values land.
@@ -2478,6 +2490,7 @@ impl State {
                         sort_by_loudness(&mut self.library, key);
                     }
                     self.loudness_dirty = false;
+                    self.loudness_last_refresh = Some(std::time::Instant::now());
                 }
             }
             Event::Queue(q) => {

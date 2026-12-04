@@ -6006,23 +6006,44 @@ fn main() -> anyhow::Result<()> {
     // installing is the user's call (Settings → Updates), so a playing track is
     // never yanked away.
     updater::start(app.handle());
+    // Persist completed loudness analyses OFF the pump thread. The subscriber below runs on the
+    // backend's pump thread (under the fan-out lock), and `record_loudness*` does a blocking file
+    // append + flush. In `Full` analysis mode that lands DURING playback, so a slow or stalling disk
+    // write there could stall the pump past the audio ring depth and glitch. Hand the write to a
+    // dedicated thread via an unbounded channel so the subscriber stays non-blocking; the thread
+    // drains + appends at its own pace.
+    enum LoudWrite {
+        Keyed(u64, TrackLoudness),
+        Pathed(PathBuf, TrackLoudness),
+    }
+    let loud_tx = {
+        let (tx, rx) = std::sync::mpsc::channel::<LoudWrite>();
+        std::thread::spawn(move || {
+            for w in rx {
+                match w {
+                    LoudWrite::Keyed(key, l) => config::record_loudness_v2(key, &l),
+                    LoudWrite::Pathed(p, l) => config::record_loudness(&p, &l),
+                }
+            }
+        });
+        tx
+    };
     host.subscribe(move |ev: Event| {
-        // Persist a completed background analysis to the on-disk cache (best-effort,
-        // off the UI thread) so it seeds the NEXT launch; the fold into playback is
-        // the backend's, already in its in-memory cache. Keyed by the retag-stable
-        // audio key (`loudness.v2.tsv`) so it survives a move/retag; a keyless track
-        // (`audio_key == 0`, an ephemeral build) falls back to the path-keyed cache.
+        // Persist a completed background analysis to the on-disk cache (best-effort, OFF the pump
+        // thread via `loud_tx`) so it seeds the NEXT launch; the fold into playback is the backend's,
+        // already in its in-memory cache. Keyed by the retag-stable audio key (`loudness.v2.tsv`) so
+        // it survives a move/retag; a keyless track (`audio_key == 0`, ephemeral) falls back to path.
         if let Event::TrackLoudnessAnalyzed {
             path,
             loudness,
             audio_key,
         } = &ev
         {
-            if *audio_key != 0 {
-                config::record_loudness_v2(*audio_key, loudness);
+            let _ = if *audio_key != 0 {
+                loud_tx.send(LoudWrite::Keyed(*audio_key, *loudness))
             } else {
-                config::record_loudness(path, loudness);
-            }
+                loud_tx.send(LoudWrite::Pathed(path.clone(), *loudness))
+            };
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
             let prev_track = s.now_playing_id;

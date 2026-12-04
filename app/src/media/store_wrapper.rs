@@ -1512,6 +1512,40 @@ mod tests {
     }
 
     #[test]
+    fn one_album_cover_decode_serves_the_hero_and_the_detail_page() {
+        // The exact bug-b scenario: a cover decoded for the Now Playing hero must be an instant
+        // cache HIT when the SAME album opens on the detail page, not a re-decode from a low tier.
+        // Both are large heroes, so they fold to the one Full/512 bucket, and cover_request routes
+        // both surfaces to the SAME AlbumCover key -> one decode serves both.
+        let mut m = MediaCache::new();
+        let req = MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 42,
+        };
+        let hero = DisplaySize {
+            px: 460.0,
+            scale: 2.0,
+        };
+        let detail = DisplaySize {
+            px: 520.0,
+            scale: 2.0,
+        };
+        assert_eq!(
+            cache_bucket(hero),
+            cache_bucket(detail),
+            "both large heroes share one cache bucket"
+        );
+        // Stand in for the hero's landed decode at that key.
+        m.seed_tex_for_test((req.clone(), cache_bucket(hero)));
+        // The detail page asks for the SAME AlbumCover: a warm hit, the full tier present, no store
+        // touched (the warm path returns before `store.get`), so no re-decode from a low tier.
+        assert!(
+            m.image(req, detail).full.is_some(),
+            "the detail page reuses the hero's cached album cover"
+        );
+    }
+
+    #[test]
     fn byte_lru_evicts_by_bytes_and_removes() {
         // A tiny budget: the second insert evicts the first (budget-1 keeps >=1 entry).
         let mut lru: ByteLru<u32> = ByteLru::new(100);

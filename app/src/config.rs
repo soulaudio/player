@@ -3556,7 +3556,7 @@ mod tests {
 
     #[test]
     fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
-        assert_eq!(SCAN_CACHE_VERSION, 7, "core v9 metadata version");
+        assert_eq!(SCAN_CACHE_VERSION, 9, "core scan-cache metadata version");
         let cfg = TmpDir::new();
         std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
         std::fs::write(

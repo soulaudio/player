@@ -5201,6 +5201,14 @@ fn setup_art(s: &mut State, waker: Waker) {
     // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy
     // O(library) build in, instead of stalling the UI thread on it.
     s.warmer.wire();
+    // A SOUL_PLAYER_FOLDER / demo launch loads the library synchronously BEFORE the window
+    // opens, so there is no deferred-scan completion to fire the first `rebind_library` that
+    // builds the `MediaStore` over the live library (covers would stay unresolved -> blank).
+    // Wire it now when a library is already present; a no-op for the normal deferred-scan
+    // path, where `core_library()` is still empty here and the scan completion rebinds.
+    if s.host.core_library().is_some() {
+        s.media.rebind_library(&s.host);
+    }
 }
 
 /// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:

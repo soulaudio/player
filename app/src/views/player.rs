@@ -534,6 +534,45 @@ fn cover_from_path_impl(
     image_el(frame, None, fade_in, size, corner, p, SurfaceFit::Fill)
 }
 
+/// The full-screen cover viewer's image: a smooth low-to-high blur-up, like the Now Playing hero,
+/// NOT a plain `cover` (whose single sharp layer, over the dim modal backdrop, flickered in from
+/// dark and then popped to the forced high tier). The best SMALLER cached tier is an opaque FLOOR;
+/// the requested sharp tier fades in OVER it (the modal-open commit is input-caused, and later
+/// tiers ride the animated media pump), so it dissolves. A 256px tier is warmed so the floor is
+/// present even for a cover never shown in a grid first, avoiding any fade from the bare backdrop.
+pub fn cover_viewer_image(
+    s: &State,
+    id: u32,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    let want = DisplaySize { px: size, scale };
+    let req = cover_request(s, id);
+    // Ensure a non-dark backing: warm a mid tier the sharp can fade in over.
+    let _ = s.media.image(
+        req.clone(),
+        DisplaySize {
+            px: 256.0,
+            scale: 1.0,
+        },
+    );
+    let (sharp, soft) = s.media.image_pair(req, want);
+    image_el(
+        crate::media::MediaFrame {
+            full: sharp,
+            placeholder: None,
+        },
+        soft,
+        true,
+        size,
+        corner,
+        p,
+        SurfaceFit::Fill,
+    )
+}
+
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
 /// cover thumbnail (`MediaRequest::AlbumCover` -> core's `RemoteMediaSource`), resolved off
 /// the UI thread like every other tile (the store returns the best tier instantly and fetches

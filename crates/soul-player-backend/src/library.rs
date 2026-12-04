@@ -1036,6 +1036,23 @@ impl Library {
         self.inner.duration_of(id)
     }
 
+    /// The parsed lyrics for track `id`: a paired `.lrc`/`.txt` side file (read,
+    /// decoded, parsed) when present, else the track's embedded lyric text. `None`
+    /// when neither exists. Reads a side file off disk, so callers run it off the
+    /// UI thread (the app's single-slot lyrics cache does, on a now-playing change).
+    #[must_use]
+    pub fn lyrics_for(&self, id: u32) -> Option<soul_audio_lyrics::Lyrics> {
+        self.inner.lyrics_for(id)
+    }
+
+    /// Whether track `id` has any lyrics (a paired side file or an embedded lyric
+    /// tag). Cheap: catalog-only, reads neither the audio nor the side file, so the
+    /// UI can gate a lyrics affordance without the disk read `lyrics_for` does.
+    #[must_use]
+    pub fn has_lyrics(&self, id: u32) -> bool {
+        self.inner.has_lyrics(id)
+    }
+
     /// The sample range `id` plays within its shared image file, for a cue-sheet
     /// virtual track; `None` for an ordinary track that plays its whole file. The
     /// `TrackSource::open_playback` override uses this to decide between

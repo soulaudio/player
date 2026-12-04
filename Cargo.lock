@@ -1560,6 +1560,7 @@ dependencies = [
  "soul-audio-index",
  "soul-audio-library",
  "soul-audio-loudness",
+ "soul-audio-lyrics",
  "soul-audio-multicatalog",
  "soul-audio-playlist",
  "soul-audio-queue",

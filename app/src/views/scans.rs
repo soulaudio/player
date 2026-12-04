@@ -125,9 +125,19 @@ fn cell(
             .radius(radius::SM)
             .fill(p.muted);
     }
-    let frame = s
-        .media
-        .scan_image(item, model.album, DisplaySize { px: CELL, scale });
+    // Decode at the cell's ACTUAL longest side, not the fixed `CELL` minimum: `grid::columns`
+    // stretches `cell_w` past `CELL` to fill the row, and a tall booklet page makes `cell_h` up to
+    // 3x `cell_w`, so requesting a flat `CELL` left every preview upscaling a 176pt thumb (blurry,
+    // worst on tall scans). The bucketing folds nearby sizes together so a minor resize doesn't
+    // re-decode, and core's DCT-scaled JPEG path keeps the larger thumb cheap.
+    let frame = s.media.scan_image(
+        item,
+        model.album,
+        DisplaySize {
+            px: cell_w.max(cell_h),
+            scale,
+        },
+    );
     let image = frame.full;
     // The ThumbHash placeholder (a tiny blurred preview) the media slice already returned; drawn
     // while the sharp thumb is still decoding so a revisit fills instantly instead of flashing a

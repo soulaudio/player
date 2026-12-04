@@ -403,6 +403,13 @@ artist.discography:
   zh: '唱片集'
   cs: 'Diskografie'
   ja: 'ディスコグラフィー'
+artist.appearsOn:
+  en: 'Appears on'
+  de: 'Mitgewirkt bei'
+  es: 'Colabora en'
+  zh: '参与作品'
+  cs: 'Hostuje na'
+  ja: '参加作品'
 artist.showMore:
   en: 'Show more'
   de: 'Mehr anzeigen'

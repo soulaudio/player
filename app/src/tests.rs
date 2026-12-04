@@ -18998,25 +18998,30 @@ fn scan_library_probe() {
     // Drain the EXACT requested tier (`image_pair`'s `sharp`, NOT `image().full`, which stands in
     // with the lower-tier thumb blur-up while the real tier is still decoding), timing request ->
     // full-res-landed. Returns ([w,h], ms), or None on timeout/error.
+    // Decode the exact requested tier. Ok(([w,h], ms)) decoded; Err distinguishes a real decode
+    // ERROR (core produced a tier but it failed to decode) from a TIMEOUT (never produced a tier).
     let drain_sharp = |s: &State,
                        a: soul_player_host::AlbumUidRef,
                        idx: u32,
                        want: DisplaySize|
-     -> Option<([u32; 2], u128)> {
+     -> Result<([u32; 2], u128), String> {
         let req = crate::media::MediaRequest::Scan {
             source_uid: a.source_uid,
             album_uid: a.album_uid,
             index: idx,
         };
         let t = Instant::now();
-        let deadline = t + Duration::from_secs(20);
+        let deadline = t + Duration::from_secs(120);
         loop {
             let (sharp, _) = s.media.image_pair(req.clone(), want);
             if let Some(img) = sharp {
-                return img.wait().ok().map(|d| (d, t.elapsed().as_millis()));
+                return match img.wait() {
+                    Ok(d) => Ok((d, t.elapsed().as_millis())),
+                    Err(e) => Err(format!("DECODE-ERR {e:?}")),
+                };
             }
             if Instant::now() > deadline {
-                return None;
+                return Err(format!("TIMEOUT {}s", t.elapsed().as_secs()));
             }
             s.media.pump();
             std::thread::sleep(Duration::from_millis(2));
@@ -19043,17 +19048,17 @@ fn scan_library_probe() {
             // THUMB (grid cell) then VIEWER (full-screen), each the real tier.
             let th = drain_sharp(&s, *a, it.index, thumb);
             let vw = drain_sharp(&s, *a, it.index, viewer);
-            if let Some(([tw, th_], tms)) = th {
+            if let Ok(([tw, th_], tms)) = th {
                 thumb_px.push(tw.max(th_));
                 thumb_ms.push(tms);
             }
             match vw {
-                Some(([w, h], ms)) => {
+                Ok(([w, h], ms)) => {
                     view_px.push(w.max(h));
                     view_ms.push(ms);
-                    per.push(format!("{w}x{h}/{ms}ms"));
+                    per.push(format!("#{} {:?} {w}x{h}/{ms}ms", it.index, it.role));
                 }
-                None => per.push("MISS".into()),
+                Err(e) => per.push(format!("#{} {:?} {e}", it.index, it.role)),
             }
         }
         // Warm re-request of every viewer tier -> pure cache hit.
@@ -19100,4 +19105,31 @@ fn scan_library_probe() {
     eprintln!(
         "VIEWER tier: decode median {vm_med}ms / max {vm_max}ms; resolution median {vp_med}px / max {vp_max}px"
     );
+}
+
+/// Manual: decode specific image files DIRECTLY through core's `decode_local_image` (no library,
+/// no pool, no scan indexing), to isolate whether a huge source image decodes, fails, or is just
+/// slow. `None` means core rejected or failed it (size limit / decode error).
+/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --bin soul-player decode_image_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "manual: set SOUL_DECODE_PROBE to ;-separated image paths"]
+fn decode_image_probe() {
+    use std::time::Instant;
+    let Ok(paths) = std::env::var("SOUL_DECODE_PROBE") else {
+        eprintln!("SKIP: set SOUL_DECODE_PROBE to ;-separated image paths");
+        return;
+    };
+    for p in paths.split(';').filter(|p| !p.is_empty()) {
+        let kb = std::fs::metadata(p).map_or(0, |m| m.len() / 1024);
+        let t = Instant::now();
+        match soul_player_host::media::decode_local_image(std::path::Path::new(p), 2048) {
+            Some(img) => eprintln!(
+                "OK {}x{} in {:?}  ({kb} KB)  {p}",
+                img.w,
+                img.h,
+                t.elapsed()
+            ),
+            None => eprintln!("FAIL->None in {:?}  ({kb} KB)  {p}", t.elapsed()),
+        }
+    }
 }

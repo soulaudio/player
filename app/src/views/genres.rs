@@ -34,6 +34,10 @@ use crate::views::track_row::{
 pub(crate) struct Genre {
     pub(crate) name: String,
     ids: Vec<u32>,
+    /// Summed track duration (seconds), accumulated once at group time so the detail header
+    /// doesn't re-sum (and re-hash the library fingerprint via `s.track`) over every member track
+    /// on every frame. A dominant genre is ~O(library), so the per-frame sum was a real stall.
+    total_secs: f64,
     remote_source: Option<String>,
 }
 
@@ -54,11 +58,13 @@ pub(crate) fn group_genres(library: &[TrackView]) -> Vec<Genre> {
             genres.push(Genre {
                 name,
                 ids: Vec::new(),
+                total_secs: 0.0,
                 remote_source: None, // resolved below, once every member track is known
             });
             genres.len() - 1
         });
         genres[i].ids.push(t.id);
+        genres[i].total_secs += t.duration_secs;
     }
     // See `group_albums`' matching second pass: a track id -> remote_source map
     // avoids an O(n²) `library.iter().find` per id.
@@ -233,16 +239,12 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .padding(space::PANE);
     };
 
-    let total: f64 = genre
-        .ids
-        .iter()
-        .filter_map(|id| s.track(*id))
-        .map(|t| t.duration_secs)
-        .sum();
+    // `total_secs` is summed once at group time (memoized by library fingerprint), NOT re-summed
+    // per frame over every member track (which also re-hashed the fingerprint via each `s.track`).
     let meta = format!(
         "{} · {}",
         crate::views::library::tracks_label(genre.ids.len()),
-        fmt_total_dur(total)
+        fmt_total_dur(genre.total_secs)
     );
 
     // A deterministic generated cover seeded from the genre name (the same seed-art the
@@ -430,6 +432,10 @@ mod tests {
         assert_eq!(genres[1].ids, vec![2]);
         // A None/blank genre falls under the shared Unknown bucket.
         assert_eq!(genres[2].ids, vec![4]);
+        // Duration is summed once at group time (each `tv` is 1.0s), so the detail header reads it
+        // off the struct instead of re-summing + re-hashing the fingerprint per frame.
+        assert_eq!(genres[0].total_secs, 2.0, "Rock = two 1.0s tracks");
+        assert_eq!(genres[1].total_secs, 1.0);
     }
 
     /// A genre's `remote_source` is the unanimous host across every one of its

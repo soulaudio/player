@@ -239,37 +239,67 @@ fn grain_hash(x: i32, y: i32, seed: u32) -> f32 {
 /// (cleaner than black specks muddying a dark wash); `|residual|` -> alpha, so plain src-over alpha
 /// (rune has no blend modes) textures without greying. The overlay opacity sets the final strength.
 fn make_grain(dim: u32, dark: bool) -> rune::Pixels {
+    let pixels = rune::Pixels::new();
+    pixels.set(dim, dim, grain_rgba(dim, dark));
+    pixels
+}
+
+/// The pure RGBA bytes of the grain tile (the GPU-free half of [`make_grain`], split out so the
+/// interior fast-path can be tested byte-for-byte against the simple all-wrap reference).
+fn grain_rgba(dim: u32, dark: bool) -> Vec<u8> {
     let d = dim as usize;
     let n = d * d;
-    // White-noise field in [0, 1], then high-pass it below.
+    // White-noise field in [0, 1], then high-pass it below. Nested x/y fill avoids a per-pixel
+    // `i % d` / `i / d` division.
     let mut w = vec![0f32; n];
-    for (i, v) in w.iter_mut().enumerate() {
-        *v = grain_hash((i % d) as i32, (i / d) as i32, 0x9e37_79b9);
+    for y in 0..d {
+        let row = y * d;
+        for x in 0..d {
+            w[row + x] = grain_hash(x as i32, y as i32, 0x9e37_79b9);
+        }
     }
     let di = d as i32;
-    // Toroidal fetch, so the tile has no edge seam.
+    // Toroidal fetch for the 1-px border ONLY, so the tile has no edge seam; the interior (the vast
+    // majority of a up-to-2048^2 tile) indexes its 8 neighbours DIRECTLY below, so the hot path pays
+    // no `rem_euclid` (two per neighbour x eight neighbours x millions of pixels is what made this
+    // build a UI-thread hitch on a resize/theme change). Byte-identical output to the all-wrap form.
     let at = |x: i32, y: i32| w[(y.rem_euclid(di) as usize) * d + x.rem_euclid(di) as usize];
     let rgb = if dark { 255u8 } else { 0u8 };
+    let encode = |hp: f32| ((hp * GRAIN_SPREAD).abs().min(1.0) * 255.0) as u8;
     let mut rgba = vec![0u8; n * 4];
     let (chunks, _) = rgba.as_chunks_mut::<4>();
-    for (i, px) in chunks.iter_mut().enumerate() {
-        let (x, y) = ((i % d) as i32, (i / d) as i32);
-        // High-pass = centre minus the mean of its 8 neighbours (a 3x3 Laplacian-of-mean).
-        let neigh = at(x - 1, y - 1)
-            + at(x, y - 1)
-            + at(x + 1, y - 1)
-            + at(x - 1, y)
-            + at(x + 1, y)
-            + at(x - 1, y + 1)
-            + at(x, y + 1)
-            + at(x + 1, y + 1);
-        let hp = w[i] - neigh / 8.0;
-        let a = ((hp * GRAIN_SPREAD).abs().min(1.0) * 255.0) as u8;
-        *px = [rgb, rgb, rgb, a];
+    for y in 0..d {
+        let row = y * d;
+        let interior_y = y > 0 && y + 1 < d;
+        for x in 0..d {
+            let i = row + x;
+            // High-pass = centre minus the mean of its 8 neighbours (a 3x3 Laplacian-of-mean).
+            let neigh = if interior_y && x > 0 && x + 1 < d {
+                let (up, down) = (i - d, i + d);
+                w[up - 1]
+                    + w[up]
+                    + w[up + 1]
+                    + w[i - 1]
+                    + w[i + 1]
+                    + w[down - 1]
+                    + w[down]
+                    + w[down + 1]
+            } else {
+                let (xi, yi) = (x as i32, y as i32);
+                at(xi - 1, yi - 1)
+                    + at(xi, yi - 1)
+                    + at(xi + 1, yi - 1)
+                    + at(xi - 1, yi)
+                    + at(xi + 1, yi)
+                    + at(xi - 1, yi + 1)
+                    + at(xi, yi + 1)
+                    + at(xi + 1, yi + 1)
+            };
+            let hp = w[i] - neigh / 8.0;
+            chunks[i] = [rgb, rgb, rgb, encode(hp)];
+        }
     }
-    let pixels = rune::Pixels::new();
-    pixels.set(dim, dim, rgba);
-    pixels
+    rgba
 }
 
 /// Extract three dominant colours from a small sRGB RGBA buffer (a decoded ThumbHash) by k-means.
@@ -1481,6 +1511,44 @@ mod tests {
                 scale: 2.0
             })
         );
+    }
+
+    #[test]
+    fn grain_interior_fast_path_matches_the_wrapped_reference() {
+        // The optimized interior (direct-index, no `rem_euclid`) must be BYTE-IDENTICAL to the
+        // simple all-toroidal-wrap form it replaced, for every pixel including the 1-px border.
+        let dim = 13u32; // odd + small, so both the border and a non-trivial interior are exercised
+        let d = dim as usize;
+        let got = grain_rgba(dim, true);
+        // Independent reference: full white-noise field + an all-wrap high-pass at every pixel.
+        let mut w = vec![0f32; d * d];
+        for y in 0..d {
+            for x in 0..d {
+                w[y * d + x] = grain_hash(x as i32, y as i32, 0x9e37_79b9);
+            }
+        }
+        let di = d as i32;
+        let at = |x: i32, y: i32| w[(y.rem_euclid(di) as usize) * d + x.rem_euclid(di) as usize];
+        for y in 0..d {
+            for x in 0..d {
+                let (xi, yi) = (x as i32, y as i32);
+                let neigh = at(xi - 1, yi - 1)
+                    + at(xi, yi - 1)
+                    + at(xi + 1, yi - 1)
+                    + at(xi - 1, yi)
+                    + at(xi + 1, yi)
+                    + at(xi - 1, yi + 1)
+                    + at(xi, yi + 1)
+                    + at(xi + 1, yi + 1);
+                let hp = w[y * d + x] - neigh / 8.0;
+                let expect = ((hp * GRAIN_SPREAD).abs().min(1.0) * 255.0) as u8;
+                assert_eq!(
+                    got[(y * d + x) * 4 + 3],
+                    expect,
+                    "alpha mismatch at ({x},{y})"
+                );
+            }
+        }
     }
 
     #[test]

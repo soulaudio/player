@@ -760,6 +760,58 @@ where
     Ok(())
 }
 
+/// Follow the system DEFAULT output device when it changes (e.g. plug in headphones).
+///
+/// When output is in "system default" mode (`applied.device == None`) and the OS default
+/// moved from `current_device` (the device the live sink opened on) to a different
+/// `new_default`, rebuild the sink onto the new default via a gapless build-then-swap
+/// (`swap_sink` preserves playback position + ReplayGain), exactly as a different-device
+/// change does. Returns `Some(new_default_name)` when it rebuilt (the caller updates its
+/// remembered device), or `None` when there is nothing to do: a pinned device (respect the
+/// user's explicit choice), an unknown current/new name, or already on the default.
+///
+/// # Errors
+/// Propagates a `build` / `swap_sink` failure so the caller can latch and retry; the deck
+/// is left on its previous sink (the new sink is built first and only swapped on success).
+pub fn follow_default_if_changed<K, D, FBuild>(
+    player: &mut ServicePlayer<K, D>,
+    applied: &OutputConfig,
+    current_device: Option<&str>,
+    new_default: Option<&str>,
+    build: FBuild,
+) -> anyhow::Result<Option<String>>
+where
+    K: Sink,
+    D: SeekableDecoder,
+    FBuild: Fn(&OutputConfig) -> anyhow::Result<K>,
+{
+    // Only follow the default when the user is ON "system default"; never override an
+    // explicitly chosen device.
+    if applied.device.is_some() {
+        return Ok(None);
+    }
+    // Need both names to compare; if either is unknown, do nothing (never rebuild-loop).
+    let (Some(cur), Some(new)) = (current_device, new_default) else {
+        return Ok(None);
+    };
+    if cur == new {
+        return Ok(None); // already on the current default
+    }
+    // The default moved. Build the new sink FIRST (`build(applied)` with device == None
+    // opens the now-current default), then swap it in gapless; the old sink drops on swap.
+    let new_sink = build(applied)?;
+    player
+        .deck_mut()
+        .swap_sink(new_sink)
+        .map_err(|e| anyhow::anyhow!("swap_sink for default-device follow: {e:?}"))?;
+    tracing::info!(
+        from = cur,
+        to = new,
+        "output followed the system default device"
+    );
+    Ok(Some(new.to_owned()))
+}
+
 /// What a failed `pump()` means for the actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PumpFailure {
@@ -2708,6 +2760,147 @@ mod tests {
             last.abs() < 1_000_000 && last != 0,
             "steady on song 0 after the re-arm"
         );
+    }
+
+    // --- follow the system default output device (headphones take over) --------
+    // When output is on "system default" and the OS default moves (plug in
+    // headphones), `follow_default_if_changed` rebuilds the sink onto the new
+    // default and playback continues on it. A capturing sink is tagged with the
+    // device it stands in for so the test can read which device the deck is on.
+
+    fn cap_player_named(name: &str) -> ServicePlayer<CapturingSink, ConstDecoder> {
+        let deck = Deck::new(CapturingSink::new_named(RATE, 2, name), Quality::Hq);
+        let engine = Engine::new(deck, queue_for(Vec::new()));
+        Player::new(engine, u64::from(RATE))
+    }
+
+    /// Song 0 is tiny; the others are millions (all 24-bit-safe), so the captured
+    /// stream says WHICH song is playing after the device swap.
+    fn song_values(id: u32) -> (u64, i32) {
+        let value = match id {
+            0 => 1_000,
+            1 => 4_000_000,
+            2 => 8_000_000,
+            _ => 0,
+        };
+        (LONG, value)
+    }
+
+    #[test]
+    fn follow_default_rebuilds_on_the_new_default_and_keeps_playing() {
+        let mut p = cap_player_named("Speakers");
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive_cap(&mut p, 5, song_values);
+        assert_eq!(p.deck().sink().name.as_deref(), Some("Speakers"));
+        assert!(
+            p.deck().sink().written.iter().any(|&s| s != 0),
+            "playing on Speakers"
+        );
+
+        // Headphones plugged in: the OS default moved Speakers -> Headphones, and the
+        // user is on "system default".
+        let follow = OutputConfig::default(); // device: None
+        let built = follow_default_if_changed(
+            &mut p,
+            &follow,
+            Some("Speakers"),
+            Some("Headphones"),
+            |_cfg| Ok(CapturingSink::new_named(RATE, 2, "Headphones")),
+        )
+        .unwrap();
+        assert_eq!(
+            built.as_deref(),
+            Some("Headphones"),
+            "it rebuilt onto the new default device"
+        );
+        assert_eq!(
+            p.deck().sink().name.as_deref(),
+            Some("Headphones"),
+            "the deck is now on the headphones"
+        );
+
+        // Playback CONTINUES on headphones: the same song keeps producing audio on
+        // the new (fresh) sink, never a different song, and never stopped.
+        drive_cap(&mut p, 5, song_values);
+        let w = &p.deck().sink().written;
+        assert!(!w.is_empty(), "audio flows on the new device");
+        assert!(
+            w.iter().all(|&s| s.abs() < 1_000_000),
+            "the resumed audio is still song 0 (small DC), not a different song"
+        );
+        let tick = project_tick(&p, 1.0, false);
+        assert_eq!(tick.now_playing_id, Some(0), "same song still playing");
+        assert_eq!(tick.state, PlayState::Playing);
+    }
+
+    #[test]
+    fn a_pinned_device_does_not_follow_the_default() {
+        let mut p = cap_player_named("Speakers");
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive_cap(&mut p, 5, song_values);
+
+        // The user PINNED "Speakers". The default moving to Headphones must NOT override it.
+        let pinned = OutputConfig {
+            device: Some("Speakers".to_owned()),
+            ..OutputConfig::default()
+        };
+        let built = follow_default_if_changed(
+            &mut p,
+            &pinned,
+            Some("Speakers"),
+            Some("Headphones"),
+            |_cfg| panic!("a pinned device must never be rebuilt by a default change"),
+        )
+        .unwrap();
+        assert!(built.is_none(), "a pinned device is never followed");
+        assert_eq!(
+            p.deck().sink().name.as_deref(),
+            Some("Speakers"),
+            "still on the pinned device"
+        );
+    }
+
+    #[test]
+    fn follow_default_is_a_noop_when_the_default_is_unchanged() {
+        let mut p = cap_player_named("Speakers");
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive_cap(&mut p, 5, song_values);
+
+        // Same default as the live device -> nothing to do (no spurious rebuild loop).
+        let built = follow_default_if_changed(
+            &mut p,
+            &OutputConfig::default(),
+            Some("Speakers"),
+            Some("Speakers"),
+            |_cfg| panic!("must not rebuild when the default is unchanged"),
+        )
+        .unwrap();
+        assert!(built.is_none());
+        assert_eq!(p.deck().sink().name.as_deref(), Some("Speakers"));
     }
 
     #[test]

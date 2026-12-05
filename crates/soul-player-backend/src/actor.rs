@@ -20,9 +20,9 @@ use soul_audio_engine::{Engine, Provided};
 
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
-    apply_replay_gain, classify_pump_error, handle_device_lost, maybe_apply_output_change,
-    maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
-    rebuild_output_sink,
+    apply_replay_gain, classify_pump_error, follow_default_if_changed, handle_device_lost,
+    maybe_apply_output_change, maybe_switch_native_rate, project_queue, project_signal_path,
+    project_tick, queue_for, rebuild_output_sink,
 };
 use crate::library::{PlaybackDecoder, TrackSource};
 use crate::loudness::LoudnessCache;
@@ -117,18 +117,20 @@ impl AudioPlayer {
     /// config the pump watches. `on_event` is called from the pump thread on every
     /// emitted event. `library` is the initial `id → path` map (swap later via
     /// [`set_library`](Self::set_library)).
-    pub fn spawn<K, Mk, Pk, Ev>(
+    pub fn spawn<K, Mk, Pk, Ev, Df>(
         make_sink: Mk,
         make_park: Pk,
         output_desired: Arc<Mutex<OutputConfig>>,
         library: Arc<dyn TrackSource>,
         on_event: Ev,
+        default_name_provider: Df,
     ) -> Self
     where
         K: Sink + 'static,
         Mk: Fn(&OutputConfig) -> anyhow::Result<K> + Send + 'static,
         Pk: Fn() -> K + Send + 'static,
         Ev: Fn(Event) + Send + 'static,
+        Df: Fn() -> Option<String> + Send + 'static,
     {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let library = Arc::new(Mutex::new(library));
@@ -152,6 +154,7 @@ impl AudioPlayer {
                     cmd_rx,
                     loader_lib,
                     on_event,
+                    default_name_provider,
                 );
             })
             .expect("spawn pump thread");
@@ -243,18 +246,69 @@ fn read_rg_tags(path: &Path) -> RgInfo {
     }
 }
 
-fn pump_thread<K, Mk, Pk, Ev>(
+/// The per-loop "follow the system default output device" step, extracted from
+/// `pump_thread` to keep it under the cognitive-complexity bound. In "system default" mode
+/// (`output_applied.device == None`), on a throttled cadence, if the OS default moved from
+/// `current_output_device` to a different name, rebuild onto the new default (gapless,
+/// position preserved) and update `current_output_device`. A pinned device is left alone.
+fn follow_default_step<K, Mk, Df>(
+    player: &mut ServicePlayer<K, PlaybackDecoder>,
+    output_applied: &OutputConfig,
+    output_live: bool,
+    make_sink: &Mk,
+    default_name_provider: &Df,
+    current_output_device: &mut Option<String>,
+    last_default_check: &mut Instant,
+) where
+    K: Sink,
+    Mk: Fn(&OutputConfig) -> anyhow::Result<K>,
+    Df: Fn() -> Option<String>,
+{
+    // How often to re-check the default. The lookup is itself cached ~5 s in
+    // soul-audio-desktop, so this only needs to be frequent enough that the switch feels
+    // prompt without polling cpal every audio block.
+    const FOLLOW_DEFAULT_EVERY: Duration = Duration::from_millis(1500);
+    if !(output_live
+        && output_applied.device.is_none()
+        && last_default_check.elapsed() >= FOLLOW_DEFAULT_EVERY)
+    {
+        return;
+    }
+    *last_default_check = Instant::now();
+    let new_default = default_name_provider();
+    if new_default.as_deref() == current_output_device.as_deref() {
+        return;
+    }
+    match follow_default_if_changed(
+        player,
+        output_applied,
+        current_output_device.as_deref(),
+        new_default.as_deref(),
+        make_sink,
+    ) {
+        Ok(Some(dev)) => *current_output_device = Some(dev),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            error = %format!("{e:#}"),
+            "following the system default device failed; kept the current output"
+        ),
+    }
+}
+
+fn pump_thread<K, Mk, Pk, Ev, Df>(
     make_sink: Mk,
     make_park: Pk,
     output_desired: Arc<Mutex<OutputConfig>>,
     cmd_rx: Receiver<Command>,
     library: Arc<Mutex<Arc<dyn TrackSource>>>,
     on_event: Ev,
+    default_name_provider: Df,
 ) where
     K: Sink + 'static,
     Mk: Fn(&OutputConfig) -> anyhow::Result<K>,
     Pk: Fn() -> K,
     Ev: Fn(Event),
+    Df: Fn() -> Option<String>,
 {
     // The output config the current sink was built for. Starts at the host's desired
     // config (the initial sink below), and tracks it: when the host mutates the shared
@@ -282,6 +336,14 @@ fn pump_thread<K, Mk, Pk, Ev>(
     let engine = Engine::new(deck, queue_for(Vec::new()));
     let mut player: ServicePlayer<K, PlaybackDecoder> =
         Player::new(engine, u64::from(rate).saturating_mul(3)); // ~3 s prev threshold
+
+    // Follow-the-default state: the device the live sink opened on (the pinned name, or
+    // the current system default at build time) and when the default was last checked.
+    let mut current_output_device = output_applied
+        .device
+        .clone()
+        .or_else(&default_name_provider);
+    let mut last_default_check = Instant::now();
 
     let (req_tx, req_rx) = mpsc::channel::<u32>();
     let (res_tx, res_rx) = mpsc::channel::<(u32, RgInfo, anyhow::Result<PlaybackDecoder>)>();
@@ -492,6 +554,7 @@ fn pump_thread<K, Mk, Pk, Ev>(
         //     doesn't hit device-in-use. A strict-only change is just recorded. On a
         //     failure it restores the old device (playback never dies) and we LATCH
         //     the failing config so we don't park/rebuild it every block.
+        let applied_before = output_applied.clone();
         {
             // Fast path: in the steady LIVE state the desired output config already
             // equals what's applied and there's no latched failure, so there is nothing
@@ -569,6 +632,28 @@ fn pump_thread<K, Mk, Pk, Ev>(
                 }
             }
         }
+
+        // If a user output change rebuilt the sink above, update which device we are on.
+        if output_applied != applied_before {
+            current_output_device = output_applied
+                .device
+                .clone()
+                .or_else(&default_name_provider);
+        }
+
+        // 2d. Follow the system DEFAULT output device: in "system default" mode, if the OS
+        //     default moved from the device the live sink is on (e.g. headphones were just
+        //     plugged in), rebuild onto the new default so output follows. Never overrides
+        //     an explicitly chosen device. Extracted to keep this fn under the complexity bound.
+        follow_default_step(
+            &mut player,
+            &output_applied,
+            output_live,
+            &make_sink,
+            &default_name_provider,
+            &mut current_output_device,
+            &mut last_default_check,
+        );
 
         // 3. Pump one block (paced by the real sink's backpressure; NullSink
         //    returns immediately, so tests run briefly then drop the actor). While
@@ -1099,6 +1184,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         player.send(Command::PlayContext {
@@ -1144,6 +1230,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         player.send(Command::PlayContext {
@@ -1209,6 +1296,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         player.send(Command::PlayContext {
@@ -1325,6 +1413,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // Repeat::All so playback never ends under the no-backpressure test sink, the switch
@@ -1398,6 +1487,225 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// End-to-end: in "system default" mode, when the OS default output device moves
+    /// (the user plugs in headphones), the pump FOLLOWS it -- rebuilds the sink onto the
+    /// new default and audio keeps flowing -- without the host touching the output config.
+    /// The default-name provider is injected so this is deterministic (no real device).
+    #[test]
+    fn plugging_headphones_follows_the_system_default_end_to_end() {
+        use crate::testutil::ConfigSink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("sas_actor_follow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+
+        let frames = Arc::new(AtomicUsize::new(0));
+        // The current OS default device (what the provider reports). Starts "Speakers".
+        let default_dev = Arc::new(Mutex::new(Some("Speakers".to_string())));
+        // Every device the pump actually opens (cfg.device, else the current default).
+        let builds: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        // "system default" mode: no pinned device.
+        let desired = Arc::new(Mutex::new(OutputConfig::default()));
+
+        let make_sink = {
+            let frames = Arc::clone(&frames);
+            let default_dev = Arc::clone(&default_dev);
+            let builds = Arc::clone(&builds);
+            move |cfg: &OutputConfig| -> anyhow::Result<ConfigSink> {
+                // The effective device: a pinned name, else the current system default.
+                let dev = cfg
+                    .device
+                    .clone()
+                    .or_else(|| default_dev.lock().unwrap().clone());
+                builds.lock().unwrap().push(dev.clone());
+                Ok(ConfigSink::new(
+                    dev,
+                    cfg.exclusive,
+                    48_000,
+                    2,
+                    Arc::clone(&frames),
+                ))
+            }
+        };
+        let make_park = {
+            let frames = Arc::clone(&frames);
+            move || ConfigSink::new(None, false, 48_000, 2, Arc::clone(&frames))
+        };
+        let default_provider = {
+            let default_dev = Arc::clone(&default_dev);
+            move || default_dev.lock().unwrap().clone()
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            make_sink,
+            make_park,
+            Arc::clone(&desired),
+            {
+                let c = Arc::clone(&lib);
+                let d: Arc<dyn TrackSource> = c;
+                d
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            default_provider,
+        );
+
+        // Repeat::All so playback never ends under the no-backpressure test sink.
+        player.send(Command::SetRepeat(crate::types::RepeatMode::All));
+        player.send(Command::PlayContext {
+            ids: vec![0, 1],
+            start: 0,
+        });
+        assert!(
+            wait_for_now_playing(&ev_rx, 0, 2.0),
+            "track 0 never started"
+        );
+        assert!(
+            frames.load(Ordering::Relaxed) > 0,
+            "audio flowing on Speakers"
+        );
+
+        // Headphones plugged in: the OS default moves Speakers -> Headphones.
+        *default_dev.lock().unwrap() = Some("Headphones".to_string());
+
+        // The pump re-checks the default on its own cadence and rebuilds onto it.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut followed = false;
+        while Instant::now() < deadline {
+            if builds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.as_deref() == Some("Headphones"))
+            {
+                followed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            followed,
+            "the pump did not follow the default to Headphones; builds = {:?}",
+            builds.lock().unwrap()
+        );
+
+        // Audio keeps flowing AFTER following onto headphones.
+        let frames_at_switch = frames.load(Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut flowing = false;
+        while Instant::now() < deadline {
+            if frames.load(Ordering::Relaxed) > frames_at_switch + 1000 {
+                flowing = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(flowing, "audio stopped after following to headphones");
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end: a PINNED device is never overridden by a default change. Plugging
+    /// headphones must NOT move output off the explicitly chosen device.
+    #[test]
+    fn a_pinned_device_ignores_a_system_default_change_end_to_end() {
+        use crate::testutil::ConfigSink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("sas_actor_pinned_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+
+        let frames = Arc::new(AtomicUsize::new(0));
+        let default_dev = Arc::new(Mutex::new(Some("Speakers".to_string())));
+        let builds: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        // PINNED to a specific device.
+        let desired = Arc::new(Mutex::new(OutputConfig {
+            device: Some("Studio Monitors".to_string()),
+            ..OutputConfig::default()
+        }));
+
+        let make_sink = {
+            let frames = Arc::clone(&frames);
+            let default_dev = Arc::clone(&default_dev);
+            let builds = Arc::clone(&builds);
+            move |cfg: &OutputConfig| -> anyhow::Result<ConfigSink> {
+                let dev = cfg
+                    .device
+                    .clone()
+                    .or_else(|| default_dev.lock().unwrap().clone());
+                builds.lock().unwrap().push(dev.clone());
+                Ok(ConfigSink::new(
+                    dev,
+                    cfg.exclusive,
+                    48_000,
+                    2,
+                    Arc::clone(&frames),
+                ))
+            }
+        };
+        let make_park = {
+            let frames = Arc::clone(&frames);
+            move || ConfigSink::new(None, false, 48_000, 2, Arc::clone(&frames))
+        };
+        let default_provider = {
+            let default_dev = Arc::clone(&default_dev);
+            move || default_dev.lock().unwrap().clone()
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            make_sink,
+            make_park,
+            Arc::clone(&desired),
+            {
+                let c = Arc::clone(&lib);
+                let d: Arc<dyn TrackSource> = c;
+                d
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            default_provider,
+        );
+
+        player.send(Command::SetRepeat(crate::types::RepeatMode::All));
+        player.send(Command::PlayContext {
+            ids: vec![0, 1],
+            start: 0,
+        });
+        assert!(
+            wait_for_now_playing(&ev_rx, 0, 2.0),
+            "track 0 never started"
+        );
+        assert!(
+            frames.load(Ordering::Relaxed) > 0,
+            "audio flowing on the pinned device"
+        );
+
+        // Headphones plugged in (the default moves), but we are pinned.
+        *default_dev.lock().unwrap() = Some("Headphones".to_string());
+
+        // Wait out several follow-check cadences; the pump must NEVER rebuild onto Headphones.
+        std::thread::sleep(Duration::from_millis(3500));
+        let seen = builds.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|d| d.as_deref() == Some("Headphones")),
+            "a pinned device must not follow the default; builds = {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|d| d.as_deref() == Some("Studio Monitors")),
+            "output stayed on the pinned device throughout; builds = {seen:?}"
+        );
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The STRICT-blocking regression: when the output sink can't be built at startup
     /// (e.g. strict exclusive-or-stop and the device is in use), the pump must NOT die,
     /// a dead pump can't observe the user toggling exclusive/strict off or the device
@@ -1446,6 +1754,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // The initial strict build FAILS, the old code would `return` here and the pump
@@ -1573,6 +1882,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // Play library A; confirm A's 2 s track 0 is the now-playing track.
@@ -1621,6 +1931,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // Repeat::All means the player never becomes inactive on its own;

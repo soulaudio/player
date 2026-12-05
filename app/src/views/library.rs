@@ -276,7 +276,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         // whatever Settings tab was last open, mirroring the titlebar's
                         // "open sources settings". `set_settings_tab` also refreshes
                         // remote health on the way in.
-                        s.route = crate::Route::Settings;
+                        crate::navigate_to(s, crate::Route::Settings, None, None, None, None);
                         crate::set_settings_tab(s, crate::SettingsTab::MusicData);
                     }),
             );

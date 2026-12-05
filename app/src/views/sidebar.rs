@@ -26,7 +26,7 @@ pub const COLLAPSE_THRESHOLD: f32 = 200.0;
 /// Width of the collapsed rail (the old app's `CollapsedSidebarStrip`, `w-3`).
 pub const STRIP_WIDTH: f32 = 12.0;
 /// Width of the invisible drag strip straddling the sidebar's right edge.
-const HANDLE_WIDTH: f32 = 6.0;
+pub(crate) const HANDLE_WIDTH: f32 = 6.0;
 
 /// The app version, shown muted in the footer beside the Settings gear.
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -327,8 +327,7 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                 .radius(radius::MD)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
-                    s.route = Route::Settings;
-                    s.mobile_show_content = true;
+                    crate::navigate_to(s, Route::Settings, None, None, None, None);
                 })
                 .child(icon(&icons::SETTINGS, 16.0).color(if active {
                     p.primary

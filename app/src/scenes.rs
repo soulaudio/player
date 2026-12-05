@@ -1009,6 +1009,63 @@ pub(crate) fn scene_now_playing_light(s: &mut State) {
     s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
 }
+/// Now Playing with the richest-scan album's track playing and its scan thumbnails warmed
+/// headless, so `--snap --scene now-playing-scans` captures the embedded Scans strip with
+/// REAL decoded images (verifies the album-scans path on the Now Playing page).
+pub(crate) fn scene_now_playing_scans(s: &mut State) {
+    scene_queue(s);
+    // The richest-scan album (mirrors `scene_album_scans`).
+    let mut best: Option<(AlbumUidRef, usize)> = None;
+    let mut seen = std::collections::HashSet::new();
+    for a in s.library.iter().filter_map(|t| t.album_ref) {
+        if !seen.insert((a.source_uid, a.album_uid)) {
+            continue;
+        }
+        if let Some(m) = s.scan_model(&a) {
+            let n = m.items.len();
+            if best.is_none_or(|(_, bn)| n > bn) {
+                best = Some((a, n));
+            }
+        }
+    }
+    if let Some((a, _)) = best {
+        if let Some(id) = s
+            .library
+            .iter()
+            .find(|t| t.album_ref == Some(a))
+            .map(|t| t.id)
+        {
+            s.now_playing_id = Some(id);
+            s.np_cover_shown = Some(id);
+            s.playing = true;
+        }
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media.rebind_library(&s.host);
+        s.content_pane_w_px.set(1600.0);
+        if let Some(model) = s.scan_model(&a) {
+            // Warm at the SAME size the NP strip's `cell` requests (`cell_w.max(cell_h)`,
+            // cell_w ~122 at a 1600-wide pane), so the snapshot's cache read hits.
+            let cell_w = 122.0_f32;
+            for it in &model.items {
+                let aspect = it
+                    .dims
+                    .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+                    .clamp(0.3, 3.0);
+                warm_scan_for_scene(
+                    s,
+                    a,
+                    it,
+                    media::DisplaySize {
+                        px: cell_w.max(cell_w * aspect),
+                        scale: 2.0,
+                    },
+                );
+            }
+        }
+    }
+    s.sidebar_collapsed = false;
+    s.route = Route::NowPlaying;
+}
 
 /// Now-playing with a signal path (DSD64 decoded to 44.1 kHz, resampled to a
 /// 48 kHz device, ReplayGain on) so `--snap` can capture the collapsed

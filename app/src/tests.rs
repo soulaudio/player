@@ -15308,6 +15308,93 @@ fn the_open_viewer_navigates_and_closes_from_the_keyboard_via_the_runtime() {
     );
 }
 
+/// DIAGNOSTIC (not an assertion): probe a named album's scan SIDES and scan MODEL against the
+/// real library, to tell whether "no scans in Now Playing" is a genuinely scan-less album or a
+/// resolution bug. Point it with `SOUL_PLAYER_FOLDER` (default `E:/audio-library`) and
+/// `SOUL_PROBE_ALBUM` (default `"ants from up there"`):
+///   cargo test --manifest-path app/Cargo.toml probe_album_scans -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_album_scans() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_album_scans: {} absent", src.display());
+        return;
+    }
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .unwrap_or_else(|_| "ants from up there".to_string())
+        .to_lowercase();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let s = State::new(host);
+    let Some(track) = s.library.iter().find(|t| {
+        t.album
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(&needle))
+    }) else {
+        eprintln!(
+            "probe: no track whose album contains {needle:?} (library has {} tracks)",
+            s.library.len()
+        );
+        return;
+    };
+    eprintln!(
+        "probe: title={:?} album={:?} artist={:?} album_key={} album_ref={:?}",
+        track.title, track.album, track.artist, track.album_key, track.album_ref
+    );
+    let Some(aref) = track.album_ref else {
+        eprintln!("probe: track has NO album_ref -> Now Playing scans_strip returns None");
+        return;
+    };
+    let sides = s.host.album_side_views(aref);
+    let images = sides
+        .iter()
+        .filter(|v| v.kind == soul_player_host::SideKind::Image)
+        .count();
+    eprintln!(
+        "probe: album_side_views total={} image_sides={}",
+        sides.len(),
+        images
+    );
+    match s.scan_model(&aref) {
+        Some(m) => eprintln!(
+            "probe: scan_model = Some (items={}, multi_disc={}) -> Now Playing SHOULD show scans",
+            m.items.len(),
+            m.multi_disc
+        ),
+        None => eprintln!(
+            "probe: scan_model = None (only the cover / no extra scans) -> nothing to show"
+        ),
+    }
+    // What sits ABOVE the scans in the context column: the "More from {artist}" grid.
+    let artist_name = track
+        .album_artist
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .or(track.artist.as_deref())
+        .map(str::to_string);
+    if let Some(name) = artist_name {
+        let artists = s.grouped_artists();
+        if let Some(a) = artists.iter().find(|a| a.name == name) {
+            let disco = s.artist_discography(&a.name, a.ids(), s.album_year);
+            let others = disco
+                .iter()
+                .filter(|alb| alb.key != track.album_key)
+                .count();
+            eprintln!(
+                "probe: artist {:?} discography={} other_albums(more-from)={}",
+                a.name,
+                disco.len(),
+                others
+            );
+        } else {
+            eprintln!("probe: artist {name:?} not found in grouped_artists");
+        }
+    }
+}
+
 /// Read-only verification against the real on-disk library (Phase 1 Task 8). Scans the
 /// real `E:\audio-library` (HOYO-MiX: 52 albums / 2047 tracks) through the real host plus
 /// the app's `scan_model` and the unified media cache into THIS thread's throwaway config dir,

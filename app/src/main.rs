@@ -5736,6 +5736,7 @@ fn main() -> anyhow::Result<()> {
             ("now-playing-empty", scene_now_playing_empty),
             ("now-playing-idle", scene_now_playing_idle),
             ("now-playing-light", scene_now_playing_light),
+            ("now-playing-scans", scene_now_playing_scans),
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-music-scanning", scene_settings_music_scanning),

@@ -1090,6 +1090,8 @@ impl Library {
             // that's millions of fewer catalog decodes AND heap allocations, and the
             // resident `Vec<TrackView>` shares those strings instead of duplicating them.
             let mut artists: HashMap<u32, Option<Arc<str>>> = HashMap::new();
+            // Parallel to `artists`: the primary track artist's entity key per id.
+            let mut artist_keys: HashMap<u32, Option<Arc<str>>> = HashMap::new();
             let mut albums: HashMap<u32, Option<Arc<str>>> = HashMap::new();
             let mut genres: HashMap<u32, Option<Arc<str>>> = HashMap::new();
             let mut metas: HashMap<u32, AlbumMeta> = HashMap::new();
@@ -1133,6 +1135,10 @@ impl Library {
                     .entry(t.artist)
                     .or_insert_with(|| real_name(artist_name(cat, t.artist)).map(Arc::from))
                     .clone();
+                let artist_ek = artist_keys
+                    .entry(t.artist)
+                    .or_insert_with(|| artist_entity_key(cat, t.artist))
+                    .clone();
                 let album = albums
                     .entry(t.album)
                     .or_insert_with(|| real_name(album_title(cat, t.album)).map(Arc::from))
@@ -1170,6 +1176,7 @@ impl Library {
                     id,
                     title: resolve(cat, t.title),
                     artist,
+                    artist_entity_key: artist_ek,
                     album,
                     genre,
                     duration_secs: f64::from(t.duration_ms) / 1000.0,
@@ -1185,6 +1192,7 @@ impl Library {
                     format,
                     album_key: t.album,
                     album_artist: meta.album_artist,
+                    album_artist_entity_key: meta.album_artist_entity_key.clone(),
                     track_no: t.track_no,
                     disc_no: t.disc_no.max(1),
                     disc_count: meta.disc_count,
@@ -1364,6 +1372,14 @@ fn artist_name(cat: &MultiCatalog, id: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
+/// Resolve an artist's entity key (`mbid:`/`name:`/`raw:`) into an owned `String`,
+/// or `None` when the index stores none (len 0) so the UI falls back to the name.
+fn artist_entity_key(cat: &MultiCatalog, id: u32) -> Option<Arc<str>> {
+    let mut buf = [0u8; 128];
+    let n = cat.artist_entity_key(id, &mut buf).ok()?;
+    (n > 0).then(|| Arc::from(String::from_utf8_lossy(&buf[..n]).as_ref()))
+}
+
 /// Resolve a genre's display name (length not known up front) into an owned
 /// `String`, mirroring [`artist_name`]. The raw value is kept by the caller,
 /// the importer's `"Unknown Genre"` is a real browse bucket, so (unlike
@@ -1387,6 +1403,8 @@ struct AlbumMeta {
     release_date: u32,
     disc_count: u16,
     album_artist: Option<Arc<str>>,
+    /// The primary album artist's entity key, for the Main credit view's grouping.
+    album_artist_entity_key: Option<Arc<str>>,
     /// Product-level artist credit (empty when a single album-artist).
     album_artists: Vec<ArtistCredit>,
     /// Various-Artists / compilation release (flag or "Various Artists" album-artist).
@@ -1415,6 +1433,7 @@ fn album_meta(
         release_date: a.release_date.0,
         disc_count: a.disc_count.max(1),
         album_artist,
+        album_artist_entity_key: artist_entity_key(cat, a.album_artist),
         album_artists: credit_list(cat, cat.album_artist_count(album), |i| {
             cat.album_artist(album, i)
         }),
@@ -1439,6 +1458,7 @@ fn credit_list(
             name: resolve(cat, c.credited_name).map_or_else(|| Arc::from(""), Arc::from),
             join_phrase: resolve(cat, c.join_phrase).map_or_else(|| Arc::from(""), Arc::from),
             role: c.role as u8,
+            entity_key: artist_entity_key(cat, c.artist).unwrap_or_else(|| Arc::from("")),
         })
         .collect()
 }

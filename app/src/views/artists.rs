@@ -82,42 +82,79 @@ fn view_allows(view: ArtistCreditView, role: u8) -> bool {
     }
 }
 
-/// The artist names a track is attributed to for grouping, in credit order and
-/// de-duplicated, per the [`ArtistCreditView`]:
+/// The grouping key for a credit: its stable entity key (`mbid:`/`name:`/`raw:`) when
+/// the index supplied one, else the display name itself (so a name-only library groups
+/// exactly as before). Two spellings of one artist that share an entity key fold into
+/// one bucket; without a key, only identical names fold.
+fn grouping_key(entity_key: &str, name: &str) -> String {
+    if entity_key.is_empty() {
+        name.to_string()
+    } else {
+        entity_key.to_string()
+    }
+}
+
+/// The artists a track is attributed to for grouping, in credit order, as
+/// `(grouping key, display name)` pairs de-duplicated BY KEY, per the
+/// [`ArtistCreditView`]:
 ///   - `Main`: the album's product-level (album-artist) credit(s) - the cleanest list.
 ///   - `Performers`: every performing TRACK credit (Main/Featured/Performer), so
 ///     `"A feat. B"` lands under both A and B; composer/production are excluded.
 ///   - `AllCredits`: every credited TRACK artist, including composers and producers.
 ///
 /// An empty multi-credit list falls back to the single `album_artist`/`artist` field
-/// (then the "Unknown" bucket), so a single-artist, single-credit library is unchanged.
-fn attribution_names(t: &TrackView, view: ArtistCreditView) -> Vec<String> {
+/// (with its primary entity key), then the "Unknown" bucket, so a single-artist,
+/// single-credit library is unchanged except that entity keys now merge variants.
+fn attribution(t: &TrackView, view: ArtistCreditView) -> Vec<(String, String)> {
     // Main groups by the album-level product credit; the others by track credits.
     let multi = if view == ArtistCreditView::Main {
         &t.album_artists
     } else {
         &t.artists
     };
-    let mut names: Vec<String> = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for c in multi.iter().filter(|c| view_allows(view, c.role)) {
         let n = c.name.as_ref();
-        if !n.is_empty() && !names.iter().any(|existing| existing == n) {
-            names.push(n.to_string());
+        if n.is_empty() {
+            continue;
+        }
+        let key = grouping_key(&c.entity_key, n);
+        if !out.iter().any(|(k, _)| k == &key) {
+            out.push((key, n.to_string()));
         }
     }
-    if !names.is_empty() {
-        return names;
+    if !out.is_empty() {
+        return out;
     }
-    // Empty / fully-excluded multi-credit list: fall back to the single primary field.
-    let single = if view == ArtistCreditView::Main {
-        t.album_artist.as_deref().or(t.artist.as_deref())
+    // Empty / fully-excluded multi-credit list: fall back to the single primary field
+    // and its entity key (Main uses the album-artist's key; the others the track's).
+    let (single, key) = if view == ArtistCreditView::Main {
+        match t.album_artist.as_deref().filter(|a| !a.is_empty()) {
+            Some(a) => (Some(a), t.album_artist_entity_key.as_deref().unwrap_or("")),
+            None => (
+                t.artist.as_deref().filter(|a| !a.is_empty()),
+                t.artist_entity_key.as_deref().unwrap_or(""),
+            ),
+        }
     } else {
-        t.artist.as_deref()
+        (
+            t.artist.as_deref().filter(|a| !a.is_empty()),
+            t.artist_entity_key.as_deref().unwrap_or(""),
+        )
     };
-    match single.filter(|a| !a.is_empty()) {
-        Some(a) => vec![a.to_string()],
-        None => vec![t!("library.unknown").to_string()],
+    match single {
+        Some(a) => vec![(grouping_key(key, a), a.to_string())],
+        None => {
+            let u = t!("library.unknown").to_string();
+            vec![(u.clone(), u)]
+        }
     }
+}
+
+/// The display names a track is attributed to (grouping keys dropped), for callers
+/// that match by name (the Discography/Appears-On split and the collaborator label).
+fn attribution_names(t: &TrackView, view: ArtistCreditView) -> Vec<String> {
+    attribution(t, view).into_iter().map(|(_, n)| n).collect()
 }
 
 /// Group the flat library by artist, preserving first-seen (library) order so the grid
@@ -128,12 +165,15 @@ fn attribution_names(t: &TrackView, view: ArtistCreditView) -> Vec<String> {
 /// artist fall under "Unknown".
 pub(crate) fn group_artists(library: &[TrackView], view: ArtistCreditView) -> Vec<Artist> {
     let mut artists: Vec<Artist> = Vec::new();
+    // Keyed by the ENTITY key (falling back to the name), so spelling / cross-script
+    // variants of one artist that share an entity key fold into one card. The first
+    // spelling seen (in library order) becomes the card's display name.
     let mut index: HashMap<String, usize> = HashMap::new();
     for t in library {
-        // `attribution_names` already de-dupes within a track, so each (track, artist)
+        // `attribution` already de-dupes within a track by key, so each (track, entity)
         // pair pushes the id at most once.
-        for name in attribution_names(t, view) {
-            let i = *index.entry(name.clone()).or_insert_with(|| {
+        for (key, name) in attribution(t, view) {
+            let i = *index.entry(key).or_insert_with(|| {
                 artists.push(Artist {
                     name,
                     cover_id: t.id,
@@ -213,6 +253,7 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
                 crate::views::library::albums_label(album_count),
                 crate::views::library::tracks_label(a.ids.len())
             )),
+            subtitle_artist: None, // the subtitle is a count, not an artist name
             cover_id: a.cover_id,
             album: None, // an artist avatar is seeded, not a per-album server cover
             cover_override: s.media.custom_path(&MediaEntity::Artist(a.name.clone())),
@@ -488,18 +529,19 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             t!("artist.showMore")
         };
         top = top.child(
-            el().key("artist-top-toggle")
-                .role("button")
-                .label(label.to_string())
-                .focusable(true)
-                .px(space::SM)
-                .py(space::XS)
-                .radius(radius::SM)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .child(text(label.to_string()).font(type_::ITEM).color(p.accent))
-                .on_press(|st: &mut State| st.artist_top_expanded = !st.artist_top_expanded),
+            // A plain text link: wrapped in a row so it hugs its text (not the full
+            // column width), and no background hover/press fill - the accent colour is
+            // the affordance.
+            row().child(
+                el().key("artist-top-toggle")
+                    .role("button")
+                    .label(label.to_string())
+                    .focusable(true)
+                    .py(space::XS)
+                    .cursor(Cursor::Pointer)
+                    .child(text(label.to_string()).font(type_::ITEM).color(p.accent))
+                    .on_press(|st: &mut State| st.artist_top_expanded = !st.artist_top_expanded),
+            ),
         );
     }
 
@@ -790,6 +832,9 @@ fn discography_body(
                     label: alb.name.clone(),
                     title: alb.name.clone(),
                     subtitle: current_artist.and_then(|name| collab_label(s, alb, name)),
+                    // The subtitle here is a "With X & Y" collaborator label (multiple
+                    // names), not a single leading artist, so it is not linked.
+                    subtitle_artist: None,
                     cover_id: alb.cover_id,
                     // A remote album in the discography grid draws the server cover
                     // thumbnail, same as the main album grid.
@@ -911,6 +956,7 @@ mod tests {
                     name: (*n).into(),
                     join_phrase: " feat. ".into(),
                     role: *role,
+                    entity_key: "".into(),
                 })
                 .collect(),
             ..tv(id, primary)
@@ -1122,11 +1168,13 @@ mod tests {
                 name: "A".into(),
                 join_phrase: " & ".into(),
                 role: 1,
+                entity_key: "".into(),
             },
             ArtistCredit {
                 name: "B".into(),
                 join_phrase: "".into(),
                 role: 1,
+                entity_key: "".into(),
             },
         ];
         let mains = attribution_names(&collab, ArtistCreditView::Main);
@@ -1160,11 +1208,13 @@ mod tests {
                 name: "A".into(),
                 join_phrase: " & ".into(),
                 role: 1,
+                entity_key: "".into(),
             },
             ArtistCredit {
                 name: "B".into(),
                 join_phrase: "".into(),
                 role: 1,
+                entity_key: "".into(),
             },
         ];
         let solo = tv_album(2, "A", "Solo");

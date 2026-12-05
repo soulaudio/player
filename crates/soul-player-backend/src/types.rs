@@ -493,6 +493,12 @@ pub struct ArtistCredit {
     pub join_phrase: Arc<str>,
     /// Role code (`soul_audio_catalog::ArtistRole` as `u8`).
     pub role: u8,
+    /// The artist's stable entity key (`mbid:`/`name:`/`raw:`), or empty when the
+    /// index carries none (older bake / untagged). The UI groups the Artists view by
+    /// this rather than the credited `name`, so spelling variants of one artist (and,
+    /// via a shared MBID, different names like romaji/kanji) fold into one entity.
+    #[serde(default)]
+    pub entity_key: Arc<str>,
 }
 
 /// A library track as sent to the UI (no path, no cover bytes).
@@ -508,6 +514,12 @@ pub struct TrackView {
     /// tracks sharing one artist share one allocation, `Library::views_by`
     /// materializes the distinct-artist count of strings, not one-per-track.
     pub artist: Option<Arc<str>>,
+    /// The primary track artist's stable entity key (`mbid:`/`name:`/`raw:`), or
+    /// `None` when the index stores none. The UI groups the Artists view by this
+    /// (falling back to [`artist`](Self::artist)) so spelling / cross-script variants
+    /// of one artist fold into a single card. Interned like `artist`.
+    #[serde(default)]
+    pub artist_entity_key: Option<Arc<str>>,
     /// Album title, or `None` when untagged. Interned as `Arc<str>` (see `artist`).
     pub album: Option<Arc<str>>,
     /// The track's genre bucket, interned from file tags. Unlike `artist` /
@@ -555,6 +567,10 @@ pub struct TrackView {
     /// which falls back to the track artist), `None` when it is the importer's
     /// "Unknown Artist" sentinel. Interned like `artist`.
     pub album_artist: Option<Arc<str>>,
+    /// The primary album artist's entity key (see [`artist_entity_key`](Self::artist_entity_key)),
+    /// used to group the Main (album-artists) credit view by entity. `None` when none.
+    #[serde(default)]
+    pub album_artist_entity_key: Option<Arc<str>>,
     /// Tagged track number, `0` when untagged.
     pub track_no: u16,
     /// Disc number (tag, else the `CD2/`-style folder's number, else 1).

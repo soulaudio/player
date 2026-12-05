@@ -348,6 +348,79 @@ fn the_page_shows_the_now_playing_row_even_with_an_empty_queue() {
     );
 }
 
+/// Clicking an album card's artist (the "Artist · year" subtitle on the Albums page)
+/// navigates to that artist's page, not the album.
+#[test]
+fn clicking_an_album_card_artist_opens_that_artist() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Some Song");
+    t.artist = Some("Zephyr Quartet".into());
+    t.album_artist = Some("Zephyr Quartet".into());
+    t.artists = Vec::new();
+    s.library = vec![t];
+    s.route = Route::Albums;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0); // let the album grouping build + the grid mount
+    assert!(
+        rt.state.route == Route::Albums,
+        "still on the Albums page before the click"
+    );
+    let (x, y) = rt
+        .find("Zephyr Quartet")
+        .expect("the album card's artist subtitle is a findable link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking the card's artist name navigates to the artist page, not the album"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
+}
+
+/// Clicking the playing track's artist (on the Now Playing page / player bar / queue
+/// row, which share the artist-link helper) navigates to that artist's page.
+#[test]
+fn clicking_the_now_playing_artist_opens_that_artist() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Solo");
+    t.artist = Some("Zephyr Quartet".into());
+    t.artists = Vec::new();
+    s.library = vec![t];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    s.route = Route::NowPlaying;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::NowPlaying,
+        "still on Now Playing before the click"
+    );
+    let (x, y) = rt
+        .find("Zephyr Quartet")
+        .expect("the playing track's artist is a findable link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking the now-playing artist navigates to the artist page"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
+}
+
 /// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
 /// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
 /// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same

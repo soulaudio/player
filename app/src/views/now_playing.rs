@@ -315,12 +315,14 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
         .gap(space::XXS)
         .child(text(title).font(type_::DISPLAY).color(p.fg).truncate());
     if let Some(artist) = track.and_then(|t| t.artist.as_deref()) {
-        info = info.child(
-            text(artist)
+        info = info.child(crate::views::track_row::link_to_artist(
+            text(artist.to_string())
                 .font(type_::ITEM)
                 .color(p.text_secondary)
                 .truncate(),
-        );
+            artist,
+            p,
+        ));
     }
     if let Some(album) = track.and_then(|t| t.album.as_deref()) {
         info = info.child(

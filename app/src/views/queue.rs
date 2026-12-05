@@ -340,12 +340,14 @@ fn row_text(s: &State, p: &Palette, id: u32) -> El {
         .grow(1.0)
         .min_w(0.0)
         .child(text(title).font(type_::ITEM).color(p.fg).truncate())
-        .child(
-            text(artist)
+        .child(crate::views::track_row::link_to_artist(
+            text(artist.clone())
                 .font(type_::CAPTION)
                 .color(p.text_secondary.alpha(0.7))
                 .truncate(),
-        )
+            &artist,
+            p,
+        ))
 }
 
 /// A band's eyebrow label, with an optional trailing control (the manual band
@@ -668,12 +670,14 @@ fn now_playing_row(s: &State, p: &Palette, scale: f32, id: u32) -> El {
                         .color(p.accent)
                         .truncate(),
                 )
-                .child(
-                    text(artist)
+                .child(crate::views::track_row::link_to_artist(
+                    text(artist.clone())
                         .font(type_::CAPTION)
                         .color(p.text_secondary.alpha(0.7))
                         .truncate(),
-                ),
+                    &artist,
+                    p,
+                )),
         )
         .child(glyph);
     row()

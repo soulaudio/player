@@ -446,4 +446,3 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce3
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_windows" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_atspi_common" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", package = "accesskit_macos" }
-

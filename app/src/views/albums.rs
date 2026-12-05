@@ -359,6 +359,8 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             label: a.name.clone(),
             title: a.name.clone(),
             subtitle: album_subtitle(a, s.album_year),
+            // The subtitle is "Artist · year"; link the leading artist name.
+            subtitle_artist: (!a.artist.is_empty()).then(|| a.artist.clone()),
             cover_id: a.cover_id,
             // A remote album draws the server's cover thumbnail (via `MediaKey::AlbumCover`);
             // a local album with no durable ref keeps the `cover_id`-embedded path.
@@ -886,7 +888,10 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let row_spec = |number: u16| TrackRow {
         show_cover: false,
         number: TrackNumber::Explicit(number as u32),
-        show_artist: false,
+        // Show the per-track artist column: surfaces featured guests and per-track
+        // credits (and every artist on a Various-Artists compilation), each a link to
+        // that artist. A single-artist album just repeats its one artist down the column.
+        show_artist: true,
         show_album: false,
         width,
     };

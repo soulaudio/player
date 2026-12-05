@@ -5741,6 +5741,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn adding_a_source_while_playing_preserves_the_playing_tracks_id() {
+        let dir_a = tempfile::Builder::new().prefix("scan_a").tempdir().unwrap();
+        let dir_b = tempfile::Builder::new().prefix("scan_b").tempdir().unwrap();
+        let a = dir_a.path().to_path_buf();
+        let b = dir_b.path().to_path_buf();
+        std::fs::write(a.join("song.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(b.join("other.wav"), wav(48_000, 24_000)).unwrap();
+
+        let h = PlayerHandle::recording();
+        h.set_sources(&[(a, true)]).unwrap();
+        let id = h.views()[0].id;
+        // Mark the song current (a real actor would be mid-stream on this id).
+        h.send(Command::PlayContext {
+            ids: vec![id],
+            start: 0,
+        });
+
+        // Add a SECOND source while that song plays.
+        h.add_folder(&b).unwrap();
+
+        // The add's library swap sent a RemapIds; adding a source at a new source
+        // index must NOT move the playing track's id -> it maps to itself.
+        let remap = h
+            .recorded_commands()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::RemapIds(r) => Some(r),
+                _ => None,
+            })
+            .expect("the add-source swap sent a RemapIds");
+        assert_eq!(
+            remap.get(id),
+            Some(id),
+            "adding a source leaves the playing track's id untouched (same song)"
+        );
+        assert_eq!(
+            h.views().len(),
+            2,
+            "both sources' tracks are present after the add"
+        );
+    }
+
+    #[test]
+    fn a_rescan_that_appends_after_the_playing_track_preserves_its_id() {
+        let dir = tempfile::Builder::new()
+            .prefix("scan_append")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        // "a.wav" sorts first; it is the playing track.
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+
+        let h = PlayerHandle::recording();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let id = h.views()[0].id;
+        h.send(Command::PlayContext {
+            ids: vec![id],
+            start: 0,
+        });
+
+        // A rescan that adds a file sorting AFTER the playing track: the playing
+        // track keeps its position (and id), the new file lands after it.
+        std::fs::write(root.join("z.wav"), wav(48_000, 24_000)).unwrap();
+        h.set_sources(&[(root, true)]).unwrap();
+
+        let remap = h
+            .recorded_commands()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::RemapIds(r) => Some(r),
+                _ => None,
+            })
+            .expect("the rescan swap sent a RemapIds");
+        assert_eq!(
+            remap.get(id),
+            Some(id),
+            "appending a track after the playing one preserves its id (same song)"
+        );
+        assert_eq!(h.views().len(), 2, "the appended track is present");
+    }
+
     /// A [`ScanStatePersister`] whose identity write ALWAYS fails, to exercise
     /// persist-before-publish: a bake that could not have its identity durably
     /// saved must not be published.

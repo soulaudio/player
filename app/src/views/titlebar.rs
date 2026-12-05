@@ -17,7 +17,7 @@ use soul_player_host::{ScanPhase, ScanProgress, SourceKind, SourceStatus};
 
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::{icons, settings};
+use crate::views::{icons, settings, sidebar};
 use crate::{State, close_remote_health_popover, set_settings_tab, toggle_remote_health_popover};
 
 /// Title-bar band height, in points.
@@ -200,7 +200,17 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     if mobile_content {
         content = content.child(mobile_back_button(cap_cell, p));
     } else if !mobile && on_detail {
-        content = content.child(detail_back_button(cap_cell, p));
+        // Pull the back button left over the resize handle so its cell sits FLUSH
+        // against the open sidebar, instead of a small gap away: the band lives in
+        // the shell, right of the `HANDLE_WIDTH` resize handle, so without this the
+        // back cell starts one handle-width in from the sidebar. Collapsed: there is
+        // no open sidebar to hug, so no shift.
+        let hug = if s.sidebar_collapsed {
+            space::NONE
+        } else {
+            sidebar::HANDLE_WIDTH
+        };
+        content = content.child(detail_back_button(cap_cell, p).ml(-hug));
     }
     if s.scan_progress.is_some() || remote_summary.is_some() {
         // A leading grow-spacer pushes the widgets to the trailing edge, just left

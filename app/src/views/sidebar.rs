@@ -26,7 +26,7 @@ pub const COLLAPSE_THRESHOLD: f32 = 200.0;
 /// Width of the collapsed rail (the old app's `CollapsedSidebarStrip`, `w-3`).
 pub const STRIP_WIDTH: f32 = 12.0;
 /// Width of the invisible drag strip straddling the sidebar's right edge.
-const HANDLE_WIDTH: f32 = 6.0;
+pub(crate) const HANDLE_WIDTH: f32 = 6.0;
 
 /// The app version, shown muted in the footer beside the Settings gear.
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));

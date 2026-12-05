@@ -15,6 +15,7 @@ use rune::{
 use soul_player_host::{Command, TrackView};
 
 use crate::State;
+use crate::config::ArtistCreditView;
 use crate::media::MediaEntity;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -45,30 +46,60 @@ pub(crate) struct Artist {
     album_count: usize,
 }
 
-/// `soul_audio_catalog::ArtistRole` codes that name a PERFORMING artist (worth its own
-/// Artists-grid entry): Main (1), Featured (2), Performer (3), Remixer (4). Composer (5)
-/// and Producer (6) are credits-only roles, never turned into browsable artist cards.
-fn is_performer(role: u8) -> bool {
-    matches!(role, 1..=4)
+/// The Roon-style credit CATEGORY of a `soul_audio_catalog::ArtistRole` code: the coarse
+/// bucket that drives navigation (which the fine role label, when present, hangs under).
+/// MainPerformer = Main (1) / Featured (2); Performer = Performer (3); Composer = Composer
+/// (5); Production = Remixer (4) / Producer (6) and anything else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CreditCategory {
+    MainPerformer,
+    Performer,
+    Composer,
+    Production,
+}
+
+fn category_of(role: u8) -> CreditCategory {
+    match role {
+        1 | 2 => CreditCategory::MainPerformer,
+        3 => CreditCategory::Performer,
+        5 => CreditCategory::Composer,
+        _ => CreditCategory::Production, // 4 Remixer, 6 Producer, + any future role
+    }
+}
+
+/// Whether a credit of `role` is included under the given [`ArtistCreditView`]:
+///   - `Main` is handled separately (album-level credits), so it allows every role there.
+///   - `Performers` = MainPerformer + Performer (performing credits only).
+///   - `AllCredits` = every credited role, including composers and production.
+fn view_allows(view: ArtistCreditView, role: u8) -> bool {
+    match view {
+        ArtistCreditView::Main => true,
+        ArtistCreditView::Performers => matches!(
+            category_of(role),
+            CreditCategory::MainPerformer | CreditCategory::Performer
+        ),
+        ArtistCreditView::AllCredits => true,
+    }
 }
 
 /// The artist names a track is attributed to for grouping, in credit order and
-/// de-duplicated:
-///   - `album_artists_only`: the album's product-level (album-artist) credit(s), so a
-///     one-off guest on a single track never earns its own card - only album-artists do.
-///   - otherwise: every PERFORMING credit, so `"A feat. B"` lands under both A and B.
+/// de-duplicated, per the [`ArtistCreditView`]:
+///   - `Main`: the album's product-level (album-artist) credit(s) - the cleanest list.
+///   - `Performers`: every performing TRACK credit (Main/Featured/Performer), so
+///     `"A feat. B"` lands under both A and B; composer/production are excluded.
+///   - `AllCredits`: every credited TRACK artist, including composers and producers.
 ///
-/// In both modes an empty multi-credit list falls back to the single
-/// `album_artist`/`artist` field (then the "Unknown" bucket), so a single-artist,
-/// single-credit library groups exactly as it did before credits existed.
-fn attribution_names(t: &TrackView, album_artists_only: bool) -> Vec<String> {
-    let multi = if album_artists_only {
+/// An empty multi-credit list falls back to the single `album_artist`/`artist` field
+/// (then the "Unknown" bucket), so a single-artist, single-credit library is unchanged.
+fn attribution_names(t: &TrackView, view: ArtistCreditView) -> Vec<String> {
+    // Main groups by the album-level product credit; the others by track credits.
+    let multi = if view == ArtistCreditView::Main {
         &t.album_artists
     } else {
         &t.artists
     };
     let mut names: Vec<String> = Vec::new();
-    for c in multi.iter().filter(|c| is_performer(c.role)) {
+    for c in multi.iter().filter(|c| view_allows(view, c.role)) {
         let n = c.name.as_ref();
         if !n.is_empty() && !names.iter().any(|existing| existing == n) {
             names.push(n.to_string());
@@ -77,9 +108,8 @@ fn attribution_names(t: &TrackView, album_artists_only: bool) -> Vec<String> {
     if !names.is_empty() {
         return names;
     }
-    // Empty multi-credit list (the common single-artist case) or one carrying only
-    // non-performer roles: fall back to the single primary field.
-    let single = if album_artists_only {
+    // Empty / fully-excluded multi-credit list: fall back to the single primary field.
+    let single = if view == ArtistCreditView::Main {
         t.album_artist.as_deref().or(t.artist.as_deref())
     } else {
         t.artist.as_deref()
@@ -93,15 +123,16 @@ fn attribution_names(t: &TrackView, album_artists_only: bool) -> Vec<String> {
 /// Group the flat library by artist, preserving first-seen (library) order so the grid
 /// follows the baked sort. A track is attributed to every artist that
 /// [`attribution_names`] yields for it, so with multi-artist credits one track can
-/// belong to several artists (`"A feat. B"` under both A and B); `album_artists_only`
-/// restricts the grouping to album-artists. Tracks with no artist fall under "Unknown".
-pub(crate) fn group_artists(library: &[TrackView], album_artists_only: bool) -> Vec<Artist> {
+/// belong to several artists (`"A feat. B"` under both A and B); `view` selects which
+/// credits attribute (Main album-artists / Performers / All credits). Tracks with no
+/// artist fall under "Unknown".
+pub(crate) fn group_artists(library: &[TrackView], view: ArtistCreditView) -> Vec<Artist> {
     let mut artists: Vec<Artist> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for t in library {
         // `attribution_names` already de-dupes within a track, so each (track, artist)
         // pair pushes the id at most once.
-        for name in attribution_names(t, album_artists_only) {
+        for name in attribution_names(t, view) {
             let i = *index.entry(name.clone()).or_insert_with(|| {
                 artists.push(Artist {
                     name,
@@ -636,13 +667,17 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 /// across the album's tracks), so a representative track's album-artist attribution
 /// decides it. Drives the Discography (true) vs Appears On (false) split: a collab album
 /// with two album-artists is `true` for both (first-class in each discography); a feature
-/// or compilation track is `false` for the guest (it lands under Appears On). Mirrors the
-/// grouping's own `attribution_names(_, album_artists_only = true)`.
+/// or compilation track is `false` for the guest (it lands under Appears On). Uses the
+/// grouping's own album-level attribution (`attribution_names(_, ArtistCreditView::Main)`).
 fn is_album_artist_of(s: &State, alb: &Album, artist_name: &str) -> bool {
     alb.ids
         .first()
         .and_then(|id| s.track(*id))
-        .is_some_and(|t| attribution_names(t, true).iter().any(|n| n == artist_name))
+        .is_some_and(|t| {
+            attribution_names(t, ArtistCreditView::Main)
+                .iter()
+                .any(|n| n == artist_name)
+        })
 }
 
 /// The "With {co-artists}" label for a collaboration album on `artist_name`'s page: the
@@ -654,7 +689,7 @@ fn collab_label(s: &State, alb: &Album, artist_name: &str) -> Option<String> {
         .ids
         .first()
         .and_then(|id| s.track(*id))
-        .map(|t| attribution_names(t, true))?;
+        .map(|t| attribution_names(t, ArtistCreditView::Main))?;
     let others: Vec<String> = mains.into_iter().filter(|n| n != artist_name).collect();
     if others.is_empty() {
         return None;
@@ -936,7 +971,7 @@ mod tests {
             tv_album(4, "Bach", "Goldberg"),
         ];
         let src = crate::config::AlbumYearSource::Original;
-        for artist in group_artists(&lib, false) {
+        for artist in group_artists(&lib, ArtistCreditView::Performers) {
             let by_name = albums_of_artist(&lib, &artist.name, src);
             let subset: Vec<TrackView> = artist
                 .ids
@@ -965,7 +1000,7 @@ mod tests {
             tv(3, "Bach"),
             tv(4, ""), // no artist → Unknown
         ];
-        let artists = group_artists(&lib, false);
+        let artists = group_artists(&lib, ArtistCreditView::Performers);
         // First-seen order: Bach, Satie, Unknown.
         assert_eq!(artists.len(), 3);
         assert_eq!(artists[0].name, "Bach");
@@ -983,7 +1018,7 @@ mod tests {
     fn a_featured_credit_lands_under_both_artists() {
         // Roles: 1 = Main, 2 = Featured.
         let lib = vec![tv(1, "A"), tv_credits(2, "A", &[("A", 1), ("B", 2)])];
-        let artists = group_artists(&lib, false);
+        let artists = group_artists(&lib, ArtistCreditView::Performers);
         let a = artists.iter().find(|x| x.name == "A").expect("artist A");
         let b = artists.iter().find(|x| x.name == "B").expect("artist B");
         assert_eq!(a.ids, vec![1, 2], "A has its own track and the feature");
@@ -1000,9 +1035,13 @@ mod tests {
         solo.album_artist = Some("A".into());
         let lib = vec![solo, feat];
         // All-credits: B is a browsable artist.
-        assert!(group_artists(&lib, false).iter().any(|x| x.name == "B"));
-        // Album-artists-only: only A, carrying both tracks.
-        let only = group_artists(&lib, true);
+        assert!(
+            group_artists(&lib, ArtistCreditView::Performers)
+                .iter()
+                .any(|x| x.name == "B")
+        );
+        // Album-artists-only (Main): only A, carrying both tracks.
+        let only = group_artists(&lib, ArtistCreditView::Main);
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].name, "A");
         assert_eq!(only[0].ids, vec![1, 2]);
@@ -1013,7 +1052,7 @@ mod tests {
     #[test]
     fn a_composer_only_credit_makes_no_card() {
         let lib = vec![tv_credits(1, "A", &[("A", 1), ("C", 5)])];
-        let artists = group_artists(&lib, false);
+        let artists = group_artists(&lib, ArtistCreditView::Performers);
         assert_eq!(artists.len(), 1);
         assert_eq!(artists[0].name, "A");
         assert!(
@@ -1022,25 +1061,50 @@ mod tests {
         );
     }
 
+    /// The 3-way credit view: a Composer credit (role 5) surfaces as a card only in
+    /// All-credits; Performers (and Main) exclude it. The headline Roon-style behaviour.
+    #[test]
+    fn all_credits_surfaces_composers_but_performers_does_not() {
+        let lib = vec![tv_credits(1, "A", &[("A", 1), ("C", 5)])]; // A main, C composer
+        assert!(
+            group_artists(&lib, ArtistCreditView::Performers)
+                .iter()
+                .all(|x| x.name != "C"),
+            "Performers excludes the composer"
+        );
+        assert!(
+            group_artists(&lib, ArtistCreditView::AllCredits)
+                .iter()
+                .any(|x| x.name == "C"),
+            "All credits surfaces the composer as a card"
+        );
+        assert!(
+            group_artists(&lib, ArtistCreditView::Main)
+                .iter()
+                .all(|x| x.name != "C"),
+            "Main (album-artists) excludes the composer too"
+        );
+    }
+
     /// A credit list that names the same performer twice attributes the track to that
     /// artist once (no duplicate id).
     #[test]
     fn a_repeated_credit_name_counts_once() {
         let lib = vec![tv_credits(1, "A", &[("A", 1), ("A", 2)])];
-        let artists = group_artists(&lib, false);
+        let artists = group_artists(&lib, ArtistCreditView::Performers);
         assert_eq!(artists.len(), 1);
         assert_eq!(artists[0].ids, vec![1], "one id, not two");
     }
 
     /// The Discography vs Appears-On split keys on ALBUM-artist attribution, not track
     /// credits: on A's album with a feature by B, A is an album-artist (Discography) and
-    /// B only features (Appears On). This is exactly `attribution_names(_, true)`, which
+    /// B only features (Appears On). This is exactly `attribution_names(_, Main)`, which
     /// `is_album_artist_of` consults for a representative track of each album.
     #[test]
     fn album_artist_attribution_separates_discography_from_features() {
         let mut feat = tv_credits(1, "A", &[("A", 1), ("B", 2)]);
         feat.album_artist = Some("A".into());
-        let album_mains = attribution_names(&feat, true);
+        let album_mains = attribution_names(&feat, ArtistCreditView::Main);
         assert!(album_mains.iter().any(|n| n == "A"), "A is an album-artist");
         assert!(
             !album_mains.iter().any(|n| n == "B"),
@@ -1065,7 +1129,7 @@ mod tests {
                 role: 1,
             },
         ];
-        let mains = attribution_names(&collab, true);
+        let mains = attribution_names(&collab, ArtistCreditView::Main);
         assert!(mains.iter().any(|n| n == "A") && mains.iter().any(|n| n == "B"));
     }
 
@@ -1126,7 +1190,7 @@ mod tests {
         remote1.remote_source = Some("h".to_string());
         let mut remote2 = tv(2, "Bach");
         remote2.remote_source = Some("h".to_string());
-        let all_remote = group_artists(&[remote1, remote2], false);
+        let all_remote = group_artists(&[remote1, remote2], ArtistCreditView::Performers);
         assert_eq!(
             all_remote[0].remote_source,
             Some("h".to_string()),
@@ -1136,13 +1200,16 @@ mod tests {
         let mut remote = tv(3, "Satie");
         remote.remote_source = Some("h".to_string());
         let local = tv(4, "Satie");
-        let mixed = group_artists(&[remote, local], false);
+        let mixed = group_artists(&[remote, local], ArtistCreditView::Performers);
         assert_eq!(
             mixed[0].remote_source, None,
             "a local track in the mix breaks consensus"
         );
 
-        let all_local = group_artists(&[tv(5, "Satie"), tv(6, "Satie")], false);
+        let all_local = group_artists(
+            &[tv(5, "Satie"), tv(6, "Satie")],
+            ArtistCreditView::Performers,
+        );
         assert_eq!(all_local[0].remote_source, None, "all local -> no badge");
     }
 
@@ -1151,15 +1218,15 @@ mod tests {
     #[test]
     fn filter_artists_matches_name_case_insensitively() {
         let lib = [tv(1, "Bach"), tv(2, "Satie"), tv(3, "Beck")];
-        let matched = filter_artists(group_artists(&lib, false), "ba");
+        let matched = filter_artists(group_artists(&lib, ArtistCreditView::Performers), "ba");
         assert_eq!(
             matched.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
             vec!["Bach"],
             "a lowercased substring query keeps only the matching artist"
         );
-        let empty_query = filter_artists(group_artists(&lib, false), "");
+        let empty_query = filter_artists(group_artists(&lib, ArtistCreditView::Performers), "");
         assert_eq!(empty_query.len(), 3, "an empty query keeps every artist");
-        let no_match = filter_artists(group_artists(&lib, false), "zzz");
+        let no_match = filter_artists(group_artists(&lib, ArtistCreditView::Performers), "zzz");
         assert!(no_match.is_empty(), "no match keeps nobody");
     }
 
@@ -1363,7 +1430,7 @@ mod tests {
             tv_album(2, "Bach", "Goldberg"),
             tv_album(3, "Satie", "Gymnopedies"),
         ];
-        let ids = group_artists(&s.library, false)
+        let ids = group_artists(&s.library, ArtistCreditView::Performers)
             .into_iter()
             .find(|a| a.name == "Bach")
             .expect("a Bach artist")

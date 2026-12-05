@@ -1577,14 +1577,16 @@ pub(crate) fn appearance_card(s: &State, p: &Palette) -> El {
                 .child(loudness_columns_toggle(s.show_loudness_columns, p)),
         )
         .child(
-            row()
+            // Label stacked ABOVE the three-way control (not beside it): the segmented
+            // control is wide, and sitting it next to a grown label column latches the
+            // whole settings column wider than a narrow window. Stacked, the control gets
+            // the full content width and its segments wrap within it.
+            col()
                 .key("artist-grouping-row")
-                .center_y()
+                .min_w(0.0)
                 .gap(space::SM)
-                .flex_wrap()
                 .child(
                     col()
-                        .grow(1.0)
                         .min_w(0.0)
                         .gap(space::XXS)
                         .child(
@@ -1599,31 +1601,54 @@ pub(crate) fn appearance_card(s: &State, p: &Palette) -> El {
                                 .wrap(),
                         ),
                 )
-                .child(album_artists_only_toggle(s.album_artists_only, p)),
+                .child(artist_credit_view_selector(s.artist_credit_view, p)),
         )
 }
 
-/// The album-artists-only grouping switch (a filled pill), persisted via
-/// [`set_album_artists_only`]. Filled `primary` when the Artists list is restricted to
-/// album-artists, muted when it shows every performing credit.
-pub(crate) fn album_artists_only_toggle(on: bool, p: &Palette) -> El {
-    el().key("artist-grouping-toggle")
-        .role("button")
-        .label(t!("settings.artistGrouping").to_string())
-        .focusable(true)
-        .padding(space::SM)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .fill(if on { p.primary } else { p.muted })
-        .child(
-            text(if on {
-                t!("settings.on").to_string()
-            } else {
-                t!("settings.off").to_string()
-            })
-            .color(if on { p.bg } else { p.fg }),
-        )
-        .on_press(move |s: &mut State| set_album_artists_only(s, !s.album_artists_only))
+/// The Roon-style artist-credit grouping selector: a three-way segmented control
+/// (Main / Performers / All credits), the active segment filled `primary`. Persisted via
+/// [`set_artist_credit_view`]; the Artists grid regroups on the next frame.
+pub(crate) fn artist_credit_view_selector(current: ArtistCreditView, p: &Palette) -> El {
+    let seg = |view: ArtistCreditView, key: &'static str, label: String| {
+        let active = view == current;
+        el().key(key)
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .px(space::SM)
+            .py(space::XS)
+            .radius(radius::SM)
+            .cursor(Cursor::Pointer)
+            .fill(if active { p.primary } else { p.muted })
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if active { p.bg } else { p.fg }),
+            )
+            .on_press(move |s: &mut State| set_artist_credit_view(s, view))
+    };
+    // `flex_wrap` + `min_w(0)` so the three segments wrap onto a second line (and the
+    // control stops contributing its full one-line width as min-content) rather than
+    // latching the whole settings column wider than a narrow window.
+    row()
+        .gap(space::XS)
+        .flex_wrap()
+        .min_w(0.0)
+        .child(seg(
+            ArtistCreditView::Main,
+            "artist-view-main",
+            t!("settings.creditViewMain").to_string(),
+        ))
+        .child(seg(
+            ArtistCreditView::Performers,
+            "artist-view-performers",
+            t!("settings.creditViewPerformers").to_string(),
+        ))
+        .child(seg(
+            ArtistCreditView::AllCredits,
+            "artist-view-all",
+            t!("settings.creditViewAll").to_string(),
+        ))
 }
 
 /// The loudness-columns on/off switch (a filled pill), persisted via

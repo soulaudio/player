@@ -24,7 +24,7 @@ use soul_player_host::{
     SourceKind, SourceStatus,
 };
 
-use crate::config::AlbumYearSource;
+use crate::config::{AlbumYearSource, ArtistCreditView};
 use crate::organize_job::{
     self, has_disc_folder_variant, layout_presets, plan_import, split_template_id,
 };
@@ -45,14 +45,14 @@ use crate::{
     eq_num_drag_start, eq_num_scroll, export_eq, export_profile, import_eq, import_profile,
     log_scan_error, new_profile, open_remote_form, organize_begin, organize_confirm,
     organize_dismiss, organize_ready, reconnect_remote_now, remove_dsp_unit, remove_eq_band,
-    reorder_dsp_units, scan_in_background, set_active_theme, set_album_artists_only,
-    set_album_year, set_dsp_unit_enabled, set_eq_band_enabled, set_eq_preamp, set_exclusive,
-    set_exclusive_strict, set_indexing_mode, set_locale_pref, set_loudness_analysis_mode,
-    set_managed_dest, set_managed_disc_folders, set_managed_layout, set_managed_strategy,
-    set_minimize_to_tray, set_nav_visible, set_output_device, set_replaygain_mode,
-    set_replaygain_preamp, set_settings_tab, set_show_loudness_columns, start_dsp_rename,
-    start_profile_rename, switch_profile, toggle_dsp_expanded, toggle_eq_bands_expanded,
-    toggle_remote_enabled, unit_bands, unit_enabled, unit_preamp,
+    reorder_dsp_units, scan_in_background, set_active_theme, set_album_year,
+    set_artist_credit_view, set_dsp_unit_enabled, set_eq_band_enabled, set_eq_preamp,
+    set_exclusive, set_exclusive_strict, set_indexing_mode, set_locale_pref,
+    set_loudness_analysis_mode, set_managed_dest, set_managed_disc_folders, set_managed_layout,
+    set_managed_strategy, set_minimize_to_tray, set_nav_visible, set_output_device,
+    set_replaygain_mode, set_replaygain_preamp, set_settings_tab, set_show_loudness_columns,
+    start_dsp_rename, start_profile_rename, switch_profile, toggle_dsp_expanded,
+    toggle_eq_bands_expanded, toggle_remote_enabled, unit_bands, unit_enabled, unit_preamp,
 };
 use soul_player_host::{IndexingMode, LoudnessAnalysisMode};
 

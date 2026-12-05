@@ -933,11 +933,11 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
-    /// Whether the Artists list groups by album-artist only (hiding one-off featured/
-    /// guest credits) instead of by every performing credit. Persisted (Settings ->
-    /// Appearance); folded into [`State::artists_fingerprint`] so every artist memo
-    /// (grid, discography, search) invalidates when it flips.
-    album_artists_only: bool,
+    /// Which artist credits the Artists list groups by (Roon-style Main / Performers /
+    /// All-credits). Persisted (Settings -> Appearance); folded into
+    /// [`State::artists_fingerprint`] so every artist memo (grid, discography, search)
+    /// invalidates when it changes.
+    artist_credit_view: config::ArtistCreditView,
     /// Settings -> Behavior: when the window is closed, keep running in the system tray
     /// (still playing) instead of quitting. Persisted; drives [`close_action`] in `on_close`.
     minimize_to_tray: bool,
@@ -1519,7 +1519,7 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
-            album_artists_only: config::load_album_artists_only(),
+            artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
             tray_hint_seen: config::load_tray_hint_seen(),
             tray_hint_pending: false,
@@ -1699,19 +1699,22 @@ impl State {
     }
 
     /// The fingerprint that keys every ARTIST memo (grid grouping, discography,
-    /// search): the library fingerprint salted by [`album_artists_only`], so flipping
-    /// the Album-Artists-only preference invalidates the artist caches (and schedules a
+    /// search): the library fingerprint salted by the `artist_credit_view`, so switching
+    /// Main/Performers/All-credits invalidates the artist caches (and schedules a
     /// distinct warm build) without disturbing the albums/genres/library caches, which
     /// stay on the plain [`library_fingerprint`]. The salt is a fixed 64-bit constant
     /// (golden-ratio bits) XOR-ed in, so the two modes never collide.
     pub(crate) fn artists_fingerprint(&self) -> u64 {
-        const ALBUM_ARTISTS_ONLY_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
-        let fp = self.library_fingerprint();
-        if self.album_artists_only {
-            fp ^ ALBUM_ARTISTS_ONLY_SALT
-        } else {
-            fp
-        }
+        // Salt the library fingerprint by the credit view so switching Main/Performers/
+        // All-credits invalidates every artist memo. A fixed 64-bit constant (golden-ratio
+        // bits) times the view's discriminant, so the three modes never collide.
+        const CREDIT_VIEW_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+        let discriminant = match self.artist_credit_view {
+            config::ArtistCreditView::Main => 1,
+            config::ArtistCreditView::Performers => 2,
+            config::ArtistCreditView::AllCredits => 3,
+        };
+        self.library_fingerprint() ^ CREDIT_VIEW_SALT.wrapping_mul(discriminant)
     }
 
     /// The library grouped into albums, memoized against [`library_fingerprint`]
@@ -1801,7 +1804,7 @@ impl State {
         }
         self.warmer.ensure_artists(
             fp,
-            self.album_artists_only,
+            self.artist_credit_view,
             self.library_arc(),
             self.app_handle.clone(),
         );
@@ -2121,7 +2124,7 @@ impl State {
             return rc.clone();
         }
         let grouped: std::rc::Rc<[views::artists::Artist]> =
-            views::artists::group_artists(&self.library, self.album_artists_only).into();
+            views::artists::group_artists(&self.library, self.artist_credit_view).into();
         *self.artists_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
     }
@@ -2940,9 +2943,9 @@ pub(crate) fn build_grouped_albums(
 /// the warm module calls one build entry point per model.
 pub(crate) fn build_grouped_artists(
     lib: &[TrackView],
-    album_artists_only: bool,
+    view: config::ArtistCreditView,
 ) -> Vec<views::artists::Artist> {
-    views::artists::group_artists(lib, album_artists_only)
+    views::artists::group_artists(lib, view)
 }
 
 /// Resolve a playlist's entries against the live library OFF the UI thread (the warm
@@ -3627,14 +3630,13 @@ pub(crate) fn set_show_loudness_columns(s: &mut State, show: bool) {
     }
 }
 
-/// Set + persist whether the Artists list groups by album-artist only (vs every
-/// performing credit), used by the Appearance settings toggle. The grouping memos key
-/// on [`State::artists_fingerprint`], which this flips, so the Artists grid, artist
-/// pages, and search all pick up the new grouping on the next frame with no explicit
-/// cache clear.
-pub(crate) fn set_album_artists_only(s: &mut State, on: bool) {
-    s.album_artists_only = on;
-    config::save_album_artists_only(on);
+/// Set + persist which artist credits the Artists list groups by (Main / Performers /
+/// All-credits), used by the Appearance settings selector. The grouping memos key on
+/// [`State::artists_fingerprint`], which this changes, so the Artists grid, artist pages,
+/// and search all pick up the new grouping on the next frame with no explicit cache clear.
+pub(crate) fn set_artist_credit_view(s: &mut State, view: config::ArtistCreditView) {
+    s.artist_credit_view = view;
+    config::save_artist_credit_view(view);
 }
 
 /// Set + persist whether closing the window keeps Soul Player running in the tray,

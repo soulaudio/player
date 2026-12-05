@@ -791,8 +791,22 @@ pub(crate) fn warm_scan_for_scene(
     item: &scans::ScanItem,
     want: media::DisplaySize,
 ) {
-    let _ = s.media.scan_image(item, album, want);
-    s.media.settle();
+    let _ = s.media.scan_image(item, album, want); // schedule the decode
+    // A single `settle()` bails after ~15ms of quiet pumps, which is SHORTER than a big scan's
+    // decode (e.g. a 15 MB 3000x3000 PNG), so it can return before the in-flight decode lands and
+    // the thumb would snapshot blank. Pump in a loop until THIS scan's texture is resident (or a
+    // real deadline), so a slow scan still warms before --snap. (The test-only
+    // `settle_until_warmed` does the same, but scenes compile into the bin and cannot call it.)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        s.media.settle();
+        if s.media.scan_image(item, album, want).full.is_some()
+            || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     if let Some(img) = s.media.scan_image(item, album, want).full {
         let _ = img.wait(); // headless: block until decoded so --snap sees pixels
     }
@@ -1014,21 +1028,37 @@ pub(crate) fn scene_now_playing_light(s: &mut State) {
 /// REAL decoded images (verifies the album-scans path on the Now Playing page).
 pub(crate) fn scene_now_playing_scans(s: &mut State) {
     scene_queue(s);
-    // The richest-scan album (mirrors `scene_album_scans`).
-    let mut best: Option<(AlbumUidRef, usize)> = None;
-    let mut seen = std::collections::HashSet::new();
-    for a in s.library.iter().filter_map(|t| t.album_ref) {
-        if !seen.insert((a.source_uid, a.album_uid)) {
-            continue;
-        }
-        if let Some(m) = s.scan_model(&a) {
-            let n = m.items.len();
-            if best.is_none_or(|(_, bn)| n > bn) {
-                best = Some((a, n));
+    // `SOUL_PROBE_ALBUM` picks a specific album by name substring (to diagnose one album);
+    // otherwise the richest-scan album (mirrors `scene_album_scans`).
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .ok()
+        .map(|n| n.to_lowercase());
+    let chosen: Option<AlbumUidRef> = if let Some(needle) = &needle {
+        s.library
+            .iter()
+            .find(|t| {
+                t.album
+                    .as_deref()
+                    .is_some_and(|a| a.to_lowercase().contains(needle))
+            })
+            .and_then(|t| t.album_ref)
+    } else {
+        let mut best: Option<(AlbumUidRef, usize)> = None;
+        let mut seen = std::collections::HashSet::new();
+        for a in s.library.iter().filter_map(|t| t.album_ref) {
+            if !seen.insert((a.source_uid, a.album_uid)) {
+                continue;
+            }
+            if let Some(m) = s.scan_model(&a) {
+                let n = m.items.len();
+                if best.is_none_or(|(_, bn)| n > bn) {
+                    best = Some((a, n));
+                }
             }
         }
-    }
-    if let Some((a, _)) = best {
+        best.map(|(a, _)| a)
+    };
+    if let Some(a) = chosen {
         if let Some(id) = s
             .library
             .iter()

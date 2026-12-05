@@ -15281,6 +15281,85 @@ fn probe_album_scans() {
     }
 }
 
+/// DIAGNOSTIC: run a named album's scans through the media store exactly as the Now Playing
+/// cell does (wire + rebind + `scan_image` at the strip's cell size + settle + wait), and
+/// report whether each decodes. Tells apart "scan never decodes" (a decode/format/path bug)
+/// from a layout issue. `SOUL_PLAYER_FOLDER` default `E:/audio-library`, `SOUL_PROBE_ALBUM`
+/// default `"ants from up there"`:
+///   cargo test --manifest-path app/Cargo.toml probe_scan_decode -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_scan_decode() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_scan_decode: {} absent", src.display());
+        return;
+    }
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .unwrap_or_else(|_| "ants from up there".to_string())
+        .to_lowercase();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let mut s = State::new(host);
+    let aref = s
+        .library
+        .iter()
+        .find(|t| {
+            t.album
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle))
+        })
+        .and_then(|t| t.album_ref);
+    let Some(aref) = aref else {
+        eprintln!("probe_scan_decode: no album matches {needle:?}");
+        return;
+    };
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let Some(model) = s.scan_model(&aref) else {
+        eprintln!("probe_scan_decode: scan_model = None for {aref:?}");
+        return;
+    };
+    for it in &model.items {
+        let aspect = it
+            .dims
+            .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+            .clamp(0.3, 3.0);
+        let want = crate::media::DisplaySize {
+            px: (122.0_f32).max(122.0 * aspect),
+            scale: 2.0,
+        };
+        let req = crate::media::MediaRequest::Scan {
+            source_uid: aref.source_uid,
+            album_uid: aref.album_uid,
+            index: it.index,
+        };
+        let _ = s.media.scan_image(it, aref, want);
+        s.media
+            .settle_until_warmed(&[req], std::time::Duration::from_secs(30));
+        let frame = s.media.scan_image(it, aref, want);
+        let (full, err) = match &frame.full {
+            Some(img) => {
+                let _ = img.wait();
+                (true, img.error().is_some())
+            }
+            None => (false, false),
+        };
+        eprintln!(
+            "scan[{}] role={:?} dims={:?} fmt={:?} size={} name={:?} -> full={full} err={err} placeholder={}",
+            it.index,
+            it.role,
+            it.dims,
+            it.format,
+            it.size,
+            it.name,
+            frame.placeholder.is_some()
+        );
+    }
+}
+
 /// DIAGNOSTIC: enumerate EVERY album in the real library and report its scan model, so the
 /// Now Playing scans strip can be judged across the whole library at once (does every
 /// scan-bearing album resolve, and what is the max scan count, to size the strip cap).
@@ -15298,7 +15377,9 @@ fn probe_all_scans() {
     }
     let host = PlayerHandle::offline();
     host.set_sources(&[(src, true)]).expect("scan the library");
-    let s = State::new(host);
+    let mut s = State::new(host);
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
     let mut refs: Vec<soul_player_host::AlbumUidRef> =
         s.library.iter().filter_map(|t| t.album_ref).collect();
     refs.sort_by_key(|a| (a.source_uid, a.album_uid));
@@ -15311,6 +15392,7 @@ fn probe_all_scans() {
             .map_or_else(|| "<unknown>".to_string(), |n| n.to_string())
     };
     let (mut with_scans, mut max_items, mut anomalies) = (0usize, 0usize, 0usize);
+    let (mut total_scans, mut decoded_ok, mut albums_with_fail) = (0usize, 0usize, 0usize);
     for a in &refs {
         let images = s
             .host
@@ -15322,10 +15404,45 @@ fn probe_all_scans() {
             Some(m) => {
                 with_scans += 1;
                 max_items = max_items.max(m.items.len());
+                // DECODE every scan, not merely resolve the model: confirms the image-ordinal
+                // index actually resolves to real pixels through core, library-wide (the
+                // regression that hid BCNR's lone `Images/cover.png` behind an absolute side
+                // index would surface here as a per-album decode failure).
+                let mut failed = 0usize;
+                for it in &m.items {
+                    let aspect = it
+                        .dims
+                        .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+                        .clamp(0.3, 3.0);
+                    let want = crate::media::DisplaySize {
+                        px: (122.0_f32).max(122.0 * aspect),
+                        scale: 2.0,
+                    };
+                    let req = crate::media::MediaRequest::Scan {
+                        source_uid: a.source_uid,
+                        album_uid: a.album_uid,
+                        index: it.index,
+                    };
+                    let _ = s.media.scan_image(it, *a, want);
+                    s.media
+                        .settle_until_warmed(&[req], std::time::Duration::from_secs(8));
+                    if s.media.scan_image(it, *a, want).full.is_some() {
+                        decoded_ok += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    total_scans += 1;
+                }
+                if failed > 0 {
+                    albums_with_fail += 1;
+                }
                 eprintln!(
-                    "OK   items={:>3} images={:>3}  {}",
+                    "{} items={:>3} images={:>3} decoded={:>3}/{:<3}  {}",
+                    if failed == 0 { "OK  " } else { "FAIL" },
                     m.items.len(),
                     images,
+                    m.items.len() - failed,
+                    m.items.len(),
                     name_of(a)
                 );
             }
@@ -15339,11 +15456,14 @@ fn probe_all_scans() {
         }
     }
     eprintln!(
-        "=== {} albums | {} with scans | max {} scans/album | {} anomalies",
+        "=== {} albums | {} with scans | max {} scans/album | {} anomalies | decoded {}/{} scans | {} albums with a decode failure",
         refs.len(),
         with_scans,
         max_items,
-        anomalies
+        anomalies,
+        decoded_ok,
+        total_scans,
+        albums_with_fail
     );
 }
 

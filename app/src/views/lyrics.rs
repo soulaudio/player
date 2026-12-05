@@ -26,8 +26,6 @@ use crate::views::icons;
 
 /// Scroll-viewport key for the full-page lyrics (`Route::Lyrics`).
 pub(crate) const PAGE_SCROLL_KEY: &str = "lyrics-page-scroll";
-/// Scroll-viewport key for the Now Playing bottom lyrics section.
-pub(crate) const NP_SCROLL_KEY: &str = "np-lyrics-scroll";
 
 /// Width of the top/bottom scroll fade easing lines in and out at the edges.
 const FADE: f32 = 64.0;
@@ -333,12 +331,31 @@ fn fmt_offset(ms: i32) -> String {
     }
 }
 
-/// The Now Playing bottom lyrics section: the SAME scrolling component as the full
-/// page, so the two stay in sync for free. `None` when the current track has no lyrics
-/// loaded, so Now Playing adds nothing (and needs no page scroll) then.
-pub(crate) fn section(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
+/// The lyric LINES as a plain, LEFT-aligned column (no inner scroll, no centring
+/// spacers), for embedding directly in the Now Playing page's OWN scroll so the whole
+/// page scrolls through every line to the end. Each line keeps the shared highlight
+/// (active line full-contrast, others dimmed) and click-to-seek. `width` bounds the wrap
+/// measure and sizes the (responsive) lyric type. `None` when the track has no lyrics.
+pub(crate) fn lines_block(s: &State, p: &Palette, width: f32) -> Option<El> {
     let lyrics = s.lyrics.current()?;
-    Some(lyrics_scroll(s, lyrics, p, NP_SCROLL_KEY, cx, false))
+    let active = active_line(s, lyrics);
+    let hovered = s.lyrics_hovered;
+    let font_px = (width * FONT_FACTOR).clamp(FONT_MIN, FONT_MAX);
+    let gap = font_px * 0.42;
+    let mut lines = col().key("np-lyrics-lines").w(width).gap(gap);
+    for (i, line) in lyrics.lines.iter().enumerate() {
+        lines = lines.child(line_el(
+            p,
+            i,
+            line,
+            active,
+            hovered,
+            lyrics.offset_ms,
+            font_px,
+            gap,
+        ));
+    }
+    Some(lines)
 }
 
 /// A centred, muted status line (loading / no lyrics / nothing playing).

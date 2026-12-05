@@ -733,8 +733,10 @@ const LYRIC_SCROLL_RATE: f32 = 9.0;
 /// Returns whether it asked for a redraw.
 pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> bool {
     let scope = match s.route {
-        Route::Lyrics => crate::views::lyrics::PAGE_SCROLL_KEY,
-        Route::NowPlaying => crate::views::lyrics::NP_SCROLL_KEY,
+        Route::Lyrics => Some(crate::views::lyrics::PAGE_SCROLL_KEY),
+        // The Now Playing embed puts the lyrics in the page's OWN free scroll (no
+        // auto-follow surface to drive); fall through to the highlight-only path below.
+        Route::NowPlaying => None,
         _ => {
             s.lyrics_scroll_primed = false;
             return false;
@@ -752,6 +754,15 @@ pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> b
     };
     let active_changed = active != s.lyrics_active;
     s.lyrics_active = active;
+    let Some(scope) = scope else {
+        // Now Playing: the lyrics live in the page's free scroll, so just keep the
+        // active-line highlight live (redraw on a line change) and leave scrolling to the
+        // user.
+        if s.playing {
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+        return active_changed;
+    };
     // Paused by a manual scroll: keep the highlight current (re-render on a line change)
     // but DO NOT follow -- leave the viewport where the user put it until they click a
     // line to resume (a track change also resumes, reset in the Tick handler).

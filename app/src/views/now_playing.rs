@@ -103,7 +103,10 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     // Cover (with its navigational title/artist/album, crossfaded on a track change by
     // the poll-stepped `np_cover_fade`) on the left; the context column to the right on a
-    // wide pane, or stacked beneath on a narrow one.
+    // wide pane, or stacked beneath on a narrow one. NOT self-centred: the whole block
+    // (this plus the lyrics beneath) is centred together below, so the lyrics share the
+    // cover's left edge.
+    let has_ctx = context.is_some();
     let hero = cover_hero(s, p, scale, side);
     let top = if mobile {
         let mut c = col()
@@ -116,48 +119,40 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
         c
     } else {
-        // Cover + context as ONE centred group with equal left/right margins: the context
-        // has a bounded width, so a wide pane shows margins rather than stretching it to
-        // the edge, and `justify_center` splits the leftover width evenly.
-        let mut group = row()
+        let mut r = row()
             .key("np-top")
             .min_w(0.0)
             .gap(space::SECTION)
             .child(col().key("np-hero-wrap").child(hero));
         if let Some(ctx) = context {
-            group = group.child(ctx.w(ctx_w.unwrap_or(CONTEXT_MAX)).min_w(0.0));
+            r = r.child(ctx.w(ctx_w.unwrap_or(CONTEXT_MAX)).min_w(0.0));
         }
-        row()
-            .key("np-top-center")
-            .w_full()
-            .justify_center()
-            .child(group)
+        r
     };
 
-    let mut content = col()
-        .key("np-content")
+    // The whole block (cover + context, then the lyrics) is one centred column, so the
+    // lyric lines line up with the cover's left edge. The lyrics are plain lines in the
+    // PAGE scroll (no inner scroll), so scrolling the page runs through every line to the
+    // end; the active line stays highlighted as the song plays.
+    let block_w = if mobile {
+        ctx_w.unwrap_or(CONTEXT_MAX)
+    } else if has_ctx {
+        side + space::SECTION + ctx_w.unwrap_or(CONTEXT_MAX)
+    } else {
+        side
+    };
+    let mut block = col()
+        .key("np-block")
         .min_w(0.0)
-        .padding(PAGE_PAD)
         .gap(space::SECTION)
         .child(top);
-    // Lyrics (when the current track has them) flow in a band BELOW the fold, scroll down
-    // to reach them. Shares `lyrics::section` with the mic's full-page view so the two stay
-    // in sync; the embedded band starts the lyrics near its top (no half-screen centring
-    // gap, no heading) and needs a bounded height for its own scroll, a screenful here.
-    if let Some(lyrics) = crate::views::lyrics::section(s, p, cx) {
-        let band_h = pane_h.unwrap_or(COVER_MAX);
-        content = content.child(
-            col()
-                .key("np-lyrics")
-                .w_full()
-                .h(band_h)
-                .min_h(0.0)
-                .child(lyrics.grow(1.0)),
-        );
+    if let Some(lyrics) = crate::views::lyrics::lines_block(s, p, block_w) {
+        block = block.child(lyrics);
     }
 
-    // Plain theme background behind the content; the outer node keeps the measured
-    // key so `detail_is_mobile` and `cover_side` read the viewport, not the content.
+    // Plain theme background behind the content; the outer node keeps the measured key so
+    // `detail_is_mobile` and `cover_side` read the viewport, not the scrolling content.
+    // `np-center` centres the whole block with equal left/right margins.
     col()
         .key("now-playing-page")
         .grow(1.0)
@@ -165,7 +160,17 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .clip_rounded(0.0)
         .fill(p.bg)
         .child(
-            content
+            col()
+                .key("np-content")
+                .min_w(0.0)
+                .padding(PAGE_PAD)
+                .child(
+                    row()
+                        .key("np-center")
+                        .w_full()
+                        .justify_center()
+                        .child(block),
+                )
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

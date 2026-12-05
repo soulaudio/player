@@ -140,10 +140,10 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .padding(PAGE_PAD)
         .gap(space::SECTION)
         .child(top);
-    // Lyrics (when the current track has them) reveal in a band BELOW the fold: a full
-    // screen-height section you scroll down to, sharing `lyrics::section` with the mic's
-    // full-page view so the two stay in sync. Its own internal scroll centres the active
-    // line, so it needs a bounded height -- a screenful here.
+    // Lyrics (when the current track has them) flow in a band BELOW the fold, scroll down
+    // to reach them. Shares `lyrics::section` with the mic's full-page view so the two stay
+    // in sync; the embedded band starts the lyrics near its top (no half-screen centring
+    // gap, no heading) and needs a bounded height for its own scroll, a screenful here.
     if let Some(lyrics) = crate::views::lyrics::section(s, p, cx) {
         let band_h = pane_h.unwrap_or(COVER_MAX);
         content = content.child(
@@ -152,12 +152,6 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .w_full()
                 .h(band_h)
                 .min_h(0.0)
-                .gap(space::MD)
-                .child(
-                    text(t!("lyrics.title").to_string())
-                        .font(type_::SECTION)
-                        .color(p.text_secondary),
-                )
                 .child(lyrics.grow(1.0)),
         );
     }

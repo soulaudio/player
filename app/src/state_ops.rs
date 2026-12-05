@@ -733,8 +733,10 @@ const LYRIC_SCROLL_RATE: f32 = 9.0;
 /// Returns whether it asked for a redraw.
 pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> bool {
     let scope = match s.route {
-        Route::Lyrics => crate::views::lyrics::PAGE_SCROLL_KEY,
-        Route::NowPlaying => crate::views::lyrics::NP_SCROLL_KEY,
+        Route::Lyrics => Some(crate::views::lyrics::PAGE_SCROLL_KEY),
+        // The Now Playing embed puts the lyrics in the page's OWN free scroll (no
+        // auto-follow surface to drive); fall through to the highlight-only path below.
+        Route::NowPlaying => None,
         _ => {
             s.lyrics_scroll_primed = false;
             return false;
@@ -752,6 +754,15 @@ pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> b
     };
     let active_changed = active != s.lyrics_active;
     s.lyrics_active = active;
+    let Some(scope) = scope else {
+        // Now Playing: the lyrics live in the page's free scroll, so just keep the
+        // active-line highlight live (redraw on a line change) and leave scrolling to the
+        // user.
+        if s.playing {
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+        return active_changed;
+    };
     // Paused by a manual scroll: keep the highlight current (re-render on a line change)
     // but DO NOT follow -- leave the viewport where the user put it until they click a
     // line to resume (a track change also resumes, reset in the Tick handler).
@@ -785,7 +796,12 @@ pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> b
 }
 
 /// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
-const NP_FADE_SECS: f32 = 0.22;
+const NP_FADE_SECS: f32 = 0.34;
+/// Longest the crossfade holds for the incoming cover to decode before it fades anyway, so a cover
+/// whose art never lands can't pin the old one (or keep waking) forever.
+const NP_COVER_WAIT_CAP: f32 = 3.0;
+/// Seconds for the hero blur-up sharpen (the high-res tier fading in over the low-res one).
+const NP_SHARP_SECS: f32 = 0.3;
 
 /// Advance the Now Playing crossfade. When `now_playing_id` changes: if the new track shares the
 /// SAME cover source (e.g. skipping within an album) just swap it with NO fade; otherwise move the
@@ -794,33 +810,82 @@ const NP_FADE_SECS: f32 = 0.22;
 pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
     if s.now_playing_id != s.np_cover_shown {
         if np_covers_match(s, s.np_cover_shown, s.now_playing_id) {
-            // Same cover: swap the track (title follows) without a crossfade.
-            s.np_cover_shown = s.now_playing_id;
+            // Same cover source (e.g. another track on the same album): keep `np_cover_shown`
+            // where it is so the hero cover stays a decoded cache HIT and never blinks through a
+            // re-decode. Only the title/artist change, and those follow the live `now_playing_id`
+            // in `cover_hero`. End any in-progress fade so the current cover shows fully.
             s.np_cover_prev = None;
             s.np_cover_fade = 1.0;
         } else {
+            // Different cover source: cross-dissolve the old cover out to reveal the new, and reset
+            // the blur-up so the new cover sharpens in from its low-res tier.
             s.np_cover_prev = s.np_cover_shown;
             s.np_cover_shown = s.now_playing_id;
             s.np_cover_fade = 0.0;
+            s.np_cover_wait = 0.0;
+            s.np_sharp = 0.0;
         }
     }
+    let mut animating = false;
     if s.np_cover_fade < 1.0 {
-        s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
-        return s.np_cover_fade < 1.0;
+        // Hold the crossfade (old cover stays fully opaque on top) until the INCOMING cover has a
+        // decoded tier to show, so the old never fades out into a not-yet-decoded, dark new one.
+        // The incoming cover is requested by the hero (and the queue) each frame, so it lands soon;
+        // keep ticking meanwhile. A fresh fade-in (no outgoing cover) never needs to hold, and the
+        // hold is bounded so a cover whose art never decodes still releases.
+        if s.np_cover_prev.is_some()
+            && !s.np_cover_ready.get()
+            && s.np_cover_wait < NP_COVER_WAIT_CAP
+        {
+            s.np_cover_wait += dt;
+            animating = true;
+        } else {
+            s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
+            animating |= s.np_cover_fade < 1.0;
+        }
     }
-    false
+    // Blur-up sharpen: fade the sharp (high-res) tier in over the soft (low-res) one, but only once
+    // the sharp tier is actually present (else wait for its off-thread decode to land, which wakes
+    // us), so the cover visibly resolves from low to high resolution instead of popping.
+    if s.np_sharp < 1.0 && s.np_sharp_ready.get() {
+        s.np_sharp = (s.np_sharp + dt / NP_SHARP_SECS).min(1.0);
+        animating |= s.np_sharp < 1.0;
+    }
+    animating
 }
 
-/// Whether tracks `a` and `b` show the SAME cover source (so a change between them needs no
-/// crossfade). Compares the generated-cover seed (album, else artist), which is equal for same-album
-/// tracks and so matches the embedded album art they share; `None`/`None` (nothing playing both
-/// sides) also matches.
+/// Whether tracks `a` and `b` show the SAME cover (so a change between them needs no crossfade and
+/// the hero just holds its decoded cache hit). Holds when they resolve to the same [`cover_request`]
+/// (same-album arted tracks share one `AlbumCover` key, art-less same-album tracks share one
+/// `Generated` seed), AND as a fallback when both are in the same album with a real cover even
+/// though they route to distinct per-track `TrackCover`s: that happens on an EPHEMERAL source (no
+/// durable `album_ref`), where every track of one album still shows that album's shared cover, so
+/// skipping between them must not re-fade. Different albums differ on both tests and cross-dissolve.
+/// Robust for remote too (a remote album's tracks share its `AlbumCover`). `None`/`None` matches.
 fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
+    use crate::media::MediaRequest;
+    use crate::views::player::cover_request;
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            crate::views::player::generated_seed_for_track(s, a)
-                == crate::views::player::generated_seed_for_track(s, b)
+            if a == b {
+                return true;
+            }
+            let (ra, rb) = (cover_request(s, a), cover_request(s, b));
+            if ra == rb {
+                return true;
+            }
+            // Same album, both real art, but per-track requests (ephemeral source): one shared album
+            // cover, so hold. A `Generated` request means genuinely art-less, which the seed compare
+            // above already settled, so exclude it here.
+            match (s.track(a), s.track(b)) {
+                (Some(ta), Some(tb)) => {
+                    ta.album_key == tb.album_key
+                        && !matches!(ra, MediaRequest::Generated(_))
+                        && !matches!(rb, MediaRequest::Generated(_))
+                }
+                _ => false,
+            }
         }
         _ => false,
     }

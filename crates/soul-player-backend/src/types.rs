@@ -575,6 +575,17 @@ pub struct TrackView {
     /// `Library::views_by`.
     #[serde(default)]
     pub album_ref: Option<AlbumUidRef>,
+    /// Whether this track resolves to a REAL cover (its own embedded/track art, or the album's
+    /// folder cover), as opposed to falling back to our generated gradient. A DECODE-FREE signal
+    /// read straight from the baked catalog (`FLAG_HAS_EMBEDDED_ART`, else `AlbumRec::art_id != 0`),
+    /// so the UI can request the generated cover IMMEDIATELY for a known-art-less LOCAL track instead
+    /// of paying a `TrackCover` probe decode first. The host has no separate remote projection: it
+    /// runs this same local projection over the aggregate catalog, so `has_art` may be `true` for a
+    /// remote track too. The app deliberately ignores it for remote tracks (the `remote_source
+    /// .is_none()` gate in `cover_request`) and routes their covers through `AlbumCover` instead.
+    /// Defaults `false`.
+    #[serde(default)]
+    pub has_art: bool,
     /// The track's sample range within a shared image file, for a cue-sheet virtual
     /// track (a single-file rip cut by a cue sheet). `None` for an ordinary track
     /// that plays its whole file. Filled by `Library::views_by` from the catalog's

@@ -2786,6 +2786,35 @@ impl PlayerHandle {
             .map(|l| l.core())
     }
 
+    /// The LOCAL-only core library, for the media store (`MediaCache::rebind_library`). When a
+    /// remote is connected, [`core_library`](Self::core_library) returns the local+remote AGGREGATE,
+    /// in which a remote album resolves `album_id_for = Some`; core's cover `retrieve` then takes the
+    /// LOCAL branch for it (`track_cover` on a `remote:{url}#i` sentinel path that fs-fails -> a
+    /// blank cover) instead of the remote `fetch_cover` branch. Building the media store over a
+    /// local-only library makes a remote album resolve to `None` -> the server fetch, while a local
+    /// album still resolves locally. When no remote is connected the live library IS local-only, so
+    /// this is just `core_library`.
+    pub fn core_library_local(&self) -> Option<Arc<CoreLibrary>> {
+        if self
+            .inner
+            .remote_library
+            .lock()
+            .expect("remote_library mutex")
+            .is_none()
+        {
+            return self.core_library();
+        }
+        let local = self.local_source_blobs();
+        let fetch: Arc<dyn MediaFetch> = Arc::new(DownloadCache {
+            dir: remote_cache_dir(),
+        });
+        Some(
+            RemoteLibrary::build(local, Vec::new(), fetch)
+                .library()
+                .core(),
+        )
+    }
+
     /// The parsed lyrics for track `id` (paired `.lrc`/`.txt` side file first, else the
     /// embedded lyric tag), or `None` when the track has none or no library is open.
     /// Reads a side file off disk, so the app fetches this off the UI thread (its
@@ -3656,9 +3685,12 @@ impl PlayerHandle {
     /// [`remove_remote_source`](Self::remove_remote_source),
     /// [`set_remote_enabled`](Self::set_remote_enabled), and
     /// [`reconnect_remote_source`](Self::reconnect_remote_source).
-    fn rebuild_remote_library(&self) {
+    /// The current ENABLED, reachable local roots paired with their baked bytes, in configured
+    /// order (so the aggregate's local source indices are stable and match a plain rescan). Shared
+    /// by [`rebuild_remote_library`](Self::rebuild_remote_library) (local + remotes) and
+    /// [`core_library_local`](Self::core_library_local) (local only, for the media store).
+    fn local_source_blobs(&self) -> Vec<(PathBuf, IndexBlob)> {
         let folders = self.inner.folders.lock().expect("folders mutex").clone();
-        // The store's current per-root baked bytes, keyed for a configured-order lookup.
         let have: HashMap<PathBuf, IndexBlob> = self
             .inner
             .store
@@ -3667,18 +3699,16 @@ impl PlayerHandle {
             .source_bytes()
             .into_iter()
             .collect();
-        // Configured-source order (not the map's arbitrary one) so the aggregate's
-        // local source indices are stable and match what a plain rescan would have
-        // produced.
-        let local: Vec<(PathBuf, IndexBlob)> = folders
+        folders
             .iter()
-            // Same gate as a plain rescan (enabled + reachable), so the aggregate's
-            // local sources match what a rescan would produce, a disabled/offline
-            // folder with stale cached bytes must not leak back in.
+            // A disabled/offline folder with stale cached bytes must not leak back in.
             .filter(|f| f.enabled && f.path.is_dir())
             .filter_map(|f| have.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
-            .collect();
+            .collect()
+    }
 
+    fn rebuild_remote_library(&self) {
+        let local = self.local_source_blobs();
         let remotes = self.inner.remotes.lock().expect("remotes mutex").clone();
         // A disabled remote stays retained (so it keeps listing in `sources()`,
         // and reconnects on restart) but is excluded here, the same way a

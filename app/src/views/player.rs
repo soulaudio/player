@@ -9,7 +9,8 @@ use std::path::Path;
 
 use rune::tok::motion;
 use rune::{
-    Align, Cursor, Cx, El, Icon, Image, SurfaceFit, Tx, WheelEvent, col, el, icon, row, text,
+    Align, Cursor, Cx, El, Icon, Image, SurfaceFit, Transition, Tx, WheelEvent, col, el, icon, row,
+    text,
 };
 use soul_player_host::media::{album_seed, artist_seed};
 use soul_player_host::{AlbumUidRef, Command, RepeatMode, SignalPath, SourceFormat, TrackView};
@@ -148,22 +149,49 @@ fn cover_placeholder(size: f32, corner: f32, p: &Palette) -> El {
 }
 
 /// The seed of the generated cover for track `id` when it has no art: its album (by title,
-/// matching how the library groups albums), else its artist; `None` when it has neither.
+/// matching how the library groups albums), else its artist, else its title, else a hash of its
+/// id. `Some` for any existing track (so an art-less track always shows a generated gradient, not
+/// the bare placeholder); `None` only when the id names no track.
 pub(crate) fn generated_seed_for_track(s: &State, id: u32) -> Option<u64> {
     let t = s.track(id)?;
-    t.album
-        .as_deref()
-        .and_then(album_seed)
-        .or_else(|| t.artist.as_deref().and_then(artist_seed))
+    // A track that EXISTS always gets a generated-cover seed, so an art-less track shows our
+    // generated gradient instead of the bare music-note placeholder. Prefer the album (so an
+    // album's tracks share one cover), then the artist, then the track title; a track with no
+    // text metadata at all falls back to a stable hash of its id, so it still gets a distinct
+    // gradient rather than the placeholder.
+    Some(
+        t.album
+            .as_deref()
+            .and_then(album_seed)
+            .or_else(|| t.artist.as_deref().and_then(artist_seed))
+            .or_else(|| t.title.as_deref().and_then(album_seed))
+            .unwrap_or_else(|| seed_from_id(id)),
+    )
 }
 
-/// The best tier of a resolved [`MediaFrame`](crate::media::MediaFrame) available RIGHT
-/// NOW: the decoded cover if ready, else its instant ThumbHash placeholder (a ~32px blur-up,
-/// present on a disk hit / revisit), else the neutral skeleton tile. The view never blocks on a
-/// decode, so a browse grid paints its structure + skeleton tiles immediately and fills in as
-/// covers resolve off the store (F4).
+/// A well-mixed, deterministic seed from a track id (SplitMix64 finalizer), the last-resort
+/// generated-cover seed for a track carrying no album / artist / title text at all. Avoids the
+/// dull gradient a raw small integer would produce.
+fn seed_from_id(id: u32) -> u64 {
+    let mut z = u64::from(id).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// THE shared progressive cover renderer: a never-background blur-up stack. From the resolved
+/// [`MediaFrame`](crate::media::MediaFrame) plus an optional instant `floor`, it paints an opaque
+/// cover-coloured FLOOR that is always present (so a load or a tier upgrade never flashes the
+/// backdrop) with the sharp decoded tier dissolving in over it. The view never blocks on a decode;
+/// a cold arted cover shows the neutral skeleton and fills in as the store resolves it off-thread.
+///
+/// `floor` is the caller's instant stand-in when the store has no ThumbHash yet: a generated
+/// cover's tiny synchronous gradient (byte-identical to the store's full render, so the sharp tier
+/// swaps in as a pure sharpen). Embedded covers pass `None` and fall back to the frame's ThumbHash.
 pub(crate) fn image_el(
     frame: crate::media::MediaFrame,
+    floor: Option<Image>,
+    fade_in: bool,
     size: f32,
     corner: f32,
     p: &Palette,
@@ -174,20 +202,59 @@ pub(crate) fn image_el(
     // the small inline thumbnails (track rows, now playing, queue) where showing the complete
     // cover matters more. Square art reads identically either way; the choice only bites
     // non-square art (a landscape photo, a non-square embedded picture).
-    let pixels = move |img: &Image| {
-        el().key("cover")
+    let layer = move |img: &Image, key: &'static str| {
+        el().key(key)
             .size(size, size)
             .radius(corner)
-            .fill(p.muted)
-            .pixels_fit(img.pixels(), fit)
+            .pixels_fit(img.pixels(), fit) // arch-allow: THE shared media renderer (image_el)
+            .absolute(0.0, 0.0)
     };
-    if let Some(image) = frame.full.as_ref().filter(|i| i.error().is_none()) {
-        return pixels(image);
+    let full = frame.full.as_ref().filter(|i| i.error().is_none());
+    // The instant blur-up FLOOR: prefer the store's ThumbHash placeholder (an accurate low-res blur
+    // of the real art), else the caller's stand-in (a generated cover's tiny gradient, the
+    // never-muted fallback a cold cover shows instead of the bare backdrop). Opaque and present
+    // whenever we can show the cover at all, so nothing ever dissolves through the backdrop.
+    let floor = frame
+        .placeholder
+        .filter(|i| i.error().is_none())
+        .or_else(|| floor.filter(|i| i.error().is_none()));
+    // Truly cold: no decoded tier AND no floor (an arted cover on its genuine first load). The
+    // neutral skeleton, never the page backdrop; the first tier fades in over it once it lands.
+    if full.is_none() && floor.is_none() {
+        return cover_placeholder(size, corner, p);
     }
-    if let Some(ph) = frame.placeholder.as_ref().filter(|i| i.error().is_none()) {
-        return pixels(ph);
+    // A rounded, clipped box filled with the neutral skeleton (the ultimate floor, so even a
+    // letterboxed `Fit` cover mats onto the skeleton, never the backdrop).
+    let mut stack = el()
+        .key("cover")
+        .size(size, size)
+        .radius(corner)
+        .fill(p.muted);
+    // FLOOR: stable-keyed, opaque, NO transition. It must persist unbroken under the sharp tier so
+    // no frame is ever without a cover-like image (the fix for a generated cover flashing dark on a
+    // switch). A generated floor is the same gradient as the full tier, just soft.
+    if let Some(floor) = floor.as_ref() {
+        stack = stack.child(layer(floor, "cover-floor"));
     }
-    cover_placeholder(size, corner, p)
+    // SHARP: the best decoded tier, STABLE-keyed so a tier upgrade (128 -> 512) swaps pixels in
+    // PLACE (no remount, no exit-fade, no gap). `fade_in` gives it an ENTER-ONLY opacity transition
+    // (it dissolves in over the floor the first time it mounts, and NEVER fades OUT to the backdrop
+    // on an eviction/flicker). The hero passes `fade_in = false`: its own poll-driven track
+    // crossfade owns the motion, and a rune enter fade here would duel it and expose the backdrop
+    // between the two, so its sharp mounts instant.
+    if let Some(full) = full {
+        let sharp = layer(full, "cover-sharp");
+        let sharp = if fade_in {
+            sharp.transition(Transition::asymmetric(
+                Transition::opacity(),
+                Transition::none(),
+            ))
+        } else {
+            sharp.transition(Transition::none())
+        };
+        stack = stack.child(sharp);
+    }
+    stack
 }
 
 /// An artist avatar: the cover track's real art if it has any, else the generated cover
@@ -201,19 +268,29 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    // One request, resolved off the UI thread (F1, no synchronous `has_art` probe): the
-    // `ArtistAvatar` request resolves the cover track's real art if it carries any, else the
-    // generated cover seeded by the ARTIST (not the album, so an art-less artist keeps one look
-    // everywhere), all inside the store's off-thread decode. The view gets the best tier
-    // instantly and fills in later.
+    artist_avatar(s, cover_id, artist_seed(artist), size, corner, p, scale)
+}
+
+/// The shared [`MediaRequest::ArtistAvatar`] render (the grid card AND the artist detail hero): one
+/// request, resolved off the UI thread (F1, no synchronous `has_art` probe) -- the cover track's
+/// real art if it carries any, else the generated cover seeded by `seed` (the ARTIST, not the
+/// album, so an art-less artist keeps ONE look across its card and its hero; the detail hero used
+/// to route through `cover_request` and fall back to the album-name gradient, so it differed from
+/// the card). The view gets the best tier instantly and fills in later.
+pub fn artist_avatar(
+    s: &State,
+    cover_id: u32,
+    seed: Option<u64>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
     let frame = s.media.image(
-        MediaRequest::ArtistAvatar {
-            cover_id,
-            seed: artist_seed(artist),
-        },
+        MediaRequest::ArtistAvatar { cover_id, seed },
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
 /// A rounded cover TILE at `size` pt: the track's decoded art if ready, else its generated
@@ -258,20 +335,163 @@ fn track_cover(
         return cover_placeholder(size, corner, p);
     };
     let want = DisplaySize { px: size, scale };
-    // Known-art-less tracks go straight to the seeded generated cover (no flash); otherwise
-    // request the track cover (embedded/external), which decodes on the worker. Core's
-    // `TrackCover` folds embedded-else-generated in but carries no seed (unlike the old folded
-    // `TrackEmbedded { id, seed }`), and resolves to `Failed` for an art-less track, so this
-    // two-phase resolve is the app-side replacement: the art-presence cache is cold (`None`) on
-    // the first frame, which still requests `TrackCover`; once `pump` lands that decode and
-    // records `false`, later frames request `Generated` directly, matching the old progressive
-    // behavior (skeleton while an arted track decodes, seeded cover once confirmed art-less).
-    let req = match s.media.art_present_cached(id) {
-        Some(false) => MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0)),
-        _ => MediaRequest::TrackCover(id),
-    };
+    let req = cover_request(s, id);
+    let floor = generated_floor_for(s, &req);
     let frame = s.media.image(req, want);
-    image_el(frame, size, corner, p, fit)
+    // `fade_in = true`: a grid/row cover has no outer crossfade of its own, so the shared renderer's
+    // enter fade is its blur-up. The Now Playing hero uses `cover_no_fade` instead.
+    image_el(frame, floor, true, size, corner, p, fit)
+}
+
+/// A cover (`Fill`) with the shared renderer's own enter fade DISABLED (`fade_in = false`), for a
+/// context that owns the cover's motion itself: the Now Playing hero, whose track change is animated
+/// by the page's poll-driven crossfade ([`crate::tick_np_crossfade`]). A second rune fade inside the
+/// cover would duel that crossfade and flash the backdrop between the two. Tier upgrades still
+/// sharpen in place over the floor.
+pub fn cover_no_fade(
+    s: &State,
+    id: Option<u32>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    let Some(id) = id else {
+        return cover_placeholder(size, corner, p);
+    };
+    let want = DisplaySize { px: size, scale };
+    let req = cover_request(s, id);
+    // The gradient floor is ONLY for a genuinely art-less cover (a `Generated` request); an arted
+    // cover must NEVER flash its (wrong, random) gradient while its real art loads. An arted cover's
+    // never-background floor is its ThumbHash blur (image_el falls back to it); until that exists,
+    // the page's crossfade holds the OLD cover, so the hero still never shows the bare backdrop.
+    let floor = generated_floor_for(s, &req);
+    let frame = s.media.image(req, want);
+    image_el(frame, floor, false, size, corner, p, SurfaceFit::Fill)
+}
+
+/// The Now Playing hero cover as a poll-driven BLUR-UP. It draws the best SMALL cached tier (`soft`:
+/// a sidebar/queue thumb, or the ThumbHash, naturally blurry upscaled) as an opaque floor, and fades
+/// the requested HIGH tier (`sharp`) in over it by `sharp_fade` (0..=1, stepped by the page poll in
+/// [`crate::tick_np_crossfade`]). So the cover visibly resolves from low to high resolution instead
+/// of popping, and never shows the bare backdrop. It reports via `np_sharp_ready` whether the sharp
+/// tier is present, so the poll advances the fade exactly as it lands. An art-less cover uses the
+/// generated gradient as the soft floor (its `sharp` is the generated full).
+pub fn cover_hero_progressive(
+    s: &State,
+    id: Option<u32>,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+    sharp_fade: f32,
+) -> El {
+    let Some(id) = id else {
+        s.np_sharp_ready.set(true);
+        return cover_placeholder(size, corner, p);
+    };
+    let want = DisplaySize { px: size, scale };
+    let req = cover_request(s, id);
+    // Warm an intermediate 256px tier so an arted hero climbs 128 -> 256 -> full as the full tier
+    // decodes, rather than sitting on the queue's 128 thumb (the only lower tier) until the slow
+    // full decode lands. 256 is a distinct cache bucket from the full (so it never blocks fetching
+    // it) and decodes far faster, bridging the gap; the full then fades in over it. A generated
+    // cover skips this: its instant synchronous gradient floor is already its low-res stand-in.
+    // (A finer 512 rung is not possible here: it shares the full's bucket, and a cached 512 thumb
+    // would stop the full ever being fetched through the warm-hit short-circuit.)
+    if !matches!(req, MediaRequest::Generated(_)) {
+        let _ = s.media.image(
+            req.clone(),
+            DisplaySize {
+                px: 256.0,
+                scale: 1.0,
+            },
+        );
+    }
+    let (sharp, soft) = s.media.image_pair(req.clone(), want);
+    let sharp = sharp.filter(|i| i.error().is_none());
+    // Soft floor: the low-res tier, else (art-less) the generated gradient. The sharp tier's presence
+    // is what the poll waits on, so report it before any early return.
+    let soft = soft
+        .filter(|i| i.error().is_none())
+        .or_else(|| generated_floor_for(s, &req));
+    s.np_sharp_ready.set(sharp.is_some());
+    if sharp.is_none() && soft.is_none() {
+        return cover_placeholder(size, corner, p);
+    }
+    let layer = move |img: &Image, key: &'static str| {
+        el().key(key)
+            .size(size, size)
+            .radius(corner)
+            .pixels_fit(img.pixels(), SurfaceFit::Fill) // arch-allow: shared hero media renderer
+            .absolute(0.0, 0.0)
+    };
+    let mut stack = el()
+        .key("cover")
+        .size(size, size)
+        .radius(corner)
+        .fill(p.muted);
+    if let Some(soft) = soft.as_ref() {
+        stack = stack.child(layer(soft, "cover-floor"));
+    }
+    if let Some(sharp) = sharp.as_ref() {
+        // The high-res tier over the soft floor, its opacity stepped by the poll: a blur-up, never a
+        // pop. No rune transition -- a decode landing is a wake, which rune lands instantly anyway.
+        stack = stack.child(layer(sharp, "cover-sharp").opacity(sharp_fade.clamp(0.0, 1.0)));
+    }
+    stack
+}
+
+/// The instant blur-up floor for a cover request: a tiny synchronous render of the generated
+/// gradient when the request IS a generated cover (an art-less track/album/artist/playlist), so it
+/// shows its gradient the frame it appears instead of flashing the backdrop; `None` for an embedded
+/// request (whose floor is the store's ThumbHash, applied inside [`image_el`]) so an arted cover is
+/// never briefly painted with a wrong gradient.
+fn generated_floor_for(s: &State, req: &MediaRequest) -> Option<Image> {
+    match req {
+        MediaRequest::Generated(seed) => s.media.generated_floor(*seed),
+        _ => None,
+    }
+}
+
+/// The media request for track `id`'s cover. Known-art-less tracks go straight to the seeded
+/// generated cover (no flash); an arted track routes through its ALBUM's durable cover key so every
+/// surface shares one cache entry per album; an art-less local track uses the generated gradient.
+///
+/// Routing the cover through [`MediaRequest::AlbumCover`] (not a per-track `TrackCover(id)`) is what
+/// makes the cache reusable across surfaces: the Now Playing hero, the album detail hero, the grid
+/// card, the track rows and the full-screen viewer all resolve the SAME album to the SAME key, so a
+/// cover already decoded on one page is an instant cache HIT on the next (and only one disk thumb is
+/// stored per album, not one per track). Core resolves a local `AlbumCover` via the album's
+/// representative track (embedded-else-folder-else-generated), identical pixels to the old per-track
+/// request. It also means `land` never records a per-track `art_present` entry for these covers
+/// (`art_id_of` returns `None` for `AlbumCover`), so a transient remote fetch failure recovers on
+/// the next frame instead of pinning the track to the gradient for the session.
+///
+/// The decode-free `has_art` flag answers art-less for a LOCAL track instantly (no probe decode);
+/// the probe-populated `art_present_cached` stays as the fallback for a track the flag can't speak
+/// for yet (a corrupt local picture that fails to decode records `false` and flips to the gradient).
+pub(crate) fn cover_request(s: &State, id: u32) -> MediaRequest {
+    let Some(t) = s.track(id) else {
+        return MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0));
+    };
+    // A genuinely art-less LOCAL track (decode-free flag), or any track a prior probe confirmed
+    // art-less, goes STRAIGHT to the seeded generated gradient -- no probe decode, no flash.
+    let known_art_less =
+        (t.remote_source.is_none() && !t.has_art) || s.media.art_present_cached(id) == Some(false);
+    if known_art_less {
+        return MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0));
+    }
+    // Otherwise route through the album's durable cover key (shared across all surfaces). Fall back
+    // to the per-track cover only when the track has no durable album identity (an ephemeral
+    // `source_uid == 0`, e.g. `Library::scan`), where no `AlbumCover` key can be formed.
+    match t.album_ref {
+        Some(a) => MediaRequest::AlbumCover {
+            source_uid: a.source_uid,
+            album_uid: a.album_uid,
+        },
+        None => MediaRequest::TrackCover(id),
+    }
 }
 
 /// A rounded cover box at `size` pt showing the generated gradient for `seed` (the deterministic
@@ -283,7 +503,15 @@ pub fn generated(s: &State, seed: u64, size: f32, corner: f32, p: &Palette, scal
         MediaRequest::Generated(seed),
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(
+        frame,
+        s.media.generated_floor(seed),
+        true,
+        size,
+        corner,
+        p,
+        SurfaceFit::Fill,
+    )
 }
 
 /// A rounded cover box at `size` pt showing the decoded image at `path` (a
@@ -298,10 +526,76 @@ pub fn cover_from_path(
     p: &Palette,
     scale: f32,
 ) -> El {
+    cover_from_path_impl(s, path, size, corner, p, scale, true)
+}
+
+/// Like [`cover_from_path`] but with the shared renderer's own enter fade DISABLED, for the
+/// full-screen cover viewer: the modal appears as one unit, so a second fade inside it (which, over
+/// the dim backdrop, reads as the cover flickering in from dark and then popping to the sharp tier)
+/// is wrong. The cover shows its best tier at once and sharpens in place.
+pub fn cover_from_path_no_fade(
+    s: &State,
+    path: &Path,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    cover_from_path_impl(s, path, size, corner, p, scale, false)
+}
+
+fn cover_from_path_impl(
+    s: &State,
+    path: &Path,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+    fade_in: bool,
+) -> El {
     let frame = s
         .media
         .image_from_path(path, DisplaySize { px: size, scale });
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, fade_in, size, corner, p, SurfaceFit::Fill)
+}
+
+/// The full-screen cover viewer's image: a smooth low-to-high blur-up, like the Now Playing hero,
+/// NOT a plain `cover` (whose single sharp layer, over the dim modal backdrop, flickered in from
+/// dark and then popped to the forced high tier). The best SMALLER cached tier is an opaque FLOOR;
+/// the requested sharp tier fades in OVER it (the modal-open commit is input-caused, and later
+/// tiers ride the animated media pump), so it dissolves. A 256px tier is warmed so the floor is
+/// present even for a cover never shown in a grid first, avoiding any fade from the bare backdrop.
+pub fn cover_viewer_image(
+    s: &State,
+    id: u32,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+) -> El {
+    let want = DisplaySize { px: size, scale };
+    let req = cover_request(s, id);
+    // Ensure a non-dark backing: warm a mid tier the sharp can fade in over.
+    let _ = s.media.image(
+        req.clone(),
+        DisplaySize {
+            px: 256.0,
+            scale: 1.0,
+        },
+    );
+    let (sharp, soft) = s.media.image_pair(req, want);
+    image_el(
+        crate::media::MediaFrame {
+            full: sharp,
+            placeholder: None,
+        },
+        soft,
+        true,
+        size,
+        corner,
+        p,
+        SurfaceFit::Fill,
+    )
 }
 
 /// A rounded cover box at `size` pt for a REMOTE album's grid tile: the server-rendered
@@ -326,7 +620,7 @@ pub fn remote_album_cover(
         },
         DisplaySize { px: size, scale },
     );
-    image_el(frame, size, corner, p, SurfaceFit::Fill)
+    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
 /// Side of the inline "remote" badge icon marking a track whose source is a

@@ -195,156 +195,42 @@ fn the_album_grids_partial_last_row_aligns_with_the_columns_above() {
     }
 }
 
-/// The Now Playing page lays the big cover and the live queue side by side on a
-/// wide pane and stacks them (cover above the queue) on a narrow one, the
-/// responsive two-column layout the feature is built around. Both windows stay
-/// at/above the 640pt app mobile threshold so the sidebar stays put; the page's
-/// own pane width (not the window's) decides the split, so the narrow window still
-/// folds it. Rects are `[x, y, w, h]`.
+/// The Now Playing page's big cover scales with the content pane on a wide window
+/// (clamped to `[300, 720]`pt) and folds to the fixed mobile width on a narrow one. The
+/// page's own pane width (not the window's) decides the fold. Rects are `[x, y, w, h]`.
 #[test]
-fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
+fn now_playing_page_cover_scales_wide_and_narrow() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
     let _locale = config::use_test_locale("en"); // deterministic + no locale race
-
-    let present = |window_w: f32| -> ([f32; 4], [f32; 4]) {
+    let hero_rect = |window_w: f32| -> [f32; 4] {
         let mut s = State::new(PlayerHandle::offline());
         s.sidebar_width = 240.0; // deterministic pane width (window - 240)
         s.sidebar_collapsed = false;
         seed_demo_library(&mut s);
-        scene_now_playing(&mut s); // seeds now-playing + queue, route = NowPlaying
+        scene_now_playing(&mut s); // route = NowPlaying with a current track
         let mut rt = Runtime::new(s, view, (window_w, 900.0), env);
         rt.frame(0.0); // first frame measures the page pane width
         rt.frame(0.0); // second frame picks desktop/mobile from that width
         let (hero, hop) = rt.presented("np-hero").expect("the cover hero renders");
-        let (queue, qop) = rt.presented("np-queue").expect("the queue panel renders");
-        assert!(
-            hop > 0.01 && qop > 0.01,
-            "both the cover hero and the queue panel are visible"
-        );
-        (hero, queue)
+        assert!(hop > 0.01, "the cover hero is visible");
+        hero
     };
-
-    // Wide window (1600pt -> ~1360pt pane, well above 640): the cover column sits
-    // to the LEFT of the queue, at its desktop width.
-    let (hero, queue) = present(1600.0);
-    assert!(
-        hero[0] + hero[2] <= queue[0] + 1.0,
-        "wide: the cover hero (ends at {}) must sit left of the queue (starts at {})",
-        hero[0] + hero[2],
-        queue[0]
-    );
+    // Wide window (1600pt -> ~1360pt pane): the cover scales with the pane, clamped.
+    let hero = hero_rect(1600.0);
     assert!(
         (300.0..=721.0).contains(&hero[2]),
         "wide: the cover hero scales with the pane, clamped to [300, 720]pt, got {}",
         hero[2]
     );
-
-    // Narrow window (760pt -> ~520pt pane, below 640 but the window is still above
-    // the app mobile threshold so the sidebar stays): the cover stacks ABOVE the
-    // queue, at its mobile width.
-    let (hero, queue) = present(760.0);
-    assert!(
-        hero[1] + hero[3] <= queue[1] + 1.0,
-        "narrow: the cover hero (bottom at {}) must stack above the queue (top at {})",
-        hero[1] + hero[3],
-        queue[1]
-    );
+    // Narrow window (760pt -> ~520pt pane, below the 640 page-fold): fixed mobile width.
+    let hero = hero_rect(760.0);
     assert!(
         (hero[2] - 360.0).abs() < 2.0,
-        "narrow: the cover hero should be its mobile width (360pt), got {}",
+        "narrow: the cover hero folds to its mobile width (360pt), got {}",
         hero[2]
-    );
-}
-
-/// The page queue carries a full accent "now playing" row at the seam between the greyed
-/// "Previously played" band above and the future bands below; it left-aligns with the other
-/// rows' covers and, since it is already the current track, clicking it toggles pause/resume.
-#[test]
-fn the_now_playing_row_anchors_the_page_queue_and_toggles_pause() {
-    let _locale = config::use_test_locale("en");
-    let mut s = State::new(PlayerHandle::recording());
-    s.sidebar_width = 240.0;
-    s.sidebar_collapsed = false;
-    seed_demo_library(&mut s);
-    scene_now_playing(&mut s); // route = NowPlaying, seeds now-playing + queue + history
-    s.playing = true;
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(s, view, (1600.0, 900.0), env);
-    rt.frame(0.0); // measure the pane width
-    rt.frame(0.0); // pick desktop/mobile, mount the queue rows
-
-    let (now, nop) = rt
-        .presented("queue-now-playing")
-        .expect("the now-playing anchor row renders on the page queue");
-    assert!(nop > 0.01, "the now-playing anchor is visible");
-    // Its cover left-aligns with a history row's cover (both at the pane inset).
-    let now_cover = rt
-        .presented("qcover-now")
-        .expect("the now-playing anchor has a cover")
-        .0;
-    // scene_now_playing seeds the history band at natural positions 9..12.
-    let hist_cover = rt
-        .presented("qcover-h-9")
-        .expect("a history row cover renders")
-        .0;
-    assert!(
-        (now_cover[0] - hist_cover[0]).abs() < 0.5,
-        "the now-playing cover (x={}) left-aligns with the history covers (x={})",
-        now_cover[0],
-        hist_cover[0],
-    );
-    // The anchor sits below the history band and above the future bands.
-    let hist_row = rt
-        .presented("queue-history-9")
-        .expect("history row renders")
-        .0;
-    assert!(
-        now[1] > hist_row[1],
-        "the now-playing anchor (y={}) sits below the Previously-played band (y={})",
-        now[1],
-        hist_row[1],
-    );
-
-    // It is the current track, so clicking it pauses rather than restarting.
-    click(&mut rt, "queue-now-playing");
-    assert_eq!(
-        rt.state.host.recorded_commands(),
-        vec![Command::TogglePlay],
-        "clicking the now-playing anchor toggles pause/resume",
-    );
-}
-
-/// A track playing with an empty queue still shows its accent now-playing row on the page,
-/// not the "your queue is empty" placeholder (which would contradict the audible playback).
-/// The sidebar rail, which has its own now-playing panel, still reads empty on the same state.
-#[test]
-fn the_page_shows_the_now_playing_row_even_with_an_empty_queue() {
-    let mut s = State::new(PlayerHandle::offline());
-    s.sidebar_collapsed = false;
-    s.library = vec![album_track(1, "Solo")];
-    s.now_playing_id = Some(1);
-    s.playing = true;
-    // Nothing queued, nothing upcoming, no history.
-    s.route = Route::NowPlaying;
-    let env = Env {
-        system_dark: true,
-        scale: 1.0,
-    };
-    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
-    rt.frame(0.0);
-    rt.frame(0.0);
-    // The page builds its row model (the now-playing anchor), rather than short-circuiting to
-    // the empty-queue placeholder, whenever a track is playing. (The left sidebar rail, with its
-    // own now-playing panel, still reads empty on this state; that `queue-empty` is unrelated.)
-    assert!(
-        rt.find("queue-now-playing").is_some(),
-        "a playing track shows its now-playing row on the page, not the empty-queue placeholder",
     );
 }
 
@@ -377,7 +263,10 @@ fn np_crossfade_fades_across_albums_but_not_within_one() {
     assert_eq!(s.np_cover_fade, 1.0);
 
     // DIFFERENT album -> crossfade: the old becomes `prev`, the fade restarts and is partway.
+    // The incoming cover is decoded (`np_cover_ready`), so the crossfade runs rather than holding
+    // the old on top (the hold is exercised separately below).
     s.now_playing_id = Some(other_album);
+    s.np_cover_ready.set(true);
     let still = tick_np_crossfade(&mut s, 0.05);
     assert_eq!(
         s.np_cover_prev,
@@ -405,13 +294,314 @@ fn np_crossfade_fades_across_albums_but_not_within_one() {
         !tick_np_crossfade(&mut s, 0.05),
         "same-album change does not animate"
     );
+    // The shown cover is HELD at the album's current cover (NOT advanced to `same_as_cur`), so the
+    // hero image stays a decoded cache hit and never blinks through a re-decode; only the title/
+    // artist change, and those follow `now_playing_id` in `cover_hero`.
     assert_eq!(
         s.np_cover_shown,
+        Some(cur),
+        "the cover is held within the album (no re-decode blink)"
+    );
+    assert_ne!(
+        s.np_cover_shown,
         Some(same_as_cur),
-        "the track still switches"
+        "the cover is NOT re-resolved for the same-album track"
     );
     assert_eq!(s.np_cover_prev, None, "no outgoing cover to fade");
     assert_eq!(s.np_cover_fade, 1.0, "no crossfade within an album");
+}
+
+/// The cross-album crossfade HOLDS the outgoing cover fully opaque until the incoming one has a
+/// decoded tier (`np_cover_ready`), so the old never fades out into a not-yet-decoded (dark) new
+/// cover. The hold is bounded so an undecodable cover still releases.
+#[test]
+fn np_crossfade_holds_the_old_cover_until_the_new_one_has_a_tier() {
+    use crate::state_ops::tick_np_crossfade;
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    let a = ids[0];
+    let seed_a = generated_seed_for_track(&s, a);
+    let b = ids
+        .iter()
+        .copied()
+        .find(|&i| generated_seed_for_track(&s, i) != seed_a)
+        .expect("a different-album track");
+    s.now_playing_id = Some(a);
+    tick_np_crossfade(&mut s, 1.0); // settle on a
+
+    // Change to b, but b's cover has NOT decoded: the fade HOLDS at 0 (old cover stays on top).
+    s.now_playing_id = Some(b);
+    s.np_cover_ready.set(false);
+    assert!(
+        tick_np_crossfade(&mut s, 0.05),
+        "keeps waking while it holds"
+    );
+    assert_eq!(
+        s.np_cover_fade, 0.0,
+        "the old cover holds; it never fades out into a dark, undecoded new cover"
+    );
+    assert_eq!(
+        s.np_cover_prev,
+        Some(a),
+        "the old cover is still the one shown"
+    );
+
+    // Once b's cover has a tier, the crossfade runs.
+    s.np_cover_ready.set(true);
+    tick_np_crossfade(&mut s, 0.05);
+    assert!(
+        s.np_cover_fade > 0.0,
+        "the crossfade runs once the incoming cover is ready: {}",
+        s.np_cover_fade
+    );
+}
+
+/// Regression (bug a + b): two ARTED tracks of ONE album now resolve to a single durable
+/// `AlbumCover` key (via [`album_ref`](soul_player_host::TrackView::album_ref)), so skipping between
+/// them HOLDS the hero -- no re-decode, no fade, an instant cache hit -- instead of re-loading one
+/// shared album picture per track. (They formerly keyed per track id and needlessly re-faded.)
+#[test]
+fn arted_tracks_sharing_an_album_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32| TrackView {
+        id,
+        artist: Some(std::sync::Arc::from("Black Country, New Road")),
+        album: Some(std::sync::Arc::from("Live at Bush Hall")),
+        album_key: 10, // SAME album ...
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 1,
+            album_uid: 10, // ... SAME durable album identity -> one AlbumCover key
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2)];
+
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0); // settle on track 1
+    assert_eq!(s.np_cover_shown, Some(1));
+
+    // Jump to another track of the SAME album: both request the one shared AlbumCover, so the hero
+    // holds its decoded cache hit (only the text follows `now_playing_id`).
+    s.now_playing_id = Some(2);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.01),
+        "same-album arted tracks share one AlbumCover; the hero holds (no animation)"
+    );
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "the shared album cover is HELD (no re-decode blink)"
+    );
+    assert_eq!(s.np_cover_prev, None, "no crossfade for one shared cover");
+}
+
+/// Two ARTED tracks in DIFFERENT albums resolve to different `AlbumCover` keys, so the hero
+/// cross-dissolves between them (the counterpart to the same-album hold above).
+#[test]
+fn arted_tracks_in_different_albums_swap_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32, album_uid: u32, album: &str| TrackView {
+        id,
+        album: Some(std::sync::Arc::from(album)),
+        album_key: album_uid,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 1,
+            album_uid,
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1, 10, "First"), arted(2, 20, "Second")];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(2),
+        "different albums have different covers; the hero swaps"
+    );
+    assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
+}
+
+/// Two ARTED tracks of ONE album on an EPHEMERAL source (`source_uid == 0`, no durable `album_ref`)
+/// route to distinct per-track `TrackCover(id)`s, yet they show the SAME album cover, so the hero
+/// still HOLDS: `np_covers_match`'s same-`album_key` fallback catches them even though their
+/// requests differ. (Regression guard for a scan/drop-in library re-fading on every same-album skip.)
+#[test]
+fn arted_tracks_without_album_identity_still_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("Live at Bush Hall")),
+        album_key: 10, // SAME album, but album_ref is None (ephemeral) -> per-track TrackCover
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2)];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.01),
+        "same-album tracks share one cover even without album_ref; the hero holds (no animation)"
+    );
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "the shared album cover is held (no re-decode blink)"
+    );
+    assert_eq!(
+        s.np_cover_prev, None,
+        "no crossfade for one shared album cover"
+    );
+}
+
+/// Two ART-LESS tracks of the SAME album show the SAME generated gradient, so the hero is correctly
+/// HELD (no crossfade) when skipping between them: the counterpart to the per-track-art case above.
+#[test]
+fn art_less_tracks_of_one_album_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let art_less = |id: u32| TrackView {
+        id,
+        artist: Some(std::sync::Arc::from("Some Artist")),
+        album: Some(std::sync::Arc::from("Untitled")),
+        album_key: 7,
+        has_art: false, // both fall back to the album's generated gradient
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![art_less(1), art_less(2)];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "art-less same-album tracks share one gradient; the hero holds"
+    );
+    assert_eq!(s.np_cover_prev, None, "no crossfade for the same cover");
+}
+
+/// Cross-surface cache reuse (bug b): every track of one arted album resolves to the SAME
+/// `AlbumCover` request, so the Now Playing hero, the album detail hero, the grid card, the track
+/// rows and the full-screen viewer all key the cache identically. A cover decoded on one surface is
+/// an instant cache HIT on the next, and only one thumb is stored per album (not one per track id).
+#[test]
+fn arted_album_tracks_share_one_cover_request_across_surfaces() {
+    use crate::media::MediaRequest;
+    use crate::views::player::cover_request;
+    let arted = |id: u32| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("OK Computer")),
+        album_key: 42,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid: 42,
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2), arted(3)];
+    let r1 = cover_request(&s, 1);
+    assert_eq!(
+        r1,
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 42,
+        },
+        "an arted track routes through its album's durable cover key"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        r1,
+        "every track of the album shares ONE request ..."
+    );
+    assert_eq!(
+        cover_request(&s, 3),
+        r1,
+        "... so all surfaces hit one cache entry"
+    );
+}
+
+/// `cover_request` routing: an art-less LOCAL track goes straight to its seeded `Generated` gradient
+/// (no probe decode), and an arted track with no durable album identity (ephemeral `source_uid == 0`)
+/// falls back to the per-track `TrackCover`.
+#[test]
+fn cover_request_routes_art_less_to_generated_and_ephemeral_to_track_cover() {
+    use crate::media::MediaRequest;
+    use crate::views::player::{cover_request, generated_seed_for_track};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        TrackView {
+            id: 1,
+            album: Some(std::sync::Arc::from("Untitled")),
+            album_key: 1,
+            has_art: false, // local art-less -> Generated, no probe
+            ..Default::default()
+        },
+        TrackView {
+            id: 2,
+            album: Some(std::sync::Arc::from("Bootleg")),
+            album_key: 2,
+            has_art: true, // arted, but album_ref is None (ephemeral) -> TrackCover
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        cover_request(&s, 1),
+        MediaRequest::Generated(generated_seed_for_track(&s, 1).unwrap()),
+        "art-less local track -> seeded generated gradient"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        MediaRequest::TrackCover(2),
+        "arted ephemeral track (no album_ref) -> per-track cover"
+    );
+}
+
+/// Every existing track gets a generated-cover seed, so an art-less track shows our generated
+/// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
+/// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.
+#[test]
+fn an_art_less_track_always_has_a_generated_cover_seed() {
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    // A track stripped of ALL text metadata: previously this yielded `None` (-> music-note tile).
+    let mut bare = album_track(1, "x");
+    bare.album = None;
+    bare.artist = None;
+    bare.title = None;
+    // A second bare track with a different id gets a DISTINCT gradient (its own seed).
+    let mut bare2 = album_track(2, "y");
+    bare2.album = None;
+    bare2.artist = None;
+    bare2.title = None;
+    s.library = vec![bare, bare2];
+    assert!(
+        generated_seed_for_track(&s, 1).is_some(),
+        "a track with no album/artist/title still gets a generated-cover seed",
+    );
+    assert_ne!(
+        generated_seed_for_track(&s, 1),
+        generated_seed_for_track(&s, 2),
+        "two metadata-less tracks get distinct id-derived gradients",
+    );
+    assert!(
+        generated_seed_for_track(&s, 999).is_none(),
+        "a nonexistent track id has no seed (nothing to show)",
+    );
 }
 
 /// Mid-fade, the page draws BOTH covers: the new one (`np-cover-cur`) and the outgoing one
@@ -15009,6 +15199,279 @@ fn the_open_viewer_navigates_and_closes_from_the_keyboard_via_the_runtime() {
     );
 }
 
+/// DIAGNOSTIC (not an assertion): probe a named album's scan SIDES and scan MODEL against the
+/// real library, to tell whether "no scans in Now Playing" is a genuinely scan-less album or a
+/// resolution bug. Point it with `SOUL_PLAYER_FOLDER` (default `E:/audio-library`) and
+/// `SOUL_PROBE_ALBUM` (default `"ants from up there"`):
+///   cargo test --manifest-path app/Cargo.toml probe_album_scans -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_album_scans() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_album_scans: {} absent", src.display());
+        return;
+    }
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .unwrap_or_else(|_| "ants from up there".to_string())
+        .to_lowercase();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let s = State::new(host);
+    let Some(track) = s.library.iter().find(|t| {
+        t.album
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(&needle))
+    }) else {
+        eprintln!(
+            "probe: no track whose album contains {needle:?} (library has {} tracks)",
+            s.library.len()
+        );
+        return;
+    };
+    eprintln!(
+        "probe: title={:?} album={:?} artist={:?} album_key={} album_ref={:?}",
+        track.title, track.album, track.artist, track.album_key, track.album_ref
+    );
+    let Some(aref) = track.album_ref else {
+        eprintln!("probe: track has NO album_ref -> Now Playing scans_strip returns None");
+        return;
+    };
+    let sides = s.host.album_side_views(aref);
+    let images = sides
+        .iter()
+        .filter(|v| v.kind == soul_player_host::SideKind::Image)
+        .count();
+    eprintln!(
+        "probe: album_side_views total={} image_sides={}",
+        sides.len(),
+        images
+    );
+    match s.scan_model(&aref) {
+        Some(m) => eprintln!(
+            "probe: scan_model = Some (items={}, multi_disc={}) -> Now Playing SHOULD show scans",
+            m.items.len(),
+            m.multi_disc
+        ),
+        None => eprintln!(
+            "probe: scan_model = None (only the cover / no extra scans) -> nothing to show"
+        ),
+    }
+    // What sits ABOVE the scans in the context column: the "More from {artist}" grid.
+    let artist_name = track
+        .album_artist
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .or(track.artist.as_deref())
+        .map(str::to_string);
+    if let Some(name) = artist_name {
+        let artists = s.grouped_artists();
+        if let Some(a) = artists.iter().find(|a| a.name == name) {
+            let disco = s.artist_discography(&a.name, a.ids(), s.album_year);
+            let others = disco
+                .iter()
+                .filter(|alb| alb.key != track.album_key)
+                .count();
+            eprintln!(
+                "probe: artist {:?} discography={} other_albums(more-from)={}",
+                a.name,
+                disco.len(),
+                others
+            );
+        } else {
+            eprintln!("probe: artist {name:?} not found in grouped_artists");
+        }
+    }
+}
+
+/// DIAGNOSTIC: run a named album's scans through the media store exactly as the Now Playing
+/// cell does (wire + rebind + `scan_image` at the strip's cell size + settle + wait), and
+/// report whether each decodes. Tells apart "scan never decodes" (a decode/format/path bug)
+/// from a layout issue. `SOUL_PLAYER_FOLDER` default `E:/audio-library`, `SOUL_PROBE_ALBUM`
+/// default `"ants from up there"`:
+///   cargo test --manifest-path app/Cargo.toml probe_scan_decode -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_scan_decode() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_scan_decode: {} absent", src.display());
+        return;
+    }
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .unwrap_or_else(|_| "ants from up there".to_string())
+        .to_lowercase();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let mut s = State::new(host);
+    let aref = s
+        .library
+        .iter()
+        .find(|t| {
+            t.album
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle))
+        })
+        .and_then(|t| t.album_ref);
+    let Some(aref) = aref else {
+        eprintln!("probe_scan_decode: no album matches {needle:?}");
+        return;
+    };
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let Some(model) = s.scan_model(&aref) else {
+        eprintln!("probe_scan_decode: scan_model = None for {aref:?}");
+        return;
+    };
+    for it in &model.items {
+        let aspect = it
+            .dims
+            .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+            .clamp(0.3, 3.0);
+        let want = crate::media::DisplaySize {
+            px: (122.0_f32).max(122.0 * aspect),
+            scale: 2.0,
+        };
+        let req = crate::media::MediaRequest::Scan {
+            source_uid: aref.source_uid,
+            album_uid: aref.album_uid,
+            index: it.index,
+        };
+        let _ = s.media.scan_image(it, aref, want);
+        s.media
+            .settle_until_warmed(&[req], std::time::Duration::from_secs(30));
+        let frame = s.media.scan_image(it, aref, want);
+        let (full, err) = match &frame.full {
+            Some(img) => {
+                let _ = img.wait();
+                (true, img.error().is_some())
+            }
+            None => (false, false),
+        };
+        eprintln!(
+            "scan[{}] role={:?} dims={:?} fmt={:?} size={} name={:?} -> full={full} err={err} placeholder={}",
+            it.index,
+            it.role,
+            it.dims,
+            it.format,
+            it.size,
+            it.name,
+            frame.placeholder.is_some()
+        );
+    }
+}
+
+/// DIAGNOSTIC: enumerate EVERY album in the real library and report its scan model, so the
+/// Now Playing scans strip can be judged across the whole library at once (does every
+/// scan-bearing album resolve, and what is the max scan count, to size the strip cap).
+/// `SOUL_PLAYER_FOLDER` default `E:/audio-library`:
+///   cargo test --manifest-path app/Cargo.toml probe_all_scans -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_all_scans() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_all_scans: {} absent", src.display());
+        return;
+    }
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let mut s = State::new(host);
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let mut refs: Vec<soul_player_host::AlbumUidRef> =
+        s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let name_of = |a: &soul_player_host::AlbumUidRef| {
+        s.library
+            .iter()
+            .find(|t| t.album_ref == Some(*a))
+            .and_then(|t| t.album.clone())
+            .map_or_else(|| "<unknown>".to_string(), |n| n.to_string())
+    };
+    let (mut with_scans, mut max_items, mut anomalies) = (0usize, 0usize, 0usize);
+    let (mut total_scans, mut decoded_ok, mut albums_with_fail) = (0usize, 0usize, 0usize);
+    for a in &refs {
+        let images = s
+            .host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == soul_player_host::SideKind::Image)
+            .count();
+        match s.scan_model(a) {
+            Some(m) => {
+                with_scans += 1;
+                max_items = max_items.max(m.items.len());
+                // DECODE every scan, not merely resolve the model: confirms the image-ordinal
+                // index actually resolves to real pixels through core, library-wide (the
+                // regression that hid BCNR's lone `Images/cover.png` behind an absolute side
+                // index would surface here as a per-album decode failure).
+                let mut failed = 0usize;
+                for it in &m.items {
+                    let aspect = it
+                        .dims
+                        .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+                        .clamp(0.3, 3.0);
+                    let want = crate::media::DisplaySize {
+                        px: (122.0_f32).max(122.0 * aspect),
+                        scale: 2.0,
+                    };
+                    let req = crate::media::MediaRequest::Scan {
+                        source_uid: a.source_uid,
+                        album_uid: a.album_uid,
+                        index: it.index,
+                    };
+                    let _ = s.media.scan_image(it, *a, want);
+                    s.media
+                        .settle_until_warmed(&[req], std::time::Duration::from_secs(8));
+                    if s.media.scan_image(it, *a, want).full.is_some() {
+                        decoded_ok += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    total_scans += 1;
+                }
+                if failed > 0 {
+                    albums_with_fail += 1;
+                }
+                eprintln!(
+                    "{} items={:>3} images={:>3} decoded={:>3}/{:<3}  {}",
+                    if failed == 0 { "OK  " } else { "FAIL" },
+                    m.items.len(),
+                    images,
+                    m.items.len() - failed,
+                    m.items.len(),
+                    name_of(a)
+                );
+            }
+            // An album with extra image sides (beyond the cover) that resolves NO model is a
+            // red flag worth eyeballing (the gallery would show nothing for it).
+            None if images > 1 => {
+                anomalies += 1;
+                eprintln!("??   model=None images={:>3}  {}", images, name_of(a));
+            }
+            None => {}
+        }
+    }
+    eprintln!(
+        "=== {} albums | {} with scans | max {} scans/album | {} anomalies | decoded {}/{} scans | {} albums with a decode failure",
+        refs.len(),
+        with_scans,
+        max_items,
+        anomalies,
+        decoded_ok,
+        total_scans,
+        albums_with_fail
+    );
+}
+
 /// Read-only verification against the real on-disk library (Phase 1 Task 8). Scans the
 /// real `E:\audio-library` (HOYO-MiX: 52 albums / 2047 tracks) through the real host plus
 /// the app's `scan_model` and the unified media cache into THIS thread's throwaway config dir,
@@ -18645,4 +19108,192 @@ fn building_the_state_leaves_the_global_locale_alone() {
     config::save_locale("de");
     let _s = State::new(PlayerHandle::offline());
     assert_eq!(&*rust_i18n::locale(), "cs");
+}
+
+/// Manual empirical diagnostic (not run in CI): point `SOUL_SCAN_PROBE_DIR` at a real music library
+/// and this scans it, then for every album with side-image SCANS reports whether each loads, how
+/// long the batch takes to decode, and the decoded resolution at the grid-THUMB tier vs the
+/// full-screen VIEWER tier, then a WARM re-request (should be a pure cache hit, ~0). A viewer stuck
+/// on the thumbnail (the bucket-collision bug) shows up as `thumb == full` dims for a large scan.
+/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --bin soul-player scan_library_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "manual: set SOUL_SCAN_PROBE_DIR to a real library path"]
+fn scan_library_probe() {
+    use crate::media::DisplaySize;
+    use std::time::{Duration, Instant};
+
+    let Ok(dir) = std::env::var("SOUL_SCAN_PROBE_DIR") else {
+        eprintln!("SKIP: set SOUL_SCAN_PROBE_DIR to a library path");
+        return;
+    };
+    let host = PlayerHandle::offline();
+    let t0 = Instant::now();
+    host.set_sources(&[(std::path::PathBuf::from(&dir), true)])
+        .expect("scan the probe library");
+    let mut s = State::new(host);
+    eprintln!(
+        "\nscanned {} tracks from {dir} in {:?}",
+        s.library.len(),
+        t0.elapsed()
+    );
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+
+    // Distinct albums, first-seen order, with a readable name from a member track.
+    let mut albums: Vec<(soul_player_host::AlbumUidRef, String)> = Vec::new();
+    for t in &s.library {
+        if let Some(a) = t.album_ref
+            && !albums.iter().any(|(x, _)| *x == a)
+        {
+            let name = t.album.as_deref().unwrap_or("?").to_string();
+            albums.push((a, name));
+        }
+    }
+
+    let thumb = DisplaySize {
+        px: 176.0,
+        scale: 2.0,
+    }; // a grid cell -> Thumb -> bucket 512
+    let viewer = DisplaySize {
+        px: 2048.0,
+        scale: 1.0,
+    }; // the full-screen viewer -> Full tier (own bucket after the fix)
+
+    // Drain the EXACT requested tier (`image_pair`'s `sharp`, NOT `image().full`, which stands in
+    // with the lower-tier thumb blur-up while the real tier is still decoding), timing request ->
+    // full-res-landed. Returns ([w,h], ms), or None on timeout/error.
+    // Decode the exact requested tier. Ok(([w,h], ms)) decoded; Err distinguishes a real decode
+    // ERROR (core produced a tier but it failed to decode) from a TIMEOUT (never produced a tier).
+    let drain_sharp = |s: &State,
+                       a: soul_player_host::AlbumUidRef,
+                       idx: u32,
+                       want: DisplaySize|
+     -> Result<([u32; 2], u128), String> {
+        let req = crate::media::MediaRequest::Scan {
+            source_uid: a.source_uid,
+            album_uid: a.album_uid,
+            index: idx,
+        };
+        let t = Instant::now();
+        let deadline = t + Duration::from_secs(120);
+        loop {
+            let (sharp, _) = s.media.image_pair(req.clone(), want);
+            if let Some(img) = sharp {
+                return match img.wait() {
+                    Ok(d) => Ok((d, t.elapsed().as_millis())),
+                    Err(e) => Err(format!("DECODE-ERR {e:?}")),
+                };
+            }
+            if Instant::now() > deadline {
+                return Err(format!("TIMEOUT {}s", t.elapsed().as_secs()));
+            }
+            s.media.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // Only measure the real galleries (>1 scan), capped so the run stays quick on a huge library.
+    let mut rich = 0u32;
+    let (mut thumb_ms, mut thumb_px, mut view_ms, mut view_px) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (a, name) in &albums {
+        let Some(model) = s.scan_model(a) else {
+            continue;
+        };
+        if model.items.len() < 2 {
+            continue;
+        }
+        rich += 1;
+        if rich > 10 {
+            break;
+        }
+        let mut per: Vec<String> = Vec::new();
+        for it in &model.items {
+            // THUMB (grid cell) then VIEWER (full-screen), each the real tier.
+            let th = drain_sharp(&s, *a, it.index, thumb);
+            let vw = drain_sharp(&s, *a, it.index, viewer);
+            if let Ok(([tw, th_], tms)) = th {
+                thumb_px.push(tw.max(th_));
+                thumb_ms.push(tms);
+            }
+            match vw {
+                Ok(([w, h], ms)) => {
+                    view_px.push(w.max(h));
+                    view_ms.push(ms);
+                    per.push(format!("#{} {:?} {w}x{h}/{ms}ms", it.index, it.role));
+                }
+                Err(e) => per.push(format!("#{} {:?} {e}", it.index, it.role)),
+            }
+        }
+        // Warm re-request of every viewer tier -> pure cache hit.
+        let wt = Instant::now();
+        for it in &model.items {
+            let _ = s.media.image_pair(
+                crate::media::MediaRequest::Scan {
+                    source_uid: a.source_uid,
+                    album_uid: a.album_uid,
+                    index: it.index,
+                },
+                viewer,
+            );
+        }
+        eprintln!(
+            "[{name}] {} scans | warm {:?} | viewer tiers: {}",
+            model.items.len(),
+            wt.elapsed(),
+            per.join(", ")
+        );
+    }
+    let stat = |mut v: Vec<u128>| -> (u128, u128) {
+        v.sort_unstable();
+        (
+            v.get(v.len() / 2).copied().unwrap_or(0),
+            v.last().copied().unwrap_or(0),
+        )
+    };
+    let statp = |mut v: Vec<u32>| -> (u32, u32) {
+        v.sort_unstable();
+        (
+            v.get(v.len() / 2).copied().unwrap_or(0),
+            v.last().copied().unwrap_or(0),
+        )
+    };
+    let (tm_med, tm_max) = stat(thumb_ms);
+    let (tp_med, tp_max) = statp(thumb_px);
+    let (vm_med, vm_max) = stat(view_ms);
+    let (vp_med, vp_max) = statp(view_px);
+    eprintln!("\n=== SUMMARY (first {rich} galleries with >1 scan) ===");
+    eprintln!(
+        "THUMB tier: decode median {tm_med}ms / max {tm_max}ms; resolution median {tp_med}px / max {tp_max}px"
+    );
+    eprintln!(
+        "VIEWER tier: decode median {vm_med}ms / max {vm_max}ms; resolution median {vp_med}px / max {vp_max}px"
+    );
+}
+
+/// Manual: decode specific image files DIRECTLY through core's `decode_local_image` (no library,
+/// no pool, no scan indexing), to isolate whether a huge source image decodes, fails, or is just
+/// slow. `None` means core rejected or failed it (size limit / decode error).
+/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --bin soul-player decode_image_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "manual: set SOUL_DECODE_PROBE to ;-separated image paths"]
+fn decode_image_probe() {
+    use std::time::Instant;
+    let Ok(paths) = std::env::var("SOUL_DECODE_PROBE") else {
+        eprintln!("SKIP: set SOUL_DECODE_PROBE to ;-separated image paths");
+        return;
+    };
+    for p in paths.split(';').filter(|p| !p.is_empty()) {
+        let kb = std::fs::metadata(p).map_or(0, |m| m.len() / 1024);
+        let t = Instant::now();
+        match soul_player_host::media::decode_local_image(std::path::Path::new(p), 2048) {
+            Some(img) => eprintln!(
+                "OK {}x{} in {:?}  ({kb} KB)  {p}",
+                img.w,
+                img.h,
+                t.elapsed()
+            ),
+            None => eprintln!("FAIL->None in {:?}  ({kb} KB)  {p}", t.elapsed()),
+        }
+    }
 }

@@ -46,6 +46,14 @@ pub(crate) struct Artist {
     album_count: usize,
 }
 
+impl Artist {
+    /// The member track ids. Exposed so callers outside this module (the Now Playing
+    /// "more from artist" grid) can pass them to [`crate::State::artist_discography`].
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
 /// The Roon-style credit CATEGORY of a `soul_audio_catalog::ArtistRole` code: the coarse
 /// bucket that drives navigation (which the fine role label, when present, hangs under).
 /// MainPerformer = Main (1) / Featured (2); Performer = Performer (3); Composer = Composer
@@ -418,9 +426,12 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             path,
             circular: true,
         },
-        None => HeroArt::Cover {
-            id: artist.cover_id,
-            circular: true,
+        // The same `ArtistAvatar` request the grid card uses (seeded by the ARTIST name), so an
+        // art-less artist shows ONE gradient on both its card and its hero. Previously the hero
+        // routed through `cover_request` and fell back to the album-name gradient, differing.
+        None => HeroArt::Avatar {
+            cover_id: artist.cover_id,
+            seed: soul_player_host::media::artist_seed(&artist.name),
         },
     };
     let hero = detail_hero(

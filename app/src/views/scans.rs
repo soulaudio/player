@@ -125,9 +125,19 @@ fn cell(
             .radius(radius::SM)
             .fill(p.muted);
     }
-    let frame = s
-        .media
-        .scan_image(item, model.album, DisplaySize { px: CELL, scale });
+    // Decode at the cell's ACTUAL longest side, not the fixed `CELL` minimum: `grid::columns`
+    // stretches `cell_w` past `CELL` to fill the row, and a tall booklet page makes `cell_h` up to
+    // 3x `cell_w`, so requesting a flat `CELL` left every preview upscaling a 176pt thumb (blurry,
+    // worst on tall scans). The bucketing folds nearby sizes together so a minor resize doesn't
+    // re-decode, and core's DCT-scaled JPEG path keeps the larger thumb cheap.
+    let frame = s.media.scan_image(
+        item,
+        model.album,
+        DisplaySize {
+            px: cell_w.max(cell_h),
+            scale,
+        },
+    );
     let image = frame.full;
     // The ThumbHash placeholder (a tiny blurred preview) the media slice already returned; drawn
     // while the sharp thumb is still decoding so a revisit fills instantly instead of flashing a
@@ -148,10 +158,12 @@ fn cell(
         .on_press(move |st: &mut State| crate::open_scans_viewer(st, album, idx));
     let errored = image.as_ref().is_some_and(|img| img.error().is_some());
     match cell_kind(image.is_some(), errored, item.format) {
-        CellKind::Thumb => base.pixels_fit(
-            image.expect("a Thumb cell has a texture").pixels(),
-            SurfaceFit::Fit,
-        ),
+        // The scans gallery has its own progressive path (ThumbHash placeholder below) and
+        // non-square cells; folding it into image_el is a tracked follow-up.
+        CellKind::Thumb => {
+            let tex = image.expect("a Thumb cell has a texture");
+            base.pixels_fit(tex.pixels(), SurfaceFit::Fit) // arch-allow: scans gallery
+        }
         CellKind::Broken => base
             .center()
             .child(icon(&icons::IMAGE_OFF, (cell_w * 0.35).round()).color(p.text_secondary)),
@@ -159,7 +171,7 @@ fn cell(
         // the disk sidecar already produced it) so the cell fills instantly and refines to the
         // sharp thumb; fall back to the muted box when no placeholder exists yet.
         CellKind::Decoding => match placeholder {
-            Some(ph) => base.pixels_fit(ph.pixels(), SurfaceFit::Fit),
+            Some(ph) => base.pixels_fit(ph.pixels(), SurfaceFit::Fit), // arch-allow: scans gallery blur-up
             None => base,
         },
     }
@@ -316,6 +328,30 @@ pub(crate) fn section(s: &State, p: &Palette, scale: f32, model: &Rc<ScanModel>)
         .virtual_rows_version(0u8)
 }
 
+/// A compact, NON-virtualized scans row for embedding OUTSIDE the album page (the Now
+/// Playing right column): up to `max` of the album's scans as [`cell`]s wrapping at the
+/// container width, each opening the fullscreen viewer. Unlike [`section`] this is not a
+/// growth stack, so it can sit among siblings in a scroll (the section must be a scroll's
+/// LAST child). Cells keep each scan's own aspect (`cell` derives the height), so the row
+/// wraps like a contact sheet.
+pub(crate) fn preview_strip(
+    s: &State,
+    p: &Palette,
+    scale: f32,
+    model: &ScanModel,
+    cell_w: f32,
+    max: usize,
+) -> El {
+    let mut strip = row()
+        .key("np-scans-strip")
+        .flex_wrap()
+        .gaps(space::SM, space::SM);
+    for (idx, item) in model.items.iter().take(max).enumerate() {
+        strip = strip.child(cell(s, p, scale, model, item, idx, cell_w));
+    }
+    strip
+}
+
 /// The viewer stage's image aspect ratio (width / height) and its native-size caps in
 /// logical points. Prefers the scan's recorded pixel dimensions; falls back to the decoded
 /// texture's size. The caps are the native size in points (pixels / scale), so the stage's
@@ -406,7 +442,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 .aspect_fit(ratio)
                 .max_w(cap_w)
                 .max_h(cap_h)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                .pixels_fit(img.pixels(), SurfaceFit::Fit) // arch-allow: scans viewer (aspect-fit stage)
         }
         CellKind::Broken => icon(&icons::IMAGE_OFF, 64.0).color(p.text_secondary),
         CellKind::Decoding => el().key("scan-decoding"),

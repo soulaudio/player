@@ -957,9 +957,13 @@ struct State {
     /// LUFS). `None` = the plain baked-axis order. Loudness is joined from the live cache,
     /// not a baked axis, so this sort runs in memory and is re-applied on each refresh.
     loudness_sort: Option<LoudnessKey>,
-    /// Set when a `TrackLoudnessAnalyzed` event arrives; the next Tick re-fetches the library
+    /// Set when a `TrackLoudnessAnalyzed` event arrives; a later Tick re-fetches the library
     /// so the loudness/DR column fills in, coalescing a sweep's event burst.
     loudness_dirty: bool,
+    /// When the library was last re-fetched for loudness. A full sweep keeps `loudness_dirty`
+    /// set every tick, so the re-fetch (an O(library) `views_by` + re-group) is THROTTLED to a
+    /// few Hz against this, not run at the full 8 Hz tick rate during the whole sweep.
+    loudness_last_refresh: Option<std::time::Instant>,
     /// The background loudness sweep's remaining work (from `Tick.analysis_pending`), shown as
     /// an "Analyzing N tracks" line in the Settings loudness section while > 0.
     analysis_pending: u32,
@@ -1363,6 +1367,23 @@ struct State {
     np_cover_shown: Option<u32>,
     np_cover_prev: Option<u32>,
     np_cover_fade: f32,
+    /// Whether the INCOMING cover (`np_cover_shown`) already has a decoded tier to show, set each
+    /// render by the view. The track crossfade holds (keeps the old cover fully opaque on top)
+    /// until this is true, so the outgoing cover never fades out into a not-yet-decoded (dark) new
+    /// one. Read by the poll's `tick_np_crossfade`.
+    np_cover_ready: std::cell::Cell<bool>,
+    /// Seconds the track crossfade has held waiting for the incoming cover, so it releases rather
+    /// than holding (and waking) forever if a cover's art never decodes.
+    np_cover_wait: f32,
+    /// The hero's blur-up sharpen progress (0 = the soft low-res tier only, 1 = the sharp high-res
+    /// tier fully faded in OVER it). Poll-driven (rune animates only input-caused commits, and a
+    /// decode landing is a wake), reset to 0 on a track change so each new cover blurs in from its
+    /// low-res tier. Advanced by `tick_np_crossfade` while `np_sharp_ready` is set.
+    np_sharp: f32,
+    /// Whether the hero's SHARP (requested high) tier is decoded and present, set each render by the
+    /// view. The poll advances `np_sharp` only while this is true (so the sharpen fades in exactly as
+    /// the high-res tier lands, not before).
+    np_sharp_ready: std::cell::Cell<bool>,
     /// UI language preference ("system"/"en"/"de"/…); drives the global
     /// `rust_i18n` locale via [`apply_locale`]. Changed by Settings → Language.
     locale_pref: String,
@@ -1527,6 +1548,7 @@ impl State {
             sort_axis: BrowseAxis::ArtistAlbumTrack,
             loudness_sort: None,
             loudness_dirty: false,
+            loudness_last_refresh: None,
             analysis_pending: 0,
             sources,
             remote_health_refreshing: false,
@@ -1636,6 +1658,10 @@ impl State {
             np_cover_shown: None,
             np_cover_prev: None,
             np_cover_fade: 1.0,
+            np_cover_ready: std::cell::Cell::new(false),
+            np_cover_wait: 0.0,
+            np_sharp: 1.0,
+            np_sharp_ready: std::cell::Cell::new(false),
             locale_pref,
             open_dropdown: None,
             dragging_slider: None,
@@ -2543,10 +2569,17 @@ impl State {
                 macos_menu::sync(self);
                 // Background loudness sweep progress, for the Settings "Analyzing N" line.
                 self.analysis_pending = t.analysis_pending;
-                // Fresh loudness analysis arrived since the last tick: re-fetch the library
-                // so the loudness/DR column fills in. Coalesced here (≤ tick rate) so a
-                // full-library sweep doesn't re-project per track.
-                if self.loudness_dirty {
+                // Fresh loudness analysis arrived since the last tick: re-fetch the library so the
+                // loudness/DR column fills in. A full-library sweep sets `loudness_dirty` EVERY
+                // tick, and the re-fetch is O(library) (a `views_by` Vec + the fingerprint moves, so
+                // every grouping/snapshot cache rebuilds), so throttle it to ~2.5 Hz rather than
+                // running it 8x/sec for the whole sweep. The dirty flag stays set until the throttle
+                // window opens, so no analyzed result is dropped, only coalesced.
+                if self.loudness_dirty
+                    && self
+                        .loudness_last_refresh
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                {
                     self.library = self.host.views_by(self.sort_axis);
                     // Re-apply an active loudness sort so freshly-analyzed tracks slot into
                     // their place (and drop out of the un-analyzed tail) as values land.
@@ -2554,6 +2587,7 @@ impl State {
                         sort_by_loudness(&mut self.library, key);
                     }
                     self.loudness_dirty = false;
+                    self.loudness_last_refresh = Some(std::time::Instant::now());
                 }
             }
             Event::Queue(q) => {
@@ -4378,13 +4412,13 @@ mod state_ops;
 pub(crate) use state_ops::*;
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Drain the media wrapper's completion mailbox every frame: a decode finishes on core's
-    // store, lands its texture in the mailbox, and is uploaded into the cache HERE on the UI
-    // thread. `on_ready` already pokes `pump` via `AppHandle::update` when a decode lands, but
-    // pumping each frame guarantees a decoded cover appears even for a request issued before
-    // the first `rebind_library`/`set_app_handle` wired the store up (`pump` is interior-
-    // mutable, so `&State` suffices, and it is a no-op empty drain when nothing landed).
-    s.media.pump();
+    // Drain the media wrapper's completion mailbox for a request issued BEFORE the store's
+    // `on_ready` callback was wired (the first `rebind_library`/`set_app_handle`). Once wired,
+    // `on_ready` is the authoritative drainer (it fires on every completion and commits animated),
+    // so this steps aside: draining again here every frame would, on the instant frames a scan
+    // pins at 60fps, land the decode on an instant commit before the animated `on_ready` update and
+    // eat the cover's blur-up enter fade. `pump` is interior-mutable, so `&State` suffices.
+    s.media.pump_fallback();
     // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
     // playlist resolution, or scan model lands in its memo cache here on the UI thread,
     // so the next view read is a cache hit. Cheap (one mutex peek) when nothing landed.
@@ -5759,6 +5793,7 @@ fn main() -> anyhow::Result<()> {
             ("now-playing-empty", scene_now_playing_empty),
             ("now-playing-idle", scene_now_playing_idle),
             ("now-playing-light", scene_now_playing_light),
+            ("now-playing-scans", scene_now_playing_scans),
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-music-scanning", scene_settings_music_scanning),
@@ -6150,23 +6185,44 @@ fn main() -> anyhow::Result<()> {
     // installing is the user's call (Settings → Updates), so a playing track is
     // never yanked away.
     updater::start(app.handle());
+    // Persist completed loudness analyses OFF the pump thread. The subscriber below runs on the
+    // backend's pump thread (under the fan-out lock), and `record_loudness*` does a blocking file
+    // append + flush. In `Full` analysis mode that lands DURING playback, so a slow or stalling disk
+    // write there could stall the pump past the audio ring depth and glitch. Hand the write to a
+    // dedicated thread via an unbounded channel so the subscriber stays non-blocking; the thread
+    // drains + appends at its own pace.
+    enum LoudWrite {
+        Keyed(u64, TrackLoudness),
+        Pathed(PathBuf, TrackLoudness),
+    }
+    let loud_tx = {
+        let (tx, rx) = std::sync::mpsc::channel::<LoudWrite>();
+        std::thread::spawn(move || {
+            for w in rx {
+                match w {
+                    LoudWrite::Keyed(key, l) => config::record_loudness_v2(key, &l),
+                    LoudWrite::Pathed(p, l) => config::record_loudness(&p, &l),
+                }
+            }
+        });
+        tx
+    };
     host.subscribe(move |ev: Event| {
-        // Persist a completed background analysis to the on-disk cache (best-effort,
-        // off the UI thread) so it seeds the NEXT launch; the fold into playback is
-        // the backend's, already in its in-memory cache. Keyed by the retag-stable
-        // audio key (`loudness.v2.tsv`) so it survives a move/retag; a keyless track
-        // (`audio_key == 0`, an ephemeral build) falls back to the path-keyed cache.
+        // Persist a completed background analysis to the on-disk cache (best-effort, OFF the pump
+        // thread via `loud_tx`) so it seeds the NEXT launch; the fold into playback is the backend's,
+        // already in its in-memory cache. Keyed by the retag-stable audio key (`loudness.v2.tsv`) so
+        // it survives a move/retag; a keyless track (`audio_key == 0`, ephemeral) falls back to path.
         if let Event::TrackLoudnessAnalyzed {
             path,
             loudness,
             audio_key,
         } = &ev
         {
-            if *audio_key != 0 {
-                config::record_loudness_v2(*audio_key, loudness);
+            let _ = if *audio_key != 0 {
+                loud_tx.send(LoudWrite::Keyed(*audio_key, *loudness))
             } else {
-                config::record_loudness(path, loudness);
-            }
+                loud_tx.send(LoudWrite::Pathed(path.clone(), *loudness))
+            };
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
             let prev_track = s.now_playing_id;

@@ -422,6 +422,12 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
     // `path_of` can block on a remote cache miss (a whole-file download), so doing
     // it every tick churned the pump thread; resolve it once per track change.
     let mut sp_key_cache: Option<(u32, Option<PathBuf>)> = None;
+    // Emit `Queue`/`SignalPath` only when the projection actually CHANGES, not on every 8 Hz tick.
+    // The position (`Tick`) advances every tick, but the queue + signal path rarely do, so
+    // re-sending them each tick woke the UI and rebuilt the whole queue list ~8x/sec for nothing
+    // (an idle/paused player burned CPU + battery doing it forever). Both payloads derive `PartialEq`.
+    let mut last_queue = None;
+    let mut last_sp = None;
 
     loop {
         // 1. Drain commands.
@@ -810,12 +816,18 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
             loudness.set_paused(loudness_mode.should_pause(tick.state == PlayState::Playing));
             let cur_id = tick.now_playing_id;
             on_event(Event::Tick(tick));
-            // The queue state now carries its own "Previously played" (the context tracks behind the
+            // The queue state carries its own "Previously played" (the context tracks behind the
             // current position, projected shuffle-correct from POSITION so it un-greys on rewind).
-            on_event(Event::Queue(project_queue(&player)));
-            // Attach the current track's cached loudness metrics to the signal path
-            // (the pure projection can't reach the actor's cache). Re-emitted every
-            // tick, so it fills in within ~125 ms of the background analysis landing.
+            // Only emit when it CHANGED from the last one sent (vs every tick) so the UI doesn't
+            // rebuild the whole queue list on an idle/paused player.
+            let queue = project_queue(&player);
+            if last_queue.as_ref() != Some(&queue) {
+                on_event(Event::Queue(queue.clone()));
+                last_queue = Some(queue);
+            }
+            // Attach the current track's cached loudness metrics to the signal path (the pure
+            // projection can't reach the actor's cache). Also emit only on change; the cached
+            // loudness lands into it within ~125 ms once the background analysis records it.
             let mut sp = project_signal_path(&player);
             if let Some(sp) = sp.as_mut()
                 && let Some(id) = cur_id
@@ -824,7 +836,10 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
             {
                 sp.loudness = loudness.metrics(&path);
             }
-            on_event(Event::SignalPath(sp));
+            if last_sp != Some(sp) {
+                on_event(Event::SignalPath(sp));
+                last_sp = Some(sp);
+            }
             last_tick = Instant::now();
         }
 

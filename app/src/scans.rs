@@ -248,11 +248,24 @@ pub(crate) fn build_scan_model(
     let mut items: Vec<ScanItem> = views
         .iter()
         .filter(|v| v.kind == SideKind::Image)
-        .filter(|v| {
-            Some(v.index) != cover_side && (cover_key.is_none() || view_dup_key(v) != cover_key)
+        // `ScanItem.index` is the IMAGE-ORDINAL (the position among the album's IMAGE sides),
+        // which is exactly what core's `nth_image_side` counts to serve + disk-key the scan,
+        // NOT the absolute side index. Enumerate BEFORE the cover drop so each surviving scan
+        // keeps the ordinal core expects. (An album whose image sides sit AFTER per-track
+        // lyric/cue sides, e.g. a lone `Images/cover.png` at a high absolute index, otherwise
+        // asked core for a nonexistent high image index and got a blank cell.)
+        .enumerate()
+        .filter(|(_, v)| {
+            // A 0-byte image side (a truncated/empty `cover.png` seen in the wild) can never
+            // decode to pixels, so drop it outright rather than show a permanently-blank cell.
+            // The ordinal still counts it (enumerate ran first, and core's `nth_image_side`
+            // counts it too), so the survivors stay aligned with what core serves.
+            v.size > 0
+                && Some(v.index) != cover_side
+                && (cover_key.is_none() || view_dup_key(v) != cover_key)
         })
-        .map(|v| ScanItem {
-            index: v.index,
+        .map(|(img_ord, v)| ScanItem {
+            index: img_ord as u32,
             role: v.role,
             disc: v.disc,
             format: v.format,
@@ -420,8 +433,9 @@ mod tests {
         let dropped = build_scan_model(&views, album(), Some(3));
         assert_eq!(
             dropped.items.iter().map(|i| i.index).collect::<Vec<_>>(),
-            vec![1, 0],
-            "the cover side is absent; Booklet then Back remain"
+            vec![2, 1],
+            "the cover side is absent; Booklet then Back remain (image-ordinals, \
+             counting the dropped Front at ordinal 0)"
         );
         assert!(
             dropped.items.iter().all(|i| i.role != SideRole::Front),
@@ -438,15 +452,40 @@ mod tests {
     }
 
     #[test]
-    fn avif_zero_dims_become_none_and_index_is_preserved_through_filtering() {
+    fn avif_zero_dims_become_none_and_index_is_the_image_ordinal() {
         let views = vec![SideView {
             format: Some(ImageFormat::Avif),
             ..img(5, SideRole::Front, 0, "f.avif", 0, 0)
         }];
         let m = build_scan_model(&views, album(), None);
         assert_eq!(m.items.len(), 1);
-        assert_eq!(m.items[0].index, 5, "original side index is not renumbered");
+        assert_eq!(
+            m.items[0].index, 0,
+            "the lone image is renumbered to image-ordinal 0 (what core's nth_image_side \
+             counts), NOT its absolute side index 5"
+        );
         assert_eq!(m.items[0].dims, None);
+    }
+
+    #[test]
+    fn a_zero_byte_image_side_is_dropped_but_still_counts_toward_the_ordinal() {
+        // A truncated/empty `cover.png` (0 bytes, seen in the wild) can never decode, so it must
+        // not produce a permanently-blank grid cell. But it is still a `SideKind::Image` to core's
+        // `nth_image_side`, so a REAL scan after it must keep the ordinal that COUNTS the empty
+        // one, or core would serve the wrong file for that cell.
+        let empty = SideView {
+            size: 0,
+            ..img(0, SideRole::Front, 0, "cover.png", 0, 0)
+        };
+        let real = img(1, SideRole::Booklet, 0, "booklet.jpg", 1200, 1200);
+        let m = build_scan_model(&[empty, real], album(), None);
+        assert_eq!(
+            m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![1],
+            "the empty image is gone; the booklet survives at image-ordinal 1 (core still counts \
+             the empty side as image 0)"
+        );
+        assert_eq!(m.items[0].role, SideRole::Booklet);
     }
 
     #[test]
@@ -524,8 +563,9 @@ mod tests {
         let m = build_scan_model(&[cover, disc1_cover, booklet], album(), Some(3));
         assert_eq!(
             m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
-            vec![0],
-            "both the header cover and its disc-1 copy are gone; only the booklet remains"
+            vec![2],
+            "both the header cover and its disc-1 copy are gone; only the booklet remains \
+             (image-ordinal 2: the two dropped covers are still images 0 and 1 to core)"
         );
         assert!(!m.multi_disc, "no bogus disc-1 cover group survives");
     }
@@ -545,9 +585,9 @@ mod tests {
         let m = build_scan_model(&[cover, sticker], album(), Some(3));
         assert_eq!(
             m.items.iter().map(|i| i.index).collect::<Vec<_>>(),
-            vec![0],
+            vec![1],
             "the sticker survives: a (size,dims) match alone, without a matching name, is not a \
-             cover copy"
+             cover copy (image-ordinal 1: the dropped cover is still image 0 to core)"
         );
         assert_eq!(m.items[0].role, SideRole::Sticker);
     }

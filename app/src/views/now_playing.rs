@@ -191,12 +191,15 @@ fn context_column(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Opt
     if more.is_none() && scans.is_none() {
         return None;
     }
+    // SCANS first: they are the playing album's own art, the most relevant context, so they
+    // lead; "More from {artist}" follows. A prolific artist (dozens of albums) otherwise
+    // pushed the scans far below its grid.
     let mut c = col().key("np-context").min_w(0.0).gap(space::SECTION);
-    if let Some(m) = more {
-        c = c.child(m);
-    }
     if let Some(sc) = scans {
         c = c.child(sc);
+    }
+    if let Some(m) = more {
+        c = c.child(m);
     }
     Some(c)
 }
@@ -214,6 +217,9 @@ fn scans_strip(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Option
     };
     // ~4 thumbnails across the column, floored and capped so they stay legible.
     let cell_w = (avail.unwrap_or(360.0) / 4.0 - space::SM).clamp(72.0, 132.0);
+    // Show EVERY scan the album has (a rich OST booklet can run to dozens): the strip wraps
+    // and the page scroll carries the overflow, so no cap hides any.
+    let count = model.items.len();
     Some(
         col()
             .key("np-scans")
@@ -225,7 +231,7 @@ fn scans_strip(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Option
                     .color(p.fg),
             )
             .child(crate::views::scans::preview_strip(
-                s, p, scale, &model, cell_w, 12,
+                s, p, scale, &model, cell_w, count,
             )),
     )
 }

@@ -15395,6 +15395,72 @@ fn probe_album_scans() {
     }
 }
 
+/// DIAGNOSTIC: enumerate EVERY album in the real library and report its scan model, so the
+/// Now Playing scans strip can be judged across the whole library at once (does every
+/// scan-bearing album resolve, and what is the max scan count, to size the strip cap).
+/// `SOUL_PLAYER_FOLDER` default `E:/audio-library`:
+///   cargo test --manifest-path app/Cargo.toml probe_all_scans -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_all_scans() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_all_scans: {} absent", src.display());
+        return;
+    }
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let s = State::new(host);
+    let mut refs: Vec<soul_player_host::AlbumUidRef> =
+        s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let name_of = |a: &soul_player_host::AlbumUidRef| {
+        s.library
+            .iter()
+            .find(|t| t.album_ref == Some(*a))
+            .and_then(|t| t.album.clone())
+            .map_or_else(|| "<unknown>".to_string(), |n| n.to_string())
+    };
+    let (mut with_scans, mut max_items, mut anomalies) = (0usize, 0usize, 0usize);
+    for a in &refs {
+        let images = s
+            .host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == soul_player_host::SideKind::Image)
+            .count();
+        match s.scan_model(a) {
+            Some(m) => {
+                with_scans += 1;
+                max_items = max_items.max(m.items.len());
+                eprintln!(
+                    "OK   items={:>3} images={:>3}  {}",
+                    m.items.len(),
+                    images,
+                    name_of(a)
+                );
+            }
+            // An album with extra image sides (beyond the cover) that resolves NO model is a
+            // red flag worth eyeballing (the gallery would show nothing for it).
+            None if images > 1 => {
+                anomalies += 1;
+                eprintln!("??   model=None images={:>3}  {}", images, name_of(a));
+            }
+            None => {}
+        }
+    }
+    eprintln!(
+        "=== {} albums | {} with scans | max {} scans/album | {} anomalies",
+        refs.len(),
+        with_scans,
+        max_items,
+        anomalies
+    );
+}
+
 /// Read-only verification against the real on-disk library (Phase 1 Task 8). Scans the
 /// real `E:\audio-library` (HOYO-MiX: 52 albums / 2047 tracks) through the real host plus
 /// the app's `scan_model` and the unified media cache into THIS thread's throwaway config dir,

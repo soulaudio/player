@@ -431,6 +431,13 @@ artist.bucketCompilations:
   zh: '合辑'
   cs: 'Kompilace'
   ja: 'コンピレーション'
+artist.withArtists:
+  en: 'With %{names}'
+  de: 'Mit %{names}'
+  es: 'Con %{names}'
+  zh: '与 %{names}'
+  cs: 'S %{names}'
+  ja: '%{names} と共演'
 artist.showMore:
   en: 'Show more'
   de: 'Mehr anzeigen'

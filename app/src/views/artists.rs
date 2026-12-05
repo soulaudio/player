@@ -557,8 +557,17 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             ("artist-disc-comps", "artist.bucketCompilations", &comps_b),
         ];
         let non_empty = buckets.iter().filter(|(_, _, v)| !v.is_empty()).count();
+        let own_artist = Some(artist.name.as_str());
         if non_empty <= 1 {
-            disc = disc.child(discography_body(s, p, &own, card_w, scale, "artist-disc"));
+            disc = disc.child(discography_body(
+                s,
+                p,
+                &own,
+                card_w,
+                scale,
+                "artist-disc",
+                own_artist,
+            ));
         } else {
             for (key, label, albums) in buckets {
                 if albums.is_empty() {
@@ -571,7 +580,9 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                             .color(p.fg)
                             .pt(space::MD),
                     )
-                    .child(discography_body(s, p, albums, card_w, scale, key));
+                    .child(discography_body(
+                        s, p, albums, card_w, scale, key, own_artist,
+                    ));
             }
         }
     }
@@ -593,6 +604,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             card_w,
             scale,
             "artist-appears",
+            None,
         ));
     }
 
@@ -631,6 +643,23 @@ fn is_album_artist_of(s: &State, alb: &Album, artist_name: &str) -> bool {
         .first()
         .and_then(|id| s.track(*id))
         .is_some_and(|t| attribution_names(t, true).iter().any(|n| n == artist_name))
+}
+
+/// The "With {co-artists}" label for a collaboration album on `artist_name`'s page: the
+/// album's OTHER album-artists (its product-level mains minus the current artist), joined
+/// with ` & `. `None` for a solo album (the current artist is its only album-artist), so
+/// only genuine collaborations are annotated and a solo discography stays unlabelled.
+fn collab_label(s: &State, alb: &Album, artist_name: &str) -> Option<String> {
+    let mains = alb
+        .ids
+        .first()
+        .and_then(|id| s.track(*id))
+        .map(|t| attribution_names(t, true))?;
+    let others: Vec<String> = mains.into_iter().filter(|n| n != artist_name).collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(t!("artist.withArtists", names => others.join(" & ")).to_string())
 }
 
 /// Which release-type section a Discography album belongs to (Spotify/Roon convention).
@@ -689,6 +718,10 @@ fn discography_body(
     card_w: f32,
     scale: f32,
     key_prefix: &str,
+    // `Some(name)` for a Discography section: a collaboration album is annotated "With
+    // {co-artists}". `None` for Appears On, where the artist is not an album-artist so
+    // there is no co-billing to show.
+    current_artist: Option<&str>,
 ) -> El {
     if s.discography_list {
         let mut list = col()
@@ -696,7 +729,14 @@ fn discography_body(
             .role("list")
             .gap(space::XXS);
         for (i, &alb) in albums.iter().enumerate() {
-            list = list.child(album_row(s, p, format!("{key_prefix}-row-{i}"), alb, scale));
+            list = list.child(album_row(
+                s,
+                p,
+                format!("{key_prefix}-row-{i}"),
+                alb,
+                scale,
+                current_artist,
+            ));
         }
         list
     } else {
@@ -714,7 +754,7 @@ fn discography_body(
                     key: format!("{key_prefix}-{slot}"),
                     label: alb.name.clone(),
                     title: alb.name.clone(),
-                    subtitle: None,
+                    subtitle: current_artist.and_then(|name| collab_label(s, alb, name)),
                     cover_id: alb.cover_id,
                     // A remote album in the discography grid draws the server cover
                     // thumbnail, same as the main album grid.
@@ -743,20 +783,31 @@ fn discography_body(
 }
 
 /// One Discography row (list mode): a small square cover, the album name, and
-/// "{n} tracks · {duration}". Opens the album via the back-stack. `key` is passed in
-/// (not derived from an index) so the Discography and Appears-On lists never collide.
-fn album_row(s: &State, p: &Palette, key: String, alb: &Album, scale: f32) -> El {
+/// "{n} tracks · {duration}" (plus "· With {co-artists}" for a collaboration album when
+/// `current_artist` is set). Opens the album via the back-stack. `key` is passed in (not
+/// derived from an index) so the Discography and Appears-On lists never collide.
+fn album_row(
+    s: &State,
+    p: &Palette,
+    key: String,
+    alb: &Album,
+    scale: f32,
+    current_artist: Option<&str>,
+) -> El {
     let total: f64 = alb
         .ids
         .iter()
         .filter_map(|id| s.track(*id))
         .map(|t| t.duration_secs)
         .sum();
-    let meta = format!(
+    let mut meta = format!(
         "{} · {}",
         crate::views::library::tracks_label(alb.ids.len()),
         crate::views::albums::fmt_total_dur(total)
     );
+    if let Some(label) = current_artist.and_then(|name| collab_label(s, alb, name)) {
+        meta = format!("{meta} · {label}");
+    }
     let open = alb.open_ref();
     row()
         .key(key)
@@ -1032,6 +1083,38 @@ mod tests {
         // At most 6 tracks AND at most 30 minutes is a Single/EP (30:00 is the boundary).
         assert_eq!(bucket_from(6, 30.0 * 60.0, false), DiscBucket::SinglesEps);
         assert_eq!(bucket_from(3, 600.0, false), DiscBucket::SinglesEps);
+    }
+
+    /// "With {co-artists}" labels a collaboration album by the OTHER album-artists on
+    /// the current artist's page; a solo album (only this artist) carries no label.
+    #[test]
+    fn collab_label_names_the_other_album_artists() {
+        let _locale = crate::config::use_test_locale("en");
+        let mut collab = tv_album(1, "A", "Joint");
+        collab.album_artists = vec![
+            ArtistCredit {
+                name: "A".into(),
+                join_phrase: " & ".into(),
+                role: 1,
+            },
+            ArtistCredit {
+                name: "B".into(),
+                join_phrase: "".into(),
+                role: 1,
+            },
+        ];
+        let solo = tv_album(2, "A", "Solo");
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![collab, solo];
+        let albums = crate::views::albums::group_albums(&s.library);
+        let joint = albums.iter().find(|a| a.name == "Joint").expect("Joint");
+        let solo_a = albums.iter().find(|a| a.name == "Solo").expect("Solo");
+        assert_eq!(collab_label(&s, joint, "A").as_deref(), Some("With B"));
+        assert_eq!(
+            collab_label(&s, solo_a, "A"),
+            None,
+            "a solo album has no label"
+        );
     }
 
     /// An artist's `remote_source` is the unanimous host across every one of

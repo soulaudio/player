@@ -185,9 +185,18 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     // below. On mobile it carries only the arrow (no page title). The desktop band
     // starts right of the sidebar, so a desktop back lands at the content's top-left.
     let mobile_content = mobile && s.mobile_show_content;
-    let on_detail = matches!(
+    // The leading back arrow shows on the drill-in routes: the browse detail pages,
+    // plus the full-page Lyrics (opened by the transport mic) and Settings, which are
+    // likewise reached FROM somewhere and want a way back. Each pushed `nav_history`
+    // on the way in, so `go_back` returns where you came from.
+    let shows_back = matches!(
         s.route,
-        crate::Route::Album | crate::Route::Artist | crate::Route::Genre | crate::Route::Playlist
+        crate::Route::Album
+            | crate::Route::Artist
+            | crate::Route::Genre
+            | crate::Route::Playlist
+            | crate::Route::Lyrics
+            | crate::Route::Settings
     );
     // Match the caption buttons' per-cell width (their shared `chrome.trailing` gutter
     // split three ways) so the back cell is the same size as `X`; where no gutter is
@@ -199,7 +208,7 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     };
     if mobile_content {
         content = content.child(mobile_back_button(cap_cell, p));
-    } else if !mobile && on_detail {
+    } else if !mobile && shows_back {
         // Pull the back button left over the resize handle so its cell sits FLUSH
         // against the open sidebar, instead of a small gap away: the band lives in
         // the shell, right of the `HANDLE_WIDTH` resize handle, so without this the
@@ -506,7 +515,7 @@ pub fn overlay(s: &State, p: &Palette) -> Option<El> {
                         .color(p.primary),
                 )
                 .on_press(|s: &mut State| {
-                    s.route = crate::Route::Settings;
+                    crate::navigate_to(s, crate::Route::Settings, None, None, None, None);
                     set_settings_tab(s, crate::SettingsTab::MusicData);
                     close_remote_health_popover(s);
                 }),

@@ -327,8 +327,7 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                 .radius(radius::MD)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
-                    s.route = Route::Settings;
-                    s.mobile_show_content = true;
+                    crate::navigate_to(s, Route::Settings, None, None, None, None);
                 })
                 .child(icon(&icons::SETTINGS, 16.0).color(if active {
                     p.primary

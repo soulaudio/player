@@ -152,7 +152,10 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     // Plain theme background behind the content; the outer node keeps the measured key so
     // `detail_is_mobile` and `cover_side` read the viewport, not the scrolling content.
-    // `np-center` centres the whole block with equal left/right margins.
+    // Structure mirrors the proven full-page lyrics scroll: a grow+scroll column whose
+    // child is an inner column (grows to its full content height, so the page scrolls),
+    // inside which a `justify_center` row centres the bounded-width block with equal
+    // left/right margins.
     col()
         .key("now-playing-page")
         .grow(1.0)
@@ -162,19 +165,22 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .child(
             col()
                 .key("np-content")
-                .min_w(0.0)
-                .padding(PAGE_PAD)
-                .child(
-                    row()
-                        .key("np-center")
-                        .w_full()
-                        .justify_center()
-                        .child(block),
-                )
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .scroll_edge_fade(24.0),
+                .scroll_edge_fade(24.0)
+                .child(
+                    col().key("np-inner").w_full().padding(PAGE_PAD).child(
+                        row()
+                            .key("np-center")
+                            .w_full()
+                            .justify_center()
+                            .child(block),
+                    ),
+                ),
         )
 }
 

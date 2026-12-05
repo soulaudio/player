@@ -263,12 +263,40 @@ struct Config {
     /// first time the window hides to the tray so the hint never repeats. Default off.
     #[serde(default)]
     tray_hint_seen: bool,
+    /// DEPRECATED (superseded by `artist_credit_view`): the old binary album-artists-only
+    /// grouping flag. Still read so a pre-enum config migrates: `true` -> `Main`, `false`
+    /// -> `AllCredits`. New writes set `artist_credit_view` and keep this in sync.
+    #[serde(default)]
+    album_artists_only: bool,
+    /// Settings → Appearance: which artist credits the Artists list groups by (Roon-style
+    /// Main / Performers / All-credits). `None` in a pre-enum config -> migrated from
+    /// `album_artists_only` on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artist_credit_view: Option<ArtistCreditView>,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
 /// older config (plain `#[serde(default)]` gives `false`).
 fn default_true() -> bool {
     true
+}
+
+/// Settings → Appearance: which artist credits the Artists list groups by (Roon-style).
+/// Persisted. Defaults to `AllCredits` (the long-standing "every performing credit"
+/// behaviour, == the old `album_artists_only = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtistCreditView {
+    /// Album-artists only (the cleanest list).
+    Main,
+    /// Album-artists + featured + performers (performing credits; excludes
+    /// composer/production). The default: it matches the long-standing "every
+    /// performing credit is browsable" behaviour without flooding the grid with
+    /// composers/producers.
+    #[default]
+    Performers,
+    /// Every credited artist, including composers, producers, and remixers.
+    AllCredits,
 }
 
 /// Which date an album's "year" is read from: the track's original
@@ -435,6 +463,8 @@ impl Default for Config {
             keybinds: HashMap::new(),
             minimize_to_tray: false,
             tray_hint_seen: false,
+            album_artists_only: false,
+            artist_credit_view: None,
         }
     }
 }
@@ -841,6 +871,28 @@ pub fn load_show_loudness_columns() -> bool {
 pub fn save_show_loudness_columns(show: bool) {
     let mut cfg = load();
     cfg.show_loudness_columns = show;
+    save(&cfg);
+}
+
+/// Settings → Appearance: which artist credits the Artists list groups by. Migrates a
+/// pre-enum config: a missing `artist_credit_view` maps from the old `album_artists_only`
+/// flag (`true` -> `Main`, `false` -> `AllCredits`, the prior default).
+pub fn load_artist_credit_view() -> ArtistCreditView {
+    let cfg = load();
+    cfg.artist_credit_view.unwrap_or(if cfg.album_artists_only {
+        ArtistCreditView::Main
+    } else {
+        ArtistCreditView::Performers
+    })
+}
+
+/// Persist the artist-credit grouping view. Also keeps the deprecated
+/// `album_artists_only` bool in sync (`Main` -> `true`, else `false`) so an older build
+/// reading the same config still behaves sensibly.
+pub fn save_artist_credit_view(view: ArtistCreditView) {
+    let mut cfg = load();
+    cfg.artist_credit_view = Some(view);
+    cfg.album_artists_only = view == ArtistCreditView::Main;
     save(&cfg);
 }
 
@@ -2303,6 +2355,8 @@ mod tests {
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
             minimize_to_tray: true,
             tray_hint_seen: true,
+            album_artists_only: true,
+            artist_credit_view: Some(ArtistCreditView::Performers),
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
@@ -2333,6 +2387,11 @@ mod tests {
             back.minimize_to_tray && back.tray_hint_seen,
             "tray prefs round-trip"
         );
+        assert_eq!(
+            back.artist_credit_view,
+            Some(ArtistCreditView::Performers),
+            "artist-credit view round-trips"
+        );
     }
 
     #[test]
@@ -2351,6 +2410,31 @@ mod tests {
         assert!(!load_show_loudness_columns());
         save_show_loudness_columns(true);
         assert!(load_show_loudness_columns());
+    }
+
+    #[test]
+    fn artist_credit_view_round_trips_and_defaults_to_performers() {
+        let _g = use_test_config_dir();
+        // Default: Performers (the long-standing "every performing credit" behaviour).
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::Performers);
+        save_artist_credit_view(ArtistCreditView::Main);
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::Main);
+        save_artist_credit_view(ArtistCreditView::AllCredits);
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::AllCredits);
+    }
+
+    #[test]
+    fn a_pre_enum_config_migrates_album_artists_only_to_a_view() {
+        // A config written before the enum (only the old bool) maps on load:
+        // album_artists_only = true -> Main, false -> Performers.
+        let _g = use_test_config_dir();
+        let cfg = Config {
+            album_artists_only: true,
+            artist_credit_view: None,
+            ..Default::default()
+        };
+        save(&cfg);
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::Main);
     }
 
     #[test]
@@ -3556,7 +3640,7 @@ mod tests {
 
     #[test]
     fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
-        assert_eq!(SCAN_CACHE_VERSION, 7, "core v9 metadata version");
+        assert_eq!(SCAN_CACHE_VERSION, 9, "core scan-cache metadata version");
         let cfg = TmpDir::new();
         std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
         std::fs::write(

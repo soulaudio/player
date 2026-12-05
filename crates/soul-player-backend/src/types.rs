@@ -479,6 +479,22 @@ pub struct AlbumUidRef {
     pub album_uid: u32,
 }
 
+/// One entry in a track's or album's artist credit, projected for the UI: the
+/// name as credited (used for display and, per the v1 name-string identity, as
+/// the navigation target), the join phrase that follows it when reassembling the
+/// credit string (`" feat. "`, `" & "`, `", "`, `""`), and the role
+/// (`soul_audio_catalog::ArtistRole` as `u8`: 1=Main, 2=Featured, 3=Performer,
+/// 4=Remixer, 5=Composer, 6=Producer).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtistCredit {
+    /// The artist name as credited here (display + navigation target).
+    pub name: Arc<str>,
+    /// Text that follows this name when reassembling the credit string.
+    pub join_phrase: Arc<str>,
+    /// Role code (`soul_audio_catalog::ArtistRole` as `u8`).
+    pub role: u8,
+}
+
 /// A library track as sent to the UI (no path, no cover bytes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
@@ -576,6 +592,26 @@ pub struct TrackView {
     /// `Catalog::segment`.
     #[serde(default)]
     pub segment: Option<TrackSegment>,
+    /// This track's full artist credit, in order (primary first, `Featured` after
+    /// a feat. marker). EMPTY for a single-artist track: use
+    /// [`artist`](Self::artist) then. `Library::views_by` fills it only when there
+    /// is more than one credit, so a single-artist library pays nothing.
+    #[serde(default)]
+    pub artists: Vec<ArtistCredit>,
+    /// The album's product-level (album-artist) credit, in order. EMPTY when the
+    /// album has a single album-artist: use [`album_artist`](Self::album_artist).
+    /// First-track-wins per album, like `album_artist`.
+    #[serde(default)]
+    pub album_artists: Vec<ArtistCredit>,
+    /// This track's full genre membership, in order (the first equals
+    /// [`genre`](Self::genre), the primary). EMPTY for a single-genre track: use
+    /// `genre` then.
+    #[serde(default)]
+    pub genres: Vec<Arc<str>>,
+    /// Whether this track's album is a Various-Artists / compilation release
+    /// (the compilation flag, or album-artist "Various Artists").
+    #[serde(default)]
+    pub compilation: bool,
 }
 
 /// The sample range a cue-sheet virtual track plays within its shared image file.

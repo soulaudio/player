@@ -12513,10 +12513,15 @@ fn toggling_navigation_in_settings_hides_the_item_and_persists() {
     s.route = Route::Settings;
     // Start from a known nav state (we assert the default, then the toggle).
     s.nav_hidden.clear();
+    // A tall window so the whole Settings column (Appearance, Behavior, Navigation,
+    // Language) fits above the fold: `click` presses at the element's position, so the
+    // Navigation card's toggle must not be scrolled off-screen. The Appearance card has
+    // grown over time (album-year, loudness, artist-grouping toggles), which at the old
+    // 720 px height pushed the Navigation card below the clickable area.
     let mut rt = Runtime::new(
         s,
         view,
-        (1100.0, 720.0),
+        (1100.0, 2000.0),
         Env {
             system_dark: true,
             scale: 2.0,

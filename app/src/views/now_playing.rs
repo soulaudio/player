@@ -39,6 +39,11 @@ const COVER_MOBILE: f32 = 360.0;
 const CONTEXT_MIN: f32 = 300.0;
 const CONTEXT_MAX: f32 = 520.0;
 
+/// Cap on the "More from {artist}" grid: a generous slice of a prolific artist's
+/// discography, so the bounded context column never renders (and decodes a cover for)
+/// hundreds of albums. The column scrolls within this set if it overflows.
+const MORE_MAX: usize = 24;
+
 /// Estimated height (pt) of the title / artist / album block under the cover,
 /// plus its gap to the cover. Used to (a) bound the cover so the whole pair fits
 /// the pane height and (b) centre the pair vertically. An estimate is fine: it
@@ -91,7 +96,10 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(CONTEXT_MIN, CONTEXT_MAX))
     };
-    let context = context_column(s, p, scale, ctx_w);
+    // On a wide pane the context is bounded to the hero's height (cover + its text block)
+    // and scrolls inside; on a narrow pane it is unbounded and the whole page scrolls.
+    let ctx_h = (!mobile).then_some(side + COVER_TEXT_H);
+    let context = context_column(s, p, scale, ctx_w, ctx_h);
 
     // Cover (with its navigational title/artist/album, crossfaded on a track change by
     // the poll-stepped `np_cover_fade`) on the left; the context column to the right on a
@@ -173,7 +181,13 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
 /// The right-hand context column: "More from this artist" over the album's "Scans"
 /// strip. `None` when the track has neither (so the hero fills the page alone).
-fn context_column(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Option<El> {
+fn context_column(
+    s: &State,
+    p: &Palette,
+    scale: f32,
+    avail: Option<f32>,
+    height: Option<f32>,
+) -> Option<El> {
     let more = more_from_artist(s, p, avail, scale);
     let scans = scans_strip(s, p, scale, avail);
     if more.is_none() && scans.is_none() {
@@ -185,6 +199,18 @@ fn context_column(s: &State, p: &Palette, scale: f32, avail: Option<f32>) -> Opt
     }
     if let Some(sc) = scans {
         c = c.child(sc);
+    }
+    // On a wide pane the column is CAPPED to the hero's height and scrolls inside only
+    // when it overflows (shorter content just sizes to itself, no empty box); on a narrow
+    // pane it is unbounded and the whole page scrolls.
+    if let Some(h) = height {
+        c = c
+            .max_h(h)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(16.0);
     }
     Some(c)
 }
@@ -410,9 +436,13 @@ fn more_from_artist(s: &State, p: &Palette, avail: Option<f32>, scale: f32) -> O
     let artists = s.grouped_artists();
     let artist = artists.iter().find(|a| a.name == artist_name)?;
     let discography = s.artist_discography(&artist.name, artist.ids(), s.album_year);
+    // Cap the strip at `MORE_MAX`: a prolific artist can have dozens of albums, and the
+    // bounded, scrollable context column shows a generous slice without rendering (and
+    // decoding a cover for) the whole discography.
     let others: Vec<&Album> = discography
         .iter()
         .filter(|alb| alb.key != cur_key)
+        .take(MORE_MAX)
         .collect();
     if others.is_empty() {
         return None;

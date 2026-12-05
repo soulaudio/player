@@ -766,6 +766,29 @@ pub(crate) fn scene_album_detail(s: &mut State) {
     });
     s.now_playing_id = s.library.first().map(|t| t.id);
     s.playing = true;
+    // Prewarm the hero cover so `--snap` captures the real cover, not the decoding
+    // placeholder. A `--scene` runs in `into_parts` BEFORE `runtime_for` calls
+    // `setup_art` (which wires the cache + builds its `MediaStore`), so wire + rebind
+    // here (mirrors `scene_album_scans`), then schedule the `TrackCover` request the
+    // hero itself uses, pump the pool via `settle`, and block on the decoded texture.
+    if let Some(id) = s.now_playing_id {
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media.rebind_library(&s.host);
+        // Warm the EXACT request the hero issues: `cover()` builds
+        // `DisplaySize { px: DETAIL_COVER, scale }` and the snap renders at --scale 2,
+        // so a mismatched px here lands in a different cache bucket and the hero stays
+        // on its placeholder. settle() pumps the pool and land() records art presence.
+        let want = media::DisplaySize {
+            px: views::detail_page::DETAIL_COVER,
+            scale: 2.0,
+        };
+        let req = soul_player_host::media::MediaRequest::TrackCover(id);
+        let _ = s.media.image(req.clone(), want);
+        s.media.settle();
+        if let Some(img) = s.media.image(req, want).full {
+            let _ = img.wait(); // headless: block until decoded so --snap sees pixels
+        }
+    }
 }
 /// The full-screen cover viewer open over an album, so `--snap` captures the lightbox and
 /// the a11y sweep checks it (its backdrop + image panel).

@@ -37,28 +37,52 @@ pub(crate) struct Genre {
     remote_source: Option<String>,
 }
 
-/// Group the flat library by genre, preserving first-seen (library) order so the
-/// list follows the baked `Genre` axis clustering. A track with no genre value
-/// falls under the shared "Unknown" bucket (the backend normally supplies the
-/// real "Unknown Genre" bucket, so this only guards a resolve miss).
+/// Every genre a track belongs to, in order and de-duplicated: the full multi-genre
+/// membership (`t.genres`, so a `Rock; Pop` track belongs under BOTH Rock and Pop),
+/// falling back to the single primary `t.genre` (then the "Unknown" bucket) for a
+/// single-genre track, where `t.genres` is empty. So a single-genre library groups
+/// exactly as it did before multi-genre membership existed.
+fn genre_names(t: &TrackView) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for g in &t.genres {
+        let g = g.as_ref();
+        if !g.is_empty() && !names.iter().any(|existing| existing == g) {
+            names.push(g.to_string());
+        }
+    }
+    if !names.is_empty() {
+        return names;
+    }
+    // Empty multi-genre list (the common single-genre case): fall back to the primary.
+    vec![
+        t.genre
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .map_or_else(|| t!("library.unknown").to_string(), str::to_string),
+    ]
+}
+
+/// Group the flat library by genre, preserving first-seen (library) order so the list
+/// follows the baked `Genre` axis clustering. A track is attributed to every genre
+/// [`genre_names`] yields for it (its full multi-genre membership), falling back to the
+/// single primary / shared "Unknown" bucket for a single-genre track.
 pub(crate) fn group_genres(library: &[TrackView]) -> Vec<Genre> {
     let mut genres: Vec<Genre> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for t in library {
-        let name = t
-            .genre
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
-        let i = *index.entry(name.clone()).or_insert_with(|| {
-            genres.push(Genre {
-                name,
-                ids: Vec::new(),
-                remote_source: None, // resolved below, once every member track is known
+        // `genre_names` already de-dupes within a track, so each (track, genre) pair
+        // pushes the id at most once.
+        for name in genre_names(t) {
+            let i = *index.entry(name.clone()).or_insert_with(|| {
+                genres.push(Genre {
+                    name,
+                    ids: Vec::new(),
+                    remote_source: None, // resolved below, once every member track is known
+                });
+                genres.len() - 1
             });
-            genres.len() - 1
-        });
-        genres[i].ids.push(t.id);
+            genres[i].ids.push(t.id);
+        }
     }
     // See `group_albums`' matching second pass: a track id -> remote_source map
     // avoids an O(n²) `library.iter().find` per id.
@@ -430,6 +454,44 @@ mod tests {
         assert_eq!(genres[1].ids, vec![2]);
         // A None/blank genre falls under the shared Unknown bucket.
         assert_eq!(genres[2].ids, vec![4]);
+    }
+
+    /// Multi-genre membership: a track whose `genres` list carries more than one genre
+    /// appears under EACH of them (a `Rock; Pop` track is browsable from both Rock and
+    /// Pop), while a single-genre track (empty `genres`) still groups by its primary.
+    #[test]
+    fn a_multi_genre_track_appears_under_each_genre() {
+        let mut rock_pop = tv(1, Some("Rock"));
+        rock_pop.genres = vec!["Rock".into(), "Pop".into()];
+        let lib = vec![tv(0, Some("Jazz")), rock_pop];
+        let genres = group_genres(&lib);
+        let rock = genres
+            .iter()
+            .find(|g| g.name == "Rock")
+            .expect("a Rock genre");
+        let pop = genres
+            .iter()
+            .find(|g| g.name == "Pop")
+            .expect("a Pop genre");
+        assert_eq!(rock.ids, vec![1], "the Rock; Pop track is under Rock");
+        assert_eq!(pop.ids, vec![1], "and also under Pop");
+        assert!(
+            genres.iter().any(|g| g.name == "Jazz" && g.ids == vec![0]),
+            "a single-genre track is unaffected"
+        );
+    }
+
+    /// A `genres` list that repeats a genre attributes the track to it once.
+    #[test]
+    fn a_repeated_genre_in_one_track_counts_once() {
+        let mut t = tv(1, Some("Rock"));
+        t.genres = vec!["Rock".into(), "Rock".into()];
+        let genres = group_genres(&[t]);
+        let rock = genres
+            .iter()
+            .find(|g| g.name == "Rock")
+            .expect("a Rock genre");
+        assert_eq!(rock.ids, vec![1], "one id, not two");
     }
 
     /// A genre's `remote_source` is the unanimous host across every one of its

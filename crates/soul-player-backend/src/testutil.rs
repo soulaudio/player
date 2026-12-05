@@ -109,6 +109,9 @@ pub(crate) struct CapturingSink {
     pub target_gain: f32,
     pub written: Vec<i32>,
     pub discards: usize,
+    /// The device name this sink stands in for, so a follow-the-default test can
+    /// assert the deck rebuilt onto the NEW default. `None` = untagged.
+    pub name: Option<String>,
 }
 
 impl CapturingSink {
@@ -120,6 +123,15 @@ impl CapturingSink {
             target_gain: 1.0,
             written: Vec::new(),
             discards: 0,
+            name: None,
+        }
+    }
+
+    /// A capturing sink tagged with the device `name` it stands in for.
+    pub(crate) fn new_named(rate: u32, channels: u16, name: &str) -> Self {
+        Self {
+            name: Some(name.to_owned()),
+            ..Self::new(rate, channels)
         }
     }
 

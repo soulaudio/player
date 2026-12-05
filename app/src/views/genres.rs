@@ -99,13 +99,55 @@ pub(crate) fn group_genres(library: &[TrackView]) -> Vec<Genre> {
     genres
 }
 
+/// The genre name to SHOW for `name`, localized to the current UI locale. Genre identity
+/// and grouping key on the canonical English name (stable, from core canonicalization),
+/// so this is pure presentation: a curated `genre.<slug>` translation (en/de/es/zh/cs/ja)
+/// renders common genres in the settings language, and any genre without a translation
+/// falls back to the English canonical name unchanged. Mirrors Apple Music's "stable id,
+/// localized name": localization never regroups, re-sorts, or needs a rescan.
+pub(crate) fn localize_genre(name: &str) -> String {
+    let key = format!("genre.{}", genre_slug(name));
+    let localized = t!(key.as_str());
+    if localized.as_ref() == key.as_str() {
+        // No translation for this genre; show the canonical English name as-is.
+        name.to_string()
+    } else {
+        localized.into_owned()
+    }
+}
+
+/// Slugify a canonical genre name into its `genre.<slug>` i18n key component: lowercase,
+/// and each run of non-alphanumerics becomes a single `_` ("Hip-Hop" -> "hip_hop",
+/// "Drum & Bass" -> "drum_bass", "R&B" -> "r_b", "Unknown Genre" -> "unknown_genre").
+/// Deterministic so the key is stable across runs.
+fn genre_slug(name: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    let mut prev_us = true; // start true so leading non-alnum never adds a leading '_'
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            s.extend(c.to_lowercase());
+            prev_us = false;
+        } else if !prev_us {
+            s.push('_');
+            prev_us = true;
+        }
+    }
+    while s.ends_with('_') {
+        s.pop();
+    }
+    s
+}
+
 /// One genre tile: the genre name (bold) and its track count beneath, on a
 /// card background (the original's genre card grid; genres carry no cover
 /// art, so the tile is a flat card rather than an album-art square). Clicking
 /// it opens the genre's detail page (its track list + Play All).
 fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
+    // `name` drives navigation (open_genre keys on the canonical English name); the shown
+    // text + a11y label are localized to the UI locale.
     let name = g.name.clone();
-    let title = text(g.name.clone())
+    let shown = localize_genre(&g.name);
+    let title = text(shown.clone())
         .font(type_::ITEM_STRONG)
         .color(p.fg)
         .truncate();
@@ -131,7 +173,7 @@ fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
     col()
         .key(format!("genre-tile-{slot}"))
         .role("button")
-        .label(g.name.clone())
+        .label(shown)
         .focusable(true)
         // Fixed to the computed column width (like the album/artist cards'
         // `size(card_w, ..)`), so every tile is exactly the same width and a
@@ -281,7 +323,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         "genre",
         HeroArt::Generated { seed },
         t!("genre.eyebrow").to_uppercase(),
-        genre.name.clone(),
+        localize_genre(&genre.name), // hero title localized; the seed above stays canonical
         genre.remote_source.clone(),
         None,
         meta,
@@ -492,6 +534,32 @@ mod tests {
             .find(|g| g.name == "Rock")
             .expect("a Rock genre");
         assert_eq!(rock.ids, vec![1], "one id, not two");
+    }
+
+    #[test]
+    fn genre_slug_builds_stable_keys() {
+        assert_eq!(genre_slug("Hip-Hop"), "hip_hop");
+        assert_eq!(genre_slug("R&B"), "r_b");
+        assert_eq!(genre_slug("Drum & Bass"), "drum_bass");
+        assert_eq!(genre_slug("Unknown Genre"), "unknown_genre");
+        assert_eq!(genre_slug("Soundtrack"), "soundtrack");
+    }
+
+    #[test]
+    fn localize_genre_uses_the_ui_locale() {
+        let _locale = crate::config::use_test_locale("ja");
+        assert_eq!(localize_genre("Soundtrack"), "サウンドトラック");
+        assert_eq!(localize_genre("Rock"), "ロック");
+        // An uncurated genre falls back to the canonical English name.
+        assert_eq!(localize_genre("Vaporwave"), "Vaporwave");
+    }
+
+    #[test]
+    fn localize_genre_falls_back_to_english() {
+        let _locale = crate::config::use_test_locale("en");
+        assert_eq!(localize_genre("Soundtrack"), "Soundtrack");
+        assert_eq!(localize_genre("Jazz"), "Jazz");
+        assert_eq!(localize_genre("Vaporwave"), "Vaporwave");
     }
 
     /// A genre's `remote_source` is the unanimous host across every one of its

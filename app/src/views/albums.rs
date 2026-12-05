@@ -549,11 +549,14 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         for (i, g) in genres.iter().enumerate() {
             let selected = s.album_genre_filter.contains(g);
             let g_owned = g.to_string();
+            // The chip label is localized to the UI locale; the filter key (`g_owned`,
+            // `album_genre_filter`) stays the canonical English genre name.
+            let shown = crate::views::genres::localize_genre(g);
             chip_row = chip_row.child(
                 row()
                     .key(format!("albums-genre-chip-{i}"))
                     .role("button")
-                    .label(g.to_string())
+                    .label(shown.clone())
                     .focusable(true)
                     .px(space::MD)
                     .py(space::XS)
@@ -565,7 +568,7 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         p.muted
                     })
                     .hover(p.fg.alpha(fx::HOVER))
-                    .child(text(g.to_string()).font(type_::ITEM).color(if selected {
+                    .child(text(shown).font(type_::ITEM).color(if selected {
                         p.accent
                     } else {
                         p.fg

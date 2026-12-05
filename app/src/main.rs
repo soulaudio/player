@@ -2388,7 +2388,15 @@ impl State {
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
             .enumerate()
-            .filter(|(_, g)| q.is_empty() || g.name.to_lowercase().contains(q))
+            // Match the canonical English name OR its localized display, so a search
+            // typed in the UI language finds the genre too.
+            .filter(|(_, g)| {
+                q.is_empty()
+                    || g.name.to_lowercase().contains(q)
+                    || crate::views::genres::localize_genre(&g.name)
+                        .to_lowercase()
+                        .contains(q)
+            })
             .map(|(i, _)| i)
             .collect();
         *self.visible_genres_cache.borrow_mut() = Some((fp, q.to_string(), visible.clone()));

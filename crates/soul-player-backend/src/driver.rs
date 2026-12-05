@@ -2603,6 +2603,113 @@ mod tests {
         assert_eq!(project_tick(&p, 1.0, false).state, PlayState::Stopped);
     }
 
+    // --- scan-while-playing: audio survives the id remap a rescan sends --------
+    // A library scan ends in `Command::RemapIds`, which `remap_queue` applies to
+    // the live queue. These assert the AUDIO keeps flowing on the SAME song, not
+    // just that projected state follows it. Each song gets a far-apart constant DC
+    // (song 0 tiny, the others millions, all inside 24-bit) so the captured stream
+    // unmistakably says WHICH song is playing: a switch to a foreign song jumps by
+    // orders of magnitude.
+    const LONG: u64 = 1_000_000; // frames: far more than any drive below consumes, so no EOF mid-test
+
+    #[test]
+    fn an_identity_remap_keeps_the_same_song_audio_flowing() {
+        let mk = |id: u32| -> (u64, i32) {
+            let value = match id {
+                0 => 1_000,
+                1 => 4_000_000,
+                2 => 8_000_000,
+                _ => 0,
+            };
+            (LONG, value)
+        };
+        let mut p = cap_player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive_cap(&mut p, 5, mk);
+        let before = p.deck().sink().written.len();
+        assert!(before > 0, "song 0 produced audio before the remap");
+
+        // A rescan whose bake did not move the playing track is an IDENTITY remap:
+        // a no-op fast path that must leave the deck and its open decoder untouched.
+        let changed = remap_queue(&mut p, Some);
+        assert!(!changed, "an identity remap reports no change");
+
+        drive_cap(&mut p, 5, mk);
+        let w = &p.deck().sink().written;
+        assert!(w.len() > before, "audio kept flowing across the remap");
+        assert!(
+            w.iter().all(|&s| s.abs() < 1_000_000),
+            "every captured sample belongs to song 0 (small DC); it never switched to song 1/2"
+        );
+        let tick = project_tick(&p, 1.0, false);
+        assert_eq!(tick.now_playing_id, Some(0));
+        assert_eq!(tick.state, PlayState::Playing);
+    }
+
+    #[test]
+    fn a_renumbering_remap_resumes_the_same_song_audio() {
+        // Each song keeps its DC under BOTH its old id and its post-shift id (+10),
+        // so "resumed the same song" is checkable even though the deck re-opens it.
+        let mk = |id: u32| -> (u64, i32) {
+            let value = match id {
+                0 | 10 => 1_000,
+                1 | 11 => 4_000_000,
+                2 | 12 => 8_000_000,
+                _ => 0,
+            };
+            (LONG, value)
+        };
+        let mut p = cap_player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0, 1, 2],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive_cap(&mut p, 5, mk);
+        let split = p.deck().sink().written.len();
+        assert!(split > 0, "song 0 produced audio before the renumber");
+
+        // A rebake renumbered every id by +10 (a v9 re-sort after an album insert):
+        // the playing song's context shifts, so the deck re-arms on the new id.
+        // Core's read-only Player cannot remap in place, so a brief re-open is
+        // expected; the SAME song must resume, never a foreign one.
+        let changed = remap_queue(&mut p, |id| Some(id + 10));
+        assert!(changed, "a shift reports a change");
+
+        drive_cap(&mut p, 8, mk); // cover the re-arm re-open
+        let tick = project_tick(&p, 1.0, false);
+        assert_eq!(
+            tick.now_playing_id,
+            Some(10),
+            "now-playing followed the SAME song to its new id, not a stale/foreign id"
+        );
+        assert_eq!(tick.state, PlayState::Playing);
+
+        let post = &p.deck().sink().written[split..];
+        assert!(!post.is_empty(), "audio resumed after the renumber");
+        assert!(
+            post.iter().all(|&s| s.abs() < 1_000_000),
+            "the resumed audio is still song 0 (small DC); it never became a different song"
+        );
+        let last = *p.deck().sink().written.last().unwrap();
+        assert!(
+            last.abs() < 1_000_000 && last != 0,
+            "steady on song 0 after the re-arm"
+        );
+    }
+
     #[test]
     fn set_volume_attenuates_sink_output() {
         const V: i32 = 4_000_000; // within canonical 24-bit (±2^23 after norm)

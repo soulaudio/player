@@ -9,6 +9,7 @@
 //! sync with the rest of the app for free.
 
 use rune::{Cursor, Cx, El, ScrollSpec, col, el, row, text};
+use soul_player_host::TrackView;
 
 use crate::State;
 use crate::media::MediaRequest;
@@ -259,6 +260,47 @@ fn cover_side(mobile: bool, pane_w: Option<f32>, pane_h: Option<f32>) -> f32 {
 /// The big cover plus the title / artist / album, as a fixed-width column (the
 /// cover's `side`) so the text truncates to the cover rather than stretching the
 /// layout. The cover decodes at a high device-px floor so it stays sharp.
+/// A one-line metadata caption for the hero's current track:
+/// `year · format · duration · DR · genre`, with each part dropped when unknown (so a sparse
+/// track degrades to just what it has, or to `None` when it has nothing). The year honours the
+/// Settings Original|Release preference (`State.album_year`), matching the album page's logic.
+fn track_meta_caption(s: &State, t: &TrackView) -> Option<String> {
+    use crate::config::AlbumYearSource::Original;
+    let mut parts: Vec<String> = Vec::new();
+    // Packed `u32` -> year via `>> 9` (0 = unknown); preferred source, falling back to the other.
+    let (first, second) = if s.album_year == Original {
+        (t.original_date, t.release_date)
+    } else {
+        (t.release_date, t.original_date)
+    };
+    let date = if first != 0 { first } else { second };
+    if date != 0 {
+        parts.push((date >> 9).to_string());
+    }
+    if let Some(fmt) = t.format.as_deref().filter(|f| !f.is_empty()) {
+        parts.push(fmt.to_string());
+    }
+    if t.duration_secs > 0.0 {
+        parts.push(crate::views::library::fmt_dur(t.duration_secs));
+    }
+    if let Some(dr) = t
+        .loudness
+        .as_ref()
+        .and_then(|l| l.dr.is_finite().then_some(l.dr))
+    {
+        parts.push(format!("DR{}", dr.round() as i32));
+    }
+    let genre = t
+        .genre
+        .as_deref()
+        .filter(|g| !g.is_empty())
+        .or_else(|| t.genres.first().map(AsRef::as_ref));
+    if let Some(g) = genre {
+        parts.push(g.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
     // The title/artist/album follow the LIVE current track, not the shown cover: within an album
     // the cover is held (`np_cover_shown` lags so it stays a decoded cache hit and never blinks),
@@ -322,6 +364,15 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
                 });
         }
         info = info.child(album_el);
+    }
+    // A dimmer metadata line under the album: year · format · duration · DR · genre.
+    if let Some(meta) = track.and_then(|t| track_meta_caption(s, t)) {
+        info = info.child(
+            text(meta)
+                .font(type_::CAPTION)
+                .color(p.text_secondary.alpha(0.65))
+                .truncate(),
+        );
     }
 
     col()
@@ -495,7 +546,47 @@ fn more_from_artist(s: &State, p: &Palette, avail: Option<f32>, scale: f32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soul_player_host::{AlbumUidRef, PlayerHandle, TrackView};
+    use soul_player_host::{AlbumUidRef, PlayerHandle, TrackLoudness, TrackView};
+
+    #[test]
+    fn track_meta_caption_joins_present_parts_drops_unknowns_and_honours_the_year_source() {
+        use crate::config::AlbumYearSource;
+        let mut s = State::new(PlayerHandle::offline());
+        s.album_year = AlbumYearSource::Original;
+        let full = TrackView {
+            original_date: 1973 << 9, // packed date: year in the high bits
+            release_date: 2015 << 9,
+            format: Some(std::sync::Arc::from("FLAC")),
+            duration_secs: 225.0, // 3:45
+            loudness: Some(TrackLoudness {
+                integrated_lufs: -14.0,
+                lra: 8.0,
+                true_peak_dbtp: -1.0,
+                plr: 13.0,
+                dr: 12.4, // rounds to DR12
+            }),
+            genre: Some(std::sync::Arc::from("Rock")),
+            ..Default::default()
+        };
+        assert_eq!(
+            track_meta_caption(&s, &full).as_deref(),
+            Some("1973 · FLAC · 3:45 · DR12 · Rock")
+        );
+        // The Release source preference flips which packed date supplies the year.
+        s.album_year = AlbumYearSource::Release;
+        assert_eq!(
+            track_meta_caption(&s, &full).as_deref(),
+            Some("2015 · FLAC · 3:45 · DR12 · Rock")
+        );
+        // A sparse track shows only what it has (here, just the duration).
+        let sparse = TrackView {
+            duration_secs: 60.0,
+            ..Default::default()
+        };
+        assert_eq!(track_meta_caption(&s, &sparse).as_deref(), Some("1:00"));
+        // A track with nothing to show yields no caption at all.
+        assert_eq!(track_meta_caption(&s, &TrackView::default()), None);
+    }
 
     #[test]
     fn arted_hero_requests_full_res_art_less_requests_the_thumb() {

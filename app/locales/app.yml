@@ -410,6 +410,27 @@ artist.appearsOn:
   zh: '参与作品'
   cs: 'Hostuje na'
   ja: '参加作品'
+artist.bucketAlbums:
+  en: 'Albums'
+  de: 'Alben'
+  es: 'Álbumes'
+  zh: '专辑'
+  cs: 'Alba'
+  ja: 'アルバム'
+artist.bucketSinglesEps:
+  en: 'Singles & EPs'
+  de: 'Singles & EPs'
+  es: 'Sencillos y EP'
+  zh: '单曲和 EP'
+  cs: 'Singly a EP'
+  ja: 'シングル & EP'
+artist.bucketCompilations:
+  en: 'Compilations'
+  de: 'Kompilationen'
+  es: 'Recopilatorios'
+  zh: '合辑'
+  cs: 'Kompilace'
+  ja: 'コンピレーション'
 artist.showMore:
   en: 'Show more'
   de: 'Mehr anzeigen'

@@ -537,7 +537,43 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     let mut disc = col().key("artist-discography").gap(space::SM).child(header);
     if !own.is_empty() {
-        disc = disc.child(discography_body(s, p, &own, card_w, scale, "artist-disc"));
+        // Sub-bucket the Discography by release type (Albums / Singles & EPs /
+        // Compilations), preserving the chronological order within each. Labels show only
+        // when more than one bucket is non-empty, so an artist with only albums keeps a
+        // clean single list under the Discography header.
+        let mut albums_b: Vec<&Album> = Vec::new();
+        let mut singles_b: Vec<&Album> = Vec::new();
+        let mut comps_b: Vec<&Album> = Vec::new();
+        for &alb in &own {
+            match album_bucket(s, alb) {
+                DiscBucket::Albums => albums_b.push(alb),
+                DiscBucket::SinglesEps => singles_b.push(alb),
+                DiscBucket::Compilations => comps_b.push(alb),
+            }
+        }
+        let buckets: [(&str, &str, &[&Album]); 3] = [
+            ("artist-disc-albums", "artist.bucketAlbums", &albums_b),
+            ("artist-disc-singles", "artist.bucketSinglesEps", &singles_b),
+            ("artist-disc-comps", "artist.bucketCompilations", &comps_b),
+        ];
+        let non_empty = buckets.iter().filter(|(_, _, v)| !v.is_empty()).count();
+        if non_empty <= 1 {
+            disc = disc.child(discography_body(s, p, &own, card_w, scale, "artist-disc"));
+        } else {
+            for (key, label, albums) in buckets {
+                if albums.is_empty() {
+                    continue;
+                }
+                disc = disc
+                    .child(
+                        text(t!(label).to_string())
+                            .font(type_::ITEM)
+                            .color(p.fg)
+                            .pt(space::MD),
+                    )
+                    .child(discography_body(s, p, albums, card_w, scale, key));
+            }
+        }
     }
     if !appears.is_empty() {
         // With own albums, Appears On is a second titled section; without them, the
@@ -595,6 +631,51 @@ fn is_album_artist_of(s: &State, alb: &Album, artist_name: &str) -> bool {
         .first()
         .and_then(|id| s.track(*id))
         .is_some_and(|t| attribution_names(t, true).iter().any(|n| n == artist_name))
+}
+
+/// Which release-type section a Discography album belongs to (Spotify/Roon convention).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiscBucket {
+    /// A full-length release: 7+ tracks or over 30 minutes.
+    Albums,
+    /// A short release: at most 6 tracks AND at most 30 minutes.
+    SinglesEps,
+    /// Flagged a compilation (the artist's own compilation / greatest-hits, NOT a
+    /// various-artists album they merely appear on - those are in Appears On).
+    Compilations,
+}
+
+/// The release-type rule, pure so it is unit-testable without a `State`: the compilation
+/// flag wins; otherwise 7+ tracks or over 30 minutes is a full-length Album, and anything
+/// shorter is a Single/EP. ("Previously released" is unknowable from local tags, so the
+/// compilation flag is the only compilation signal.)
+fn bucket_from(track_count: usize, duration_secs: f64, compilation: bool) -> DiscBucket {
+    if compilation {
+        DiscBucket::Compilations
+    } else if track_count >= 7 || duration_secs > 30.0 * 60.0 {
+        DiscBucket::Albums
+    } else {
+        DiscBucket::SinglesEps
+    }
+}
+
+/// Classify a Discography album by [`bucket_from`], reading its track count, total
+/// duration, and compilation flag from the artist's tracks on it. For a Discography
+/// album (the artist IS the album-artist) that set is the whole album save the rare
+/// guest-only track, so the threshold reads the release's own length.
+fn album_bucket(s: &State, alb: &Album) -> DiscBucket {
+    let compilation = alb
+        .ids
+        .first()
+        .and_then(|id| s.track(*id))
+        .is_some_and(|t| t.compilation);
+    let duration: f64 = alb
+        .ids
+        .iter()
+        .filter_map(|id| s.track(*id))
+        .map(|t| t.duration_secs)
+        .sum();
+    bucket_from(alb.ids.len(), duration, compilation)
 }
 
 /// Render a set of `albums` as either the responsive card grid (default) or the compact
@@ -935,6 +1016,22 @@ mod tests {
         ];
         let mains = attribution_names(&collab, true);
         assert!(mains.iter().any(|n| n == "A") && mains.iter().any(|n| n == "B"));
+    }
+
+    /// The Discography release-type rule: the compilation flag wins; otherwise 7+ tracks
+    /// or over 30 minutes is a full-length Album, and anything shorter is a Single/EP.
+    #[test]
+    fn bucket_rule_classifies_by_length_and_flag() {
+        // The compilation flag wins regardless of length.
+        assert_eq!(bucket_from(12, 3600.0, true), DiscBucket::Compilations);
+        assert_eq!(bucket_from(2, 300.0, true), DiscBucket::Compilations);
+        // 7+ tracks is a full-length Album even when the total runtime is short.
+        assert_eq!(bucket_from(7, 600.0, false), DiscBucket::Albums);
+        // Over 30 minutes is an Album even with few tracks (a long-form piece).
+        assert_eq!(bucket_from(1, 31.0 * 60.0, false), DiscBucket::Albums);
+        // At most 6 tracks AND at most 30 minutes is a Single/EP (30:00 is the boundary).
+        assert_eq!(bucket_from(6, 30.0 * 60.0, false), DiscBucket::SinglesEps);
+        assert_eq!(bucket_from(3, 600.0, false), DiscBucket::SinglesEps);
     }
 
     /// An artist's `remote_source` is the unanimous host across every one of

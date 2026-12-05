@@ -933,6 +933,11 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
+    /// Whether the Artists list groups by album-artist only (hiding one-off featured/
+    /// guest credits) instead of by every performing credit. Persisted (Settings ->
+    /// Appearance); folded into [`State::artists_fingerprint`] so every artist memo
+    /// (grid, discography, search) invalidates when it flips.
+    album_artists_only: bool,
     /// Settings -> Behavior: when the window is closed, keep running in the system tray
     /// (still playing) instead of quitting. Persisted; drives [`close_action`] in `on_close`.
     minimize_to_tray: bool,
@@ -1514,6 +1519,7 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
+            album_artists_only: config::load_album_artists_only(),
             minimize_to_tray: config::load_minimize_to_tray(),
             tray_hint_seen: config::load_tray_hint_seen(),
             tray_hint_pending: false,
@@ -1692,6 +1698,22 @@ impl State {
         h.finish()
     }
 
+    /// The fingerprint that keys every ARTIST memo (grid grouping, discography,
+    /// search): the library fingerprint salted by [`album_artists_only`], so flipping
+    /// the Album-Artists-only preference invalidates the artist caches (and schedules a
+    /// distinct warm build) without disturbing the albums/genres/library caches, which
+    /// stay on the plain [`library_fingerprint`]. The salt is a fixed 64-bit constant
+    /// (golden-ratio bits) XOR-ed in, so the two modes never collide.
+    pub(crate) fn artists_fingerprint(&self) -> u64 {
+        const ALBUM_ARTISTS_ONLY_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+        let fp = self.library_fingerprint();
+        if self.album_artists_only {
+            fp ^ ALBUM_ARTISTS_ONLY_SALT
+        } else {
+            fp
+        }
+    }
+
     /// The library grouped into albums, memoized against [`library_fingerprint`]
     /// so the O(n) grouping runs only when the library changes, not every frame.
     /// Returns a cheap `Rc` clone of the shared grouping.
@@ -1763,7 +1785,7 @@ impl State {
     /// The artist grouping if READY, else `None` after scheduling the off-thread build
     /// (F-P1). See [`grouped_albums_ready`](Self::grouped_albums_ready).
     pub(crate) fn grouped_artists_ready(&self) -> Option<std::rc::Rc<[views::artists::Artist]>> {
-        let fp = self.library_fingerprint();
+        let fp = self.artists_fingerprint();
         if let Some((cfp, rc)) = self.artists_cache.borrow().as_ref()
             && *cfp == fp
         {
@@ -1777,8 +1799,12 @@ impl State {
         if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
             return Some(self.grouped_artists());
         }
-        self.warmer
-            .ensure_artists(fp, self.library_arc(), self.app_handle.clone());
+        self.warmer.ensure_artists(
+            fp,
+            self.album_artists_only,
+            self.library_arc(),
+            self.app_handle.clone(),
+        );
         // Stale-while-revalidate (see `grouped_albums_ready`): show the last-built grouping
         // while the rebuild runs, so a streaming scan fills the Artists page progressively.
         self.artists_cache
@@ -1885,7 +1911,7 @@ impl State {
                     }
                 }
                 warm::WarmResult::Artists { fp, artists } => {
-                    let cur = self.library_fingerprint();
+                    let cur = self.artists_fingerprint();
                     let stale = self
                         .artists_cache
                         .borrow()
@@ -2065,7 +2091,7 @@ impl State {
         ids: &[u32],
         src: crate::config::AlbumYearSource,
     ) -> std::rc::Rc<[views::albums::Album]> {
-        let fp = self.library_fingerprint();
+        let fp = self.artists_fingerprint();
         if let Some((cfp, ca, cs, d)) = self.artist_discography_cache.borrow().as_ref()
             && *cfp == fp
             && ca == artist
@@ -2088,14 +2114,14 @@ impl State {
 
     /// The library grouped into artists, memoized like [`grouped_albums`].
     pub(crate) fn grouped_artists(&self) -> std::rc::Rc<[views::artists::Artist]> {
-        let fp = self.library_fingerprint();
+        let fp = self.artists_fingerprint();
         if let Some((cfp, rc)) = self.artists_cache.borrow().as_ref()
             && *cfp == fp
         {
             return rc.clone();
         }
         let grouped: std::rc::Rc<[views::artists::Artist]> =
-            views::artists::group_artists(&self.library).into();
+            views::artists::group_artists(&self.library, self.album_artists_only).into();
         *self.artists_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
     }
@@ -2904,8 +2930,11 @@ pub(crate) fn build_grouped_albums(
 /// Group the library into artists OFF the UI thread (the warm worker, F-P1). A thin
 /// wrapper over [`views::artists::group_artists`] (no identity stamping) kept here so
 /// the warm module calls one build entry point per model.
-pub(crate) fn build_grouped_artists(lib: &[TrackView]) -> Vec<views::artists::Artist> {
-    views::artists::group_artists(lib)
+pub(crate) fn build_grouped_artists(
+    lib: &[TrackView],
+    album_artists_only: bool,
+) -> Vec<views::artists::Artist> {
+    views::artists::group_artists(lib, album_artists_only)
 }
 
 /// Resolve a playlist's entries against the live library OFF the UI thread (the warm
@@ -3588,6 +3617,16 @@ pub(crate) fn set_show_loudness_columns(s: &mut State, show: bool) {
         s.loudness_sort = None;
         s.library = s.host.views_by(s.sort_axis);
     }
+}
+
+/// Set + persist whether the Artists list groups by album-artist only (vs every
+/// performing credit), used by the Appearance settings toggle. The grouping memos key
+/// on [`State::artists_fingerprint`], which this flips, so the Artists grid, artist
+/// pages, and search all pick up the new grouping on the next frame with no explicit
+/// cache clear.
+pub(crate) fn set_album_artists_only(s: &mut State, on: bool) {
+    s.album_artists_only = on;
+    config::save_album_artists_only(on);
 }
 
 /// Set + persist whether closing the window keeps Soul Player running in the tray,
@@ -5263,6 +5302,14 @@ fn setup_art(s: &mut State, waker: Waker) {
     // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy
     // O(library) build in, instead of stalling the UI thread on it.
     s.warmer.wire();
+    // A SOUL_PLAYER_FOLDER / demo launch loads the library synchronously BEFORE the window
+    // opens, so there is no deferred-scan completion to fire the first `rebind_library` that
+    // builds the `MediaStore` over the live library (covers would stay unresolved -> blank).
+    // Wire it now when a library is already present; a no-op for the normal deferred-scan
+    // path, where `core_library()` is still empty here and the scan completion rebinds.
+    if s.host.core_library().is_some() {
+        s.media.rebind_library(&s.host);
+    }
 }
 
 /// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:

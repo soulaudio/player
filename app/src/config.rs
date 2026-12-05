@@ -263,6 +263,12 @@ struct Config {
     /// first time the window hides to the tray so the hint never repeats. Default off.
     #[serde(default)]
     tray_hint_seen: bool,
+    /// Settings → Appearance: group the Artists list by album-artist only (hide one-off
+    /// featured/guest credits) instead of by every performing credit. Opt-in (default
+    /// off), so the default keeps the richer "every credited artist is browsable"
+    /// grouping; audiophiles who prefer a clean album-artist list flip it on.
+    #[serde(default)]
+    album_artists_only: bool,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
@@ -435,6 +441,7 @@ impl Default for Config {
             keybinds: HashMap::new(),
             minimize_to_tray: false,
             tray_hint_seen: false,
+            album_artists_only: false,
         }
     }
 }
@@ -841,6 +848,18 @@ pub fn load_show_loudness_columns() -> bool {
 pub fn save_show_loudness_columns(show: bool) {
     let mut cfg = load();
     cfg.show_loudness_columns = show;
+    save(&cfg);
+}
+
+/// Settings → Appearance: group Artists by album-artist only (vs every credit). Default `false`.
+pub fn load_album_artists_only() -> bool {
+    load().album_artists_only
+}
+
+/// Persist the album-artists-only grouping preference.
+pub fn save_album_artists_only(on: bool) {
+    let mut cfg = load();
+    cfg.album_artists_only = on;
     save(&cfg);
 }
 
@@ -2303,6 +2322,7 @@ mod tests {
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
             minimize_to_tray: true,
             tray_hint_seen: true,
+            album_artists_only: true,
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
@@ -2333,6 +2353,7 @@ mod tests {
             back.minimize_to_tray && back.tray_hint_seen,
             "tray prefs round-trip"
         );
+        assert!(back.album_artists_only, "artist-grouping pref round-trips");
     }
 
     #[test]
@@ -2351,6 +2372,16 @@ mod tests {
         assert!(!load_show_loudness_columns());
         save_show_loudness_columns(true);
         assert!(load_show_loudness_columns());
+    }
+
+    #[test]
+    fn album_artists_only_round_trips_and_defaults_to_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_album_artists_only(), "every credit by default"); // opt-in
+        save_album_artists_only(true);
+        assert!(load_album_artists_only());
+        save_album_artists_only(false);
+        assert!(!load_album_artists_only());
     }
 
     #[test]
@@ -3556,7 +3587,7 @@ mod tests {
 
     #[test]
     fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
-        assert_eq!(SCAN_CACHE_VERSION, 7, "core v9 metadata version");
+        assert_eq!(SCAN_CACHE_VERSION, 9, "core scan-cache metadata version");
         let cfg = TmpDir::new();
         std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
         std::fs::write(

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use rune::{Align, Cursor, Cx, El, PointerPress, Tx, col, el, icon, row, text};
-use soul_player_host::{Command, TrackLoudness, TrackView};
+use soul_player_host::{ArtistCredit, Command, TrackLoudness, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
@@ -182,6 +182,21 @@ pub(crate) fn track_row(
     row_key: &str,
 ) -> El {
     use crate::views::queue::theme_token;
+    // Fold the multi-artist credit list into the memo key so a row rebuilds when its
+    // credits change even if the primary `t.artist` and the sampled fields are unchanged
+    // (a re-scan can reuse an id with a different feature line). Cheap: credit lists are
+    // empty for the single-artist majority, so this hashes nothing for them.
+    let credit_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        t.artists.len().hash(&mut h);
+        for c in &t.artists {
+            c.name.hash(&mut h);
+            c.join_phrase.hash(&mut h);
+            c.role.hash(&mut h);
+        }
+        h.finish()
+    };
     let version = (
         (t.id, index, ids.len()),
         (
@@ -196,6 +211,7 @@ pub(crate) fn track_row(
             t.album.as_deref(),
             t.format.as_deref(),
             t.remote_source.as_deref(),
+            credit_hash,
         ),
         (
             t.duration_secs.to_bits(),
@@ -220,6 +236,54 @@ pub(crate) fn track_row(
     rune::memo(row_key.to_string(), version, move || {
         track_row_inner(s, p, t, ids, index, spec, scale)
     })
+}
+
+/// The artist column rendered as per-credit navigable links: each credited name is a
+/// button that opens that artist's page, with the plain join phrase (`" feat. "`,
+/// `" & "`, `", "`) between names. Used only for a multi-credit track; a single-artist
+/// track keeps the plain truncating text cell. The names are buttons nested in the
+/// clickable row, and Rune hit-tests the innermost target, so tapping a name navigates
+/// to that artist without also starting playback (same as the ⋯ button).
+fn artist_links(credits: &[ArtistCredit], p: &Palette) -> El {
+    let mut r = row()
+        .key("track-artist-links")
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0);
+    let last = credits.len().saturating_sub(1);
+    for (i, c) in credits.iter().enumerate() {
+        let nav = c.name.to_string();
+        r = r.child(
+            text(c.name.to_string())
+                .font(type_::ITEM)
+                .color(p.text_secondary)
+                .truncate()
+                .role("button")
+                .label(c.name.to_string())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .hover(p.fg.alpha(fx::HOVER))
+                .on_press(move |st: &mut State| {
+                    crate::navigate_to(
+                        st,
+                        crate::Route::Artist,
+                        None,
+                        Some(nav.clone()),
+                        None,
+                        None,
+                    );
+                }),
+        );
+        let phrase = c.join_phrase.as_ref();
+        if i < last && !phrase.is_empty() {
+            r = r.child(
+                text(phrase.to_string())
+                    .font(type_::ITEM)
+                    .color(p.text_secondary),
+            );
+        }
+    }
+    r
 }
 
 /// The track row's real build (a `memo` MISS): see [`track_row`] for the memoization and the
@@ -378,14 +442,20 @@ fn track_row_inner(
     // The standard layout keeps the artist and album as their own columns (each only when
     // the caller wants it); the compact layout dropped the artist above (under the title).
     if !compact && spec.show_artist {
-        r = r.child(
-            text(artist)
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
+        // A multi-credit track gets per-artist navigable links (so "A feat. B" lets you
+        // reach either); the single-artist majority keeps the plain truncating text cell.
+        r = if t.artists.len() > 1 {
+            r.child(artist_links(&t.artists, p))
+        } else {
+            r.child(
+                text(artist)
+                    .font(type_::ITEM)
+                    .color(p.text_secondary)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+        };
     }
     if !compact && spec.show_album {
         r = r.child(
@@ -759,6 +829,68 @@ mod tests {
         assert!(
             !album.iter().any(|t| t == "Amp"),
             "Album spec hides the album column",
+        );
+    }
+
+    /// A track carrying more than one credit renders each credited name as its own
+    /// navigable button (so "Alice feat. Bob" lets you reach either artist), with the
+    /// join phrase between them; a single-artist row keeps its one plain cell.
+    #[test]
+    fn a_multi_artist_row_links_each_credit() {
+        fn multi(s: &State, _cx: &mut Cx<State>) -> El {
+            let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
+            track_row(
+                s,
+                &crate::theme::night(),
+                &s.library[0],
+                &ids,
+                0,
+                &TRACKS_SPEC,
+                2.0,
+                "track-1",
+            )
+        }
+        let mut t = probe_track();
+        t.artist = Some("Alice".into());
+        t.artists = vec![
+            ArtistCredit {
+                name: "Alice".into(),
+                join_phrase: " feat. ".into(),
+                role: 1,
+            },
+            ArtistCredit {
+                name: "Bob".into(),
+                join_phrase: "".into(),
+                role: 2,
+            },
+        ];
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = vec![t];
+        let mut rt = Runtime::new(
+            s,
+            multi,
+            (1000.0, 200.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        let labels = texts(&rt);
+        assert!(labels.iter().any(|x| x == "Alice"), "primary credit shown");
+        assert!(labels.iter().any(|x| x == "Bob"), "featured credit shown");
+        assert!(
+            labels.iter().any(|x| x == " feat. "),
+            "join phrase rendered between credits"
+        );
+        let nav_buttons = rt
+            .elements()
+            .into_iter()
+            .filter(|e| matches!(e.label.as_deref(), Some("Alice") | Some("Bob")))
+            .count();
+        assert!(
+            nav_buttons >= 2,
+            "each credited name is its own navigable button"
         );
     }
 

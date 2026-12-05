@@ -1576,6 +1576,54 @@ pub(crate) fn appearance_card(s: &State, p: &Palette) -> El {
                 )
                 .child(loudness_columns_toggle(s.show_loudness_columns, p)),
         )
+        .child(
+            row()
+                .key("artist-grouping-row")
+                .center_y()
+                .gap(space::SM)
+                .flex_wrap()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XXS)
+                        .child(
+                            text(t!("settings.artistGrouping").to_string())
+                                .font(type_::ITEM)
+                                .color(p.fg),
+                        )
+                        .child(
+                            text(t!("settings.artistGroupingDesc").to_string())
+                                .font(type_::CAPTION)
+                                .color(p.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(album_artists_only_toggle(s.album_artists_only, p)),
+        )
+}
+
+/// The album-artists-only grouping switch (a filled pill), persisted via
+/// [`set_album_artists_only`]. Filled `primary` when the Artists list is restricted to
+/// album-artists, muted when it shows every performing credit.
+pub(crate) fn album_artists_only_toggle(on: bool, p: &Palette) -> El {
+    el().key("artist-grouping-toggle")
+        .role("button")
+        .label(t!("settings.artistGrouping").to_string())
+        .focusable(true)
+        .padding(space::SM)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(if on { p.primary } else { p.muted })
+        .child(
+            text(if on {
+                t!("settings.on").to_string()
+            } else {
+                t!("settings.off").to_string()
+            })
+            .color(if on { p.bg } else { p.fg }),
+        )
+        .on_press(move |s: &mut State| set_album_artists_only(s, !s.album_artists_only))
 }
 
 /// The loudness-columns on/off switch (a filled pill), persisted via

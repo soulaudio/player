@@ -29,6 +29,11 @@ data_native="$(cygpath -w "$data" 2>/dev/null || echo "$data")"
 # `testdata_dir()` count-based tests.
 scans_data="$root/app/testdata/lib"
 scans_data_native="$(cygpath -w "$scans_data" 2>/dev/null || echo "$scans_data")"
+# A single-file cue image (Album.wav + a sidecar Album.cue naming 3 AUDIO tracks):
+# the scan SPLITS it into virtual tracks, so the default Tracks view lists the three
+# (Alpha / Bravo / Charlie). Proves the cue split shows in the UI.
+cue_split="$root/app/testdata/cue-split/Album"
+cue_split_native="$(cygpath -w "$cue_split" 2>/dev/null || echo "$cue_split")"
 
 snap() { # snap <name> <scene|-> <theme> [folder_native] [size] [extra flags...]
   local name="$1" scene="$2" theme="$3"
@@ -60,4 +65,11 @@ snap album-scans-wide   album-scans dark "$scans_data_native" 1600x1000 --frames
 snap album-scans-viewer album-scans-viewer dark "$scans_data_native" 1100x720 --frames 2
 # The same viewer stepped one page on (Right / Next): the second scan, caption "2 / N", Prev lit.
 snap album-scans-viewer-next album-scans-viewer-next dark "$scans_data_native" 1100x720 --frames 2
+# A cue image scanned into virtual tracks: the default Tracks view lists the split
+# (3 tracks Alpha / Bravo / Charlie, each the cue's own INDEX-bounded region).
+snap cue-split - dark "$cue_split_native" 1100x760 --frames 4
+# The cue album's detail page: proves the disc TITLE/PERFORMER name the album
+# ("Cue Split Demo" / "Test Artist", not "Unknown") and that the sibling front.png
+# resolves as the hero cover (the scene prewarms it so the snap sees real pixels).
+snap cue-album-detail album-detail dark "$cue_split_native" 1100x760 --frames 6
 echo "Done. Open the PNGs to inspect the rendered UI."

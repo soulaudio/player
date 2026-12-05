@@ -275,6 +275,69 @@ fn no_blocking_media_or_file_io_on_the_ui_thread_in_views() {
     );
 }
 
+/// Whether `code` paints a GPU image surface directly (`pixels_fit` / `surface`). Every cover /
+/// artwork MUST render through the ONE shared component, `views::player::image_el`, so the whole
+/// app gets the same progressive load (ThumbHash blur backing + the decoded tier dissolving in,
+/// never the bare background) and the same caching, rather than each surface re-deriving it. A
+/// genuinely non-cover surface (the decorative grain, the scans gallery's own path, the live crop
+/// preview) opts out with an audited `// arch-allow:` on the line.
+fn offending_media_render(code: &str) -> Option<&'static str> {
+    [".pixels_fit(", ".surface("]
+        .into_iter()
+        .find(|pat| code.contains(pat))
+}
+
+/// Every cover/artwork paint flows through the single shared media component (`image_el`), so the
+/// progressive load + caching are universal and enforced: a new direct `pixels_fit` in a view must
+/// either route through `image_el` or carry an audited `// arch-allow:` (the non-cover exceptions).
+#[test]
+fn all_cover_rendering_goes_through_the_shared_media_component() {
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("views");
+    let mut files = Vec::new();
+    rust_sources(&views, &mut files);
+
+    let mut offenders = Vec::new();
+    for (path, text) in &files {
+        if text
+            .lines()
+            .any(|l| l.trim_start().starts_with("#![cfg(test)]"))
+        {
+            continue;
+        }
+        let test_lines = test_region_lines(text);
+        for (n, line) in text.lines().enumerate() {
+            if test_lines.contains(&n) {
+                continue;
+            }
+            if line.contains("//") && line.contains("arch-allow:") {
+                continue;
+            }
+            let code = line.split("//").next().unwrap_or(line);
+            if let Some(pat) = offending_media_render(code) {
+                offenders.push(format!("  {}:{} -> {}", path.display(), n + 1, pat));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "cover/artwork must render through the shared `views::player::image_el` component (one \
+         progressive-load + caching path for the whole app), not a direct `pixels_fit`; route it \
+         through `image_el` or add an audited `// arch-allow:`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The media-render matcher flags a direct surface paint, not an unrelated call.
+#[test]
+fn the_media_render_walker_flags_direct_surface_paints() {
+    assert!(offending_media_render("base.pixels_fit(img.pixels(), fit)").is_some());
+    assert!(offending_media_render("el().surface(native, fit)").is_some());
+    assert!(offending_media_render("image_el(frame, size, corner, p, fit)").is_none());
+    assert!(offending_media_render("let n = tracks.len();").is_none());
+}
+
 /// The view-I/O matcher flags each blocking primitive and the synchronous art probe, without
 /// false positives on the async module entry points a view SHOULD use.
 #[test]

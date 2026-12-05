@@ -21,8 +21,35 @@ use soul_player_host::{AlbumUidRef, PlayerHandle};
 use crate::State;
 use crate::scans::ScanItem;
 
-/// Decoded-texture memory budget (bytes). 160 MB, matching the old `MediaCache::MEM_BUDGET`.
+/// Decoded-texture memory budget (bytes) for the main catalog-cover LRU (`tex`). 160 MB, matching
+/// the old `MediaCache::MEM_BUDGET`.
 pub(crate) const MEM_BUDGET: usize = 160 * 1024 * 1024;
+
+/// Memory budget (bytes) for the arbitrary-file texture LRU (`path_tex`): playlist custom covers,
+/// file-path detail heroes, the crop preview. Far smaller than `tex`'s budget because only a handful
+/// of these are ever live at once; the old code reused the full 160 MB `tex` budget here, letting
+/// `path_tex` balloon to a second 160 MB. A single oversize entry (e.g. a large crop preview) still
+/// survives alone via the LRU's keep-at-least-one guard.
+pub(crate) const PATH_TEX_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Memory budget (bytes) for the ThumbHash placeholder LRU (`placeholders`). These are tiny
+/// (~ThumbHash-sized) GPU textures, but the map was UNBOUNDED and only ever cleared by a library
+/// rebind, so browsing a huge library pinned one placeholder texture per visited cover forever. A
+/// modest cap (thousands of placeholders) keeps the low-res stand-in warm for recently seen covers
+/// while bounding growth; an evicted placeholder whose full tier is gone just re-decodes on request.
+const PLACEHOLDER_BUDGET: usize = 16 * 1024 * 1024;
+
+/// Memory budget (bytes) for the generated-cover FLOOR LRU (`gen_floor`). Each entry is a single
+/// [`GEN_FLOOR_PX`]-square texture (~4 KB). The map was UNBOUNDED and NEVER cleared (not even on
+/// rebind, since it is seed-keyed and library-independent), so over a long session it accumulated one
+/// texture per distinct art-less name. A cap bounds it; an evicted floor is sub-millisecond to
+/// re-render on demand.
+const GEN_FLOOR_BUDGET: usize = 8 * 1024 * 1024;
+
+/// Side (device px) of the synchronous generated-cover FLOOR render (see
+/// [`MediaCache::generated_floor`]). Tiny: it only ever draws upscaled-and-soft beneath the full
+/// tier, so it is sub-millisecond to render and a smooth gradient upscales cleanly.
+const GEN_FLOOR_PX: u32 = 32;
 
 /// The texture-cache slot: a request plus the resolution bucket, so a 40pt tile and a 460pt
 /// hero of the SAME source never collide on one texture. The request is core's `MediaRequest`.
@@ -48,12 +75,20 @@ pub(crate) fn target_px(tier: Tier, want: DisplaySize) -> u32 {
     }
 }
 
-/// Fold a thumb target to a canonical bucket (128/256/512).
+/// Fold a target (longest-side device px) to a canonical cache bucket. Thumb targets fold to
+/// 128/256/512; Full targets (>= 1024) get their OWN larger buckets (1024/2048/4096) rather than
+/// all collapsing onto the 512 ceiling. Without the Full buckets a hero or a full-screen viewer
+/// (Full tier, 1024..8192 px) shared bucket 512 with a grid thumbnail, so its request WARM-HIT the
+/// small cached thumb and never decoded its full tier (a permanently-soft hero on any HiDPI scale).
+/// Must stay in sync with [`BUCKETS`].
 pub(crate) fn size_bucket(target: u32) -> u32 {
     match target {
         0..=128 => 128,
         129..=256 => 256,
-        _ => 512,
+        257..=512 => 512,
+        513..=1024 => 1024,
+        1025..=2048 => 2048,
+        _ => 4096,
     }
 }
 
@@ -62,6 +97,23 @@ pub(crate) fn size_bucket(target: u32) -> u32 {
 /// viewer page of the same source keep separate textures.
 pub(crate) fn cache_bucket(want: DisplaySize) -> u32 {
     size_bucket(target_px(tier_for(want), want))
+}
+
+/// Cap a `Generated` cover request at the top Thumb bucket (512 device px). A generated cover is a
+/// smooth gradient that upscales cleanly, but is per-pixel `libm` to render, so a large art-less
+/// hero or a full-screen art-less viewer would otherwise ask for a Full tier (up to 8192px) and pay
+/// a ~half-second render for no visible gain. Clamping also folds every generated size onto one 512
+/// bucket, so one render/texture serves the grid tile, the hero and the viewer. Non-generated
+/// requests pass through unchanged (real art genuinely needs its high tier).
+fn effective_want(req: &MediaRequest, want: DisplaySize) -> DisplaySize {
+    if matches!(req, MediaRequest::Generated(_)) && want.px * want.scale > 512.0 {
+        DisplaySize {
+            px: 512.0,
+            scale: 1.0,
+        }
+    } else {
+        want
+    }
 }
 
 /// The texture-cache key for an arbitrary local-file image: (path, size bucket). Used by
@@ -98,6 +150,17 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         } else {
             None
         }
+    }
+    /// Whether `k` is resident, WITHOUT touching LRU recency (a read-only peek for the hero's
+    /// progressive-fade readiness check, which must not reorder eviction).
+    pub(crate) fn contains(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+    /// Clone `k`'s image WITHOUT touching LRU recency. The O(1) read for the per-frame placeholder
+    /// and generated-floor lookups, which must not pay the O(n) recency reorder on every visible
+    /// cover (these caches only need a size CAP, not true recency; they evict in insertion order).
+    pub(crate) fn peek(&self, k: &K) -> Option<Image> {
+        self.map.get(k).map(|(img, _)| img.clone())
     }
     pub(crate) fn insert(&mut self, k: K, img: Image, size_bytes: usize) {
         if let Some((_, old)) = self.map.remove(&k) {
@@ -142,133 +205,11 @@ pub(crate) struct MediaFrame {
     pub(crate) full: Option<Image>,
 }
 
-/// Three dominant cover colours (sRGB, 0..=255), darkest to lightest. Extracted from a cover's
-/// ThumbHash (core's `MediaFrame.placeholder` RGBA); drives the Now Playing page's ambient gradient.
-pub(crate) type CoverPalette = [[u8; 3]; 3];
-
-/// The grain tile is sized to the backdrop's DEVICE pixels so it draws ~1:1 (see [`make_grain`]):
-/// its side is the backdrop's larger device dimension, bucketed to `GRAIN_BUCKET` (so routine
-/// resizes reuse the tile), and clamped to `[GRAIN_MIN, GRAIN_MAX]`. The max bounds memory (a
-/// `GRAIN_MAX` squared RGBA tile) and keeps it above the 1024 pixel atlas so it gets its own
-/// standalone GPU page (never evicting cover thumbs); beyond it the tile mildly magnifies on huge
-/// HiDPI panes.
-const GRAIN_MIN: u32 = 512;
-const GRAIN_MAX: u32 = 2048;
-const GRAIN_BUCKET: u32 = 256;
-
-/// Spreads the (small) high-pass residual across the alpha range so the grain is visible before the
-/// backdrop's overlay opacity scales it. Clamped to [0, 1] after.
-const GRAIN_SPREAD: f32 = 1.5;
-
-/// Integer hash -> [0, 1): cheap deterministic per-pixel white noise.
-fn grain_hash(x: i32, y: i32, seed: u32) -> f32 {
-    let mut h = (x as u32)
-        .wrapping_mul(0x1657_4b0d)
-        .wrapping_add((y as u32).wrapping_mul(0x2a9d_2b57))
-        .wrapping_add(seed.wrapping_mul(0x68e3_1da4));
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2c1b_3c6d);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297a_2d39);
-    h ^= h >> 15;
-    (h & 0x00ff_ffff) as f32 / 16_777_216.0
-}
-
-/// Build the film-grain tile at `dim` squared texels, sized by the caller to the backdrop's DEVICE pixels
-/// so it draws ~1:1 (stretching is what made earlier grain soft and oversized on HiDPI). The look
-/// is BLUE NOISE, the modern grainy-gradient fix for "clumpy": start from white noise, then HIGH-PASS
-/// it (subtract each pixel's 8-neighbour mean). Removing the local mean strips the low frequencies
-/// that make white noise clump into random dense/sparse patches, leaving an even, fine stipple whose
-/// amplitude is bell-shaped (most pixels near zero, a few strong) -> subtle, not chunky. `dark` picks
-/// a THEME-ADAPTIVE single polarity: light specks over a dark backdrop, dark specks over a light one
-/// (cleaner than black specks muddying a dark wash); `|residual|` -> alpha, so plain src-over alpha
-/// (rune has no blend modes) textures without greying. The overlay opacity sets the final strength.
-fn make_grain(dim: u32, dark: bool) -> rune::Pixels {
-    let d = dim as usize;
-    let n = d * d;
-    // White-noise field in [0, 1], then high-pass it below.
-    let mut w = vec![0f32; n];
-    for (i, v) in w.iter_mut().enumerate() {
-        *v = grain_hash((i % d) as i32, (i / d) as i32, 0x9e37_79b9);
-    }
-    let di = d as i32;
-    // Toroidal fetch, so the tile has no edge seam.
-    let at = |x: i32, y: i32| w[(y.rem_euclid(di) as usize) * d + x.rem_euclid(di) as usize];
-    let rgb = if dark { 255u8 } else { 0u8 };
-    let mut rgba = vec![0u8; n * 4];
-    let (chunks, _) = rgba.as_chunks_mut::<4>();
-    for (i, px) in chunks.iter_mut().enumerate() {
-        let (x, y) = ((i % d) as i32, (i / d) as i32);
-        // High-pass = centre minus the mean of its 8 neighbours (a 3x3 Laplacian-of-mean).
-        let neigh = at(x - 1, y - 1)
-            + at(x, y - 1)
-            + at(x + 1, y - 1)
-            + at(x - 1, y)
-            + at(x + 1, y)
-            + at(x - 1, y + 1)
-            + at(x, y + 1)
-            + at(x + 1, y + 1);
-        let hp = w[i] - neigh / 8.0;
-        let a = ((hp * GRAIN_SPREAD).abs().min(1.0) * 255.0) as u8;
-        *px = [rgb, rgb, rgb, a];
-    }
-    let pixels = rune::Pixels::new();
-    pixels.set(dim, dim, rgba);
-    pixels
-}
-
-/// Extract three dominant colours from a small sRGB RGBA buffer (a decoded ThumbHash) by k-means.
-/// Deterministic (luminance-spread init, fixed iterations), returned darkest-first.
-fn palette_from_rgba(rgba: &[u8]) -> CoverPalette {
-    let (pixels, _) = rgba.as_chunks::<4>();
-    let px: Vec<[f32; 3]> = pixels
-        .iter()
-        .filter(|c| c[3] > 24)
-        .map(|c| [f32::from(c[0]), f32::from(c[1]), f32::from(c[2])])
-        .collect();
-    let lum = |p: &[f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
-    if px.is_empty() {
-        return [[32, 32, 40], [56, 56, 68], [92, 92, 108]];
-    }
-    let mut order: Vec<usize> = (0..px.len()).collect();
-    order.sort_by(|&a, &b| lum(&px[a]).total_cmp(&lum(&px[b])));
-    let mut cen = [
-        px[order[order.len() / 6]],
-        px[order[order.len() / 2]],
-        px[order[order.len() * 5 / 6]],
-    ];
-    for _ in 0..8 {
-        let mut sum = [[0.0f32; 3]; 3];
-        let mut cnt = [0u32; 3];
-        for p in &px {
-            let best = cen
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    let da: f32 = a.iter().zip(p).map(|(x, y)| (x - y).powi(2)).sum();
-                    let db: f32 = b.iter().zip(p).map(|(x, y)| (x - y).powi(2)).sum();
-                    da.total_cmp(&db)
-                })
-                .map_or(0, |(k, _)| k);
-            for (s, &v) in sum[best].iter_mut().zip(p) {
-                *s += v;
-            }
-            cnt[best] += 1;
-        }
-        for (k, c) in cen.iter_mut().enumerate() {
-            if cnt[k] > 0 {
-                for (cc, &s) in c.iter_mut().zip(&sum[k]) {
-                    *cc = s / cnt[k] as f32;
-                }
-            }
-        }
-    }
-    cen.sort_by(|a, b| lum(a).total_cmp(&lum(b)));
-    cen.map(|c| c.map(|v| v.clamp(0.0, 255.0) as u8))
-}
-
-/// The three buckets a request can occupy (mirrors core's own `BUCKETS`), for `forget`/`pump`.
-const BUCKETS: [u32; 3] = [128, 256, 512];
+/// The buckets a request can occupy, for `forget`/`pump`/`lower_tier`/`has_any_tier`. The 128/256/
+/// 512 Thumb tiers mirror core's own `BUCKETS`; 1024/2048/4096 are the Full-tier buckets (hero,
+/// cover viewer, scan viewer) kept distinct from the 512 Thumb ceiling. Must stay in sync with
+/// [`size_bucket`].
+const BUCKETS: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
 
 /// Accepted custom-cover extensions (lowercased), matching core's `custom::COVER_EXTS`.
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
@@ -331,25 +272,29 @@ pub(crate) struct MediaCache {
     /// stale cover for whatever request now owns the reassigned id.
     tex: RefCell<ByteLru<MapKey>>,
     /// ThumbHash placeholder textures, kept separately so they survive a full-thumb eviction.
-    /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`.
-    placeholders: RefCell<HashMap<MapKey, Image>>,
-    /// Three dominant colours (sRGB) extracted from each cover's ThumbHash placeholder, keyed by
-    /// `MediaRequest` (size-independent, so a tile and a hero of one source share the entry). Drives
-    /// the Now Playing page's ambient gradient; filled lazily in `absorb` when a placeholder is
-    /// first built, so it rides the decode the cover already does. Palettes are 9 bytes each and are
-    /// cleared by `rebind_library` (same renumbered-id reason as `tex`), so growth is bounded to the
-    /// current library; a plain `HashMap` suffices (no byte budget needed).
-    palettes: RefCell<HashMap<MediaRequest, CoverPalette>>,
-    /// Film-grain tile for the Now Playing backdrop, built on demand sized to the backdrop's
-    /// DEVICE pixels (so it draws ~1:1 and stays crisp, see [`make_grain`]) and cached by that
-    /// side length + theme polarity: `(dim, dark, tile)`. Regenerated only when the bucketed
-    /// device size or polarity changes, reused as a cheap `Pixels` clone otherwise; `None` until
-    /// the backdrop first paints, so tests that never open Now Playing pay nothing. Library-
-    /// independent (pure noise), so `rebind_library` deliberately does NOT clear it.
-    grain: RefCell<Option<(u32, bool, rune::Pixels)>>,
+    /// Cleared by `rebind_library` for the same renumbered-id reason as `tex`. A byte-budgeted LRU
+    /// ([`PLACEHOLDER_BUDGET`]) so browsing a huge library can't pin one placeholder per visited
+    /// cover forever; reads ([`placeholder_of`](Self::placeholder_of)) use `peek` (no recency
+    /// reorder), so entries evict in insertion order.
+    placeholders: RefCell<ByteLru<MapKey>>,
+    /// Memoized tiny synchronous renders of generated-cover gradients, keyed by SEED: the instant,
+    /// never-background blur-up FLOOR under a generated cover's full decode. Core's generated render
+    /// is the verbatim, byte-identical port of the one this calls (`generated_cover::render_rgba`),
+    /// so the floor is the SAME gradient at a low resolution -- the sharp tier swaps in as a pure
+    /// sharpen, never a content change. Keyed by seed (not a track id), so it is library-independent
+    /// and, like `grain`, deliberately NOT cleared by `rebind_library`. A byte-budgeted LRU
+    /// ([`GEN_FLOOR_BUDGET`]) so a long session can't accumulate one texture per distinct art-less
+    /// name without bound; an evicted floor is sub-millisecond to re-render. Reads use `peek` (no
+    /// recency reorder), so entries evict in insertion order.
+    gen_floor: RefCell<ByteLru<u64>>,
     /// The UI handle used by `on_ready` to schedule a `pump` + redraw. Stored so `on_ready`
     /// can be registered once the handle and the store both exist.
     app_handle: Option<AppHandle<State>>,
+    /// Set once `register_on_ready` has wired the store's `on_ready` callback. While false the
+    /// per-frame `view()` pump ([`pump_fallback`](Self::pump_fallback)) drains the mailbox; once
+    /// true `on_ready` is the sole drainer and the per-frame pump steps aside (so it can't pre-drain
+    /// a landing on an instant frame and eat the blur-up enter fade during a scan).
+    on_ready_wired: Cell<bool>,
     /// Bumped each time a real cover tier lands (queue-rail memo invalidation).
     generation: Cell<u64>,
     /// CONFIRMED real-art presence per track/cover id (playlist classification). `None` until
@@ -393,14 +338,14 @@ impl MediaCache {
             cache: None,
             store: None,
             tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
-            placeholders: RefCell::new(HashMap::new()),
-            palettes: RefCell::new(HashMap::new()),
-            grain: RefCell::new(None),
+            placeholders: RefCell::new(ByteLru::new(PLACEHOLDER_BUDGET)),
+            gen_floor: RefCell::new(ByteLru::new(GEN_FLOOR_BUDGET)),
             app_handle: None,
+            on_ready_wired: Cell::new(false),
             generation: Cell::new(0),
             art_present: RefCell::new(HashMap::new()),
             present_custom: RefCell::new(HashMap::new()),
-            path_tex: RefCell::new(ByteLru::new(MEM_BUDGET)),
+            path_tex: RefCell::new(ByteLru::new(PATH_TEX_BUDGET)),
             #[cfg(test)]
             warmed: RefCell::new(HashSet::new()),
         }
@@ -431,7 +376,6 @@ impl MediaCache {
     pub(crate) fn rebind_library(&mut self, host: &PlayerHandle) {
         self.tex.borrow_mut().clear();
         self.placeholders.borrow_mut().clear();
-        self.palettes.borrow_mut().clear();
         self.art_present.borrow_mut().clear();
         #[cfg(test)]
         self.warmed.borrow_mut().clear();
@@ -444,7 +388,12 @@ impl MediaCache {
         // rebuild, which re-reads the fresh library data and re-requests covers from the new
         // store. Cheap: a rebind is rare, and a cover landing already bumps this same counter.
         self.generation.set(self.generation.get().wrapping_add(1));
-        let Some(lib) = host.core_library() else {
+        // The LOCAL-only library, NOT the local+remote aggregate: with the aggregate, a remote
+        // album resolves `album_id_for = Some` and core's cover `retrieve` takes the local
+        // (sentinel-path) branch for it instead of fetching from the server, so remote covers come
+        // up blank. Over a local-only library a remote album resolves to `None` -> the server fetch
+        // (via `HostRemote` below), while local covers still resolve locally. See soul-player-ng#533.
+        let Some(lib) = host.core_library_local() else {
             self.store = None;
             return;
         };
@@ -464,8 +413,31 @@ impl MediaCache {
     fn register_on_ready(&mut self) {
         if let (Some(store), Some(ah)) = (self.store.as_mut(), self.app_handle.clone()) {
             store.on_ready(Box::new(move || {
-                ah.update(|s: &mut State, _tx: &mut rune::Tx| s.media.pump());
+                // `update_if`, NOT `update`: core fires `on_ready` once PER completion, from up to
+                // `workers` pool threads, but the FIRST pump in a burst drains the whole mailbox, so
+                // every later `on_ready` in that burst lands nothing. `update` always forces a
+                // commit + redraw, so a streaming scan became a storm of empty animated frames.
+                // Returning `pump`'s landed-count as the `update_if` flag makes an empty pump a true
+                // no-op (no re-run, no redraw), and only stamps the commit animated when a tier
+                // actually landed.
+                ah.update_if(|s: &mut State, tx: &mut rune::Tx| {
+                    let landed = s.media.pump();
+                    // A decode landing is a WAKE (not input-caused), so rune would mount the
+                    // freshly decoded cover instantly. Mark this commit animated so the shared
+                    // renderer's blur-up enter fade plays as each tier lands -- the smooth
+                    // low-to-high dissolve, universally: grids, rows, the album-detail hero, the
+                    // cover viewer. The Now Playing hero opts out (its sharp is `Transition::none`
+                    // and it runs its own poll crossfade), so this never double-animates it.
+                    if landed > 0 {
+                        tx.animated();
+                    }
+                    landed > 0
+                });
             }));
+            // `on_ready` is now the authoritative drainer (it fires on every completion), so the
+            // per-frame `view()` pump can step down to a pre-wiring-only fallback: see
+            // [`pump_fallback`](Self::pump_fallback).
+            self.on_ready_wired.set(true);
         }
     }
 
@@ -518,21 +490,94 @@ impl MediaCache {
     /// hit returns immediately (no `store.get`, no clone). Cold/pending: ask the store, upload
     /// any landed `full`, cache it, and return.
     pub(crate) fn image(&self, req: MediaRequest, want: DisplaySize) -> MediaFrame {
+        let want = effective_want(&req, want);
         let key: MapKey = (req.clone(), cache_bucket(want));
-        if let Some(img) = self.tex.borrow_mut().get(&key) {
+        // Bind the warm hit in its OWN statement so the `tex` borrow is dropped at the `;` before
+        // any helper runs (`placeholder_of`, `lower_tier`), mirroring `image_pair`. Resolving it
+        // inside an `if let self.tex.borrow_mut()...` would hold the borrow through the body; this
+        // body only happens to touch a DIFFERENT cell today, so an inline form would be one careless
+        // edit from the double-borrow panic `image_pair` was fixed for.
+        let warm = self.tex.borrow_mut().get(&key);
+        if let Some(img) = warm {
             return MediaFrame {
                 full: Some(img),
                 placeholder: self.placeholder_of(&key),
             };
         }
+        // Progressive blur-up: while the requested (larger) tier is still decoding, stand in with
+        // the best SMALLER cached tier of the SAME request. A big hero's 512-bucket is a miss on
+        // first show, but the sidebar / queue already loaded this track's 128-bucket thumb, so the
+        // view draws that upscaled (a soft preview) INSTANTLY instead of popping from the music-note
+        // placeholder, then swaps to the sharp tier the frame it lands. Makes covers (embedded AND
+        // generated gradients) appear snappy on a track change even before the full render finishes.
+        let lower = self.lower_tier(&req, key.1);
         let Some(store) = self.store.as_ref() else {
             return MediaFrame {
-                full: None,
+                full: lower,
                 placeholder: self.placeholder_of(&key),
             };
         };
         let frame = store.get(req, want);
-        self.absorb(&key, frame)
+        let resolved = self.absorb(&key, frame);
+        MediaFrame {
+            full: resolved.full.or(lower),
+            placeholder: resolved.placeholder,
+        }
+    }
+
+    /// A progressive pair for a blur-up renderer: `(sharp, soft)`. `sharp` is the REQUESTED (high)
+    /// tier, `None` until it decodes. `soft` is the best SMALLER cached tier (a sidebar/queue thumb,
+    /// naturally blurry upscaled), else the ThumbHash placeholder: the low-resolution stand-in shown
+    /// instantly and kept UNDER `sharp` as it fades in. Unlike [`image`] (which collapses both into
+    /// one `full`), this keeps them apart so the hero can fade the sharp tier in over the soft one.
+    /// Warm path and scheduling identical to [`image`].
+    pub(crate) fn image_pair(
+        &self,
+        req: MediaRequest,
+        want: DisplaySize,
+    ) -> (Option<Image>, Option<Image>) {
+        let want = effective_want(&req, want);
+        let key: MapKey = (req.clone(), cache_bucket(want));
+        // Bind the warm hit in its OWN statement so the `tex` borrow is released at the `;` BEFORE
+        // `lower_tier` (which re-borrows `tex`); an `if let self.tex.borrow_mut()...` would hold the
+        // borrow through the body and double-borrow-panic. `image` is safe only because it calls
+        // `lower_tier` AFTER the `if let`, not inside it.
+        let warm = self.tex.borrow_mut().get(&key);
+        if let Some(img) = warm {
+            let soft = self
+                .lower_tier(&req, key.1)
+                .or_else(|| self.placeholder_of(&key));
+            return (Some(img), soft);
+        }
+        let soft = self
+            .lower_tier(&req, key.1)
+            .or_else(|| self.placeholder_of(&key));
+        let Some(store) = self.store.as_ref() else {
+            return (None, soft);
+        };
+        let frame = store.get(req, want);
+        let resolved = self.absorb(&key, frame);
+        (resolved.full, soft.or(resolved.placeholder))
+    }
+
+    /// Whether ANY tier of `req` is a resident texture (no scheduling, no LRU touch): the hero's
+    /// track-crossfade readiness, so the outgoing cover only fades out once the incoming one has
+    /// something to show (never a fade through the dark backdrop).
+    pub(crate) fn has_any_tier(&self, req: &MediaRequest) -> bool {
+        let tex = self.tex.borrow();
+        BUCKETS.iter().any(|&b| tex.contains(&(req.clone(), b)))
+    }
+
+    /// The best cached texture for `req` at a bucket SMALLER than `bucket`, largest-first (closest
+    /// to the requested resolution). The blur-up stand-in while the requested tier decodes; `None`
+    /// when nothing smaller is cached yet (e.g. the smallest bucket, or a never-seen request).
+    fn lower_tier(&self, req: &MediaRequest, bucket: u32) -> Option<Image> {
+        let mut tex = self.tex.borrow_mut();
+        BUCKETS
+            .iter()
+            .rev()
+            .filter(|&&b| b < bucket)
+            .find_map(|&b| tex.get(&(req.clone(), b)))
     }
 
     /// Upload a core frame's raw RGBA into the texture caches and return the app frame.
@@ -543,19 +588,14 @@ impl MediaCache {
                 placeholder: None,
             };
         };
-        if let Some(ph) = frame.placeholder {
-            // Extract the cover's dominant palette from the ThumbHash RGBA BEFORE `cache.rgba`
-            // moves it, keyed by the request alone (size-independent) and computed once per
-            // request. Mirrors main's `palettes.insert(ck.0, palette_from_rgba(..))` that ran
-            // right before the placeholder upload.
-            self.palettes
+        if let Some(ph) = frame.placeholder
+            && !self.placeholders.borrow().contains(key)
+        {
+            let bytes = (ph.w as usize * ph.h as usize * 4).max(4);
+            let img = cache.rgba(ph.w, ph.h, ph.rgba);
+            self.placeholders
                 .borrow_mut()
-                .entry(key.0.clone())
-                .or_insert_with(|| palette_from_rgba(&ph.rgba));
-            if !self.placeholders.borrow().contains_key(key) {
-                let img = cache.rgba(ph.w, ph.h, ph.rgba);
-                self.placeholders.borrow_mut().insert(key.clone(), img);
-            }
+                .insert(key.clone(), img, bytes);
         }
         let full = frame.full.map(|img| {
             let bytes = (img.w as usize * img.h as usize * 4).max(4);
@@ -572,44 +612,56 @@ impl MediaCache {
     }
 
     fn placeholder_of(&self, key: &MapKey) -> Option<Image> {
-        self.placeholders.borrow().get(key).cloned()
+        self.placeholders.borrow().peek(key)
     }
 
-    /// The three dominant colours for `req`'s cover, once its ThumbHash has decoded (which the
-    /// normal cover request triggers via `absorb`). `None` until then; the Now Playing backdrop
-    /// falls back to a flat node.
-    pub(crate) fn cover_palette(&self, req: &MediaRequest) -> Option<CoverPalette> {
-        self.palettes.borrow().get(req).copied()
-    }
-
-    /// The film-grain tile sized for a backdrop of `device_px` (its larger device-pixel side), so
-    /// it draws ~1:1 and stays crisp. `dark` picks the speck polarity for the theme. Bucketed +
-    /// clamped, cached, and rebuilt only when the bucket or polarity changes. Returns a cheap
-    /// `Pixels` clone (shared `Arc` inside).
-    pub(crate) fn grain(&self, device_px: u32, dark: bool) -> rune::Pixels {
-        let dim = (device_px / GRAIN_BUCKET * GRAIN_BUCKET).clamp(GRAIN_MIN, GRAIN_MAX);
-        if let Some((d, dk, px)) = self.grain.borrow().as_ref()
-            && *d == dim
-            && *dk == dark
-        {
-            return px.clone();
+    /// A tiny ([`GEN_FLOOR_PX`]-square) synchronous render of the generated gradient for `seed`,
+    /// memoized by seed. The instant, never-background blur-up FLOOR a generated cover draws under
+    /// its full decode, so switching to an art-less track shows its gradient the FRAME it appears
+    /// instead of flashing the backdrop while the off-thread render runs. Byte-identical algo to the
+    /// store's own generated decode (core's `generated.rs` is the verbatim port of this crate's
+    /// `generated_cover`), so the full tier swaps in as a pure sharpen, never a content change.
+    /// `None` only before the GPU cache is wired (tests); otherwise cheap, rendered once per seed.
+    pub(crate) fn generated_floor(&self, seed: u64) -> Option<Image> {
+        if let Some(img) = self.gen_floor.borrow().peek(&seed) {
+            return Some(img);
         }
-        let px = make_grain(dim, dark);
-        *self.grain.borrow_mut() = Some((dim, dark, px.clone()));
-        px
+        let cache = self.cache.as_ref()?;
+        let rgba = soul_player_host::generated_cover::render_rgba(seed, GEN_FLOOR_PX);
+        let img = cache.rgba(GEN_FLOOR_PX, GEN_FLOOR_PX, rgba);
+        let bytes = (GEN_FLOOR_PX as usize * GEN_FLOOR_PX as usize * 4).max(4);
+        self.gen_floor.borrow_mut().insert(seed, img.clone(), bytes);
+        Some(img)
     }
 
     /// Drain every decode that finished on the pool. For each landed real frame, upload it into
     /// the texture cache (so the next `image` warm-hits it), bump `generation`, and record
     /// real-art presence for `TrackCover`/`ArtistAvatar` requests. Called from the `on_ready`
     /// callback's `AppHandle::update`.
-    pub(crate) fn pump(&self) {
+    /// Drain core's completion mailbox, apply [`land`](Self::land) to each, and return how many
+    /// completions landed (so `on_ready`'s `update_if` can skip the redraw when nothing did).
+    pub(crate) fn pump(&self) -> usize {
         let Some(store) = self.store.as_ref() else {
-            return;
+            return 0;
         };
         let landed = store.pump();
         for (req, frame) in &landed {
             self.land(req, frame);
+        }
+        landed.len()
+    }
+
+    /// The per-frame `view()` drain, a FALLBACK to `on_ready`. Once `register_on_ready` has wired
+    /// the store's `on_ready` callback, THAT is the authoritative drainer (it fires on every
+    /// completion and commits animated), so pumping again here every frame only races ahead of it:
+    /// on the instant frames a library scan pins at 60fps, the per-frame pump would land the decode
+    /// and mount the cover on an instant commit BEFORE the animated `on_ready` update runs, so the
+    /// blur-up enter fade never played (exactly during a streaming scan, the case it exists for).
+    /// So this pumps only BEFORE `on_ready` is wired (a request issued before the first
+    /// `rebind_library`/`set_app_handle`); afterwards it is a no-op and `on_ready` owns draining.
+    pub(crate) fn pump_fallback(&self) {
+        if !self.on_ready_wired.get() {
+            self.pump();
         }
     }
 
@@ -892,7 +944,11 @@ impl MediaCache {
     /// render of each bucket pays the decode.
     pub(crate) fn image_from_path(&self, path: &Path, want: DisplaySize) -> MediaFrame {
         let key = path_key(path, want);
-        if let Some(img) = self.path_tex.borrow_mut().get(&key) {
+        // Bind the warm hit in its own statement so the `path_tex` borrow drops before the body
+        // (mirrors `image`/`image_pair`): an inline `if let self.path_tex.borrow_mut()...` would
+        // hold the borrow through the block, one careless edit from the double-borrow panic.
+        let warm = self.path_tex.borrow_mut().get(&key);
+        if let Some(img) = warm {
             return MediaFrame {
                 full: Some(img),
                 placeholder: None,
@@ -983,13 +1039,23 @@ impl MediaCache {
         // live GPU or window, yet still stands in for a real uploaded texture at this key.
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let marker = cache.rgba(1, 1, vec![1, 2, 3, 255]);
-        self.placeholders.borrow_mut().insert(key, marker);
-        let _ = size;
+        self.placeholders
+            .borrow_mut()
+            .insert(key, marker, size.max(4));
     }
 
     #[cfg(test)]
     pub(crate) fn has_texture_for_test(&self, key: &MapKey) -> bool {
-        self.placeholders.borrow().contains_key(key)
+        self.placeholders.borrow().contains(key)
+    }
+
+    /// Seed a real marker texture into the `tex` LRU at `key` (a 1x1 RGBA via rune's inline fast
+    /// path, so no live GPU), for the progressive blur-up test to stand in for a decoded tier.
+    #[cfg(test)]
+    pub(crate) fn seed_tex_for_test(&mut self, key: MapKey) {
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let marker = cache.rgba(1, 1, vec![1, 2, 3, 255]);
+        self.tex.borrow_mut().insert(key, marker, 4);
     }
 }
 
@@ -1147,6 +1213,35 @@ mod core_tests {
     use soul_player_host::media::MediaRequest;
 
     #[test]
+    fn a_full_tier_miss_blurs_up_from_a_cached_smaller_tier() {
+        // A hero-sized request (bucket 512) whose sharp tier has not decoded yet stands in with the
+        // SAME track's already-cached smaller thumb (bucket 128, loaded by the sidebar/queue), so
+        // the view draws a soft upscaled preview instead of the bare placeholder. Store-less
+        // wrapper: `image` returns that lower tier as `full`.
+        let mut m = MediaCache::new();
+        let req = MediaRequest::TrackCover(7);
+        m.seed_tex_for_test((req.clone(), 128)); // the small thumb the queue row already loaded
+        let hero = DisplaySize {
+            px: 560.0,
+            scale: 2.0,
+        }; // 1120 device px -> Full tier -> bucket 2048
+        assert_eq!(
+            cache_bucket(hero),
+            2048,
+            "a Full-tier hero is its own bucket"
+        );
+        assert!(
+            m.image(req, hero).full.is_some(),
+            "a Full-tier miss blurs up from the cached 128-bucket thumb",
+        );
+        // With nothing smaller cached, there is no stand-in (the bare-placeholder path is unchanged).
+        assert!(
+            m.image(MediaRequest::TrackCover(8), hero).full.is_none(),
+            "no lower tier cached -> no blur-up stand-in",
+        );
+    }
+
+    #[test]
     fn forget_drops_texture_and_placeholder_entries_for_all_buckets() {
         // A store-less wrapper (no GPU) still owns the texture LRU; forget must clear every
         // bucket slot of a request without needing the MediaStore or a GPU.
@@ -1221,10 +1316,26 @@ mod tests {
             }),
             soul_player_host::media::Tier::Full
         );
-        // Buckets fold a continuous thumb target to 128/256/512.
+        // Thumb targets fold to 128/256/512; Full targets get their OWN larger buckets (so a hero
+        // or viewer never collapses onto the 512 Thumb ceiling and warm-hits a grid thumbnail).
         assert_eq!(size_bucket(64), 128);
         assert_eq!(size_bucket(129), 256);
         assert_eq!(size_bucket(512), 512);
+        assert_eq!(size_bucket(1024), 1024);
+        assert_eq!(size_bucket(1120), 2048);
+        assert_eq!(size_bucket(4096), 4096);
+        // The crux of the fix: a 512px grid thumb and a Full-tier hero land in DIFFERENT buckets,
+        // so the hero decodes its own full tier instead of serving the cached 512 thumbnail.
+        assert_ne!(
+            cache_bucket(DisplaySize {
+                px: 256.0,
+                scale: 2.0
+            }), // 512 device px -> Thumb -> 512
+            cache_bucket(DisplaySize {
+                px: 460.0,
+                scale: 2.0
+            }) // 920 device px -> Full -> 1024
+        );
         // A small thumb and a big hero of the same source fold to different buckets.
         assert_ne!(
             cache_bucket(DisplaySize {
@@ -1235,6 +1346,87 @@ mod tests {
                 px: 460.0,
                 scale: 2.0
             })
+        );
+    }
+
+    #[test]
+    fn generated_requests_clamp_to_one_thumb_bucket_but_real_art_does_not() {
+        let huge = DisplaySize {
+            px: 2048.0,
+            scale: 2.0,
+        };
+        // A generated cover never renders above 512 device px (a cheap gradient that upscales),
+        // so a huge art-less hero/viewer never triggers a ~half-second Full render.
+        let g = effective_want(&MediaRequest::Generated(7), huge);
+        assert!(
+            g.px * g.scale <= 512.0,
+            "generated clamped to <= 512 device px"
+        );
+        // ... and every LARGE generated size folds onto the one 512 bucket, so a single render
+        // serves a big hero AND a full-screen viewer (small tiles keep their own smaller bucket).
+        let hero = DisplaySize {
+            px: 460.0,
+            scale: 2.0,
+        }; // 920 device px
+        assert_eq!(
+            cache_bucket(effective_want(&MediaRequest::Generated(7), huge)),
+            cache_bucket(effective_want(&MediaRequest::Generated(7), hero)),
+        );
+        // Real art is NOT clamped: it genuinely needs its high tier.
+        let real = effective_want(&MediaRequest::TrackCover(1), huge);
+        assert_eq!(real.px * real.scale, huge.px * huge.scale);
+    }
+
+    #[test]
+    fn one_album_cover_decode_serves_the_hero_and_the_detail_page() {
+        // The exact bug-b scenario: a cover decoded for one surface must be reused when the SAME
+        // album opens on another, not re-decoded from a low tier. cover_request routes every surface
+        // to the one AlbumCover key; two surfaces at the same Full bucket are a DIRECT warm hit, and
+        // a larger surface reuses the smaller cached tier as its instant blur-up stand-in.
+        let mut m = MediaCache::new();
+        let req = MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 42,
+        };
+        // Two heroes of different point sizes that still fold to the same Full bucket (1024).
+        let hero = DisplaySize {
+            px: 400.0,
+            scale: 2.0,
+        }; // 800 dev -> Full -> 1024
+        let detail = DisplaySize {
+            px: 460.0,
+            scale: 2.0,
+        }; // 920 dev -> Full -> 1024
+        assert_eq!(cache_bucket(hero), 1024);
+        assert_eq!(
+            cache_bucket(hero),
+            cache_bucket(detail),
+            "two large heroes share one Full bucket"
+        );
+        // Stand in for the hero's landed decode at that key.
+        m.seed_tex_for_test((req.clone(), cache_bucket(hero)));
+        // The detail hero asks for the SAME AlbumCover at the same bucket: a direct warm hit, full
+        // tier present, no store touched (the warm path returns before `store.get`).
+        assert!(
+            m.image(req.clone(), detail).full.is_some(),
+            "the detail hero reuses the hero's cached album cover"
+        );
+        // A LARGER surface (the full-screen viewer, bucket 2048) misses its own bucket but reuses
+        // the cached 1024 tier as the soft blur-up stand-in, so it shows the cover instantly (then
+        // sharpens) instead of popping from the bare placeholder.
+        let viewer = DisplaySize {
+            px: 560.0,
+            scale: 2.0,
+        }; // 1120 dev -> Full -> 2048
+        assert_eq!(cache_bucket(viewer), 2048);
+        let (sharp, soft) = m.image_pair(req, viewer);
+        assert!(
+            sharp.is_none(),
+            "the 2048 tier is not decoded yet (no store)"
+        );
+        assert!(
+            soft.is_some(),
+            "but the cached 1024 tier stands in as the blur-up"
         );
     }
 
@@ -1288,55 +1480,6 @@ mod tests {
         // The reset is real, not cosmetic: a fresh insert right at budget must NOT evict.
         lru.insert(3, mk_img(), 100);
         assert!(lru.get(&3).is_some());
-    }
-
-    /// `palette_from_rgba` is a pure k-means over a ThumbHash RGBA buffer (the old test fed it a
-    /// JXL fixture decoded through the now-deleted app-side `media::decode`; the pure fn is tested
-    /// directly instead). A hand-built buffer with a dark, a mid and a light cluster must yield
-    /// three colours sorted darkest-first, each near its own cluster. Transparent pixels (alpha
-    /// <= 24) are ignored.
-    #[test]
-    fn palette_extracts_three_colours_darkest_first() {
-        // 9 opaque pixels: 3 near-black, 3 mid-grey, 3 near-white.
-        let mut rgba = Vec::new();
-        for _ in 0..3 {
-            rgba.extend_from_slice(&[10, 10, 12, 255]);
-        }
-        for _ in 0..3 {
-            rgba.extend_from_slice(&[120, 122, 118, 255]);
-        }
-        for _ in 0..3 {
-            rgba.extend_from_slice(&[232, 230, 235, 255]);
-        }
-        let pal = palette_from_rgba(&rgba);
-        let lum = |c: [u8; 3]| {
-            0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2])
-        };
-        assert!(
-            lum(pal[0]) <= lum(pal[1]) && lum(pal[1]) <= lum(pal[2]),
-            "palette is returned darkest-first, got {pal:?}"
-        );
-        assert!(
-            pal[0][0] < 60,
-            "the darkest cluster stays dark, got {:?}",
-            pal[0]
-        );
-        assert!(
-            pal[2][0] > 180,
-            "the lightest cluster stays light, got {:?}",
-            pal[2]
-        );
-    }
-
-    /// An empty or fully-transparent buffer has no sampleable pixel, so the palette falls back to
-    /// the fixed neutral triple (never a panic or an out-of-range index into an empty cluster).
-    #[test]
-    fn palette_falls_back_on_no_opaque_pixels() {
-        let fallback: CoverPalette = [[32, 32, 40], [56, 56, 68], [92, 92, 108]];
-        assert_eq!(palette_from_rgba(&[]), fallback);
-        // All-transparent pixels are filtered out too, yielding the same fallback.
-        let transparent = [200u8, 200, 200, 0, 10, 10, 10, 0];
-        assert_eq!(palette_from_rgba(&transparent), fallback);
     }
 
     // A cheap, non-GPU `rune::Image`: `ImageCache::new` + `.rgba` build decoded mip pixel

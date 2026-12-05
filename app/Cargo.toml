@@ -87,6 +87,29 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.rune]
 opt-level = 3
+# The `image` override above does NOT reach the crates it delegates the actual decode to:
+# `image` 0.25 decodes JPEG via `zune-jpeg` and PNG via `png`, the scaled cover path decodes via
+# `jpeg-decoder`, and `soul-audio-media` runs the decode orchestration + per-pixel RGB->RGBA and
+# downscale loops. Unoptimized, a single large cover decode takes SECONDS (the hero sits on its
+# blurry tier for 2-3s before the sharp lands); opt these so a cover resolves to its sharp tier in
+# milliseconds. Release is unaffected (already fully optimized).
+[profile.dev.package.soul-audio-media]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.jpeg-decoder]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+# The generated-cover render is per-pixel `libm` transcendentals (expf/powf/sinf/cosf): the
+# synchronous 32px floor (soul-player-host) runs ON the UI thread, and the off-thread full render
+# (soul-audio-media, opt-3 above) still calls into `libm`. Neither host nor libm was in this
+# allowlist, so unoptimized they cost a multi-ms UI-thread hitch per new seed and slow the
+# off-thread render. Opt them so a generated cover resolves in ms. Release is unaffected.
+[profile.dev.package.soul-player-host]
+opt-level = 3
+[profile.dev.package.libm]
+opt-level = 3
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", features = ["native-file-dialog"] }

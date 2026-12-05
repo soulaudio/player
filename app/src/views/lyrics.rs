@@ -26,8 +26,6 @@ use crate::views::icons;
 
 /// Scroll-viewport key for the full-page lyrics (`Route::Lyrics`).
 pub(crate) const PAGE_SCROLL_KEY: &str = "lyrics-page-scroll";
-/// Scroll-viewport key for the Now Playing bottom lyrics section.
-pub(crate) const NP_SCROLL_KEY: &str = "np-lyrics-scroll";
 
 /// Width of the top/bottom scroll fade easing lines in and out at the edges.
 const FADE: f32 = 64.0;
@@ -99,7 +97,7 @@ fn line_seek_secs(time_ms: Option<u32>, offset_ms: i32) -> Option<f64> {
 /// so the two destinations read as one place.
 pub fn page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
     let body = if let Some(lyrics) = s.lyrics.current() {
-        lyrics_scroll(s, lyrics, p, PAGE_SCROLL_KEY, cx)
+        lyrics_scroll(s, lyrics, p, PAGE_SCROLL_KEY, cx, true)
     } else if s.lyrics.is_loading() {
         status(p, &t!("lyrics.loading"))
     } else if s.now_playing_id.is_some() {
@@ -333,12 +331,31 @@ fn fmt_offset(ms: i32) -> String {
     }
 }
 
-/// The Now Playing bottom lyrics section: the SAME scrolling component as the full
-/// page, so the two stay in sync for free. `None` when the current track has no lyrics
-/// loaded, so Now Playing adds nothing (and needs no page scroll) then.
-pub(crate) fn section(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
+/// The lyric LINES as a plain, LEFT-aligned column (no inner scroll, no centring
+/// spacers), for embedding directly in the Now Playing page's OWN scroll so the whole
+/// page scrolls through every line to the end. Each line keeps the shared highlight
+/// (active line full-contrast, others dimmed) and click-to-seek. `width` bounds the wrap
+/// measure and sizes the (responsive) lyric type. `None` when the track has no lyrics.
+pub(crate) fn lines_block(s: &State, p: &Palette, width: f32) -> Option<El> {
     let lyrics = s.lyrics.current()?;
-    Some(lyrics_scroll(s, lyrics, p, NP_SCROLL_KEY, cx))
+    let active = active_line(s, lyrics);
+    let hovered = s.lyrics_hovered;
+    let font_px = (width * FONT_FACTOR).clamp(FONT_MIN, FONT_MAX);
+    let gap = font_px * 0.42;
+    let mut lines = col().key("np-lyrics-lines").w(width).gap(gap);
+    for (i, line) in lyrics.lines.iter().enumerate() {
+        lines = lines.child(line_el(
+            p,
+            i,
+            line,
+            active,
+            hovered,
+            lyrics.offset_ms,
+            font_px,
+            gap,
+        ));
+    }
+    Some(lines)
 }
 
 /// A centred, muted status line (loading / no lyrics / nothing playing).
@@ -362,7 +379,14 @@ fn status(p: &Palette, msg: &str) -> El {
 /// previous frame's measured viewport `[w, h]`): the type scales with width, the text
 /// block is a centred max-width column (symmetric padding), and top/bottom spacers are
 /// half the viewport so the first and last line can reach the centre.
-fn lyrics_scroll(s: &State, lyrics: &Lyrics, p: &Palette, scope: &str, cx: &Cx<State>) -> El {
+fn lyrics_scroll(
+    s: &State,
+    lyrics: &Lyrics,
+    p: &Palette,
+    scope: &str,
+    cx: &Cx<State>,
+    centered: bool,
+) -> El {
     let active = active_line(s, lyrics);
     let hovered = s.lyrics_hovered;
     let vp = cx.layout_size(scope);
@@ -377,6 +401,10 @@ fn lyrics_scroll(s: &State, lyrics: &Lyrics, p: &Palette, scope: &str, cx: &Cx<S
         .min((vp_w - 2.0 * space::XL).max(200.0));
     let gap = font_px * 0.42;
     let spacer = (vp_h * 0.42).max(160.0);
+    // The TOP spacer lets the first line reach the viewport centre on the full-page view
+    // (`centered`); the embedded Now Playing band wants the lyrics to start near its top
+    // instead (no half-screen empty gap above them), so it uses a small fixed pad.
+    let top_spacer = if centered { spacer } else { space::XL };
     // Stash the scroll offset that centres the active line (summing the measured heights
     // of the lines above it) for `state_ops::lyrics_scroll_poll` to ease toward. The poll
     // owns the scrolling because backend ticks snap rune's own glide. No active line yet
@@ -390,7 +418,7 @@ fn lyrics_scroll(s: &State, lyrics: &Lyrics, p: &Palette, scope: &str, cx: &Cx<S
     };
     let target = match active {
         Some(ai) => {
-            let mut top = spacer;
+            let mut top = top_spacer;
             for j in 0..ai {
                 top += line_h(j) + gap;
             }
@@ -415,7 +443,7 @@ fn lyrics_scroll(s: &State, lyrics: &Lyrics, p: &Palette, scope: &str, cx: &Cx<S
     let column = col()
         .key(format!("{scope}-col"))
         .w_full()
-        .child(el().key(format!("{scope}-pad-top")).h(spacer))
+        .child(el().key(format!("{scope}-pad-top")).h(top_spacer))
         .child(row().w_full().justify_center().child(lines))
         .child(el().key(format!("{scope}-pad-bot")).h(spacer));
     col()

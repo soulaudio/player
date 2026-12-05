@@ -18,7 +18,8 @@ use rune::{
 use soul_player_host::TrackLocator;
 
 use crate::State;
-use crate::playlists::{Playlist, PlaylistEntry, PlaylistId};
+use crate::media::DisplaySize;
+use crate::playlists::{Playlist, PlaylistCover, PlaylistEntry, PlaylistId};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::albums::fmt_total_dur;
@@ -669,31 +670,40 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         None => crate::views::library::tracks_label(playlist.entries.len()),
     };
 
-    // A user-set custom cover always wins over the cover-track/icon fallback,
-    // matching the Playlists list page's own precedence (`playlists::playlist_cover`).
-    let art = match s.playlists.custom_cover_path(id) {
-        Some(path) => HeroArt::Image {
-            path,
+    // Pick the hero cover through the SAME selector the list card uses
+    // (`playlists::playlist_cover_by_id`), so a playlist shows one consistent cover across its card,
+    // its hero and its edit dialogue: a custom image wins, else the first distinct-album member
+    // tracks WITH confirmed art (shown here as a single tile -- the card draws the 2x2 mosaic), else
+    // the name-seeded placeholder gradient (NOT the first-playable track's album gradient, which
+    // used to make an art-less playlist's hero differ from its card).
+    let custom = s
+        .playlists
+        .custom_cover_path(id)
+        .map(|p| p.to_string_lossy().into_owned());
+    let want = DisplaySize {
+        px: crate::views::detail_page::DETAIL_COVER,
+        scale,
+    };
+    let art = match crate::views::playlists::playlist_cover_by_id(s, id, custom, want) {
+        PlaylistCover::Custom(path) => HeroArt::Image {
+            path: std::path::PathBuf::from(path),
             circular: false,
         },
-        // The first playable track's cover (its embedded art, else a generated fallback, resolved
-        // off the UI thread by the shared `cover` path): no synchronous `has_art` probe gates the
-        // hero (F1, nav-instant). An empty (or not-yet-resolved) playlist gets its OWN generated
-        // gradient, seeded by its name (the art-less album / artist fallback, now shared by
-        // playlists), not a blank glyph.
-        None => match resolved_opt
-            .as_ref()
-            .and_then(|r| r.play_ids.first().copied())
-        {
-            Some(cid) => HeroArt::Cover {
-                id: cid,
-                circular: false,
-            },
-            None => match soul_player_host::generated_cover::playlist_seed(&playlist.name) {
+        PlaylistCover::Single(cid) => HeroArt::Cover {
+            id: cid,
+            circular: false,
+        },
+        // The hero is a single tile, so a mosaic's primary (first) cover stands in for it.
+        PlaylistCover::Mosaic(ids) => HeroArt::Cover {
+            id: ids[0],
+            circular: false,
+        },
+        PlaylistCover::Placeholder => {
+            match soul_player_host::generated_cover::playlist_seed(&playlist.name) {
                 Some(seed) => HeroArt::Generated { seed },
                 None => HeroArt::Icon(&icons::MUSIC),
-            },
-        },
+            }
+        }
     };
 
     // Play/enqueue act on the resolved context; empty until it lands (the hero's actions

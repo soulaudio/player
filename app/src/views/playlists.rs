@@ -42,23 +42,37 @@ use crate::views::player::{cover, cover_from_path};
 /// without the old per-tile blocking `host.art` read. `card_w`/`scale` are the tile size the probe
 /// decodes at, so it is the SAME decode the card later shows, not a throwaway.
 fn playlist_cover(s: &State, summary: &PlaylistSummary, card_w: f32, scale: f32) -> PlaylistCover {
-    // Index the memoized per-playlist cover ids (resolved ONCE per library/playlists
-    // change) instead of rebuilding a full-catalog locator map per card per frame.
-    let cover_ids = s.playlist_cover_ids();
-    let resolved: Vec<(u32, String)> = cover_ids.get(&summary.id).map_or_default(|ids| {
-        ids.iter()
-            .enumerate()
-            .map(|(i, &id)| (id, i.to_string()))
-            .collect()
-    });
     let custom = summary
         .custom_cover
         .clone()
         .map(|p| p.to_string_lossy().into_owned());
-    let want = DisplaySize { px: card_w, scale };
-    choose_playlist_cover(custom, &resolved, |id| {
-        let seed = crate::views::player::generated_seed_for_track(s, id);
-        s.media.art_confirmed(id, seed, want)
+    playlist_cover_by_id(s, summary.id, custom, DisplaySize { px: card_w, scale })
+}
+
+/// THE shared playlist-cover selection, so the Playlists list card, the detail-page hero, and the
+/// edit dialogue all pick the SAME cover: a user-set custom image, else the first distinct-album
+/// member tracks that have confirmed art (a single cover or a 2x2 mosaic), else the name-seeded
+/// placeholder gradient. Previously the hero picked the first PLAYABLE track's cover (so an art-less
+/// first track showed a different gradient than the card, and a later arted track was ignored) and
+/// the edit dialogue always showed the name gradient. Indexes the memoized per-playlist cover ids
+/// (resolved ONCE per library/playlists change) and runs core's `choose_playlist_cover` with the
+/// non-blocking art-presence probe decoded at `want`.
+pub(crate) fn playlist_cover_by_id(
+    s: &State,
+    id: soul_player_host::PlaylistId,
+    custom: Option<String>,
+    want: DisplaySize,
+) -> PlaylistCover {
+    let cover_ids = s.playlist_cover_ids();
+    let resolved: Vec<(u32, String)> = cover_ids.get(&id).map_or_default(|ids| {
+        ids.iter()
+            .enumerate()
+            .map(|(i, &tid)| (tid, i.to_string()))
+            .collect()
+    });
+    choose_playlist_cover(custom, &resolved, |tid| {
+        let seed = crate::views::player::generated_seed_for_track(s, tid);
+        s.media.art_confirmed(tid, seed, want)
     })
 }
 

@@ -482,7 +482,8 @@ fn entry_row(
                 &TrackRow {
                     show_cover: false,
                     number: TrackNumber::RowIndex,
-                    show_artist: false,
+                    // A playlist spans artists, so show (and link) each track's artist.
+                    show_artist: true,
                     show_album: false,
                     width: RowWidth::Standard,
                 },

@@ -728,10 +728,16 @@ fn now_playing_row(s: &State, now: Option<&TrackView>, p: &Palette, scale: f32) 
         .min_w(0.0)
         .child(title_row)
         .child(
-            text(artist)
-                .font(type_::CAPTION)
-                .color(p.text_secondary)
-                .truncate(),
+            // The artist name links to the artist page; the rest of this column still
+            // opens the album (Rune hit-tests the innermost target).
+            crate::views::track_row::link_to_artist(
+                text(artist.clone())
+                    .font(type_::CAPTION)
+                    .color(p.text_secondary)
+                    .truncate(),
+                &artist,
+                p,
+            ),
         );
     // Signal path: the real decode→output chain (source format, rate, resample,
     // ReplayGain), so the DSD/RG/resample work is visible, what foobar/Audirvana

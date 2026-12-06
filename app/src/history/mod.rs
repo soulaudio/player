@@ -12,7 +12,6 @@ use std::path::Path;
 
 /// Owns the in-memory history and its on-disk file. Lives on `State` (the app
 /// owns the config dir and the tick stream; see the plan rationale).
-#[allow(dead_code)] // constructed here; wired into `State` in Task 6
 pub(crate) struct HistoryStore {
     history: History,
     enabled: bool,
@@ -21,7 +20,7 @@ pub(crate) struct HistoryStore {
 
 impl HistoryStore {
     /// An empty, disabled store (used before config is read, and in tests).
-    #[allow(dead_code)] // called from `State` construction in Task 6
+    #[allow(dead_code)] // only called from tests right now
     pub(crate) fn new_disabled() -> Self {
         Self {
             history: History::new(),
@@ -34,7 +33,6 @@ impl HistoryStore {
     /// anything older than `retention_cutoff` (Unix seconds) and persisting
     /// back when pruning actually dropped something. `enabled` governs
     /// whether `record` does anything from here on.
-    #[allow(dead_code)] // wired into `State` construction in Task 6
     pub(crate) fn load(enabled: bool, retention_cutoff: Option<u64>) -> Self {
         let mut history = History::new();
         if let Some(path) = crate::config::history_path()
@@ -58,32 +56,27 @@ impl HistoryStore {
     }
 
     /// Whether recording is currently on.
-    #[allow(dead_code)] // wired into `State` accessors in Task 6
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
 
     /// Flip whether `record` does anything (the Settings → Privacy toggle).
-    #[allow(dead_code)] // wired into `State` in Task 6
     pub(crate) fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
     }
 
     /// Read access to the in-memory log, for `State` accessors and the Tick hook.
-    #[allow(dead_code)] // wired into `State` accessors in Task 6
     pub(crate) fn history(&self) -> &History {
         &self.history
     }
 
     /// The tick-to-`PlayEvent` recorder, for the Tick hook to drive.
-    #[allow(dead_code)] // wired into the Tick hook in Task 6
     pub(crate) fn recorder_mut(&mut self) -> &mut Recorder {
         &mut self.recorder
     }
 
     /// Append a finalized play and persist, unless recording is disabled (a
     /// disabled store is inert: no event is kept and no file is written).
-    #[allow(dead_code)] // wired into the Tick hook in Task 6
     pub(crate) fn record(&mut self, ev: PlayEvent) {
         if !self.enabled {
             return;
@@ -93,7 +86,6 @@ impl HistoryStore {
     }
 
     /// Drop everything recorded before `cutoff_unix` (Unix seconds) and persist.
-    #[allow(dead_code)] // wired into the retention sweep in Task 6
     pub(crate) fn prune(&mut self, cutoff_unix: u64) {
         self.history.prune_before(cutoff_unix);
         self.persist();
@@ -101,7 +93,6 @@ impl HistoryStore {
 
     /// Clear Settings → Privacy "Clear listening history": empty the
     /// in-memory log and delete `history.bin`.
-    #[allow(dead_code)] // wired into Settings → Privacy in Task 6
     pub(crate) fn clear(&mut self) {
         self.history = History::new();
         if let Some(path) = crate::config::history_path() {
@@ -111,7 +102,6 @@ impl HistoryStore {
 
     /// Lifetime listening totals, a convenience passthrough of
     /// `history().totals(TimeWindow::ALL)`.
-    #[allow(dead_code)] // wired into Home/stats in Task 6
     pub(crate) fn totals(&self) -> Totals {
         self.history.totals(TimeWindow::ALL)
     }
@@ -121,7 +111,6 @@ impl HistoryStore {
     /// need to persist), so this exports the append-only event log, which is
     /// the full source of truth (the aggregate index is always rebuilt from
     /// it, never persisted, see `soul_audio_history`'s crate docs).
-    #[allow(dead_code)] // wired into Settings → Privacy in Task 6
     pub(crate) fn export_json(&self, path: &Path) -> std::io::Result<()> {
         let body =
             serde_json::to_vec_pretty(self.history.events()).map_err(std::io::Error::other)?;

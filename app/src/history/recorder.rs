@@ -7,25 +7,19 @@ use soul_audio_history::{PlayEvent, PlayFlags, TrackRef, scrobble};
 
 /// The per-tick facts the recorder needs, extracted by the caller from the
 /// backend `Tick` and the current track's `TrackView`.
-#[allow(dead_code)] // wired in Task 6
 pub(crate) struct TickInput {
     /// The durable identity of the track the tick is about. `None` means no
     /// durable key (ephemeral source / unresolved); such a listen is dropped
     /// on finalize.
-    #[allow(dead_code)] // wired in Task 6
     pub track_ref: Option<TrackRef>,
-    #[allow(dead_code)] // wired in Task 6
     pub position_secs: f64,
-    #[allow(dead_code)] // wired in Task 6
     pub duration_secs: f64,
-    #[allow(dead_code)] // wired in Task 6
     pub now_unix: u64,
-    #[allow(dead_code)] // wired in Task 6
+    #[allow(dead_code)] // set by callers; not yet read inside Recorder::observe
     pub playing: bool,
 }
 
 /// What we are accumulating for the currently-playing track.
-#[allow(dead_code)] // wired in Task 6
 struct InProgress {
     id: u32,
     track_ref: Option<TrackRef>,
@@ -49,7 +43,6 @@ impl Recorder {
     /// Fold one tick. Returns a finalized `PlayEvent` when the current track
     /// just ended (a track change or stop). `user_chosen` applies to the
     /// track that is STARTING on this tick (the new `now_playing_id`).
-    #[allow(dead_code)] // wired in Task 6
     pub(crate) fn observe(
         &mut self,
         now_playing_id: Option<u32>,
@@ -83,7 +76,6 @@ impl Recorder {
 
     /// Finalize the current in-progress track (on Stop/quit), if any and
     /// durable.
-    #[allow(dead_code)] // wired in Task 6
     pub(crate) fn finalize(&mut self) -> Option<PlayEvent> {
         let cur = self.current.take()?;
         let track = cur.track_ref?; // no durable key -> drop this listen

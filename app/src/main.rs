@@ -2593,7 +2593,7 @@ impl State {
     /// resolved to current library tracks. A stored ref that no longer resolves
     /// (the track moved, was retagged off a source, or was removed) is skipped,
     /// not rendered.
-    #[allow(dead_code)] // wired in SP3 (Home page)
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
     pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
         self.history
             .history()
@@ -2606,7 +2606,7 @@ impl State {
 
     /// Tracks ranked by lifetime play count, resolved to current library
     /// tracks. Unresolvable refs are skipped.
-    #[allow(dead_code)] // wired in SP3 (Home page)
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
     pub(crate) fn top_tracks_recent(&self, limit: usize) -> Vec<&TrackView> {
         self.history
             .history()
@@ -2620,7 +2620,7 @@ impl State {
     /// The Time Capsule query: plays within `span` days of (`month`, `day`)
     /// across all years, newest-first, resolved to current library tracks.
     /// Unresolvable refs are skipped.
-    #[allow(dead_code)] // wired in SP3 (Home page)
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
     pub(crate) fn time_capsule(
         &self,
         month: u32,

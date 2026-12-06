@@ -111,6 +111,15 @@ opt-level = 3
 [profile.dev.package.libm]
 opt-level = 3
 
+# Release profile. `lto = "thin"` buys cross-crate inlining and a small size win.
+# `strip` removes the symbol table from the Linux/macOS binaries; it is a no-op on
+# the Windows/MSVC exe, whose debug info lives in a separate PDB that `debug = 0`
+# never emits. A full `codegen-units = 1` was measured to shave only ~6% off the
+# Windows exe for a doubled build time, so it is deliberately left off.
+[profile.release]
+lto = "thin"
+strip = true
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", features = ["native-file-dialog"] }
 # Rune's parley stack pulls parley_engine WITHOUT its `complex-scripts` feature,

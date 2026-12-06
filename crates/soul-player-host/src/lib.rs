@@ -868,6 +868,17 @@ fn cpu_idle_fraction() -> Option<f32> {
         .then(|| (1.0 - usage / 100.0).clamp(0.0, 1.0))
 }
 
+/// Physical RAM the OS reports as available for new allocations right now, in bytes,
+/// or `None` if it can't be read. One cheap `refresh_memory` (no sampling interval,
+/// unlike [`cpu_idle_fraction`]); the app reads it to size its image caches to the host.
+#[must_use]
+pub fn available_memory_bytes() -> Option<u64> {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let avail = sys.available_memory();
+    (avail > 0).then_some(avail)
+}
+
 /// One configured source: a root path plus whether the user has it enabled.
 /// Stored (deduped, in order) so an enabled flag, like an unavailable root,
 /// survives re-scans and reconciliation.

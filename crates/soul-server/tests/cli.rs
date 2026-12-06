@@ -118,6 +118,22 @@ fn admin_user_set_caps_and_remove() {
         ],
     )
     .success();
+
+    {
+        let store = FileUsers::open(&db).unwrap();
+        let caps = store
+            .list()
+            .into_iter()
+            .find(|u| u.id == dave_id)
+            .unwrap()
+            .caps;
+        assert_eq!(
+            caps,
+            vec![soul_server::capability::Capability::LibraryUpload],
+            "user-set-caps should replace dave's caps, not append to them"
+        );
+    }
+
     run(&config, &["admin", "user-remove", &dave_id.to_string()]).success();
 
     let store = FileUsers::open(&db).unwrap();

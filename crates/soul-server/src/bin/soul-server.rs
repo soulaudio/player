@@ -100,7 +100,7 @@ fn render(output: &CommandOutput) {
         CommandOutput::UserCreated { id, name, caps } => {
             println!("created user '{name}' (id {id}) caps: {}", caps_csv(caps));
         }
-        CommandOutput::Users(users) => {
+        CommandOutput::Users { users } => {
             for u in users {
                 println!("{}\t{}\t{}", u.id, u.name, caps_csv(&u.caps));
             }

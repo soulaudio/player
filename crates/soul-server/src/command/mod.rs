@@ -79,7 +79,10 @@ pub enum CommandOutput {
         caps: Vec<Capability>,
     },
     /// A list of users.
-    Users(Vec<UserView>),
+    Users {
+        /// The users.
+        users: Vec<UserView>,
+    },
     /// A mutation that succeeded with no payload (remove / passwd / set-caps).
     Done,
 }
@@ -260,6 +263,29 @@ mod tests {
         .run(&ctx)
         .unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
+    }
+
+    #[test]
+    fn command_output_variants_serialize_to_json() {
+        use crate::domain::ports::UserView;
+        let outputs = vec![
+            CommandOutput::UserCreated {
+                id: 1,
+                name: "a".into(),
+                caps: vec![Capability::All],
+            },
+            CommandOutput::Users {
+                users: vec![UserView {
+                    id: 1,
+                    name: "a".into(),
+                    caps: vec![Capability::Stream],
+                }],
+            },
+            CommandOutput::Done,
+        ];
+        for o in &outputs {
+            serde_json::to_string(o).expect("every CommandOutput variant must serialize to JSON");
+        }
     }
 
     #[test]

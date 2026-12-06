@@ -25,6 +25,7 @@ pub(super) fn add(
             "password must not be empty".into(),
         ));
     }
+    let name = name.trim();
     let id = ctx
         .users
         .add_user(name, password, caps)
@@ -45,7 +46,9 @@ pub(super) fn add(
 
 /// `user-list`.
 pub(super) fn list(ctx: &Ctx) -> Result<CommandOutput, CommandError> {
-    Ok(CommandOutput::Users(ctx.users.list()))
+    Ok(CommandOutput::Users {
+        users: ctx.users.list(),
+    })
 }
 
 /// `user-remove`: not-found when the id matched nothing.

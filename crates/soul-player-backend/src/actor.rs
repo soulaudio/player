@@ -7,7 +7,7 @@
 //! Sink-generic via a factory run ON the pump thread, so a `!Send` device sink
 //! (`CpalSink`) works and this crate never names `cpal`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -251,6 +251,51 @@ fn read_rg_tags(path: &Path) -> RgInfo {
 /// (`output_applied.device == None`), on a throttled cadence, if the OS default moved from
 /// `current_output_device` to a different name, rebuild onto the new default (gapless,
 /// position preserved) and update `current_output_device`. A pinned device is left alone.
+/// Request each open the engine wants, SKIPPING any track whose off-thread open already FAILED, so
+/// one unopenable track (a deleted/renamed file, a remote blip, a gated codec) cannot strand the
+/// queue on the engine's latched pending-open. A dead CURRENT target is skipped via `next` (or
+/// stops the queue cleanly at a non-repeating end); a dead PRELOAD target just stops preloading
+/// here (it is skipped once it becomes current). The skip count is bounded so an all-unopenable
+/// Repeat-All queue cannot spin forever. Extracted from `pump_thread` to keep it under the
+/// cognitive-complexity bound.
+fn request_or_skip_opens<K>(
+    player: &mut ServicePlayer<K, PlaybackDecoder>,
+    req_tx: &Sender<u32>,
+    failed_opens: &HashSet<u32>,
+) where
+    K: Sink,
+{
+    // Bound on consecutive dead-track skips in one call, so an all-unopenable Repeat-All queue
+    // cannot spin forever: past this, stop rather than skip endlessly.
+    const MAX_OPEN_SKIPS: u32 = 4096;
+    let mut skips = 0u32;
+    while let Some(id) = player.poll_open() {
+        if !failed_opens.contains(&id) {
+            let _ = req_tx.send(id);
+            continue;
+        }
+        if player.current() == Some(id) {
+            // The dead track is the current target: skip past it.
+            let _ = player.next();
+            if player.current() == Some(id) {
+                // `next` was a no-op (end of a non-repeating queue): stop cleanly.
+                player.stop();
+                break;
+            }
+        } else {
+            // The dead track is only the next preload target: un-latch and stop preloading; it is
+            // skipped when it becomes current.
+            player.abandon_open(id);
+            break;
+        }
+        skips += 1;
+        if skips >= MAX_OPEN_SKIPS {
+            player.stop();
+            break;
+        }
+    }
+}
+
 fn follow_default_step<K, Mk, Df>(
     player: &mut ServicePlayer<K, PlaybackDecoder>,
     output_applied: &OutputConfig,
@@ -331,11 +376,11 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
             (make_park(), false)
         }
     };
-    let rate = sink.stream_info().sample_rate;
     let deck = Deck::new(sink, Quality::Hq);
     let engine = Engine::new(deck, queue_for(Vec::new()));
-    let mut player: ServicePlayer<K, PlaybackDecoder> =
-        Player::new(engine, u64::from(rate).saturating_mul(3)); // ~3 s prev threshold
+    // ~3 s prev-restart threshold in MILLISECONDS; `Player::prev` converts it to frames against
+    // the CURRENT track's source rate, so it is a true ~3 s regardless of the device/track rate.
+    let mut player: ServicePlayer<K, PlaybackDecoder> = Player::new(engine, 3000);
 
     // Follow-the-default state: the device the live sink opened on (the pinned name, or
     // the current system default at build time) and when the default was last checked.
@@ -402,6 +447,13 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
     // it means the track is dead, so stop + report rather than spin silently forever.
     const TRACK_FAILURE_GIVEUP: Duration = Duration::from_secs(5);
     let mut track_failing_since: Option<Instant> = None;
+
+    // Tracks whose off-thread OPEN failed (deleted/renamed file, a remote blip, a gated codec).
+    // The open-request loop below consults this to SKIP a dead track rather than strand the queue
+    // on the engine's latched pending-open (which only provide/next/stop clears). Cleared on any
+    // user playback action (a re-added or recovered track deserves a fresh attempt); within one
+    // auto-advance run it only holds the handful of consecutive dead tracks being skipped.
+    let mut failed_opens: HashSet<u32> = HashSet::new();
 
     // --- ReplayGain state ---
     // Config, updated by `Command::SetReplayGain` (the host sends the persisted
@@ -489,6 +541,12 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
                     // `apply_command` consumes it: a failure of such a command means the user
                     // got silence and should be told why.
                     let starts_playback = command_starts_playback(&applied);
+                    if starts_playback {
+                        // A user playback action (play / next / prev / jump / new context) gives
+                        // every track a fresh open attempt, so drop the dead-track memory: a file
+                        // that was missing and has since returned should be tried again.
+                        failed_opens.clear();
+                    }
                     if let Err(e) = apply_command(&mut player, applied, seed) {
                         tracing::warn!(error = ?e, "command error");
                         if starts_playback {
@@ -531,7 +589,15 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
                     // any decoder loads), tell the app WHY, mirroring the command path
                     // above. A prefetch open failing while another track is current
                     // (`current() != Some(id)`) stays a silent log, so it never flashes
-                    // a banner over working audio.
+                    // a banner over working audio (it is skipped when it becomes current).
+                    //
+                    // Record the dead track and clear the engine's pending-open latch, so the
+                    // open-request loop below SKIPS it instead of stranding the queue: `poll_open`
+                    // latches `id` and returns `None` until provide/next/stop clears it, so without
+                    // `abandon_open` a failed CURRENT open sticks the queue, and a failed PRELOAD
+                    // silently drops the rest of the queue when the current track ends.
+                    failed_opens.insert(id);
+                    player.abandon_open(id);
                     if player.is_active() && player.current() == Some(id) {
                         on_event(Event::PlaybackFailed {
                             unsupported: open_error_is_unsupported(&e),
@@ -540,9 +606,9 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
                 }
             }
         }
-        while let Some(id) = player.poll_open() {
-            let _ = req_tx.send(id);
-        }
+        // Request each open the engine wants, skipping any track whose open already failed so one
+        // dead track cannot strand the queue (extracted to keep this fn under the complexity bound).
+        request_or_skip_opens(&mut player, &req_tx, &failed_opens);
 
         // 2b. Native-rate switching (bit-perfect exclusive output): before the pump
         //     writes this track's audio, reopen the exclusive device at the track's
@@ -1224,6 +1290,79 @@ mod tests {
             saw_failed,
             "a current-track open failure must surface a PlaybackFailed event"
         );
+    }
+
+    /// A track that fails to open must be SKIPPED, not strand the queue: playing a
+    /// `[dead, ok]` context must surface the failure for the dead track AND advance
+    /// to the next track (which plays), rather than sticking on the latched
+    /// pending-open forever. Guards the `abandon_open` + skip wiring.
+    #[test]
+    fn actor_skips_a_dead_current_track_and_plays_the_next() {
+        let dir = std::env::temp_dir().join(format!("sas_actor_skip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+
+        /// Delegates to the real fixture library, but FAILS the open of track 0.
+        struct SkipFirst(Arc<Library>);
+        impl TrackSource for SkipFirst {
+            fn path_of(&self, id: u32) -> Option<std::path::PathBuf> {
+                self.0.path_of(id)
+            }
+            fn open_decoder(&self, id: u32) -> anyhow::Result<OwnedDecoder> {
+                if id == 0 {
+                    anyhow::bail!("simulated dead track 0");
+                }
+                self.0.open_decoder(id)
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            |_cfg| Ok(NullSink::new(48_000, 2)),
+            || NullSink::new(48_000, 2),
+            Arc::new(Mutex::new(OutputConfig::default())),
+            {
+                let d: Arc<dyn TrackSource> = Arc::new(SkipFirst(Arc::clone(&lib)));
+                d
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            || None,
+        );
+
+        player.send(Command::PlayContext {
+            ids: vec![0, 1],
+            start: 0,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_failed = false;
+        let mut played_next = false;
+        while std::time::Instant::now() < deadline && !played_next {
+            match ev_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(Event::PlaybackFailed { .. }) => saw_failed = true,
+                Ok(Event::Tick(t)) => {
+                    if t.now_playing_id == Some(1) && t.state == crate::types::PlayState::Playing {
+                        played_next = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_failed,
+            "the dead current track must surface a PlaybackFailed"
+        );
+        assert!(
+            played_next,
+            "playback must SKIP the dead track and reach the next one, not strand the queue"
+        );
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

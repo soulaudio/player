@@ -44,7 +44,7 @@ fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
     let index = CoreIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
     let media = FsMedia;
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-    users.add_user("u", "p").expect("seed test user");
+    users.add_user("u", "p", &[]).expect("seed test user");
 
     let services = Arc::new(Services {
         index,
@@ -142,11 +142,17 @@ async fn ping_reports_version_and_index_version() {
 /// a JWT access token. This replaces the old `/v0/auth` opaque-token helper,
 /// `/v0` now only accepts a JWT minted by this server's own `Signer`.
 async fn login(router: &Router) -> String {
+    login_as(router, "u", "p").await
+}
+
+/// Same OAuth2/PKCE login flow as [`login`], parametrized on the username and
+/// password so a test can sign in as a seeded user other than the default `u`.
+async fn login_as(router: &Router, username: &str, password: &str) -> String {
     let verifier = "fixed-test-code-verifier-0123456789abcdefghijk";
     let challenge = pkce_challenge(verifier);
     let redirect_uri = "http://127.0.0.1:12345/callback";
     let login_form = format!(
-        "username=u&password=p&response_type=code&client_id=soul-player\
+        "username={username}&password={password}&response_type=code&client_id=soul-player\
          &redirect_uri={redirect_uri}&code_challenge={challenge}\
          &code_challenge_method=S256&state=xyz"
     );
@@ -262,7 +268,7 @@ async fn index_rejects_a_jwt_signed_by_the_wrong_key() {
     let other_signer = Signer::load_or_create(other_dir.path(), "http://test.invalid".to_string())
         .expect("load_or_create a second, throwaway signer");
     let forged = other_signer
-        .mint(1, 3600, now_unix())
+        .mint(1, "stream", 3600, now_unix())
         .expect("mint with the wrong key");
 
     let response = router
@@ -276,6 +282,53 @@ async fn index_rejects_a_jwt_signed_by_the_wrong_key() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn v0_index_rejects_a_token_without_the_stream_capability() {
+    let (router, _dir, services, _signer) = test_router();
+    // Seed a user who can manage users but cannot stream.
+    services
+        .users
+        .add_user(
+            "nostream",
+            "pw",
+            &[soul_server::capability::Capability::UsersManage],
+        )
+        .unwrap();
+    let token = login_as(&router, "nostream", "pw").await;
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn v0_index_allows_a_token_with_stream() {
+    let (router, _dir, _services, _signer) = test_router();
+    // The seeded first user `u` holds `All`, which grants `stream`.
+    let token = login(&router).await;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -378,7 +431,10 @@ async fn openid_configuration_is_unauthenticated_and_well_formed() {
         body["token_endpoint_auth_methods_supported"],
         serde_json::json!(["none"])
     );
-    assert_eq!(body["scopes_supported"], serde_json::json!(["library"]));
+    assert_eq!(
+        body["scopes_supported"],
+        serde_json::json!(["stream", "library:upload", "library:manage", "users:manage"])
+    );
     assert_eq!(
         body["subject_types_supported"],
         serde_json::json!(["public"])
@@ -482,7 +538,9 @@ async fn oauth_authorization_code_and_refresh_flow_end_to_end() {
     let access_token = body["access_token"].as_str().unwrap().to_string();
     let refresh_token = body["refresh_token"].as_str().unwrap().to_string();
     assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["scope"], "library");
+    // The seeded test user is the first ever created, so the store forces it
+    // to `Capability::All` regardless of the `&[]` passed to `add_user`.
+    assert_eq!(body["scope"], "*");
     assert!(body["expires_in"].as_u64().unwrap() > 0);
     assert!(
         signer.verify(&access_token, now_unix()).is_some(),
@@ -842,7 +900,7 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
         .1;
 
     let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
-    users.add_user("u", "p").expect("seed test user");
+    users.add_user("u", "p", &[]).expect("seed test user");
     let services = Arc::new(Services {
         index,
         media: FsMedia,
@@ -1225,7 +1283,7 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
         .unwrap()
         .1;
     let users = FileUsers::open(&aux.path().join("users.json")).unwrap();
-    users.add_user("u", "p").unwrap();
+    users.add_user("u", "p", &[]).unwrap();
     let services = Arc::new(Services {
         index,
         media: FsMedia,
@@ -1388,4 +1446,104 @@ async fn authorize_throttles_repeated_failed_logins_from_one_ip() {
         StatusCode::OK,
         "a different IP is not affected by the first IP's throttle"
     );
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/command
+// ---------------------------------------------------------------------------
+
+/// POST a JSON AdminCommand with a bearer token; return the response.
+async fn admin_command(
+    router: &Router,
+    token: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_command_user_list_succeeds_for_an_admin_token() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = body_bytes(resp).await;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["output"], "users");
+    assert!(
+        v["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["name"] == "u")
+    );
+}
+
+#[tokio::test]
+async fn admin_command_is_forbidden_without_users_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_command_remove_unknown_user_is_404() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_remove", "id": 9999 }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_command_without_a_token_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"command":"user_list"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

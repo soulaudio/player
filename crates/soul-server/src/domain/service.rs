@@ -9,6 +9,7 @@ use std::io;
 
 use super::ports::{IndexPort, MediaStore, ReadSeek, UserStore};
 use super::{DomainError, IndexVersion, UserId};
+use crate::capability::Capability;
 
 /// The use-case layer: one instance per running server, generic over the
 /// concrete port adapters so tests can swap in fakes.
@@ -35,6 +36,17 @@ impl<I: IndexPort, M: MediaStore, U: UserStore> Services<I, M, U> {
         let reader = self.media.open(&path).map_err(io_err)?;
         let len = self.media.len(&path).map_err(io_err)?;
         Ok((reader, len))
+    }
+
+    /// The capabilities held by `user`, or an empty set if the user no longer
+    /// exists. Used at token-mint time to stamp the access token's scope.
+    pub fn caps_of(&self, user: UserId) -> Vec<Capability> {
+        self.users
+            .list()
+            .into_iter()
+            .find(|u| u.id == user)
+            .map(|u| u.caps)
+            .unwrap_or_default()
     }
 }
 
@@ -122,8 +134,33 @@ mod tests {
             (user == self.user && pass == self.pass).then_some(self.user_id)
         }
 
-        fn add_user(&self, _user: &str, _pass: &str) -> anyhow::Result<UserId> {
+        fn add_user(
+            &self,
+            _user: &str,
+            _pass: &str,
+            _caps: &[crate::capability::Capability],
+        ) -> anyhow::Result<UserId> {
             anyhow::bail!("not needed by these tests")
+        }
+
+        fn list(&self) -> Vec<crate::domain::ports::UserView> {
+            Vec::new()
+        }
+
+        fn remove(&self, _id: UserId) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_caps(
+            &self,
+            _id: UserId,
+            _caps: &[crate::capability::Capability],
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_password(&self, _id: UserId, _new_pass: &str) -> anyhow::Result<bool> {
+            Ok(false)
         }
     }
 

@@ -241,6 +241,8 @@ fn read_rg_tags(path: &Path) -> RgInfo {
         Ok((tags, _facts)) => RgInfo {
             track_gain_db: tags.track_gain_db,
             album_gain_db: tags.album_gain_db,
+            track_peak: tags.track_peak,
+            album_peak: tags.album_peak,
         },
         Err(_) => RgInfo::default(),
     }
@@ -965,6 +967,12 @@ fn resolve_rg_info(
         Some(RgInfo {
             track_gain_db: Some(gain),
             album_gain_db: None,
+            // The analyzer's true peak (dBTP) as a linear full-scale value, so a
+            // computed gain is clip-capped exactly like a tagged track's.
+            track_peak: loudness
+                .metrics(&path)
+                .map(|m| 10f32.powf(m.true_peak_dbtp / 20.0)),
+            album_peak: None,
         })
     } else {
         // Not analyzed yet: kick off a single-flight job (no-op if already
@@ -2171,6 +2179,10 @@ mod tests {
             Some(RgInfo {
                 track_gain_db: Some(-7.5),
                 album_gain_db: None,
+                // true_peak_dbtp 0.0 -> linear full scale (1.0); the analysis peak folds
+                // in alongside the gain so a computed gain is clip-capped like a tag's.
+                track_peak: Some(1.0),
+                album_peak: None,
             }),
             "a cached gain folds in as the track gain"
         );

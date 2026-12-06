@@ -5,7 +5,7 @@
 
 mod recorder;
 
-pub(crate) use recorder::Recorder;
+pub(crate) use recorder::{Recorder, TickInput};
 
 use soul_audio_history::{History, PlayEvent, TimeWindow, Totals, codec};
 use std::path::Path;

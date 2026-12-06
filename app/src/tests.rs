@@ -19370,3 +19370,89 @@ fn decode_image_probe() {
         }
     }
 }
+
+// --- Listening history: State wiring (Task 6) ---------------------------
+
+fn history_track_ref(uid: u32) -> soul_player_host::TrackRef {
+    soul_player_host::TrackRef {
+        source_uid: 0x00A1_1CE5_0000_0001,
+        uid,
+    }
+}
+
+fn history_track(id: u32, uid: u32, duration_secs: f64) -> TrackView {
+    TrackView {
+        id,
+        uid: Some(history_track_ref(uid)),
+        duration_secs,
+        ..Default::default()
+    }
+}
+
+/// `record_tick` folds the tick stream into the history recorder, finalizing
+/// the outgoing track on a track change. Two tracks, A played in full then
+/// B starts, must record exactly one qualified (completed) play for A.
+#[test]
+fn record_tick_logs_a_qualified_play_on_track_change() {
+    let _g = crate::config::use_test_config_dir();
+    crate::config::save_history_enabled(true);
+    let mut s = State::new(PlayerHandle::recording());
+    let a_id = 1u32;
+    let b_id = 2u32;
+    let a_ref = history_track_ref(a_id);
+    s.library = vec![
+        history_track(a_id, a_id, 200.0),
+        history_track(b_id, b_id, 180.0),
+    ];
+    // Track A playing, sampled to its end.
+    s.now_playing_id = Some(a_id);
+    s.position_secs = 0.0;
+    s.duration_secs = 200.0;
+    s.record_tick(Some(a_id), 0.0, 200.0);
+    s.record_tick(Some(a_id), 200.0, 200.0);
+    // Advance to track B -> finalizes A as a completed play.
+    s.record_tick(Some(b_id), 0.0, 180.0);
+    assert_eq!(s.history.history().len(), 1);
+    assert_eq!(s.history.history().play_count(&a_ref), 1);
+}
+
+/// A disabled store ignores ticks entirely: no in-progress entry starts, so
+/// even a later track change records nothing.
+#[test]
+fn record_tick_is_inert_when_history_is_disabled() {
+    let _g = crate::config::use_test_config_dir();
+    // Default config has history recording off; do not enable it.
+    let mut s = State::new(PlayerHandle::recording());
+    let a_id = 1u32;
+    let b_id = 2u32;
+    s.library = vec![
+        history_track(a_id, a_id, 200.0),
+        history_track(b_id, b_id, 180.0),
+    ];
+    s.now_playing_id = Some(a_id);
+    s.record_tick(Some(a_id), 0.0, 200.0);
+    s.record_tick(Some(a_id), 200.0, 200.0);
+    s.record_tick(Some(b_id), 0.0, 180.0);
+    assert_eq!(s.history.history().len(), 0);
+}
+
+#[test]
+fn retention_cutoff_maps_tokens() {
+    assert_eq!(State::history_retention_cutoff("off", 1_000_000), None);
+    assert_eq!(State::history_retention_cutoff("unknown", 1_000_000), None);
+    assert_eq!(
+        State::history_retention_cutoff("6m", 1_000_000_000),
+        Some(1_000_000_000 - 182 * 86_400)
+    );
+    // 1y ~= 365 days of seconds before now.
+    assert_eq!(
+        State::history_retention_cutoff("1y", 1_000_000_000),
+        Some(1_000_000_000 - 365 * 86_400)
+    );
+    assert_eq!(
+        State::history_retention_cutoff("2y", 1_000_000_000),
+        Some(1_000_000_000 - 730 * 86_400)
+    );
+    // Saturates instead of underflowing when the cutoff would go negative.
+    assert_eq!(State::history_retention_cutoff("2y", 10), Some(0));
+}

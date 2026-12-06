@@ -761,6 +761,17 @@ struct State {
     position_secs: f64,
     duration_secs: f64,
     playing: bool,
+    /// The per-device listening-history log plus its tick-to-`PlayEvent`
+    /// recorder, gated by the Settings -> Music Data "Record listening
+    /// history" toggle. Loaded from `history.bin` in [`State::new`], driven by
+    /// [`State::record_tick`] (hooked at the top of the `Event::Tick` arm) and
+    /// best-effort finalized on app exit (`flush_on_exit`).
+    history: history::HistoryStore,
+    /// Settings -> Privacy "Clear listening history" destructive-action
+    /// confirm step: `true` while the confirm is shown. `None`-like default
+    /// is `false` (closed).
+    #[allow(dead_code)] // wired in Task 8
+    history_clear_confirm: bool,
     /// A frame-interpolated playhead (seconds): snapped to `position_secs` on every
     /// 8 Hz `Tick`, advanced by the frame delta in between while playing. The lyrics
     /// highlight + auto-scroll read THIS (via `views::lyrics::active_line`) so a line
@@ -1401,12 +1412,28 @@ struct State {
     scrub_secs: Option<f64>,
 }
 
+/// The current Unix time in whole seconds, clamped to `0` if the system clock
+/// reads before the epoch. The listening-history engine is clockless (pure,
+/// `no_std`); this is the one place the app stamps it.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl State {
     fn new(host: PlayerHandle) -> Self {
         let library = host.views();
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
+        // Load the persisted listening-history log (if any), pruning anything
+        // older than the configured retention window. Disabled by default
+        // (opt-in via Settings -> Music Data); a disabled store is inert.
+        let history = history::HistoryStore::load(
+            config::load_history_enabled(),
+            Self::history_retention_cutoff(&config::load_history_retention(), now_unix_secs()),
+        );
         // Seed the per-source status from the host (its configured set, each with
         // live availability). Counts are 0 until the first rescan's WatchUpdate,
         // live edits refresh the full status via apply_watch.
@@ -1490,6 +1517,8 @@ impl State {
             position_secs: 0.0,
             duration_secs: 0.0,
             playing: false,
+            history,
+            history_clear_confirm: false,
             playhead_interp: 0.0,
             lyrics: crate::lyrics::LyricsCache::default(),
             lyrics_scroll_y: 0.0,
@@ -2521,10 +2550,60 @@ impl State {
         self.library.get(idx)
     }
 
+    /// Map a retention token (Settings -> Music Data) to a prune cutoff: events
+    /// strictly before it are dropped. `"off"` (or anything unrecognised) keeps
+    /// everything.
+    pub(crate) fn history_retention_cutoff(token: &str, now_unix: u64) -> Option<u64> {
+        let days = match token {
+            "6m" => 182u64,
+            "1y" => 365,
+            "2y" => 730,
+            _ => return None, // "off"
+        };
+        Some(now_unix.saturating_sub(days * 86_400))
+    }
+
+    /// Fold one tick into the listening-history recorder. `self.now_playing_id`/
+    /// `position_secs`/`duration_secs` still hold the OUTGOING track here: this
+    /// must run at the TOP of the `Event::Tick` arm, before they are
+    /// overwritten with the incoming tick's values.
+    pub(crate) fn record_tick(&mut self, new_id: Option<u32>, new_pos: f64, new_dur: f64) {
+        if !self.history.enabled() {
+            return;
+        }
+        let now = now_unix_secs();
+        let chosen = self.host.take_user_start();
+        // The track the tick is ABOUT is the incoming now-playing id: the
+        // recorder keys its in-progress entry by `new_id` and stamps it with
+        // this track's ref/duration when it starts, carrying them forward
+        // across same-track ticks until it later finalizes.
+        let track_ref = new_id.and_then(|id| self.track(id)).and_then(|tv| tv.uid);
+        let input = history::TickInput {
+            track_ref,
+            position_secs: new_pos,
+            duration_secs: new_dur,
+            now_unix: now,
+            playing: self.playing,
+        };
+        if let Some(ev) = self.history.recorder_mut().observe(new_id, input, chosen) {
+            self.history.record(ev);
+        }
+    }
+
     /// Fold one backend event into the UI state (the UI's event sink).
     fn apply(&mut self, ev: &Event) {
         match ev {
             Event::Tick(t) => {
+                // Record listening history before `self.playing` below is
+                // overwritten with this tick's state: `record_tick` reads
+                // `self.playing`, which must still hold what was true for the
+                // ticks already folded into the in-progress entry, not this
+                // incoming tick's state.
+                self.record_tick(
+                    t.now_playing_id,
+                    t.position_secs,
+                    t.duration_secs.unwrap_or(0.0),
+                );
                 // A track change (next / prev / auto-advance) makes any held seek
                 // preview stale: it points into the previous track, so the new
                 // track's seek bar would freeze at the old position until live
@@ -5118,6 +5197,12 @@ fn flush_on_exit(s: &mut State) {
     // half is already durable, written before every publish), so the next launch is
     // warm with no re-read. The coalesce window is bypassed on exit.
     s.host.flush_scan_state();
+    // Best-effort finalize whatever listen was still in progress (e.g. the
+    // track playing when the window closed), so a Quit doesn't silently drop
+    // it. `record()` is itself a no-op when history recording is disabled.
+    if let Some(ev) = s.history.recorder_mut().finalize() {
+        s.history.record(ev);
+    }
     // Persist the window geometry so the next launch reopens where we left off.
     // `placement()` reads the live window, so it must happen before teardown.
     if let Some(p) = WINDOW

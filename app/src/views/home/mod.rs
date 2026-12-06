@@ -8,6 +8,10 @@ mod band;
 mod pick;
 mod sections;
 
+/// Re-exported so `State` can name the Home re-roll step without reaching into
+/// the `pick` submodule directly.
+pub(crate) use pick::HOME_SEED_STEP;
+
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
 use soul_player_host::Command;
 

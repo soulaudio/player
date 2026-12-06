@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 
 /// Odd golden-ratio step; mirrors the backend shuffle's RNG-free seeding.
-#[allow(dead_code)] // wired in Tasks 3/5/6
 pub(crate) const HOME_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// splitmix64: a deterministic, well-distributed scramble of `seed`. Pure.
@@ -19,7 +18,7 @@ fn mix(seed: u64) -> u64 {
 
 /// Up to `k` distinct indices in `0..len`, deterministic for `seed`. A partial
 /// Fisher-Yates over an index vector: pure, no RNG dependency, no duplicates.
-#[allow(dead_code)] // wired in Tasks 3/5/6
+#[allow(dead_code)] // wired in Tasks 5/6
 pub(crate) fn sample_indices(seed: u64, len: usize, k: usize) -> Vec<usize> {
     let k = k.min(len);
     let mut idx: Vec<usize> = (0..len).collect();
@@ -35,7 +34,7 @@ pub(crate) fn sample_indices(seed: u64, len: usize, k: usize) -> Vec<usize> {
 
 /// Up to `k` distinct indices preferring those NOT in `recent` (rediscovery): sample
 /// the fresh pool first, then top up from `recent` if the fresh pool is too small.
-#[allow(dead_code)] // wired in Tasks 3/5/6
+#[allow(dead_code)] // wired in Tasks 5/6
 pub(crate) fn rediscover(seed: u64, len: usize, recent: &HashSet<usize>, k: usize) -> Vec<usize> {
     let fresh: Vec<usize> = (0..len).filter(|i| !recent.contains(i)).collect();
     let stale: Vec<usize> = (0..len).filter(|i| recent.contains(i)).collect();

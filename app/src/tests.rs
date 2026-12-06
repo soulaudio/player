@@ -19705,3 +19705,32 @@ fn cancel_clear_history_only_clears_the_flag() {
         "cancelling never clears the log"
     );
 }
+
+// --- Home: re-roll seed (Task 3) -----------------------------------------
+
+/// `refresh_home` advances the seed on every call, so the refresh control never
+/// repeats the same picks twice in a row.
+#[test]
+fn refresh_home_advances_the_seed() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    let before = s.home_seed();
+    refresh_home(&mut s);
+    assert_ne!(s.home_seed(), before);
+    let once = s.home_seed();
+    refresh_home(&mut s);
+    assert_ne!(s.home_seed(), once); // advances each press
+}
+
+/// `reapply_sort` is the single choke point every library refresh (a rescan, a
+/// Sources edit, a remote connect/disconnect/reconnect) funnels through before
+/// returning to the view; it must also re-roll the Home seed so those changes
+/// show a fresh pick instead of the same one forever.
+#[test]
+fn reapply_sort_rerolls_the_home_seed() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    let before = s.home_seed();
+    reapply_sort(&mut s);
+    assert_ne!(s.home_seed(), before);
+}

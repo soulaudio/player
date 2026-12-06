@@ -4,6 +4,10 @@
 //! the original's Home tab.
 #![forbid(unsafe_code)]
 
+mod band;
+mod pick;
+mod sections;
+
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
 use soul_player_host::Command;
 

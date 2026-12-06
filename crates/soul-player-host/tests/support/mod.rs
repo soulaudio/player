@@ -88,7 +88,7 @@ pub fn start_server_serving(dir: &Path) -> TestServer {
 fn start_server_over_root(dir: tempfile::TempDir, library_root: PathBuf) -> TestServer {
     let index = CoreIndex::scan(vec![library_root]).expect("scan the server library");
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-    users.add_user("e2e", "pw").expect("seed the e2e user");
+    users.add_user("e2e", "pw", &[]).expect("seed the e2e user");
     let services = Arc::new(Services {
         index,
         media: FsMedia,

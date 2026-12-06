@@ -7,6 +7,10 @@
 
 /// OAuth 2.1 / OIDC authentication: the browser login, token refresh, and user store.
 pub mod auth;
+/// Authorization capabilities (the `--cap` values and, from Phase B, OAuth scopes).
+pub mod capability;
+/// The admin command layer: one `AdminCommand` the CLI and HTTP API both dispatch into.
+pub mod command;
 /// Server configuration (bind address, library roots, secrets).
 pub mod config;
 /// The transport- and storage-agnostic core: entities, port traits, and the service.

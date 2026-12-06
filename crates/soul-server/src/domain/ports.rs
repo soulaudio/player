@@ -22,10 +22,38 @@ pub trait ReadSeek: std::io::Read + std::io::Seek + Send {}
 
 impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
 
+use crate::capability::Capability;
+
+/// A user as exposed to the admin surface: identity and capabilities, never
+/// the password hash.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UserView {
+    /// The user's server-local id.
+    pub id: super::UserId,
+    /// The user's login name.
+    pub name: String,
+    /// The capabilities the user holds.
+    pub caps: Vec<Capability>,
+}
+
 /// The user/credential store backing login and user provisioning.
 pub trait UserStore: Send + Sync {
     /// Verify a username/password, returning the user id on success.
     fn verify(&self, user: &str, pass: &str) -> Option<super::UserId>;
-    /// Add a user with the given credentials, returning the new user id.
-    fn add_user(&self, user: &str, pass: &str) -> anyhow::Result<super::UserId>;
+    /// Create a user with `caps`. The first user ever created in an empty
+    /// store is forced to `[Capability::All]` regardless of `caps`.
+    fn add_user(
+        &self,
+        user: &str,
+        pass: &str,
+        caps: &[Capability],
+    ) -> anyhow::Result<super::UserId>;
+    /// All users (without password hashes), ascending by id.
+    fn list(&self) -> Vec<UserView>;
+    /// Remove a user by id. `Ok(false)` if no such user existed.
+    fn remove(&self, id: super::UserId) -> anyhow::Result<bool>;
+    /// Replace a user's capability set. `Ok(false)` if no such user existed.
+    fn set_caps(&self, id: super::UserId, caps: &[Capability]) -> anyhow::Result<bool>;
+    /// Replace a user's password. `Ok(false)` if no such user existed.
+    fn set_password(&self, id: super::UserId, new_pass: &str) -> anyhow::Result<bool>;
 }

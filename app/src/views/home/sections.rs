@@ -1,14 +1,13 @@
 //! Home full-width sections: the genre-discovery pick and the crate-digging band.
 #![forbid(unsafe_code)]
 
-use rune::{Cursor, El, col, el, icon, row};
+use rune::{El, col, row};
 
 use crate::State;
 use crate::theme::Palette;
-use crate::ui::{radius, space};
+use crate::ui::space;
 use crate::views::albums::album_card;
 use crate::views::grid;
-use crate::views::icons;
 
 /// How many of the genre-discovery section's matching albums
 /// [`State::home_genre_pick`](crate::State::home_genre_pick) samples (Task 2): a
@@ -44,12 +43,13 @@ const GENRE_DISC_SLOT_BASE: usize = 2000;
 /// The Home genre-discovery section: a random genre's header ("More from
 /// {genre}") over a single aligned row of up to [`GENRE_DISC_MAX`] of its
 /// albums, re-rolling to a fresh genre on its own ~3-minute timer (the
-/// `Event::Tick` arm of `State::apply`), distinct from the crate-digging band's
-/// manually-refreshed pick. Replaces the former static Genres preview (Task 2):
-/// a genre tile with no play surface was a dead end, while a handful of its
-/// actual albums is browsable and playable like the rest of the bento. An empty
-/// library, or a chosen genre whose albums didn't survive into
-/// [`Album::genres`](crate::views::albums::Album::genres), renders nothing.
+/// `Event::Tick` arm of `State::apply`) or on the Home page's single global
+/// refresh control (`crate::refresh_home_all`). Replaces the former static
+/// Genres preview (Task 2): a genre tile with no play surface was a dead end,
+/// while a handful of its actual albums is browsable and playable like the
+/// rest of the bento. An empty library, or a chosen genre whose albums didn't
+/// survive into [`Album::genres`](crate::views::albums::Album::genres),
+/// renders nothing.
 pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
     let disc = s.home_genre_pick();
     if disc.albums.is_empty() {
@@ -88,10 +88,10 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale
         .child(tiles)
 }
 
-/// The crate-digging band: a re-rollable, visually distinct strip of album tiles
-/// that skews away from recently played albums. A trailing refresh icon-button on
-/// the header re-rolls the pick (advances the Home seed); an empty or not-yet-ready
-/// library renders nothing.
+/// The crate-digging band: a re-rollable, visually distinct strip of album
+/// tiles that skews away from recently played albums, rerolled by the Home
+/// page's single global refresh control (`crate::refresh_home_all`); an empty
+/// or not-yet-ready library renders nothing.
 pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
     let Some(albums) = s.grouped_albums_ready() else {
         return col().key("home-crate");
@@ -126,24 +126,9 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
         ));
     }
 
-    let refresh = el()
-        .key("home-crate-refresh")
-        .role("button")
-        .label(t!("home.crateDiggingRefresh").to_string())
-        .help(t!("home.crateDiggingRefresh").to_string())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .size(28.0, 28.0)
-        .radius(radius::SM)
-        .fill(p.muted)
-        .center()
-        .child(icon(&icons::REFRESH, 14.0).color(p.text_secondary))
-        .on_press(crate::refresh_home);
-    let header = super::section_header(&t!("home.crateDigging"), None, p).child(refresh);
-
     col()
         .key("home-crate")
         .gap(space::MD)
-        .child(header)
+        .child(super::section_header(&t!("home.crateDigging"), None, p))
         .child(strip)
 }

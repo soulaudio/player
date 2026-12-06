@@ -495,6 +495,24 @@ impl MediaCache {
         self.reload_custom_presence();
     }
 
+    /// Drop the CPU-resident decoded textures when the window rests (hidden to the
+    /// tray, minimised, or covered whole; wired via rune's `on_rest`). A `rune::Image`
+    /// pins its decoded RGBA for as long as the handle lives, so these four byte caches
+    /// are the half of the on-rest reclaim that rune's own renderer give-back cannot
+    /// reach. Clears only the byte caches, not the small presence maps
+    /// (`art_present`/`present_custom`): a re-show re-requests covers (warm from the
+    /// on-disk thumb cache) without re-scanning custom art or rebuilding the `MediaStore`.
+    /// Bumps the art generation for the same reason [`rebind_inner`](Self::rebind_inner)
+    /// does, so a card whose other memo fields are unchanged rebuilds on the next shown
+    /// frame and re-requests its cover instead of painting the texture just evicted.
+    pub(crate) fn drop_resident_textures(&self) {
+        self.tex.borrow_mut().clear();
+        self.placeholders.borrow_mut().clear();
+        self.gen_floor.borrow_mut().clear();
+        self.path_tex.borrow_mut().clear();
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
     fn register_on_ready(&mut self) {
         if let (Some(store), Some(ah)) = (self.store.as_mut(), self.app_handle.clone()) {
             store.on_ready(Box::new(move || {
@@ -1203,6 +1221,55 @@ mod class_tests {
         assert!(
             m.art_generation() > gen0,
             "a library rebind invalidates every art-versioned memo"
+        );
+    }
+
+    /// Resting the window drops every CPU-resident decoded texture (a `rune::Image`
+    /// pins its decoded RGBA while the handle lives) across all four byte caches, and
+    /// bumps the generation so the next shown frame re-requests covers instead of
+    /// painting a just-evicted texture. The small presence maps are left intact.
+    #[test]
+    fn drop_resident_textures_clears_every_byte_cache_and_bumps_generation() {
+        let mut m = MediaCache::new();
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let marker = || cache.rgba(1, 1, vec![1, 2, 3, 255]);
+
+        let tex_key: MapKey = (MediaRequest::TrackCover(1), 128);
+        let ph_key: MapKey = (MediaRequest::TrackCover(2), 128);
+        let seed: u64 = 42;
+        let path_key = (std::path::PathBuf::from("cover.png"), 256_u32);
+
+        m.seed_tex_for_test(tex_key.clone());
+        m.insert_texture_for_test(ph_key.clone(), 16);
+        m.gen_floor.borrow_mut().insert(seed, marker(), 4);
+        m.path_tex
+            .borrow_mut()
+            .insert(path_key.clone(), marker(), 4);
+
+        assert!(m.tex.borrow().contains(&tex_key));
+        assert!(m.placeholders.borrow().contains(&ph_key));
+        assert!(m.gen_floor.borrow().contains(&seed));
+        assert!(m.path_tex.borrow().contains(&path_key));
+
+        let gen0 = m.art_generation();
+        m.drop_resident_textures();
+
+        assert!(!m.tex.borrow().contains(&tex_key), "tex cleared on rest");
+        assert!(
+            !m.placeholders.borrow().contains(&ph_key),
+            "placeholders cleared on rest"
+        );
+        assert!(
+            !m.gen_floor.borrow().contains(&seed),
+            "gen_floor cleared on rest"
+        );
+        assert!(
+            !m.path_tex.borrow().contains(&path_key),
+            "path_tex cleared on rest"
+        );
+        assert!(
+            m.art_generation() > gen0,
+            "a re-show re-requests covers via a generation bump"
         );
     }
 

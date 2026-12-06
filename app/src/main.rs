@@ -6503,7 +6503,15 @@ fn main() -> anyhow::Result<()> {
             app_location::finish_move();
         })
         // Track focus so now-playing toasts fire only while backgrounded.
-        .on_focus(|s: &mut State, focused: bool, _tx: &mut Tx| s.focused = focused);
+        .on_focus(|s: &mut State, focused: bool, _tx: &mut Tx| s.focused = focused)
+        // When the window rests (hidden to the tray, minimised, or covered whole),
+        // rune has already given back its own renderer/GPU memory; drop the app's
+        // CPU-resident cover textures too (the decoded RGBA a `rune::Image` pins).
+        // Returns false: nothing is on screen, so there is no view to redraw.
+        .on_rest(|s: &mut State, _tx: &mut Tx| {
+            s.media.drop_resident_textures();
+            false
+        });
     let ah = app.handle();
     let _ = media_ah_cell.set(app.handle());
     // kill / Ctrl-C / a closed terminal quit like ⌘Q (quit hooks run, no crash report).

@@ -21,7 +21,7 @@ pub(super) fn rescan(ctx: &Ctx) -> Result<CommandOutput, CommandError> {
             "rescan requires a running server (not available from the CLI)".into(),
         ));
     };
-    let version = rescan.rescan(&roots.list()).map_err(CommandError::Other)?;
+    let version = rescan.rescan(roots).map_err(CommandError::Other)?;
     Ok(CommandOutput::Rescanned {
         index_version: version.0,
     })
@@ -43,6 +43,15 @@ pub(super) fn roots_add(ctx: &Ctx, path: PathBuf) -> Result<CommandOutput, Comma
     let Some(roots) = ctx.roots else {
         return Err(CommandError::BadRequest("roots store unavailable".into()));
     };
+    // Validate BEFORE touching the store: core's library scan `canonicalize`s
+    // every root and errors on one that is not a directory (typo'd/missing/a
+    // file), so persisting a bad path here would brick every later rescan.
+    if !path.is_dir() {
+        return Err(CommandError::BadRequest(format!(
+            "not a directory: {}",
+            path.display()
+        )));
+    }
     if !roots.add(path).map_err(CommandError::Other)? {
         return Err(CommandError::Conflict("root already present".into()));
     }
@@ -68,7 +77,11 @@ fn maybe_rescan(
     roots: &dyn crate::roots::RootsPort,
 ) -> Result<CommandOutput, CommandError> {
     if let Some(rescan) = ctx.rescan {
-        rescan.rescan(&roots.list()).map_err(CommandError::Other)?;
+        // Pass the roots SOURCE, not a pre-captured list: `rescan` reads the
+        // authoritative roots itself under its serialization lock, so two
+        // concurrent roots mutations can never race a stale, smaller list into
+        // the swap.
+        rescan.rescan(roots).map_err(CommandError::Other)?;
     }
     Ok(CommandOutput::Roots {
         roots: roots.list(),
@@ -114,7 +127,7 @@ mod tests {
     /// A fake [`Rescan`] that always succeeds with a fixed version.
     struct FakeRescan(u64);
     impl Rescan for FakeRescan {
-        fn rescan(&self, _roots: &[PathBuf]) -> anyhow::Result<IndexVersion> {
+        fn rescan(&self, _roots: &dyn RootsPort) -> anyhow::Result<IndexVersion> {
             Ok(IndexVersion(self.0))
         }
     }
@@ -248,20 +261,24 @@ mod tests {
 
     #[test]
     fn roots_add_duplicate_is_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let users = NoUsers;
-        let fake_roots = MutFakeRoots(Mutex::new(vec![PathBuf::from("/music")]));
+        let fake_roots = MutFakeRoots(Mutex::new(vec![root.clone()]));
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
         };
-        let err = roots_add(&ctx, PathBuf::from("/music")).unwrap_err();
+        let err = roots_add(&ctx, root).unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
     }
 
     #[test]
     fn roots_add_without_a_rescan_handle_still_persists_and_reports_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let users = NoUsers;
         let fake_roots = MutFakeRoots(Mutex::new(vec![]));
         let ctx = Ctx {
@@ -270,17 +287,19 @@ mod tests {
             rescan: None,
             roots: Some(&fake_roots),
         };
-        let out = roots_add(&ctx, PathBuf::from("/music")).unwrap();
+        let out = roots_add(&ctx, root.clone()).unwrap();
         match out {
-            CommandOutput::Roots { roots } => assert_eq!(roots, vec![PathBuf::from("/music")]),
+            CommandOutput::Roots { roots } => assert_eq!(roots, vec![root.clone()]),
             other => panic!("expected Roots, got {other:?}"),
         }
         // Persisted even with no live rescan handle (the CLI/offline case).
-        assert_eq!(fake_roots.list(), vec![PathBuf::from("/music")]);
+        assert_eq!(fake_roots.list(), vec![root]);
     }
 
     #[test]
     fn roots_add_with_a_handle_triggers_a_live_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let users = NoUsers;
         let handle = FakeRescan(9);
         let fake_roots = MutFakeRoots(Mutex::new(vec![]));
@@ -290,11 +309,32 @@ mod tests {
             rescan: Some(&handle),
             roots: Some(&fake_roots),
         };
-        let out = roots_add(&ctx, PathBuf::from("/music")).unwrap();
+        let out = roots_add(&ctx, root.clone()).unwrap();
         match out {
-            CommandOutput::Roots { roots } => assert_eq!(roots, vec![PathBuf::from("/music")]),
+            CommandOutput::Roots { roots } => assert_eq!(roots, vec![root]),
             other => panic!("expected Roots, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn roots_add_nonexistent_path_is_a_bad_request_and_does_not_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let users = NoUsers;
+        let fake_roots = MutFakeRoots(Mutex::new(vec![]));
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = roots_add(&ctx, missing).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+        assert_eq!(
+            fake_roots.list(),
+            Vec::<PathBuf>::new(),
+            "a bad path must never reach the store"
+        );
     }
 
     #[test]

@@ -18,8 +18,15 @@ use crate::domain::ports::{UserStore, UserView};
 /// HTTP adapter (which owns the live index); `None` for the CLI operator (a
 /// rescan needs the running server's in-memory index).
 pub trait Rescan: Send + Sync {
-    /// Rebuild from `roots` and swap in, returning the new version.
-    fn rescan(&self, roots: &[std::path::PathBuf]) -> anyhow::Result<crate::domain::IndexVersion>;
+    /// Rebuild from the current contents of `roots` and swap in, returning the
+    /// new version. Takes the roots SOURCE rather than a pre-captured list, so
+    /// an implementation can read it under its own serialization lock: two
+    /// concurrent roots mutations can then never race a stale, smaller list
+    /// into the swap.
+    fn rescan(
+        &self,
+        roots: &dyn crate::roots::RootsPort,
+    ) -> anyhow::Result<crate::domain::IndexVersion>;
 }
 
 /// The authority a command runs under. The CLI operator is local root (full
@@ -120,12 +127,12 @@ pub enum AdminCommand {
     Rescan,
     /// List the managed library roots.
     RootsList,
-    /// Add a library root and rescan.
+    /// Add a library root (rescans on a running server).
     RootsAdd {
         /// The root directory to add.
         path: std::path::PathBuf,
     },
-    /// Remove a library root and rescan.
+    /// Remove a library root (rescans on a running server).
     RootsRemove {
         /// The root directory to remove.
         path: std::path::PathBuf,

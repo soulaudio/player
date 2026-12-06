@@ -69,6 +69,14 @@ pub struct AppState {
     pub throttle: Arc<LoginThrottle>,
     /// The authoritative, durable library-roots store: the source of truth
     /// `rescan` reads its roots from (Phase B3).
+    ///
+    /// A running server OWNS this store's file (`roots.json`): a CLI
+    /// `admin roots-add`/`roots-remove` edit against the same file while a
+    /// server is running is not picked up until the server restarts, and may
+    /// itself be silently overwritten by a later HTTP roots mutation on the
+    /// live server (last write wins). Administer a running server through the
+    /// HTTP admin API, not the CLI; use the CLI only while the server is down,
+    /// or restart it afterward.
     pub roots: Arc<crate::roots::RootsStore>,
 }
 

@@ -86,25 +86,30 @@ impl SwappableIndex {
         self.current.load().album_refs()
     }
 
-    /// Rebuild the catalog from `roots` and atomically swap it in, returning
-    /// the new version. Durable when this index was created with a state dir.
-    /// Readers in flight keep serving the prior snapshot until they drop it.
+    /// Rebuild the catalog from the roots source `roots` and atomically swap
+    /// it in, returning the new version. Durable when this index was created
+    /// with a state dir. Readers in flight keep serving the prior snapshot
+    /// until they drop it.
     ///
-    /// Serialized by `rescan_lock`: two concurrent calls run one after the
-    /// other rather than racing, so the version allocated and the snapshot
-    /// stored always stay in the same (monotonic) order. A poisoned lock
-    /// (a prior rescan panicked mid-scan) is recovered via `into_inner`,
-    /// the guarded unit means a panic just leaves the last good snapshot in
-    /// place, there is no partial state to clean up.
-    pub fn rescan(&self, roots: &[PathBuf]) -> anyhow::Result<IndexVersion> {
+    /// Serialized by `rescan_lock`, acquired FIRST, before `roots` is read:
+    /// two concurrent calls run one after the other rather than racing, so
+    /// the version allocated and the snapshot stored always stay in the same
+    /// (monotonic) order, AND each call reads the authoritative roots list
+    /// only once it holds the lock, so a roots mutation that lands between
+    /// two rescans is never lost to a stale, smaller list captured before the
+    /// mutation. A poisoned lock (a prior rescan panicked mid-scan) is
+    /// recovered via `into_inner`, the guarded unit means a panic just leaves
+    /// the last good snapshot in place, there is no partial state to clean up.
+    pub fn rescan(&self, roots: &dyn crate::roots::RootsPort) -> anyhow::Result<IndexVersion> {
         let _guard = self
             .rescan_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let roots = roots.list();
         let next = self.next_version.fetch_add(1, Ordering::SeqCst) + 1;
         let fresh = match &self.state_dir {
-            Some(dir) => CoreIndex::scan_with_state(roots.to_vec(), dir)?,
-            None => CoreIndex::scan(roots.to_vec())?,
+            Some(dir) => CoreIndex::scan_with_state(roots, dir)?,
+            None => CoreIndex::scan(roots)?,
         };
         fresh.stamp_version(next);
         self.current.store(Arc::new(fresh));
@@ -113,7 +118,7 @@ impl SwappableIndex {
 }
 
 impl Rescan for SwappableIndex {
-    fn rescan(&self, roots: &[PathBuf]) -> anyhow::Result<IndexVersion> {
+    fn rescan(&self, roots: &dyn crate::roots::RootsPort) -> anyhow::Result<IndexVersion> {
         SwappableIndex::rescan(self, roots)
     }
 }
@@ -156,6 +161,22 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
     }
 
+    /// A [`crate::roots::RootsPort`] over a fixed roots list, for rescan tests
+    /// that only need `rescan` to read back a known set, not exercise a real
+    /// mutation (unlike the library-layer `MutFakeRoots`).
+    struct FixedRoots(Vec<PathBuf>);
+    impl crate::roots::RootsPort for FixedRoots {
+        fn list(&self) -> Vec<PathBuf> {
+            self.0.clone()
+        }
+        fn add(&self, _root: PathBuf) -> anyhow::Result<bool> {
+            unreachable!("these tests never add a root")
+        }
+        fn remove(&self, _root: &Path) -> anyhow::Result<bool> {
+            unreachable!("these tests never remove a root")
+        }
+    }
+
     /// `version()` must always report the version stamped on the snapshot it
     /// is actually serving: strictly increasing across rescans, and equal to
     /// the value `rescan` itself returned. This is the regression guard for
@@ -166,7 +187,9 @@ mod tests {
         let idx = SwappableIndex::scan(vec![testdata_dir()]).expect("initial scan");
         let v0 = idx.version();
 
-        let v1 = idx.rescan(&[testdata_dir()]).expect("first rescan");
+        let v1 = idx
+            .rescan(&FixedRoots(vec![testdata_dir()]))
+            .expect("first rescan");
         assert!(v1.0 > v0.0, "rescan must bump the version");
         assert_eq!(
             idx.version(),
@@ -174,7 +197,9 @@ mod tests {
             "version() must match what the first rescan returned"
         );
 
-        let v2 = idx.rescan(&[testdata_dir()]).expect("second rescan");
+        let v2 = idx
+            .rescan(&FixedRoots(vec![testdata_dir()]))
+            .expect("second rescan");
         assert!(v2.0 > v1.0, "a second rescan must bump the version again");
         assert_eq!(
             idx.version(),
@@ -193,11 +218,15 @@ mod tests {
     fn sequential_rescans_yield_strictly_increasing_versions() {
         let idx = SwappableIndex::scan(vec![testdata_dir()]).expect("initial scan");
 
-        let v1 = idx.rescan(&[testdata_dir()]).expect("first rescan");
+        let v1 = idx
+            .rescan(&FixedRoots(vec![testdata_dir()]))
+            .expect("first rescan");
         assert_eq!(v1, IndexVersion(2));
         assert_eq!(idx.version(), v1);
 
-        let v2 = idx.rescan(&[testdata_dir()]).expect("second rescan");
+        let v2 = idx
+            .rescan(&FixedRoots(vec![testdata_dir()]))
+            .expect("second rescan");
         assert_eq!(v2, IndexVersion(3));
         assert_eq!(idx.version(), v2);
     }
@@ -210,7 +239,9 @@ mod tests {
     fn bytes_and_version_after_rescan_matches_the_new_snapshot() {
         let idx = SwappableIndex::scan(vec![testdata_dir()]).expect("initial scan");
 
-        let bumped = idx.rescan(&[testdata_dir()]).expect("rescan");
+        let bumped = idx
+            .rescan(&FixedRoots(vec![testdata_dir()]))
+            .expect("rescan");
         let (bytes, version) = idx.bytes_and_version().expect("bytes_and_version");
 
         assert_eq!(

@@ -30,17 +30,14 @@ pub struct RootsStore {
     state: Mutex<RootsState>,
 }
 
-/// Whether two root paths denote the same root (case-insensitive on Windows).
+/// Whether two root paths denote the same root. Delegates to
+/// [`crate::index::normalized_root`] (the scanner's own component-wise root
+/// identity, case-folded on Windows), so the store's dedupe/remove always
+/// agrees with which roots `source_uid_of` treats as one and the same, e.g.
+/// `E:/Music` and `E:\Music` compare equal, not just a case-insensitive
+/// string compare.
 fn same_root(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    crate::index::normalized_root(a) == crate::index::normalized_root(b)
 }
 
 impl RootsStore {

@@ -66,10 +66,21 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     // when the store file is absent, so an unmodified deployment scans
     // exactly the configured roots, but a store that already exists (prior
     // roots-add/roots-remove edits) is never clobbered by the config.
+    let roots_path = roots_store_path(&cfg);
+    let seeded_from_config = !roots_path.exists();
     let roots = Arc::new(soul_server::roots::RootsStore::open(
-        &roots_store_path(&cfg),
+        &roots_path,
         &cfg.roots,
     )?);
+    tracing::info!(
+        source = if seeded_from_config {
+            "config seed (no existing roots.json)"
+        } else {
+            "existing roots.json"
+        },
+        root_count = roots.list().len(),
+        "loaded library roots"
+    );
     // Persist the library identity durably under `state_dir` so each root's
     // `source_uid` + uids survive a restart (a remote client's playlist refs stay
     // valid), instead of minting a fresh namespace every launch.

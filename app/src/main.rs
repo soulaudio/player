@@ -2841,6 +2841,28 @@ impl State {
             .collect()
     }
 
+    /// Home's "recently played" list: the currently-playing track first (it is the
+    /// most recent thing, and a play only enters the history log when the track
+    /// advances, so without this the now-playing track would not show until it
+    /// ends), then the recorded history, newest-first, deduped, capped at `limit`.
+    pub(crate) fn home_recents(&self, limit: usize) -> Vec<&TrackView> {
+        let mut out: Vec<&TrackView> = Vec::with_capacity(limit);
+        if let Some(np) = self.now_playing_id.and_then(|id| self.track(id)) {
+            out.push(np);
+        }
+        for t in self.recently_played(limit) {
+            if out.len() >= limit {
+                break;
+            }
+            if out.iter().any(|x| x.id == t.id) {
+                continue;
+            }
+            out.push(t);
+        }
+        out.truncate(limit);
+        out
+    }
+
     /// Tracks ranked by lifetime play count, resolved to current library
     /// tracks. Unresolvable refs are skipped.
     #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller

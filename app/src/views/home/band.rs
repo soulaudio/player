@@ -320,7 +320,9 @@ pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     let history_on = s.history.enabled();
     let (month, day) = today_month_day();
     let capsule = s.time_capsule(month, day, CAPSULE_SPAN_DAYS, 1);
-    let recent = s.recently_played(SMALL_TILES);
+    // Now-playing first so playing something shows in recents immediately (a play
+    // only enters the history log on advance). See `State::home_recents`.
+    let recent = s.home_recents(SMALL_TILES);
     let albums = s.grouped_albums_ready();
     let home_picks = s.home_picks();
     let plan = band_plan(

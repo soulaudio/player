@@ -291,6 +291,31 @@ fn clicking_an_album_card_artist_opens_that_artist() {
     assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
 }
 
+/// Home's recents put the currently-playing track first so playing something shows
+/// up immediately (a play only enters the history log when the track advances).
+#[test]
+fn home_recents_puts_now_playing_first() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        album_track(1, "A"),
+        album_track(2, "B"),
+        album_track(3, "C"),
+    ];
+    s.now_playing_id = Some(2);
+    let r = s.home_recents(4);
+    assert_eq!(
+        r.first().map(|t| t.id),
+        Some(2),
+        "the now-playing track must be first in Home recents"
+    );
+    // Offline tracks mint no durable uid, so history resolves empty; the now-playing
+    // track is the sole entry and appears exactly once (deduped).
+    assert_eq!(r.iter().filter(|t| t.id == 2).count(), 1);
+    // Nothing playing -> empty (no history recorded in this offline harness).
+    s.now_playing_id = None;
+    assert!(s.home_recents(4).is_empty());
+}
+
 /// Clicking the playing track's artist (on the Now Playing page / player bar / queue
 /// row, which share the artist-link helper) navigates to that artist's page.
 #[test]

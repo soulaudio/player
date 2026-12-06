@@ -71,6 +71,15 @@ const HERO_GEN_PX: f32 = 256.0;
 /// Padding around the page content so the art and sections breathe (this is a
 /// focused destination, not a dense list).
 const PAGE_PAD: f32 = 48.0;
+/// Tighter page padding on a phone-width (mobile) pane: the generous desktop inset would
+/// eat ~96pt of a 320pt window, leaving no room for the cover. See [`page_pad`].
+const PAGE_PAD_MOBILE: f32 = 20.0;
+
+/// The page's edge padding for the current layout: generous on desktop, tight on a
+/// phone-width pane so the cover + sections keep real width.
+fn page_pad(mobile: bool) -> f32 {
+    if mobile { PAGE_PAD_MOBILE } else { PAGE_PAD }
+}
 
 /// The Now Playing content page: the big hero cover with navigational
 /// title/artist/album on the left, a "More from this artist" strip + the album's
@@ -89,13 +98,14 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let pane_w = dims.map(|[w, _]| w);
     let pane_h = dims.map(|[_, h]| h);
     let side = cover_side(mobile, pane_w, pane_h);
+    let pad = page_pad(mobile);
 
     // The context column's own width: capped on a wide pane (so the cover+context group
     // stays a centred block), or the full content width when it stacks under the cover.
     let ctx_w = if mobile {
-        pane_w.map(|w| w - 2.0 * PAGE_PAD)
+        pane_w.map(|w| w - 2.0 * pad)
     } else {
-        pane_w.map(|w| (w - side - space::SECTION - 2.0 * PAGE_PAD).clamp(CONTEXT_MIN, CONTEXT_MAX))
+        pane_w.map(|w| (w - side - space::SECTION - 2.0 * pad).clamp(CONTEXT_MIN, CONTEXT_MAX))
     };
     let context = context_column(s, p, scale, ctx_w);
 
@@ -107,13 +117,20 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let has_ctx = context.is_some();
     let hero = cover_hero(s, p, scale, side);
     let top = if mobile {
-        let mut c = col()
-            .key("np-top")
-            .min_w(0.0)
-            .gap(space::SECTION)
-            .child(row().key("np-hero-row").justify_center().child(hero));
+        // Stacked: the cover centred over the context column, both bounded to the content
+        // width (`ctx_w`). `w_full` on the hero row centres the cover when the pane is wider
+        // than it; bounding the context (like the desktop branch) stops a wide card/heading's
+        // min-content from latching the whole page wider than a phone-width pane.
+        let cw = ctx_w.unwrap_or(CONTEXT_MAX);
+        let mut c = col().key("np-top").min_w(0.0).gap(space::SECTION).child(
+            row()
+                .key("np-hero-row")
+                .w_full()
+                .justify_center()
+                .child(hero),
+        );
         if let Some(ctx) = context {
-            c = c.child(ctx);
+            c = c.child(ctx.w(cw).min_w(0.0));
         }
         c
     } else {
@@ -171,7 +188,7 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 })
                 .scroll_edge_fade(24.0)
                 .child(
-                    col().key("np-inner").w_full().padding(PAGE_PAD).child(
+                    col().key("np-inner").w_full().padding(pad).child(
                         row()
                             .key("np-center")
                             .w_full()
@@ -250,10 +267,15 @@ fn ease(t: f32) -> f32 {
 /// `COVER_FALLBACK` until the pane is first measured.
 fn cover_side(mobile: bool, pane_w: Option<f32>, pane_h: Option<f32>) -> f32 {
     if mobile {
-        return COVER_MOBILE;
+        // Fit the cover to the content width (pane minus the mobile padding), capped at the
+        // mobile size: a phone-width pane (the 320pt window floor) must not push a fixed 360pt
+        // cover off the right edge. `max(0.0)` guards a degenerate sub-padding pane.
+        return pane_w.map_or(COVER_MOBILE, |w| {
+            COVER_MOBILE.min(w - 2.0 * page_pad(true)).max(0.0)
+        });
     }
     let by_w = pane_w.map_or(COVER_FALLBACK, |w| w * COVER_FRACTION);
-    let by_h = pane_h.map_or(COVER_MAX, |h| h - COVER_TEXT_H - 2.0 * PAGE_PAD);
+    let by_h = pane_h.map_or(COVER_MAX, |h| h - COVER_TEXT_H - 2.0 * page_pad(false));
     by_w.min(by_h).clamp(COVER_MIN, COVER_MAX)
 }
 
@@ -586,6 +608,34 @@ mod tests {
         assert_eq!(track_meta_caption(&s, &sparse).as_deref(), Some("1:00"));
         // A track with nothing to show yields no caption at all.
         assert_eq!(track_meta_caption(&s, &TrackView::default()), None);
+    }
+
+    #[test]
+    fn cover_side_scales_on_desktop_and_fits_the_pane_on_mobile() {
+        // Desktop: scales with the pane width, clamped into [COVER_MIN, COVER_MAX].
+        let wide = cover_side(false, Some(1360.0), Some(900.0));
+        assert!(
+            (COVER_MIN..=COVER_MAX).contains(&wide),
+            "desktop cover clamps into range, got {wide}"
+        );
+        // Mobile with a roomy pane keeps the full mobile cover size.
+        let roomy = cover_side(true, Some(640.0), Some(900.0));
+        assert!(
+            (roomy - COVER_MOBILE).abs() < 1.0,
+            "a roomy mobile pane keeps COVER_MOBILE, got {roomy}"
+        );
+        // Mobile at the 320pt window floor: the cover must FIT the content area
+        // (pane - 2*PAGE_PAD_MOBILE = 280pt), never the fixed 360 that used to run off-edge.
+        let narrow = cover_side(true, Some(320.0), Some(760.0));
+        let content_w = 320.0 - 2.0 * PAGE_PAD_MOBILE;
+        assert!(
+            narrow <= content_w + 0.1 && narrow > 0.0,
+            "narrow mobile cover fits the {content_w}pt content area, got {narrow}"
+        );
+        assert!(
+            narrow < COVER_MOBILE,
+            "the narrow cover is smaller than the fixed mobile size, got {narrow}"
+        );
     }
 
     #[test]

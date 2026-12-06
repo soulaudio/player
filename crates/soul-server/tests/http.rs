@@ -1518,6 +1518,27 @@ async fn admin_command_is_forbidden_without_users_manage() {
 }
 
 #[tokio::test]
+async fn http_users_manage_user_cannot_self_escalate() {
+    let (router, _dir, services, _signer) = test_router();
+    let member = services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::UsersManage],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_set_caps", "id": member, "caps": ["*"] }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn admin_command_remove_unknown_user_is_404() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await;

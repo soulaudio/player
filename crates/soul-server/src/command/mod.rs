@@ -13,11 +13,52 @@ use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::{UserStore, UserView};
 
-/// The ports a command runs against. Phase A's user commands need only the
-/// user store; later phases extend this with the index, roots, and metrics.
+/// The authority a command runs under. The CLI operator is local root (full
+/// authority, not a stored user); an HTTP caller is the token's user and the
+/// capabilities carried in its scope.
+pub enum Actor {
+    /// The local CLI operator: implicit full authority. Exempt from the
+    /// actor-relative guards (grant-subset, target-subset, self-target), but
+    /// still subject to the last-admin guard.
+    Operator,
+    /// A token-authenticated user acting with its granted capabilities.
+    User {
+        /// The acting user's id.
+        id: UserId,
+        /// The capabilities carried in the acting user's token.
+        caps: Vec<Capability>,
+    },
+}
+
+impl Actor {
+    /// Whether this actor's own capabilities include every capability in
+    /// `caps`. `Operator` holds everything; a `User` must hold each
+    /// (via [`Capability::grants`], so `All` satisfies any).
+    #[must_use]
+    pub fn holds_all_of(&self, caps: &[Capability]) -> bool {
+        match self {
+            Actor::Operator => true,
+            Actor::User { caps: held, .. } => caps.iter().all(|c| Capability::grants(held, *c)),
+        }
+    }
+
+    /// This actor's user id, or `None` for the CLI operator.
+    #[must_use]
+    pub fn user_id(&self) -> Option<UserId> {
+        match self {
+            Actor::Operator => None,
+            Actor::User { id, .. } => Some(*id),
+        }
+    }
+}
+
+/// The ports and caller a command runs against. Later phases extend this with
+/// the index, roots, and metrics.
 pub struct Ctx<'a> {
     /// The user/credential store.
     pub users: &'a dyn UserStore,
+    /// The caller's authority (used by the user-mutation guards).
+    pub actor: Actor,
 }
 
 /// Every admin action, as one value. Parsed from CLI argv (`clap`) or an HTTP
@@ -97,9 +138,10 @@ pub enum CommandError {
     /// No or invalid credential: 401 (used by the HTTP adapter in Phase B).
     #[error("unauthorized")]
     Unauthorized,
-    /// The caller lacks the required capability: 403.
-    #[error("forbidden: requires capability {0}")]
-    Forbidden(&'static str),
+    /// The caller is not permitted this action (missing capability, or an
+    /// actor-relative guard): 403.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     /// The target does not exist: 404.
     #[error("not found")]
     NotFound,
@@ -149,7 +191,10 @@ pub fn authorize(cmd: &AdminCommand, held: &[Capability]) -> Result<(), CommandE
     if Capability::grants(held, required) {
         Ok(())
     } else {
-        Err(CommandError::Forbidden(required.scope()))
+        Err(CommandError::Forbidden(format!(
+            "requires capability {}",
+            required.scope()
+        )))
     }
 }
 
@@ -219,7 +264,10 @@ mod tests {
     #[test]
     fn user_add_forces_first_user_to_all() {
         let users = MemUsers::default();
-        let ctx = Ctx { users: &users };
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+        };
         let out = AdminCommand::UserAdd {
             name: "bob".into(),
             password: "pw".into(),
@@ -239,7 +287,10 @@ mod tests {
     #[test]
     fn user_remove_unknown_is_not_found() {
         let users = MemUsers::default();
-        let ctx = Ctx { users: &users };
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+        };
         let err = AdminCommand::UserRemove { id: 99 }.run(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::NotFound));
     }
@@ -247,7 +298,10 @@ mod tests {
     #[test]
     fn user_add_duplicate_is_conflict() {
         let users = MemUsers::default();
-        let ctx = Ctx { users: &users };
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+        };
         AdminCommand::UserAdd {
             name: "a".into(),
             password: "pw".into(),
@@ -293,9 +347,75 @@ mod tests {
         let cmd = AdminCommand::UserList;
         assert!(matches!(
             authorize(&cmd, &[Capability::Stream]),
-            Err(CommandError::Forbidden("users:manage"))
+            Err(CommandError::Forbidden(ref m)) if m.contains("users:manage")
         ));
         assert!(authorize(&cmd, &[Capability::All]).is_ok());
         assert!(authorize(&cmd, &[Capability::UsersManage]).is_ok());
+    }
+
+    #[test]
+    fn a_non_admin_user_cannot_grant_caps_it_does_not_hold() {
+        let users = MemUsers::default();
+        users.add_user("admin", "pw", &[]).unwrap(); // first -> All
+        let member = users
+            .add_user("member", "pw", &[Capability::UsersManage])
+            .unwrap();
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::User {
+                id: member,
+                caps: vec![Capability::UsersManage],
+            },
+        };
+        // Try to create a user holding `*` while only holding users:manage.
+        let err = AdminCommand::UserAdd {
+            name: "x".into(),
+            password: "pw".into(),
+            caps: vec![Capability::All],
+        }
+        .run(&ctx)
+        .unwrap_err();
+        assert!(matches!(err, CommandError::Forbidden(_)));
+    }
+
+    #[test]
+    fn a_user_cannot_change_its_own_caps() {
+        let users = MemUsers::default();
+        users.add_user("admin", "pw", &[]).unwrap();
+        let member = users
+            .add_user("member", "pw", &[Capability::UsersManage])
+            .unwrap();
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::User {
+                id: member,
+                caps: vec![Capability::UsersManage],
+            },
+        };
+        let err = AdminCommand::UserSetCaps {
+            id: member,
+            caps: vec![Capability::All],
+        }
+        .run(&ctx)
+        .unwrap_err();
+        assert!(matches!(err, CommandError::Forbidden(_)));
+    }
+
+    #[test]
+    fn the_operator_may_grant_anything() {
+        let users = MemUsers::default();
+        users.add_user("admin", "pw", &[]).unwrap();
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+        };
+        // Operator creates an all-capped user: allowed.
+        AdminCommand::UserAdd {
+            name: "x".into(),
+            password: "pw".into(),
+            caps: vec![Capability::All],
+        }
+        .run(&ctx)
+        .expect("operator may grant All");
     }
 }

@@ -26,6 +26,11 @@ pub(super) fn add(
         ));
     }
     let name = name.trim();
+    if !ctx.actor.holds_all_of(caps) {
+        return Err(CommandError::Forbidden(
+            "cannot grant capabilities you do not hold".into(),
+        ));
+    }
     let id = ctx
         .users
         .add_user(name, password, caps)
@@ -88,6 +93,16 @@ pub(super) fn set_caps(
     id: UserId,
     caps: &[Capability],
 ) -> Result<CommandOutput, CommandError> {
+    if ctx.actor.user_id() == Some(id) {
+        return Err(CommandError::Forbidden(
+            "cannot change your own capabilities".into(),
+        ));
+    }
+    if !ctx.actor.holds_all_of(caps) {
+        return Err(CommandError::Forbidden(
+            "cannot grant capabilities you do not hold".into(),
+        ));
+    }
     if ctx.users.set_caps(id, caps).map_err(CommandError::Other)? {
         Ok(CommandOutput::Done)
     } else {

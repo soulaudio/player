@@ -9005,7 +9005,10 @@ fn selecting_a_template_preset_persists() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Tall enough that the managed-library card (below the new Listening
+    // History card) is inside the viewport, a click only lands on a visible
+    // control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1100.0), env);
     rt.frame(0.0);
     // Open the template dropdown, then settle its enter transition (it fades in
     // from opacity 0, so the option isn't hit-testable until it finishes).
@@ -9038,7 +9041,10 @@ fn multi_disc_choice_composes_and_persists_the_template() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Tall enough that the managed-library card (below the new Listening
+    // History card) is inside the viewport, a click only lands on a visible
+    // control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1100.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-template");
     rt.settle_all();
@@ -9113,9 +9119,10 @@ fn toggling_strategy_persists() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    // Tall enough that the Copy/Move row (below the Multi-disc albums picker)
-    // is inside the viewport, a click only lands on a visible control.
-    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    // Tall enough that the Copy/Move row (below the Multi-disc albums picker,
+    // itself below the new Listening History card) is inside the viewport, a
+    // click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1300.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-move");
     assert_eq!(
@@ -19603,4 +19610,77 @@ fn time_capsule_matches_the_date_window_and_totals_aggregate_raw_events() {
     assert_eq!(totals.plays, 3);
     assert_eq!(totals.listened_ms, 200_000 + 180_000 + 50_000);
     assert_eq!(totals.distinct_tracks, 3);
+}
+
+// --- Listening history: Settings UI handlers (Task 8) --------------------
+
+/// `set_history_enabled` flips the store's live flag and persists it, in both
+/// directions, and is idempotent (setting the same value twice is a no-op,
+/// not an error).
+#[test]
+fn set_history_enabled_toggles_state_store_and_config() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    assert!(!s.history.enabled(), "off by default");
+
+    set_history_enabled(&mut s, true);
+    assert!(s.history.enabled() && config::load_history_enabled());
+    set_history_enabled(&mut s, true);
+    assert!(
+        s.history.enabled() && config::load_history_enabled(),
+        "idempotent when already on"
+    );
+
+    set_history_enabled(&mut s, false);
+    assert!(!s.history.enabled() && !config::load_history_enabled());
+    set_history_enabled(&mut s, false);
+    assert!(
+        !s.history.enabled() && !config::load_history_enabled(),
+        "idempotent when already off"
+    );
+}
+
+/// `request_clear_history` only arms the confirm flag, it does not touch the
+/// log; `confirm_clear_history` then empties the log and clears the flag.
+#[test]
+fn confirm_clear_history_empties_the_store() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    set_history_enabled(&mut s, true);
+    s.history
+        .record(qualified_play(history_track_ref(1), 1_000, 200_000));
+    assert_eq!(s.history.history().len(), 1);
+
+    request_clear_history(&mut s);
+    assert!(s.history_clear_confirm);
+    assert_eq!(
+        s.history.history().len(),
+        1,
+        "requesting the confirm does not clear anything yet"
+    );
+
+    confirm_clear_history(&mut s);
+    assert_eq!(s.history.history().len(), 0);
+    assert!(!s.history_clear_confirm);
+}
+
+/// `cancel_clear_history` only drops the confirm flag; it never touches the
+/// log.
+#[test]
+fn cancel_clear_history_only_clears_the_flag() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    set_history_enabled(&mut s, true);
+    s.history
+        .record(qualified_play(history_track_ref(1), 1_000, 200_000));
+
+    request_clear_history(&mut s);
+    assert!(s.history_clear_confirm);
+    cancel_clear_history(&mut s);
+    assert!(!s.history_clear_confirm);
+    assert_eq!(
+        s.history.history().len(),
+        1,
+        "cancelling never clears the log"
+    );
 }

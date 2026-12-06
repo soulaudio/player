@@ -767,10 +767,9 @@ struct State {
     /// [`State::record_tick`] (hooked at the top of the `Event::Tick` arm) and
     /// best-effort finalized on app exit (`flush_on_exit`).
     history: history::HistoryStore,
-    /// Settings -> Privacy "Clear listening history" destructive-action
-    /// confirm step: `true` while the confirm is shown. `None`-like default
-    /// is `false` (closed).
-    #[allow(dead_code)] // wired in Task 8
+    /// Settings -> Music Data -> Listening History "Clear history"
+    /// destructive-action confirm step: `true` while the confirm is shown.
+    /// `None`-like default is `false` (closed).
     history_clear_confirm: bool,
     /// A frame-interpolated playhead (seconds): snapped to `position_secs` on every
     /// 8 Hz `Tick`, advanced by the frame delta in between while playing. The lyrics
@@ -2642,7 +2641,6 @@ impl State {
     /// Lifetime listening totals (plays, listened ms, distinct tracks), a raw
     /// aggregate over the stored log independent of whether a ref still
     /// resolves to a current library track.
-    #[allow(dead_code)] // wired in Task 8 (settings summary)
     pub(crate) fn listening_totals(&self) -> soul_audio_history::Totals {
         self.history.totals()
     }
@@ -3815,6 +3813,62 @@ pub(crate) fn set_artist_credit_view(s: &mut State, view: config::ArtistCreditVi
 pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     s.minimize_to_tray = on;
     config::save_minimize_to_tray(on);
+}
+
+/// Set + persist whether listening history is recorded at all (Settings -> Music
+/// Data -> Listening History "Record listening history" toggle). Turning it off
+/// stops new recording; it does not erase what is already stored, only "Clear
+/// history" (`confirm_clear_history`) does that.
+pub(crate) fn set_history_enabled(s: &mut State, on: bool) {
+    s.history.set_enabled(on);
+    config::save_history_enabled(on);
+}
+
+/// Set + persist whether listening history is also shared with connected remote
+/// servers (the Listening History card's sub-toggle). Stage A only persists the
+/// preference, nothing consumes it until a later sync path exists; `s` stays in
+/// the signature for symmetry with the other Settings toggles, and so that
+/// future sync hook has state to act on.
+pub(crate) fn set_history_share_servers(_s: &mut State, on: bool) {
+    config::save_history_share_servers(on);
+}
+
+/// Set + persist the listening-history retention window (Settings -> Music
+/// Data -> Listening History), then immediately prune anything now outside it
+/// (via `State::history_retention_cutoff`), so the effect is visible right
+/// away, not just on the next load.
+pub(crate) fn set_history_retention(s: &mut State, token: &str) {
+    config::save_history_retention(token);
+    if let Some(cutoff) = State::history_retention_cutoff(token, now_unix_secs()) {
+        s.history.prune(cutoff);
+    }
+}
+
+/// Open the "Clear listening history" destructive-action confirm (the Clear
+/// button in the Listening History card).
+pub(crate) fn request_clear_history(s: &mut State) {
+    s.history_clear_confirm = true;
+}
+
+/// Dismiss the clear-history confirm without clearing anything.
+pub(crate) fn cancel_clear_history(s: &mut State) {
+    s.history_clear_confirm = false;
+}
+
+/// Confirmed: empty the listening-history log, in memory and on disk, and
+/// close the confirm.
+pub(crate) fn confirm_clear_history(s: &mut State) {
+    s.history.clear();
+    s.history_clear_confirm = false;
+}
+
+/// Write the whole listening-history log to `path` as JSON (the Export button;
+/// `path` comes from the native save-file dialog in the view, the only way the
+/// app opens a file dialog, see `views::dialog`/`FileDialogOptions` siblings).
+/// Best-effort: a write failure is silently dropped, mirroring
+/// `export_eq`/`export_profile`.
+pub(crate) fn export_history(s: &State, path: &std::path::Path) {
+    let _ = s.history.export_json(path);
 }
 
 /// What a window-close should do: either hide the window (keep running in the tray) or

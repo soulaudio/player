@@ -872,18 +872,18 @@ mod tests {
     const RATE: u32 = 48_000;
     const FRAMES: u64 = 4_000; // >> deck block, so a track spans several pumps
 
-    /// A player over NullSink/ConstDecoder with a 1-second prev threshold.
+    /// A player over NullSink/ConstDecoder with the production ~3 s prev threshold.
     fn player() -> ServicePlayer<NullSink, ConstDecoder> {
-        player_with_threshold(u64::from(RATE))
+        player_with_threshold(3000)
     }
 
-    /// A player over NullSink/ConstDecoder with a custom prev threshold, so a
-    /// short ConstDecoder track can deterministically outrun (or stay under)
-    /// it, the 1 s default is unreachable on a 4000-frame track.
-    fn player_with_threshold(prev_restart_frames: u64) -> ServicePlayer<NullSink, ConstDecoder> {
+    /// A player over NullSink/ConstDecoder with a custom prev threshold in
+    /// MILLISECONDS, so a short ConstDecoder track can deterministically outrun
+    /// (or stay under) it; the ~3 s default is unreachable on a 4000-frame track.
+    fn player_with_threshold(prev_restart_ms: u64) -> ServicePlayer<NullSink, ConstDecoder> {
         let deck = Deck::new(NullSink::new(RATE, 2), Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        Player::new(engine, prev_restart_frames)
+        Player::new(engine, prev_restart_ms)
     }
 
     /// Run the open/pump loop `cycles` times, feeding a ConstDecoder for each
@@ -1352,10 +1352,9 @@ mod tests {
     /// A player over `sink` (a mock EXCLUSIVE sink) so `maybe_switch_native_rate` sees
     /// `exclusive() == true` and acts (a `NullSink` player is shared and never reopens).
     fn exclusive_player_with(sink: ExclusiveSink) -> ServicePlayer<ExclusiveSink, ConstDecoder> {
-        let rate = sink.rate;
         let deck = Deck::new(sink, Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        Player::new(engine, u64::from(rate))
+        Player::new(engine, 3000)
     }
 
     fn exclusive_player(rate: u32) -> ServicePlayer<ExclusiveSink, ConstDecoder> {
@@ -1526,7 +1525,7 @@ mod tests {
         let mut applied = shared;
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -1633,7 +1632,7 @@ mod tests {
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -1731,7 +1730,7 @@ mod tests {
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -1826,7 +1825,7 @@ mod tests {
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -1922,7 +1921,7 @@ mod tests {
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -2009,7 +2008,7 @@ mod tests {
         let mut applied = shared.clone();
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -2107,7 +2106,7 @@ mod tests {
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // starts shared
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -2193,7 +2192,7 @@ mod tests {
             Quality::Hq,
         );
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -2278,7 +2277,7 @@ mod tests {
             Quality::Hq,
         );
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -2361,7 +2360,7 @@ mod tests {
             Quality::Hq,
         );
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 48_000);
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
         let desired = OutputConfig {
             device: Some("DAC".into()),
             exclusive: true,
@@ -2518,11 +2517,11 @@ mod tests {
 
     #[test]
     fn prev_restarts_when_past_threshold_else_steps_back() {
-        // Use a small threshold (FRAMES/4 = 1000 frames) so the 4000-frame
-        // ConstDecoder track can both outrun it (restart branch) and sit under
-        // it (step-back branch). Advance to track 1 and play past the threshold,
-        // then Prev must restart track 1 (seek 0, cursor stays).
-        let mut p = player_with_threshold(FRAMES / 4);
+        // Use a small threshold so the 4000-frame ConstDecoder track can both outrun it (restart
+        // branch) and sit under it (step-back branch). 20 ms = 20 * RATE/1000 = 960 frames at
+        // 48 kHz, just under the ~1000-frame position reached below; `prev` converts the ms at the
+        // track's source rate, so this is the ~mid-track threshold the old FRAMES/4 frame count was.
+        let mut p = player_with_threshold(20);
         apply_command(
             &mut p,
             Command::PlayContext {
@@ -2583,7 +2582,7 @@ mod tests {
     fn cap_player() -> ServicePlayer<CapturingSink, ConstDecoder> {
         let deck = Deck::new(CapturingSink::new(RATE, 2), Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        Player::new(engine, u64::from(RATE))
+        Player::new(engine, 3000)
     }
 
     /// Drive the open/pump loop `cycles` times, providing a `ConstDecoder` per
@@ -2771,7 +2770,7 @@ mod tests {
     fn cap_player_named(name: &str) -> ServicePlayer<CapturingSink, ConstDecoder> {
         let deck = Deck::new(CapturingSink::new_named(RATE, 2, name), Quality::Hq);
         let engine = Engine::new(deck, queue_for(Vec::new()));
-        Player::new(engine, u64::from(RATE))
+        Player::new(engine, 3000)
     }
 
     /// Song 0 is tiny; the others are millions (all 24-bit-safe), so the captured

@@ -1567,14 +1567,21 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 /// after a rescan renumbered ids. Order matters: `s.library`/`s.sources` are already
 /// refreshed by every caller before this runs, so `host.core_library()` always reflects
 /// the swap that just happened.
-pub(crate) fn reapply_sort(s: &mut State) {
+pub(crate) fn reapply_sort(s: &mut State, streaming: bool) {
     if s.sort_axis != BrowseAxis::ArtistAlbumTrack {
         s.library = s.host.views_by(s.sort_axis);
     }
     if let Some(key) = s.loudness_sort {
         sort_by_loudness(&mut s.library, key);
     }
-    s.media.rebind_library(&s.host);
+    // A streaming-scan partial (append-only) keeps the durable cover textures rather than
+    // clearing them all, so on-screen covers don't flicker on every partial (soul-player-ng#534);
+    // the final `apply_watch` at scan end passes `streaming = false` for the authoritative clear.
+    if streaming {
+        s.media.rebind_library_streaming(&s.host);
+    } else {
+        s.media.rebind_library(&s.host);
+    }
     // Every caller above has just refreshed `s.library` from the host (this is the
     // one place that happens), so this is also the single choke point for a
     // library change: re-roll the Home page's picks once per change, so a rescan

@@ -19734,6 +19734,6 @@ fn reapply_sort_rerolls_the_home_seed() {
     let _g = crate::config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::recording());
     let before = s.home_seed();
-    reapply_sort(&mut s);
+    reapply_sort(&mut s, false);
     assert_ne!(s.home_seed(), before);
 }

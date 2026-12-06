@@ -53,6 +53,19 @@ const GEN_FLOOR_PX: u32 = 32;
 /// hero of the SAME source never collide on one texture. The request is core's `MediaRequest`.
 pub(crate) type MapKey = (soul_player_host::media::MediaRequest, u32);
 
+/// Whether a cover request's key is STABLE across a streaming-scan partial (an append-only
+/// rescan that renumbers the volatile track/artist ids but NOT album uids, generated seeds, scan
+/// (source, album, index) triples, or custom-cover slugs). A durable entry survives a partial
+/// without going stale; a volatile one (`TrackCover`/`ArtistAvatar`) must be evicted. See
+/// `MediaCache::rebind_library`'s streaming branch.
+fn is_durable_cover(req: &soul_player_host::media::MediaRequest) -> bool {
+    use soul_player_host::media::MediaRequest as R;
+    matches!(
+        req,
+        R::AlbumCover { .. } | R::Generated(_) | R::Scan { .. } | R::Custom(_)
+    )
+}
+
 /// The display-size to tier rule (ported from the deleted `media/key.rs`): a tile (<= 512
 /// device px) draws Thumb; a larger request draws Full.
 pub(crate) fn tier_for(want: DisplaySize) -> Tier {
@@ -216,6 +229,16 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         if let Some(e) = self.map.remove(k) {
             self.bytes -= e.size;
             self.recency.remove(&e.tick);
+        }
+    }
+    /// Drop every entry whose key does NOT satisfy `keep`, leaving the rest (with their byte
+    /// accounting + recency intact). A streaming-scan partial uses this to evict only the
+    /// volatile-id cover textures while KEEPING the durable ones, so those do not flicker
+    /// (GPU re-upload) on every partial. Collect-then-remove to avoid borrowing `self` twice.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+        let drop: Vec<K> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
+        for k in &drop {
+            self.remove(k);
         }
     }
     /// Drop every entry and reset the byte count to zero. Used by `MediaCache::rebind_library`:
@@ -411,8 +434,33 @@ impl MediaCache {
     /// now owns the reassigned id - the "every track shows one wrong cover" bug. The cost (a few
     /// evicted textures, re-decoded on next request) is paid only on a rescan, and is cheap.
     pub(crate) fn rebind_library(&mut self, host: &PlayerHandle) {
-        self.tex.borrow_mut().clear();
-        self.placeholders.borrow_mut().clear();
+        self.rebind_inner(host, false);
+    }
+
+    /// Like [`rebind_library`](Self::rebind_library) but for a STREAMING-scan partial (an
+    /// append-only rescan): keeps the durable cover textures (no flicker), evicting only the
+    /// volatile-id ones. The authoritative full clear still happens at scan end via the normal
+    /// `rebind_library`.
+    pub(crate) fn rebind_library_streaming(&mut self, host: &PlayerHandle) {
+        self.rebind_inner(host, true);
+    }
+
+    fn rebind_inner(&mut self, host: &PlayerHandle, streaming: bool) {
+        if streaming {
+            // A streaming-scan partial APPENDS tracks: existing albums keep their identity, so the
+            // DURABLE cover keys (`AlbumCover`/`Generated`/`Scan`/`Custom`) stay valid and are KEPT
+            // (re-uploading them on every partial is the visible scan flicker, soul-player-ng#534).
+            // Only the volatile-id keys (`TrackCover`/`ArtistAvatar`, which v9 renumbers) are
+            // dropped. The authoritative end-of-scan `apply_watch` passes `streaming = false`, doing
+            // the full clear below for any genuine cover re-bake.
+            self.tex.borrow_mut().retain(|k| is_durable_cover(&k.0));
+            self.placeholders
+                .borrow_mut()
+                .retain(|k| is_durable_cover(&k.0));
+        } else {
+            self.tex.borrow_mut().clear();
+            self.placeholders.borrow_mut().clear();
+        }
         self.art_present.borrow_mut().clear();
         #[cfg(test)]
         self.warmed.borrow_mut().clear();
@@ -1554,6 +1602,25 @@ mod tests {
         // The reset is real, not cosmetic: a fresh insert right at budget must NOT evict.
         lru.insert(3, mk_img(), 100);
         assert!(lru.get(&3).is_some());
+    }
+
+    #[test]
+    fn byte_lru_retain_keeps_matching_and_reaccounts_bytes() {
+        // The streaming-scan partial path (#534) keeps durable cover entries and drops the rest;
+        // the byte count + recency must reflect ONLY the survivors so later eviction stays correct.
+        let mut lru: ByteLru<u32> = ByteLru::new(1000);
+        lru.insert(1, mk_img(), 40);
+        lru.insert(2, mk_img(), 40);
+        lru.insert(3, mk_img(), 40);
+        lru.retain(|k| k % 2 == 0); // keep only key 2
+        assert!(lru.get(&2).is_some(), "a matching key is kept");
+        assert!(
+            lru.get(&1).is_none() && lru.get(&3).is_none(),
+            "non-matching keys dropped"
+        );
+        assert_eq!(lru.bytes, 40, "bytes reflect only the survivor");
+        assert_eq!(lru.map.len(), 1);
+        assert_eq!(lru.recency.len(), 1, "recency stays in step with the map");
     }
 
     // A cheap, non-GPU `rune::Image`: `ImageCache::new` + `.rgba` build decoded mip pixel

@@ -88,7 +88,11 @@ pub(super) fn recently_played_section(s: &State, p: &Palette, scale: f32) -> El 
         .scroll_x();
     for (i, a) in albums.iter().enumerate() {
         let n = RECENTS_SLOT_BASE + i;
-        strip = strip.child(shelf_tile(n, album_card(s, p, n, a, SHELF_CARD_W, scale)));
+        let card = super::card_drag_scroll(
+            album_card(s, p, n, a, SHELF_CARD_W, scale),
+            "home-recents-shelf",
+        );
+        strip = strip.child(shelf_tile(n, card));
     }
     let strip = super::drag_scroll_x(strip, "home-recents-shelf");
 
@@ -131,10 +135,11 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
     let mut strip = row().key("home-genre-shelf").gap(space::GUTTER).scroll_x();
     for (slot, &i) in disc.albums.iter().take(GENRE_DISC_MAX).enumerate() {
         let n = GENRE_DISC_SLOT_BASE + slot;
-        strip = strip.child(shelf_tile(
-            n,
+        let card = super::card_drag_scroll(
             album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
-        ));
+            "home-genre-shelf",
+        );
+        strip = strip.child(shelf_tile(n, card));
     }
     let strip = super::drag_scroll_x(strip, "home-genre-shelf");
 
@@ -177,10 +182,11 @@ pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
     let mut strip = row().key("home-crate-shelf").gap(space::GUTTER).scroll_x();
     for (slot, &i) in picks.iter().take(CRATE_TILES).enumerate() {
         let n = CRATE_SLOT_BASE + slot;
-        strip = strip.child(shelf_tile(
-            n,
+        let card = super::card_drag_scroll(
             album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
-        ));
+            "home-crate-shelf",
+        );
+        strip = strip.child(shelf_tile(n, card));
     }
     let strip = super::drag_scroll_x(strip, "home-crate-shelf");
 

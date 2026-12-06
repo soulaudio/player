@@ -416,22 +416,17 @@ thread_local! {
     static SHELF_GEOM: RefCell<HashMap<String, ScrollPos>> = RefCell::new(HashMap::new());
 }
 
-/// Make a horizontal [`El::scroll_x`] strip pannable by mouse DRAG (grab + pull),
-/// on top of the wheel / trackpad / shift-wheel rune already gives it. The shelves
-/// are too tall to reach their scrollbar comfortably, so a direct drag is the
-/// natural gesture. `on_scroll_offset` stashes the strip's live geometry;
-/// `on_drag_any` anchors to the offset at press ([`Drag::data`]) and scrolls to
-/// `anchor - travel` (content follows the pointer). `key` MUST be the strip's own
-/// key. A plain click on a card still plays it: a click carries no travel, so the
-/// drag branch leaves the offset untouched.
-pub(super) fn drag_scroll_x(e: El, key: &str) -> El {
-    let (kg, kd, ks) = (key.to_string(), key.to_string(), key.to_string());
-    e.on_scroll_offset(move |at| {
-        SHELF_GEOM.with(|m| {
-            m.borrow_mut().insert(kg.clone(), at);
-        });
-    })
-    .on_drag_any(move |d: &mut Drag, tx: &mut Tx| {
+/// The shared drag->pan gesture for a shelf keyed `key`: anchors to the scroll
+/// offset at the press ([`Drag::data`], read from [`SHELF_GEOM`]) and scrolls to
+/// `anchor - travel` so the content follows the pointer. A plain click carries no
+/// travel, so its Up leaves the offset where it was (the card's own `on_press`
+/// plays it). Used by BOTH the viewport (empty-gap drags) and each card: rune
+/// routes a press to the nearest element with `on_press`/`on_drag`, which is the
+/// card, not the viewport, so a card that only wired the viewport would swallow the
+/// drag. Giving the card the same handler lets a grab anywhere on the strip pan it.
+fn drag_pan(key: &str) -> impl Fn(&mut Drag, &mut Tx) + 'static {
+    let (kd, ks) = (key.to_string(), key.to_string());
+    move |d: &mut Drag, tx: &mut Tx| {
         let Some(at) = SHELF_GEOM.with(|m| m.borrow().get(&kd).copied()) else {
             return;
         };
@@ -440,13 +435,30 @@ pub(super) fn drag_scroll_x(e: El, key: &str) -> El {
             return; // nothing to scroll
         }
         match d.phase {
-            // Anchor the drag to the scroll offset at the press; `dx` is measured
-            // from here.
             Phase::Down => d.data = at.offset[0],
             Phase::Move | Phase::Up => {
                 let x = (d.data - d.dx).clamp(0.0, max_x);
                 tx.scroll_to_x(ks.clone(), x);
             }
         }
+    }
+}
+
+/// The shelf viewport: record its live scroll geometry (for [`drag_pan`]) and pan
+/// on a drag that lands in an empty gap between cards.
+pub(super) fn drag_scroll_x(e: El, key: &str) -> El {
+    let kg = key.to_string();
+    e.on_scroll_offset(move |at| {
+        SHELF_GEOM.with(|m| {
+            m.borrow_mut().insert(kg.clone(), at);
+        });
     })
+    .on_drag_any(drag_pan(key))
+}
+
+/// Let a card inside shelf `shelf_key` pan the strip on drag (see [`drag_pan`] for
+/// why the card, not just the viewport, needs this). The card keeps its `on_press`:
+/// a click plays, a drag scrolls.
+pub(super) fn card_drag_scroll(card: El, shelf_key: &str) -> El {
+    card.on_drag_any(drag_pan(shelf_key))
 }

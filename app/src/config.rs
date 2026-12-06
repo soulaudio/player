@@ -145,6 +145,11 @@ fn config_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("config.toml"))
 }
 
+/// `<config>/soul-player/history.bin`: the listening-history log.
+pub(crate) fn history_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("history.bin"))
+}
+
 /// The on-disk settings. `#[serde(default)]` fills any field a config written by
 /// an older build omits, so new settings never break an existing file.
 #[derive(Debug, Clone, Serialize, Deserialize)]

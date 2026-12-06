@@ -1552,6 +1552,26 @@ async fn admin_command_remove_unknown_user_is_404() {
 }
 
 #[tokio::test]
+async fn http_cannot_remove_the_last_admin() {
+    let (router, _dir, services, _signer) = test_router();
+    let u_id = services
+        .users
+        .list()
+        .into_iter()
+        .find(|x| x.name == "u")
+        .unwrap()
+        .id;
+    let token = login(&router).await; // u holds All
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_remove", "id": u_id }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn admin_command_without_a_token_is_401() {
     let (router, _dir, _services, _signer) = test_router();
     let resp = router

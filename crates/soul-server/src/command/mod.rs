@@ -418,4 +418,75 @@ mod tests {
         .run(&ctx)
         .expect("operator may grant All");
     }
+
+    #[test]
+    fn a_users_manage_user_cannot_touch_the_all_operator() {
+        let users = MemUsers::default();
+        let admin = users.add_user("admin", "pw", &[]).unwrap(); // All
+        let member = users
+            .add_user("member", "pw", &[Capability::UsersManage])
+            .unwrap();
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::User {
+                id: member,
+                caps: vec![Capability::UsersManage],
+            },
+        };
+        // Cannot reset the admin's password, remove them, or re-cap them.
+        assert!(matches!(
+            AdminCommand::UserPasswd {
+                id: admin,
+                new_password: "x".into()
+            }
+            .run(&ctx)
+            .unwrap_err(),
+            CommandError::Forbidden(_)
+        ));
+        assert!(matches!(
+            AdminCommand::UserRemove { id: admin }
+                .run(&ctx)
+                .unwrap_err(),
+            CommandError::Forbidden(_)
+        ));
+    }
+
+    #[test]
+    fn the_last_administrator_cannot_be_removed_or_downgraded() {
+        let users = MemUsers::default();
+        let admin = users.add_user("admin", "pw", &[]).unwrap(); // the only All holder
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+        };
+        assert!(matches!(
+            AdminCommand::UserRemove { id: admin }
+                .run(&ctx)
+                .unwrap_err(),
+            CommandError::Conflict(_)
+        ));
+        assert!(matches!(
+            AdminCommand::UserSetCaps {
+                id: admin,
+                caps: vec![Capability::Stream]
+            }
+            .run(&ctx)
+            .unwrap_err(),
+            CommandError::Conflict(_)
+        ));
+    }
+
+    #[test]
+    fn a_second_admin_lets_the_first_be_removed() {
+        let users = MemUsers::default();
+        let a = users.add_user("a", "pw", &[]).unwrap(); // All
+        users.add_user("b", "pw", &[Capability::All]).unwrap(); // All (operator grants)
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+        };
+        AdminCommand::UserRemove { id: a }
+            .run(&ctx)
+            .expect("two admins -> one removable");
+    }
 }

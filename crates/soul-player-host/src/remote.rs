@@ -1574,6 +1574,7 @@ mod tests {
     use soul_server::media::FsMedia;
     use soul_server::proto::native::{self, AppServices, AppState};
     use soul_server::store::FileUsers;
+    use soul_server::swappable::SwappableIndex;
 
     use super::*;
 
@@ -1718,7 +1719,7 @@ mod tests {
     /// be handed URLs with no port, to a server that isn't there.
     fn start_server_over(roots: Vec<PathBuf>) -> TestServer {
         let dir = tempfile::tempdir().expect("create temp dir");
-        let index = CoreIndex::scan(roots).expect("scan the given roots");
+        let index = SwappableIndex::scan(roots).expect("scan the given roots");
         let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
         let user_id = users.add_user("u", "p", &[]).expect("seed test user");
         let services = Arc::new(Services {

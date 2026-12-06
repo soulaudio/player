@@ -26,6 +26,8 @@ pub mod proto {
 }
 /// Persistent stores (users and their credentials).
 pub mod store;
+/// A runtime-swappable `IndexPort` wrapper over `CoreIndex` (rescan/upload).
+pub mod swappable;
 
 /// This server's crate version (`CARGO_PKG_VERSION`), surfaced on the health endpoint.
 #[must_use]

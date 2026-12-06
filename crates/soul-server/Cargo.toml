@@ -12,6 +12,7 @@ ignored = ["rand"]
 
 [dependencies]
 anyhow = "1"
+arc-swap = "1"
 argon2 = "0.5"
 axum = "0.7"
 base64 = "0.22"

@@ -215,6 +215,9 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .on_press(crate::refresh_home_all);
     let greeting = row()
         .key("home-greeting-row")
+        // Home-content drops its RIGHT padding so the shelves bleed to the edge;
+        // put it back HERE so the refresh button keeps its inset from the edge.
+        .pr(space::PANE)
         .center_y()
         .child(
             text(t!("home.greeting").to_string())
@@ -266,10 +269,11 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     let mut content = col()
         .key("home-content")
-        // No RIGHT padding: the horizontal shelves bleed to the window edge so a
-        // card scrolls cleanly off/into it (a filmstrip, not a boxed row), and the
-        // "See all" links sit at the edge. Left/top/bottom keep their inset; the
-        // bottom spacer below adds the scroll breathing room.
+        // No RIGHT padding here, so the horizontal shelves bleed to the window edge
+        // (a filmstrip, not a boxed row). The refresh button and the section "See
+        // all" links add their own right inset back (greeting row + section_header),
+        // so only the covers reach the edge. Left/top keep their inset; the bottom
+        // spacer below adds the scroll breathing room.
         .pt(space::PANE)
         .pl(space::PANE)
         .gap(space::SECTION)
@@ -329,12 +333,18 @@ pub(super) struct SeeAll {
 /// the trailing edge. Shared by the band, genre-discovery, and crate-digging
 /// sections so their headers stay visually and behaviorally identical.
 pub(super) fn section_header(title: &str, see_all: Option<SeeAll>, p: &Palette) -> El {
-    let mut r = row().key("home-section-header").center_y().child(
-        text(title.to_string())
-            .font(type_::HEADING)
-            .color(p.fg)
-            .grow(1.0),
-    );
+    // The RIGHT inset home-content drops (so the shelf below bleeds to the edge)
+    // lives here instead, keeping the "See all" link clear of the window edge.
+    let mut r = row()
+        .key("home-section-header")
+        .pr(space::PANE)
+        .center_y()
+        .child(
+            text(title.to_string())
+                .font(type_::HEADING)
+                .color(p.fg)
+                .grow(1.0),
+        );
     if let Some(sa) = see_all {
         let route = sa.route;
         let open_genre = sa.open_genre;

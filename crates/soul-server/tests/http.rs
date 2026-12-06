@@ -142,11 +142,17 @@ async fn ping_reports_version_and_index_version() {
 /// a JWT access token. This replaces the old `/v0/auth` opaque-token helper,
 /// `/v0` now only accepts a JWT minted by this server's own `Signer`.
 async fn login(router: &Router) -> String {
+    login_as(router, "u", "p").await
+}
+
+/// Same OAuth2/PKCE login flow as [`login`], parametrized on the username and
+/// password so a test can sign in as a seeded user other than the default `u`.
+async fn login_as(router: &Router, username: &str, password: &str) -> String {
     let verifier = "fixed-test-code-verifier-0123456789abcdefghijk";
     let challenge = pkce_challenge(verifier);
     let redirect_uri = "http://127.0.0.1:12345/callback";
     let login_form = format!(
-        "username=u&password=p&response_type=code&client_id=soul-player\
+        "username={username}&password={password}&response_type=code&client_id=soul-player\
          &redirect_uri={redirect_uri}&code_challenge={challenge}\
          &code_challenge_method=S256&state=xyz"
     );
@@ -276,6 +282,53 @@ async fn index_rejects_a_jwt_signed_by_the_wrong_key() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn v0_index_rejects_a_token_without_the_stream_capability() {
+    let (router, _dir, services, _signer) = test_router();
+    // Seed a user who can manage users but cannot stream.
+    services
+        .users
+        .add_user(
+            "nostream",
+            "pw",
+            &[soul_server::capability::Capability::UsersManage],
+        )
+        .unwrap();
+    let token = login_as(&router, "nostream", "pw").await;
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn v0_index_allows_a_token_with_stream() {
+    let (router, _dir, _services, _signer) = test_router();
+    // The seeded first user `u` holds `All`, which grants `stream`.
+    let token = login(&router).await;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]

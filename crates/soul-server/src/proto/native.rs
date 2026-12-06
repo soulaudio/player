@@ -147,10 +147,13 @@ fn error_status(error: &DomainError) -> StatusCode {
 // ---------------------------------------------------------------------------
 
 /// A request authenticated via `Authorization: Bearer <token>`, resolved to
-/// the [`UserId`] the token was issued for. Any handler taking this as an
-/// argument rejects a missing or invalid token with `401` before the handler
-/// body runs.
-struct Authed(#[allow(dead_code)] UserId);
+/// the user id and the capabilities carried in the token's scope. Any handler
+/// taking this rejects a missing or invalid token with `401` before running.
+struct Authed {
+    #[allow(dead_code)]
+    user: UserId,
+    caps: Vec<Capability>,
+}
 
 #[async_trait]
 impl axum::extract::FromRequestParts<AppState> for Authed {
@@ -165,8 +168,31 @@ impl axum::extract::FromRequestParts<AppState> for Authed {
             .signer
             .verify(token, now_unix())
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        let user_id: UserId = claims.sub.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
-        Ok(Authed(user_id))
+        let user: UserId = claims.sub.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Ok(Authed {
+            user,
+            caps: Capability::parse_scopes(&claims.scope),
+        })
+    }
+}
+
+/// `Authed` plus the `stream` capability. Rejects an authenticated token that
+/// lacks `stream` with `403`. Used by the `/v0` media endpoints.
+struct StreamAuthed(#[allow(dead_code)] UserId);
+
+#[async_trait]
+impl axum::extract::FromRequestParts<AppState> for StreamAuthed {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let authed = Authed::from_request_parts(parts, state).await?;
+        if !Capability::grants(&authed.caps, Capability::Stream) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(StreamAuthed(authed.user))
     }
 }
 
@@ -201,7 +227,11 @@ async fn ping(State(services): State<AppState>) -> impl IntoResponse {
 // GET /v0/index: auth required
 // ---------------------------------------------------------------------------
 
-async fn index(State(services): State<AppState>, _auth: Authed, headers: HeaderMap) -> Response {
+async fn index(
+    State(services): State<AppState>,
+    _auth: StreamAuthed,
+    headers: HeaderMap,
+) -> Response {
     let (bytes, version) = match services.index() {
         Ok(ok) => ok,
         Err(error) => return error_status(&error).into_response(),
@@ -352,7 +382,7 @@ fn range_not_satisfiable(len: u64) -> Response {
 async fn track(
     State(services): State<AppState>,
     Path(id): Path<u32>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
     let (reader, len) = match services.open_track(id) {
@@ -463,7 +493,7 @@ fn parse_source_uid(s: &str) -> Option<u64> {
 async fn side(
     State(state): State<AppState>,
     Path((source_uid, album_uid, n)): Path<(String, u32, u32)>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
     let version = state.services.index.version().0;
@@ -558,7 +588,7 @@ fn snap_thumb_size(requested: Option<u32>) -> u32 {
 async fn thumb(
     State(state): State<AppState>,
     Path((source_uid, album_uid, slot)): Path<(String, u32, String)>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
     Query(params): Query<ThumbParams>,
 ) -> Response {

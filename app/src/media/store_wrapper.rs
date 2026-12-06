@@ -5,9 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-#[cfg(test)]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
@@ -348,6 +346,12 @@ pub(crate) struct MediaCache {
     /// (core keys custom art by entity, and these are raw paths with no entity); this is the
     /// wrapper's own memory cache so a steady re-render or a pan/zoom does not re-decode.
     path_tex: RefCell<ByteLru<(PathBuf, u32)>>,
+    /// Paths whose direct decode (`decode_local_image`) FAILED (file missing, 0-byte, truncated,
+    /// unsupported, or on an offline drive). `image_from_path` consults this BEFORE decoding so a
+    /// dead path is not re-opened and re-decoded on the UI thread on every frame while the element
+    /// stays visible (a steady hitch, or a freeze on a hung network path). Keyed by the path alone
+    /// (a decode failure is size-independent); cleared by `forget_path` when the file is replaced.
+    path_failed: RefCell<HashSet<PathBuf>>,
     /// Test-only: the set of requests whose `full` decode has LANDED via `pump`/`settle` (see
     /// `land`). The faithful, non-scheduling warmth probe the old `MediaCache::cached` gave the
     /// prefetch test: recorded at the instant the pool completion lands, so it is immune to the
@@ -378,6 +382,7 @@ impl MediaCache {
             art_present: RefCell::new(HashMap::new()),
             present_custom: RefCell::new(HashMap::new()),
             path_tex: RefCell::new(ByteLru::new(PATH_TEX_BUDGET)),
+            path_failed: RefCell::new(HashSet::new()),
             #[cfg(test)]
             warmed: RefCell::new(HashSet::new()),
         }
@@ -990,6 +995,15 @@ impl MediaCache {
                 placeholder: None,
             };
         }
+        // A path that already failed to decode is NOT retried every frame: one blocking file open
+        // + decode attempt on the UI thread per visible element per frame (and a hard freeze on a
+        // hung network path) is exactly what this guard prevents. Cleared by `forget_path`.
+        if self.path_failed.borrow().contains(path) {
+            return MediaFrame {
+                full: None,
+                placeholder: None,
+            };
+        }
         let Some(cache) = self.cache.as_ref() else {
             return MediaFrame {
                 full: None,
@@ -1007,19 +1021,25 @@ impl MediaCache {
                     placeholder: None,
                 }
             }
-            None => MediaFrame {
-                full: None,
-                placeholder: None,
-            },
+            None => {
+                // Remember the failure so the next frame short-circuits instead of re-decoding.
+                self.path_failed.borrow_mut().insert(path.to_path_buf());
+                MediaFrame {
+                    full: None,
+                    placeholder: None,
+                }
+            }
         }
     }
 
     /// Invalidate a path-keyed texture (a custom cover file replaced in place at `path`), across
-    /// every bucket it may have been rendered at.
+    /// every bucket it may have been rendered at. Also clears any remembered decode FAILURE, so a
+    /// file that was missing/corrupt and has since been fixed is decoded afresh on the next render.
     pub(crate) fn forget_path(&self, path: &Path) {
         for &b in &BUCKETS {
             self.path_tex.borrow_mut().remove(&(path.to_path_buf(), b));
         }
+        self.path_failed.borrow_mut().remove(path);
     }
 
     #[cfg(test)]
@@ -1568,6 +1588,38 @@ mod path_tests {
                     scale: 1.0
                 }
             ),
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // a focused one-field test setup, not a builder
+    fn image_from_path_negative_caches_a_failed_decode_and_forget_clears_it() {
+        // A nonexistent path can never decode. The FIRST call records the failure so later frames
+        // short-circuit instead of re-opening + re-decoding on the UI thread every frame (a hitch,
+        // or a freeze on a hung network path); `forget_path` clears it when the file is replaced.
+        let mut mc = MediaCache::default();
+        mc.cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+        let p = std::path::Path::new("/no/such/cover/file.png");
+        let want = || DisplaySize {
+            px: 256.0,
+            scale: 1.0,
+        };
+
+        assert!(
+            mc.image_from_path(p, want()).full.is_none(),
+            "a missing file yields no image"
+        );
+        assert!(
+            mc.path_failed.borrow().contains(p),
+            "the failed decode is remembered so it is not retried every frame"
+        );
+        // A second call still returns empty, now via the short-circuit guard.
+        assert!(mc.image_from_path(p, want()).full.is_none());
+
+        mc.forget_path(p);
+        assert!(
+            !mc.path_failed.borrow().contains(p),
+            "forget_path re-arms the path so a since-fixed file decodes again"
         );
     }
 }

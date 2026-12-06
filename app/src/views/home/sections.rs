@@ -1,4 +1,4 @@
-//! Home full-width sections: Genres and the crate-digging band.
+//! Home full-width sections: the genre-discovery pick and the crate-digging band.
 #![forbid(unsafe_code)]
 
 use rune::{Cursor, El, col, el, icon, row};
@@ -7,13 +7,18 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{radius, space};
 use crate::views::albums::album_card;
-use crate::views::genres::genre_tile;
 use crate::views::grid;
 use crate::views::icons;
 
-/// How many genre tiles the Home preview shows (the full list is one "see all"
-/// away, on the real Genres page).
-const GENRES_SHOWN: usize = 10;
+/// How many of the genre-discovery section's matching albums
+/// [`State::home_genre_pick`](crate::State::home_genre_pick) samples (Task 2): a
+/// comfortable one-row max, since the view below shows only
+/// `min(cols, picks.len())` of them anyway (so the row stays perfectly aligned,
+/// never a ragged partial second row). `pub(crate)` (not `pub(super)`):
+/// re-exported crate-wide from `views::home` so `home_genre_pick` can size its
+/// sample without reaching into this module directly, the same reason
+/// [`CRATE_TILES`] is.
+pub(crate) const GENRE_DISC_MAX: usize = 8;
 
 /// How many album tiles the crate-digging band shows. `pub(crate)` (not
 /// `pub(super)`): re-exported crate-wide from `views::home` so
@@ -29,32 +34,55 @@ pub(crate) const CRATE_TILES: usize = 8;
 /// reason `discography_body` namespaces its own keys.
 const CRATE_SLOT_BASE: usize = 1000;
 
-/// The Home Genres preview: a responsive wrapped row of up to [`GENRES_SHOWN`]
-/// genre tiles under a "Genres" header with a "see all" link to the full Genres
-/// page. An empty library renders nothing.
-pub(super) fn genres_section(s: &State, p: &Palette, pane_w: f32, _scale: f32) -> El {
-    let grouped = s.grouped_genres();
-    if grouped.is_empty() {
-        return col().key("home-genres");
+/// `album_card`'s element key is fixed as `"album-{slot}"`; offset the
+/// genre-discovery section's slots well past the featured band's
+/// (`0..=BIG_ALBUM_SLOT`) and the crate-digging band's (`CRATE_SLOT_BASE..`) so
+/// all three Home sections, built in the same view, never share a key. See
+/// `CRATE_SLOT_BASE`'s doc for why a collision crashes Rune.
+const GENRE_DISC_SLOT_BASE: usize = 2000;
+
+/// The Home genre-discovery section: a random genre's header ("More from
+/// {genre}") over a single aligned row of up to [`GENRE_DISC_MAX`] of its
+/// albums, re-rolling to a fresh genre on its own ~3-minute timer (the
+/// `Event::Tick` arm of `State::apply`), distinct from the crate-digging band's
+/// manually-refreshed pick. Replaces the former static Genres preview (Task 2):
+/// a genre tile with no play surface was a dead end, while a handful of its
+/// actual albums is browsable and playable like the rest of the bento. An empty
+/// library, or a chosen genre whose albums didn't survive into
+/// [`Album::genres`](crate::views::albums::Album::genres), renders nothing.
+pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
+    let disc = s.home_genre_pick();
+    if disc.albums.is_empty() {
+        return col().key("home-genre-disc");
     }
+    let Some(albums) = s.grouped_albums_ready() else {
+        return col().key("home-genre-disc");
+    };
 
     let avail = pane_w - 2.0 * space::PANE;
-    let (_, card_w) = grid::columns(avail, grid::MIN_CARD, space::GUTTER);
+    let (cols, card_w) = grid::columns(avail, grid::MIN_CARD, space::GUTTER);
 
     let mut tiles = row()
-        .key("home-genres-grid")
+        .key("home-genre-disc-grid")
         .flex_wrap()
         .gaps(space::MD, space::GUTTER);
-    for (slot, g) in grouped.iter().take(GENRES_SHOWN).enumerate() {
-        tiles = tiles.child(genre_tile(p, slot, g, card_w));
+    for (slot, &i) in disc.albums.iter().take(cols).enumerate() {
+        tiles = tiles.child(album_card(
+            s,
+            p,
+            GENRE_DISC_SLOT_BASE + slot,
+            &albums[i],
+            card_w,
+            scale,
+        ));
     }
 
     col()
-        .key("home-genres")
+        .key("home-genre-disc")
         .gap(space::MD)
         .child(super::section_header(
-            &t!("nav.genres"),
-            Some(crate::Route::Genres),
+            &t!("home.moreFrom", genre => disc.genre.clone()),
+            None,
             p,
         ))
         .child(tiles)

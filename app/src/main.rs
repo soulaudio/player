@@ -624,6 +624,45 @@ fn note_home_pick_build() {
     HOME_PICK_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
+/// The Home genre-discovery section's pick (Task 2): a randomly chosen genre and up
+/// to [`views::home::GENRE_DISC_MAX`] of its albums, as indices into
+/// [`State::grouped_albums`]. Computed ONCE per `(library_fingerprint,
+/// home_genre_seed)`, independent of [`HomePicks`]' own `home_seed` so the
+/// discovery section rotates on its own ~3-minute timer (see the `Event::Tick`
+/// arm of [`State::apply`]) rather than the manual refresh control.
+pub(crate) struct GenreDiscovery {
+    pub(crate) genre: String,
+    pub(crate) albums: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::home_genre_pick`] recomputes (cache MISSes), mirroring
+    /// [`HOME_PICK_BUILDS`] for the genre-discovery pick layer.
+    static HOME_GENRE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::home_genre_pick`] recomputes since the last
+/// [`reset_home_genre_builds`]. Test-only probe mirroring [`home_pick_builds`].
+#[cfg(test)]
+pub(crate) fn home_genre_builds() -> u32 {
+    HOME_GENRE_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the Home-genre-pick recompute probe (see [`home_genre_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_home_genre_builds() {
+    HOME_GENRE_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the Home-genre-pick recompute probe from inside [`State::home_genre_pick`]'s
+/// cache-miss arm.
+#[inline]
+fn note_home_genre_build() {
+    #[cfg(test)]
+    HOME_GENRE_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -1467,6 +1506,19 @@ struct State {
     /// and gets back the SAME `Rc<HomePicks>` rather than resampling, so the pick
     /// layer's cost is paid once per change, not every frame.
     home_picks_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<HomePicks>)>>,
+    /// The Home genre-discovery section's own re-roll seed (Task 2): independent of
+    /// [`home_seed`](Self::home_seed) so its ~3-minute auto-rotate (see `Event::Tick`)
+    /// never disturbs the manually-refreshed crate-digging / featured-band picks.
+    home_genre_seed: u64,
+    /// When the genre-discovery seed was last stamped (Task 2); `None` until the
+    /// first `Tick`, which stamps the clock WITHOUT rotating (nothing to compare
+    /// against yet). A later `Tick` past the ~3-minute interval rotates
+    /// `home_genre_seed` and re-stamps.
+    home_genre_last_refresh: Option<std::time::Instant>,
+    /// The Home genre-discovery pick, memoized by `(library_fingerprint,
+    /// home_genre_seed)`, mirroring [`home_picks_cache`](Self::home_picks_cache). See
+    /// [`State::home_genre_pick`] / [`GenreDiscovery`].
+    home_genre_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<GenreDiscovery>)>>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1754,6 +1806,9 @@ impl State {
             scrub_secs: None,
             home_seed: crate::views::home::HOME_SEED_STEP,
             home_picks_cache: std::cell::RefCell::new(None),
+            home_genre_seed: crate::views::home::HOME_SEED_STEP,
+            home_genre_last_refresh: None,
+            home_genre_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -1916,6 +1971,60 @@ impl State {
         });
         *self.home_picks_cache.borrow_mut() = Some((fp, seed, picks.clone()));
         picks
+    }
+
+    /// The Home genre-discovery section's pick (Task 2, see [`GenreDiscovery`]):
+    /// read-or-fill against `(library_fingerprint, home_genre_seed)`, mirroring
+    /// [`home_picks`](Self::home_picks). On a cache MISS, picks one random genre out
+    /// of [`grouped_genres`](Self::grouped_genres) and up to
+    /// [`views::home::GENRE_DISC_MAX`] of the albums that carry it (filtering
+    /// [`grouped_albums`](Self::grouped_albums) by [`views::albums::Album::genres`]).
+    /// An empty library (no genres) yields an empty [`GenreDiscovery`], and the view
+    /// renders nothing for it.
+    pub(crate) fn home_genre_pick(&self) -> std::rc::Rc<GenreDiscovery> {
+        let fp = self.library_fingerprint();
+        let seed = self.home_genre_seed;
+        if let Some((cfp, cseed, rc)) = self.home_genre_cache.borrow().as_ref()
+            && *cfp == fp
+            && *cseed == seed
+        {
+            return rc.clone();
+        }
+        note_home_genre_build();
+
+        let genres = self.grouped_genres();
+        let disc = if genres.is_empty() {
+            GenreDiscovery {
+                genre: String::new(),
+                albums: Vec::new(),
+            }
+        } else {
+            let gi = views::home::pick::sample_indices(seed, genres.len(), 1);
+            let genre = genres[gi[0]].name.clone();
+            let albums = self.grouped_albums();
+            let matching: Vec<usize> = albums
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.genres.iter().any(|g| g == &genre))
+                .map(|(i, _)| i)
+                .collect();
+            let picks = views::home::pick::sample_indices(
+                seed ^ 0xA1,
+                matching.len(),
+                views::home::GENRE_DISC_MAX,
+            )
+            .into_iter()
+            .map(|p| matching[p])
+            .collect();
+            GenreDiscovery {
+                genre,
+                albums: picks,
+            }
+        };
+
+        let rc = std::rc::Rc::new(disc);
+        *self.home_genre_cache.borrow_mut() = Some((fp, seed, rc.clone()));
+        rc
     }
 
     /// The single shared `Arc` snapshot of the library, memoized by the library fingerprint.
@@ -2835,6 +2944,21 @@ impl State {
                     }
                     self.loudness_dirty = false;
                     self.loudness_last_refresh = Some(std::time::Instant::now());
+                }
+                // The genre-discovery section's own ~3-minute auto-rotate (Task 2),
+                // independent of the manual refresh control's `home_seed`: the first
+                // tick only stamps the clock (nothing to compare against yet); every
+                // tick after that past the interval rotates the seed and re-stamps.
+                if self
+                    .home_genre_last_refresh
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(180))
+                {
+                    if self.home_genre_last_refresh.is_some() {
+                        self.home_genre_seed = self
+                            .home_genre_seed
+                            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+                    }
+                    self.home_genre_last_refresh = Some(std::time::Instant::now());
                 }
             }
             Event::Queue(q) => {

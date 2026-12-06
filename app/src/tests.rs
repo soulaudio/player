@@ -12783,10 +12783,10 @@ fn hiding_a_nav_item_fades_then_collapses_then_leaves() {
     );
 }
 
-/// Home composes the hero's Play-all over the (stub) featured band, genres,
-/// and crate-digging sections, reading `cx.layout_size("home")` to size them.
-/// The album-preview grid this test used to exercise is gone: Bento Home (SP3)
-/// replaces it with those three sections (Tasks 5/6 give them real content).
+/// Home composes the hero's Play-all over the (stub) featured band, the
+/// genre-discovery section, and the crate-digging section, reading
+/// `cx.layout_size("home")` to size them. The album-preview grid this test used
+/// to exercise is gone: Bento Home (SP3) replaces it with those three sections.
 #[test]
 fn the_home_page_offers_play_all_and_the_bento_sections() {
     let mut s = State::new(PlayerHandle::recording());
@@ -12809,8 +12809,8 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
         "Home composes the featured band section"
     );
     assert!(
-        rt.find("home-genres").is_some(),
-        "Home composes the genres section"
+        rt.find("home-genre-disc").is_some(),
+        "Home composes the genre-discovery section"
     );
     assert!(
         rt.find("home-crate").is_some(),
@@ -19801,4 +19801,164 @@ fn home_picks_are_disjoint_and_cached() {
     refresh_home(&mut s);
     let _c = s.home_picks();
     assert_eq!(home_pick_builds(), 2);
+}
+
+// --- Home: genre-discovery pick (Task 2) --------------------------------
+
+/// `State::home_genre_pick` recomputes only on a `(library_fingerprint,
+/// home_genre_seed)` change, mirroring `home_picks`: a repeat read over an
+/// unchanged library/seed must be a cache hit, and a seed change must be a miss.
+#[test]
+fn home_genre_pick_is_memoized_by_fingerprint_and_seed() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    reset_home_genre_builds();
+    let a = s.home_genre_pick();
+    let b = s.home_genre_pick(); // same (fingerprint, seed) -> cache hit, no recompute
+    assert_eq!(
+        home_genre_builds(),
+        1,
+        "home_genre_pick must recompute only once per (fingerprint, seed)"
+    );
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+
+    s.home_genre_seed = s
+        .home_genre_seed
+        .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    let _c = s.home_genre_pick();
+    assert_eq!(
+        home_genre_builds(),
+        2,
+        "a home_genre_seed change is a cache miss"
+    );
+}
+
+/// A `home_genre_seed` bump (the auto-rotate's actual effect) reshuffles which
+/// genre and/or albums the discovery pick shows.
+#[test]
+fn a_genre_seed_bump_changes_the_pick() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    let a = s.home_genre_pick();
+    s.home_genre_seed = s
+        .home_genre_seed
+        .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    let b = s.home_genre_pick();
+    assert!(
+        a.genre != b.genre || a.albums != b.albums,
+        "a home_genre_seed bump must reshuffle the genre-discovery pick \
+         (got the same genre {:?} and albums {:?} twice)",
+        a.genre,
+        a.albums
+    );
+}
+
+/// Every album `home_genre_pick` returns actually carries the chosen genre: the
+/// discovery section must never show an album that doesn't match its own
+/// "More from {genre}" header.
+#[test]
+fn home_genre_pick_only_returns_albums_carrying_the_chosen_genre() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    let disc = s.home_genre_pick();
+    let albums = s.grouped_albums();
+    assert!(
+        !disc.albums.is_empty(),
+        "a populated, genre-tagged library yields a non-empty discovery pick"
+    );
+    for &i in &disc.albums {
+        assert!(
+            albums[i].genres.iter().any(|g| g == &disc.genre),
+            "album {i} ({:?}) does not carry the picked genre {:?}",
+            albums[i].genres,
+            disc.genre
+        );
+    }
+}
+
+/// An empty library (no genres at all) yields an empty discovery pick, so the
+/// section hides instead of crashing or picking a nonexistent genre.
+#[test]
+fn home_genre_pick_is_empty_when_the_library_has_no_genres() {
+    let s = State::new(PlayerHandle::offline());
+    let disc = s.home_genre_pick();
+    assert!(disc.albums.is_empty());
+    assert!(disc.genre.is_empty());
+}
+
+// --- Home: genre-discovery auto-rotate timer (Task 2) --------------------
+
+/// The genre-discovery section's ~3-minute rotation: the very FIRST tick only
+/// stamps the clock, it must not rotate the seed (there is nothing to compare
+/// against yet).
+#[test]
+fn the_first_tick_stamps_the_genre_clock_without_rotating() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(s.home_genre_last_refresh.is_none());
+    let before = s.home_genre_seed;
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.home_genre_seed, before,
+        "the first tick stamps the clock, it must not rotate"
+    );
+    assert!(s.home_genre_last_refresh.is_some());
+}
+
+/// Once the ~3-minute interval has elapsed since the last stamp, the NEXT tick
+/// rotates the genre-discovery seed exactly once (the auto-rotate this task adds).
+#[test]
+fn a_tick_past_the_interval_rotates_the_genre_seed() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.home_genre_last_refresh =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(181));
+    let before = s.home_genre_seed;
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.home_genre_seed,
+        before.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "a tick past the 3-minute interval rotates the genre-discovery seed exactly once"
+    );
+}
+
+/// A tick BEFORE the interval elapses must not rotate (no premature reshuffle).
+#[test]
+fn a_tick_before_the_interval_does_not_rotate_the_genre_seed() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.home_genre_last_refresh = Some(std::time::Instant::now());
+    let before = s.home_genre_seed;
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.home_genre_seed, before,
+        "not due yet, the tick must not rotate"
+    );
 }

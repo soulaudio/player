@@ -2,8 +2,8 @@
 //! Play-all button) sits over a responsive featured band (today's Time
 //! Capsule or a Recently-Played/Random mix, falling back to a random album
 //! when the library has no history match, with a nudge to enable history
-//! when it's off), a Genres section, and a re-rollable crate-digging band.
-//! Our focused take on the original's Home tab.
+//! when it's off), an auto-rotating genre-discovery section, and a
+//! re-rollable crate-digging band. Our focused take on the original's Home tab.
 #![forbid(unsafe_code)]
 
 mod band;
@@ -23,6 +23,9 @@ pub(crate) use pick::HOME_SEED_STEP;
 /// Re-exported so [`State::home_picks`] can size its crate-digging pick without
 /// reaching into the private `sections` submodule.
 pub(crate) use sections::CRATE_TILES;
+/// Re-exported so [`State::home_genre_pick`] can size its genre-discovery sample
+/// without reaching into the private `sections` submodule.
+pub(crate) use sections::GENRE_DISC_MAX;
 
 use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
 use soul_player_host::Command;
@@ -41,9 +44,9 @@ const SMALL_TILE: f32 = 130.0;
 /// band's big tile sits beside a 2x2 of smalls (see `band::desktop_band`), so
 /// it spans two smalls plus the gap between them.
 const BIG_TILE: f32 = 2.0 * SMALL_TILE + space::GUTTER;
-/// How many genre placeholder tiles the skeleton's genre row shows. Fewer
-/// than the real Genres preview's `GENRES_SHOWN`; a skeleton only needs to
-/// read as a row, not preview the exact count.
+/// How many genre placeholder tiles the skeleton's genre row shows. A skeleton
+/// only needs to read as a row, not preview the exact tile count the real
+/// genre-discovery section ends up showing.
 const GENRE_SLOTS: usize = 5;
 /// Height of the Home skeleton's crate-digging placeholder band.
 const CRATE_HEIGHT: f32 = 160.0;
@@ -143,8 +146,8 @@ fn home_skeleton(p: &Palette) -> El {
 }
 
 /// The Home page: a hero (greeting + library summary + Play all) over the
-/// featured band, a Genres section, and a crate-digging band. Empty libraries
-/// get a gentle "add a source" nudge instead of the bento sections.
+/// featured band, a genre-discovery section, and a crate-digging band. Empty
+/// libraries get a gentle "add a source" nudge instead of the bento sections.
 pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let tracks = s.library.len();
     let empty = tracks == 0;
@@ -252,7 +255,7 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         content = content
             .child(band::featured_band(s, p, pane_w, scale))
-            .child(sections::genres_section(s, p, pane_w, scale))
+            .child(sections::genre_discovery_section(s, p, pane_w, scale))
             .child(sections::crate_digging(s, p, pane_w, scale));
     }
 

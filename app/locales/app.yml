@@ -166,6 +166,13 @@ home.crateDiggingRefresh:
   zh: '换一批'
   cs: 'Zobrazit nový výběr'
   ja: '新しい候補を表示'
+home.moreFrom:
+  en: 'More from %{genre}'
+  de: 'Mehr von %{genre}'
+  es: 'Más de %{genre}'
+  zh: '更多%{genre}'
+  cs: 'Další z %{genre}'
+  ja: '%{genre}をもっと'
 album.eyebrow:
   en: 'Album'
   de: 'Album'

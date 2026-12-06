@@ -117,6 +117,13 @@ home.summary:
   zh: '%{tracks} 首 · %{albums} 张专辑 · %{artists} 位艺术家'
   cs: '%{tracks} skladeb · %{albums} alb · %{artists} interpretů'
   ja: '%{tracks} 曲 · %{albums} アルバム · %{artists} アーティスト'
+home.seeAll:
+  en: 'See all'
+  de: 'Alle anzeigen'
+  es: 'Ver todo'
+  zh: '查看全部'
+  cs: 'Zobrazit vše'
+  ja: 'すべて表示'
 album.eyebrow:
   en: 'Album'
   de: 'Album'

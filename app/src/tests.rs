@@ -12783,8 +12783,12 @@ fn hiding_a_nav_item_fades_then_collapses_then_leaves() {
     );
 }
 
+/// Home composes the hero's Play-all over the (stub) featured band, genres,
+/// and crate-digging sections, reading `cx.layout_size("home")` to size them.
+/// The album-preview grid this test used to exercise is gone: Bento Home (SP3)
+/// replaces it with those three sections (Tasks 5/6 give them real content).
 #[test]
-fn the_home_page_previews_albums_plays_all_and_opens_one() {
+fn the_home_page_offers_play_all_and_the_bento_sections() {
     let mut s = State::new(PlayerHandle::recording());
     s.sidebar_collapsed = false;
     s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
@@ -12801,8 +12805,16 @@ fn the_home_page_previews_albums_plays_all_and_opens_one() {
     rt.frame(0.0);
     assert!(rt.find("home-play-all").is_some(), "Home offers Play all");
     assert!(
-        rt.find("home-album-0").is_some(),
-        "Home previews the library's albums"
+        rt.find("home-band").is_some(),
+        "Home composes the featured band section"
+    );
+    assert!(
+        rt.find("home-genres").is_some(),
+        "Home composes the genres section"
+    );
+    assert!(
+        rt.find("home-crate").is_some(),
+        "Home composes the crate-digging section"
     );
     click(&mut rt, "home-play-all");
     assert_eq!(
@@ -12812,15 +12824,6 @@ fn the_home_page_previews_albums_plays_all_and_opens_one() {
             start: 0
         }],
         "Play all plays the whole library from the top"
-    );
-    click(&mut rt, "home-album-0");
-    assert!(
-        matches!(rt.state.route, Route::Album),
-        "an album tile opens its detail page"
-    );
-    assert_eq!(
-        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
-        Some("Alb")
     );
 }
 

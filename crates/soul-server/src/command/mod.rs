@@ -1,0 +1,275 @@
+//! The command layer: one [`AdminCommand`] enum that the CLI (clap) parses
+//! from argv and the HTTP admin API (serde, Phase B) parses from a JSON body,
+//! plus the capability gate and the dispatch into the ports. Execution lives
+//! here so both front doors share exactly one code path; the adapters only
+//! translate I/O and supply the caller's capabilities.
+
+mod users;
+
+use clap::Subcommand;
+use serde::Deserialize;
+
+use crate::capability::Capability;
+use crate::domain::UserId;
+use crate::domain::ports::{UserStore, UserView};
+
+/// The ports a command runs against. Phase A's user commands need only the
+/// user store; later phases extend this with the index, roots, and metrics.
+pub struct Ctx<'a> {
+    /// The user/credential store.
+    pub users: &'a dyn UserStore,
+}
+
+/// Every admin action, as one value. Parsed from CLI argv (`clap`) or an HTTP
+/// JSON body (`serde`), then executed by [`AdminCommand::run`].
+#[derive(Debug, Subcommand, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum AdminCommand {
+    /// Create a user with the given capabilities. The first user ever created
+    /// is forced to full `*` regardless of `--cap`.
+    UserAdd {
+        /// Login name.
+        name: String,
+        /// The user's password.
+        #[arg(long = "password")]
+        password: String,
+        /// Capabilities to grant (repeat `--cap`). Empty is allowed.
+        #[arg(long = "cap", value_enum)]
+        #[serde(default)]
+        caps: Vec<Capability>,
+    },
+    /// List all users and their capabilities.
+    UserList,
+    /// Remove a user by id.
+    UserRemove {
+        /// The id of the user to remove.
+        id: UserId,
+    },
+    /// Replace a user's password.
+    UserPasswd {
+        /// The id of the user whose password to replace.
+        id: UserId,
+        /// The new password.
+        #[arg(long = "password")]
+        new_password: String,
+    },
+    /// Replace a user's capability set.
+    UserSetCaps {
+        /// The id of the user whose capabilities to replace.
+        id: UserId,
+        /// The new capability set (repeat `--cap`).
+        #[arg(long = "cap", value_enum)]
+        #[serde(default)]
+        caps: Vec<Capability>,
+    },
+}
+
+/// The payload of a successfully executed command: serialised to JSON by the
+/// HTTP adapter (Phase B) and rendered to text by the CLI.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "output", rename_all = "snake_case")]
+pub enum CommandOutput {
+    /// A user was created.
+    UserCreated {
+        /// The new user's id.
+        id: UserId,
+        /// The new user's name.
+        name: String,
+        /// The capabilities actually stored (reflects the first-user `*`).
+        caps: Vec<Capability>,
+    },
+    /// A list of users.
+    Users(Vec<UserView>),
+    /// A mutation that succeeded with no payload (remove / passwd / set-caps).
+    Done,
+}
+
+/// A command failure, mapped to an HTTP status by the adapter (Phase B) and to
+/// a stderr message plus a non-zero exit by the CLI.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// Malformed input (empty name, etc.): 400.
+    #[error("{0}")]
+    BadRequest(String),
+    /// No or invalid credential: 401 (used by the HTTP adapter in Phase B).
+    #[error("unauthorized")]
+    Unauthorized,
+    /// The caller lacks the required capability: 403.
+    #[error("forbidden: requires capability {0}")]
+    Forbidden(&'static str),
+    /// The target does not exist: 404.
+    #[error("not found")]
+    NotFound,
+    /// A uniqueness or state conflict (duplicate name): 409.
+    #[error("{0}")]
+    Conflict(String),
+    /// Any other failure: 500.
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+impl AdminCommand {
+    /// The capability a caller must hold to run this command.
+    #[must_use]
+    pub fn required_cap(&self) -> Capability {
+        match self {
+            AdminCommand::UserAdd { .. }
+            | AdminCommand::UserList
+            | AdminCommand::UserRemove { .. }
+            | AdminCommand::UserPasswd { .. }
+            | AdminCommand::UserSetCaps { .. } => Capability::UsersManage,
+        }
+    }
+
+    /// Execute the command against `ctx`. Does NOT check capabilities; callers
+    /// gate with [`authorize`] first (the CLI operator is implicitly `All`).
+    pub fn run(self, ctx: &Ctx) -> Result<CommandOutput, CommandError> {
+        match self {
+            AdminCommand::UserAdd {
+                name,
+                password,
+                caps,
+            } => users::add(ctx, &name, &password, &caps),
+            AdminCommand::UserList => users::list(ctx),
+            AdminCommand::UserRemove { id } => users::remove(ctx, id),
+            AdminCommand::UserPasswd { id, new_password } => users::passwd(ctx, id, &new_password),
+            AdminCommand::UserSetCaps { id, caps } => users::set_caps(ctx, id, &caps),
+        }
+    }
+}
+
+/// Gate `cmd` against a caller's `held` capabilities. The CLI passes the
+/// operator's implicit `[Capability::All]`; the HTTP adapter (Phase B) passes
+/// the access token's scopes.
+pub fn authorize(cmd: &AdminCommand, held: &[Capability]) -> Result<(), CommandError> {
+    let required = cmd.required_cap();
+    if Capability::grants(held, required) {
+        Ok(())
+    } else {
+        Err(CommandError::Forbidden(required.scope()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// An in-memory [`UserStore`] that mirrors `FileUsers`' first-user `*`
+    /// rule, so command tests do not touch the filesystem.
+    #[derive(Default)]
+    struct MemUsers {
+        rows: Mutex<Vec<UserView>>,
+        next: Mutex<UserId>,
+    }
+
+    impl UserStore for MemUsers {
+        fn verify(&self, _u: &str, _p: &str) -> Option<UserId> {
+            None
+        }
+        fn add_user(&self, user: &str, _pass: &str, caps: &[Capability]) -> anyhow::Result<UserId> {
+            let mut rows = self.rows.lock().unwrap();
+            if rows.iter().any(|u| u.name == user) {
+                anyhow::bail!("user '{user}' already exists");
+            }
+            let caps = if rows.is_empty() {
+                vec![Capability::All]
+            } else {
+                caps.to_vec()
+            };
+            let mut next = self.next.lock().unwrap();
+            *next += 1;
+            let id = *next;
+            rows.push(UserView {
+                id,
+                name: user.to_string(),
+                caps,
+            });
+            Ok(id)
+        }
+        fn list(&self) -> Vec<UserView> {
+            let mut rows = self.rows.lock().unwrap().clone();
+            rows.sort_by_key(|u| u.id);
+            rows
+        }
+        fn remove(&self, id: UserId) -> anyhow::Result<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|u| u.id != id);
+            Ok(rows.len() != before)
+        }
+        fn set_caps(&self, id: UserId, caps: &[Capability]) -> anyhow::Result<bool> {
+            let mut rows = self.rows.lock().unwrap();
+            match rows.iter_mut().find(|u| u.id == id) {
+                Some(u) => {
+                    u.caps = caps.to_vec();
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+        fn set_password(&self, id: UserId, _p: &str) -> anyhow::Result<bool> {
+            Ok(self.rows.lock().unwrap().iter().any(|u| u.id == id))
+        }
+    }
+
+    #[test]
+    fn user_add_forces_first_user_to_all() {
+        let users = MemUsers::default();
+        let ctx = Ctx { users: &users };
+        let out = AdminCommand::UserAdd {
+            name: "bob".into(),
+            password: "pw".into(),
+            caps: vec![Capability::Stream],
+        }
+        .run(&ctx)
+        .unwrap();
+        match out {
+            CommandOutput::UserCreated { caps, name, .. } => {
+                assert_eq!(name, "bob");
+                assert_eq!(caps, vec![Capability::All]);
+            }
+            other => panic!("expected UserCreated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_remove_unknown_is_not_found() {
+        let users = MemUsers::default();
+        let ctx = Ctx { users: &users };
+        let err = AdminCommand::UserRemove { id: 99 }.run(&ctx).unwrap_err();
+        assert!(matches!(err, CommandError::NotFound));
+    }
+
+    #[test]
+    fn user_add_duplicate_is_conflict() {
+        let users = MemUsers::default();
+        let ctx = Ctx { users: &users };
+        AdminCommand::UserAdd {
+            name: "a".into(),
+            password: "pw".into(),
+            caps: vec![],
+        }
+        .run(&ctx)
+        .unwrap();
+        let err = AdminCommand::UserAdd {
+            name: "a".into(),
+            password: "pw".into(),
+            caps: vec![],
+        }
+        .run(&ctx)
+        .unwrap_err();
+        assert!(matches!(err, CommandError::Conflict(_)));
+    }
+
+    #[test]
+    fn authorize_denies_without_the_cap_and_allows_all() {
+        let cmd = AdminCommand::UserList;
+        assert!(matches!(
+            authorize(&cmd, &[Capability::Stream]),
+            Err(CommandError::Forbidden("users:manage"))
+        ));
+        assert!(authorize(&cmd, &[Capability::All]).is_ok());
+        assert!(authorize(&cmd, &[Capability::UsersManage]).is_ok());
+    }
+}

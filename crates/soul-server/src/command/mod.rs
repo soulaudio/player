@@ -4,6 +4,7 @@
 //! here so both front doors share exactly one code path; the adapters only
 //! translate I/O and supply the caller's capabilities.
 
+mod library;
 mod users;
 
 use clap::Subcommand;
@@ -12,6 +13,14 @@ use serde::Deserialize;
 use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::{UserStore, UserView};
+
+/// A handle that can rebuild and hot-swap the served catalog. Present for the
+/// HTTP adapter (which owns the live index); `None` for the CLI operator (a
+/// rescan needs the running server's in-memory index).
+pub trait Rescan: Send + Sync {
+    /// Rebuild from the configured roots and swap in, returning the new version.
+    fn rescan(&self) -> anyhow::Result<crate::domain::IndexVersion>;
+}
 
 /// The authority a command runs under. The CLI operator is local root (full
 /// authority, not a stored user); an HTTP caller is the token's user and the
@@ -59,6 +68,8 @@ pub struct Ctx<'a> {
     pub users: &'a dyn UserStore,
     /// The caller's authority (used by the user-mutation guards).
     pub actor: Actor,
+    /// A handle to rebuild/hot-swap the catalog; `None` when offline (CLI).
+    pub rescan: Option<&'a dyn Rescan>,
 }
 
 /// Every admin action, as one value. Parsed from CLI argv (`clap`) or an HTTP
@@ -103,6 +114,8 @@ pub enum AdminCommand {
         #[serde(default)]
         caps: Vec<Capability>,
     },
+    /// Rebuild the library index from its configured roots (runtime only).
+    Rescan,
 }
 
 /// The payload of a successfully executed command: serialised to JSON by the
@@ -126,6 +139,11 @@ pub enum CommandOutput {
     },
     /// A mutation that succeeded with no payload (remove / passwd / set-caps).
     Done,
+    /// The library index was rebuilt and hot-swapped.
+    Rescanned {
+        /// The index version served after the swap.
+        index_version: u64,
+    },
 }
 
 /// A command failure, mapped to an HTTP status by the adapter (Phase B) and to
@@ -163,6 +181,7 @@ impl AdminCommand {
             | AdminCommand::UserRemove { .. }
             | AdminCommand::UserPasswd { .. }
             | AdminCommand::UserSetCaps { .. } => Capability::UsersManage,
+            AdminCommand::Rescan => Capability::LibraryManage,
         }
     }
 
@@ -179,6 +198,7 @@ impl AdminCommand {
             AdminCommand::UserRemove { id } => users::remove(ctx, id),
             AdminCommand::UserPasswd { id, new_password } => users::passwd(ctx, id, &new_password),
             AdminCommand::UserSetCaps { id, caps } => users::set_caps(ctx, id, &caps),
+            AdminCommand::Rescan => library::rescan(ctx),
         }
     }
 }
@@ -267,6 +287,7 @@ mod tests {
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
+            rescan: None,
         };
         let out = AdminCommand::UserAdd {
             name: "bob".into(),
@@ -290,6 +311,7 @@ mod tests {
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
+            rescan: None,
         };
         let err = AdminCommand::UserRemove { id: 99 }.run(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::NotFound));
@@ -301,6 +323,7 @@ mod tests {
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
+            rescan: None,
         };
         AdminCommand::UserAdd {
             name: "a".into(),
@@ -336,6 +359,7 @@ mod tests {
                 }],
             },
             CommandOutput::Done,
+            CommandOutput::Rescanned { index_version: 2 },
         ];
         for o in &outputs {
             serde_json::to_string(o).expect("every CommandOutput variant must serialize to JSON");
@@ -366,6 +390,7 @@ mod tests {
                 id: member,
                 caps: vec![Capability::UsersManage],
             },
+            rescan: None,
         };
         // Try to create a user holding `*` while only holding users:manage.
         let err = AdminCommand::UserAdd {
@@ -391,6 +416,7 @@ mod tests {
                 id: member,
                 caps: vec![Capability::UsersManage],
             },
+            rescan: None,
         };
         let err = AdminCommand::UserSetCaps {
             id: member,
@@ -408,6 +434,7 @@ mod tests {
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
+            rescan: None,
         };
         // Operator creates an all-capped user: allowed.
         AdminCommand::UserAdd {
@@ -432,6 +459,7 @@ mod tests {
                 id: member,
                 caps: vec![Capability::UsersManage],
             },
+            rescan: None,
         };
         // Cannot reset the admin's password, remove them, or re-cap them.
         assert!(matches!(
@@ -470,6 +498,7 @@ mod tests {
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
+            rescan: None,
         };
         assert!(matches!(
             AdminCommand::UserRemove { id: admin }
@@ -496,6 +525,7 @@ mod tests {
         let ctx = Ctx {
             users: &users,
             actor: Actor::Operator,
+            rescan: None,
         };
         AdminCommand::UserRemove { id: a }
             .run(&ctx)

@@ -220,6 +220,13 @@ impl CoreIndex {
     pub fn thumb_cache_dir(&self) -> Option<PathBuf> {
         self.state_dir.as_ref().map(|d| d.join("thumbs"))
     }
+
+    /// Stamp this index's internal version (used in the cover-thumbnail ETag)
+    /// so a rescanned snapshot's cached thumbnails invalidate. Called by
+    /// `SwappableIndex` when it swaps a fresh scan in.
+    pub fn stamp_version(&self, version: u64) {
+        self.version.store(version, Ordering::SeqCst);
+    }
 }
 
 /// Which thumbnail an album addresses: a side-file image by index, or the

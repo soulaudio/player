@@ -28,7 +28,7 @@ use crate::command::{Actor, AdminCommand, CommandError, Ctx, authorize};
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
-use crate::index::{CoreIndex, SideServe, ThumbSlot, ThumbSource};
+use crate::index::{SideServe, ThumbSlot, ThumbSource};
 use crate::media::FsMedia;
 use crate::store::FileUsers;
 
@@ -41,7 +41,7 @@ const INDEX_VERSION_HEADER: &str = "x-soul-index-version";
 /// The concrete `Services` instantiation the native protocol serves,
 /// the real core/filesystem/flat-file adapters, not the domain layer's test
 /// fakes.
-pub type AppServices = Services<CoreIndex, FsMedia, FileUsers>;
+pub type AppServices = Services<crate::swappable::SwappableIndex, FsMedia, FileUsers>;
 
 /// Router/extractor state: the shared `Services`, plus the pieces needed to
 /// mint and verify OIDC-standard tokens, the signing key, this server's
@@ -1406,6 +1406,12 @@ fn command_error_response(error: &CommandError) -> Response {
 /// `POST /admin/api/command`: execute one `AdminCommand` carried as a JSON
 /// body, gated on the caller token's capabilities. The single HTTP door into
 /// the command layer; the CLI is the other.
+///
+/// `cmd.run` is synchronous and, for `Rescan`, runs a seconds-to-minutes
+/// library scan (user-add/passwd's argon2 hashing is similarly blocking but
+/// cheap), so it is offloaded to the blocking pool rather than run directly
+/// on this async handler's tokio worker. `authorize` stays on the worker,
+/// it is cheap and needs `auth.caps` before it moves into the closure.
 async fn admin_command(
     State(state): State<AppState>,
     auth: Authed,
@@ -1414,16 +1420,26 @@ async fn admin_command(
     if let Err(error) = authorize(&cmd, &auth.caps) {
         return command_error_response(&error);
     }
-    let ctx = Ctx {
-        users: &state.services.users,
-        actor: Actor::User {
-            id: auth.user,
-            caps: auth.caps,
-        },
+    let services = state.services.clone();
+    let actor = Actor::User {
+        id: auth.user,
+        caps: auth.caps,
     };
-    match cmd.run(&ctx) {
-        Ok(output) => (StatusCode::OK, Json(output)).into_response(),
-        Err(error) => command_error_response(&error),
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = Ctx {
+            users: &services.users,
+            actor,
+            rescan: Some(&services.index),
+        };
+        cmd.run(&ctx)
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(error)) => command_error_response(&error),
+        Err(_join) => command_error_response(&CommandError::Other(anyhow::anyhow!(
+            "admin command task failed"
+        ))),
     }
 }
 

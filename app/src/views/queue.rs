@@ -134,13 +134,13 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
         // below it the actionable future bands, the manual band ("Next in queue", plays next) over
         // the context band ("Up next"), each soonest-at-the-top. Page only (the sidebar rail,
         // bottom-anchored, never builds the history band).
-        if !s.history.is_empty() {
+        if !s.previously_played.is_empty() {
             rows.push(Row::HistoryHeader);
-            // `s.history` is the context tracks BEHIND the current position, OLDEST-played first
-            // (projected from position, so it un-greys on rewind). Show in that order so the list
-            // reads as a forward timeline down into "Up next". Keyed by natural position (stable,
-            // unique per context track).
-            for &(id, pos) in &s.history {
+            // `s.previously_played` is the context tracks BEHIND the current position,
+            // OLDEST-played first (projected from position, so it un-greys on rewind). Show
+            // in that order so the list reads as a forward timeline down into "Up next".
+            // Keyed by natural position (stable, unique per context track).
+            for &(id, pos) in &s.previously_played {
                 rows.push(Row::History { id, pos, h: pos });
             }
         }
@@ -799,7 +799,7 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
     // either, so there it still reads empty on the same emptiness.
     let empty = s.up_next.is_empty()
         && s.context_ids.is_empty()
-        && (!top_anchored || (s.history.is_empty() && s.now_playing_id.is_none()));
+        && (!top_anchored || (s.previously_played.is_empty() && s.now_playing_id.is_none()));
     if empty {
         return col()
             .key(if top_anchored {
@@ -1024,10 +1024,11 @@ mod tests {
         s.now_playing_id = Some(99);
         s.up_next = vec![10];
         s.context_ids = vec![30, 40];
-        // `history` is the context behind the cursor, OLDEST-first `(id, natural pos)`. The page puts
-        // the "Previously played" band at the TOP in that order (a forward timeline into "Up next"),
-        // keyed by natural position, then the accent now-playing row at the seam, then the future bands.
-        s.history = vec![(70, 6), (80, 7), (90, 8)];
+        // `previously_played` is the context behind the cursor, OLDEST-first `(id, natural pos)`. The
+        // page puts the "Previously played" band at the TOP in that order (a forward timeline into
+        // "Up next"), keyed by natural position, then the accent now-playing row at the seam, then
+        // the future bands.
+        s.previously_played = vec![(70, 6), (80, 7), (90, 8)];
         assert_eq!(
             page_model_keys(&s),
             vec![

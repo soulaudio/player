@@ -4,9 +4,28 @@
 //! [`CommandError`](super::CommandError); [`AdminCommand::run`](super::AdminCommand::run)
 //! is the only caller.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::command::{CommandError, CommandOutput, Ctx};
+
+/// Upload size cap (2 GiB), enforced by both the ingest metadata check and the
+/// multipart stream.
+pub const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Audio file extensions the server accepts for upload (lowercased, no dot).
+/// Kept deliberately in sync with what the importer can index.
+const AUDIO_EXTS: &[&str] = &[
+    "flac", "mp3", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wv", "ape", "alac", "dsf",
+    "dff",
+];
+
+/// Whether `path`'s extension (case-insensitive) is in [`AUDIO_EXTS`].
+fn is_audio_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| AUDIO_EXTS.contains(&e.as_str()))
+}
 
 /// `rescan`: rebuild the library index from the managed roots store and
 /// hot-swap it in. Runtime-only: the CLI operator has no live index to
@@ -86,6 +105,95 @@ fn maybe_rescan(
     Ok(CommandOutput::Roots {
         roots: roots.list(),
     })
+}
+
+/// `upload`: ingest `source` into a managed root, then rescan.
+pub(super) fn upload(
+    ctx: &Ctx,
+    source: &Path,
+    root: Option<&Path>,
+) -> Result<CommandOutput, CommandError> {
+    let Some(roots) = ctx.roots else {
+        return Err(CommandError::BadRequest("roots store unavailable".into()));
+    };
+    let managed = roots.list();
+
+    // Resolve + validate the target root (must be a managed root).
+    let target = match root {
+        Some(r) => {
+            if !managed.iter().any(|m| m == r) {
+                return Err(CommandError::BadRequest(format!(
+                    "not a managed root: {}",
+                    r.display()
+                )));
+            }
+            r.to_path_buf()
+        }
+        None => managed
+            .into_iter()
+            .next()
+            .ok_or_else(|| CommandError::BadRequest("no library roots configured".into()))?,
+    };
+
+    // Validate the source file.
+    if !source.is_file() {
+        return Err(CommandError::BadRequest(
+            "upload source is not a file".into(),
+        ));
+    }
+    if !is_audio_ext(source) {
+        return Err(CommandError::BadRequest("unsupported file type".into()));
+    }
+    let size = std::fs::metadata(source)
+        .map_err(|e| CommandError::Other(e.into()))?
+        .len();
+    if size > MAX_UPLOAD_BYTES {
+        return Err(CommandError::BadRequest("file too large".into()));
+    }
+
+    // Reduce the name to a single component (no traversal) and build the dest.
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+    let Some(name) = name.filter(|n| !n.is_empty() && n != "." && n != "..") else {
+        return Err(CommandError::BadRequest("invalid file name".into()));
+    };
+    let dest = target.join(&name);
+    if dest.exists() {
+        return Err(CommandError::Conflict(format!(
+            "a file named {name} already exists in the root"
+        )));
+    }
+
+    // Move the file in (rename within a fs, else copy), fsync it.
+    place_file(source, &dest).map_err(CommandError::Other)?;
+
+    // Rescan live if a handle is present (HTTP); the CLI applies it on restart.
+    let index_version = match ctx.rescan {
+        Some(rescan) => Some(rescan.rescan(roots).map_err(CommandError::Other)?.0),
+        None => None,
+    };
+    Ok(CommandOutput::Uploaded {
+        path: dest,
+        index_version,
+    })
+}
+
+/// Move `source` to `dest`: a rename when possible, else copy + fsync + remove
+/// the source. Fsyncs the destination file so the bytes are durable before the
+/// rescan indexes it.
+fn place_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    if std::fs::rename(source, dest).is_err() {
+        std::fs::copy(source, dest)?;
+        let _ = std::fs::remove_file(source);
+    }
+    // Open for write (not `File::open`'s read-only handle): flushing requires
+    // a write-capable handle on Windows (`FlushFileBuffers` denies a
+    // read-only one), and is harmless on other platforms.
+    let f = std::fs::OpenOptions::new().write(true).open(dest)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -383,6 +491,146 @@ mod tests {
                 assert_eq!(roots, vec![PathBuf::from("/more-music")]);
             }
             other => panic!("expected Roots, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_places_the_file_in_the_root_and_rescans_live() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let fake_roots = FakeRoots(vec![root.clone()]);
+        let handle = FakeRescan(5);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: Some(&handle),
+            roots: Some(&fake_roots),
+        };
+        let out = upload(&ctx, &source, None).unwrap();
+        match out {
+            CommandOutput::Uploaded {
+                path,
+                index_version,
+            } => {
+                assert_eq!(path, root.join("song.flac"));
+                assert!(path.is_file(), "the file must land in the root");
+                assert_eq!(index_version, Some(5));
+            }
+            other => panic!("expected Uploaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_rejects_a_non_audio_extension() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("notes.txt");
+        std::fs::write(&source, b"not audio").unwrap();
+        let fake_roots = FakeRoots(vec![root]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = upload(&ctx, &source, None).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+    }
+
+    #[test]
+    fn upload_rejects_a_root_that_is_not_managed() {
+        let users = NoUsers;
+        let managed_dir = tempfile::tempdir().unwrap();
+        let managed = managed_dir.path().to_path_buf();
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = other_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let fake_roots = FakeRoots(vec![managed]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = upload(&ctx, &source, Some(other.as_path())).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+    }
+
+    #[test]
+    fn upload_rejects_a_destination_that_already_exists() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        std::fs::write(root.join("song.flac"), b"already here").unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let fake_roots = FakeRoots(vec![root]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = upload(&ctx, &source, None).unwrap_err();
+        assert!(matches!(err, CommandError::Conflict(_)));
+    }
+
+    #[test]
+    fn upload_rejects_a_missing_source_file() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("missing.flac");
+        let fake_roots = FakeRoots(vec![root]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = upload(&ctx, &source, None).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+    }
+
+    #[test]
+    fn upload_without_a_rescan_handle_still_places_the_file() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let fake_roots = FakeRoots(vec![root.clone()]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let out = upload(&ctx, &source, None).unwrap();
+        match out {
+            CommandOutput::Uploaded {
+                path,
+                index_version,
+            } => {
+                assert_eq!(path, root.join("song.flac"));
+                assert!(
+                    path.is_file(),
+                    "the file must still be placed without a live rescan"
+                );
+                assert_eq!(index_version, None);
+            }
+            other => panic!("expected Uploaded, got {other:?}"),
         }
     }
 }

@@ -183,6 +183,16 @@ fn render(output: &CommandOutput) {
                 println!("{}", root.display());
             }
         }
+        CommandOutput::Uploaded {
+            path,
+            index_version,
+        } => match index_version {
+            Some(v) => println!("uploaded {} (index version {v})", path.display()),
+            None => println!(
+                "uploaded {} (restart or rescan to index it)",
+                path.display()
+            ),
+        },
     }
 }
 

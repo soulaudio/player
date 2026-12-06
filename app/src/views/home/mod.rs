@@ -7,12 +7,22 @@
 #![forbid(unsafe_code)]
 
 mod band;
-mod pick;
+// `pub(crate)` (not the plain-private default): `State::home_picks` (main.rs) calls
+// `pick::rediscover` / `pick::sample_excluding` directly to build the memoized pick
+// layer, so the module itself must be reachable from outside `home`, not just its
+// `HOME_SEED_STEP` re-export below.
+pub(crate) mod pick;
 mod sections;
 
+/// Re-exported so [`State::home_picks`] can size its band-pool sample without
+/// reaching into the private `band` submodule.
+pub(crate) use band::SMALL_TILES;
 /// Re-exported so `State` can name the Home re-roll step without reaching into
 /// the `pick` submodule directly.
 pub(crate) use pick::HOME_SEED_STEP;
+/// Re-exported so [`State::home_picks`] can size its crate-digging pick without
+/// reaching into the private `sections` submodule.
+pub(crate) use sections::CRATE_TILES;
 
 use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
 use soul_player_host::Command;
@@ -22,17 +32,30 @@ use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
 
-/// Side of a Home album preview tile.
-const TILE: f32 = 132.0;
-/// How many album tiles the preview shows.
-const PREVIEW: usize = 12;
+/// Width of the Home skeleton's small placeholder tile: one of the band's 2x2
+/// smalls, or one genre placeholder. Close to `grid::MIN_CARD` so the preview
+/// reads at roughly the real grid's density without the skeleton needing a
+/// live pane width.
+const SMALL_TILE: f32 = 130.0;
+/// Width of the Home skeleton's big placeholder tile: on desktop the real
+/// band's big tile sits beside a 2x2 of smalls (see `band::desktop_band`), so
+/// it spans two smalls plus the gap between them.
+const BIG_TILE: f32 = 2.0 * SMALL_TILE + space::GUTTER;
+/// How many genre placeholder tiles the skeleton's genre row shows. Fewer
+/// than the real Genres preview's `GENRES_SHOWN`; a skeleton only needs to
+/// read as a row, not preview the exact count.
+const GENRE_SLOTS: usize = 5;
+/// Height of the Home skeleton's crate-digging placeholder band.
+const CRATE_HEIGHT: f32 = 160.0;
 
-/// Home's cold-first-visit SKELETON (F-P1): the greeting over a muted summary bar and a
-/// preview grid of placeholder tiles, shown while the album + artist groupings build off the
-/// UI thread. Home is the DEFAULT landing route, so its first paint must never stall on the
-/// O(library) grouping; the real hero + tiles stream in the frame the groupings land. Reuses
-/// the muted fill only, so no new copy. Mirrors the real page's layout keys (`home` /
-/// `home-content` / `home-hero` / `home-albums-section` / `home-albums`) so the swap is seamless.
+/// Home's cold-first-visit SKELETON (F-P1): the greeting over a muted summary bar and
+/// muted placeholders shaped like the real bento (a big tile beside a 2x2 of small
+/// tiles, a row of genre tiles, and a wide crate-digging band), shown while the album +
+/// artist groupings build off the UI thread. Home is the DEFAULT landing route, so its
+/// first paint must never stall on the O(library) grouping; the real hero + sections
+/// stream in the frame the groupings land. Reuses the muted fill only, so no new copy.
+/// Keeps the `home` / `home-content` / `home-hero` keys so the swap to the real page is
+/// seamless.
 fn home_skeleton(p: &Palette) -> El {
     let hero = col()
         .key("home-hero")
@@ -50,41 +73,56 @@ fn home_skeleton(p: &Palette) -> El {
                 .fill(p.muted),
         );
 
-    let mut grid = row()
-        .key("home-albums")
-        .role("grid")
-        .flex_wrap()
-        .gaps(space::MD, space::GUTTER);
-    for slot in 0..PREVIEW {
-        grid = grid.child(
-            col()
-                .key(format!("home-album-{slot}"))
-                .w(TILE)
-                .gap(space::XS)
+    let mut smalls = col().key("home-skeleton-band-smalls").gap(space::GUTTER);
+    for row_idx in 0..2 {
+        let first = row_idx * 2;
+        smalls = smalls.child(
+            row()
+                .key(format!("home-skeleton-band-smalls-row-{row_idx}"))
+                .gap(space::GUTTER)
                 .child(
-                    el().key("home-tile-cover")
-                        .size(TILE, TILE)
+                    el().key(format!("home-skeleton-band-small-{first}"))
+                        .size(SMALL_TILE, SMALL_TILE)
                         .radius(radius::MD)
                         .fill(p.muted),
                 )
                 .child(
-                    el().key("skeleton-line")
-                        .h(type_::ITEM.line_height)
-                        .w(TILE * 0.7)
-                        .radius(radius::SM)
+                    el().key(format!("home-skeleton-band-small-{}", first + 1))
+                        .size(SMALL_TILE, SMALL_TILE)
+                        .radius(radius::MD)
                         .fill(p.muted),
                 ),
         );
     }
-    let section = col()
-        .key("home-albums-section")
-        .gap(space::MD)
+    let band = row()
+        .key("home-skeleton-band")
+        .gap(space::GUTTER)
         .child(
-            text(t!("nav.albums").to_string())
-                .font(type_::TITLE)
-                .color(p.fg),
+            el().key("home-skeleton-band-big")
+                .size(BIG_TILE, BIG_TILE)
+                .radius(radius::LG)
+                .fill(p.muted),
         )
-        .child(grid);
+        .child(smalls);
+
+    let mut genres = row()
+        .key("home-skeleton-genres")
+        .flex_wrap()
+        .gaps(space::MD, space::GUTTER);
+    for slot in 0..GENRE_SLOTS {
+        genres = genres.child(
+            el().key(format!("home-skeleton-genre-{slot}"))
+                .size(SMALL_TILE, SMALL_TILE)
+                .radius(radius::MD)
+                .fill(p.muted),
+        );
+    }
+
+    let crate_band = el()
+        .key("home-skeleton-crate")
+        .h(CRATE_HEIGHT)
+        .radius(radius::LG)
+        .fill(p.muted);
 
     col().key("home").grow(1.0).min_h(0.0).child(
         col()
@@ -92,7 +130,9 @@ fn home_skeleton(p: &Palette) -> El {
             .padding(space::PANE)
             .gap(space::SECTION)
             .child(hero)
-            .child(section)
+            .child(band)
+            .child(genres)
+            .child(crate_band)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })

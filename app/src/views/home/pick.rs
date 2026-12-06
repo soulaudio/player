@@ -18,7 +18,6 @@ fn mix(seed: u64) -> u64 {
 
 /// Up to `k` distinct indices in `0..len`, deterministic for `seed`. A partial
 /// Fisher-Yates over an index vector: pure, no RNG dependency, no duplicates.
-#[allow(dead_code)] // wired in Tasks 5/6
 pub(crate) fn sample_indices(seed: u64, len: usize, k: usize) -> Vec<usize> {
     let k = k.min(len);
     let mut idx: Vec<usize> = (0..len).collect();
@@ -34,7 +33,6 @@ pub(crate) fn sample_indices(seed: u64, len: usize, k: usize) -> Vec<usize> {
 
 /// Up to `k` distinct indices preferring those NOT in `recent` (rediscovery): sample
 /// the fresh pool first, then top up from `recent` if the fresh pool is too small.
-#[allow(dead_code)] // wired in Tasks 5/6
 pub(crate) fn rediscover(seed: u64, len: usize, recent: &HashSet<usize>, k: usize) -> Vec<usize> {
     let fresh: Vec<usize> = (0..len).filter(|i| !recent.contains(i)).collect();
     let stale: Vec<usize> = (0..len).filter(|i| recent.contains(i)).collect();
@@ -53,6 +51,25 @@ pub(crate) fn rediscover(seed: u64, len: usize, recent: &HashSet<usize>, k: usiz
         );
     }
     out
+}
+
+/// Up to `k` distinct indices in `0..len`, deterministic for `seed`, NEVER
+/// including an index in `excluded`. Used to keep the Home pick layer's sections
+/// mutually disjoint: the band's fallback-big and small-random picks sample
+/// this way over the albums the crate-digging band did NOT already take, so no
+/// album lands in two sections on one render. Pure: samples positions within the
+/// non-excluded pool via [`sample_indices`], then maps back to real indices.
+pub(crate) fn sample_excluding(
+    seed: u64,
+    len: usize,
+    k: usize,
+    excluded: &HashSet<usize>,
+) -> Vec<usize> {
+    let pool: Vec<usize> = (0..len).filter(|i| !excluded.contains(i)).collect();
+    sample_indices(seed, pool.len(), k)
+        .into_iter()
+        .map(|p| pool[p])
+        .collect()
 }
 
 #[cfg(test)]
@@ -85,14 +102,49 @@ mod tests {
     #[test]
     fn rediscover_prefers_not_recent_then_fills() {
         let recent: HashSet<usize> = [0, 1, 2].into_iter().collect();
+        // The fresh pool (3..10) has 7 candidates, well over k=4, so EVERY pick must
+        // come from it: none may land in `recent`.
         let pick = rediscover(7, 10, &recent, 4);
         assert_eq!(pick.len(), 4);
-        // the first picks must come from the fresh pool (3..10)
-        assert!(pick.iter().take(4).all(|i| !recent.contains(i)) || pick.iter().any(|i| *i >= 3));
+        assert!(
+            pick.iter().all(|i| !recent.contains(i)),
+            "{pick:?} must avoid the recent set {recent:?} when the fresh pool \
+             alone covers k"
+        );
         // with no fresh items it falls back to recent, never panics / exceeds len
         let all_recent: HashSet<usize> = (0..5).collect();
         let p2 = rediscover(7, 5, &all_recent, 3);
         assert_eq!(p2.len(), 3);
         assert!(p2.iter().all(|&i| i < 5));
+    }
+
+    #[test]
+    fn sample_excluding_is_deterministic_distinct_and_bounded() {
+        let excluded: HashSet<usize> = [1, 2, 3].into_iter().collect();
+        let a = sample_excluding(42, 100, 5, &excluded);
+        let b = sample_excluding(42, 100, 5, &excluded);
+        assert_eq!(a, b); // deterministic
+        assert_eq!(a.len(), 5);
+        let set: HashSet<_> = a.iter().copied().collect();
+        assert_eq!(set.len(), 5); // distinct
+        assert!(a.iter().all(|&i| i < 100)); // bounded
+    }
+
+    #[test]
+    fn sample_excluding_never_returns_an_excluded_index() {
+        let excluded: HashSet<usize> = (0..8).collect();
+        let pick = sample_excluding(3, 10, 2, &excluded);
+        assert_eq!(pick.len(), 2); // 8..10 has exactly 2 candidates left
+        assert!(pick.iter().all(|i| !excluded.contains(i)));
+    }
+
+    #[test]
+    fn sample_excluding_clamps_when_the_pool_runs_out() {
+        // Every index excluded: nothing left to sample, never panics.
+        let all: HashSet<usize> = (0..5).collect();
+        assert!(sample_excluding(1, 5, 3, &all).is_empty());
+        // k exceeds the remaining (non-excluded) pool: clamps instead of panicking.
+        let some: HashSet<usize> = [0].into_iter().collect();
+        assert_eq!(sample_excluding(1, 5, 10, &some).len(), 4);
     }
 }

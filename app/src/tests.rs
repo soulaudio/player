@@ -19727,13 +19727,78 @@ fn refresh_home_advances_the_seed() {
 
 /// `reapply_sort` is the single choke point every library refresh (a rescan, a
 /// Sources edit, a remote connect/disconnect/reconnect) funnels through before
-/// returning to the view; it must also re-roll the Home seed so those changes
-/// show a fresh pick instead of the same one forever.
+/// returning to the view. A SETTLED change (`settled: true`, every caller except
+/// `apply_partial`) must re-roll the Home seed so those changes show a fresh pick
+/// instead of the same one forever.
 #[test]
-fn reapply_sort_rerolls_the_home_seed() {
+fn reapply_sort_rerolls_the_home_seed_on_a_settled_change() {
     let _g = crate::config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::recording());
     let before = s.home_seed();
-    reapply_sort(&mut s, false);
+    reapply_sort(&mut s, false, true);
     assert_ne!(s.home_seed(), before);
+}
+
+/// A streaming scan partial (`apply_partial`) must NOT re-roll the Home seed:
+/// the library is still growing folder-by-folder while a scan runs, re-rolling
+/// on every partial would reshuffle the Home picks repeatedly mid-scan. Only the
+/// terminal, SETTLED update (`apply_watch`) re-rolls, and it does so exactly once.
+#[test]
+fn apply_partial_does_not_reroll_the_home_seed_but_a_settled_change_does() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    let before = s.home_seed();
+
+    apply_partial(&mut s, vec![album_track(0, "A1"), album_track(1, "A2")]);
+    assert_eq!(
+        s.home_seed(),
+        before,
+        "a streaming partial must not reshuffle the Home picks mid-scan"
+    );
+
+    apply_watch(&mut s, WatchUpdate::default());
+    assert_eq!(
+        s.home_seed(),
+        before.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "the terminal, settled update re-rolls the Home picks exactly once"
+    );
+}
+
+// --- Home: memoized pick layer ------------------------------------------
+
+/// `State::home_picks` recomputes the three bento sections' album picks only on
+/// a `(library_fingerprint, home_seed)` change (previously `band::featured_band`
+/// and `sections::crate_digging` each resampled their own picks EVERY render, an
+/// O(albums) cost per frame); a repeat read over an unchanged library/seed must
+/// be a cache hit, and the three sections' picks must never overlap.
+#[test]
+fn home_picks_are_disjoint_and_cached() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    reset_home_pick_builds();
+    let a = s.home_picks();
+    let b = s.home_picks(); // same (fingerprint, seed) -> cache hit, no recompute
+    assert_eq!(
+        home_pick_builds(),
+        1,
+        "home_picks must recompute only once per (fingerprint, seed)"
+    );
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+    // disjoint: no album index appears in more than one of fallback_big/small_randoms/crate_albums
+    let mut seen = std::collections::HashSet::new();
+    for i in a
+        .fallback_big
+        .iter()
+        .chain(&a.small_randoms)
+        .chain(&a.crate_albums)
+    {
+        assert!(
+            seen.insert(*i),
+            "album index {i} appears in two Home sections (dedup violated)"
+        );
+    }
+    // a refresh re-rolls -> one more recompute
+    refresh_home(&mut s);
+    let _c = s.home_picks();
+    assert_eq!(home_pick_builds(), 2);
 }

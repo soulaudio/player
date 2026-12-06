@@ -1567,7 +1567,21 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 /// after a rescan renumbered ids. Order matters: `s.library`/`s.sources` are already
 /// refreshed by every caller before this runs, so `host.core_library()` always reflects
 /// the swap that just happened.
-pub(crate) fn reapply_sort(s: &mut State, streaming: bool) {
+///
+/// `streaming` marks a streaming-scan partial (append-only): it keeps the durable
+/// cover textures rather than clearing them all, so on-screen covers don't flicker on
+/// every partial (soul-player-ng#534); the terminal `apply_watch` at scan end passes
+/// `streaming = false` for the authoritative clear.
+///
+/// `settled` marks whether this call is the library's final, settled state for this
+/// change, as opposed to a streaming scan partial that will be followed by more
+/// partials and then a terminal update. Only a settled call re-rolls the Home page's
+/// picks (see below); `apply_partial` is the one caller that passes `settled = false`
+/// (and `streaming = true`), every other caller (the terminal `apply_watch`, and the
+/// remote connect/disconnect/toggle/reconnect paths) passes `settled = true` (and
+/// `streaming = false`). Without this, a streaming rescan would reshuffle Home's picks
+/// on every partial instead of once when the scan finishes.
+pub(crate) fn reapply_sort(s: &mut State, streaming: bool, settled: bool) {
     if s.sort_axis != BrowseAxis::ArtistAlbumTrack {
         s.library = s.host.views_by(s.sort_axis);
     }
@@ -1582,12 +1596,16 @@ pub(crate) fn reapply_sort(s: &mut State, streaming: bool) {
     } else {
         s.media.rebind_library(&s.host);
     }
-    // Every caller above has just refreshed `s.library` from the host (this is the
-    // one place that happens), so this is also the single choke point for a
-    // library change: re-roll the Home page's picks once per change, so a rescan
-    // (or a Sources edit / remote connect-disconnect-reconnect) shows a fresh
-    // selection instead of the same one forever.
-    s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
+    if settled {
+        // Every settled caller has just refreshed `s.library` from the host (this is
+        // the one place that happens), so this is also the single choke point for a
+        // SETTLED library change: re-roll the Home page's picks once per change, so a
+        // finished rescan (or a Sources edit / remote connect-disconnect-reconnect)
+        // shows a fresh selection instead of the same one forever. A streaming
+        // partial (`settled: false`) skips this, so Home's picks don't reshuffle on
+        // every partial while a scan is still in progress.
+        s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
 }
 
 /// Set the output volume (0..1): clamp, update `State::volume` optimistically so

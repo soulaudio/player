@@ -573,6 +573,57 @@ pub(crate) enum ScanReady {
     Ready(Option<std::rc::Rc<scans::ScanModel>>),
 }
 
+/// The Home page's memoized pick layer (see [`State::home_picks`]): the three
+/// bento sections' album picks, as indices into [`State::grouped_albums`],
+/// computed ONCE per `(library_fingerprint, home_seed)` and mutually DISJOINT
+/// (no album index appears in more than one of these three lists), so the
+/// featured band and the crate-digging strip never show the same album twice
+/// on one Home render.
+pub(crate) struct HomePicks {
+    /// The featured band's big-tile fallback album, shown when there is no
+    /// Time Capsule hit for today. `None` when there are no albums left to
+    /// fall back to (every album went to `crate_albums`, or the library has
+    /// none).
+    pub(crate) fallback_big: Option<usize>,
+    /// The featured band's small random-album tiles, up to the band's full
+    /// small-tile count: the view takes as many of these as it still needs
+    /// after its own (cheap, O(history)) Recently-Played tiles.
+    pub(crate) small_randoms: Vec<usize>,
+    /// The crate-digging band's rediscovery-biased picks (steered away from
+    /// recently played albums).
+    pub(crate) crate_albums: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::home_picks`] recomputes (cache MISSes), so a test can
+    /// assert the pick layer is memoized by `(library_fingerprint, home_seed)`: a
+    /// repeated read over an unchanged library/seed must not advance this. Test-only,
+    /// so the shipped binary carries no counter. Mirrors `views::queue::ROW_BUILDS`.
+    static HOME_PICK_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::home_picks`] recomputes since the last
+/// [`reset_home_pick_builds`]. Test-only probe for the "memoized by
+/// `(fingerprint, seed)`" assertion.
+#[cfg(test)]
+pub(crate) fn home_pick_builds() -> u32 {
+    HOME_PICK_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the Home-pick recompute probe (see [`home_pick_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_home_pick_builds() {
+    HOME_PICK_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the Home-pick recompute probe from inside [`State::home_picks`]'s cache-miss arm.
+#[inline]
+fn note_home_pick_build() {
+    #[cfg(test)]
+    HOME_PICK_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -1406,12 +1457,16 @@ struct State {
     /// only on release. `None` when not scrubbing. Ephemeral.
     scrub_secs: Option<f64>,
     /// The Home page's re-roll seed: every pick the page draws (the album preview
-    /// grid's sampling, and the Random / crate-digging picks of later tasks) is a
-    /// pure function of `(home_seed, library)`, so a re-render never re-picks (no
-    /// separate pick cache is needed). Advanced by [`refresh_home`] (the refresh
-    /// control) and once per library change (see `reapply_sort`), so a rescan
-    /// re-rolls the picks.
+    /// grid's sampling, and the Random / crate-digging picks) is a pure function of
+    /// `(home_seed, library)`. Advanced by [`refresh_home`] (the refresh control) and
+    /// once per library change (see `reapply_sort`), so a rescan re-rolls the picks.
     home_seed: u64,
+    /// The Home page's memoized pick layer: `(fingerprint, seed, picks)`, mirrors
+    /// [`albums_cache`](Self::albums_cache)'s shape. See [`State::home_picks`] /
+    /// [`HomePicks`]: a re-render reads the same `(library_fingerprint, home_seed)`
+    /// and gets back the SAME `Rc<HomePicks>` rather than resampling, so the pick
+    /// layer's cost is paid once per change, not every frame.
+    home_picks_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<HomePicks>)>>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1698,6 +1753,7 @@ impl State {
             dragging_slider: None,
             scrub_secs: None,
             home_seed: crate::views::home::HOME_SEED_STEP,
+            home_picks_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -1715,10 +1771,9 @@ impl State {
             .unwrap_or(if self.nav_visible(id) { 1.0 } else { 0.0 })
     }
 
-    /// The Home page's current re-roll seed, read by the pick functions in
-    /// [`views::home`]. Advanced by [`refresh_home`] (the refresh control) and
-    /// once per library change (see `reapply_sort`).
-    #[allow(dead_code)] // wired in Tasks 5/6
+    /// The Home page's current re-roll seed, read by [`State::home_picks`] and the
+    /// pick functions in [`views::home`]. Advanced by [`refresh_home`] (the refresh
+    /// control) and once per library change (see `reapply_sort`).
     pub(crate) fn home_seed(&self) -> u64 {
         self.home_seed
     }
@@ -1798,6 +1853,69 @@ impl State {
         let grouped: std::rc::Rc<[views::albums::Album]> = albums.into();
         *self.albums_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
+    }
+
+    /// The Home page's memoized pick layer (see [`HomePicks`]), read-or-fill against
+    /// `(library_fingerprint, home_seed)` exactly like [`grouped_albums`](Self::grouped_albums).
+    /// On a cache MISS this builds the three bento sections' album picks ONCE and keeps
+    /// them mutually DISJOINT: the crate-digging band is picked first (rediscovery-biased,
+    /// steered away from recently played albums), then the featured band's fallback-big and
+    /// small-random picks are sampled from the albums the crate band did NOT take, so no
+    /// album is ever shown twice on the same Home render. Previously `band::featured_band`
+    /// and `sections::crate_digging` each resampled (and `crate_digging` also rebuilt a
+    /// `recently_played` -> album-index map) EVERY render, an O(albums) cost per frame;
+    /// this pays that cost once per `(fingerprint, seed)` change instead.
+    pub(crate) fn home_picks(&self) -> std::rc::Rc<HomePicks> {
+        let fp = self.library_fingerprint();
+        let seed = self.home_seed();
+        if let Some((cfp, cseed, rc)) = self.home_picks_cache.borrow().as_ref()
+            && *cfp == fp
+            && *cseed == seed
+        {
+            return rc.clone();
+        }
+        note_home_pick_build();
+
+        // How many recently played tracks the crate-digging pick steers away from.
+        const RECENT_HISTORY: usize = 40;
+
+        let albums = self.grouped_albums();
+        let key_to_idx: std::collections::HashMap<u32, usize> =
+            albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
+        let recent_albums: std::collections::HashSet<usize> = self
+            .recently_played(RECENT_HISTORY)
+            .iter()
+            .filter_map(|t| key_to_idx.get(&t.album_key).copied())
+            .collect();
+
+        let crate_albums = views::home::pick::rediscover(
+            seed,
+            albums.len(),
+            &recent_albums,
+            views::home::CRATE_TILES,
+        );
+        let excluded: std::collections::HashSet<usize> = crate_albums.iter().copied().collect();
+        // One band-slot pool, sampled in a SINGLE call, so the big-tile fallback and the
+        // small-random tiles are distinct from each other as well as from `crate_albums`
+        // (a second, independently seeded sample could otherwise land the same album in
+        // two tiles on one render).
+        let mut band_picks = views::home::pick::sample_excluding(
+            seed ^ 0x51,
+            albums.len(),
+            views::home::SMALL_TILES + 1,
+            &excluded,
+        )
+        .into_iter();
+        let fallback_big = band_picks.next();
+        let small_randoms: Vec<usize> = band_picks.collect();
+
+        let picks = std::rc::Rc::new(HomePicks {
+            fallback_big,
+            small_randoms,
+            crate_albums,
+        });
+        *self.home_picks_cache.borrow_mut() = Some((fp, seed, picks.clone()));
+        picks
     }
 
     /// The single shared `Arc` snapshot of the library, memoized by the library fingerprint.
@@ -2807,11 +2925,9 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.notify_last_id = s.notify_last_id.and_then(&map);
 }
 
-/// Re-roll the Home page's album preview (and later, the Random / crate-digging)
-/// picks: the refresh control advances the seed, which the pure pick functions in
-/// [`views::home`] then fold against the current library to produce a fresh, still
-/// deterministic, selection.
-#[allow(dead_code)] // wired in Task 6
+/// Re-roll the Home page's album preview (and the Random / crate-digging) picks:
+/// the refresh control advances the seed, which [`State::home_picks`] then folds
+/// against the current library to produce a fresh, still deterministic, selection.
 pub(crate) fn refresh_home(s: &mut State) {
     s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
 }
@@ -2823,8 +2939,10 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     s.library = up.views;
     // `up.views` is the host's default (Artist-Album-Track) order; re-apply the
     // user's active sort so a rescan / Sources edit doesn't silently revert the
-    // Tracks list while the sort pill stays highlighted.
-    reapply_sort(s, false);
+    // Tracks list while the sort pill stays highlighted. This is the terminal,
+    // SETTLED update: it re-rolls the Home seed, and passes `streaming = false`
+    // for the authoritative cover-texture clear at scan end.
+    reapply_sort(s, false, true);
     s.sources = up.sources;
     // Rebuild the Missing files model from the host's ghost list so the Sources
     // card and its review sub-view reflect this scan (a relink/purge removes rows;
@@ -3384,7 +3502,10 @@ pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackVie
     }
     s.library = views;
     // A streaming partial: keep durable cover textures so on-screen covers don't flicker (#534).
-    reapply_sort(s, true);
+    // NOT settled: more partials (and then the terminal `apply_watch`) are still
+    // coming, so this must not re-roll the Home seed. Re-rolling here would
+    // reshuffle Home's picks on every partial while the scan is still running.
+    reapply_sort(s, true, false);
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources
@@ -4164,7 +4285,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                     seed_synced_baseline(s, &sources);
                     s.library = library;
                     s.sources = sources;
-                    reapply_sort(s, false);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4181,7 +4302,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
             seed_synced_baseline(s, &sources);
             s.sources = sources;
             s.library = s.host.views();
-            reapply_sort(s, false);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
         }
     }
@@ -4285,7 +4406,7 @@ fn apply_remote_connect(s: &mut State, url: &str, result: anyhow::Result<()>) {
         Ok(()) => {
             s.library = s.host.views();
             s.sources = s.host.sources();
-            reapply_sort(s, false);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
             if !s.remote_urls.iter().any(|u| u == url) {
                 s.remote_urls.push(url.to_string());
@@ -4338,7 +4459,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s, false);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4351,7 +4472,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
             }
             s.sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s, false);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
         }
     }
@@ -4376,7 +4497,7 @@ pub(crate) fn toggle_remote_enabled(s: &mut State, url: String, enabled: bool) {
     config::set_remote_enabled(&url, enabled);
     s.sources = s.host.sources();
     s.library = s.host.views();
-    reapply_sort(s, false);
+    reapply_sort(s, false, true);
     adopt_legacy_album_covers(s);
 }
 
@@ -4421,7 +4542,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
                     }
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s, false);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4434,7 +4555,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
             let ok = result.is_ok();
             let sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s, false);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
             s.remote_reconnecting.retain(|u| u != &url);
             if ok {

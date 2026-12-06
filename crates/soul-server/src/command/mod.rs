@@ -31,7 +31,7 @@ pub enum AdminCommand {
         /// Login name.
         name: String,
         /// The user's password.
-        #[arg(long = "password")]
+        #[arg(skip)]
         password: String,
         /// Capabilities to grant (repeat `--cap`). Empty is allowed.
         #[arg(long = "cap", value_enum)]
@@ -50,7 +50,7 @@ pub enum AdminCommand {
         /// The id of the user whose password to replace.
         id: UserId,
         /// The new password.
-        #[arg(long = "password")]
+        #[arg(skip)]
         new_password: String,
     },
     /// Replace a user's capability set.

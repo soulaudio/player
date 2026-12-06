@@ -28,13 +28,25 @@ fn run(config: &std::path::Path, args: &[&str]) -> assert_cmd::assert::Assert {
         .assert()
 }
 
+/// Like [`run`], but pipes `stdin` to the child (the password prompt reads
+/// one line from piped, non-TTY stdin instead of a hidden terminal prompt).
+fn run_stdin(config: &std::path::Path, args: &[&str], stdin: &str) -> assert_cmd::assert::Assert {
+    let mut full = vec!["--config", config.to_str().unwrap()];
+    full.extend_from_slice(args);
+    Command::cargo_bin("soul-server")
+        .unwrap()
+        .args(full)
+        .write_stdin(stdin)
+        .assert()
+}
+
 #[test]
 fn admin_user_add_creates_a_verifiable_admin() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("u.json");
     let config = write_config(dir.path(), &db);
 
-    run(&config, &["admin", "user-add", "bob", "--password", "pw"]).success();
+    run_stdin(&config, &["admin", "user-add", "bob"], "pw\n").success();
 
     let store = FileUsers::open(&db).unwrap();
     let id = store.verify("bob", "pw").expect("bob should verify");
@@ -49,18 +61,11 @@ fn admin_user_list_shows_added_users() {
     let db = dir.path().join("u.json");
     let config = write_config(dir.path(), &db);
 
-    run(&config, &["admin", "user-add", "bob", "--password", "pw"]).success();
-    run(
+    run_stdin(&config, &["admin", "user-add", "bob"], "pw\n").success();
+    run_stdin(
         &config,
-        &[
-            "admin",
-            "user-add",
-            "carol",
-            "--password",
-            "pw",
-            "--cap",
-            "stream",
-        ],
+        &["admin", "user-add", "carol", "--cap", "stream"],
+        "pw\n",
     )
     .success();
 
@@ -82,18 +87,11 @@ fn admin_user_set_caps_and_remove() {
     let db = dir.path().join("u.json");
     let config = write_config(dir.path(), &db);
 
-    run(&config, &["admin", "user-add", "admin", "--password", "pw"]).success();
-    run(
+    run_stdin(&config, &["admin", "user-add", "admin"], "pw\n").success();
+    run_stdin(
         &config,
-        &[
-            "admin",
-            "user-add",
-            "dave",
-            "--password",
-            "pw",
-            "--cap",
-            "stream",
-        ],
+        &["admin", "user-add", "dave", "--cap", "stream"],
+        "pw\n",
     )
     .success();
 
@@ -150,4 +148,14 @@ fn admin_user_remove_unknown_fails() {
     let config = write_config(dir.path(), &db);
     // No users yet; removing id 1 must fail (non-zero exit).
     run(&config, &["admin", "user-remove", "1"]).failure();
+}
+
+#[test]
+fn admin_user_add_with_empty_stdin_password_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("u.json");
+    let config = write_config(dir.path(), &db);
+    // No trailing newline: the piped stdin reader hits EOF immediately and
+    // the password resolves to an empty string, which must be rejected.
+    run_stdin(&config, &["admin", "user-add", "bob"], "").failure();
 }

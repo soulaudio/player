@@ -82,6 +82,21 @@ fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result
     let cfg = config::load(config_path)?;
     let users = FileUsers::open(&cfg.db)?;
     let ctx = Ctx { users: &users };
+    // clap left the password fields empty (they are `#[arg(skip)]`, never on
+    // argv); fill them here from a hidden prompt or piped stdin so a secret
+    // never appears in `ps auxww` or shell history.
+    let cmd = match cmd {
+        AdminCommand::UserAdd { name, caps, .. } => AdminCommand::UserAdd {
+            name,
+            caps,
+            password: read_secret("Password: ")?,
+        },
+        AdminCommand::UserPasswd { id, .. } => AdminCommand::UserPasswd {
+            id,
+            new_password: read_secret("New password: ")?,
+        },
+        other => other,
+    };
     match cmd.run(&ctx) {
         Ok(output) => {
             render(&output);
@@ -91,6 +106,20 @@ fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result
             eprintln!("error: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+/// Read a secret without echoing it to the terminal or exposing it on the
+/// command line. Prompts (hidden) when stdin is a TTY; otherwise reads one
+/// line from piped stdin (for scripting: `... < pwfile`).
+fn read_secret(prompt: &str) -> anyhow::Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\n', '\r']).to_string())
     }
 }
 

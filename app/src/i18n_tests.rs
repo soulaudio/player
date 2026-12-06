@@ -263,6 +263,7 @@ fn views_have_no_hardcoded_ui_strings() {
         ("queue.rs", include_str!("views/queue.rs")),
         ("home.rs", include_str!("views/home/mod.rs")),
         ("home/band.rs", include_str!("views/home/band.rs")),
+        ("home/sections.rs", include_str!("views/home/sections.rs")),
         ("albums.rs", include_str!("views/albums.rs")),
         ("artists.rs", include_str!("views/artists.rs")),
         ("genres.rs", include_str!("views/genres.rs")),

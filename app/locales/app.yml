@@ -131,6 +131,20 @@ home.historyNudge:
   zh: '开启收听历史以查看时间胶囊'
   cs: 'Zapněte historii poslechu a zobrazte svou Časovou kapsli'
   ja: 'タイムカプセルを見るには再生履歴をオンにしてください'
+home.crateDigging:
+  en: 'Crate Digging'
+  de: 'Schatzsuche'
+  es: 'Caza de tesoros'
+  zh: '淘碟'
+  cs: 'Hledání pokladů'
+  ja: 'お宝発掘'
+home.crateDiggingRefresh:
+  en: 'Show new picks'
+  de: 'Neue Auswahl anzeigen'
+  es: 'Mostrar nueva selección'
+  zh: '换一批'
+  cs: 'Zobrazit nový výběr'
+  ja: '新しい候補を表示'
 album.eyebrow:
   en: 'Album'
   de: 'Album'

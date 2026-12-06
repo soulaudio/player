@@ -11,7 +11,7 @@ use super::pick;
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{Viewport, space, type_};
-use crate::views::albums::Album;
+use crate::views::albums::{Album, album_card};
 use crate::views::grid;
 use crate::views::media_card::{CardSpec, media_card};
 
@@ -23,6 +23,13 @@ const CAPSULE_SPAN_DAYS: u32 = 3;
 const SMALL_TILES: usize = 4;
 /// How many of the small tiles may be Recently-Played (the rest are random).
 const RECENT_TILES: usize = 2;
+
+/// The big tile's `album_card` slot: `album_card`'s element key is fixed as
+/// `"album-{slot}"`, so a duplicate slot number within one view build would
+/// collide with a small's key and crash Rune (same reason `discography_body`
+/// namespaces its own keys). One past the smalls' own `0..SMALL_TILES` range
+/// keeps the big tile's slot distinct from every small's.
+const BIG_ALBUM_SLOT: usize = SMALL_TILES;
 
 /// The big tile's content: today's Time Capsule hit, or (when there isn't one) a
 /// random album, or nothing when the library has neither.
@@ -144,44 +151,6 @@ fn track_tile(ctx: &TileCtx, key: String, t: &TrackView, card_w: f32) -> El {
     )
 }
 
-/// An album tile (the Time-Capsule fallback, or a random small): the album's
-/// cover, name, and artist. Narrower than the Albums grid's own card (no
-/// custom-cover override, no right-click menu, both out of this band's scope);
-/// the body press opens the album, same split as the real `album_card`.
-fn album_tile(ctx: &TileCtx, key: String, a: &Album, card_w: f32) -> El {
-    let open = a.open_ref();
-    let artist = (!a.artist.is_empty()).then(|| a.artist.clone());
-    media_card(
-        ctx.s,
-        ctx.p,
-        CardSpec {
-            key,
-            label: a.name.clone(),
-            title: a.name.clone(),
-            subtitle: artist.clone(),
-            subtitle_artist: artist,
-            cover_id: a.cover_id,
-            album: a.album_ref,
-            cover_override: None,
-            circular: false,
-            play_ids: a.ids.clone(),
-            remote_source: a.remote_source.clone(),
-        },
-        card_w,
-        ctx.scale,
-        move |st: &mut State| {
-            crate::navigate_to(
-                st,
-                crate::Route::Album,
-                Some(open.clone()),
-                None,
-                None,
-                None,
-            );
-        },
-    )
-}
-
 /// The big tile's element, resolved against the live data the plan was built
 /// from. `None` for [`Big::Empty`], or defensively if an index somehow fails to
 /// resolve (it never should: [`band_plan`] only ever indexes within the same
@@ -199,7 +168,7 @@ fn resolve_big(
             .map(|t| track_tile(ctx, "home-band-capsule".to_string(), t, card_w)),
         Big::FallbackAlbum(i) => albums
             .and_then(|a| a.get(i))
-            .map(|a| album_tile(ctx, "home-band-fallback".to_string(), a, card_w)),
+            .map(|a| album_card(ctx.s, ctx.p, BIG_ALBUM_SLOT, a, card_w, ctx.scale)),
         Big::Empty => None,
     }
 }
@@ -221,7 +190,7 @@ fn resolve_small(
             .map(|t| track_tile(ctx, format!("home-band-recent-{slot}"), t, card_w)),
         Small::RandomAlbum(i) => albums
             .and_then(|a| a.get(i))
-            .map(|a| album_tile(ctx, format!("home-band-random-{slot}"), a, card_w)),
+            .map(|a| album_card(ctx.s, ctx.p, slot, a, card_w, ctx.scale)),
     }
 }
 

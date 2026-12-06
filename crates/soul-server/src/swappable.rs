@@ -1,14 +1,15 @@
 //! `SwappableIndex`: an [`IndexPort`](crate::domain::ports::IndexPort) whose
 //! backing [`CoreIndex`] can be atomically replaced at runtime (rescan/upload),
 //! lock-free for readers. Each read loads an `Arc` snapshot; a swap stores a
-//! freshly scanned `CoreIndex` and bumps the version. B2a adds no swap yet (the
-//! version stays 1); B2b adds `rescan`.
+//! freshly scanned `CoreIndex` and bumps the version.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 
+use crate::command::Rescan;
 use crate::domain::IndexVersion;
 use crate::domain::ports::IndexPort;
 use crate::index::{CoreIndex, SideServe, ThumbSlot, ThumbSource};
@@ -16,13 +17,9 @@ use crate::index::{CoreIndex, SideServe, ThumbSlot, ThumbSource};
 /// An [`IndexPort`] over a runtime-swappable [`CoreIndex`].
 pub struct SwappableIndex {
     current: ArcSwap<CoreIndex>,
-    /// The library roots, kept so a rescan can re-scan them. Unread until B2b
-    /// adds `rescan`.
-    #[allow(dead_code)]
+    /// The library roots, kept so a rescan can re-scan them.
     roots: Vec<PathBuf>,
-    /// The durable state dir (if any), kept so a rescan stays durable. Unread
-    /// until B2b adds `rescan`.
-    #[allow(dead_code)]
+    /// The durable state dir (if any), kept so a rescan stays durable.
     state_dir: Option<PathBuf>,
     /// Monotonic swap counter; the catalog version clients key caches on.
     version: AtomicU64,
@@ -79,6 +76,27 @@ impl SwappableIndex {
     #[must_use]
     pub fn album_refs(&self) -> Vec<(u64, u32)> {
         self.current.load().album_refs()
+    }
+
+    /// Rebuild the catalog from the configured roots and atomically swap it in,
+    /// returning the new version. Durable when this index was created with a
+    /// state dir. Readers in flight keep serving the prior snapshot until they
+    /// drop it.
+    pub fn rescan(&self) -> anyhow::Result<IndexVersion> {
+        let fresh = match &self.state_dir {
+            Some(dir) => CoreIndex::scan_with_state(self.roots.clone(), dir)?,
+            None => CoreIndex::scan(self.roots.clone())?,
+        };
+        let next = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        fresh.stamp_version(next);
+        self.current.store(Arc::new(fresh));
+        Ok(IndexVersion(next))
+    }
+}
+
+impl Rescan for SwappableIndex {
+    fn rescan(&self) -> anyhow::Result<IndexVersion> {
+        SwappableIndex::rescan(self)
     }
 }
 

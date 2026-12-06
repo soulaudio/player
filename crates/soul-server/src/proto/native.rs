@@ -1420,6 +1420,7 @@ async fn admin_command(
             id: auth.user,
             caps: auth.caps,
         },
+        rescan: Some(&state.services.index),
     };
     match cmd.run(&ctx) {
         Ok(output) => (StatusCode::OK, Json(output)).into_response(),

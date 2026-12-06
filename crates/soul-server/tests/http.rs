@@ -1589,3 +1589,56 @@ async fn admin_command_without_a_token_is_401() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// `GET /v0/index`'s served catalog version, read off its `ETag` (the index
+/// handler stamps `ETag: "<version>"`, the same number [`IndexPort::version`]
+/// reports; the skew tests above read the sibling `x-soul-index-version`
+/// header off `/v0/side` and `/v0/thumb` responses the same way).
+async fn fetch_index_version(router: &Router, token: &str) -> u64 {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    resp.headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header present on /v0/index")
+        .trim_matches('"')
+        .parse()
+        .expect("the index ETag is the numeric index version")
+}
+
+#[tokio::test]
+async fn admin_rescan_bumps_the_index_version() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All -> has library:manage
+
+    let before = fetch_index_version(&router, &token).await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "rescan" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after = fetch_index_version(&router, &token).await;
+    assert!(after > before, "rescan must bump the served index version");
+}
+
+#[tokio::test]
+async fn admin_rescan_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "rescan" })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

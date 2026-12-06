@@ -84,6 +84,7 @@ fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result
     let ctx = Ctx {
         users: &users,
         actor: soul_server::command::Actor::Operator,
+        rescan: None,
     };
     // clap left the password fields empty (they are `#[arg(skip)]`, never on
     // argv); fill them here from a hidden prompt or piped stdin so a secret
@@ -138,6 +139,9 @@ fn render(output: &CommandOutput) {
             }
         }
         CommandOutput::Done => println!("ok"),
+        CommandOutput::Rescanned { index_version } => {
+            println!("rescanned; now serving index version {index_version}");
+        }
     }
 }
 

@@ -14224,11 +14224,11 @@ fn loudness_analysis_refreshes_the_library_on_the_next_tick() {
     assert!(!s.loudness_dirty, "the next tick consumes the refresh flag");
 }
 
-/// The grouping / `library_rc` caches are keyed solely by [`library_fingerprint`],
+/// The grouping / `library_arc` caches are keyed solely by [`library_fingerprint`],
 /// so the fingerprint MUST move when a track's loudness lands. The sweep's refetch
 /// (`loudness_dirty` tick) replaces the library with same-id, same-order tracks that
 /// now carry loudness; if the fingerprint ignored it, `grouped_albums()` (album DR
-/// badges) and `library_rc()` (Tracks DR/LUFS cells) would keep serving the stale,
+/// badges) and `library_arc()` (Tracks DR/LUFS cells) would keep serving the stale,
 /// pre-analysis (blank) values until an unrelated structural change.
 #[test]
 fn library_fingerprint_moves_when_loudness_lands() {

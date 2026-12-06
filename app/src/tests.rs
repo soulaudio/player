@@ -12909,6 +12909,13 @@ fn home_genre_and_crate_sections_are_horizontal_shelves() {
             genre_shelf.scroll_axes
         );
     }
+    // The Recently-Played shelf is history-driven: with no recorded plays (this
+    // offline harness records none) it stays hidden, so the band's history nudge is
+    // the single prompt rather than an empty shelf.
+    assert!(
+        shelf("home-recents-shelf").is_none(),
+        "the recents shelf must be hidden when there is no listening history"
+    );
 }
 
 /// Clicking the card body (its title/artist area, not the play button) opens

@@ -76,6 +76,7 @@ fn count_home_tiles(rt: &Runtime<State>) -> usize {
                 k.starts_with("album-")
                     || k.starts_with("genre-tile-")
                     || k.starts_with("home-band-")
+                    || k.starts_with("home-recents-")
             })
         })
         .count()
@@ -209,9 +210,10 @@ fn bench_pr_home_render_windowed() {
     // sections, never ~O(albums). Holds in debug and release, so assert
     // unconditionally.
     assert!(
-        (1..40).contains(&tiles),
+        (1..64).contains(&tiles),
         "the Home bento must show a BOUNDED small set of tiles at 50k tracks (a fixed \
-         handful regardless of library size), NOT ~O(albums); got {tiles} tiles"
+         handful across the band + recents + genre + crate sections, regardless of \
+         library size), NOT ~O(albums); got {tiles} tiles"
     );
 }
 

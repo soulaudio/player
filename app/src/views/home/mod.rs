@@ -28,12 +28,13 @@ pub(crate) use sections::CRATE_TILES;
 pub(crate) use sections::GENRE_DISC_MAX;
 
 use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
-use soul_player_host::Command;
+use soul_player_host::{Command, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
+use crate::views::media_card::{CardSpec, media_card};
 
 /// Width of the Home skeleton's small placeholder tile: one of the band's 2x2
 /// smalls, or one genre placeholder. Close to `grid::MIN_CARD` so the preview
@@ -263,7 +264,6 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let mut content = col()
         .key("home-content")
         .padding(space::PANE)
-        .pb(HOME_BOTTOM_PAD)
         .gap(space::SECTION)
         .child(hero);
 
@@ -286,9 +286,16 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         content = content
             .child(band::featured_band(s, p, pane_w, scale))
+            .child(sections::recently_played_section(s, p, scale))
             .child(sections::genre_discovery_section(s, p, scale))
             .child(sections::crate_digging(s, p, scale));
     }
+
+    // A trailing spacer gives the last section real scrollable breathing room at
+    // the bottom. A `.pb()` on the scroll viewport itself does NOT: taffy leaves a
+    // scroll container's bottom padding out of the scrollable content size, so it
+    // collapses the moment the page scrolls. A sized child always counts.
+    content = content.child(el().key("home-bottom-spacer").h(HOME_BOTTOM_PAD));
 
     col().key("home").grow(1.0).min_h(0.0).child(
         content
@@ -301,18 +308,28 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     )
 }
 
-/// A full-width section's title row, with an optional pressable "see all" link
-/// on the trailing edge that navigates to `route`. Shared by the band, genres,
-/// and crate-digging sections (Task 6) so their headers stay visually and
-/// behaviorally identical.
-pub(super) fn section_header(title: &str, see_all: Option<crate::Route>, p: &Palette) -> El {
+/// Where a section's "See all" link goes: a [`crate::Route`], plus the genre name
+/// to open when that route is [`crate::Route::Genre`]. The genre-discovery shelf's
+/// link opens ITS OWN genre's page (not the generic Genres list), so the target
+/// carries the name; the crate shelf just routes to Albums (no genre).
+pub(super) struct SeeAll {
+    pub(super) route: crate::Route,
+    pub(super) open_genre: Option<String>,
+}
+
+/// A full-width section's title row, with an optional pressable "See all" link on
+/// the trailing edge. Shared by the band, genre-discovery, and crate-digging
+/// sections so their headers stay visually and behaviorally identical.
+pub(super) fn section_header(title: &str, see_all: Option<SeeAll>, p: &Palette) -> El {
     let mut r = row().key("home-section-header").center_y().child(
         text(title.to_string())
             .font(type_::HEADING)
             .color(p.fg)
             .grow(1.0),
     );
-    if let Some(route) = see_all {
+    if let Some(sa) = see_all {
+        let route = sa.route;
+        let open_genre = sa.open_genre;
         r = r.child(
             el().key("home-see-all")
                 .role("button")
@@ -325,9 +342,51 @@ pub(super) fn section_header(title: &str, see_all: Option<crate::Route>, p: &Pal
                         .color(p.text_secondary),
                 )
                 .on_press(move |st: &mut State| {
-                    crate::navigate_to(st, route, None, None, None, None);
+                    crate::navigate_to(st, route, None, None, open_genre.clone(), None);
                 }),
         );
     }
     r
+}
+
+/// A track tile: the track's cover, title, and artist. Unlike an album tile there
+/// is no track detail page, so the body press plays it directly, same as the hover
+/// overlay. Shared by the featured band (its Time-Capsule big tile and its
+/// Recently-Played smalls) and the Recently-Played shelf.
+pub(super) fn track_tile(
+    s: &State,
+    p: &Palette,
+    key: String,
+    t: &TrackView,
+    card_w: f32,
+    scale: f32,
+) -> El {
+    let title = t.title.clone().unwrap_or_default();
+    let subtitle = t.artist.as_deref().map(str::to_string);
+    let play_id = t.id;
+    media_card(
+        s,
+        p,
+        CardSpec {
+            key,
+            label: title.clone(),
+            title,
+            subtitle,
+            subtitle_artist: None,
+            cover_id: t.id,
+            album: t.album_ref,
+            cover_override: None,
+            circular: false,
+            play_ids: vec![t.id],
+            remote_source: t.remote_source.clone(),
+        },
+        card_w,
+        scale,
+        move |st: &mut State| {
+            st.host.send(Command::PlayContext {
+                ids: vec![play_id],
+                start: 0,
+            });
+        },
+    )
 }

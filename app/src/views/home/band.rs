@@ -5,14 +5,13 @@
 #![forbid(unsafe_code)]
 
 use rune::{Cursor, El, col, el, row, text};
-use soul_player_host::{Command, TrackView};
+use soul_player_host::TrackView;
 
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{Viewport, space, type_};
 use crate::views::albums::{Album, album_card};
 use crate::views::grid;
-use crate::views::media_card::{CardSpec, media_card};
 
 /// How many days either side of today the Time Capsule's query spans, across
 /// every past year (see [`State::time_capsule`]).
@@ -123,40 +122,6 @@ struct TileCtx<'a> {
     scale: f32,
 }
 
-/// A track tile (the Time-Capsule big tile, or a Recently-Played small): the
-/// track's cover, title, and artist. Unlike an album tile there is no track
-/// detail page, so the body press plays it directly, same as the hover overlay.
-fn track_tile(ctx: &TileCtx, key: String, t: &TrackView, card_w: f32) -> El {
-    let title = t.title.clone().unwrap_or_default();
-    let subtitle = t.artist.as_deref().map(str::to_string);
-    let play_id = t.id;
-    media_card(
-        ctx.s,
-        ctx.p,
-        CardSpec {
-            key,
-            label: title.clone(),
-            title,
-            subtitle,
-            subtitle_artist: None,
-            cover_id: t.id,
-            album: t.album_ref,
-            cover_override: None,
-            circular: false,
-            play_ids: vec![t.id],
-            remote_source: t.remote_source.clone(),
-        },
-        card_w,
-        ctx.scale,
-        move |st: &mut State| {
-            st.host.send(Command::PlayContext {
-                ids: vec![play_id],
-                start: 0,
-            });
-        },
-    )
-}
-
 /// The big tile's element, resolved against the live data the plan was built
 /// from. `None` for [`Big::Empty`], or defensively if an index somehow fails to
 /// resolve (it never should: [`band_plan`] only ever indexes within the same
@@ -169,9 +134,16 @@ fn resolve_big(
     card_w: f32,
 ) -> Option<El> {
     match *big {
-        Big::Capsule => capsule
-            .first()
-            .map(|t| track_tile(ctx, "home-band-capsule".to_string(), t, card_w)),
+        Big::Capsule => capsule.first().map(|t| {
+            super::track_tile(
+                ctx.s,
+                ctx.p,
+                "home-band-capsule".to_string(),
+                t,
+                card_w,
+                ctx.scale,
+            )
+        }),
         Big::FallbackAlbum(i) => albums
             .and_then(|a| a.get(i))
             .map(|a| album_card(ctx.s, ctx.p, BIG_ALBUM_SLOT, a, card_w, ctx.scale)),
@@ -190,10 +162,16 @@ fn resolve_small(
     card_w: f32,
 ) -> Option<El> {
     match *small {
-        Small::Recent(k) => recent
-            .get(k)
-            .copied()
-            .map(|t| track_tile(ctx, format!("home-band-recent-{slot}"), t, card_w)),
+        Small::Recent(k) => recent.get(k).copied().map(|t| {
+            super::track_tile(
+                ctx.s,
+                ctx.p,
+                format!("home-band-recent-{slot}"),
+                t,
+                card_w,
+                ctx.scale,
+            )
+        }),
         Small::RandomAlbum(i) => albums
             .and_then(|a| a.get(i))
             .map(|a| album_card(ctx.s, ctx.p, slot, a, card_w, ctx.scale)),
@@ -201,13 +179,12 @@ fn resolve_small(
 }
 
 /// The big tile's eyebrow caption: "On this day" above today's Time Capsule
-/// hit, "Jump back in" above the fallback random album. No caption when there
-/// is no big tile to caption ([`Big::Empty`]), and never over a small tile.
+/// hit. The fallback random album carries no eyebrow (it is not a dated
+/// memory, just a pick), and [`Big::Empty`] has no tile to caption at all.
 fn big_tile_eyebrow(big: &Big, p: &Palette) -> Option<El> {
     let label = match big {
         Big::Capsule => t!("home.onThisDay"),
-        Big::FallbackAlbum(_) => t!("home.jumpBackIn"),
-        Big::Empty => return None,
+        Big::FallbackAlbum(_) | Big::Empty => return None,
     };
     Some(
         text(label.to_string())

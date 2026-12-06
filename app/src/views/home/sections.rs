@@ -1,7 +1,7 @@
 //! Home full-width sections: the genre-discovery pick and the crate-digging band.
 #![forbid(unsafe_code)]
 
-use rune::{El, col, row};
+use rune::{El, col, el, row};
 
 use crate::State;
 use crate::theme::Palette;
@@ -16,14 +16,14 @@ use crate::views::albums::album_card;
 /// re-exported crate-wide from `views::home` so `home_genre_pick` can size its
 /// sample without reaching into this module directly, the same reason
 /// [`CRATE_TILES`] is.
-pub(crate) const GENRE_DISC_MAX: usize = 8;
+pub(crate) const GENRE_DISC_MAX: usize = 10;
 
 /// How many album tiles the crate-digging band shows. `pub(crate)` (not
 /// `pub(super)`): re-exported crate-wide from `views::home` so
 /// [`State::home_picks`](crate::State::home_picks) can size its rediscovery pick
 /// without reaching into this module directly; a re-export cannot widen an
 /// item's own visibility, so the item itself must already be `pub(crate)`.
-pub(crate) const CRATE_TILES: usize = 8;
+pub(crate) const CRATE_TILES: usize = 10;
 
 /// `album_card`'s element key is fixed as `"album-{slot}"`; offset the crate band's
 /// slots well past the featured band's own `0..=BIG_ALBUM_SLOT` range (see
@@ -39,13 +39,72 @@ const CRATE_SLOT_BASE: usize = 1000;
 /// `CRATE_SLOT_BASE`'s doc for why a collision crashes Rune.
 const GENRE_DISC_SLOT_BASE: usize = 2000;
 
-/// Each shelf tile's BASE width. The genre + crate sections are Spotify-style
-/// horizontal filmstrips (`scroll_x`): the row scrolls when its cards overflow a
-/// narrow pane, and the cards share any extra room so a wide pane fills instead of
-/// trailing off, rather than reflowing to the responsive column count the featured
-/// band uses. A touch above [`grid::MIN_CARD`](crate::views::grid::MIN_CARD) so the
-/// covers read clearly even on the narrowest window.
-const SHELF_CARD_W: f32 = 168.0;
+/// Each shelf card's fixed width (and the resolution its cover is decoded at). The
+/// genre, crate, and recents sections are Spotify-style horizontal filmstrips
+/// (`scroll_x`) whose cards keep one comfortable size, close to the featured band's
+/// own tiles, and the row scrolls when they overflow the pane. Fixed via
+/// [`shelf_tile`]: `media_card` cards otherwise `grow` to fill (see its `max_w`), and
+/// a grown card upscales its cover (decoded at this width) to the grown size, which
+/// is exactly why the covers read soft before this cap.
+const SHELF_CARD_W: f32 = 200.0;
+
+/// Pin a shelf card to exactly [`SHELF_CARD_W`]. `media_card` cards carry a `grow`,
+/// so inside a `scroll_x` row (whose content fills at least the viewport) they
+/// stretch and then upscale their cover. `max_w` is the hard cap `.w()` alone is
+/// not: it holds the card at its native, cover-sharp size. `slot` keys the wrapper
+/// uniquely across the three shelves.
+fn shelf_tile(slot: usize, card: El) -> El {
+    el().key(format!("home-shelf-tile-{slot}"))
+        .w(SHELF_CARD_W)
+        .max_w(SHELF_CARD_W)
+        .child(card)
+}
+
+/// How many recently-played tracks the Recents shelf shows at most.
+const RECENTS_TILES: usize = 12;
+
+/// [`shelf_tile`] wrapper-key base for the Recents shelf, clear of the crate shelf's
+/// (`CRATE_SLOT_BASE`) and the genre shelf's (`GENRE_DISC_SLOT_BASE`) so no two
+/// wrappers in one Home build share a key (a duplicate crashes Rune).
+const RECENTS_SLOT_BASE: usize = 3000;
+
+/// The Home "Recently played" shelf: a horizontal filmstrip of the most recent
+/// tracks, newest first, a Spotify-style jump-back-in row above the discovery
+/// sections. Driven by listening history, so it renders NOTHING when history is off
+/// or nothing has been played yet (the featured band already carries the "turn on
+/// history" nudge, so an empty shelf would just be noise). Its tiles are tracks
+/// (play on click), not albums, via the shared [`super::track_tile`].
+pub(super) fn recently_played_section(s: &State, p: &Palette, scale: f32) -> El {
+    let recent = s.recently_played(RECENTS_TILES);
+    if recent.is_empty() {
+        return col().key("home-recents");
+    }
+
+    let mut strip = row()
+        .key("home-recents-shelf")
+        .gap(space::GUTTER)
+        .scroll_x()
+        .scroll_edge_fade(space::XL);
+    for (i, &t) in recent.iter().enumerate() {
+        strip = strip.child(shelf_tile(
+            RECENTS_SLOT_BASE + i,
+            super::track_tile(s, p, format!("home-recents-{i}"), t, SHELF_CARD_W, scale),
+        ));
+    }
+
+    col()
+        .key("home-recents")
+        .gap(space::MD)
+        .child(super::section_header(
+            &t!("home.recentlyPlayed"),
+            Some(super::SeeAll {
+                route: crate::Route::Library,
+                open_genre: None,
+            }),
+            p,
+        ))
+        .child(strip)
+}
 
 /// The Home genre-discovery section: a random genre's header ("More from
 /// {genre}") over a horizontal shelf (`scroll_x`) of up to [`GENRE_DISC_MAX`] of
@@ -76,13 +135,10 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
         .scroll_x()
         .scroll_edge_fade(space::XL);
     for (slot, &i) in disc.albums.iter().take(GENRE_DISC_MAX).enumerate() {
-        strip = strip.child(album_card(
-            s,
-            p,
-            GENRE_DISC_SLOT_BASE + slot,
-            &albums[i],
-            SHELF_CARD_W,
-            scale,
+        let n = GENRE_DISC_SLOT_BASE + slot;
+        strip = strip.child(shelf_tile(
+            n,
+            album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
         ));
     }
 
@@ -91,7 +147,11 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
         .gap(space::MD)
         .child(super::section_header(
             &t!("home.moreFrom", genre => disc.genre.clone()),
-            Some(crate::Route::Genres),
+            // "See all" opens THIS genre's own page, not the generic Genres list.
+            Some(super::SeeAll {
+                route: crate::Route::Genre,
+                open_genre: Some(disc.genre.clone()),
+            }),
             p,
         ))
         .child(strip)
@@ -124,13 +184,10 @@ pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
         .scroll_x()
         .scroll_edge_fade(space::XL);
     for (slot, &i) in picks.iter().take(CRATE_TILES).enumerate() {
-        strip = strip.child(album_card(
-            s,
-            p,
-            CRATE_SLOT_BASE + slot,
-            &albums[i],
-            SHELF_CARD_W,
-            scale,
+        let n = CRATE_SLOT_BASE + slot;
+        strip = strip.child(shelf_tile(
+            n,
+            album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
         ));
     }
 
@@ -139,7 +196,10 @@ pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
         .gap(space::MD)
         .child(super::section_header(
             &t!("home.crateDigging"),
-            Some(crate::Route::Albums),
+            Some(super::SeeAll {
+                route: crate::Route::Albums,
+                open_genre: None,
+            }),
             p,
         ))
         .child(strip)

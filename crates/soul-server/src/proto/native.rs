@@ -24,6 +24,7 @@ use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
 use crate::auth::throttle::LoginThrottle;
 use crate::capability::Capability;
+use crate::command::{AdminCommand, CommandError, Ctx, authorize};
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
@@ -115,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", post(token))
         .route("/revoke", post(revoke))
+        .route("/admin/api/command", post(admin_command))
         .with_state(state)
 }
 
@@ -1378,6 +1380,50 @@ async fn revoke(State(state): State<AppState>, Form(params): Form<RevokeParams>)
         let _ = state.revoke_refresh(token);
     }
     StatusCode::OK
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/command: auth required, capability-gated per command
+// ---------------------------------------------------------------------------
+
+/// Map a [`CommandError`] to an HTTP response: the documented status plus a
+/// `{"error": "..."}` JSON body. `Other` is an opaque `500` (no internals
+/// leaked), matching the `/v0` posture.
+fn command_error_response(error: &CommandError) -> Response {
+    let (status, message) = match error {
+        CommandError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
+        CommandError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
+        CommandError::Forbidden(cap) => {
+            (StatusCode::FORBIDDEN, format!("requires capability {cap}"))
+        }
+        CommandError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
+        CommandError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
+        CommandError::Other(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server error".to_string(),
+        ),
+    };
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// `POST /admin/api/command`: execute one `AdminCommand` carried as a JSON
+/// body, gated on the caller token's capabilities. The single HTTP door into
+/// the command layer; the CLI is the other.
+async fn admin_command(
+    State(state): State<AppState>,
+    auth: Authed,
+    Json(cmd): Json<AdminCommand>,
+) -> Response {
+    if let Err(error) = authorize(&cmd, &auth.caps) {
+        return command_error_response(&error);
+    }
+    let ctx = Ctx {
+        users: &state.services.users,
+    };
+    match cmd.run(&ctx) {
+        Ok(output) => (StatusCode::OK, Json(output)).into_response(),
+        Err(error) => command_error_response(&error),
+    }
 }
 
 #[cfg(test)]

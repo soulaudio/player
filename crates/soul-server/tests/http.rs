@@ -1447,3 +1447,103 @@ async fn authorize_throttles_repeated_failed_logins_from_one_ip() {
         "a different IP is not affected by the first IP's throttle"
     );
 }
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/command
+// ---------------------------------------------------------------------------
+
+/// POST a JSON AdminCommand with a bearer token; return the response.
+async fn admin_command(
+    router: &Router,
+    token: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_command_user_list_succeeds_for_an_admin_token() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = body_bytes(resp).await;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["output"], "users");
+    assert!(
+        v["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["name"] == "u")
+    );
+}
+
+#[tokio::test]
+async fn admin_command_is_forbidden_without_users_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_command_remove_unknown_user_is_404() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_remove", "id": 9999 }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_command_without_a_token_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"command":"user_list"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

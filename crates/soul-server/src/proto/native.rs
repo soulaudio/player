@@ -24,7 +24,7 @@ use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
 use crate::auth::throttle::LoginThrottle;
 use crate::capability::Capability;
-use crate::command::{AdminCommand, CommandError, Ctx, authorize};
+use crate::command::{Actor, AdminCommand, CommandError, Ctx, authorize};
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
@@ -152,7 +152,6 @@ fn error_status(error: &DomainError) -> StatusCode {
 /// the user id and the capabilities carried in the token's scope. Any handler
 /// taking this rejects a missing or invalid token with `401` before running.
 struct Authed {
-    #[allow(dead_code)]
     user: UserId,
     caps: Vec<Capability>,
 }
@@ -1393,9 +1392,7 @@ fn command_error_response(error: &CommandError) -> Response {
     let (status, message) = match error {
         CommandError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
         CommandError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
-        CommandError::Forbidden(cap) => {
-            (StatusCode::FORBIDDEN, format!("requires capability {cap}"))
-        }
+        CommandError::Forbidden(message) => (StatusCode::FORBIDDEN, message.clone()),
         CommandError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
         CommandError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
         CommandError::Other(_) => (
@@ -1419,6 +1416,10 @@ async fn admin_command(
     }
     let ctx = Ctx {
         users: &state.services.users,
+        actor: Actor::User {
+            id: auth.user,
+            caps: auth.caps,
+        },
     };
     match cmd.run(&ctx) {
         Ok(output) => (StatusCode::OK, Json(output)).into_response(),

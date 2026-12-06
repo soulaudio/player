@@ -25,7 +25,7 @@ pub struct Services<I, M, U> {
 impl<I: IndexPort, M: MediaStore, U: UserStore> Services<I, M, U> {
     /// The current catalog bytes plus the version they were baked at.
     pub fn index(&self) -> Result<(Vec<u8>, IndexVersion), DomainError> {
-        Ok((self.index.index_bytes()?, self.index.version()))
+        Ok(self.index.bytes_and_version()?)
     }
 
     /// Open a track for streaming by catalog id: resolves the id to a path
@@ -119,6 +119,32 @@ mod tests {
 
         fn locate(&self, track_id: u32) -> Option<PathBuf> {
             self.tracks.get(&track_id).cloned()
+        }
+    }
+
+    /// An [`IndexPort`] whose `version`/`index_bytes` deliberately disagree
+    /// with its `bytes_and_version` override, standing in for a swappable
+    /// index caught mid-rescan between the two separate loads. Proves
+    /// `Services::index` reads the single composed pair, not the two
+    /// separate methods, by making those two paths return provably
+    /// different answers.
+    struct FakeSkewedIndex;
+
+    impl IndexPort for FakeSkewedIndex {
+        fn version(&self) -> IndexVersion {
+            IndexVersion(999)
+        }
+
+        fn index_bytes(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(b"stale separate-read bytes".to_vec())
+        }
+
+        fn locate(&self, _track_id: u32) -> Option<PathBuf> {
+            None
+        }
+
+        fn bytes_and_version(&self) -> anyhow::Result<(Vec<u8>, IndexVersion)> {
+            Ok((b"fresh composed bytes".to_vec(), IndexVersion(42)))
         }
     }
 
@@ -222,6 +248,27 @@ mod tests {
         let (bytes, version) = services.index().unwrap();
         assert_eq!(bytes, b"index bytes");
         assert_eq!(version, IndexVersion(7));
+    }
+
+    /// `Services::index` must call `IndexPort::bytes_and_version` (the
+    /// single composed read), not combine separate `index_bytes`/`version`
+    /// calls itself. Regression guard for the `/v0/index` ETag/body skew
+    /// window: a swappable index that rescans between two separate loads
+    /// could otherwise serve stale bytes under a fresh ETag.
+    #[test]
+    fn index_returns_the_composed_pair_not_two_separate_reads() {
+        let services = Services {
+            index: FakeSkewedIndex,
+            media: FakeMedia,
+            users: FakeUsers {
+                user: "alice",
+                pass: "hunter2",
+                user_id: 42,
+            },
+        };
+        let (bytes, version) = services.index().unwrap();
+        assert_eq!(bytes, b"fresh composed bytes");
+        assert_eq!(version, IndexVersion(42));
     }
 
     #[test]

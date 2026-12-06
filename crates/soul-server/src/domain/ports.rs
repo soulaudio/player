@@ -7,6 +7,13 @@ pub trait IndexPort: Send + Sync {
     fn index_bytes(&self) -> anyhow::Result<Vec<u8>>;
     /// Resolve a track id to the local file path to stream, or `None` if unknown.
     fn locate(&self, track_id: u32) -> Option<std::path::PathBuf>;
+
+    /// The baked catalog bytes and the version they belong to, read together.
+    /// The default reads the two separately; a swappable implementation MUST
+    /// override this to load a single snapshot so bytes and version agree.
+    fn bytes_and_version(&self) -> anyhow::Result<(Vec<u8>, super::IndexVersion)> {
+        Ok((self.index_bytes()?, self.version()))
+    }
 }
 
 /// Byte access to the library's media files (the source for range streaming).

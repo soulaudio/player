@@ -27,6 +27,12 @@ pub struct SwappableIndex {
     /// reported version and the served bytes always come from the same
     /// `Arc<CoreIndex>`.
     next_version: AtomicU64,
+    /// Serializes `rescan` calls: without it, two concurrent rescans could
+    /// complete out of order (regressing the served version), oversubscribe
+    /// the scan thread pool, and race on the shared state-dir files. Held
+    /// across the whole scan-and-swap, not just the version bump, so rescans
+    /// are fully serialized, not merely version-ordered.
+    rescan_lock: std::sync::Mutex<()>,
 }
 
 impl SwappableIndex {
@@ -48,6 +54,7 @@ impl SwappableIndex {
             roots,
             state_dir,
             next_version: AtomicU64::new(1),
+            rescan_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -86,12 +93,23 @@ impl SwappableIndex {
     /// returning the new version. Durable when this index was created with a
     /// state dir. Readers in flight keep serving the prior snapshot until they
     /// drop it.
+    ///
+    /// Serialized by `rescan_lock`: two concurrent calls run one after the
+    /// other rather than racing, so the version allocated and the snapshot
+    /// stored always stay in the same (monotonic) order. A poisoned lock
+    /// (a prior rescan panicked mid-scan) is recovered via `into_inner`,
+    /// the guarded unit means a panic just leaves the last good snapshot in
+    /// place, there is no partial state to clean up.
     pub fn rescan(&self) -> anyhow::Result<IndexVersion> {
+        let _guard = self
+            .rescan_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = self.next_version.fetch_add(1, Ordering::SeqCst) + 1;
         let fresh = match &self.state_dir {
             Some(dir) => CoreIndex::scan_with_state(self.roots.clone(), dir)?,
             None => CoreIndex::scan(self.roots.clone())?,
         };
-        let next = self.next_version.fetch_add(1, Ordering::SeqCst) + 1;
         fresh.stamp_version(next);
         self.current.store(Arc::new(fresh));
         Ok(IndexVersion(next))
@@ -106,9 +124,12 @@ impl Rescan for SwappableIndex {
 
 impl IndexPort for SwappableIndex {
     fn version(&self) -> IndexVersion {
-        // Read the version stamped on the SAME loaded snapshot that
-        // `index_bytes` would serve, so a reader's ETag and body can never
-        // disagree (no separate post-store version write).
+        // Each call loads its own snapshot: the version this returns is
+        // always the one stamped on SOME snapshot that was current at some
+        // point, but a caller that reads `version()` and `index_bytes()` as
+        // two separate calls can still observe a rescan land in between and
+        // get a mismatched pair. Callers that need the two to agree MUST use
+        // `bytes_and_version`, which loads a single snapshot for both.
         self.current.load().version()
     }
 
@@ -118,6 +139,14 @@ impl IndexPort for SwappableIndex {
 
     fn locate(&self, track_id: u32) -> Option<PathBuf> {
         self.current.load().locate(track_id)
+    }
+
+    fn bytes_and_version(&self) -> anyhow::Result<(Vec<u8>, IndexVersion)> {
+        // ONE load: the bytes and the version always come from the same
+        // `Arc<CoreIndex>`, so they can never disagree even if a rescan
+        // swaps `current` concurrently with this call.
+        let snapshot = self.current.load();
+        Ok((snapshot.index_bytes()?, snapshot.version()))
     }
 }
 
@@ -155,6 +184,47 @@ mod tests {
             idx.version(),
             v2,
             "version() must match what the second rescan returned"
+        );
+    }
+
+    /// Two sequential rescans must assign strictly increasing versions in
+    /// order (2 then 3, versions start at 1), and `version()` must track
+    /// each one. Also exercises `rescan_lock`: a sequential caller must see
+    /// the exact same deterministic numbering it would without the lock,
+    /// the lock only serializes concurrent callers, it must not perturb
+    /// ordering for a caller that was never contending.
+    #[test]
+    fn sequential_rescans_yield_strictly_increasing_versions() {
+        let idx = SwappableIndex::scan(vec![testdata_dir()]).expect("initial scan");
+
+        let v1 = idx.rescan().expect("first rescan");
+        assert_eq!(v1, IndexVersion(2));
+        assert_eq!(idx.version(), v1);
+
+        let v2 = idx.rescan().expect("second rescan");
+        assert_eq!(v2, IndexVersion(3));
+        assert_eq!(idx.version(), v2);
+    }
+
+    /// After a rescan, `bytes_and_version` must report the version the
+    /// rescan itself returned, paired with that same snapshot's bytes, the
+    /// override must actually be wired up and reading the post-swap
+    /// snapshot, not some stale state left over from before the swap.
+    #[test]
+    fn bytes_and_version_after_rescan_matches_the_new_snapshot() {
+        let idx = SwappableIndex::scan(vec![testdata_dir()]).expect("initial scan");
+
+        let bumped = idx.rescan().expect("rescan");
+        let (bytes, version) = idx.bytes_and_version().expect("bytes_and_version");
+
+        assert_eq!(
+            version, bumped,
+            "bytes_and_version must report the just-rescanned version"
+        );
+        assert_eq!(
+            bytes,
+            idx.index_bytes().expect("index_bytes"),
+            "bytes_and_version's bytes must match the current snapshot's index_bytes"
         );
     }
 }

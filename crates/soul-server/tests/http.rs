@@ -24,6 +24,7 @@ use soul_server::domain::ports::{IndexPort, UserStore};
 use soul_server::domain::service::Services;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppServices, AppState};
+use soul_server::roots::RootsStore;
 use soul_server::store::FileUsers;
 use soul_server::swappable::SwappableIndex;
 
@@ -32,6 +33,13 @@ use soul_server::swappable::SwappableIndex;
 /// tests use).
 fn testdata_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
+}
+
+/// Build a [`RootsStore`] backed by a fresh `roots.json` under `dir`, seeded
+/// with `roots`. Tests construct one per `AppState` rather than sharing a
+/// store, mirroring how each test's `SwappableIndex` is also independent.
+fn test_roots_store(dir: &std::path::Path, roots: Vec<PathBuf>) -> Arc<RootsStore> {
+    Arc::new(RootsStore::open(&dir.join("roots.json"), &roots).expect("open test roots store"))
 }
 
 /// Build a router over a real `Services`: `SwappableIndex` scanning
@@ -56,11 +64,13 @@ fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
         Signer::load_or_create(&signer_dir, "http://test.invalid".to_string())
             .expect("load_or_create signer"),
     );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
     let state = AppState::new(
         services.clone(),
         signer.clone(),
         "http://test.invalid".to_string(),
         3600,
+        roots,
     );
     let router = native::router(state);
     (router, dir, services, signer)
@@ -887,8 +897,8 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
     let roots = vec![root.path().to_path_buf()];
     let state_dir = with_state.then(|| aux.path().join("state"));
     let index = match &state_dir {
-        Some(dir) => SwappableIndex::scan_with_state(roots, dir).expect("scan with state"),
-        None => SwappableIndex::scan(roots).expect("scan"),
+        Some(dir) => SwappableIndex::scan_with_state(roots.clone(), dir).expect("scan with state"),
+        None => SwappableIndex::scan(roots.clone()).expect("scan"),
     };
     let source_uid = index
         .source_uid_of(root.path())
@@ -914,11 +924,13 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
         )
         .expect("signer"),
     );
+    let roots_store = test_roots_store(aux.path(), roots);
     let state = AppState::new(
         services.clone(),
         signer,
         "http://test.invalid".to_string(),
         3600,
+        roots_store,
     );
     AlbumFixture {
         router: native::router(state),
@@ -1297,11 +1309,13 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
         )
         .unwrap(),
     );
+    let roots_store = test_roots_store(aux.path(), vec![root.path().to_path_buf()]);
     let router = native::router(AppState::new(
         services,
         signer,
         "http://test.invalid".to_string(),
         3600,
+        roots_store,
     ));
     let token = login(&router).await;
 
@@ -1640,5 +1654,97 @@ async fn admin_rescan_forbidden_without_library_manage() {
         .unwrap();
     let token = login_as(&router, "member", "pw").await;
     let resp = admin_command(&router, &token, serde_json::json!({ "command": "rescan" })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_roots_add_list_remove_roundtrip_and_cap_gate() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // All -> library:manage
+
+    // Add a second root (a real temp dir, so a triggered live rescan can scan
+    // it) and confirm it is listed.
+    let extra_dir = tempfile::tempdir().unwrap();
+    let extra = extra_dir.path().to_str().unwrap().to_string();
+    let add = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_add", "path": extra }),
+    )
+    .await;
+    assert_eq!(add.status(), StatusCode::OK);
+
+    let list = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_list" }),
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body_bytes(list).await).unwrap();
+    assert!(
+        v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == &serde_json::json!(extra)),
+        "expected {extra} to be listed, got {v}"
+    );
+
+    // Adding it again is a conflict.
+    let dup = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_add", "path": extra }),
+    )
+    .await;
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // Remove it.
+    let rem = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_remove", "path": extra }),
+    )
+    .await;
+    assert_eq!(rem.status(), StatusCode::OK);
+    let rem_v: serde_json::Value = serde_json::from_slice(&body_bytes(rem).await).unwrap();
+    assert!(
+        rem_v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r != &serde_json::json!(extra)),
+        "expected {extra} to be gone, got {rem_v}"
+    );
+
+    // Removing it again is a 404.
+    let missing = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_remove", "path": extra }),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_roots_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_list" }),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }

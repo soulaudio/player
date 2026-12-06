@@ -368,8 +368,10 @@ fn run_scan(roots: &[PathBuf], priors: &[ScanCache]) -> anyhow::Result<Increment
 //
 // This mirrors the desktop app's `config::FileScanState` (the two halves are
 // versioned and persisted separately; identity durably and before the bake is
-// kept, metadata best-effort), minus retirement: a server's roots come from its
-// config and never churn mid-process.
+// kept, metadata best-effort), minus retirement: a rescan re-scans whatever
+// root set is current in the managed roots store at the time, which can have
+// changed (via roots-add/roots-remove) since the server started or since the
+// prior rescan, not a fixed set frozen at boot.
 // ---------------------------------------------------------------------------
 
 /// The server's filesystem-backed [`ScanStatePersister`]: persists each library
@@ -487,7 +489,10 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// A root's canonical string form for hashing/matching: components joined with
 /// `/`, ASCII case-folded on Windows (whose filesystem is case-insensitive), so
 /// `E:/Lib` and `e:/lib` resolve to the same `key` and the same `source_uid`.
-fn normalized_root(root: &Path) -> String {
+/// Also the scanner's notion of "same root" in general (component-wise, not a
+/// raw string compare), reused by [`crate::roots`] so its store dedupe/remove
+/// agrees with this index.
+pub(crate) fn normalized_root(root: &Path) -> String {
     let mut s = String::new();
     for (i, c) in root.components().enumerate() {
         if i > 0 {

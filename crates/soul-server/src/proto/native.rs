@@ -67,17 +67,29 @@ pub struct AppState {
     /// Per-IP failed-login throttle (brute-force mitigation). Process-local, like
     /// `code_store`, and created fresh here so no caller of `new` changes.
     pub throttle: Arc<LoginThrottle>,
+    /// The authoritative, durable library-roots store: the source of truth
+    /// `rescan` reads its roots from (Phase B3).
+    ///
+    /// A running server OWNS this store's file (`roots.json`): a CLI
+    /// `admin roots-add`/`roots-remove` edit against the same file while a
+    /// server is running is not picked up until the server restarts, and may
+    /// itself be silently overwritten by a later HTTP roots mutation on the
+    /// live server (last write wins). Administer a running server through the
+    /// HTTP admin API, not the CLI; use the CLI only while the server is down,
+    /// or restart it afterward.
+    pub roots: Arc<crate::roots::RootsStore>,
 }
 
 impl AppState {
-    /// Build the router state from the shared services, signer, issuer URL, and
-    /// access-token lifetime (a fresh in-memory [`CodeStore`] + [`LoginThrottle`]
-    /// are created here).
+    /// Build the router state from the shared services, signer, issuer URL,
+    /// access-token lifetime, and the managed roots store (a fresh in-memory
+    /// [`CodeStore`] + [`LoginThrottle`] are created here).
     pub fn new(
         services: Arc<AppServices>,
         signer: Arc<Signer>,
         issuer: String,
         access_ttl: u64,
+        roots: Arc<crate::roots::RootsStore>,
     ) -> Self {
         Self {
             services,
@@ -86,6 +98,7 @@ impl AppState {
             access_ttl,
             code_store: Arc::new(CodeStore::new()),
             throttle: Arc::new(LoginThrottle::new()),
+            roots,
         }
     }
 }
@@ -1421,6 +1434,7 @@ async fn admin_command(
         return command_error_response(&error);
     }
     let services = state.services.clone();
+    let roots = state.roots.clone();
     let actor = Actor::User {
         id: auth.user,
         caps: auth.caps,
@@ -1430,6 +1444,7 @@ async fn admin_command(
             users: &services.users,
             actor,
             rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
         };
         cmd.run(&ctx)
     })

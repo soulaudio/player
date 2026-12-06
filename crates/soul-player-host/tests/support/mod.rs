@@ -29,6 +29,7 @@ use soul_server::domain::ports::UserStore;
 use soul_server::domain::service::Services;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppState};
+use soul_server::roots::RootsStore;
 use soul_server::store::FileUsers;
 use soul_server::swappable::SwappableIndex;
 
@@ -86,7 +87,11 @@ pub fn start_server_serving(dir: &Path) -> TestServer {
 /// `dir` is the temp dir whose lifetime the returned server must keep alive
 /// (the user store / signer live there).
 fn start_server_over_root(dir: tempfile::TempDir, library_root: PathBuf) -> TestServer {
-    let index = SwappableIndex::scan(vec![library_root]).expect("scan the server library");
+    let index = SwappableIndex::scan(vec![library_root.clone()]).expect("scan the server library");
+    let roots = Arc::new(
+        RootsStore::open(&dir.path().join("roots.json"), &[library_root])
+            .expect("open test roots store"),
+    );
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
     users.add_user("e2e", "pw", &[]).expect("seed the e2e user");
     let services = Arc::new(Services {
@@ -112,7 +117,7 @@ fn start_server_over_root(dir: tempfile::TempDir, library_root: PathBuf) -> Test
     let signer = Arc::new(
         Signer::load_or_create(&signer_dir, issuer.clone()).expect("load_or_create signer"),
     );
-    let state = AppState::new(services, signer, issuer, 3600);
+    let state = AppState::new(services, signer, issuer, 3600, roots);
 
     let runtime = tokio::runtime::Runtime::new().expect("build tokio runtime");
     runtime.spawn(async move {

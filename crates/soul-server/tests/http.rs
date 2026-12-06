@@ -44,7 +44,7 @@ fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
     let index = CoreIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
     let media = FsMedia;
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-    users.add_user("u", "p").expect("seed test user");
+    users.add_user("u", "p", &[]).expect("seed test user");
 
     let services = Arc::new(Services {
         index,
@@ -842,7 +842,7 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
         .1;
 
     let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
-    users.add_user("u", "p").expect("seed test user");
+    users.add_user("u", "p", &[]).expect("seed test user");
     let services = Arc::new(Services {
         index,
         media: FsMedia,
@@ -1225,7 +1225,7 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
         .unwrap()
         .1;
     let users = FileUsers::open(&aux.path().join("users.json")).unwrap();
-    users.add_user("u", "p").unwrap();
+    users.add_user("u", "p", &[]).unwrap();
     let services = Arc::new(Services {
         index,
         media: FsMedia,

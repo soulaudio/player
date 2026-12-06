@@ -1720,7 +1720,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let index = CoreIndex::scan(roots).expect("scan the given roots");
         let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-        let user_id = users.add_user("u", "p").expect("seed test user");
+        let user_id = users.add_user("u", "p", &[]).expect("seed test user");
         let services = Arc::new(Services {
             index,
             media: FsMedia,

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 
 use soul_server::auth::signer::Signer;
+use soul_server::command::{AdminCommand, CommandOutput, Ctx};
 use soul_server::config;
-use soul_server::domain::ports::UserStore;
 use soul_server::domain::service::Services;
 use soul_server::index::CoreIndex;
 use soul_server::media::FsMedia;
@@ -32,20 +32,10 @@ struct Cli {
 enum Command {
     /// Run the HTTP server.
     Serve,
-    /// Manage server users.
-    User {
+    /// Administer the server (users and capabilities; more in later phases).
+    Admin {
         #[command(subcommand)]
-        command: UserCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum UserCommand {
-    /// Add a new user, prompting for a password unless `--password` is given.
-    Add {
-        name: String,
-        #[arg(long)]
-        password: Option<String>,
+        cmd: AdminCommand,
     },
 }
 
@@ -55,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve => run_serve(&cli.config).await,
-        Command::User { command } => run_user_command(&cli.config, command),
+        Command::Admin { cmd } => run_admin(&cli.config, cmd),
     }
 }
 
@@ -86,18 +76,69 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     native::serve(&cfg.bind, state).await
 }
 
-fn run_user_command(config_path: &std::path::Path, command: UserCommand) -> anyhow::Result<()> {
-    match command {
-        UserCommand::Add { name, password } => {
-            let cfg = config::load(config_path)?;
-            let store = FileUsers::open(&cfg.db)?;
-            let password = match password {
-                Some(password) => password,
-                None => rpassword::prompt_password(format!("Password for {name}: "))?,
-            };
-            let id = store.add_user(&name, &password)?;
-            println!("created user '{name}' (id {id})");
+/// Run a single admin command against the user store. The local operator has
+/// full authority, so no capability gate applies on the CLI path.
+fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result<()> {
+    let cfg = config::load(config_path)?;
+    let users = FileUsers::open(&cfg.db)?;
+    let ctx = Ctx { users: &users };
+    // clap left the password fields empty (they are `#[arg(skip)]`, never on
+    // argv); fill them here from a hidden prompt or piped stdin so a secret
+    // never appears in `ps auxww` or shell history.
+    let cmd = match cmd {
+        AdminCommand::UserAdd { name, caps, .. } => AdminCommand::UserAdd {
+            name,
+            caps,
+            password: read_secret("Password: ")?,
+        },
+        AdminCommand::UserPasswd { id, .. } => AdminCommand::UserPasswd {
+            id,
+            new_password: read_secret("New password: ")?,
+        },
+        other => other,
+    };
+    match cmd.run(&ctx) {
+        Ok(output) => {
+            render(&output);
             Ok(())
         }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
+}
+
+/// Read a secret without echoing it to the terminal or exposing it on the
+/// command line. Prompts (hidden) when stdin is a TTY; otherwise reads one
+/// line from piped stdin (for scripting: `... < pwfile`).
+fn read_secret(prompt: &str) -> anyhow::Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    }
+}
+
+/// Render a command's output as plain text for the terminal.
+fn render(output: &CommandOutput) {
+    match output {
+        CommandOutput::UserCreated { id, name, caps } => {
+            println!("created user '{name}' (id {id}) caps: {}", caps_csv(caps));
+        }
+        CommandOutput::Users { users } => {
+            for u in users {
+                println!("{}\t{}\t{}", u.id, u.name, caps_csv(&u.caps));
+            }
+        }
+        CommandOutput::Done => println!("ok"),
+    }
+}
+
+/// Join capability scope strings for display.
+fn caps_csv(caps: &[soul_server::capability::Capability]) -> String {
+    caps.iter().map(|c| c.scope()).collect::<Vec<_>>().join(",")
 }

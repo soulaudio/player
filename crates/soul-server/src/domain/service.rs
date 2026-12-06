@@ -122,8 +122,33 @@ mod tests {
             (user == self.user && pass == self.pass).then_some(self.user_id)
         }
 
-        fn add_user(&self, _user: &str, _pass: &str) -> anyhow::Result<UserId> {
+        fn add_user(
+            &self,
+            _user: &str,
+            _pass: &str,
+            _caps: &[crate::capability::Capability],
+        ) -> anyhow::Result<UserId> {
             anyhow::bail!("not needed by these tests")
+        }
+
+        fn list(&self) -> Vec<crate::domain::ports::UserView> {
+            Vec::new()
+        }
+
+        fn remove(&self, _id: UserId) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_caps(
+            &self,
+            _id: UserId,
+            _caps: &[crate::capability::Capability],
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_password(&self, _id: UserId, _new_pass: &str) -> anyhow::Result<bool> {
+            Ok(false)
         }
     }
 

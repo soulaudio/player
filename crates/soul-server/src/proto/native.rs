@@ -28,7 +28,7 @@ use crate::command::{Actor, AdminCommand, CommandError, Ctx, authorize};
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
-use crate::index::{CoreIndex, SideServe, ThumbSlot, ThumbSource};
+use crate::index::{SideServe, ThumbSlot, ThumbSource};
 use crate::media::FsMedia;
 use crate::store::FileUsers;
 
@@ -41,7 +41,7 @@ const INDEX_VERSION_HEADER: &str = "x-soul-index-version";
 /// The concrete `Services` instantiation the native protocol serves,
 /// the real core/filesystem/flat-file adapters, not the domain layer's test
 /// fakes.
-pub type AppServices = Services<CoreIndex, FsMedia, FileUsers>;
+pub type AppServices = Services<crate::swappable::SwappableIndex, FsMedia, FileUsers>;
 
 /// Router/extractor state: the shared `Services`, plus the pieces needed to
 /// mint and verify OIDC-standard tokens, the signing key, this server's

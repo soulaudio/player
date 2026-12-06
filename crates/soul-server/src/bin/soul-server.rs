@@ -9,10 +9,10 @@ use soul_server::auth::signer::Signer;
 use soul_server::command::{AdminCommand, CommandOutput, Ctx};
 use soul_server::config;
 use soul_server::domain::service::Services;
-use soul_server::index::CoreIndex;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppState};
 use soul_server::store::FileUsers;
+use soul_server::swappable::SwappableIndex;
 
 /// Default access-token lifetime, in seconds (one hour).
 const ACCESS_TTL_SECS: u64 = 3600;
@@ -54,7 +54,7 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     // Persist the library identity durably under `state_dir` so each root's
     // `source_uid` + uids survive a restart (a remote client's playlist refs stay
     // valid), instead of minting a fresh namespace every launch.
-    let index = CoreIndex::scan_with_state(cfg.roots.clone(), &cfg.state_dir())?;
+    let index = SwappableIndex::scan_with_state(cfg.roots.clone(), &cfg.state_dir())?;
     let media = FsMedia;
     let users = FileUsers::open(&cfg.db)?;
     let services = Arc::new(Services {

@@ -1,6 +1,6 @@
 //! HTTP-level tests for the native `/v0` protocol, exercised through
 //! [`tower::ServiceExt::oneshot`] over a real `Services` (no socket bound):
-//! a `CoreIndex` scanning the repo's `testdata/` fixtures, the real
+//! a `SwappableIndex` scanning the repo's `testdata/` fixtures, the real
 //! `FsMedia`, and a temp-file `FileUsers` with one seeded user.
 
 use std::net::SocketAddr;
@@ -22,10 +22,10 @@ use tower::ServiceExt;
 use soul_server::auth::signer::Signer;
 use soul_server::domain::ports::{IndexPort, UserStore};
 use soul_server::domain::service::Services;
-use soul_server::index::CoreIndex;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppServices, AppState};
 use soul_server::store::FileUsers;
+use soul_server::swappable::SwappableIndex;
 
 /// Path to the committed `testdata/` fixtures, two levels up from this
 /// crate's manifest dir to the repo root (same convention `index.rs`'s own
@@ -34,14 +34,14 @@ fn testdata_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
 }
 
-/// Build a router over a real `Services`: `CoreIndex` scanning `testdata/`,
-/// `FsMedia`, and a fresh temp-file `FileUsers` with one seeded user
-/// (`"u"` / `"p"`). Returns the router plus the `TempDir` guard (keep it
+/// Build a router over a real `Services`: `SwappableIndex` scanning
+/// `testdata/`, `FsMedia`, and a fresh temp-file `FileUsers` with one seeded
+/// user (`"u"` / `"p"`). Returns the router plus the `TempDir` guard (keep it
 /// alive for the test's duration) and the `Services` handle for assertions
 /// that need to look something up directly (e.g. `locate`).
 fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
     let dir = tempfile::tempdir().unwrap();
-    let index = CoreIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
     let media = FsMedia;
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
     users.add_user("u", "p", &[]).expect("seed test user");
@@ -872,7 +872,8 @@ struct AlbumFixture {
 
 /// Build an [`AlbumFixture`]. With `with_state`, the index persists its identity
 /// under `<aux>/state` (needed for the thumbnail disk cache), using
-/// [`CoreIndex::scan_with_state`]; otherwise the stateless [`CoreIndex::scan`].
+/// [`SwappableIndex::scan_with_state`]; otherwise the stateless
+/// [`SwappableIndex::scan`].
 fn album_fixture(with_state: bool) -> AlbumFixture {
     let root = tempfile::tempdir().unwrap();
     let aux = tempfile::tempdir().unwrap();
@@ -886,8 +887,8 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
     let roots = vec![root.path().to_path_buf()];
     let state_dir = with_state.then(|| aux.path().join("state"));
     let index = match &state_dir {
-        Some(dir) => CoreIndex::scan_with_state(roots, dir).expect("scan with state"),
-        None => CoreIndex::scan(roots).expect("scan"),
+        Some(dir) => SwappableIndex::scan_with_state(roots, dir).expect("scan with state"),
+        None => SwappableIndex::scan(roots).expect("scan"),
     };
     let source_uid = index
         .source_uid_of(root.path())
@@ -1274,7 +1275,7 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
     big.set_len(THUMB_MAX_INPUT_BYTES + 1).unwrap();
     drop(big);
 
-    let index = CoreIndex::scan(vec![root.path().to_path_buf()]).expect("scan");
+    let index = SwappableIndex::scan(vec![root.path().to_path_buf()]).expect("scan");
     let source_uid = index.source_uid_of(root.path()).unwrap();
     let album_uid = index
         .album_refs()

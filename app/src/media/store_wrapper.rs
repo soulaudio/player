@@ -249,6 +249,21 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         self.recency.clear();
         self.bytes = 0;
     }
+    /// Reset the byte budget, evicting the least-recently-used entries until the resident
+    /// set fits (keeping at least one, like `insert`). The budget is fixed in `new` before
+    /// any library is known, so this is how the cache adapts once the library size and
+    /// system RAM are in hand (at `rebind_inner`). Growing the budget never evicts.
+    pub(crate) fn set_budget(&mut self, budget_bytes: usize) {
+        self.budget = budget_bytes.max(1);
+        while self.bytes > self.budget && self.map.len() > 1 {
+            let Some((_, evict)) = self.recency.pop_first() else {
+                break;
+            };
+            if let Some(e) = self.map.remove(&evict) {
+                self.bytes -= e.size;
+            }
+        }
+    }
 }
 
 /// The app-side progressive frame: already-GPU-uploaded `rune::Image` handles (cheap to clone).
@@ -484,10 +499,25 @@ impl MediaCache {
         };
         let remote: std::sync::Arc<dyn soul_player_host::media::RemoteMediaSource> =
             std::sync::Arc::new(soul_player_host::media::HostRemote::new(host.clone()));
+        // Size the image caches to the host: a small library or a low-RAM machine cannot
+        // fill the fixed ceilings, so scale the four byte LRUs down (never up) by track
+        // count and available RAM. They are built in `new` before any library exists, so
+        // this is the one place (library + host both in scope) where they can adapt.
+        let tex_budget = adaptive_tex_budget(soul_player_host::available_memory_bytes(), lib.len());
+        let scale = |ceiling: usize, floor: usize| {
+            (ceiling.saturating_mul(tex_budget) / MEM_BUDGET).max(floor)
+        };
+        self.tex.borrow_mut().set_budget(tex_budget);
+        self.path_tex
+            .borrow_mut()
+            .set_budget(scale(PATH_TEX_BUDGET, 16 * 1024 * 1024));
+        self.placeholders
+            .borrow_mut()
+            .set_budget(scale(PLACEHOLDER_BUDGET, 4 * 1024 * 1024));
         let cfg = MediaConfig {
             cache_dir: Self::cache_dir(),
             custom_dir: Self::custom_dir(),
-            mem_budget: MEM_BUDGET,
+            mem_budget: tex_budget,
             workers: Self::workers(),
         };
         self.store = Some(MediaStore::new(lib, remote, cfg));
@@ -1181,6 +1211,25 @@ impl MediaCache {
     }
 }
 
+/// The main texture-cache byte budget for the current host and library, clamped so it never
+/// exceeds the fixed [`MEM_BUDGET`] ceiling (a big library on a roomy machine is byte-for-byte
+/// unchanged) nor drops below a floor that still holds a screen of covers plus a prefetch
+/// margin. A small library cannot fill 160 MiB of covers, so it scales down by track count; a
+/// low-RAM machine scales down by available RAM (about 4%). `None` RAM falls back to the
+/// track-count bound alone.
+fn adaptive_tex_budget(available_bytes: Option<u64>, track_count: usize) -> usize {
+    const FLOOR: usize = 48 * 1024 * 1024;
+    // A generous upper bound on one grid cover's decoded RGBA across buckets, so a library can
+    // never need more than this many bytes of texture cache.
+    const PER_TRACK: usize = 128 * 1024;
+    let by_tracks = track_count.saturating_mul(PER_TRACK);
+    let by_ram = match available_bytes {
+        Some(b) => usize::try_from(b / 25).unwrap_or(MEM_BUDGET),
+        None => MEM_BUDGET,
+    };
+    by_tracks.min(by_ram).clamp(FLOOR, MEM_BUDGET)
+}
+
 /// The id a cover decode's art-presence is recorded against: the track id for a track cover, the
 /// cover-track id for an artist avatar. `None` for sources with no embedded-art question.
 /// Consumed by `MediaCache::land` (shared by `pump`/`settle`).
@@ -1271,6 +1320,46 @@ mod class_tests {
             m.art_generation() > gen0,
             "a re-show re-requests covers via a generation bump"
         );
+    }
+
+    #[test]
+    fn set_budget_shrinks_and_evicts_down_to_fit_keeping_one() {
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let marker = || cache.rgba(1, 1, vec![0, 0, 0, 255]);
+        let mut lru: ByteLru<u32> = ByteLru::new(100);
+        lru.insert(1, marker(), 40);
+        lru.insert(2, marker(), 40);
+        lru.insert(3, marker(), 40); // 120 > 100 budget -> evicts the LRU, key 1
+        assert!(!lru.contains(&1) && lru.contains(&2) && lru.contains(&3));
+
+        lru.set_budget(40); // 80 > 40 -> evicts key 2, leaves key 3 (40 == budget)
+        assert!(
+            !lru.contains(&2),
+            "set_budget evicts the LRU down to the new budget"
+        );
+        assert!(lru.contains(&3));
+
+        lru.set_budget(1); // keeps at least one entry even when it is over the new budget
+        assert_eq!(lru.map.len(), 1);
+
+        lru.set_budget(10 * 1024 * 1024); // growing the budget never evicts
+        assert!(lru.contains(&3));
+    }
+
+    #[test]
+    fn adaptive_tex_budget_scales_down_but_never_above_the_ceiling() {
+        let mib = |n: usize| n * 1024 * 1024;
+        let gib = |n: u64| n * 1024 * 1024 * 1024;
+        // Big library + ample RAM holds the full ceiling (no regression for the common case).
+        assert_eq!(adaptive_tex_budget(Some(gib(32)), 100_000), MEM_BUDGET);
+        // A tiny library floors at 48 MiB even on a huge-RAM box.
+        assert_eq!(adaptive_tex_budget(Some(gib(32)), 10), mib(48));
+        // A mid library is bounded by track count (1000 * 128 KiB = 125 MiB).
+        assert_eq!(adaptive_tex_budget(Some(gib(32)), 1000), mib(125));
+        // A low-RAM machine is bounded by RAM (1 GiB -> ~41 MiB -> floored to 48).
+        assert_eq!(adaptive_tex_budget(Some(gib(1)), 100_000), mib(48));
+        // Unknown RAM falls back to the track-count bound (here the ceiling).
+        assert_eq!(adaptive_tex_budget(None, 100_000), MEM_BUDGET);
     }
 
     /// `land` (the shared `pump`/`settle` bookkeeping) is pure enough to drive with a synthetic

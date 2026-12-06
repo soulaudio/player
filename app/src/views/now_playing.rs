@@ -338,7 +338,6 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
             album: t.album_ref,
         })
     });
-    let artist_nav = track.and_then(|t| t.artist.as_deref().map(str::to_string));
 
     let title = track
         .and_then(|t| t.title.clone())
@@ -353,25 +352,16 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
     }
     let mut info = col().key("np-info").gap(space::XXS).child(title_el);
     if let Some(artist) = track.and_then(|t| t.artist.as_deref()) {
-        let mut artist_el = text(artist.to_string())
-            .font(type_::ITEM)
-            .color(p.text_secondary)
-            .truncate();
-        if let Some(name) = artist_nav {
-            artist_el = artist_el
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| {
-                    crate::navigate_to(
-                        st,
-                        crate::Route::Artist,
-                        None,
-                        Some(name.clone()),
-                        None,
-                        None,
-                    );
-                });
-        }
-        info = info.child(artist_el);
+        // Link the artist (hover/focus underline via the shared helper); the whole-text
+        // on_press approach would not underline.
+        info = info.child(crate::views::track_row::link_to_artist(
+            text(artist.to_string())
+                .font(type_::ITEM)
+                .color(p.text_secondary)
+                .truncate(),
+            artist,
+            p,
+        ));
     }
     if let Some(album) = track.and_then(|t| t.album.as_deref()) {
         let mut album_el = text(album.to_string())
@@ -530,6 +520,7 @@ fn more_from_artist(s: &State, p: &Palette, avail: Option<f32>, scale: f32) -> O
                 label: alb.name.clone(),
                 title: alb.name.clone(),
                 subtitle: None,
+                subtitle_artist: None,
                 cover_id: alb.cover_id,
                 album: alb.album_ref,
                 cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),

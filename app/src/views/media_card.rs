@@ -78,6 +78,10 @@ pub(crate) struct CardSpec {
     pub(crate) title: String,
     /// An optional muted subtitle under the title (album → artist; artist → count).
     pub(crate) subtitle: Option<String>,
+    /// When the subtitle BEGINS with an artist name (album cards: `"Artist · year"`),
+    /// this is that artist, so the leading name becomes a link to its page. `None` leaves
+    /// the subtitle inert (artist cards, whose subtitle is a count).
+    pub(crate) subtitle_artist: Option<String>,
     /// A member track id to draw the cover from.
     pub(crate) cover_id: u32,
     /// `Some(ref)` for an album card whose album has a durable `(source_uid, album_uid)`.
@@ -136,6 +140,7 @@ pub(crate) fn media_card(
             spec.title.clone(),
             spec.label.clone(),
             spec.subtitle.clone(),
+            spec.subtitle_artist.clone(),
             spec.cover_override.clone(),
             spec.remote_source.clone(),
         ),
@@ -309,13 +314,21 @@ fn media_card_inner(
         );
     }
     if let Some(sub) = spec.subtitle {
-        text_col = text_col.child(
-            text(sub)
-                .font(type_::CARD_SUBTITLE)
-                .color(p.text_secondary)
-                .truncate()
-                .align(text_align),
-        );
+        let sub_el = text(sub)
+            .font(type_::CARD_SUBTITLE)
+            .color(p.text_secondary)
+            .truncate()
+            .align(text_align);
+        // Album cards: link the leading artist name (the subtitle is "Artist · year")
+        // to its page; the rest of the card still opens the album. Artist cards leave
+        // `subtitle_artist` None (their subtitle is a count), so it stays inert.
+        let sub_el = match &spec.subtitle_artist {
+            Some(artist) if !artist.is_empty() => {
+                crate::views::track_row::link_to_artist(sub_el, artist, p)
+            }
+            _ => sub_el,
+        };
+        text_col = text_col.child(sub_el);
     }
 
     col()

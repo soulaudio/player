@@ -238,13 +238,66 @@ pub(crate) fn track_row(
     })
 }
 
-/// The artist column rendered as per-credit navigable links: each credited name is a
-/// button that opens that artist's page, with the plain join phrase (`" feat. "`,
-/// `" & "`, `", "`) between names. Used only for a multi-credit track; a single-artist
-/// track keeps the plain truncating text cell. The names are buttons nested in the
-/// clickable row, and Rune hit-tests the innermost target, so tapping a name navigates
-/// to that artist without also starting playback (same as the ⋯ button).
-fn artist_links(credits: &[ArtistCredit], p: &Palette) -> El {
+/// Navigate to the artist whose name is the pressed link's id. Shared by every artist
+/// link (track rows, album header, now playing, queue).
+pub(crate) fn open_artist(st: &mut State, id: &str) {
+    crate::navigate_to(
+        st,
+        crate::Route::Artist,
+        None,
+        Some(id.to_string()),
+        None,
+        None,
+    );
+}
+
+/// Turn a text El whose content is `name` into a Rune text LINK to that artist: only the
+/// name's glyphs take the pointer (hand cursor), it is a Tab stop that Enter/Space
+/// presses, and pressing it opens that artist's page (Rune hit-tests the innermost
+/// target, so a surrounding clickable row still works). The caller styles the text
+/// (font/colour/size); this only adds the link behaviour. The link id IS the artist
+/// name. No background hover - the link is the affordance. Used app-wide so every artist
+/// name is clickable.
+pub(crate) fn link_to_artist(t: El, name: &str, p: &Palette) -> El {
+    if name.is_empty() {
+        return t;
+    }
+    t.link(
+        rune::Link::new(0..name.len(), name.to_string())
+            // Underline on hover and on keyboard focus (the affordance); nothing is
+            // drawn at rest, so the name reads as plain text until pointed at.
+            .hover(rune::LinkPaint::new().underline(p.fg))
+            .focused(rune::LinkPaint::new().underline(p.fg)),
+    )
+    .link_cursor(Cursor::Pointer)
+    .on_link(|st: &mut State, id: &str, _tx: &mut Tx| open_artist(st, id))
+}
+
+/// One artist name as a navigable link in the track-row body style.
+fn artist_link(name: &str, p: &Palette) -> El {
+    link_to_artist(
+        text(name.to_string())
+            .font(type_::ITEM)
+            .color(p.text_secondary)
+            .truncate(),
+        name,
+        p,
+    )
+}
+
+/// Whether a role belongs on the track row's ARTIST line: Main (1), Featured (2) or
+/// Performer (3). Composer (5), Producer (6) and Remixer (4) are NOT the performing
+/// artist, so they stay out of the artist column (otherwise a track whose composer
+/// equals its artist, the common game/anime-OST case, prints the name twice).
+fn is_artist_line(role: u8) -> bool {
+    matches!(role, 1..=3)
+}
+
+/// The artist column rendered as per-credit navigable links (`artist_link`), with the
+/// join phrase (`" feat. "`, `", "`, ...) between names. An empty mid-list join falls
+/// back to `", "` so two names can never run together. Used for a multi-performer
+/// track; a single-artist track uses a single `artist_link` cell.
+fn artist_links(credits: &[&ArtistCredit], p: &Palette) -> El {
     let mut r = row()
         .key("track-artist-links")
         .center_y()
@@ -252,30 +305,13 @@ fn artist_links(credits: &[ArtistCredit], p: &Palette) -> El {
         .min_w(0.0);
     let last = credits.len().saturating_sub(1);
     for (i, c) in credits.iter().enumerate() {
-        let nav = c.name.to_string();
-        r = r.child(
-            text(c.name.to_string())
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .role("button")
-                .label(c.name.to_string())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .on_press(move |st: &mut State| {
-                    crate::navigate_to(
-                        st,
-                        crate::Route::Artist,
-                        None,
-                        Some(nav.clone()),
-                        None,
-                        None,
-                    );
-                }),
-        );
-        let phrase = c.join_phrase.as_ref();
-        if i < last && !phrase.is_empty() {
+        r = r.child(artist_link(&c.name, p));
+        if i < last {
+            let phrase = if c.join_phrase.is_empty() {
+                ", "
+            } else {
+                c.join_phrase.as_ref()
+            };
             r = r.child(
                 text(phrase.to_string())
                     .font(type_::ITEM)
@@ -355,12 +391,7 @@ fn track_row_inner(
             .min_w(0.0)
             .grow(1.0)
             .child(title)
-            .child(
-                text(artist.clone())
-                    .font(type_::CAPTION)
-                    .color(p.text_secondary)
-                    .truncate(),
-            )
+            .child(artist_link(&artist, p).font(type_::CAPTION))
     } else {
         title.grow(1.0).min_w(0.0)
     };
@@ -444,9 +475,18 @@ fn track_row_inner(
     if !compact && spec.show_artist {
         // A multi-credit track gets per-artist navigable links (so "A feat. B" lets you
         // reach either); the single-artist majority keeps the plain truncating text cell.
-        r = if t.artists.len() > 1 {
-            r.child(artist_links(&t.artists, p))
-        } else {
+        // Only the PERFORMING credits ride the artist column (composers/producers go to
+        // the credits view), so a track whose composer equals its artist shows the name
+        // once, not twice. Multiple performers get per-credit links; the common single
+        // artist keeps the plain `t.artist` cell.
+        let performers: Vec<&ArtistCredit> = t
+            .artists
+            .iter()
+            .filter(|c| is_artist_line(c.role))
+            .collect();
+        r = if performers.len() > 1 {
+            r.child(artist_links(&performers, p))
+        } else if artist.is_empty() {
             r.child(
                 text(artist)
                     .font(type_::ITEM)
@@ -455,6 +495,8 @@ fn track_row_inner(
                     .grow(1.0)
                     .min_w(0.0),
             )
+        } else {
+            r.child(artist_link(&artist, p).grow(1.0).min_w(0.0))
         };
     }
     if !compact && spec.show_album {
@@ -857,11 +899,13 @@ mod tests {
                 name: "Alice".into(),
                 join_phrase: " feat. ".into(),
                 role: 1,
+                entity_key: "".into(),
             },
             ArtistCredit {
                 name: "Bob".into(),
                 join_phrase: "".into(),
                 role: 2,
+                entity_key: "".into(),
             },
         ];
         let mut s = State::new(PlayerHandle::offline());
@@ -891,6 +935,60 @@ mod tests {
         assert!(
             nav_buttons >= 2,
             "each credited name is its own navigable button"
+        );
+    }
+
+    /// Clicking a track row's artist name navigates to that artist's page (the link is
+    /// found by its id = the artist name, then pressed). Covers every list that shares
+    /// this row: Tracks, Album, Genre, Playlist.
+    #[test]
+    fn clicking_a_track_row_artist_opens_that_artist() {
+        fn view(s: &State, _cx: &mut Cx<State>) -> El {
+            let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
+            track_row(
+                s,
+                &crate::theme::night(),
+                &s.library[0],
+                &ids,
+                0,
+                &TRACKS_SPEC,
+                2.0,
+                "track-1",
+            )
+        }
+        let mut t = probe_track();
+        t.artist = Some("Zephyr Quartet".into()); // a distinctive, findable name
+        t.artists = Vec::new(); // single-artist path
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = vec![t];
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1000.0, 200.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.state.route != crate::Route::Artist,
+            "not on the artist page yet"
+        );
+        let (x, y) = rt
+            .find("Zephyr Quartet")
+            .expect("the artist name is a findable link");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.route == crate::Route::Artist,
+            "clicking the artist name navigates to the artist page"
+        );
+        assert_eq!(
+            rt.state.open_artist.as_deref(),
+            Some("Zephyr Quartet"),
+            "and opens the clicked artist",
         );
     }
 

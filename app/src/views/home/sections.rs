@@ -86,7 +86,7 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     let mut strip = row()
         .key("home-crate-strip")
         .flex_wrap()
-        .gaps(space::SM, space::SM);
+        .gaps(space::MD, space::GUTTER);
     for (slot, &i) in picks.iter().enumerate() {
         strip = strip.child(album_card(
             s,
@@ -116,9 +116,6 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     col()
         .key("home-crate")
         .gap(space::MD)
-        .fill(p.card)
-        .radius(radius::LG)
-        .padding(space::MD)
         .child(header)
         .child(strip)
 }

@@ -274,7 +274,7 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 pub(super) fn section_header(title: &str, see_all: Option<crate::Route>, p: &Palette) -> El {
     let mut r = row().key("home-section-header").center_y().child(
         text(title.to_string())
-            .font(type_::TITLE)
+            .font(type_::HEADING)
             .color(p.fg)
             .grow(1.0),
     );

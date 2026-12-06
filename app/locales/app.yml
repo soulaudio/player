@@ -131,6 +131,13 @@ home.historyNudge:
   zh: '开启收听历史以查看时间胶囊'
   cs: 'Zapněte historii poslechu a zobrazte svou Časovou kapsli'
   ja: 'タイムカプセルを見るには再生履歴をオンにしてください'
+home.forYou:
+  en: 'For you'
+  de: 'Für dich'
+  es: 'Para ti'
+  zh: '为你'
+  cs: 'Pro tebe'
+  ja: 'あなたへ'
 home.onThisDay:
   en: 'On this day'
   de: 'An diesem Tag'

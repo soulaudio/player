@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Form, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -130,6 +130,12 @@ pub fn router(state: AppState) -> Router {
         .route("/token", post(token))
         .route("/revoke", post(revoke))
         .route("/admin/api/command", post(admin_command))
+        .route(
+            "/admin/api/upload",
+            post(upload).layer(DefaultBodyLimit::max(
+                crate::command::MAX_UPLOAD_BYTES.saturating_add(1 << 20) as usize,
+            )),
+        )
         .with_state(state)
 }
 
@@ -1456,6 +1462,234 @@ async fn admin_command(
             "admin command task failed"
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/upload: auth required, `library:upload` capability-gated
+// ---------------------------------------------------------------------------
+
+/// Cap on the `root` multipart text field. This field is a single filesystem
+/// path, never user-paste scale; a few KiB is generous headroom. Enforced by
+/// reading it via `chunk()` in a bounded loop (see [`read_bounded_root_field`])
+/// rather than `field.text()`, which buffers the whole field unconditionally.
+/// The route's `DefaultBodyLimit` is sized for the `file` field's own stream
+/// cap, so this field needs its own small bound rather than riding on that.
+const MAX_ROOT_FIELD_BYTES: usize = 4096;
+
+/// `POST /admin/api/upload` (multipart/form-data): ingest an uploaded audio
+/// file into a managed root. Requires the `library:upload` capability. The
+/// file field's name is reduced to a bare filename before use, checked for
+/// unsafe characters, then checked against the audio-extension allowlist
+/// BEFORE any bytes are spooled (so a non-audio upload fails fast rather than
+/// streaming up to the size cap to disk first); the bytes are then streamed
+/// to a temp file under a size cap; then the `Upload` command places and
+/// indexes it (re-checking the extension and filename, defense in depth). The
+/// temp file is removed on any failure. The route carries its own
+/// `DefaultBodyLimit` (see [`router`]) sized to the `file` field's stream cap
+/// plus slack, so this handler's own `MAX_UPLOAD_BYTES`/[`MAX_ROOT_FIELD_BYTES`]
+/// checks are the real gates, not axum's much smaller implicit default. Any
+/// field other than `root`/`file` is rejected outright (never read into
+/// memory), and the `root` field itself is read bounded, so neither can become
+/// an OOM vector now that the route accepts a multi-gigabyte body.
+async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Multipart) -> Response {
+    if !Capability::grants(&auth.caps, Capability::LibraryUpload) {
+        return command_error_response(&CommandError::Forbidden(format!(
+            "requires capability {}",
+            Capability::LibraryUpload.scope()
+        )));
+    }
+
+    // Find the file field and an optional `root` text field.
+    let mut root: Option<std::path::PathBuf> = None;
+    let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => {
+                return command_error_response(&CommandError::BadRequest(
+                    "malformed multipart".into(),
+                ));
+            }
+        };
+        match field.name() {
+            Some("root") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                if !text.is_empty() {
+                    root = Some(std::path::PathBuf::from(text));
+                }
+            }
+            Some("file") => {
+                // Reduce the client filename to a single safe component: this
+                // is the real traversal guard, the name comes from the client.
+                let name = field
+                    .file_name()
+                    .map(|n| {
+                        std::path::Path::new(n)
+                            .file_name()
+                            .and_then(|c| c.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .filter(|n| !n.is_empty() && n != "." && n != "..");
+                let Some(name) = name else {
+                    return command_error_response(&CommandError::BadRequest(
+                        "missing or invalid file name".into(),
+                    ));
+                };
+                // Reject an NTFS alternate-data-stream colon or a control
+                // character BEFORE this name is ever used to create a temp
+                // file: not a traversal (the name is already a single
+                // component), but a surprising on-disk entry otherwise.
+                if crate::command::has_unsafe_filename_chars(&name) {
+                    return command_error_response(&CommandError::BadRequest(
+                        "invalid file name".into(),
+                    ));
+                }
+                // Reject a non-audio extension BEFORE spooling the body: without
+                // this, a non-audio upload would stream up to MAX_UPLOAD_BYTES to
+                // disk before the `Upload` command's own (still-kept, defense in
+                // depth) extension check ever ran. Same allowlist both places.
+                if !crate::command::is_audio_ext(std::path::Path::new(&name)) {
+                    return command_error_response(&CommandError::BadRequest(
+                        "unsupported file type".into(),
+                    ));
+                }
+                // Stream to a temp dir file named `name`, capped at MAX_UPLOAD_BYTES.
+                match spool_capped(field, &name).await {
+                    Ok(pair) => spooled = Some(pair),
+                    Err(resp) => return resp,
+                }
+            }
+            _ => {
+                // Do NOT `field.bytes().await` this: that buffers the whole
+                // field unconditionally, and with the route's big body limit
+                // now in place, an unknown field is otherwise an OOM vector.
+                // The `file` and `root` fields are the only expected ones.
+                return command_error_response(&CommandError::BadRequest(
+                    "unexpected field".into(),
+                ));
+            }
+        }
+    }
+
+    let Some((source, _tmp)) = spooled else {
+        return command_error_response(&CommandError::BadRequest("no file field".into()));
+    };
+
+    // Run the Upload command off the async worker (the move + rescan block),
+    // as the authenticated user (matching `admin_command`), not an
+    // over-privileged implicit operator.
+    let services = state.services.clone();
+    let roots = state.roots.clone();
+    let cmd = AdminCommand::Upload { source, root };
+    let actor = Actor::User {
+        id: auth.user,
+        caps: auth.caps,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = Ctx {
+            users: &services.users,
+            actor,
+            rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
+        };
+        cmd.run(&ctx)
+    })
+    .await;
+    // `_tmp` (the TempDir) is dropped here, cleaning the spooled file up after
+    // the move (and on every earlier return above).
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(e)) => command_error_response(&e),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("upload task failed")))
+        }
+    }
+}
+
+/// Stream `field` to a fresh temp dir as `name`, aborting with `413` if it
+/// exceeds [`crate::command::MAX_UPLOAD_BYTES`]. Returns the spooled path and
+/// its owning `TempDir` (kept alive until the caller finishes moving the file
+/// out; dropping it removes the spooled file, so every error path here and in
+/// the caller cleans up).
+async fn spool_capped(
+    mut field: axum::extract::multipart::Field<'_>,
+    name: &str,
+) -> Result<(std::path::PathBuf, tempfile::TempDir), Response> {
+    use tokio::io::AsyncWriteExt;
+    let dir =
+        tempfile::tempdir().map_err(|e| command_error_response(&CommandError::Other(e.into())))?;
+    let path = dir.path().join(name);
+    let mut file = tokio::fs::File::create(&path)
+        .await
+        .map_err(|e| command_error_response(&CommandError::Other(e.into())))?;
+    let mut total: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                total += chunk.len() as u64;
+                if total > crate::command::MAX_UPLOAD_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(serde_json::json!({"error": "file too large"})),
+                    )
+                        .into_response());
+                }
+                if file.write_all(&chunk).await.is_err() {
+                    return Err(command_error_response(&CommandError::Other(
+                        anyhow::anyhow!("write failed"),
+                    )));
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(command_error_response(&CommandError::BadRequest(
+                    "upload stream error".into(),
+                )));
+            }
+        }
+    }
+    if file.flush().await.is_err() {
+        return Err(command_error_response(&CommandError::Other(
+            anyhow::anyhow!("flush failed"),
+        )));
+    }
+    Ok((path, dir))
+}
+
+/// Read the `root` multipart field's whole value into a `String`, bounded at
+/// [`MAX_ROOT_FIELD_BYTES`]: unlike `field.text()`/`field.bytes()` (which
+/// buffer the entire field unconditionally, however large), this reads via
+/// `chunk()` in a loop and bails with a `400` the moment the accumulated size
+/// would exceed the cap. Non-UTF-8 bytes are replaced (lossy), this field is
+/// a filesystem path, never meaningfully binary.
+async fn read_bounded_root_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+) -> Result<String, Response> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > MAX_ROOT_FIELD_BYTES {
+                    return Err(command_error_response(&CommandError::BadRequest(
+                        "root field too large".into(),
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(command_error_response(&CommandError::BadRequest(
+                    "upload stream error".into(),
+                )));
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]

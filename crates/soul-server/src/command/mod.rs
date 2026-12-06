@@ -10,6 +10,25 @@ mod users;
 use clap::Subcommand;
 use serde::Deserialize;
 
+/// The upload size cap, re-exported so the HTTP adapter (`proto::native`) can
+/// enforce the same limit while streaming a multipart body to a temp file,
+/// before the `Upload` command re-checks it against the spooled file's size.
+pub use library::MAX_UPLOAD_BYTES;
+
+/// The audio-extension allowlist check, re-exported so the HTTP adapter
+/// (`proto::native`) can reject a non-audio upload before spooling its body
+/// to disk, reusing the same allowlist the `Upload` command re-checks later
+/// (defense in depth).
+pub(crate) use library::is_audio_ext;
+
+/// The unsafe-filename-character check (an NTFS alternate-data-stream colon
+/// or a control character), re-exported so the HTTP adapter (`proto::native`)
+/// can reject a client-supplied filename before ever spooling a temp file
+/// under it, reusing the same check the `Upload` command re-runs once the
+/// name is finalized for placement (defense in depth, and the only check the
+/// CLI path gets).
+pub(crate) use library::has_unsafe_filename_chars;
+
 use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::{UserStore, UserView};
@@ -137,6 +156,20 @@ pub enum AdminCommand {
         /// The root directory to remove.
         path: std::path::PathBuf,
     },
+    /// Ingest an audio file into a managed library root, then rescan. The
+    /// source path is set by the adapter (a spooled upload) or the CLI; it is
+    /// never taken from an HTTP JSON body (`#[serde(skip)]`), so a `/command`
+    /// caller cannot make the server ingest an arbitrary server-side path.
+    Upload {
+        /// The file to ingest (a CLI path, or a spooled upload temp file).
+        #[serde(skip)]
+        source: std::path::PathBuf,
+        /// The target root (must be one of the managed roots). Defaults to the
+        /// first managed root when omitted.
+        #[arg(long = "root")]
+        #[serde(default)]
+        root: Option<std::path::PathBuf>,
+    },
 }
 
 /// The payload of a successfully executed command: serialised to JSON by the
@@ -169,6 +202,14 @@ pub enum CommandOutput {
     Roots {
         /// The current authoritative roots, in order.
         roots: Vec<std::path::PathBuf>,
+    },
+    /// Successful upload: where the file landed and the new index version (when a
+    /// live rescan ran).
+    Uploaded {
+        /// The path the file was stored at.
+        path: std::path::PathBuf,
+        /// The new index version if a live rescan ran, else `None` (CLI: applies on restart).
+        index_version: Option<u64>,
     },
 }
 
@@ -211,6 +252,7 @@ impl AdminCommand {
             | AdminCommand::RootsList
             | AdminCommand::RootsAdd { .. }
             | AdminCommand::RootsRemove { .. } => Capability::LibraryManage,
+            AdminCommand::Upload { .. } => Capability::LibraryUpload,
         }
     }
 
@@ -231,6 +273,7 @@ impl AdminCommand {
             AdminCommand::RootsList => library::roots_list(ctx),
             AdminCommand::RootsAdd { path } => library::roots_add(ctx, path),
             AdminCommand::RootsRemove { path } => library::roots_remove(ctx, path),
+            AdminCommand::Upload { source, root } => library::upload(ctx, &source, root.as_deref()),
         }
     }
 }
@@ -397,6 +440,10 @@ mod tests {
             CommandOutput::Rescanned { index_version: 2 },
             CommandOutput::Roots {
                 roots: vec![std::path::PathBuf::from("/music")],
+            },
+            CommandOutput::Uploaded {
+                path: std::path::PathBuf::from("/music/track.flac"),
+                index_version: Some(3),
             },
         ];
         for o in &outputs {

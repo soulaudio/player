@@ -1748,3 +1748,387 @@ async fn admin_roots_forbidden_without_library_manage() {
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/upload
+// ---------------------------------------------------------------------------
+
+/// A router over a writable temporary library root (unlike `test_router`'s
+/// read-only `testdata/`), registered as the sole managed root, with a
+/// seeded admin (`"u"`/`"p"`, holds `*`) and an upload-only user
+/// (`"uploader"`/`"p"`, holds only `library:upload`).
+struct UploadFixture {
+    router: Router,
+    root: PathBuf,
+    services: Arc<AppServices>,
+    _root_dir: tempfile::TempDir,
+    _aux: tempfile::TempDir,
+}
+
+fn upload_fixture() -> UploadFixture {
+    let root_dir = tempfile::tempdir().unwrap();
+    let aux = tempfile::tempdir().unwrap();
+    let root = root_dir.path().to_path_buf();
+    let index = SwappableIndex::scan(vec![root.clone()]).expect("scan an empty root");
+    let media = FsMedia;
+    let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
+    users.add_user("u", "p", &[]).expect("seed admin"); // first user -> All
+    users
+        .add_user(
+            "uploader",
+            "p",
+            &[soul_server::capability::Capability::LibraryUpload],
+        )
+        .expect("seed the upload-only user");
+    let services = Arc::new(Services {
+        index,
+        media,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &aux.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(aux.path(), vec![root.clone()]);
+    let state = AppState::new(
+        services.clone(),
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    UploadFixture {
+        router: native::router(state),
+        root,
+        services,
+        _root_dir: root_dir,
+        _aux: aux,
+    }
+}
+
+/// Hand-build a `multipart/form-data` body with an optional `root` text field
+/// and a `file` field (`filename`, raw `bytes`), returning it alongside the
+/// matching `Content-Type` header value.
+fn multipart_upload(root: Option<&str>, filename: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    const BOUNDARY: &str = "----soul-server-test-boundary----";
+    let mut body = Vec::new();
+    if let Some(root) = root {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"root\"\r\n\r\n\
+                 {root}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={BOUNDARY}"), body)
+}
+
+/// POST a hand-built multipart upload body with a bearer token.
+async fn post_upload(
+    router: &Router,
+    token: &str,
+    root: Option<&str>,
+    filename: &str,
+    bytes: &[u8],
+) -> axum::response::Response {
+    let (content_type, body) = multipart_upload(root, filename, bytes);
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// A `library:upload`-capped token uploads a tiny `.flac`: `200 Uploaded`,
+/// the file lands under the managed root, and the served `/v0/index` ETag
+/// (the index version) increases.
+#[tokio::test]
+async fn upload_with_the_capability_ingests_and_bumps_the_index_version() {
+    let fx = upload_fixture();
+    let admin_token = login(&fx.router).await; // "u" holds All -> has `stream` too
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let before = fetch_index_version(&fx.router, &admin_token).await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "tiny.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "uploaded");
+
+    let expected_path = fx.root.join("tiny.flac");
+    assert!(
+        expected_path.is_file(),
+        "expected the upload to land at {}, got {body}",
+        expected_path.display()
+    );
+    assert_eq!(
+        body["path"].as_str().map(PathBuf::from).as_ref(),
+        Some(&expected_path)
+    );
+
+    let after = fetch_index_version(&fx.router, &admin_token).await;
+    assert!(
+        after > before,
+        "an upload must bump the served index version (before={before}, after={after})"
+    );
+}
+
+/// A token without `library:upload` (stream-only) is rejected with `403`,
+/// and no file is written.
+#[tokio::test]
+async fn upload_without_the_capability_is_forbidden() {
+    let fx = upload_fixture();
+    fx.services
+        .users
+        .add_user(
+            "streamer",
+            "p",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let streamer_token = login_as(&fx.router, "streamer", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &streamer_token,
+        None,
+        "nope.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !fx.root.join("nope.flac").exists(),
+        "a forbidden upload must not write a file"
+    );
+}
+
+/// A client-supplied filename carrying `../../` traversal segments is
+/// reduced to its bare final component and lands INSIDE the managed root,
+/// never escaping it.
+#[tokio::test]
+async fn upload_strips_traversal_from_the_client_filename() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "../../evil.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let expected_path = fx.root.join("evil.flac");
+    assert!(
+        expected_path.is_file(),
+        "the traversal filename must land inside the root as evil.flac"
+    );
+    // Nothing escaped above the root: its parent directory (the temp dir's
+    // parent) never gained an "evil.flac" of its own.
+    if let Some(outside) = fx.root.parent() {
+        assert!(
+            !outside.join("evil.flac").exists(),
+            "the traversal filename must not escape the managed root"
+        );
+    }
+}
+
+/// A non-audio file extension (`.txt`) is rejected with `400` BEFORE the body
+/// is spooled to disk (the sanitized name is checked against the audio
+/// allowlist up front), not merely later inside the `Upload` command. A small
+/// body is enough to prove the pre-check fires; nothing is written anywhere.
+#[tokio::test]
+async fn upload_rejects_a_non_audio_extension_before_spooling() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "notes.txt",
+        b"just some text, not audio",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "unsupported file type");
+    assert!(
+        !fx.root.join("notes.txt").exists(),
+        "a rejected non-audio upload must not write a file"
+    );
+}
+
+/// A body larger than axum's implicit 2 MB default succeeds: the regression
+/// guard for the `DefaultBodyLimit` scoped onto this route in `router()`.
+/// Before that fix, anything over ~2 MB tripped axum's default limit inside
+/// `field.chunk()` with a `400` long before `spool_capped`'s own `413` at
+/// `MAX_UPLOAD_BYTES` could ever fire, so real audio (routinely tens of MB)
+/// could never be uploaded at all.
+#[tokio::test]
+async fn upload_accepts_a_body_larger_than_the_axum_default_limit() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    // ~3 MiB: comfortably over axum's implicit 2 MB default, comfortably
+    // under MAX_UPLOAD_BYTES (2 GiB).
+    let bytes = vec![0xABu8; 3 * 1024 * 1024];
+    let resp = post_upload(&fx.router, &uploader_token, None, "big.flac", &bytes).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a >2 MB upload must succeed now that the route carries its own DefaultBodyLimit"
+    );
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "uploaded");
+
+    let expected_path = fx.root.join("big.flac");
+    let on_disk = std::fs::metadata(&expected_path)
+        .unwrap_or_else(|e| panic!("expected {} on disk: {e}", expected_path.display()))
+        .len();
+    assert_eq!(
+        on_disk,
+        bytes.len() as u64,
+        "the full >2 MB body must have landed on disk"
+    );
+}
+
+/// A `root` text field over the 4 KiB cap is rejected with `400` before it is
+/// ever interpreted as a path: the bounded reader bails as soon as the
+/// accumulated size would exceed the cap, it never buffers the whole field
+/// like `field.text()` would (an OOM vector now that the route accepts a
+/// multi-gigabyte body).
+#[tokio::test]
+async fn upload_rejects_an_oversize_root_field() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let huge_root = "x".repeat(5000); // over the 4096-byte cap
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        Some(&huge_root),
+        "tiny.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "root field too large");
+    assert!(
+        !fx.root.join("tiny.flac").exists(),
+        "a rejected upload must not write a file"
+    );
+}
+
+/// An unexpected multipart field name is rejected with `400` rather than
+/// drained unbounded (`field.bytes().await`, an OOM vector now that the
+/// route's body limit is sized for a multi-gigabyte `file` field). `file`
+/// and `root` are the only fields this endpoint expects.
+#[tokio::test]
+async fn upload_rejects_an_unexpected_field() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    const BOUNDARY: &str = "----soul-server-test-boundary-unexpected----";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"bogus\"\r\n\r\n\
+             whatever\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"tiny.flac\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"fake flac bytes");
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "unexpected field");
+    assert!(
+        !fx.root.join("tiny.flac").exists(),
+        "a rejected upload must not write a file"
+    );
+}
+
+/// A client-supplied filename carrying an NTFS alternate-data-stream colon is
+/// rejected with `400` before it is ever used to name a spooled temp file.
+#[tokio::test]
+async fn upload_rejects_a_filename_containing_a_colon() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "evil:stream.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "invalid file name");
+}

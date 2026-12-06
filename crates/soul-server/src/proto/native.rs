@@ -1465,14 +1465,19 @@ async fn admin_command(
 
 /// `POST /admin/api/upload` (multipart/form-data): ingest an uploaded audio
 /// file into a managed root. Requires the `library:upload` capability. The
-/// file field's name is reduced to a bare filename before use; the bytes are
-/// streamed to a temp file under a size cap; then the `Upload` command places
-/// and indexes it. The temp file is removed on any failure.
+/// file field's name is reduced to a bare filename before use, then checked
+/// against the audio-extension allowlist BEFORE any bytes are spooled (so a
+/// non-audio upload fails fast rather than streaming up to the size cap to
+/// disk first); the bytes are then streamed to a temp file under a size cap;
+/// then the `Upload` command places and indexes it (re-checking the
+/// extension itself, defense in depth). The temp file is removed on any
+/// failure.
 async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Multipart) -> Response {
     if !Capability::grants(&auth.caps, Capability::LibraryUpload) {
-        return command_error_response(&CommandError::Forbidden(
-            "requires capability library:upload".into(),
-        ));
+        return command_error_response(&CommandError::Forbidden(format!(
+            "requires capability {}",
+            Capability::LibraryUpload.scope()
+        )));
     }
 
     // Find the file field and an optional `root` text field.
@@ -1513,6 +1518,15 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
                         "missing or invalid file name".into(),
                     ));
                 };
+                // Reject a non-audio extension BEFORE spooling the body: without
+                // this, a non-audio upload would stream up to MAX_UPLOAD_BYTES to
+                // disk before the `Upload` command's own (still-kept, defense in
+                // depth) extension check ever ran. Same allowlist both places.
+                if !crate::command::is_audio_ext(std::path::Path::new(&name)) {
+                    return command_error_response(&CommandError::BadRequest(
+                        "unsupported file type".into(),
+                    ));
+                }
                 // Stream to a temp dir file named `name`, capped at MAX_UPLOAD_BYTES.
                 match spool_capped(field, &name).await {
                     Ok(pair) => spooled = Some(pair),
@@ -1576,7 +1590,11 @@ async fn spool_capped(
             Ok(Some(chunk)) => {
                 total += chunk.len() as u64;
                 if total > crate::command::MAX_UPLOAD_BYTES {
-                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "file too large").into_response());
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(serde_json::json!({"error": "file too large"})),
+                    )
+                        .into_response());
                 }
                 if file.write_all(&chunk).await.is_err() {
                     return Err(command_error_response(&CommandError::Other(

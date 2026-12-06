@@ -1966,3 +1966,29 @@ async fn upload_strips_traversal_from_the_client_filename() {
         );
     }
 }
+
+/// A non-audio file extension (`.txt`) is rejected with `400` BEFORE the body
+/// is spooled to disk (the sanitized name is checked against the audio
+/// allowlist up front), not merely later inside the `Upload` command. A small
+/// body is enough to prove the pre-check fires; nothing is written anywhere.
+#[tokio::test]
+async fn upload_rejects_a_non_audio_extension_before_spooling() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "notes.txt",
+        b"just some text, not audio",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "unsupported file type");
+    assert!(
+        !fx.root.join("notes.txt").exists(),
+        "a rejected non-audio upload must not write a file"
+    );
+}

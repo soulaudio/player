@@ -15,6 +15,12 @@ use serde::Deserialize;
 /// before the `Upload` command re-checks it against the spooled file's size.
 pub use library::MAX_UPLOAD_BYTES;
 
+/// The audio-extension allowlist check, re-exported so the HTTP adapter
+/// (`proto::native`) can reject a non-audio upload before spooling its body
+/// to disk, reusing the same allowlist the `Upload` command re-checks later
+/// (defense in depth).
+pub(crate) use library::is_audio_ext;
+
 use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::{UserStore, UserView};

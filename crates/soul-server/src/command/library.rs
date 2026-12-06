@@ -20,7 +20,10 @@ const AUDIO_EXTS: &[&str] = &[
 ];
 
 /// Whether `path`'s extension (case-insensitive) is in [`AUDIO_EXTS`].
-fn is_audio_ext(path: &Path) -> bool {
+/// `pub(crate)` so the HTTP adapter (`proto::native`) can pre-check an
+/// upload's filename before spooling its body, reusing this same allowlist
+/// rather than duplicating it.
+pub(crate) fn is_audio_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
@@ -207,15 +210,25 @@ pub(super) fn upload(
 /// clean `Conflict`, never a clobbered file. This drops the same-filesystem
 /// `rename` fast path the old implementation had, acceptable here since the
 /// bytes were just spooled to a temp file anyway.
+///
+/// If the copy (or the source open, or the fsync) fails AFTER `create_new`
+/// has already claimed `dest`, the empty/partial `dest` is removed before the
+/// error propagates. Without this, a failed copy would leave a landmine: the
+/// claimed name then bricks every future upload of that filename, since
+/// `create_new` would keep observing a pre-existing file and reporting a
+/// `Conflict` even though nothing was ever really placed there. `create_new`
+/// itself failing with `AlreadyExists` is a different case (a genuinely
+/// pre-existing file we did not create) and must NOT be removed; the `?`
+/// above returns before any cleanup logic runs, so that path is untouched.
 fn place_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    let mut dest_file = std::fs::OpenOptions::new()
+    let dest_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest)?;
-    let mut src_file = std::fs::File::open(source)?;
-    std::io::copy(&mut src_file, &mut dest_file)?;
-    dest_file.sync_all()?;
-    drop(src_file);
+    if let Err(err) = copy_into(source, dest_file) {
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
     if let Err(err) = std::fs::remove_file(source) {
         tracing::warn!(
             error = %err,
@@ -223,6 +236,17 @@ fn place_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
             "failed to remove the spooled upload source after placing it",
         );
     }
+    Ok(())
+}
+
+/// Copy `source`'s bytes into the already-opened `dest_file` and fsync it.
+/// Split out of [`place_file`] so a failure here (as opposed to
+/// `create_new`'s own `AlreadyExists`) is the one case that must clean up the
+/// just-created `dest`.
+fn copy_into(source: &Path, mut dest_file: std::fs::File) -> anyhow::Result<()> {
+    let mut src_file = std::fs::File::open(source)?;
+    std::io::copy(&mut src_file, &mut dest_file)?;
+    dest_file.sync_all()?;
     Ok(())
 }
 
@@ -678,5 +702,52 @@ mod tests {
             }
             other => panic!("expected Uploaded, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn place_file_removes_dest_on_a_mid_copy_failure() {
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("song.flac");
+        // A source that does not exist: `create_new` on `dest` succeeds
+        // (claiming the name), then `copy_into`'s `File::open(source)` fails.
+        // This is the exact failure shape the fix targets: ANY failure after
+        // `create_new` succeeds must not leave a landmine `dest` behind, or
+        // every future upload of this filename would hit a false Conflict.
+        let missing_source = dest_dir.path().join("does-not-exist.flac");
+        let err = place_file(&missing_source, &dest).unwrap_err();
+        assert!(
+            err.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "expected a NotFound io error opening the missing source, got {err:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "a mid-copy failure must not leave an empty/partial dest behind"
+        );
+    }
+
+    #[test]
+    fn place_file_leaves_a_genuinely_pre_existing_dest_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("song.flac");
+        std::fs::write(&dest, b"already here, not ours").unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"incoming bytes").unwrap();
+
+        // `create_new` itself fails with AlreadyExists here (a file we did not
+        // create); that must NOT trigger the cleanup path, unlike the test
+        // above.
+        let err = place_file(&source, &dest).unwrap_err();
+        assert!(
+            err.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists from create_new, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"already here, not ours",
+            "a pre-existing dest we did not create must be left untouched"
+        );
     }
 }

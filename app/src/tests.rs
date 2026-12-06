@@ -205,17 +205,21 @@ fn now_playing_page_cover_scales_wide_and_narrow() {
         scale: 1.0,
     };
     let _locale = config::use_test_locale("en"); // deterministic + no locale race
-    let hero_rect = |window_w: f32| -> [f32; 4] {
+    let rect_of = |window_w: f32, key: &str| -> ([f32; 4], f32) {
         let mut s = State::new(PlayerHandle::offline());
         s.sidebar_width = 240.0; // deterministic pane width (window - 240)
         s.sidebar_collapsed = false;
+        s.mobile_show_content = true; // show the PAGE (not the menu) at phone-width windows
         seed_demo_library(&mut s);
         scene_now_playing(&mut s); // route = NowPlaying with a current track
         let mut rt = Runtime::new(s, view, (window_w, 900.0), env);
         rt.frame(0.0); // first frame measures the page pane width
         rt.frame(0.0); // second frame picks desktop/mobile from that width
-        let (hero, hop) = rt.presented("np-hero").expect("the cover hero renders");
-        assert!(hop > 0.01, "the cover hero is visible");
+        rt.presented(key).unwrap_or(([0.0; 4], 0.0))
+    };
+    let hero_rect = |window_w: f32| -> [f32; 4] {
+        let (hero, hop) = rect_of(window_w, "np-hero");
+        assert!(hop > 0.01, "the cover hero is visible at {window_w}pt");
         hero
     };
     // Wide window (1600pt -> ~1360pt pane): the cover scales with the pane, clamped.
@@ -231,6 +235,23 @@ fn now_playing_page_cover_scales_wide_and_narrow() {
         (hero[2] - 360.0).abs() < 2.0,
         "narrow: the cover hero folds to its mobile width (360pt), got {}",
         hero[2]
+    );
+    // Phone-width window (360pt, mobile shell showing the page full-width): the cover must FIT
+    // the content area (pane - 2*20pt mobile padding = ~320pt), not overflow at the fixed 360.
+    let hero = hero_rect(360.0);
+    assert!(
+        hero[2] > 0.0 && hero[2] <= 321.0,
+        "phone-width: the cover fits the content area (<=320pt), got {}",
+        hero[2]
+    );
+    // ...and the WHOLE content block (cover + stacked context + lyrics) fits the pane too, so
+    // no card/heading min-content latches the page wider than a phone screen (horizontal overflow).
+    let (block, bop) = rect_of(360.0, "np-block");
+    assert!(bop > 0.01, "the content block renders at phone width");
+    assert!(
+        block[0] + block[2] <= 361.0,
+        "phone-width: the content block stays within the 360pt pane (right edge {}pt)",
+        block[0] + block[2]
     );
 }
 

@@ -2396,14 +2396,14 @@ impl PlayerHandle {
     /// [`set_replay_gain`](Self::set_replay_gain), it applies to the LIVE stream at
     /// its next block, the device sink reads the shared chain each block, and is
     /// remembered for the next spawn, without ever spawning an actor just to set it.
-    /// An empty / disabled / all-flat chain is a bit-exact passthrough. Each EQ
-    /// unit's bands are truncated to [`MAX_BANDS`](eq::MAX_BANDS).
+    /// An empty / disabled / all-flat chain is a bit-exact passthrough. Each EQ unit's
+    /// bands are truncated to [`MAX_BANDS`](eq::MAX_BANDS), and every band and preamp is
+    /// clamped into the legal gain/freq/Q envelope with non-finite values stripped (see
+    /// [`eq::sanitize_chain`]): a chain loaded from a hand-edited or corrupt config reaches
+    /// this live-stream setter unvalidated, and an out-of-range or NaN/inf value would
+    /// otherwise drive the real-time biquad to a full-scale blast or poison its state.
     pub fn set_dsp_chain(&self, mut units: Vec<eq::DspUnit>) {
-        for unit in &mut units {
-            if let Some(eq) = unit.as_eq_mut() {
-                eq.bands.truncate(eq::MAX_BANDS);
-            }
-        }
+        eq::sanitize_chain(&mut units);
         let mut chain = self.inner.dsp.lock().expect("dsp chain mutex");
         chain.units = units;
         chain.generation = chain.generation.wrapping_add(1);

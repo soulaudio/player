@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
 use crate::auth::throttle::LoginThrottle;
+use crate::capability::Capability;
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
@@ -913,7 +914,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": ["library"],
+        "scopes_supported": ["stream", "library:upload", "library:manage", "users:manage"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
     }))
@@ -1251,7 +1252,7 @@ struct TokenSuccess {
     token_type: &'static str,
     expires_in: u64,
     refresh_token: String,
-    scope: &'static str,
+    scope: String,
 }
 
 #[derive(Serialize)]
@@ -1269,13 +1270,14 @@ fn oauth_error(status: StatusCode, error: &'static str) -> Response {
 /// body paired with `refresh_token` (either a brand-new one from the
 /// `authorization_code` grant, or a just-rotated one from `refresh_token`).
 fn mint_token_pair(state: &AppState, user: UserId, refresh_token: String, now: u64) -> Response {
-    match state.signer.mint(user, state.access_ttl, now) {
+    let scope = Capability::scopes_to_string(&state.caps_of(user));
+    match state.signer.mint(user, &scope, state.access_ttl, now) {
         Ok(access_token) => Json(TokenSuccess {
             access_token,
             token_type: "Bearer",
             expires_in: state.access_ttl,
             refresh_token,
-            scope: "library",
+            scope,
         })
         .into_response(),
         Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),

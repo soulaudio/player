@@ -262,7 +262,7 @@ async fn index_rejects_a_jwt_signed_by_the_wrong_key() {
     let other_signer = Signer::load_or_create(other_dir.path(), "http://test.invalid".to_string())
         .expect("load_or_create a second, throwaway signer");
     let forged = other_signer
-        .mint(1, 3600, now_unix())
+        .mint(1, "stream", 3600, now_unix())
         .expect("mint with the wrong key");
 
     let response = router
@@ -378,7 +378,10 @@ async fn openid_configuration_is_unauthenticated_and_well_formed() {
         body["token_endpoint_auth_methods_supported"],
         serde_json::json!(["none"])
     );
-    assert_eq!(body["scopes_supported"], serde_json::json!(["library"]));
+    assert_eq!(
+        body["scopes_supported"],
+        serde_json::json!(["stream", "library:upload", "library:manage", "users:manage"])
+    );
     assert_eq!(
         body["subject_types_supported"],
         serde_json::json!(["public"])
@@ -482,7 +485,9 @@ async fn oauth_authorization_code_and_refresh_flow_end_to_end() {
     let access_token = body["access_token"].as_str().unwrap().to_string();
     let refresh_token = body["refresh_token"].as_str().unwrap().to_string();
     assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["scope"], "library");
+    // The seeded test user is the first ever created, so the store forces it
+    // to `Capability::All` regardless of the `&[]` passed to `add_user`.
+    assert_eq!(body["scope"], "*");
     assert!(body["expires_in"].as_u64().unwrap() > 0);
     assert!(
         signer.verify(&access_token, now_unix()).is_some(),

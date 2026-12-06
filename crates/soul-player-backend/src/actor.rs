@@ -376,11 +376,11 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
             (make_park(), false)
         }
     };
-    let rate = sink.stream_info().sample_rate;
     let deck = Deck::new(sink, Quality::Hq);
     let engine = Engine::new(deck, queue_for(Vec::new()));
-    let mut player: ServicePlayer<K, PlaybackDecoder> =
-        Player::new(engine, u64::from(rate).saturating_mul(3)); // ~3 s prev threshold
+    // ~3 s prev-restart threshold in MILLISECONDS; `Player::prev` converts it to frames against
+    // the CURRENT track's source rate, so it is a true ~3 s regardless of the device/track rate.
+    let mut player: ServicePlayer<K, PlaybackDecoder> = Player::new(engine, 3000);
 
     // Follow-the-default state: the device the live sink opened on (the pinned name, or
     // the current system default at build time) and when the default was last checked.

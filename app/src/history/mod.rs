@@ -60,7 +60,7 @@ impl HistoryStore {
         self.enabled
     }
 
-    /// Flip whether `record` does anything (the Settings → Privacy toggle).
+    /// Flip whether `record` does anything (the Settings → Music Data toggle).
     pub(crate) fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
     }
@@ -91,7 +91,7 @@ impl HistoryStore {
         self.persist();
     }
 
-    /// Clear Settings → Privacy "Clear listening history": empty the
+    /// Clear Settings → Music Data "Clear listening history": empty the
     /// in-memory log and delete `history.bin`.
     pub(crate) fn clear(&mut self) {
         self.history = History::new();
@@ -106,7 +106,7 @@ impl HistoryStore {
         self.history.totals(TimeWindow::ALL)
     }
 
-    /// Settings → Privacy "Export my data": the whole log as JSON. `History`
+    /// Settings → Music Data "Export my data": the whole log as JSON. `History`
     /// itself carries no `Serialize` impl (only its derived index does not
     /// need to persist), so this exports the append-only event log, which is
     /// the full source of truth (the aggregate index is always rebuilt from
@@ -217,6 +217,9 @@ mod tests {
             .join("export.json");
         s.export_json(&out).unwrap();
         let body = std::fs::read_to_string(&out).unwrap();
-        assert!(body.contains("\"started_at\"") || !body.is_empty());
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("export is valid JSON");
+        let arr = parsed.as_array().expect("export is a JSON array of events");
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0].get("started_at").is_some());
     }
 }

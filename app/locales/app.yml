@@ -131,6 +131,20 @@ home.historyNudge:
   zh: '开启收听历史以查看时间胶囊'
   cs: 'Zapněte historii poslechu a zobrazte svou Časovou kapsli'
   ja: 'タイムカプセルを見るには再生履歴をオンにしてください'
+home.onThisDay:
+  en: 'On this day'
+  de: 'An diesem Tag'
+  es: 'Un día como hoy'
+  zh: '那年今日'
+  cs: 'V tento den'
+  ja: '今日の思い出'
+home.jumpBackIn:
+  en: 'Jump back in'
+  de: 'Steig wieder ein'
+  es: 'Vuelve a lo tuyo'
+  zh: '继续收听'
+  cs: 'Pokračovat v poslechu'
+  ja: '続きから'
 home.crateDigging:
   en: 'Crate Digging'
   de: 'Schatzsuche'

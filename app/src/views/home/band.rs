@@ -194,6 +194,23 @@ fn resolve_small(
     }
 }
 
+/// The big tile's eyebrow caption: "On this day" above today's Time Capsule
+/// hit, "Jump back in" above the fallback random album. No caption when there
+/// is no big tile to caption ([`Big::Empty`]), and never over a small tile.
+fn big_tile_eyebrow(big: &Big, p: &Palette) -> Option<El> {
+    let label = match big {
+        Big::Capsule => t!("home.onThisDay"),
+        Big::FallbackAlbum(_) => t!("home.jumpBackIn"),
+        Big::Empty => return None,
+    };
+    Some(
+        text(label.to_string())
+            .key("home-band-big-eyebrow")
+            .font(type_::CAPTION)
+            .color(p.text_secondary),
+    )
+}
+
 /// The subtle "enable history" line under the big tile: pressing it opens
 /// Settings on the Music Data tab, where the history toggle lives. Mirrors the
 /// Library page's empty-state "go to sources" link (`navigate_to` then
@@ -328,7 +345,17 @@ pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
 
     let ctx = TileCtx { s, p, scale };
     let albums_ref = albums.as_deref();
-    let big_el = resolve_big(&ctx, &plan.big, &capsule, albums_ref, big_w);
+    let big_el =
+        resolve_big(&ctx, &plan.big, &capsule, albums_ref, big_w).map(
+            |tile| match big_tile_eyebrow(&plan.big, p) {
+                Some(eyebrow) => col()
+                    .key("home-band-big-tile")
+                    .gap(space::XS)
+                    .child(eyebrow)
+                    .child(tile),
+                None => tile,
+            },
+        );
     let small_els: Vec<El> = plan
         .smalls
         .iter()
@@ -378,5 +405,17 @@ mod tests {
     fn tiny_library_never_panics() {
         let _ = band_plan(true, 0, 0, 0, 1); // empty album library
         let _ = band_plan(false, 0, 0, 1, 1);
+    }
+    #[test]
+    fn history_off_suppresses_recent_even_when_recent_exists() {
+        // recent_len > 0 but history_on = false: NO Small::Recent may appear.
+        let plan = band_plan(false, 0, 5, 100, 42);
+        assert!(plan.nudge);
+        assert!(
+            plan.smalls
+                .iter()
+                .all(|x| matches!(x, Small::RandomAlbum(_)))
+        );
+        assert!(!plan.smalls.iter().any(|x| matches!(x, Small::Recent(_))));
     }
 }

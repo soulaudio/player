@@ -1,7 +1,9 @@
-//! Home: a landing page with a library overview and quick actions, a greeting,
-//! a one-line summary (track / album / artist counts), a Play-all button, and a
-//! preview grid of the library's albums (click to open one). Our focused take on
-//! the original's Home tab.
+//! Home: a bento landing page. A hero (greeting, one-line summary, and a
+//! Play-all button) sits over a responsive featured band (today's Time
+//! Capsule or a Recently-Played/Random mix, falling back to a random album
+//! when the library has no history match, with a nudge to enable history
+//! when it's off), a Genres section, and a re-rollable crate-digging band.
+//! Our focused take on the original's Home tab.
 #![forbid(unsafe_code)]
 
 mod band;
@@ -100,9 +102,9 @@ fn home_skeleton(p: &Palette) -> El {
     )
 }
 
-/// The Home page: a hero (greeting + library summary + Play all) over a preview
-/// grid of the library's albums. Empty libraries get a gentle "add a source"
-/// nudge instead of the grid.
+/// The Home page: a hero (greeting + library summary + Play all) over the
+/// featured band, a Genres section, and a crate-digging band. Empty libraries
+/// get a gentle "add a source" nudge instead of the bento sections.
 pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let tracks = s.library.len();
     let empty = tracks == 0;
@@ -229,7 +231,6 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 /// on the trailing edge that navigates to `route`. Shared by the band, genres,
 /// and crate-digging sections (Task 6) so their headers stay visually and
 /// behaviorally identical.
-#[allow(dead_code)] // wired in Task 6
 pub(super) fn section_header(title: &str, see_all: Option<crate::Route>, p: &Palette) -> El {
     let mut r = row().key("home-section-header").center_y().child(
         text(title.to_string())

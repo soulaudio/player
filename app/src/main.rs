@@ -844,7 +844,7 @@ struct State {
     /// `(track_id, natural position)`, from the backend's `Event::Queue` (projected from position,
     /// so it un-greys on rewind). Rendered greyed as the Now Playing page's "Previously played"
     /// band; clicking a row sends `Command::Goto(pos)` to rewind to it. Empty elsewhere.
-    history: Vec<(u32, u32)>,
+    previously_played: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
     /// plays. Rendered as the now-playing signal-path line.
@@ -1508,7 +1508,7 @@ impl State {
             shuffle: false,
             repeat: RepeatMode::Off,
             up_next: Vec::new(),
-            history: Vec::new(),
+            previously_played: Vec::new(),
             context_ids: Vec::new(),
             queue_drag: None,
             context_pos: 0,
@@ -2593,7 +2593,7 @@ impl State {
             }
             Event::Queue(q) => {
                 self.up_next = q.up_next_ids.clone();
-                self.history = q.history.clone();
+                self.previously_played = q.history.clone();
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;

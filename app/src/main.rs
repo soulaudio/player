@@ -2590,6 +2590,63 @@ impl State {
         }
     }
 
+    /// The most recently PLAYED tracks (skips already excluded by the engine),
+    /// resolved to current library tracks. A stored ref that no longer resolves
+    /// (the track moved, was retagged off a source, or was removed) is skipped,
+    /// not rendered.
+    #[allow(dead_code)] // wired in SP3 (Home page)
+    pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .recently_played(limit)
+            .into_iter()
+            .filter_map(|e| self.host.resolve_persistent(e.track))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// Tracks ranked by lifetime play count, resolved to current library
+    /// tracks. Unresolvable refs are skipped.
+    #[allow(dead_code)] // wired in SP3 (Home page)
+    pub(crate) fn top_tracks_recent(&self, limit: usize) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .top_tracks(soul_audio_history::TimeWindow::ALL, limit)
+            .into_iter()
+            .filter_map(|(r, _n)| self.host.resolve_persistent(r))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// The Time Capsule query: plays within `span` days of (`month`, `day`)
+    /// across all years, newest-first, resolved to current library tracks.
+    /// Unresolvable refs are skipped.
+    #[allow(dead_code)] // wired in SP3 (Home page)
+    pub(crate) fn time_capsule(
+        &self,
+        month: u32,
+        day: u32,
+        span: u32,
+        limit: usize,
+    ) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .played_around(month as u8, day as u8, span as u8)
+            .into_iter()
+            .take(limit)
+            .filter_map(|e| self.host.resolve_persistent(e.track))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// Lifetime listening totals (plays, listened ms, distinct tracks), a raw
+    /// aggregate over the stored log independent of whether a ref still
+    /// resolves to a current library track.
+    #[allow(dead_code)] // wired in Task 8 (settings summary)
+    pub(crate) fn listening_totals(&self) -> soul_audio_history::Totals {
+        self.history.totals()
+    }
+
     /// Fold one backend event into the UI state (the UI's event sink).
     fn apply(&mut self, ev: &Event) {
         match ev {

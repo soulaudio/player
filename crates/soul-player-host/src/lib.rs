@@ -3109,6 +3109,16 @@ impl PlayerHandle {
         lib.persistent_ref(id)
     }
 
+    /// The current (volatile) track id for a stable [`TrackRef`], or `None` (no
+    /// library open, or a ref that no longer resolves, e.g. the track was removed
+    /// or now sits on a different source). The inverse of
+    /// [`persistent_ref`](Self::persistent_ref); listening history stores refs and
+    /// resolves them back to current ids through this at read time.
+    pub fn resolve_persistent(&self, r: TrackRef) -> Option<u32> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.resolve_persistent(r)
+    }
+
     /// The stable [`TrackRef`] for the local file at `path`, or `None` (no library
     /// open, the path isn't a live track, or an ephemeral source that mints no
     /// uids). Resolves the path through the same locator key the catalog bakes

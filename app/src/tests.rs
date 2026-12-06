@@ -19456,3 +19456,151 @@ fn retention_cutoff_maps_tokens() {
     // Saturates instead of underflowing when the cutoff would go negative.
     assert_eq!(State::history_retention_cutoff("2y", 10), Some(0));
 }
+
+// --- Listening history: State query accessors (Task 7) ------------------
+
+/// Two real, uid-minting fixture tracks scanned via `set_folders` (not the
+/// ephemeral single-folder `open_folder`), so each carries a genuine stable
+/// `TrackRef` that `host.resolve_persistent` can round-trip. Returns the
+/// ready `State` with its scanned `s.library` already populated (`State::new`
+/// seeds `library` from `host.views()`).
+fn history_query_state(tag: &str) -> State {
+    let _g = crate::config::use_test_config_dir();
+    crate::config::save_history_enabled(true);
+    let dir = e2e_lib_dir(tag);
+    test_fixtures::put(
+        &dir,
+        "A1.flac",
+        &test_fixtures::flac_with_comments(&["ARTIST=Aa", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &dir,
+        "B1.flac",
+        &test_fixtures::flac_with_comments(&["ARTIST=Bb", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir]).expect("scan the temp library");
+    let s = State::new(host);
+    assert_eq!(s.library.len(), 2, "both fixtures must scan");
+    s
+}
+
+fn unresolvable_track_ref() -> soul_audio_history::TrackRef {
+    // No scan ever mints this (source_uid, uid) pair, so it never resolves.
+    soul_audio_history::TrackRef {
+        source_uid: 0xDEAD_BEEF_0000_0000,
+        uid: 999_999,
+    }
+}
+
+fn qualified_play(
+    track: soul_audio_history::TrackRef,
+    started_at: u64,
+    ms_played: u32,
+) -> soul_audio_history::PlayEvent {
+    soul_audio_history::PlayEvent {
+        track,
+        started_at,
+        ms_played,
+        flags: soul_audio_history::PlayFlags(0),
+        audio_key: None,
+    }
+}
+
+/// `recently_played` resolves stored refs to the CURRENT library tracks,
+/// newest-first, and silently skips a ref that no longer resolves (not
+/// rendered, no panic), as the brief requires.
+#[test]
+fn recently_played_resolves_refs_to_current_tracks_newest_first() {
+    let mut s = history_query_state("history_recent");
+    let a = s.library[0].clone();
+    let b = s.library[1].clone();
+    let a_ref = a.uid.expect("the minted scan gives A a stable ref");
+    let b_ref = b.uid.expect("the minted scan gives B a stable ref");
+
+    s.history.record(qualified_play(a_ref, 1_000, 200_000));
+    s.history.record(qualified_play(b_ref, 2_000, 180_000));
+    // A ref that no longer resolves to any current track: skipped, not rendered.
+    s.history
+        .record(qualified_play(unresolvable_track_ref(), 3_000, 200_000));
+
+    let recent = s.recently_played(10);
+    assert_eq!(
+        recent.len(),
+        2,
+        "the unresolvable ref is skipped, not rendered"
+    );
+    assert_eq!(recent[0].id, b.id, "newest (B) first");
+    assert_eq!(recent[1].id, a.id);
+}
+
+/// `top_tracks_recent` ranks by lifetime (`TimeWindow::ALL`) play count and
+/// resolves the winning refs to current tracks; an unresolvable top ref is
+/// skipped rather than panicking or leaving a hole.
+#[test]
+fn top_tracks_recent_ranks_by_play_count_and_resolves_refs() {
+    let mut s = history_query_state("history_top");
+    let a = s.library[0].clone();
+    let b = s.library[1].clone();
+    let a_ref = a.uid.expect("the minted scan gives A a stable ref");
+    let b_ref = b.uid.expect("the minted scan gives B a stable ref");
+
+    // A is played twice, B once, and an unresolvable ref is played three
+    // times (would outrank everything if it survived resolution).
+    s.history.record(qualified_play(a_ref, 1_000, 100_000));
+    s.history.record(qualified_play(a_ref, 2_000, 100_000));
+    s.history.record(qualified_play(b_ref, 3_000, 100_000));
+    for t in 0..3 {
+        s.history
+            .record(qualified_play(unresolvable_track_ref(), 4_000 + t, 100_000));
+    }
+
+    let top = s.top_tracks_recent(10);
+    let ids: Vec<u32> = top.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ids,
+        vec![a.id, b.id],
+        "ranked by play count, unresolvable ref excluded"
+    );
+}
+
+/// `time_capsule` matches plays within `span` days of the given (month, day)
+/// across years and resolves them to current tracks; `listening_totals` is a
+/// raw aggregate over the whole log (plays, listened ms, distinct tracks),
+/// independent of whether a ref still resolves.
+#[test]
+fn time_capsule_matches_the_date_window_and_totals_aggregate_raw_events() {
+    let mut s = history_query_state("history_capsule");
+    let a = s.library[0].clone();
+    let b = s.library[1].clone();
+    let a_ref = a.uid.expect("the minted scan gives A a stable ref");
+    let b_ref = b.uid.expect("the minted scan gives B a stable ref");
+
+    // 2021-06-15 12:00:00 UTC.
+    const JUN15_2021: u64 = 1_623_758_400;
+    const DAY: u64 = 86_400;
+    // A: on the day. B: 10 days later, outside a 3-day window. Plus one
+    // unresolvable play, also on the day, which must not surface.
+    s.history.record(qualified_play(a_ref, JUN15_2021, 200_000));
+    s.history
+        .record(qualified_play(b_ref, JUN15_2021 + 10 * DAY, 180_000));
+    s.history.record(qualified_play(
+        unresolvable_track_ref(),
+        JUN15_2021 + DAY,
+        50_000,
+    ));
+
+    let capsule = s.time_capsule(6, 15, 3, 10);
+    assert_eq!(
+        capsule.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![a.id],
+        "only A falls in the date window and resolves"
+    );
+
+    // Totals count every qualified event in the raw log, including the one
+    // whose ref no longer resolves to a library track.
+    let totals = s.listening_totals();
+    assert_eq!(totals.plays, 3);
+    assert_eq!(totals.listened_ms, 200_000 + 180_000 + 50_000);
+    assert_eq!(totals.distinct_tracks, 3);
+}

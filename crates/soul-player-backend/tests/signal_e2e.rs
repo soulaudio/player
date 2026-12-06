@@ -199,7 +199,7 @@ fn audit(file: &str, device_rate: u32) -> Result<(), String> {
         Quality::Hq,
     );
     let engine = Engine::new(deck, queue_for(vec![0]));
-    let mut player: HarnessPlayer = Player::new(engine, u64::from(device_rate));
+    let mut player: HarnessPlayer = Player::new(engine, 3000);
     apply_command(
         &mut player,
         Command::PlayContext {
@@ -389,7 +389,7 @@ fn surround_5_1_folds_to_stereo_through_the_player() {
             Quality::Hq,
         );
         let engine = Engine::new(deck, queue_for(vec![0]));
-        let mut player: HarnessPlayer = Player::new(engine, u64::from(device_rate));
+        let mut player: HarnessPlayer = Player::new(engine, 3000);
         apply_command(
             &mut player,
             Command::PlayContext {
@@ -469,7 +469,7 @@ fn centre_folds_equally(file: &str) -> Result<(), String> {
         Quality::Hq,
     );
     let engine = Engine::new(deck, queue_for(vec![0]));
-    let mut player: HarnessPlayer = Player::new(engine, u64::from(device_rate));
+    let mut player: HarnessPlayer = Player::new(engine, 3000);
     apply_command(
         &mut player,
         Command::PlayContext {

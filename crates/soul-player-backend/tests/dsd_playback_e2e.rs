@@ -211,7 +211,7 @@ fn audit_dsd_at(sink_rate: u32) -> Result<(), String> {
         Quality::Hq,
     );
     let engine = Engine::new(deck, queue_for(vec![0]));
-    let mut player: HarnessPlayer = Player::new(engine, u64::from(sink_rate));
+    let mut player: HarnessPlayer = Player::new(engine, 3000);
     apply_command(
         &mut player,
         Command::PlayContext {

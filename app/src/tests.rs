@@ -19727,15 +19727,41 @@ fn refresh_home_advances_the_seed() {
 
 /// `reapply_sort` is the single choke point every library refresh (a rescan, a
 /// Sources edit, a remote connect/disconnect/reconnect) funnels through before
-/// returning to the view; it must also re-roll the Home seed so those changes
-/// show a fresh pick instead of the same one forever.
+/// returning to the view. A SETTLED change (`settled: true`, every caller except
+/// `apply_partial`) must re-roll the Home seed so those changes show a fresh pick
+/// instead of the same one forever.
 #[test]
-fn reapply_sort_rerolls_the_home_seed() {
+fn reapply_sort_rerolls_the_home_seed_on_a_settled_change() {
     let _g = crate::config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::recording());
     let before = s.home_seed();
-    reapply_sort(&mut s);
+    reapply_sort(&mut s, true);
     assert_ne!(s.home_seed(), before);
+}
+
+/// A streaming scan partial (`apply_partial`) must NOT re-roll the Home seed:
+/// the library is still growing folder-by-folder while a scan runs, re-rolling
+/// on every partial would reshuffle the Home picks repeatedly mid-scan. Only the
+/// terminal, SETTLED update (`apply_watch`) re-rolls, and it does so exactly once.
+#[test]
+fn apply_partial_does_not_reroll_the_home_seed_but_a_settled_change_does() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    let before = s.home_seed();
+
+    apply_partial(&mut s, vec![album_track(0, "A1"), album_track(1, "A2")]);
+    assert_eq!(
+        s.home_seed(),
+        before,
+        "a streaming partial must not reshuffle the Home picks mid-scan"
+    );
+
+    apply_watch(&mut s, WatchUpdate::default());
+    assert_eq!(
+        s.home_seed(),
+        before.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "the terminal, settled update re-rolls the Home picks exactly once"
+    );
 }
 
 // --- Home: memoized pick layer ------------------------------------------

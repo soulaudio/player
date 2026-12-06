@@ -621,15 +621,11 @@ struct State {
     /// first album-detail request of a fresh visit re-lists the album's side set off the UI
     /// thread and rebuilds the cached model when its digest moved; set once that lands.
     scan_revalidated: std::cell::Cell<bool>,
-    /// A shared `Rc` snapshot of the library for the virtualized Tracks list, so its
-    /// per-row closures index the track data by `Rc` instead of CLONING every
-    /// visible track every frame, a million clones/frame otherwise. Rebuilt only
-    /// when the library changes (keyed by the same fingerprint as the groupings).
-    library_rc_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[TrackView]>)>>,
-    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders (the
-    /// `Rc` snapshot above is `!Send`). Rebuilt only when the library changes (same
-    /// fingerprint key), so a warm build borrows nothing from `State` and the snapshot
-    /// copy is paid once per change, off any per-frame path.
+    /// A single shared `Arc` snapshot of the library, serving BOTH the virtualized Tracks list
+    /// (whose per-row closures index it instead of cloning every visible track per frame) AND the
+    /// off-thread warm builders (`Arc` is `Send`, so one snapshot covers both; a prior design kept
+    /// a separate `Rc` copy for the UI, a second full library copy at 1M-track scale). Rebuilt
+    /// only when the library changes (keyed by the same fingerprint as the groupings).
     library_arc_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<[TrackView]>)>>,
     /// The off-UI-thread builder for the cold first-visit models (album/artist
     /// groupings, playlist resolution, album scan model). See [`warm::Warmer`]. Wired
@@ -1493,7 +1489,6 @@ impl State {
             scan_model_cache: std::cell::RefCell::new(None),
             scan_model_async_cache: std::cell::RefCell::new(None),
             scan_revalidated: std::cell::Cell::new(false),
-            library_rc_cache: std::cell::RefCell::new(None),
             library_arc_cache: std::cell::RefCell::new(None),
             warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
@@ -1730,7 +1725,7 @@ impl State {
 
     /// A cheap fingerprint of the current library that changes whenever the set,
     /// ORDER, or per-track LOUDNESS of tracks changes, used to invalidate the
-    /// grouping / `library_rc` caches. Samples ~16 tracks at even strides plus the
+    /// grouping / `library_arc` caches. Samples ~16 tracks at even strides plus the
     /// length rather than hashing every track, so it stays O(1)-ish even at a
     /// million tracks. A scan (content change) moves the length/ids (and the sampled
     /// album keys, which a rescan can re-group under the same ids); a sort
@@ -1805,9 +1800,10 @@ impl State {
         grouped
     }
 
-    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders, memoized
-    /// like [`library_rc`](Self::library_rc) by the library fingerprint.
-    fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
+    /// The single shared `Arc` snapshot of the library, memoized by the library fingerprint.
+    /// Serves both the off-thread warm builders (`Arc` is `Send`) and the virtualized Tracks
+    /// list, so there is ONE snapshot copy, not a separate `Rc` one for the UI.
+    pub(crate) fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
         let fp = self.library_fingerprint();
         if let Some((cfp, rc)) = self.library_arc_cache.borrow().as_ref()
             && *cfp == fp
@@ -2212,22 +2208,6 @@ impl State {
             views::genres::group_genres(&self.library).into();
         *self.genres_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
-    }
-
-    /// A shared `Rc` snapshot of the library, memoized against the library
-    /// fingerprint. The virtualized Tracks list indexes this instead of cloning
-    /// every visible track every frame; the one copy here is rebuilt only when the
-    /// library changes.
-    pub(crate) fn library_rc(&self) -> std::rc::Rc<[TrackView]> {
-        let fp = self.library_fingerprint();
-        if let Some((cfp, rc)) = self.library_rc_cache.borrow().as_ref()
-            && *cfp == fp
-        {
-            return rc.clone();
-        }
-        let rc: std::rc::Rc<[TrackView]> = self.library.as_slice().into();
-        *self.library_rc_cache.borrow_mut() = Some((fp, rc.clone()));
-        rc
     }
 
     /// A memoized `track id -> library index` map, rebuilt only when the library

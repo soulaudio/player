@@ -633,14 +633,14 @@ fn bench_nightly_nav_cold_open() {
     }
     // COLD (first call after a library load):
     let _ = timed!("cold_library_fingerprint", N, s.library_fingerprint());
-    let _ = timed!("cold_library_rc", N, s.library_rc());
+    let _ = timed!("cold_library_arc", N, s.library_arc());
     let _ = timed!("cold_track_positions", N, s.track_positions());
     let _ = timed!("cold_visible_tracks", N, s.visible_tracks(""));
     let _ = timed!("cold_grouped_albums", N, s.grouped_albums());
     let _ = timed!("cold_grouped_artists", N, s.grouped_artists());
     let _ = timed!("cold_grouped_genres", N, s.grouped_genres());
     // WARM (cache hit):
-    let _ = timed!("warm_library_rc", N, s.library_rc());
+    let _ = timed!("warm_library_arc", N, s.library_arc());
     let _ = timed!("warm_track_positions", N, s.track_positions());
     let _ = timed!("warm_grouped_albums", N, s.grouped_albums());
 

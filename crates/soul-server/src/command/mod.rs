@@ -449,6 +449,18 @@ mod tests {
                 .unwrap_err(),
             CommandError::Forbidden(_)
         ));
+        // Isolate the target-subset guard from the grant-subset guard: the
+        // requested caps are a subset of what `member` holds, so only the
+        // target being more privileged than the actor can be rejecting this.
+        assert!(matches!(
+            AdminCommand::UserSetCaps {
+                id: admin,
+                caps: vec![Capability::UsersManage]
+            }
+            .run(&ctx)
+            .unwrap_err(),
+            CommandError::Forbidden(_)
+        ));
     }
 
     #[test]

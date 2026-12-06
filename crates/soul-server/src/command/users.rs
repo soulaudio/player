@@ -98,7 +98,8 @@ pub(super) fn remove(ctx: &Ctx, id: UserId) -> Result<CommandOutput, CommandErro
     }
 }
 
-/// `user-passwd`.
+/// `user-passwd`: rejects changing the password of a user whose capabilities
+/// the actor does not hold.
 pub(super) fn passwd(
     ctx: &Ctx,
     id: UserId,
@@ -128,7 +129,9 @@ pub(super) fn passwd(
     }
 }
 
-/// `user-set-caps`.
+/// `user-set-caps`: rejects self-targeting, granting caps the actor lacks,
+/// acting on a more-privileged target, and downgrading the last
+/// administrator.
 pub(super) fn set_caps(
     ctx: &Ctx,
     id: UserId,

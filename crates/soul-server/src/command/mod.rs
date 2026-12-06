@@ -62,7 +62,7 @@ impl Actor {
 }
 
 /// The ports and caller a command runs against. Later phases extend this with
-/// the index, roots, and metrics.
+/// the index and metrics.
 pub struct Ctx<'a> {
     /// The user/credential store.
     pub users: &'a dyn UserStore,
@@ -118,6 +118,18 @@ pub enum AdminCommand {
     },
     /// Rebuild the library index from its configured roots (runtime only).
     Rescan,
+    /// List the managed library roots.
+    RootsList,
+    /// Add a library root and rescan.
+    RootsAdd {
+        /// The root directory to add.
+        path: std::path::PathBuf,
+    },
+    /// Remove a library root and rescan.
+    RootsRemove {
+        /// The root directory to remove.
+        path: std::path::PathBuf,
+    },
 }
 
 /// The payload of a successfully executed command: serialised to JSON by the
@@ -145,6 +157,11 @@ pub enum CommandOutput {
     Rescanned {
         /// The index version served after the swap.
         index_version: u64,
+    },
+    /// The managed roots, after a list / add / remove.
+    Roots {
+        /// The current authoritative roots, in order.
+        roots: Vec<std::path::PathBuf>,
     },
 }
 
@@ -183,7 +200,10 @@ impl AdminCommand {
             | AdminCommand::UserRemove { .. }
             | AdminCommand::UserPasswd { .. }
             | AdminCommand::UserSetCaps { .. } => Capability::UsersManage,
-            AdminCommand::Rescan => Capability::LibraryManage,
+            AdminCommand::Rescan
+            | AdminCommand::RootsList
+            | AdminCommand::RootsAdd { .. }
+            | AdminCommand::RootsRemove { .. } => Capability::LibraryManage,
         }
     }
 
@@ -201,6 +221,9 @@ impl AdminCommand {
             AdminCommand::UserPasswd { id, new_password } => users::passwd(ctx, id, &new_password),
             AdminCommand::UserSetCaps { id, caps } => users::set_caps(ctx, id, &caps),
             AdminCommand::Rescan => library::rescan(ctx),
+            AdminCommand::RootsList => library::roots_list(ctx),
+            AdminCommand::RootsAdd { path } => library::roots_add(ctx, path),
+            AdminCommand::RootsRemove { path } => library::roots_remove(ctx, path),
         }
     }
 }
@@ -365,6 +388,9 @@ mod tests {
             },
             CommandOutput::Done,
             CommandOutput::Rescanned { index_version: 2 },
+            CommandOutput::Roots {
+                roots: vec![std::path::PathBuf::from("/music")],
+            },
         ];
         for o in &outputs {
             serde_json::to_string(o).expect("every CommandOutput variant must serialize to JSON");

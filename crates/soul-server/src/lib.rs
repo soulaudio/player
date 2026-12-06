@@ -19,14 +19,14 @@ pub mod domain;
 pub mod index;
 /// Filesystem media access (range reads over the library's track files).
 pub mod media;
-/// The authoritative, durable library-roots store: seeded from config once,
-/// then mutated by the `roots-add`/`roots-remove` admin commands (Phase B3).
-pub mod roots;
 /// The wire protocols the server speaks over HTTP.
 pub mod proto {
     /// The native `/v0` protocol the desktop player speaks.
     pub mod native;
 }
+/// The authoritative, durable library-roots store: seeded from config once,
+/// then mutated by the `roots-add`/`roots-remove` admin commands (Phase B3).
+pub mod roots;
 /// Persistent stores (users and their credentials).
 pub mod store;
 /// A runtime-swappable `IndexPort` wrapper over `CoreIndex` (rescan/upload).

@@ -50,20 +50,24 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Where the managed roots store lives: next to the user db, mirroring the
+/// signing key's and `state_dir`'s defaults.
+fn roots_store_path(cfg: &config::Config) -> PathBuf {
+    cfg.db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("roots.json")
+}
+
 async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = config::load(config_path)?;
     // The managed roots store is authoritative: seeded from `cfg.roots` only
     // when the store file is absent, so an unmodified deployment scans
     // exactly the configured roots, but a store that already exists (prior
     // roots-add/roots-remove edits) is never clobbered by the config.
-    let roots_path = cfg
-        .db
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("roots.json");
     let roots = Arc::new(soul_server::roots::RootsStore::open(
-        &roots_path,
+        &roots_store_path(&cfg),
         &cfg.roots,
     )?);
     // Persist the library identity durably under `state_dir` so each root's
@@ -96,11 +100,16 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
 fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result<()> {
     let cfg = config::load(config_path)?;
     let users = FileUsers::open(&cfg.db)?;
+    // The CLI operator has no live index to rescan (`rescan: None`), but it
+    // does mutate the same durable roots store the running server reads, so
+    // `roots-add`/`roots-remove` persist here and take effect on the
+    // server's next start or rescan.
+    let roots = soul_server::roots::RootsStore::open(&roots_store_path(&cfg), &cfg.roots)?;
     let ctx = Ctx {
         users: &users,
         actor: soul_server::command::Actor::Operator,
         rescan: None,
-        roots: None,
+        roots: Some(&roots),
     };
     // clap left the password fields empty (they are `#[arg(skip)]`, never on
     // argv); fill them here from a hidden prompt or piped stdin so a secret
@@ -157,6 +166,11 @@ fn render(output: &CommandOutput) {
         CommandOutput::Done => println!("ok"),
         CommandOutput::Rescanned { index_version } => {
             println!("rescanned; now serving index version {index_version}");
+        }
+        CommandOutput::Roots { roots } => {
+            for root in roots {
+                println!("{}", root.display());
+            }
         }
     }
 }

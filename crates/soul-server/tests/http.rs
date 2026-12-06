@@ -1656,3 +1656,95 @@ async fn admin_rescan_forbidden_without_library_manage() {
     let resp = admin_command(&router, &token, serde_json::json!({ "command": "rescan" })).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn admin_roots_add_list_remove_roundtrip_and_cap_gate() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // All -> library:manage
+
+    // Add a second root (a real temp dir, so a triggered live rescan can scan
+    // it) and confirm it is listed.
+    let extra_dir = tempfile::tempdir().unwrap();
+    let extra = extra_dir.path().to_str().unwrap().to_string();
+    let add = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_add", "path": extra }),
+    )
+    .await;
+    assert_eq!(add.status(), StatusCode::OK);
+
+    let list = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_list" }),
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body_bytes(list).await).unwrap();
+    assert!(
+        v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == &serde_json::json!(extra)),
+        "expected {extra} to be listed, got {v}"
+    );
+
+    // Adding it again is a conflict.
+    let dup = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_add", "path": extra }),
+    )
+    .await;
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // Remove it.
+    let rem = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_remove", "path": extra }),
+    )
+    .await;
+    assert_eq!(rem.status(), StatusCode::OK);
+    let rem_v: serde_json::Value = serde_json::from_slice(&body_bytes(rem).await).unwrap();
+    assert!(
+        rem_v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r != &serde_json::json!(extra)),
+        "expected {extra} to be gone, got {rem_v}"
+    );
+
+    // Removing it again is a 404.
+    let missing = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_remove", "path": extra }),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_roots_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

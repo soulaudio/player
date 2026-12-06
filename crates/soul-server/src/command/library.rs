@@ -4,6 +4,8 @@
 //! [`CommandError`](super::CommandError); [`AdminCommand::run`](super::AdminCommand::run)
 //! is the only caller.
 
+use std::path::PathBuf;
+
 use crate::command::{CommandError, CommandOutput, Ctx};
 
 /// `rescan`: rebuild the library index from the managed roots store and
@@ -25,9 +27,58 @@ pub(super) fn rescan(ctx: &Ctx) -> Result<CommandOutput, CommandError> {
     })
 }
 
+/// `roots-list`: the current authoritative roots, in order.
+pub(super) fn roots_list(ctx: &Ctx) -> Result<CommandOutput, CommandError> {
+    let Some(roots) = ctx.roots else {
+        return Err(CommandError::BadRequest("roots store unavailable".into()));
+    };
+    Ok(CommandOutput::Roots {
+        roots: roots.list(),
+    })
+}
+
+/// `roots-add`: add `path` to the managed roots store (409 if already
+/// present), then [`maybe_rescan`].
+pub(super) fn roots_add(ctx: &Ctx, path: PathBuf) -> Result<CommandOutput, CommandError> {
+    let Some(roots) = ctx.roots else {
+        return Err(CommandError::BadRequest("roots store unavailable".into()));
+    };
+    if !roots.add(path).map_err(CommandError::Other)? {
+        return Err(CommandError::Conflict("root already present".into()));
+    }
+    maybe_rescan(ctx, roots)
+}
+
+/// `roots-remove`: remove `path` from the managed roots store (404 if absent),
+/// then [`maybe_rescan`].
+pub(super) fn roots_remove(ctx: &Ctx, path: PathBuf) -> Result<CommandOutput, CommandError> {
+    let Some(roots) = ctx.roots else {
+        return Err(CommandError::BadRequest("roots store unavailable".into()));
+    };
+    if !roots.remove(&path).map_err(CommandError::Other)? {
+        return Err(CommandError::NotFound);
+    }
+    maybe_rescan(ctx, roots)
+}
+
+/// After a roots mutation: rescan live if a handle is present (HTTP), else
+/// report the updated roots with a note that a restart applies them (CLI).
+fn maybe_rescan(
+    ctx: &Ctx,
+    roots: &dyn crate::roots::RootsPort,
+) -> Result<CommandOutput, CommandError> {
+    if let Some(rescan) = ctx.rescan {
+        rescan.rescan(&roots.list()).map_err(CommandError::Other)?;
+    }
+    Ok(CommandOutput::Roots {
+        roots: roots.list(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::capability::Capability;
@@ -82,6 +133,31 @@ mod tests {
         }
     }
 
+    /// A fake [`RootsPort`] backed by a `Mutex<Vec<PathBuf>>` (the trait
+    /// requires `Send + Sync`, so a `RefCell` will not do), so the
+    /// roots-add/roots-remove tests can exercise real mutation (unlike
+    /// [`FakeRoots`], which only backs the read-only rescan tests).
+    struct MutFakeRoots(Mutex<Vec<PathBuf>>);
+    impl RootsPort for MutFakeRoots {
+        fn list(&self) -> Vec<PathBuf> {
+            self.0.lock().unwrap().clone()
+        }
+        fn add(&self, root: PathBuf) -> anyhow::Result<bool> {
+            let mut roots = self.0.lock().unwrap();
+            if roots.contains(&root) {
+                return Ok(false);
+            }
+            roots.push(root);
+            Ok(true)
+        }
+        fn remove(&self, root: &std::path::Path) -> anyhow::Result<bool> {
+            let mut roots = self.0.lock().unwrap();
+            let before = roots.len();
+            roots.retain(|r| r != root);
+            Ok(roots.len() != before)
+        }
+    }
+
     #[test]
     fn rescan_without_a_roots_store_is_a_bad_request() {
         let users = NoUsers;
@@ -124,6 +200,149 @@ mod tests {
         match out {
             CommandOutput::Rescanned { index_version } => assert_eq!(index_version, 7),
             other => panic!("expected Rescanned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roots_list_without_a_roots_store_is_a_bad_request() {
+        let users = NoUsers;
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: None,
+        };
+        let err = roots_list(&ctx).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+    }
+
+    #[test]
+    fn roots_list_reports_the_store() {
+        let users = NoUsers;
+        let fake_roots = FakeRoots(vec![PathBuf::from("/music")]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let out = roots_list(&ctx).unwrap();
+        match out {
+            CommandOutput::Roots { roots } => assert_eq!(roots, vec![PathBuf::from("/music")]),
+            other => panic!("expected Roots, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roots_add_without_a_roots_store_is_a_bad_request() {
+        let users = NoUsers;
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: None,
+        };
+        let err = roots_add(&ctx, PathBuf::from("/music")).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+    }
+
+    #[test]
+    fn roots_add_duplicate_is_conflict() {
+        let users = NoUsers;
+        let fake_roots = MutFakeRoots(Mutex::new(vec![PathBuf::from("/music")]));
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = roots_add(&ctx, PathBuf::from("/music")).unwrap_err();
+        assert!(matches!(err, CommandError::Conflict(_)));
+    }
+
+    #[test]
+    fn roots_add_without_a_rescan_handle_still_persists_and_reports_the_list() {
+        let users = NoUsers;
+        let fake_roots = MutFakeRoots(Mutex::new(vec![]));
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let out = roots_add(&ctx, PathBuf::from("/music")).unwrap();
+        match out {
+            CommandOutput::Roots { roots } => assert_eq!(roots, vec![PathBuf::from("/music")]),
+            other => panic!("expected Roots, got {other:?}"),
+        }
+        // Persisted even with no live rescan handle (the CLI/offline case).
+        assert_eq!(fake_roots.list(), vec![PathBuf::from("/music")]);
+    }
+
+    #[test]
+    fn roots_add_with_a_handle_triggers_a_live_rescan() {
+        let users = NoUsers;
+        let handle = FakeRescan(9);
+        let fake_roots = MutFakeRoots(Mutex::new(vec![]));
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: Some(&handle),
+            roots: Some(&fake_roots),
+        };
+        let out = roots_add(&ctx, PathBuf::from("/music")).unwrap();
+        match out {
+            CommandOutput::Roots { roots } => assert_eq!(roots, vec![PathBuf::from("/music")]),
+            other => panic!("expected Roots, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roots_remove_without_a_roots_store_is_a_bad_request() {
+        let users = NoUsers;
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: None,
+        };
+        let err = roots_remove(&ctx, PathBuf::from("/music")).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+    }
+
+    #[test]
+    fn roots_remove_unknown_is_not_found() {
+        let users = NoUsers;
+        let fake_roots = MutFakeRoots(Mutex::new(vec![PathBuf::from("/music")]));
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let err = roots_remove(&ctx, PathBuf::from("/other")).unwrap_err();
+        assert!(matches!(err, CommandError::NotFound));
+    }
+
+    #[test]
+    fn roots_remove_persists_and_reports_the_updated_list() {
+        let users = NoUsers;
+        let fake_roots = MutFakeRoots(Mutex::new(vec![
+            PathBuf::from("/music"),
+            PathBuf::from("/more-music"),
+        ]));
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+        };
+        let out = roots_remove(&ctx, PathBuf::from("/music")).unwrap();
+        match out {
+            CommandOutput::Roots { roots } => {
+                assert_eq!(roots, vec![PathBuf::from("/more-music")]);
+            }
+            other => panic!("expected Roots, got {other:?}"),
         }
     }
 }

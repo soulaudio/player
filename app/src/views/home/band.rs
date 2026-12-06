@@ -1,12 +1,413 @@
-//! The Home featured band (big Time-Capsule tile + small Recently-Played/Random tiles).
+//! The Home featured band: a big Time-Capsule tile beside four small
+//! Recently-Played/Random tiles on desktop, or stacked below it on mobile. Falls
+//! back to a random album when there is no capsule hit for today, and nudges the
+//! user to enable listening history (under the big tile) when it is off.
 #![forbid(unsafe_code)]
 
-use rune::{El, col};
+use rune::{Cursor, El, col, el, row, text};
+use soul_player_host::{Command, TrackView};
 
+use super::pick;
 use crate::State;
 use crate::theme::Palette;
+use crate::ui::{Viewport, space, type_};
+use crate::views::albums::Album;
+use crate::views::grid;
+use crate::views::media_card::{CardSpec, media_card};
 
-/// The featured bento band. Real implementation lands in a later task.
-pub(super) fn featured_band(_s: &State, _p: &Palette, _pane_w: f32, _scale: f32) -> El {
-    col().key("home-band")
+/// How many days either side of today the Time Capsule's query spans, across
+/// every past year (see [`State::time_capsule`]).
+const CAPSULE_SPAN_DAYS: u32 = 3;
+/// How many small tiles the band shows: up to [`RECENT_TILES`] Recently-Played,
+/// topped up with random albums.
+const SMALL_TILES: usize = 4;
+/// How many of the small tiles may be Recently-Played (the rest are random).
+const RECENT_TILES: usize = 2;
+
+/// The big tile's content: today's Time Capsule hit, or (when there isn't one) a
+/// random album, or nothing when the library has neither.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Big {
+    /// Render today's Time Capsule track (the resolved list's first hit).
+    Capsule,
+    /// No capsule hit: a random album, this index into the ready album grouping.
+    FallbackAlbum(usize),
+    /// Neither a capsule hit nor an album to fall back to (an empty/ungrouped
+    /// library): the band renders only the nudge, if any.
+    Empty,
+}
+
+/// One small tile's content.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Small {
+    /// The k-th Recently-Played track (0-indexed into that resolved list).
+    Recent(usize),
+    /// A random album, this index into the ready album grouping.
+    RandomAlbum(usize),
+}
+
+/// The band's deterministic pick, independent of the view: which big tile to
+/// show, which small tiles to show, and whether to nudge the user to enable
+/// history. See [`band_plan`].
+#[derive(Debug)]
+pub(super) struct BandPlan {
+    pub(super) big: Big,
+    pub(super) smalls: Vec<Small>,
+    pub(super) nudge: bool,
+}
+
+/// The featured band's pure PICK: which tiles to show and whether to nudge the
+/// user to enable history, as a function of counts the view already resolved
+/// (never the live library/history itself), so this is trivially testable and a
+/// re-render never re-picks for the same `seed`. See `pick` for the sampler.
+///
+/// `nudge` is set whenever history is off: an off history means no Time Capsule
+/// and no Recently-Played, so the band would otherwise read as broken rather
+/// than empty by choice. The big tile prefers today's Time Capsule; absent one,
+/// a random album; absent that too (nothing to show at all), [`Big::Empty`].
+/// The smalls take up to [`RECENT_TILES`] Recently-Played (only when history is
+/// on and there are any), then fill the rest with random albums.
+pub(super) fn band_plan(
+    history_on: bool,
+    capsule_len: usize,
+    recent_len: usize,
+    album_len: usize,
+    seed: u64,
+) -> BandPlan {
+    let nudge = !history_on;
+
+    let big = if capsule_len > 0 {
+        Big::Capsule
+    } else if album_len > 0 {
+        Big::FallbackAlbum(pick::sample_indices(seed, album_len, 1)[0])
+    } else {
+        Big::Empty
+    };
+
+    let mut smalls = Vec::with_capacity(SMALL_TILES);
+    if history_on {
+        for k in 0..recent_len.min(RECENT_TILES) {
+            smalls.push(Small::Recent(k));
+        }
+    }
+    // `sample_indices` already clamps to `album_len` (returning fewer, or none,
+    // rather than panicking) when the library has too few albums to fill the
+    // rest, so no extra guard is needed here.
+    let needed = SMALL_TILES - smalls.len();
+    for i in pick::sample_indices(seed ^ 0x51, album_len, needed) {
+        smalls.push(Small::RandomAlbum(i));
+    }
+
+    BandPlan { big, smalls, nudge }
+}
+
+/// The data every band tile needs beyond its own content: bundled so the
+/// resolve/render helpers below take one context argument instead of
+/// `(state, palette, scale)` apiece.
+struct TileCtx<'a> {
+    s: &'a State,
+    p: &'a Palette,
+    scale: f32,
+}
+
+/// A track tile (the Time-Capsule big tile, or a Recently-Played small): the
+/// track's cover, title, and artist. Unlike an album tile there is no track
+/// detail page, so the body press plays it directly, same as the hover overlay.
+fn track_tile(ctx: &TileCtx, key: String, t: &TrackView, card_w: f32) -> El {
+    let title = t.title.clone().unwrap_or_default();
+    let subtitle = t.artist.as_deref().map(str::to_string);
+    let play_id = t.id;
+    media_card(
+        ctx.s,
+        ctx.p,
+        CardSpec {
+            key,
+            label: title.clone(),
+            title,
+            subtitle,
+            subtitle_artist: None,
+            cover_id: t.id,
+            album: t.album_ref,
+            cover_override: None,
+            circular: false,
+            play_ids: vec![t.id],
+            remote_source: t.remote_source.clone(),
+        },
+        card_w,
+        ctx.scale,
+        move |st: &mut State| {
+            st.host.send(Command::PlayContext {
+                ids: vec![play_id],
+                start: 0,
+            });
+        },
+    )
+}
+
+/// An album tile (the Time-Capsule fallback, or a random small): the album's
+/// cover, name, and artist. Narrower than the Albums grid's own card (no
+/// custom-cover override, no right-click menu, both out of this band's scope);
+/// the body press opens the album, same split as the real `album_card`.
+fn album_tile(ctx: &TileCtx, key: String, a: &Album, card_w: f32) -> El {
+    let open = a.open_ref();
+    let artist = (!a.artist.is_empty()).then(|| a.artist.clone());
+    media_card(
+        ctx.s,
+        ctx.p,
+        CardSpec {
+            key,
+            label: a.name.clone(),
+            title: a.name.clone(),
+            subtitle: artist.clone(),
+            subtitle_artist: artist,
+            cover_id: a.cover_id,
+            album: a.album_ref,
+            cover_override: None,
+            circular: false,
+            play_ids: a.ids.clone(),
+            remote_source: a.remote_source.clone(),
+        },
+        card_w,
+        ctx.scale,
+        move |st: &mut State| {
+            crate::navigate_to(
+                st,
+                crate::Route::Album,
+                Some(open.clone()),
+                None,
+                None,
+                None,
+            );
+        },
+    )
+}
+
+/// The big tile's element, resolved against the live data the plan was built
+/// from. `None` for [`Big::Empty`], or defensively if an index somehow fails to
+/// resolve (it never should: [`band_plan`] only ever indexes within the same
+/// `capsule`/`albums` the view resolved first).
+fn resolve_big(
+    ctx: &TileCtx,
+    big: &Big,
+    capsule: &[&TrackView],
+    albums: Option<&[Album]>,
+    card_w: f32,
+) -> Option<El> {
+    match *big {
+        Big::Capsule => capsule
+            .first()
+            .map(|t| track_tile(ctx, "home-band-capsule".to_string(), t, card_w)),
+        Big::FallbackAlbum(i) => albums
+            .and_then(|a| a.get(i))
+            .map(|a| album_tile(ctx, "home-band-fallback".to_string(), a, card_w)),
+        Big::Empty => None,
+    }
+}
+
+/// A small tile's element, resolved the same way as [`resolve_big`]. `slot` is
+/// this small's position in the band, for a stable, unique element key.
+fn resolve_small(
+    ctx: &TileCtx,
+    slot: usize,
+    small: &Small,
+    recent: &[&TrackView],
+    albums: Option<&[Album]>,
+    card_w: f32,
+) -> Option<El> {
+    match *small {
+        Small::Recent(k) => recent
+            .get(k)
+            .copied()
+            .map(|t| track_tile(ctx, format!("home-band-recent-{slot}"), t, card_w)),
+        Small::RandomAlbum(i) => albums
+            .and_then(|a| a.get(i))
+            .map(|a| album_tile(ctx, format!("home-band-random-{slot}"), a, card_w)),
+    }
+}
+
+/// The subtle "enable history" line under the big tile: pressing it opens
+/// Settings on the Music Data tab, where the history toggle lives. Mirrors the
+/// Library page's empty-state "go to sources" link (`navigate_to` then
+/// `set_settings_tab`, in that order).
+fn history_nudge(p: &Palette) -> El {
+    el().key("home-band-nudge")
+        .role("button")
+        .label(t!("home.historyNudge").to_string())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .child(
+            text(t!("home.historyNudge").to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
+        )
+        .on_press(|s: &mut State| {
+            crate::navigate_to(s, crate::Route::Settings, None, None, None, None);
+            crate::set_settings_tab(s, crate::SettingsTab::MusicData);
+        })
+}
+
+/// Mobile layout: the big tile full-width, the nudge under it, then the smalls
+/// wrapping below (narrowest pane first; there's no room for a side-by-side
+/// big+2x2).
+fn mobile_band(big_el: Option<El>, small_els: Vec<El>, nudge: bool, p: &Palette) -> El {
+    let mut band = col().key("home-band").gap(space::GUTTER);
+    if let Some(big_el) = big_el {
+        band = band.child(big_el);
+    }
+    if nudge {
+        band = band.child(history_nudge(p));
+    }
+    if !small_els.is_empty() {
+        let mut wrap = row()
+            .key("home-band-smalls")
+            .flex_wrap()
+            .gaps(space::MD, space::GUTTER);
+        for el in small_els {
+            wrap = wrap.child(el);
+        }
+        band = band.child(wrap);
+    }
+    band
+}
+
+/// Desktop layout: the big tile (with the nudge under it) beside a 2x2 of
+/// smalls.
+fn desktop_band(big_el: Option<El>, small_els: Vec<El>, nudge: bool, p: &Palette) -> El {
+    let mut smalls_col = col().key("home-band-smalls").gap(space::GUTTER);
+    let mut smalls = small_els.into_iter();
+    let mut row_idx = 0usize;
+    while let Some(first) = smalls.next() {
+        let mut pair = row()
+            .key(format!("home-band-smalls-row-{row_idx}"))
+            .gap(space::GUTTER)
+            .child(first);
+        if let Some(second) = smalls.next() {
+            pair = pair.child(second);
+        }
+        smalls_col = smalls_col.child(pair);
+        row_idx += 1;
+    }
+
+    let mut big_col = col().key("home-band-big").gap(space::SM);
+    if let Some(big_el) = big_el {
+        big_col = big_col.child(big_el);
+    }
+    if nudge {
+        big_col = big_col.child(history_nudge(p));
+    }
+
+    row()
+        .key("home-band")
+        .gap(space::GUTTER)
+        .child(big_col)
+        .child(smalls_col)
+}
+
+/// Howard Hinnant's civil-from-days algorithm (pure integer math): the
+/// (month, day) for a day count since the Unix epoch. `soul-audio-history` has
+/// the same algorithm for its own date-window query, but it is private to that
+/// crate, so this is a small local copy rather than a cross-crate reach.
+fn civil_month_day(days_since_epoch: i64) -> (u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (m, d)
+}
+
+/// Today's (month, day), a display-only clock read kept out of [`band_plan`]
+/// (pure) so the plan stays a function of counts, not wall-clock time. Reads
+/// the same UTC day the history engine timestamps plays with, so "today" here
+/// agrees with what it actually matched against.
+fn today_month_day() -> (u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    civil_month_day((secs / 86_400) as i64)
+}
+
+/// The featured bento band: resolves a [`BandPlan`] against the live library,
+/// history, and Home re-roll seed, and lays it out (big beside a 2x2 of smalls
+/// on desktop, big-then-wrap on mobile).
+pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
+    let history_on = s.history.enabled();
+    let (month, day) = today_month_day();
+    let capsule = s.time_capsule(month, day, CAPSULE_SPAN_DAYS, 1);
+    let recent = s.recently_played(RECENT_TILES);
+    let albums = s.grouped_albums_ready();
+    let album_len = albums.as_ref().map_or(0, |a| a.len());
+    let plan = band_plan(
+        history_on,
+        capsule.len(),
+        recent.len(),
+        album_len,
+        s.home_seed(),
+    );
+
+    let mobile = Viewport::from_width(pane_w).is_mobile();
+    let avail = pane_w - 2.0 * space::PANE;
+    let (_, small_w) = grid::columns(avail, grid::MIN_CARD, space::GUTTER);
+    let big_w = if mobile {
+        avail
+    } else {
+        2.0 * small_w + space::GUTTER
+    };
+
+    let ctx = TileCtx { s, p, scale };
+    let albums_ref = albums.as_deref();
+    let big_el = resolve_big(&ctx, &plan.big, &capsule, albums_ref, big_w);
+    let small_els: Vec<El> = plan
+        .smalls
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, small)| resolve_small(&ctx, slot, small, &recent, albums_ref, small_w))
+        .collect();
+
+    if mobile {
+        mobile_band(big_el, small_els, plan.nudge, p)
+    } else {
+        desktop_band(big_el, small_els, plan.nudge, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn with_history_big_is_capsule_and_smalls_include_recent() {
+        let plan = band_plan(true, 1, 5, 100, 42);
+        assert!(matches!(plan.big, Big::Capsule));
+        assert!(!plan.nudge);
+        assert!(plan.smalls.iter().any(|x| matches!(x, Small::Recent(_))));
+        assert!(
+            plan.smalls
+                .iter()
+                .any(|x| matches!(x, Small::RandomAlbum(_)))
+        );
+    }
+    #[test]
+    fn no_capsule_falls_back_to_an_album() {
+        let plan = band_plan(true, 0, 0, 100, 42);
+        assert!(matches!(plan.big, Big::FallbackAlbum(i) if i < 100));
+    }
+    #[test]
+    fn history_off_sets_nudge_and_all_random() {
+        let plan = band_plan(false, 0, 0, 100, 42);
+        assert!(plan.nudge);
+        assert!(matches!(plan.big, Big::FallbackAlbum(_)));
+        assert!(
+            plan.smalls
+                .iter()
+                .all(|x| matches!(x, Small::RandomAlbum(_)))
+        );
+    }
+    #[test]
+    fn tiny_library_never_panics() {
+        let _ = band_plan(true, 0, 0, 0, 1); // empty album library
+        let _ = band_plan(false, 0, 0, 1, 1);
+    }
 }

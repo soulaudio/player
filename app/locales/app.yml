@@ -124,6 +124,13 @@ home.seeAll:
   zh: '查看全部'
   cs: 'Zobrazit vše'
   ja: 'すべて表示'
+home.historyNudge:
+  en: 'Turn on listening history to see your Time Capsule'
+  de: 'Aktiviere den Hörverlauf, um deine Zeitkapsel zu sehen'
+  es: 'Activa el historial de reproducción para ver tu Cápsula del tiempo'
+  zh: '开启收听历史以查看时间胶囊'
+  cs: 'Zapněte historii poslechu a zobrazte svou Časovou kapsli'
+  ja: 'タイムカプセルを見るには再生履歴をオンにしてください'
 album.eyebrow:
   en: 'Album'
   de: 'Album'

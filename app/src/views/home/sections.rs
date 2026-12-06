@@ -7,7 +7,6 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::space;
 use crate::views::albums::album_card;
-use crate::views::grid;
 
 /// How many of the genre-discovery section's matching albums
 /// [`State::home_genre_pick`](crate::State::home_genre_pick) samples (Task 2): a
@@ -40,9 +39,17 @@ const CRATE_SLOT_BASE: usize = 1000;
 /// `CRATE_SLOT_BASE`'s doc for why a collision crashes Rune.
 const GENRE_DISC_SLOT_BASE: usize = 2000;
 
+/// Each shelf tile's BASE width. The genre + crate sections are Spotify-style
+/// horizontal filmstrips (`scroll_x`): the row scrolls when its cards overflow a
+/// narrow pane, and the cards share any extra room so a wide pane fills instead of
+/// trailing off, rather than reflowing to the responsive column count the featured
+/// band uses. A touch above [`grid::MIN_CARD`](crate::views::grid::MIN_CARD) so the
+/// covers read clearly even on the narrowest window.
+const SHELF_CARD_W: f32 = 168.0;
+
 /// The Home genre-discovery section: a random genre's header ("More from
-/// {genre}") over a single aligned row of up to [`GENRE_DISC_MAX`] of its
-/// albums, re-rolling to a fresh genre on its own ~3-minute timer (the
+/// {genre}") over a horizontal shelf (`scroll_x`) of up to [`GENRE_DISC_MAX`] of
+/// its albums, re-rolling to a fresh genre on its own ~3-minute timer (the
 /// `Event::Tick` arm of `State::apply`) or on the Home page's single global
 /// refresh control (`crate::refresh_home_all`). Replaces the former static
 /// Genres preview (Task 2): a genre tile with no play surface was a dead end,
@@ -50,7 +57,7 @@ const GENRE_DISC_SLOT_BASE: usize = 2000;
 /// rest of the bento. An empty library, or a chosen genre whose albums didn't
 /// survive into [`Album::genres`](crate::views::albums::Album::genres),
 /// renders nothing.
-pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
+pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El {
     let disc = s.home_genre_pick();
     if disc.albums.is_empty() {
         return col().key("home-genre-disc");
@@ -59,20 +66,22 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale
         return col().key("home-genre-disc");
     };
 
-    let avail = pane_w - 2.0 * space::PANE;
-    let (cols, card_w) = grid::columns(avail, grid::MIN_CARD, space::GUTTER);
-
-    let mut tiles = row()
-        .key("home-genre-disc-grid")
-        .flex_wrap()
-        .gaps(space::MD, space::GUTTER);
-    for (slot, &i) in disc.albums.iter().take(cols).enumerate() {
-        tiles = tiles.child(album_card(
+    // A horizontal filmstrip (`scroll_x`): the chosen genre's albums at a fixed
+    // tile width, scrolling when they overflow the pane rather than wrapping. The
+    // `scroll_edge_fade` softens the left/right edges so a half-tile at the margin
+    // reads as "more this way", the Spotify shelf cue.
+    let mut strip = row()
+        .key("home-genre-shelf")
+        .gap(space::GUTTER)
+        .scroll_x()
+        .scroll_edge_fade(space::XL);
+    for (slot, &i) in disc.albums.iter().take(GENRE_DISC_MAX).enumerate() {
+        strip = strip.child(album_card(
             s,
             p,
             GENRE_DISC_SLOT_BASE + slot,
             &albums[i],
-            card_w,
+            SHELF_CARD_W,
             scale,
         ));
     }
@@ -82,17 +91,17 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale
         .gap(space::MD)
         .child(super::section_header(
             &t!("home.moreFrom", genre => disc.genre.clone()),
-            None,
+            Some(crate::Route::Genres),
             p,
         ))
-        .child(tiles)
+        .child(strip)
 }
 
 /// The crate-digging band: a re-rollable, visually distinct strip of album
 /// tiles that skews away from recently played albums, rerolled by the Home
 /// page's single global refresh control (`crate::refresh_home_all`); an empty
 /// or not-yet-ready library renders nothing.
-pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
+pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
     let Some(albums) = s.grouped_albums_ready() else {
         return col().key("home-crate");
     };
@@ -108,20 +117,19 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
         return col().key("home-crate");
     }
 
-    let avail = pane_w - 2.0 * space::PANE;
-    let (_, card_w) = grid::columns(avail, grid::MIN_CARD, space::GUTTER);
-
+    // The rediscovery picks as a horizontal filmstrip, like the genre shelf above.
     let mut strip = row()
-        .key("home-crate-strip")
-        .flex_wrap()
-        .gaps(space::MD, space::GUTTER);
-    for (slot, &i) in picks.iter().enumerate() {
+        .key("home-crate-shelf")
+        .gap(space::GUTTER)
+        .scroll_x()
+        .scroll_edge_fade(space::XL);
+    for (slot, &i) in picks.iter().take(CRATE_TILES).enumerate() {
         strip = strip.child(album_card(
             s,
             p,
             CRATE_SLOT_BASE + slot,
             &albums[i],
-            card_w,
+            SHELF_CARD_W,
             scale,
         ));
     }
@@ -129,6 +137,10 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     col()
         .key("home-crate")
         .gap(space::MD)
-        .child(super::section_header(&t!("home.crateDigging"), None, p))
+        .child(super::section_header(
+            &t!("home.crateDigging"),
+            Some(crate::Route::Albums),
+            p,
+        ))
         .child(strip)
 }

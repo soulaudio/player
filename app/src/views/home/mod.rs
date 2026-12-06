@@ -50,6 +50,11 @@ const BIG_TILE: f32 = 2.0 * SMALL_TILE + space::GUTTER;
 const GENRE_SLOTS: usize = 5;
 /// Height of the Home skeleton's crate-digging placeholder band.
 const CRATE_HEIGHT: f32 = 160.0;
+/// Generous breathing room below the last bento section so the final row never
+/// sits flush against the window bottom, a comfortable page end in the spirit of
+/// Spotify's Home. Noticeably deeper than the section gap (a single XXL read as
+/// tight once the page scrolled).
+const HOME_BOTTOM_PAD: f32 = 3.0 * space::XXL;
 
 /// Home's cold-first-visit SKELETON (F-P1): the greeting over a muted summary bar and
 /// muted placeholders shaped like the real bento (a big tile beside a 2x2 of small
@@ -131,7 +136,7 @@ fn home_skeleton(p: &Palette) -> El {
         col()
             .key("home-content")
             .padding(space::PANE)
-            .pb(space::XXL)
+            .pb(HOME_BOTTOM_PAD)
             .gap(space::SECTION)
             .child(hero)
             .child(band)
@@ -258,7 +263,7 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let mut content = col()
         .key("home-content")
         .padding(space::PANE)
-        .pb(space::XXL)
+        .pb(HOME_BOTTOM_PAD)
         .gap(space::SECTION)
         .child(hero);
 
@@ -281,8 +286,8 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     } else {
         content = content
             .child(band::featured_band(s, p, pane_w, scale))
-            .child(sections::genre_discovery_section(s, p, pane_w, scale))
-            .child(sections::crate_digging(s, p, pane_w, scale));
+            .child(sections::genre_discovery_section(s, p, scale))
+            .child(sections::crate_digging(s, p, scale));
     }
 
     col().key("home").grow(1.0).min_h(0.0).child(

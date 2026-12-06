@@ -1814,10 +1814,27 @@ fn click_key(rt: &mut Runtime<State>, key: &str) {
 /// x alone keeps scrolled content from reading as a failure.
 fn horizontal_overflows(rt: &Runtime<State>, viewport_w: f32) -> Vec<String> {
     const TOL: f32 = 1.0;
+    let els = rt.elements();
+    // A horizontal scroll viewport (Home's genre + crate filmstrips, `El::scroll_x`)
+    // lays its content out at its natural width, WIDER than the window, then clips and
+    // scrolls it. That content is no more "running off the window" than a vertical
+    // list's rows below the fold are, so exclude each horizontal scroller and its
+    // subtree, exactly as this check already tolerates vertical scroll by judging the
+    // X axis alone. A scroller's descendants carry its key in their `/`-joined `path`.
+    let hscroll_keys: Vec<String> = els
+        .iter()
+        .filter(|e| e.scroll_axes[0])
+        .filter_map(|e| e.key.clone())
+        .collect();
     let mut bad = Vec::new();
-    for e in rt.elements() {
+    for e in &els {
         // A node mid-exit or faded out is allowed off-stage.
         if e.exiting || e.opacity <= 0.01 {
+            continue;
+        }
+        // Itself a horizontal scroller, or inside one: its horizontal extent is managed
+        // by the filmstrip (clip + scroll), not an overflow bug.
+        if e.scroll_axes[0] || hscroll_keys.iter().any(|k| e.path.contains(k.as_str())) {
             continue;
         }
         let [x, _y, w, _h] = e.rect;
@@ -12850,6 +12867,48 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
         }],
         "Play all plays the whole library from the top"
     );
+}
+
+/// Home's genre-discovery and crate-digging sections are Spotify-style horizontal
+/// filmstrips: each lays its album cards out in a single row that scrolls
+/// horizontally (`El::scroll_x`) when they overflow the pane, instead of wrapping
+/// to the responsive column count the featured band uses. Asserted on the
+/// viewport's scroll axes so a regression back to a wrapping grid is caught, and so
+/// the `horizontal_overflows` net's horizontal-scroll exemption stays earned.
+#[test]
+fn home_genre_and_crate_sections_are_horizontal_shelves() {
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    s.route = Route::Home;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1200.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let els = rt.elements();
+    let shelf = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key));
+
+    let crate_shelf = shelf("home-crate-shelf").expect("crate-digging renders a shelf");
+    assert!(
+        crate_shelf.scroll_axes[0] && !crate_shelf.scroll_axes[1],
+        "the crate-digging shelf must scroll horizontally only (axes {:?})",
+        crate_shelf.scroll_axes
+    );
+    // The genre shelf is present whenever the rolled genre has albums (it does for the
+    // seeded demo library); guard anyway so a future pick change can't flake this.
+    if let Some(genre_shelf) = shelf("home-genre-shelf") {
+        assert!(
+            genre_shelf.scroll_axes[0] && !genre_shelf.scroll_axes[1],
+            "the genre-discovery shelf must scroll horizontally only (axes {:?})",
+            genre_shelf.scroll_axes
+        );
+    }
 }
 
 /// Clicking the card body (its title/artist area, not the play button) opens

@@ -268,6 +268,18 @@ struct Config {
     /// first time the window hides to the tray so the hint never repeats. Default off.
     #[serde(default)]
     tray_hint_seen: bool,
+    /// Settings -> Music Data: record what you listen to on this device. Opt-in
+    /// (default off), so a config from before this setting keeps tracking off.
+    #[serde(default)]
+    history_enabled: bool,
+    /// Settings -> Music Data: also report plays of a remote source's tracks to
+    /// that server (per-user history). Requires `history_enabled`. Opt-in.
+    #[serde(default)]
+    history_share_with_servers: bool,
+    /// Settings -> Music Data: auto-prune token: `off` | `6m` | `1y` | `2y`.
+    /// Default `off` (keep everything). Mapped by the settings view.
+    #[serde(default = "default_history_retention")]
+    history_retention: String,
     /// DEPRECATED (superseded by `artist_credit_view`): the old binary album-artists-only
     /// grouping flag. Still read so a pre-enum config migrates: `true` -> `Main`, `false`
     /// -> `AllCredits`. New writes set `artist_credit_view` and keep this in sync.
@@ -284,6 +296,12 @@ struct Config {
 /// older config (plain `#[serde(default)]` gives `false`).
 fn default_true() -> bool {
     true
+}
+
+/// serde field default for `history_retention`: `"off"` (keep everything) when
+/// absent from an older config.
+fn default_history_retention() -> String {
+    "off".into()
 }
 
 /// Settings → Appearance: which artist credits the Artists list groups by (Roon-style).
@@ -468,6 +486,9 @@ impl Default for Config {
             keybinds: HashMap::new(),
             minimize_to_tray: false,
             tray_hint_seen: false,
+            history_enabled: false,
+            history_share_with_servers: false,
+            history_retention: "off".into(),
             album_artists_only: false,
             artist_credit_view: None,
         }
@@ -923,6 +944,54 @@ pub fn save_tray_hint_seen(seen: bool) {
     let mut cfg = load();
     cfg.tray_hint_seen = seen;
     save(&cfg);
+}
+
+/// Settings -> Music Data: record listening history on this device. Default `false`.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn load_history_enabled() -> bool {
+    load().history_enabled
+}
+
+/// Persist the history-enabled preference.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn save_history_enabled(on: bool) {
+    let mut c = load();
+    c.history_enabled = on;
+    save(&c);
+}
+
+/// Settings -> Music Data: report remote-source plays to their server. Default `false`.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn load_history_share_servers() -> bool {
+    load().history_share_with_servers
+}
+
+/// Persist the share-with-servers preference.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn save_history_share_servers(on: bool) {
+    let mut c = load();
+    c.history_share_with_servers = on;
+    save(&c);
+}
+
+/// Settings -> Music Data: retention token (`off` | `6m` | `1y` | `2y`). Default `off`.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn load_history_retention() -> String {
+    load().history_retention
+}
+
+/// Persist the retention token.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn save_history_retention(token: &str) {
+    let mut c = load();
+    c.history_retention = token.to_string();
+    save(&c);
 }
 
 /// Settings → Updates: (check automatically, install automatically on quit).
@@ -2360,6 +2429,9 @@ mod tests {
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
             minimize_to_tray: true,
             tray_hint_seen: true,
+            history_enabled: true,
+            history_share_with_servers: true,
+            history_retention: "1y".into(),
             album_artists_only: true,
             artist_credit_view: Some(ArtistCreditView::Performers),
         };
@@ -2392,6 +2464,11 @@ mod tests {
             back.minimize_to_tray && back.tray_hint_seen,
             "tray prefs round-trip"
         );
+        assert!(
+            back.history_enabled && back.history_share_with_servers,
+            "history prefs round-trip"
+        );
+        assert_eq!(back.history_retention, "1y");
         assert_eq!(
             back.artist_credit_view,
             Some(ArtistCreditView::Performers),
@@ -2458,6 +2535,20 @@ mod tests {
         assert!(!load_tray_hint_seen(), "unseen by default");
         save_tray_hint_seen(true);
         assert!(load_tray_hint_seen());
+    }
+
+    #[test]
+    fn history_prefs_round_trip_and_default_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_history_enabled());
+        assert!(!load_history_share_servers());
+        assert_eq!(load_history_retention(), "off");
+        save_history_enabled(true);
+        save_history_share_servers(true);
+        save_history_retention("1y");
+        assert!(load_history_enabled());
+        assert!(load_history_share_servers());
+        assert_eq!(load_history_retention(), "1y");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Form, Path, Query, State};
+use axum::extract::{ConnectInfo, Form, Multipart, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -130,6 +130,7 @@ pub fn router(state: AppState) -> Router {
         .route("/token", post(token))
         .route("/revoke", post(revoke))
         .route("/admin/api/command", post(admin_command))
+        .route("/admin/api/upload", post(upload))
         .with_state(state)
 }
 
@@ -1456,6 +1457,147 @@ async fn admin_command(
             "admin command task failed"
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/upload: auth required, `library:upload` capability-gated
+// ---------------------------------------------------------------------------
+
+/// `POST /admin/api/upload` (multipart/form-data): ingest an uploaded audio
+/// file into a managed root. Requires the `library:upload` capability. The
+/// file field's name is reduced to a bare filename before use; the bytes are
+/// streamed to a temp file under a size cap; then the `Upload` command places
+/// and indexes it. The temp file is removed on any failure.
+async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Multipart) -> Response {
+    if !Capability::grants(&auth.caps, Capability::LibraryUpload) {
+        return command_error_response(&CommandError::Forbidden(
+            "requires capability library:upload".into(),
+        ));
+    }
+
+    // Find the file field and an optional `root` text field.
+    let mut root: Option<std::path::PathBuf> = None;
+    let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => {
+                return command_error_response(&CommandError::BadRequest(
+                    "malformed multipart".into(),
+                ));
+            }
+        };
+        match field.name() {
+            Some("root") => {
+                let text = field.text().await.unwrap_or_default();
+                if !text.is_empty() {
+                    root = Some(std::path::PathBuf::from(text));
+                }
+            }
+            Some("file") => {
+                // Reduce the client filename to a single safe component: this
+                // is the real traversal guard, the name comes from the client.
+                let name = field
+                    .file_name()
+                    .map(|n| {
+                        std::path::Path::new(n)
+                            .file_name()
+                            .and_then(|c| c.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .filter(|n| !n.is_empty() && n != "." && n != "..");
+                let Some(name) = name else {
+                    return command_error_response(&CommandError::BadRequest(
+                        "missing or invalid file name".into(),
+                    ));
+                };
+                // Stream to a temp dir file named `name`, capped at MAX_UPLOAD_BYTES.
+                match spool_capped(field, &name).await {
+                    Ok(pair) => spooled = Some(pair),
+                    Err(resp) => return resp,
+                }
+            }
+            _ => {
+                let _ = field.bytes().await; // drain unknown fields
+            }
+        }
+    }
+
+    let Some((source, _tmp)) = spooled else {
+        return command_error_response(&CommandError::BadRequest("no file field".into()));
+    };
+
+    // Run the Upload command off the async worker (the move + rescan block).
+    let services = state.services.clone();
+    let roots = state.roots.clone();
+    let cmd = AdminCommand::Upload { source, root };
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = Ctx {
+            users: &services.users,
+            actor: Actor::Operator, // the cap is already checked above
+            rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
+        };
+        cmd.run(&ctx)
+    })
+    .await;
+    // `_tmp` (the TempDir) is dropped here, cleaning the spooled file up after
+    // the move (and on every earlier return above).
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(e)) => command_error_response(&e),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("upload task failed")))
+        }
+    }
+}
+
+/// Stream `field` to a fresh temp dir as `name`, aborting with `413` if it
+/// exceeds [`crate::command::MAX_UPLOAD_BYTES`]. Returns the spooled path and
+/// its owning `TempDir` (kept alive until the caller finishes moving the file
+/// out; dropping it removes the spooled file, so every error path here and in
+/// the caller cleans up).
+async fn spool_capped(
+    mut field: axum::extract::multipart::Field<'_>,
+    name: &str,
+) -> Result<(std::path::PathBuf, tempfile::TempDir), Response> {
+    use tokio::io::AsyncWriteExt;
+    let dir =
+        tempfile::tempdir().map_err(|e| command_error_response(&CommandError::Other(e.into())))?;
+    let path = dir.path().join(name);
+    let mut file = tokio::fs::File::create(&path)
+        .await
+        .map_err(|e| command_error_response(&CommandError::Other(e.into())))?;
+    let mut total: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                total += chunk.len() as u64;
+                if total > crate::command::MAX_UPLOAD_BYTES {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "file too large").into_response());
+                }
+                if file.write_all(&chunk).await.is_err() {
+                    return Err(command_error_response(&CommandError::Other(
+                        anyhow::anyhow!("write failed"),
+                    )));
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(command_error_response(&CommandError::BadRequest(
+                    "upload stream error".into(),
+                )));
+            }
+        }
+    }
+    if file.flush().await.is_err() {
+        return Err(command_error_response(&CommandError::Other(
+            anyhow::anyhow!("flush failed"),
+        )));
+    }
+    Ok((path, dir))
 }
 
 #[cfg(test)]

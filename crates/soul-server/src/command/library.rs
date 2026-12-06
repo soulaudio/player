@@ -135,8 +135,15 @@ pub(super) fn upload(
             .ok_or_else(|| CommandError::BadRequest("no library roots configured".into()))?,
     };
 
-    // Validate the source file.
-    if !source.is_file() {
+    // Validate the source file. A single `metadata()` call drives both the
+    // file-type and size checks (a missing source also lands here, as an
+    // `Err`, and is reported the same as a non-file: "not a file").
+    let Ok(meta) = std::fs::metadata(source) else {
+        return Err(CommandError::BadRequest(
+            "upload source is not a file".into(),
+        ));
+    };
+    if !meta.is_file() {
         return Err(CommandError::BadRequest(
             "upload source is not a file".into(),
         ));
@@ -144,10 +151,7 @@ pub(super) fn upload(
     if !is_audio_ext(source) {
         return Err(CommandError::BadRequest("unsupported file type".into()));
     }
-    let size = std::fs::metadata(source)
-        .map_err(|e| CommandError::Other(e.into()))?
-        .len();
-    if size > MAX_UPLOAD_BYTES {
+    if meta.len() > MAX_UPLOAD_BYTES {
         return Err(CommandError::BadRequest("file too large".into()));
     }
 
@@ -160,14 +164,27 @@ pub(super) fn upload(
         return Err(CommandError::BadRequest("invalid file name".into()));
     };
     let dest = target.join(&name);
+    // A fast, clear Conflict for the common case; `place_file`'s
+    // `create_new` below is the real race-safe guarantee (this check alone
+    // is a TOCTOU under concurrent uploads of the same name).
     if dest.exists() {
         return Err(CommandError::Conflict(format!(
             "a file named {name} already exists in the root"
         )));
     }
 
-    // Move the file in (rename within a fs, else copy), fsync it.
-    place_file(source, &dest).map_err(CommandError::Other)?;
+    // Move the file in (atomically-exclusive create + copy), fsync it.
+    if let Err(err) = place_file(source, &dest) {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+        {
+            return Err(CommandError::Conflict(format!(
+                "a file named {name} already exists in the root"
+            )));
+        }
+        return Err(CommandError::Other(err));
+    }
 
     // Rescan live if a handle is present (HTTP); the CLI applies it on restart.
     let index_version = match ctx.rescan {
@@ -180,19 +197,32 @@ pub(super) fn upload(
     })
 }
 
-/// Move `source` to `dest`: a rename when possible, else copy + fsync + remove
-/// the source. Fsyncs the destination file so the bytes are durable before the
-/// rescan indexes it.
+/// Place `source` at `dest`: create `dest` atomically-exclusive (`create_new`,
+/// which fails with `AlreadyExists` rather than silently overwriting, unlike
+/// a plain `rename`/`copy` on both Unix and Windows), copy the source bytes
+/// into it, fsync, then remove the source. `create_new` is what actually
+/// closes the race `upload`'s `dest.exists()` pre-check cannot: of two
+/// concurrent uploads of the same name, at most one `open` call here
+/// succeeds, the other observes `AlreadyExists` and the caller reports a
+/// clean `Conflict`, never a clobbered file. This drops the same-filesystem
+/// `rename` fast path the old implementation had, acceptable here since the
+/// bytes were just spooled to a temp file anyway.
 fn place_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    if std::fs::rename(source, dest).is_err() {
-        std::fs::copy(source, dest)?;
-        let _ = std::fs::remove_file(source);
+    let mut dest_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    let mut src_file = std::fs::File::open(source)?;
+    std::io::copy(&mut src_file, &mut dest_file)?;
+    dest_file.sync_all()?;
+    drop(src_file);
+    if let Err(err) = std::fs::remove_file(source) {
+        tracing::warn!(
+            error = %err,
+            source = %source.display(),
+            "failed to remove the spooled upload source after placing it",
+        );
     }
-    // Open for write (not `File::open`'s read-only handle): flushing requires
-    // a write-capable handle on Windows (`FlushFileBuffers` denies a
-    // read-only one), and is harmless on other platforms.
-    let f = std::fs::OpenOptions::new().write(true).open(dest)?;
-    f.sync_all()?;
     Ok(())
 }
 
@@ -492,6 +522,22 @@ mod tests {
             }
             other => panic!("expected Roots, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn upload_without_a_roots_store_is_a_bad_request() {
+        let users = NoUsers;
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: None,
+        };
+        let err = upload(&ctx, &source, None).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
     #[test]

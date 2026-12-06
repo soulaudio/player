@@ -10,6 +10,11 @@ mod users;
 use clap::Subcommand;
 use serde::Deserialize;
 
+/// The upload size cap, re-exported so the HTTP adapter (`proto::native`) can
+/// enforce the same limit while streaming a multipart body to a temp file,
+/// before the `Upload` command re-checks it against the spooled file's size.
+pub use library::MAX_UPLOAD_BYTES;
+
 use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::{UserStore, UserView};

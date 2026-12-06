@@ -24,6 +24,7 @@ use soul_server::domain::ports::{IndexPort, UserStore};
 use soul_server::domain::service::Services;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppServices, AppState};
+use soul_server::roots::RootsStore;
 use soul_server::store::FileUsers;
 use soul_server::swappable::SwappableIndex;
 
@@ -32,6 +33,13 @@ use soul_server::swappable::SwappableIndex;
 /// tests use).
 fn testdata_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
+}
+
+/// Build a [`RootsStore`] backed by a fresh `roots.json` under `dir`, seeded
+/// with `roots`. Tests construct one per `AppState` rather than sharing a
+/// store, mirroring how each test's `SwappableIndex` is also independent.
+fn test_roots_store(dir: &std::path::Path, roots: Vec<PathBuf>) -> Arc<RootsStore> {
+    Arc::new(RootsStore::open(&dir.join("roots.json"), &roots).expect("open test roots store"))
 }
 
 /// Build a router over a real `Services`: `SwappableIndex` scanning
@@ -56,11 +64,13 @@ fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
         Signer::load_or_create(&signer_dir, "http://test.invalid".to_string())
             .expect("load_or_create signer"),
     );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
     let state = AppState::new(
         services.clone(),
         signer.clone(),
         "http://test.invalid".to_string(),
         3600,
+        roots,
     );
     let router = native::router(state);
     (router, dir, services, signer)
@@ -887,8 +897,8 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
     let roots = vec![root.path().to_path_buf()];
     let state_dir = with_state.then(|| aux.path().join("state"));
     let index = match &state_dir {
-        Some(dir) => SwappableIndex::scan_with_state(roots, dir).expect("scan with state"),
-        None => SwappableIndex::scan(roots).expect("scan"),
+        Some(dir) => SwappableIndex::scan_with_state(roots.clone(), dir).expect("scan with state"),
+        None => SwappableIndex::scan(roots.clone()).expect("scan"),
     };
     let source_uid = index
         .source_uid_of(root.path())
@@ -914,11 +924,13 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
         )
         .expect("signer"),
     );
+    let roots_store = test_roots_store(aux.path(), roots);
     let state = AppState::new(
         services.clone(),
         signer,
         "http://test.invalid".to_string(),
         3600,
+        roots_store,
     );
     AlbumFixture {
         router: native::router(state),
@@ -1297,11 +1309,13 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
         )
         .unwrap(),
     );
+    let roots_store = test_roots_store(aux.path(), vec![root.path().to_path_buf()]);
     let router = native::router(AppState::new(
         services,
         signer,
         "http://test.invalid".to_string(),
         3600,
+        roots_store,
     ));
     let token = login(&router).await;
 

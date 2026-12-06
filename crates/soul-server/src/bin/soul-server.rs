@@ -11,6 +11,7 @@ use soul_server::config;
 use soul_server::domain::service::Services;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppState};
+use soul_server::roots::RootsPort;
 use soul_server::store::FileUsers;
 use soul_server::swappable::SwappableIndex;
 
@@ -51,10 +52,24 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = config::load(config_path)?;
+    // The managed roots store is authoritative: seeded from `cfg.roots` only
+    // when the store file is absent, so an unmodified deployment scans
+    // exactly the configured roots, but a store that already exists (prior
+    // roots-add/roots-remove edits) is never clobbered by the config.
+    let roots_path = cfg
+        .db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("roots.json");
+    let roots = Arc::new(soul_server::roots::RootsStore::open(
+        &roots_path,
+        &cfg.roots,
+    )?);
     // Persist the library identity durably under `state_dir` so each root's
     // `source_uid` + uids survive a restart (a remote client's playlist refs stay
     // valid), instead of minting a fresh namespace every launch.
-    let index = SwappableIndex::scan_with_state(cfg.roots.clone(), &cfg.state_dir())?;
+    let index = SwappableIndex::scan_with_state(roots.list(), &cfg.state_dir())?;
     let media = FsMedia;
     let users = FileUsers::open(&cfg.db)?;
     let services = Arc::new(Services {
@@ -72,7 +87,7 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     );
     let signer = Arc::new(Signer::load_or_create(&signer_dir, issuer.clone())?);
 
-    let state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS);
+    let state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS, roots);
     native::serve(&cfg.bind, state).await
 }
 
@@ -85,6 +100,7 @@ fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result
         users: &users,
         actor: soul_server::command::Actor::Operator,
         rescan: None,
+        roots: None,
     };
     // clap left the password fields empty (they are `#[arg(skip)]`, never on
     // argv); fill them here from a hidden prompt or piped stdin so a secret

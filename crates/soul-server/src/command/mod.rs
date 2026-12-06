@@ -18,8 +18,8 @@ use crate::domain::ports::{UserStore, UserView};
 /// HTTP adapter (which owns the live index); `None` for the CLI operator (a
 /// rescan needs the running server's in-memory index).
 pub trait Rescan: Send + Sync {
-    /// Rebuild from the configured roots and swap in, returning the new version.
-    fn rescan(&self) -> anyhow::Result<crate::domain::IndexVersion>;
+    /// Rebuild from `roots` and swap in, returning the new version.
+    fn rescan(&self, roots: &[std::path::PathBuf]) -> anyhow::Result<crate::domain::IndexVersion>;
 }
 
 /// The authority a command runs under. The CLI operator is local root (full
@@ -70,6 +70,8 @@ pub struct Ctx<'a> {
     pub actor: Actor,
     /// A handle to rebuild/hot-swap the catalog; `None` when offline (CLI).
     pub rescan: Option<&'a dyn Rescan>,
+    /// The managed roots store; `None` only in contexts that never touch roots.
+    pub roots: Option<&'a dyn crate::roots::RootsPort>,
 }
 
 /// Every admin action, as one value. Parsed from CLI argv (`clap`) or an HTTP
@@ -288,6 +290,7 @@ mod tests {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
+            roots: None,
         };
         let out = AdminCommand::UserAdd {
             name: "bob".into(),
@@ -312,6 +315,7 @@ mod tests {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
+            roots: None,
         };
         let err = AdminCommand::UserRemove { id: 99 }.run(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::NotFound));
@@ -324,6 +328,7 @@ mod tests {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
+            roots: None,
         };
         AdminCommand::UserAdd {
             name: "a".into(),
@@ -391,6 +396,7 @@ mod tests {
                 caps: vec![Capability::UsersManage],
             },
             rescan: None,
+            roots: None,
         };
         // Try to create a user holding `*` while only holding users:manage.
         let err = AdminCommand::UserAdd {
@@ -417,6 +423,7 @@ mod tests {
                 caps: vec![Capability::UsersManage],
             },
             rescan: None,
+            roots: None,
         };
         let err = AdminCommand::UserSetCaps {
             id: member,
@@ -435,6 +442,7 @@ mod tests {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
+            roots: None,
         };
         // Operator creates an all-capped user: allowed.
         AdminCommand::UserAdd {
@@ -460,6 +468,7 @@ mod tests {
                 caps: vec![Capability::UsersManage],
             },
             rescan: None,
+            roots: None,
         };
         // Cannot reset the admin's password, remove them, or re-cap them.
         assert!(matches!(
@@ -499,6 +508,7 @@ mod tests {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
+            roots: None,
         };
         assert!(matches!(
             AdminCommand::UserRemove { id: admin }
@@ -526,6 +536,7 @@ mod tests {
             users: &users,
             actor: Actor::Operator,
             rescan: None,
+            roots: None,
         };
         AdminCommand::UserRemove { id: a }
             .run(&ctx)

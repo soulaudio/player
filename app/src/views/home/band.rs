@@ -178,22 +178,6 @@ fn resolve_small(
     }
 }
 
-/// The big tile's eyebrow caption: "On this day" above today's Time Capsule
-/// hit. The fallback random album carries no eyebrow (it is not a dated
-/// memory, just a pick), and [`Big::Empty`] has no tile to caption at all.
-fn big_tile_eyebrow(big: &Big, p: &Palette) -> Option<El> {
-    let label = match big {
-        Big::Capsule => t!("home.onThisDay"),
-        Big::FallbackAlbum(_) | Big::Empty => return None,
-    };
-    Some(
-        text(label.to_string())
-            .key("home-band-big-eyebrow")
-            .font(type_::CAPTION)
-            .color(p.text_secondary),
-    )
-}
-
 /// The subtle "enable history" line under the big tile: pressing it opens
 /// Settings on the Music Data tab, where the history toggle lives. Mirrors the
 /// Library page's empty-state "go to sources" link (`navigate_to` then
@@ -321,17 +305,10 @@ pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
 
     let ctx = TileCtx { s, p, scale };
     let albums_ref = albums.as_deref();
-    let big_el =
-        resolve_big(&ctx, &plan.big, &capsule, albums_ref, big_w).map(
-            |tile| match big_tile_eyebrow(&plan.big, p) {
-                Some(eyebrow) => col()
-                    .key("home-band-big-tile")
-                    .gap(space::XS)
-                    .child(eyebrow)
-                    .child(tile),
-                None => tile,
-            },
-        );
+    // No eyebrow caption over the big tile: an extra text line above only the big
+    // tile makes it taller than the smalls beside it and throws the shared column
+    // grid off. The tile's own cover + title carry it, like every other tile.
+    let big_el = resolve_big(&ctx, &plan.big, &capsule, albums_ref, big_w);
     let small_els: Vec<El> = plan
         .smalls
         .iter()

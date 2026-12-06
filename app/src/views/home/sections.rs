@@ -68,29 +68,29 @@ const RECENTS_TILES: usize = 12;
 /// wrappers in one Home build share a key (a duplicate crashes Rune).
 const RECENTS_SLOT_BASE: usize = 3000;
 
-/// The Home "Recently played" shelf: a horizontal filmstrip of the most recent
-/// tracks, newest first, a Spotify-style jump-back-in row above the discovery
-/// sections. Driven by listening history, so it renders NOTHING when history is off
-/// or nothing has been played yet (the featured band already carries the "turn on
-/// history" nudge, so an empty shelf would just be noise). Its tiles are tracks
-/// (play on click), not albums, via the shared [`super::track_tile`].
+/// The Home "Recently played" shelf: a horizontal filmstrip of the ALBUMS you
+/// recently played from, newest-first and deduped, the Spotify jump-back-in row
+/// above the discovery sections. Shows the context (albums), not individual tracks,
+/// and counts quick samples too (an album is "recent" if you opened it), so a
+/// browse session fills it rather than only the handful of scrobble-qualified
+/// tracks. Driven by listening history: renders NOTHING when history is off or
+/// nothing has been played (the featured band already carries the enable-history
+/// nudge, so an empty shelf would just be noise).
 pub(super) fn recently_played_section(s: &State, p: &Palette, scale: f32) -> El {
-    let recent = s.recently_played(RECENTS_TILES);
-    if recent.is_empty() {
+    let albums = s.recently_played_albums(RECENTS_TILES);
+    if albums.is_empty() {
         return col().key("home-recents");
     }
 
     let mut strip = row()
         .key("home-recents-shelf")
         .gap(space::GUTTER)
-        .scroll_x()
-        .scroll_edge_fade(space::XL);
-    for (i, &t) in recent.iter().enumerate() {
-        strip = strip.child(shelf_tile(
-            RECENTS_SLOT_BASE + i,
-            super::track_tile(s, p, format!("home-recents-{i}"), t, SHELF_CARD_W, scale),
-        ));
+        .scroll_x();
+    for (i, a) in albums.iter().enumerate() {
+        let n = RECENTS_SLOT_BASE + i;
+        strip = strip.child(shelf_tile(n, album_card(s, p, n, a, SHELF_CARD_W, scale)));
     }
+    let strip = super::drag_scroll_x(strip, "home-recents-shelf");
 
     col()
         .key("home-recents")
@@ -125,15 +125,10 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
         return col().key("home-genre-disc");
     };
 
-    // A horizontal filmstrip (`scroll_x`): the chosen genre's albums at a fixed
-    // tile width, scrolling when they overflow the pane rather than wrapping. The
-    // `scroll_edge_fade` softens the left/right edges so a half-tile at the margin
-    // reads as "more this way", the Spotify shelf cue.
-    let mut strip = row()
-        .key("home-genre-shelf")
-        .gap(space::GUTTER)
-        .scroll_x()
-        .scroll_edge_fade(space::XL);
+    // A horizontal filmstrip (`scroll_x`): the chosen genre's albums at a fixed tile
+    // width, scrolling when they overflow the pane rather than wrapping. Pannable by
+    // mouse drag (`drag_scroll_x`), not only wheel/trackpad.
+    let mut strip = row().key("home-genre-shelf").gap(space::GUTTER).scroll_x();
     for (slot, &i) in disc.albums.iter().take(GENRE_DISC_MAX).enumerate() {
         let n = GENRE_DISC_SLOT_BASE + slot;
         strip = strip.child(shelf_tile(
@@ -141,6 +136,7 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
             album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
         ));
     }
+    let strip = super::drag_scroll_x(strip, "home-genre-shelf");
 
     col()
         .key("home-genre-disc")
@@ -178,11 +174,7 @@ pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
     }
 
     // The rediscovery picks as a horizontal filmstrip, like the genre shelf above.
-    let mut strip = row()
-        .key("home-crate-shelf")
-        .gap(space::GUTTER)
-        .scroll_x()
-        .scroll_edge_fade(space::XL);
+    let mut strip = row().key("home-crate-shelf").gap(space::GUTTER).scroll_x();
     for (slot, &i) in picks.iter().take(CRATE_TILES).enumerate() {
         let n = CRATE_SLOT_BASE + slot;
         strip = strip.child(shelf_tile(
@@ -190,6 +182,7 @@ pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
             album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
         ));
     }
+    let strip = super::drag_scroll_x(strip, "home-crate-shelf");
 
     col()
         .key("home-crate")

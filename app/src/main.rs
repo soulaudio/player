@@ -2841,6 +2841,43 @@ impl State {
             .collect()
     }
 
+    /// Recently-played ALBUMS (the context you played from), newest-first and
+    /// deduplicated, like Spotify's Recently Played. Unlike [`recently_played`] this
+    /// INCLUDES quick samples and skips: an album is "recent" if you played anything
+    /// from it, and the scrobble-qualified set (what `recently_played` returns) is
+    /// far narrower than what you actually opened. Scans only the newest slice of
+    /// the log, so a long history stays cheap per frame.
+    pub(crate) fn recently_played_albums(&self, limit: usize) -> Vec<views::albums::Album> {
+        let Some(albums) = self.grouped_albums_ready() else {
+            return Vec::new();
+        };
+        let by_key: std::collections::HashMap<u32, usize> =
+            albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        // A comfortable newest-first window: enough to find `limit` distinct albums
+        // for any real listener without walking a lifetime of events every frame.
+        const SCAN_CAP: usize = 128;
+        for ev in self.history.history().events().iter().rev().take(SCAN_CAP) {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(id) = self.host.resolve_persistent(ev.track) else {
+                continue;
+            };
+            let Some(tv) = self.track(id) else {
+                continue;
+            };
+            if !seen.insert(tv.album_key) {
+                continue; // an album already shown higher up the strip
+            }
+            if let Some(&idx) = by_key.get(&tv.album_key) {
+                out.push(albums[idx].clone());
+            }
+        }
+        out
+    }
+
     /// Home's "recently played" list: the currently-playing track first (it is the
     /// most recent thing, and a play only enters the history log when the track
     /// advances, so without this the now-playing track would not show until it

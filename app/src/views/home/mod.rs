@@ -27,8 +27,11 @@ pub(crate) use sections::CRATE_TILES;
 /// without reaching into the private `sections` submodule.
 pub(crate) use sections::GENRE_DISC_MAX;
 
-use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, Cx, Drag, El, Phase, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 use soul_player_host::{Command, TrackView};
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::State;
 use crate::theme::Palette;
@@ -263,7 +266,12 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     let mut content = col()
         .key("home-content")
-        .padding(space::PANE)
+        // No RIGHT padding: the horizontal shelves bleed to the window edge so a
+        // card scrolls cleanly off/into it (a filmstrip, not a boxed row), and the
+        // "See all" links sit at the edge. Left/top/bottom keep their inset; the
+        // bottom spacer below adds the scroll breathing room.
+        .pt(space::PANE)
+        .pl(space::PANE)
         .gap(space::SECTION)
         .child(hero);
 
@@ -389,4 +397,46 @@ pub(super) fn track_tile(
             });
         },
     )
+}
+
+thread_local! {
+    /// Last reported scroll geometry per shelf key: bridges `on_scroll_offset`
+    /// (which knows the live offset + max) to `on_drag_any` (which needs them to
+    /// turn pointer travel into a scroll position). Mirrors `views::scrollbar`.
+    static SHELF_GEOM: RefCell<HashMap<String, ScrollPos>> = RefCell::new(HashMap::new());
+}
+
+/// Make a horizontal [`El::scroll_x`] strip pannable by mouse DRAG (grab + pull),
+/// on top of the wheel / trackpad / shift-wheel rune already gives it. The shelves
+/// are too tall to reach their scrollbar comfortably, so a direct drag is the
+/// natural gesture. `on_scroll_offset` stashes the strip's live geometry;
+/// `on_drag_any` anchors to the offset at press ([`Drag::data`]) and scrolls to
+/// `anchor - travel` (content follows the pointer). `key` MUST be the strip's own
+/// key. A plain click on a card still plays it: a click carries no travel, so the
+/// drag branch leaves the offset untouched.
+pub(super) fn drag_scroll_x(e: El, key: &str) -> El {
+    let (kg, kd, ks) = (key.to_string(), key.to_string(), key.to_string());
+    e.on_scroll_offset(move |at| {
+        SHELF_GEOM.with(|m| {
+            m.borrow_mut().insert(kg.clone(), at);
+        });
+    })
+    .on_drag_any(move |d: &mut Drag, tx: &mut Tx| {
+        let Some(at) = SHELF_GEOM.with(|m| m.borrow().get(&kd).copied()) else {
+            return;
+        };
+        let max_x = at.max[0];
+        if max_x <= 0.5 {
+            return; // nothing to scroll
+        }
+        match d.phase {
+            // Anchor the drag to the scroll offset at the press; `dx` is measured
+            // from here.
+            Phase::Down => d.data = at.offset[0],
+            Phase::Move | Phase::Up => {
+                let x = (d.data - d.dx).clamp(0.0, max_x);
+                tx.scroll_to_x(ks.clone(), x);
+            }
+        }
+    })
 }

@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 #[cfg(test)]
 use std::collections::HashSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
@@ -124,11 +124,29 @@ pub(crate) fn path_key(path: &Path, want: DisplaySize) -> (PathBuf, u32) {
     (path.to_path_buf(), cache_bucket(want))
 }
 
+/// One resident texture plus its byte size and its slot in the recency order.
+struct LruEntry {
+    img: Image,
+    size: usize,
+    /// This entry's key in [`ByteLru::recency`]; rewritten on every `get` so the entry
+    /// moves to the back (most-recently-used) without an O(n) scan.
+    tick: u64,
+}
+
 /// A byte-budgeted LRU of decoded `rune::Image` textures (ported from the deleted
 /// `media/cache.rs`). Evicts the least-recently-used entry once total bytes exceed budget.
+///
+/// Recency is an O(log n) monotonic-tick order (`recency`, a `BTreeMap` keyed by a logical
+/// clock), NOT an O(n) `VecDeque::retain`. `get`/`insert`/`remove` run for every visible cover
+/// EVERY frame (and `remove` fires per completion in `land` during a scan), so the per-call cost
+/// must not scale with the resident set: a media audit flagged the old linear `touch` as an
+/// `O(visible x resident)`-per-frame cost at the 1M-item target.
 pub(crate) struct ByteLru<K: Eq + Hash + Clone> {
-    map: HashMap<K, (Image, usize)>,
-    order: VecDeque<K>,
+    map: HashMap<K, LruEntry>,
+    /// Recency order: logical tick -> key. The first entry (smallest tick) is the LRU victim.
+    recency: BTreeMap<u64, K>,
+    /// Monotonic logical clock; each touch/insert stamps the entry with the next value.
+    clock: u64,
     bytes: usize,
     budget: usize,
 }
@@ -137,19 +155,25 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     pub(crate) fn new(budget_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
-            order: VecDeque::new(),
+            recency: BTreeMap::new(),
+            clock: 0,
             bytes: 0,
             budget: budget_bytes.max(1),
         }
     }
     pub(crate) fn get(&mut self, k: &K) -> Option<Image> {
-        if let Some((img, _)) = self.map.get(k) {
-            let img = img.clone();
-            self.touch(k);
-            Some(img)
-        } else {
-            None
-        }
+        let tick = self.clock + 1;
+        // One map lookup: a miss early-returns without burning a tick.
+        let (img, old_tick) = {
+            let e = self.map.get_mut(k)?;
+            let old = e.tick;
+            e.tick = tick;
+            (e.img.clone(), old)
+        };
+        self.clock = tick;
+        self.recency.remove(&old_tick);
+        self.recency.insert(tick, k.clone());
+        Some(img)
     }
     /// Whether `k` is resident, WITHOUT touching LRU recency (a read-only peek for the hero's
     /// progressive-fade readiness check, which must not reorder eviction).
@@ -157,31 +181,43 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
         self.map.contains_key(k)
     }
     /// Clone `k`'s image WITHOUT touching LRU recency. The O(1) read for the per-frame placeholder
-    /// and generated-floor lookups, which must not pay the O(n) recency reorder on every visible
-    /// cover (these caches only need a size CAP, not true recency; they evict in insertion order).
+    /// and generated-floor lookups, which must not even pay the (now O(log n)) recency reorder on
+    /// every visible cover (these caches only need a size CAP, not true recency).
     pub(crate) fn peek(&self, k: &K) -> Option<Image> {
-        self.map.get(k).map(|(img, _)| img.clone())
+        self.map.get(k).map(|e| e.img.clone())
     }
     pub(crate) fn insert(&mut self, k: K, img: Image, size_bytes: usize) {
-        if let Some((_, old)) = self.map.remove(&k) {
-            self.bytes -= old;
-            self.order.retain(|x| x != &k);
+        if let Some(old) = self.map.remove(&k) {
+            self.bytes -= old.size;
+            self.recency.remove(&old.tick);
         }
+        self.clock += 1;
+        let tick = self.clock;
         self.bytes += size_bytes;
-        self.map.insert(k.clone(), (img, size_bytes));
-        self.order.push_back(k);
-        while self.bytes > self.budget && self.order.len() > 1 {
-            if let Some(evict) = self.order.pop_front()
-                && let Some((_, b)) = self.map.remove(&evict)
-            {
-                self.bytes -= b;
+        self.recency.insert(tick, k.clone());
+        self.map.insert(
+            k,
+            LruEntry {
+                img,
+                size: size_bytes,
+                tick,
+            },
+        );
+        // Evict the least-recently-used (smallest tick) until under budget, keeping one entry so a
+        // single oversize texture survives (and is evicted the moment anything else is inserted).
+        while self.bytes > self.budget && self.map.len() > 1 {
+            let Some((_, evict)) = self.recency.pop_first() else {
+                break;
+            };
+            if let Some(e) = self.map.remove(&evict) {
+                self.bytes -= e.size;
             }
         }
     }
     pub(crate) fn remove(&mut self, k: &K) {
-        if let Some((_, b)) = self.map.remove(k) {
-            self.bytes -= b;
-            self.order.retain(|x| x != k);
+        if let Some(e) = self.map.remove(k) {
+            self.bytes -= e.size;
+            self.recency.remove(&e.tick);
         }
     }
     /// Drop every entry and reset the byte count to zero. Used by `MediaCache::rebind_library`:
@@ -189,12 +225,8 @@ impl<K: Eq + Hash + Clone> ByteLru<K> {
     /// would otherwise be served for whatever request now owns the reassigned id.
     pub(crate) fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
+        self.recency.clear();
         self.bytes = 0;
-    }
-    fn touch(&mut self, k: &K) {
-        self.order.retain(|x| x != k);
-        self.order.push_back(k.clone());
     }
 }
 
@@ -572,12 +604,16 @@ impl MediaCache {
     /// to the requested resolution). The blur-up stand-in while the requested tier decodes; `None`
     /// when nothing smaller is cached yet (e.g. the smallest bucket, or a never-seen request).
     fn lower_tier(&self, req: &MediaRequest, bucket: u32) -> Option<Image> {
-        let mut tex = self.tex.borrow_mut();
+        // PEEK, not get: the lower tier is only a transient blur-up stand-in while the requested
+        // tier decodes (and is drawn invisibly UNDER an already-warm sharp tier). Touching it here
+        // would keep a smaller tier pinned as most-recently-used every frame a hero renders, even
+        // though its own real requests (the sidebar/queue thumb) are what should drive its recency.
+        let tex = self.tex.borrow();
         BUCKETS
             .iter()
             .rev()
             .filter(|&&b| b < bucket)
-            .find_map(|&b| tex.get(&(req.clone(), b)))
+            .find_map(|&b| tex.peek(&(req.clone(), b)))
     }
 
     /// Upload a core frame's raw RGBA into the texture caches and return the app frame.
@@ -1464,6 +1500,24 @@ mod tests {
     }
 
     #[test]
+    fn byte_lru_evicts_in_least_recently_used_order_across_many_touches() {
+        // Locks the O(log n) tick-reorder: with three 4-byte entries at budget 12, touching 1 then
+        // 2 makes 3 the least-recently-used, so the next insert evicts 3 (not the oldest-inserted).
+        let mut lru: ByteLru<u32> = ByteLru::new(12);
+        lru.insert(1, mk_img(), 4);
+        lru.insert(2, mk_img(), 4);
+        lru.insert(3, mk_img(), 4); // resident {1,2,3}, exactly at budget
+        let _ = lru.get(&1); // recency LRU..MRU now: 3, 1
+        let _ = lru.get(&2); // recency LRU..MRU now: 3, 1, 2
+        lru.insert(4, mk_img(), 4); // over budget -> evict the LRU, which is key 3
+        assert!(lru.contains(&1) && lru.contains(&2) && lru.contains(&4));
+        assert!(
+            !lru.contains(&3),
+            "key 3 was least-recently-used after touching 1 and 2, so it is the victim"
+        );
+    }
+
+    #[test]
     fn byte_lru_clear_empties_map_and_resets_bytes() {
         // `MediaCache::rebind_library` calls this after a rescan renumbers ids: every entry
         // must be gone AND the byte budget must reset to zero (not just the map emptied), or a
@@ -1475,7 +1529,7 @@ mod tests {
         assert!(lru.get(&1).is_none());
         assert!(lru.get(&2).is_none());
         assert!(lru.map.is_empty());
-        assert!(lru.order.is_empty());
+        assert!(lru.recency.is_empty());
         assert_eq!(lru.bytes, 0);
         // The reset is real, not cosmetic: a fresh insert right at budget must NOT evict.
         lru.insert(3, mk_img(), 100);

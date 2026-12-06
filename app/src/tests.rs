@@ -19737,3 +19737,42 @@ fn reapply_sort_rerolls_the_home_seed() {
     reapply_sort(&mut s);
     assert_ne!(s.home_seed(), before);
 }
+
+// --- Home: memoized pick layer ------------------------------------------
+
+/// `State::home_picks` recomputes the three bento sections' album picks only on
+/// a `(library_fingerprint, home_seed)` change (previously `band::featured_band`
+/// and `sections::crate_digging` each resampled their own picks EVERY render, an
+/// O(albums) cost per frame); a repeat read over an unchanged library/seed must
+/// be a cache hit, and the three sections' picks must never overlap.
+#[test]
+fn home_picks_are_disjoint_and_cached() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    reset_home_pick_builds();
+    let a = s.home_picks();
+    let b = s.home_picks(); // same (fingerprint, seed) -> cache hit, no recompute
+    assert_eq!(
+        home_pick_builds(),
+        1,
+        "home_picks must recompute only once per (fingerprint, seed)"
+    );
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+    // disjoint: no album index appears in more than one of fallback_big/small_randoms/crate_albums
+    let mut seen = std::collections::HashSet::new();
+    for i in a
+        .fallback_big
+        .iter()
+        .chain(&a.small_randoms)
+        .chain(&a.crate_albums)
+    {
+        assert!(
+            seen.insert(*i),
+            "album index {i} appears in two Home sections (dedup violated)"
+        );
+    }
+    // a refresh re-rolls -> one more recompute
+    refresh_home(&mut s);
+    let _c = s.home_picks();
+    assert_eq!(home_pick_builds(), 2);
+}

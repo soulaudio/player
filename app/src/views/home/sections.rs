@@ -1,11 +1,8 @@
 //! Home full-width sections: Genres and the crate-digging band.
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
-
 use rune::{Cursor, El, col, el, icon, row};
 
-use super::pick;
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{radius, space};
@@ -18,11 +15,12 @@ use crate::views::icons;
 /// away, on the real Genres page).
 const GENRES_SHOWN: usize = 10;
 
-/// How many album tiles the crate-digging band shows.
-const CRATE_TILES: usize = 8;
-
-/// How many recently played tracks the crate-digging pick steers away from.
-const RECENT_HISTORY: usize = 40;
+/// How many album tiles the crate-digging band shows. `pub(crate)` (not
+/// `pub(super)`): re-exported crate-wide from `views::home` so
+/// [`State::home_picks`](crate::State::home_picks) can size its rediscovery pick
+/// without reaching into this module directly; a re-export cannot widen an
+/// item's own visibility, so the item itself must already be `pub(crate)`.
+pub(crate) const CRATE_TILES: usize = 8;
 
 /// `album_card`'s element key is fixed as `"album-{slot}"`; offset the crate band's
 /// slots well past the featured band's own `0..=BIG_ALBUM_SLOT` range (see
@@ -30,19 +28,6 @@ const RECENT_HISTORY: usize = 40;
 /// same view build, never share a key. A duplicate key crashes Rune, the same
 /// reason `discography_body` namespaces its own keys.
 const CRATE_SLOT_BASE: usize = 1000;
-
-/// The crate-digging band's picks: up to `k` album indices into `0..album_len`,
-/// preferring ones NOT in `recent_albums` so the band skews toward overlooked
-/// parts of the library rather than repeating what was just played. A thin,
-/// testable wrapper over the shared rediscovery sampler.
-pub(super) fn crate_indices(
-    seed: u64,
-    album_len: usize,
-    recent_albums: &HashSet<usize>,
-    k: usize,
-) -> Vec<usize> {
-    pick::rediscover(seed, album_len, recent_albums, k)
-}
 
 /// The Home Genres preview: a responsive wrapped row of up to [`GENRES_SHOWN`]
 /// genre tiles under a "Genres" header with a "see all" link to the full Genres
@@ -87,17 +72,10 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
         return col().key("home-crate");
     }
 
-    // Map each recently played track to its grouped-album index (by `album_key`),
-    // so the pick can steer away from albums just played.
-    let key_to_idx: HashMap<u32, usize> =
-        albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
-    let recent_albums: HashSet<usize> = s
-        .recently_played(RECENT_HISTORY)
-        .iter()
-        .filter_map(|t| key_to_idx.get(&t.album_key).copied())
-        .collect();
-
-    let picks = crate_indices(s.home_seed(), albums.len(), &recent_albums, CRATE_TILES);
+    // The rediscovery-biased pick, memoized (with the featured band's picks) by
+    // (library fingerprint, Home seed): see `State::home_picks`.
+    let home_picks = s.home_picks();
+    let picks = &home_picks.crate_albums;
     if picks.is_empty() {
         return col().key("home-crate");
     }
@@ -143,25 +121,4 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
         .padding(space::MD)
         .child(header)
         .child(strip)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn crate_prefers_not_recently_played_albums() {
-        let recent: HashSet<usize> = [0, 1].into_iter().collect();
-        let pick = crate_indices(9, 20, &recent, 6);
-        assert_eq!(pick.len(), 6);
-        assert!(pick.iter().all(|&i| i < 20));
-    }
-
-    #[test]
-    fn crate_without_history_is_plain_sample() {
-        let empty = HashSet::new();
-        let a = crate_indices(9, 20, &empty, 6);
-        assert_eq!(a.len(), 6);
-    }
 }

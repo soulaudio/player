@@ -7,12 +7,22 @@
 #![forbid(unsafe_code)]
 
 mod band;
-mod pick;
+// `pub(crate)` (not the plain-private default): `State::home_picks` (main.rs) calls
+// `pick::rediscover` / `pick::sample_excluding` directly to build the memoized pick
+// layer, so the module itself must be reachable from outside `home`, not just its
+// `HOME_SEED_STEP` re-export below.
+pub(crate) mod pick;
 mod sections;
 
+/// Re-exported so [`State::home_picks`] can size its band-pool sample without
+/// reaching into the private `band` submodule.
+pub(crate) use band::SMALL_TILES;
 /// Re-exported so `State` can name the Home re-roll step without reaching into
 /// the `pick` submodule directly.
 pub(crate) use pick::HOME_SEED_STEP;
+/// Re-exported so [`State::home_picks`] can size its crate-digging pick without
+/// reaching into the private `sections` submodule.
+pub(crate) use sections::CRATE_TILES;
 
 use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
 use soul_player_host::Command;

@@ -7,7 +7,6 @@
 use rune::{Cursor, El, col, el, row, text};
 use soul_player_host::{Command, TrackView};
 
-use super::pick;
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{Viewport, space, type_};
@@ -19,8 +18,12 @@ use crate::views::media_card::{CardSpec, media_card};
 /// every past year (see [`State::time_capsule`]).
 const CAPSULE_SPAN_DAYS: u32 = 3;
 /// How many small tiles the band shows: up to [`RECENT_TILES`] Recently-Played,
-/// topped up with random albums.
-const SMALL_TILES: usize = 4;
+/// topped up with random albums. `pub(crate)` (not `pub(super)`): re-exported
+/// crate-wide from `views::home` so [`State::home_picks`](crate::State::home_picks)
+/// can size its band pick pool without reaching into this module directly; a
+/// re-export cannot widen an item's own visibility, so the item itself must
+/// already be `pub(crate)`.
+pub(crate) const SMALL_TILES: usize = 4;
 /// How many of the small tiles may be Recently-Played (the rest are random).
 const RECENT_TILES: usize = 2;
 
@@ -64,29 +67,32 @@ pub(super) struct BandPlan {
 }
 
 /// The featured band's pure PICK: which tiles to show and whether to nudge the
-/// user to enable history, as a function of counts the view already resolved
-/// (never the live library/history itself), so this is trivially testable and a
-/// re-render never re-picks for the same `seed`. See `pick` for the sampler.
+/// user to enable history, as a function of counts/picks the view already
+/// resolved (never the live library/history itself), so this is trivially
+/// testable. `fallback_big` and `small_randoms` are the already-sampled album
+/// indices from [`State::home_picks`](crate::State::home_picks) (memoized, so a
+/// re-render never re-picks); this function only DECIDES which tiles to show
+/// and in what order, it never samples.
 ///
 /// `nudge` is set whenever history is off: an off history means no Time Capsule
 /// and no Recently-Played, so the band would otherwise read as broken rather
 /// than empty by choice. The big tile prefers today's Time Capsule; absent one,
-/// a random album; absent that too (nothing to show at all), [`Big::Empty`].
+/// `fallback_big`; absent that too (nothing to show at all), [`Big::Empty`].
 /// The smalls take up to [`RECENT_TILES`] Recently-Played (only when history is
-/// on and there are any), then fill the rest with random albums.
+/// on and there are any), then fill the rest from `small_randoms`.
 pub(super) fn band_plan(
     history_on: bool,
     capsule_len: usize,
     recent_len: usize,
-    album_len: usize,
-    seed: u64,
+    fallback_big: Option<usize>,
+    small_randoms: &[usize],
 ) -> BandPlan {
     let nudge = !history_on;
 
     let big = if capsule_len > 0 {
         Big::Capsule
-    } else if album_len > 0 {
-        Big::FallbackAlbum(pick::sample_indices(seed, album_len, 1)[0])
+    } else if let Some(i) = fallback_big {
+        Big::FallbackAlbum(i)
     } else {
         Big::Empty
     };
@@ -97,11 +103,10 @@ pub(super) fn band_plan(
             smalls.push(Small::Recent(k));
         }
     }
-    // `sample_indices` already clamps to `album_len` (returning fewer, or none,
-    // rather than panicking) when the library has too few albums to fill the
-    // rest, so no extra guard is needed here.
+    // `small_randoms` may hold fewer than `needed` (a tiny library), in which case
+    // `take` just yields fewer tiles rather than panicking.
     let needed = SMALL_TILES - smalls.len();
-    for i in pick::sample_indices(seed ^ 0x51, album_len, needed) {
+    for &i in small_randoms.iter().take(needed) {
         smalls.push(Small::RandomAlbum(i));
     }
 
@@ -325,13 +330,13 @@ pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     let capsule = s.time_capsule(month, day, CAPSULE_SPAN_DAYS, 1);
     let recent = s.recently_played(RECENT_TILES);
     let albums = s.grouped_albums_ready();
-    let album_len = albums.as_ref().map_or(0, |a| a.len());
+    let home_picks = s.home_picks();
     let plan = band_plan(
         history_on,
         capsule.len(),
         recent.len(),
-        album_len,
-        s.home_seed(),
+        home_picks.fallback_big,
+        &home_picks.small_randoms,
     );
 
     let mobile = Viewport::from_width(pane_w).is_mobile();
@@ -375,7 +380,7 @@ mod tests {
     use super::*;
     #[test]
     fn with_history_big_is_capsule_and_smalls_include_recent() {
-        let plan = band_plan(true, 1, 5, 100, 42);
+        let plan = band_plan(true, 1, 5, Some(7), &[10, 20, 30, 40]);
         assert!(matches!(plan.big, Big::Capsule));
         assert!(!plan.nudge);
         assert!(plan.smalls.iter().any(|x| matches!(x, Small::Recent(_))));
@@ -387,12 +392,12 @@ mod tests {
     }
     #[test]
     fn no_capsule_falls_back_to_an_album() {
-        let plan = band_plan(true, 0, 0, 100, 42);
-        assert!(matches!(plan.big, Big::FallbackAlbum(i) if i < 100));
+        let plan = band_plan(true, 0, 0, Some(37), &[10, 20, 30, 40]);
+        assert!(matches!(plan.big, Big::FallbackAlbum(37)));
     }
     #[test]
     fn history_off_sets_nudge_and_all_random() {
-        let plan = band_plan(false, 0, 0, 100, 42);
+        let plan = band_plan(false, 0, 0, Some(37), &[10, 20, 30, 40]);
         assert!(plan.nudge);
         assert!(matches!(plan.big, Big::FallbackAlbum(_)));
         assert!(
@@ -400,16 +405,18 @@ mod tests {
                 .iter()
                 .all(|x| matches!(x, Small::RandomAlbum(_)))
         );
+        // history off, no recent fill, so all SMALL_TILES (4) slots are random.
+        assert_eq!(plan.smalls.len(), 4);
     }
     #[test]
     fn tiny_library_never_panics() {
-        let _ = band_plan(true, 0, 0, 0, 1); // empty album library
-        let _ = band_plan(false, 0, 0, 1, 1);
+        let _ = band_plan(true, 0, 0, None, &[]); // empty album library
+        let _ = band_plan(false, 0, 0, Some(0), &[]);
     }
     #[test]
     fn history_off_suppresses_recent_even_when_recent_exists() {
         // recent_len > 0 but history_on = false: NO Small::Recent may appear.
-        let plan = band_plan(false, 0, 5, 100, 42);
+        let plan = band_plan(false, 0, 5, Some(37), &[10, 20, 30, 40]);
         assert!(plan.nudge);
         assert!(
             plan.smalls

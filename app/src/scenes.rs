@@ -1117,6 +1117,9 @@ pub(crate) fn scene_now_playing_scans(s: &mut State) {
         }
     }
     s.sidebar_collapsed = false;
+    // Show the PAGE (not the mobile menu) when snapped at a phone-width `--size`, so the
+    // Now Playing page's mobile reflow is what the snapshot captures. Ignored on desktop.
+    s.mobile_show_content = true;
     s.route = Route::NowPlaying;
 }
 

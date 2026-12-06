@@ -40,6 +40,11 @@ pub(crate) mod generators;
 // they were removed here; media-perf gating now belongs to core. See `load`'s module doc.
 pub(crate) mod load;
 
+// Home bento-page scale benches: the pick-memo-holds / pick-alloc / render-window
+// PR-tier gates (`bench_pr_*`), the nightly 1M-track report (`bench_nightly_*`), and
+// the real-library baseline (`bench_real_*`, self-skips).
+pub(crate) mod home;
+
 // Navigation / library-browse scale benches (migrated out of `main.rs`): the
 // PR-tier gates (`bench_pr_*`) and the nightly 1M-track reports (`bench_nightly_*`).
 pub(crate) mod nav;

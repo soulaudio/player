@@ -61,12 +61,13 @@ fn prime_home_groupings(s: &State) {
     panic!("Home's album/artist groupings never became ready");
 }
 
-/// Counts the Home page's built tiles: the featured band's and crate-digging band's
-/// album tiles (`album_card`'s fixed `"album-{slot}"` key), the Genres preview's
-/// tiles (`genre_tile`'s `"genre-tile-{slot}"` key), and the featured band's own
-/// container/track-tile keys (`"home-band-*"`, e.g. the Time-Capsule big tile and its
-/// eyebrow). A fixed, small set regardless of library size is the whole point of the
-/// bento: it ALWAYS shows a handful of picks, never ~O(albums).
+/// Counts the Home page's built tiles: the featured band's, crate-digging band's,
+/// AND genre-discovery section's album tiles (all `album_card`'s fixed
+/// `"album-{slot}"` key, since Task 2 replaced the old static Genres preview's
+/// `genre_tile`s with a handful of real, playable albums), plus the featured
+/// band's own container/track-tile keys (`"home-band-*"`, e.g. the Time-Capsule
+/// big tile and its eyebrow). A fixed, small set regardless of library size is the
+/// whole point of the bento: it ALWAYS shows a handful of picks, never ~O(albums).
 fn count_home_tiles(rt: &Runtime<State>) -> usize {
     rt.elements()
         .into_iter()

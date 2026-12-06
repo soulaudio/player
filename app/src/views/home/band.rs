@@ -261,24 +261,11 @@ fn mobile_band(big_el: Option<El>, small_els: Vec<El>, nudge: bool, p: &Palette)
     band
 }
 
-/// Desktop layout: the big tile (with the nudge under it) beside a 2x2 of
-/// smalls.
+/// Desktop layout: a single flat, wrapping row so the big tile (spanning
+/// exactly two columns) and the smalls all fall on the same column lines as
+/// the genres/crate grids below. The nudge rides along under the big tile,
+/// inside that one slot, rather than as a row child of its own.
 fn desktop_band(big_el: Option<El>, small_els: Vec<El>, nudge: bool, p: &Palette) -> El {
-    let mut smalls_col = col().key("home-band-smalls").gap(space::GUTTER);
-    let mut smalls = small_els.into_iter();
-    let mut row_idx = 0usize;
-    while let Some(first) = smalls.next() {
-        let mut pair = row()
-            .key(format!("home-band-smalls-row-{row_idx}"))
-            .gap(space::GUTTER)
-            .child(first);
-        if let Some(second) = smalls.next() {
-            pair = pair.child(second);
-        }
-        smalls_col = smalls_col.child(pair);
-        row_idx += 1;
-    }
-
     let mut big_col = col().key("home-band-big").gap(space::SM);
     if let Some(big_el) = big_el {
         big_col = big_col.child(big_el);
@@ -287,11 +274,15 @@ fn desktop_band(big_el: Option<El>, small_els: Vec<El>, nudge: bool, p: &Palette
         big_col = big_col.child(history_nudge(p));
     }
 
-    row()
+    let mut band = row()
         .key("home-band")
-        .gap(space::GUTTER)
-        .child(big_col)
-        .child(smalls_col)
+        .flex_wrap()
+        .gaps(space::MD, space::GUTTER)
+        .child(big_col);
+    for el in small_els {
+        band = band.child(el);
+    }
+    band
 }
 
 /// Howard Hinnant's civil-from-days algorithm (pure integer math): the
@@ -368,11 +359,17 @@ pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
         .filter_map(|(slot, small)| resolve_small(&ctx, slot, small, &recent, albums_ref, small_w))
         .collect();
 
-    if mobile {
+    let band = if mobile {
         mobile_band(big_el, small_els, plan.nudge, p)
     } else {
         desktop_band(big_el, small_els, plan.nudge, p)
-    }
+    };
+
+    col()
+        .key("home-band-section")
+        .gap(space::MD)
+        .child(super::section_header(&t!("home.forYou"), None, p))
+        .child(band)
 }
 
 #[cfg(test)]

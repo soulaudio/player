@@ -1409,6 +1409,13 @@ struct State {
     /// the knob and the elapsed-time label follow it, and the real `Seek` fires
     /// only on release. `None` when not scrubbing. Ephemeral.
     scrub_secs: Option<f64>,
+    /// The Home page's re-roll seed: every pick the page draws (the album preview
+    /// grid's sampling, and the Random / crate-digging picks of later tasks) is a
+    /// pure function of `(home_seed, library)`, so a re-render never re-picks (no
+    /// separate pick cache is needed). Advanced by [`refresh_home`] (the refresh
+    /// control) and once per library change (see `reapply_sort`), so a rescan
+    /// re-rolls the picks.
+    home_seed: u64,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1695,6 +1702,7 @@ impl State {
             open_dropdown: None,
             dragging_slider: None,
             scrub_secs: None,
+            home_seed: crate::views::home::HOME_SEED_STEP,
         }
     }
 
@@ -1710,6 +1718,14 @@ impl State {
             .get(id)
             .copied()
             .unwrap_or(if self.nav_visible(id) { 1.0 } else { 0.0 })
+    }
+
+    /// The Home page's current re-roll seed, read by the pick functions in
+    /// [`views::home`]. Advanced by [`refresh_home`] (the refresh control) and
+    /// once per library change (see `reapply_sort`).
+    #[allow(dead_code)] // wired in Tasks 5/6
+    pub(crate) fn home_seed(&self) -> u64 {
+        self.home_seed
     }
 
     /// A cheap fingerprint of the current library that changes whenever the set,
@@ -2593,7 +2609,6 @@ impl State {
     /// resolved to current library tracks. A stored ref that no longer resolves
     /// (the track moved, was retagged off a source, or was removed) is skipped,
     /// not rendered.
-    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
     pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
         self.history
             .history()
@@ -2620,7 +2635,6 @@ impl State {
     /// The Time Capsule query: plays within `span` days of (`month`, `day`)
     /// across all years, newest-first, resolved to current library tracks.
     /// Unresolvable refs are skipped.
-    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
     pub(crate) fn time_capsule(
         &self,
         month: u32,
@@ -2811,6 +2825,15 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.now_playing_id = s.now_playing_id.and_then(&map);
     s.media_last_id = s.media_last_id.and_then(&map);
     s.notify_last_id = s.notify_last_id.and_then(&map);
+}
+
+/// Re-roll the Home page's album preview (and later, the Random / crate-digging)
+/// picks: the refresh control advances the seed, which the pure pick functions in
+/// [`views::home`] then fold against the current library to produce a fresh, still
+/// deterministic, selection.
+#[allow(dead_code)] // wired in Task 6
+pub(crate) fn refresh_home(s: &mut State) {
+    s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
 }
 
 /// Fold a `WatchUpdate` (from add/remove/set-folders) into UI state: refresh the

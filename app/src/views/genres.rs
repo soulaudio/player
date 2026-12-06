@@ -149,7 +149,7 @@ fn genre_slug(name: &str) -> String {
 /// card background (the original's genre card grid; genres carry no cover
 /// art, so the tile is a flat card rather than an album-art square). Clicking
 /// it opens the genre's detail page (its track list + Play All).
-fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
+pub(crate) fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
     // `name` drives navigation (open_genre keys on the canonical English name); the shown
     // text + a11y label are localized to the UI locale.
     let name = g.name.clone();

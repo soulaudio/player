@@ -1575,6 +1575,12 @@ pub(crate) fn reapply_sort(s: &mut State) {
         sort_by_loudness(&mut s.library, key);
     }
     s.media.rebind_library(&s.host);
+    // Every caller above has just refreshed `s.library` from the host (this is the
+    // one place that happens), so this is also the single choke point for a
+    // library change: re-roll the Home page's picks once per change, so a rescan
+    // (or a Sources edit / remote connect-disconnect-reconnect) shows a fresh
+    // selection instead of the same one forever.
+    s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
 }
 
 /// Set the output volume (0..1): clamp, update `State::volume` optimistically so

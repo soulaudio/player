@@ -341,7 +341,14 @@ pub(crate) fn discography_of(
 
 /// One album card: a square cover with a hover play-overlay, the title, and the
 /// artist. Clicking the body opens the album's detail page; the overlay plays.
-fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale: f32) -> El {
+pub(crate) fn album_card(
+    s: &State,
+    p: &Palette,
+    slot: usize,
+    a: &Album,
+    card_w: f32,
+    scale: f32,
+) -> El {
     // The right-click menu's play context + artwork target (cloned so the outer
     // handler stays `Fn`, like the track row's menu above).
     let menu_ids = a.ids.clone();

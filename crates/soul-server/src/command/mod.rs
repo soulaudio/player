@@ -21,6 +21,14 @@ pub use library::MAX_UPLOAD_BYTES;
 /// (defense in depth).
 pub(crate) use library::is_audio_ext;
 
+/// The unsafe-filename-character check (an NTFS alternate-data-stream colon
+/// or a control character), re-exported so the HTTP adapter (`proto::native`)
+/// can reject a client-supplied filename before ever spooling a temp file
+/// under it, reusing the same check the `Upload` command re-runs once the
+/// name is finalized for placement (defense in depth, and the only check the
+/// CLI path gets).
+pub(crate) use library::has_unsafe_filename_chars;
+
 use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::{UserStore, UserView};

@@ -30,6 +30,17 @@ pub(crate) fn is_audio_ext(path: &Path) -> bool {
         .is_some_and(|e| AUDIO_EXTS.contains(&e.as_str()))
 }
 
+/// Whether `name` contains a character that is a surprising on-disk entry
+/// rather than a genuine traversal: an NTFS alternate-data-stream colon
+/// (`:`, since a bare file name is never a Windows drive letter), or any
+/// ASCII control character. `pub(crate)` so the HTTP adapter
+/// (`proto::native`) can reject these in the client-supplied filename before
+/// ever using it to create a spooled temp file, in addition to this module's
+/// own re-check once the name is finalized for placement.
+pub(crate) fn has_unsafe_filename_chars(name: &str) -> bool {
+    name.contains(':') || name.chars().any(|c| c.is_control())
+}
+
 /// `rescan`: rebuild the library index from the managed roots store and
 /// hot-swap it in. Runtime-only: the CLI operator has no live index to
 /// rebuild, so a `Ctx` without a [`Rescan`](super::Rescan) handle is a clean
@@ -121,10 +132,17 @@ pub(super) fn upload(
     };
     let managed = roots.list();
 
-    // Resolve + validate the target root (must be a managed root).
+    // Resolve + validate the target root (must be a managed root). Compared
+    // via `normalized_root`, the same component-wise, case-folded-on-Windows
+    // equivalence the roots store and scanner use, not a raw path compare, so
+    // a non-canonical spelling of a real managed root is accepted here too.
     let target = match root {
         Some(r) => {
-            if !managed.iter().any(|m| m == r) {
+            let want = crate::index::normalized_root(r);
+            if !managed
+                .iter()
+                .any(|m| crate::index::normalized_root(m) == want)
+            {
                 return Err(CommandError::BadRequest(format!(
                     "not a managed root: {}",
                     r.display()
@@ -166,6 +184,14 @@ pub(super) fn upload(
     let Some(name) = name.filter(|n| !n.is_empty() && n != "." && n != "..") else {
         return Err(CommandError::BadRequest("invalid file name".into()));
     };
+    // Reject an NTFS alternate-data-stream colon or a control character: not
+    // an escape (the name is already a single component), but a surprising
+    // on-disk entry otherwise. The HTTP adapter checks this too, before ever
+    // spooling a temp file under such a name; this re-check also covers the
+    // CLI path, which never goes through the HTTP adapter.
+    if has_unsafe_filename_chars(&name) {
+        return Err(CommandError::BadRequest("invalid file name".into()));
+    }
     let dest = target.join(&name);
     // A fast, clear Conflict for the common case; `place_file`'s
     // `create_new` below is the real race-safe guarantee (this check alone
@@ -546,6 +572,13 @@ mod tests {
             }
             other => panic!("expected Roots, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn has_unsafe_filename_chars_flags_colons_and_control_chars() {
+        assert!(has_unsafe_filename_chars("evil:stream.flac"));
+        assert!(has_unsafe_filename_chars("bad\u{0}name.flac"));
+        assert!(!has_unsafe_filename_chars("normal-name.flac"));
     }
 
     #[test]

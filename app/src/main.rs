@@ -44,6 +44,7 @@ mod app_location;
 mod arch_tests;
 mod config;
 mod covers;
+mod history;
 #[cfg(test)]
 mod i18n_tests;
 mod logging;

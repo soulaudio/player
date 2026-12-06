@@ -2824,7 +2824,7 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     // `up.views` is the host's default (Artist-Album-Track) order; re-apply the
     // user's active sort so a rescan / Sources edit doesn't silently revert the
     // Tracks list while the sort pill stays highlighted.
-    reapply_sort(s);
+    reapply_sort(s, false);
     s.sources = up.sources;
     // Rebuild the Missing files model from the host's ghost list so the Sources
     // card and its review sub-view reflect this scan (a relink/purge removes rows;
@@ -3383,7 +3383,8 @@ pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackVie
         return;
     }
     s.library = views;
-    reapply_sort(s);
+    // A streaming partial: keep durable cover textures so on-screen covers don't flicker (#534).
+    reapply_sort(s, true);
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources
@@ -4163,7 +4164,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                     seed_synced_baseline(s, &sources);
                     s.library = library;
                     s.sources = sources;
-                    reapply_sort(s);
+                    reapply_sort(s, false);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4180,7 +4181,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
             seed_synced_baseline(s, &sources);
             s.sources = sources;
             s.library = s.host.views();
-            reapply_sort(s);
+            reapply_sort(s, false);
             adopt_legacy_album_covers(s);
         }
     }
@@ -4284,7 +4285,7 @@ fn apply_remote_connect(s: &mut State, url: &str, result: anyhow::Result<()>) {
         Ok(()) => {
             s.library = s.host.views();
             s.sources = s.host.sources();
-            reapply_sort(s);
+            reapply_sort(s, false);
             adopt_legacy_album_covers(s);
             if !s.remote_urls.iter().any(|u| u == url) {
                 s.remote_urls.push(url.to_string());
@@ -4337,7 +4338,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s);
+                    reapply_sort(s, false);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4350,7 +4351,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
             }
             s.sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s);
+            reapply_sort(s, false);
             adopt_legacy_album_covers(s);
         }
     }
@@ -4375,7 +4376,7 @@ pub(crate) fn toggle_remote_enabled(s: &mut State, url: String, enabled: bool) {
     config::set_remote_enabled(&url, enabled);
     s.sources = s.host.sources();
     s.library = s.host.views();
-    reapply_sort(s);
+    reapply_sort(s, false);
     adopt_legacy_album_covers(s);
 }
 
@@ -4420,7 +4421,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
                     }
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s);
+                    reapply_sort(s, false);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4433,7 +4434,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
             let ok = result.is_ok();
             let sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s);
+            reapply_sort(s, false);
             adopt_legacy_album_covers(s);
             s.remote_reconnecting.retain(|u| u != &url);
             if ok {

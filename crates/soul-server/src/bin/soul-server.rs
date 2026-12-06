@@ -81,7 +81,10 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
 fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result<()> {
     let cfg = config::load(config_path)?;
     let users = FileUsers::open(&cfg.db)?;
-    let ctx = Ctx { users: &users };
+    let ctx = Ctx {
+        users: &users,
+        actor: soul_server::command::Actor::Operator,
+    };
     // clap left the password fields empty (they are `#[arg(skip)]`, never on
     // argv); fill them here from a hidden prompt or piped stdin so a secret
     // never appears in `ps auxww` or shell history.

@@ -396,7 +396,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     .color(p.text_secondary),
             )
     } else {
-        let lib = s.library_rc();
+        let lib = s.library_arc();
         let pal = *p;
         let count = idxs.len();
         let (key_lib, key_idxs) = (lib.clone(), idxs.clone());

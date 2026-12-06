@@ -672,15 +672,11 @@ struct State {
     /// first album-detail request of a fresh visit re-lists the album's side set off the UI
     /// thread and rebuilds the cached model when its digest moved; set once that lands.
     scan_revalidated: std::cell::Cell<bool>,
-    /// A shared `Rc` snapshot of the library for the virtualized Tracks list, so its
-    /// per-row closures index the track data by `Rc` instead of CLONING every
-    /// visible track every frame, a million clones/frame otherwise. Rebuilt only
-    /// when the library changes (keyed by the same fingerprint as the groupings).
-    library_rc_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[TrackView]>)>>,
-    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders (the
-    /// `Rc` snapshot above is `!Send`). Rebuilt only when the library changes (same
-    /// fingerprint key), so a warm build borrows nothing from `State` and the snapshot
-    /// copy is paid once per change, off any per-frame path.
+    /// A single shared `Arc` snapshot of the library, serving BOTH the virtualized Tracks list
+    /// (whose per-row closures index it instead of cloning every visible track per frame) AND the
+    /// off-thread warm builders (`Arc` is `Send`, so one snapshot covers both; a prior design kept
+    /// a separate `Rc` copy for the UI, a second full library copy at 1M-track scale). Rebuilt
+    /// only when the library changes (keyed by the same fingerprint as the groupings).
     library_arc_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<[TrackView]>)>>,
     /// The off-UI-thread builder for the cold first-visit models (album/artist
     /// groupings, playlist resolution, album scan model). See [`warm::Warmer`]. Wired
@@ -1548,7 +1544,6 @@ impl State {
             scan_model_cache: std::cell::RefCell::new(None),
             scan_model_async_cache: std::cell::RefCell::new(None),
             scan_revalidated: std::cell::Cell::new(false),
-            library_rc_cache: std::cell::RefCell::new(None),
             library_arc_cache: std::cell::RefCell::new(None),
             warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
@@ -1785,7 +1780,7 @@ impl State {
 
     /// A cheap fingerprint of the current library that changes whenever the set,
     /// ORDER, or per-track LOUDNESS of tracks changes, used to invalidate the
-    /// grouping / `library_rc` caches. Samples ~16 tracks at even strides plus the
+    /// grouping / `library_arc` caches. Samples ~16 tracks at even strides plus the
     /// length rather than hashing every track, so it stays O(1)-ish even at a
     /// million tracks. A scan (content change) moves the length/ids (and the sampled
     /// album keys, which a rescan can re-group under the same ids); a sort
@@ -1923,9 +1918,10 @@ impl State {
         picks
     }
 
-    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders, memoized
-    /// like [`library_rc`](Self::library_rc) by the library fingerprint.
-    fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
+    /// The single shared `Arc` snapshot of the library, memoized by the library fingerprint.
+    /// Serves both the off-thread warm builders (`Arc` is `Send`) and the virtualized Tracks
+    /// list, so there is ONE snapshot copy, not a separate `Rc` one for the UI.
+    pub(crate) fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
         let fp = self.library_fingerprint();
         if let Some((cfp, rc)) = self.library_arc_cache.borrow().as_ref()
             && *cfp == fp
@@ -2330,22 +2326,6 @@ impl State {
             views::genres::group_genres(&self.library).into();
         *self.genres_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
-    }
-
-    /// A shared `Rc` snapshot of the library, memoized against the library
-    /// fingerprint. The virtualized Tracks list indexes this instead of cloning
-    /// every visible track every frame; the one copy here is rebuilt only when the
-    /// library changes.
-    pub(crate) fn library_rc(&self) -> std::rc::Rc<[TrackView]> {
-        let fp = self.library_fingerprint();
-        if let Some((cfp, rc)) = self.library_rc_cache.borrow().as_ref()
-            && *cfp == fp
-        {
-            return rc.clone();
-        }
-        let rc: std::rc::Rc<[TrackView]> = self.library.as_slice().into();
-        *self.library_rc_cache.borrow_mut() = Some((fp, rc.clone()));
-        rc
     }
 
     /// A memoized `track id -> library index` map, rebuilt only when the library
@@ -2960,8 +2940,9 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     // `up.views` is the host's default (Artist-Album-Track) order; re-apply the
     // user's active sort so a rescan / Sources edit doesn't silently revert the
     // Tracks list while the sort pill stays highlighted. This is the terminal,
-    // SETTLED update, so it re-rolls the Home seed.
-    reapply_sort(s, true);
+    // SETTLED update: it re-rolls the Home seed, and passes `streaming = false`
+    // for the authoritative cover-texture clear at scan end.
+    reapply_sort(s, false, true);
     s.sources = up.sources;
     // Rebuild the Missing files model from the host's ghost list so the Sources
     // card and its review sub-view reflect this scan (a relink/purge removes rows;
@@ -3520,10 +3501,11 @@ pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackVie
         return;
     }
     s.library = views;
+    // A streaming partial: keep durable cover textures so on-screen covers don't flicker (#534).
     // NOT settled: more partials (and then the terminal `apply_watch`) are still
     // coming, so this must not re-roll the Home seed. Re-rolling here would
     // reshuffle Home's picks on every partial while the scan is still running.
-    reapply_sort(s, false);
+    reapply_sort(s, true, false);
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources
@@ -4303,7 +4285,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                     seed_synced_baseline(s, &sources);
                     s.library = library;
                     s.sources = sources;
-                    reapply_sort(s, true);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4320,7 +4302,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
             seed_synced_baseline(s, &sources);
             s.sources = sources;
             s.library = s.host.views();
-            reapply_sort(s, true);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
         }
     }
@@ -4424,7 +4406,7 @@ fn apply_remote_connect(s: &mut State, url: &str, result: anyhow::Result<()>) {
         Ok(()) => {
             s.library = s.host.views();
             s.sources = s.host.sources();
-            reapply_sort(s, true);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
             if !s.remote_urls.iter().any(|u| u == url) {
                 s.remote_urls.push(url.to_string());
@@ -4477,7 +4459,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s, true);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4490,7 +4472,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
             }
             s.sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s, true);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
         }
     }
@@ -4515,7 +4497,7 @@ pub(crate) fn toggle_remote_enabled(s: &mut State, url: String, enabled: bool) {
     config::set_remote_enabled(&url, enabled);
     s.sources = s.host.sources();
     s.library = s.host.views();
-    reapply_sort(s, true);
+    reapply_sort(s, false, true);
     adopt_legacy_album_covers(s);
 }
 
@@ -4560,7 +4542,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
                     }
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s, true);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4573,7 +4555,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
             let ok = result.is_ok();
             let sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s, true);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
             s.remote_reconnecting.retain(|u| u != &url);
             if ok {

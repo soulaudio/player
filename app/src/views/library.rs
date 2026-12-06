@@ -153,8 +153,27 @@ pub(crate) fn format_badge(format: &str, p: &Palette) -> El {
 /// Case-insensitive substring match over the fields a user would search by.
 /// `q` is already lowercased by the caller.
 pub(crate) fn track_matches(t: &TrackView, q: &str) -> bool {
-    let hit = |s: Option<&str>| s.is_some_and(|v| v.to_lowercase().contains(q));
+    let hit = |s: Option<&str>| s.is_some_and(|v| contains_ci(v, q));
     hit(t.title.as_deref()) || hit(t.artist.as_deref()) || hit(t.album.as_deref())
+}
+
+/// Case-insensitive substring test WITHOUT allocating. `needle` is the (already-lowercased)
+/// query; the common all-ASCII haystack compares bytes with `eq_ignore_ascii_case`, so a library
+/// search no longer allocates a `to_lowercase()` String per field per track (~3M allocs/keystroke
+/// at 1M tracks). A haystack with any non-ASCII falls back to the allocating `to_lowercase()` to
+/// preserve exact Unicode-lowercasing semantics for that (rare) track.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        n.len() <= h.len()
+            && h.windows(n.len())
+                .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
 }
 
 /// The Tracks search bar: the SAME live [`search_box`] the other browse pages use
@@ -282,10 +301,10 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             );
     }
     let q = s.library_search.text.to_lowercase();
-    // A shared `Rc` snapshot of the library (memoized; see `State::library_rc`), so
+    // A shared `Arc` snapshot of the library (memoized; see `State::library_arc`), so
     // the virtual-row closures INDEX it rather than cloning every visible track every
     // frame.
-    let lib = s.library_rc();
+    let lib = s.library_arc();
     // The visible-INDEX list and its play-context ids, MEMOIZED by (library
     // fingerprint, query), see `State::visible_tracks`. Re-filtering the whole
     // library here otherwise ran every frame (O(n)/frame during a search, plus a
@@ -575,6 +594,20 @@ mod tests {
             ..tv(2, None)
         };
         assert!(!track_matches(&empty, "anything"));
+    }
+
+    #[test]
+    fn contains_ci_matches_case_insensitively_without_alloc_and_falls_back_for_unicode() {
+        // ASCII fast path: case-insensitive on BOTH sides, substring, with length bounds.
+        assert!(contains_ci("Blue in Green", "green"));
+        assert!(contains_ci("miles davis", "MILES"));
+        assert!(contains_ci("anything", ""), "empty needle matches");
+        assert!(!contains_ci("abc", "abcd"), "needle longer than haystack");
+        assert!(!contains_ci("abc", "x"));
+        // Non-ASCII haystack falls back to Unicode `to_lowercase` and still matches.
+        assert!(contains_ci("Björk", "björk"));
+        assert!(contains_ci("ПЕСНЯ", "песня"));
+        assert!(!contains_ci("café", "tea"));
     }
 
     /// End to end through the real Tracks table: a seeded library with a

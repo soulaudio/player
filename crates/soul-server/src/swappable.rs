@@ -21,8 +21,12 @@ pub struct SwappableIndex {
     roots: Vec<PathBuf>,
     /// The durable state dir (if any), kept so a rescan stays durable.
     state_dir: Option<PathBuf>,
-    /// Monotonic swap counter; the catalog version clients key caches on.
-    version: AtomicU64,
+    /// Allocator for the next version number stamped into a rescanned
+    /// snapshot. This is NOT what `IndexPort::version` reports; readers see
+    /// the version stamped on the currently loaded snapshot instead, so the
+    /// reported version and the served bytes always come from the same
+    /// `Arc<CoreIndex>`.
+    next_version: AtomicU64,
 }
 
 impl SwappableIndex {
@@ -43,7 +47,7 @@ impl SwappableIndex {
             current: ArcSwap::from_pointee(core),
             roots,
             state_dir,
-            version: AtomicU64::new(1),
+            next_version: AtomicU64::new(1),
         }
     }
 
@@ -87,7 +91,7 @@ impl SwappableIndex {
             Some(dir) => CoreIndex::scan_with_state(self.roots.clone(), dir)?,
             None => CoreIndex::scan(self.roots.clone())?,
         };
-        let next = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        let next = self.next_version.fetch_add(1, Ordering::SeqCst) + 1;
         fresh.stamp_version(next);
         self.current.store(Arc::new(fresh));
         Ok(IndexVersion(next))
@@ -102,7 +106,10 @@ impl Rescan for SwappableIndex {
 
 impl IndexPort for SwappableIndex {
     fn version(&self) -> IndexVersion {
-        IndexVersion(self.version.load(Ordering::SeqCst))
+        // Read the version stamped on the SAME loaded snapshot that
+        // `index_bytes` would serve, so a reader's ETag and body can never
+        // disagree (no separate post-store version write).
+        self.current.load().version()
     }
 
     fn index_bytes(&self) -> anyhow::Result<Vec<u8>> {
@@ -111,5 +118,43 @@ impl IndexPort for SwappableIndex {
 
     fn locate(&self, track_id: u32) -> Option<PathBuf> {
         self.current.load().locate(track_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Path to the committed `testdata/` fixtures (relative to this crate's
+    /// manifest dir, two levels up to the repo root).
+    fn testdata_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
+    }
+
+    /// `version()` must always report the version stamped on the snapshot it
+    /// is actually serving: strictly increasing across rescans, and equal to
+    /// the value `rescan` itself returned. This is the regression guard for
+    /// the ETag/body skew window: version and bytes now come from the same
+    /// loaded `Arc<CoreIndex>`, so they can never disagree.
+    #[test]
+    fn version_tracks_the_served_snapshot_across_rescans() {
+        let idx = SwappableIndex::scan(vec![testdata_dir()]).expect("initial scan");
+        let v0 = idx.version();
+
+        let v1 = idx.rescan().expect("first rescan");
+        assert!(v1.0 > v0.0, "rescan must bump the version");
+        assert_eq!(
+            idx.version(),
+            v1,
+            "version() must match what the first rescan returned"
+        );
+
+        let v2 = idx.rescan().expect("second rescan");
+        assert!(v2.0 > v1.0, "a second rescan must bump the version again");
+        assert_eq!(
+            idx.version(),
+            v2,
+            "version() must match what the second rescan returned"
+        );
     }
 }

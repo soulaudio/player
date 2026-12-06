@@ -4892,12 +4892,20 @@ pub(crate) fn set_replaygain_mode(s: &mut State, mode: ReplayGainMode) {
     s.host.set_replay_gain(mode, s.replaygain_preamp);
 }
 
-/// Set + persist the ReplayGain preamp in dB (used by the preamp slider). Same
-/// store-persist-tell-host path as [`set_replaygain_mode`].
-pub(crate) fn set_replaygain_preamp(s: &mut State, preamp_db: f32) {
+/// Apply the ReplayGain preamp to the live stream WITHOUT persisting it, for a
+/// slider scrub: the knob tracks the pointer and the gain updates audibly on every
+/// drag tick, but the config file is not rewritten each tick. The commit is done
+/// once on release by [`set_replaygain_preamp`].
+pub(crate) fn set_replaygain_preamp_live(s: &mut State, preamp_db: f32) {
     s.replaygain_preamp = preamp_db;
-    config::save_replaygain(s.replaygain_mode, preamp_db);
     s.host.set_replay_gain(s.replaygain_mode, preamp_db);
+}
+
+/// Set, apply, and persist the ReplayGain preamp in dB (the slider's release
+/// commit). Same store-tell-host-persist path as [`set_replaygain_mode`].
+pub(crate) fn set_replaygain_preamp(s: &mut State, preamp_db: f32) {
+    set_replaygain_preamp_live(s, preamp_db);
+    config::save_replaygain(s.replaygain_mode, preamp_db);
 }
 
 mod state_ops;

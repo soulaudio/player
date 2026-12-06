@@ -1084,10 +1084,15 @@ pub(crate) fn replaygain_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
             s.replaygain_mode == ReplayGainMode::Album,
             p,
         ));
-    // Map the 0..1 slider position back onto the dB range, rounded to 0.1 dB so
-    // the persisted value stays clean. Used for both scrub and release (preamp
-    // commits live), hence a reusable closure.
-    let apply_preamp = |st: &mut State, v: f32| {
+    // Map the 0..1 slider position back onto the dB range, rounded to 0.1 dB so the
+    // persisted value stays clean. Scrub applies the gain LIVE (audible as you drag)
+    // but does not persist; release commits once, so dragging does not rewrite
+    // config.toml on every tick.
+    let scrub_preamp = |st: &mut State, v: f32| {
+        let db = RG_PREAMP_MIN + v * (RG_PREAMP_MAX - RG_PREAMP_MIN);
+        set_replaygain_preamp_live(st, (db * 10.0).round() / 10.0);
+    };
+    let commit_preamp = |st: &mut State, v: f32| {
         let db = RG_PREAMP_MIN + v * (RG_PREAMP_MAX - RG_PREAMP_MIN);
         set_replaygain_preamp(st, (db * 10.0).round() / 10.0);
     };
@@ -1117,10 +1122,10 @@ pub(crate) fn replaygain_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
             s.dragging_slider.as_deref() == Some("rg-preamp"),
             cx,
             p,
-            // Preamp commits live: scrub and release both apply the dB, so the
-            // knob tracks the pointer and the gain updates as you drag.
-            apply_preamp,
-            apply_preamp,
+            // Scrub applies live (knob tracks the pointer, gain updates as you drag);
+            // release commits + persists once.
+            scrub_preamp,
+            commit_preamp,
         )));
     // Accent dot when ReplayGain is applying gain (a processing stage), else a
     // clean primary dot, the same Roon-style semantic as the signal-path flow.

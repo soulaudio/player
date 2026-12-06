@@ -98,6 +98,8 @@ pub struct Ctx<'a> {
     pub rescan: Option<&'a dyn Rescan>,
     /// The managed roots store; `None` only in contexts that never touch roots.
     pub roots: Option<&'a dyn crate::roots::RootsPort>,
+    /// A metrics handle; `None` offline (CLI).
+    pub metrics: Option<&'a crate::metrics::Metrics>,
 }
 
 /// Every admin action, as one value. Parsed from CLI argv (`clap`) or an HTTP
@@ -170,6 +172,9 @@ pub enum AdminCommand {
         #[serde(default)]
         root: Option<std::path::PathBuf>,
     },
+    /// Report server version, user/root counts, and (when served over HTTP)
+    /// live uptime and `/v0` metrics.
+    Status,
 }
 
 /// The payload of a successfully executed command: serialised to JSON by the
@@ -211,6 +216,17 @@ pub enum CommandOutput {
         /// The new index version if a live rescan ran, else `None` (CLI: applies on restart).
         index_version: Option<u64>,
     },
+    /// Server status: version, user/root counts, and live metrics when available.
+    Status {
+        /// The server crate version.
+        version: String,
+        /// Number of users.
+        user_count: usize,
+        /// Number of managed roots (if the roots store is available).
+        root_count: Option<usize>,
+        /// Live metrics (present only when served by a running server).
+        metrics: Option<crate::metrics::MetricsSnapshot>,
+    },
 }
 
 /// A command failure, mapped to an HTTP status by the adapter (Phase B) and to
@@ -251,7 +267,8 @@ impl AdminCommand {
             AdminCommand::Rescan
             | AdminCommand::RootsList
             | AdminCommand::RootsAdd { .. }
-            | AdminCommand::RootsRemove { .. } => Capability::LibraryManage,
+            | AdminCommand::RootsRemove { .. }
+            | AdminCommand::Status => Capability::LibraryManage,
             AdminCommand::Upload { .. } => Capability::LibraryUpload,
         }
     }
@@ -274,6 +291,7 @@ impl AdminCommand {
             AdminCommand::RootsAdd { path } => library::roots_add(ctx, path),
             AdminCommand::RootsRemove { path } => library::roots_remove(ctx, path),
             AdminCommand::Upload { source, root } => library::upload(ctx, &source, root.as_deref()),
+            AdminCommand::Status => library::status(ctx),
         }
     }
 }
@@ -364,6 +382,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let out = AdminCommand::UserAdd {
             name: "bob".into(),
@@ -389,6 +408,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = AdminCommand::UserRemove { id: 99 }.run(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::NotFound));
@@ -402,6 +422,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         AdminCommand::UserAdd {
             name: "a".into(),
@@ -445,6 +466,12 @@ mod tests {
                 path: std::path::PathBuf::from("/music/track.flac"),
                 index_version: Some(3),
             },
+            CommandOutput::Status {
+                version: "0.1.0".into(),
+                user_count: 1,
+                root_count: Some(1),
+                metrics: None,
+            },
         ];
         for o in &outputs {
             serde_json::to_string(o).expect("every CommandOutput variant must serialize to JSON");
@@ -477,6 +504,7 @@ mod tests {
             },
             rescan: None,
             roots: None,
+            metrics: None,
         };
         // Try to create a user holding `*` while only holding users:manage.
         let err = AdminCommand::UserAdd {
@@ -504,6 +532,7 @@ mod tests {
             },
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = AdminCommand::UserSetCaps {
             id: member,
@@ -523,6 +552,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         // Operator creates an all-capped user: allowed.
         AdminCommand::UserAdd {
@@ -549,6 +579,7 @@ mod tests {
             },
             rescan: None,
             roots: None,
+            metrics: None,
         };
         // Cannot reset the admin's password, remove them, or re-cap them.
         assert!(matches!(
@@ -589,6 +620,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         assert!(matches!(
             AdminCommand::UserRemove { id: admin }
@@ -617,6 +649,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         AdminCommand::UserRemove { id: a }
             .run(&ctx)

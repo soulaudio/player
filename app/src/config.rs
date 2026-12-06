@@ -495,9 +495,45 @@ impl Default for Config {
     }
 }
 
-/// Load the config: defaults if missing/garbled, migrating the pre-TOML
-/// plain-text files (`sources.txt`/`theme.txt`/`sidebar.txt`) on first run.
+thread_local! {
+    /// Parsed-[`Config`] cache for [`load`], keyed by the file's `(path, mtime, len)`. Module-
+    /// scoped (not inside `load`) so [`save`] can invalidate it. Thread-local so the per-thread
+    /// test config dirs stay isolated.
+    static CONFIG_CACHE: std::cell::RefCell<Option<(PathBuf, std::time::SystemTime, u64, Config)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Load the config, memoized by the file's `(path, mtime, len)`. The cold-start path calls
+/// `load()` ~15x for one unchanged file (every `load_*` getter parses the whole TOML), and each
+/// `save_*` is a load-modify-write; parsing once per file version turns that startup burst into a
+/// single parse + cheap `Config` clones. Any `save` writes atomically (temp + rename -> a new
+/// mtime), so the next `load` re-parses on its own. Thread-local, so the per-thread test config
+/// dirs ([`THREAD_CONFIG_DIR`]) each keep their own cache and never bleed across tests.
 fn load() -> Config {
+    // Only memoize when the file exists + stats cleanly; the missing-file first-run path
+    // (migrate_legacy) is rare and cheap, so it stays uncached.
+    if let Some(p) = config_path()
+        && let Ok(meta) = std::fs::metadata(&p)
+        && let Ok(mtime) = meta.modified()
+    {
+        let len = meta.len();
+        if let Some(hit) = CONFIG_CACHE.with_borrow(|c| {
+            c.as_ref()
+                .filter(|(cp, cm, cl, _)| *cp == p && *cm == mtime && *cl == len)
+                .map(|(_, _, _, cfg)| cfg.clone())
+        }) {
+            return hit;
+        }
+        let cfg = load_uncached();
+        CONFIG_CACHE.with_borrow_mut(|c| *c = Some((p, mtime, len, cfg.clone())));
+        return cfg;
+    }
+    load_uncached()
+}
+
+/// Parse the config from disk (no cache): defaults if missing/garbled, migrating the pre-TOML
+/// plain-text files (`sources.txt`/`theme.txt`/`sidebar.txt`) on first run.
+fn load_uncached() -> Config {
     let mut cfg = if let Some(p) = config_path()
         && let Ok(body) = std::fs::read_to_string(&p)
         && let Ok(cfg) = toml::from_str::<Config>(&body)
@@ -622,6 +658,9 @@ fn save(cfg: &Config) {
     if let Some(p) = config_path() {
         save_to(&p, cfg);
     }
+    // Invalidate the parse cache so the next `load` re-reads the just-written file. Robust even
+    // if a same-second, same-length rewrite would not change the `(mtime, len)` key.
+    CONFIG_CACHE.with_borrow_mut(|c| *c = None);
 }
 
 /// Write `cfg` as pretty TOML to `path` (best-effort), atomically: into a

@@ -95,7 +95,7 @@ fn run_user_command(config_path: &std::path::Path, command: UserCommand) -> anyh
                 Some(password) => password,
                 None => rpassword::prompt_password(format!("Password for {name}: "))?,
             };
-            let id = store.add_user(&name, &password)?;
+            let id = store.add_user(&name, &password, &[])?;
             println!("created user '{name}' (id {id})");
             Ok(())
         }

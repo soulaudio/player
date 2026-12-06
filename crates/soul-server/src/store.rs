@@ -25,8 +25,10 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use serde::{Deserialize, Serialize};
 
 use crate::auth::refresh::{self, RefreshRecord, RefreshStore};
+use crate::capability::Capability;
 use crate::domain::UserId;
 use crate::domain::ports::UserStore;
+use crate::domain::ports::UserView;
 
 /// One persisted user record.
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,6 +36,8 @@ struct UserRec {
     id: UserId,
     name: String,
     pass_hash: String,
+    #[serde(default)]
+    caps: Vec<Capability>,
     /// Reserved for a future Subsonic-compatibility shim; unused today.
     #[allow(
         dead_code,
@@ -72,7 +76,7 @@ impl FileUsers {
     /// pointing a fresh config at a path with no users yet doesn't leave an
     /// empty file sitting there until there's something to persist.
     pub fn open(path: &Path) -> Result<Self> {
-        let state = if path.exists() {
+        let mut state: Store = if path.exists() {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("reading user store {}", path.display()))?;
             serde_json::from_str(&text)
@@ -80,10 +84,42 @@ impl FileUsers {
         } else {
             Store::default()
         };
-        Ok(Self {
+
+        let changed = Self::migrate(&mut state);
+        let store = Self {
             path: path.to_path_buf(),
             state: Mutex::new(state),
-        })
+        };
+        if changed {
+            let guard = store.lock()?;
+            store.persist(&guard)?;
+        }
+        Ok(store)
+    }
+
+    /// Bring a loaded store up to the current capability model: records with
+    /// no capabilities default to `[Stream]`, and if no user holds `All` the
+    /// lowest-id user is promoted to `[All]` so an upgraded deployment is
+    /// never left without an administrator. Returns whether anything changed.
+    fn migrate(state: &mut Store) -> bool {
+        let mut changed = false;
+        for user in &mut state.users {
+            if user.caps.is_empty() {
+                user.caps = vec![Capability::Stream];
+                changed = true;
+            }
+        }
+        let has_admin = state
+            .users
+            .iter()
+            .any(|u| u.caps.contains(&Capability::All));
+        if !has_admin {
+            if let Some(lowest) = state.users.iter_mut().min_by_key(|u| u.id) {
+                lowest.caps = vec![Capability::All];
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn hash_password(pass: &str) -> Result<String> {
@@ -165,21 +201,77 @@ impl UserStore for FileUsers {
         }
     }
 
-    fn add_user(&self, user: &str, pass: &str) -> Result<UserId> {
+    fn add_user(&self, user: &str, pass: &str, caps: &[Capability]) -> Result<UserId> {
         let pass_hash = Self::hash_password(pass)?;
         let mut store = self.lock()?;
         if store.users.iter().any(|u| u.name == user) {
             anyhow::bail!("user '{user}' already exists");
         }
+        // The first user in an empty store is always the administrator.
+        let caps = if store.users.is_empty() {
+            vec![Capability::All]
+        } else {
+            caps.to_vec()
+        };
         let id = store.users.iter().map(|u| u.id).max().unwrap_or(0) + 1;
         store.users.push(UserRec {
             id,
             name: user.to_string(),
             pass_hash,
+            caps,
             subsonic_secret: None,
         });
         self.persist(&store)?;
         Ok(id)
+    }
+
+    fn list(&self) -> Vec<UserView> {
+        let Ok(store) = self.lock() else {
+            return Vec::new();
+        };
+        let mut views: Vec<UserView> = store
+            .users
+            .iter()
+            .map(|u| UserView {
+                id: u.id,
+                name: u.name.clone(),
+                caps: u.caps.clone(),
+            })
+            .collect();
+        views.sort_by_key(|u| u.id);
+        views
+    }
+
+    fn remove(&self, id: UserId) -> Result<bool> {
+        let mut store = self.lock()?;
+        let before = store.users.len();
+        store.users.retain(|u| u.id != id);
+        let removed = store.users.len() != before;
+        if removed {
+            self.persist(&store)?;
+        }
+        Ok(removed)
+    }
+
+    fn set_caps(&self, id: UserId, caps: &[Capability]) -> Result<bool> {
+        let mut store = self.lock()?;
+        let Some(user) = store.users.iter_mut().find(|u| u.id == id) else {
+            return Ok(false);
+        };
+        user.caps = caps.to_vec();
+        self.persist(&store)?;
+        Ok(true)
+    }
+
+    fn set_password(&self, id: UserId, new_pass: &str) -> Result<bool> {
+        let pass_hash = Self::hash_password(new_pass)?;
+        let mut store = self.lock()?;
+        let Some(user) = store.users.iter_mut().find(|u| u.id == id) else {
+            return Ok(false);
+        };
+        user.pass_hash = pass_hash;
+        self.persist(&store)?;
+        Ok(true)
     }
 }
 
@@ -246,6 +338,7 @@ impl RefreshStore for FileUsers {
 mod tests {
     use super::FileUsers;
     use crate::auth::refresh::RefreshStore;
+    use crate::capability::Capability;
     use crate::domain::ports::UserStore;
 
     #[test]
@@ -330,7 +423,7 @@ mod tests {
     fn add_user_then_verify_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let s = FileUsers::open(&dir.path().join("u.json")).unwrap();
-        let id = s.add_user("alice", "hunter2").unwrap();
+        let id = s.add_user("alice", "hunter2", &[]).unwrap();
         assert_eq!(s.verify("alice", "hunter2"), Some(id));
         assert_eq!(s.verify("alice", "wrong"), None);
         assert_eq!(s.verify("nobody", "x"), None);
@@ -340,7 +433,7 @@ mod tests {
     fn an_unknown_user_verify_runs_the_timing_equalizing_dummy_hash() {
         let dir = tempfile::tempdir().unwrap();
         let s = FileUsers::open(&dir.path().join("u.json")).unwrap();
-        s.add_user("alice", "hunter2").unwrap();
+        s.add_user("alice", "hunter2", &[]).unwrap();
         // Behaviour is unchanged: an unknown user is rejected.
         assert_eq!(s.verify("nobody", "whatever"), None);
         // The dummy hash the timing defense verifies against must be a valid,
@@ -356,7 +449,85 @@ mod tests {
     fn add_user_rejects_duplicate_name() {
         let dir = tempfile::tempdir().unwrap();
         let s = FileUsers::open(&dir.path().join("u.json")).unwrap();
-        s.add_user("alice", "hunter2").unwrap();
-        assert!(s.add_user("alice", "different-pass").is_err());
+        s.add_user("alice", "hunter2", &[]).unwrap();
+        assert!(s.add_user("alice", "different-pass", &[]).is_err());
+    }
+
+    #[test]
+    fn first_user_is_forced_to_full_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileUsers::open(&dir.path().join("u.json")).unwrap();
+        // Ask for only `stream`, but as the first user bob must become `*`.
+        let id = s.add_user("bob", "pw", &[Capability::Stream]).unwrap();
+        let caps = s.list().into_iter().find(|u| u.id == id).unwrap().caps;
+        assert_eq!(caps, vec![Capability::All]);
+    }
+
+    #[test]
+    fn second_user_keeps_requested_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileUsers::open(&dir.path().join("u.json")).unwrap();
+        s.add_user("admin", "pw", &[]).unwrap(); // first -> All
+        let id = s
+            .add_user(
+                "carol",
+                "pw",
+                &[Capability::Stream, Capability::LibraryUpload],
+            )
+            .unwrap();
+        let caps = s.list().into_iter().find(|u| u.id == id).unwrap().caps;
+        assert_eq!(caps, vec![Capability::Stream, Capability::LibraryUpload]);
+    }
+
+    #[test]
+    fn remove_set_caps_and_set_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileUsers::open(&dir.path().join("u.json")).unwrap();
+        s.add_user("admin", "pw", &[]).unwrap(); // first -> All
+        let id = s.add_user("dave", "pw", &[Capability::Stream]).unwrap();
+
+        assert!(
+            s.set_caps(id, &[Capability::Stream, Capability::LibraryManage])
+                .unwrap()
+        );
+        let caps = s.list().into_iter().find(|u| u.id == id).unwrap().caps;
+        assert_eq!(caps, vec![Capability::Stream, Capability::LibraryManage]);
+
+        assert!(s.set_password(id, "newpw").unwrap());
+        assert_eq!(s.verify("dave", "newpw"), Some(id));
+
+        assert!(s.remove(id).unwrap());
+        assert!(!s.remove(id).unwrap(), "removing again reports not-found");
+        assert!(
+            !s.set_caps(id, &[]).unwrap(),
+            "set_caps on a gone user is false"
+        );
+        assert!(!s.set_password(id, "x").unwrap());
+    }
+
+    #[test]
+    fn open_migrates_a_pre_caps_store_to_an_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        // A store file written before `caps` existed: two users, no caps field.
+        std::fs::write(
+            &path,
+            r#"{"users":[
+                {"id":1,"name":"old1","pass_hash":"x","subsonic_secret":null},
+                {"id":2,"name":"old2","pass_hash":"y","subsonic_secret":null}
+            ],"refresh":[]}"#,
+        )
+        .unwrap();
+
+        let s = FileUsers::open(&path).unwrap();
+        let users = s.list();
+        let u1 = users.iter().find(|u| u.id == 1).unwrap();
+        let u2 = users.iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(u1.caps, vec![Capability::All], "lowest id becomes admin");
+        assert_eq!(
+            u2.caps,
+            vec![Capability::Stream],
+            "others default to stream"
+        );
     }
 }

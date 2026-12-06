@@ -131,6 +131,7 @@ fn home_skeleton(p: &Palette) -> El {
         col()
             .key("home-content")
             .padding(space::PANE)
+            .pb(space::XXL)
             .gap(space::SECTION)
             .child(hero)
             .child(band)
@@ -186,14 +187,38 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     )
     .to_string();
 
-    let mut hero = col()
-        .key("home-hero")
-        .gap(space::MD)
+    // The Home page's single global refresh control (top-right of the greeting
+    // line): re-rolls every rotating pick at once (the random/crate-digging
+    // picks AND the genre-discovery pick), replacing the former per-section
+    // refresh buttons. Same icon/glyph + styling those used.
+    let refresh = el()
+        .key("home-refresh")
+        .role("button")
+        .label(t!("home.crateDiggingRefresh").to_string())
+        .help(t!("home.crateDiggingRefresh").to_string())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(28.0, 28.0)
+        .radius(radius::SM)
+        .fill(p.muted)
+        .center()
+        .child(icon(&icons::REFRESH, 14.0).color(p.text_secondary))
+        .on_press(crate::refresh_home_all);
+    let greeting = row()
+        .key("home-greeting-row")
+        .center_y()
         .child(
             text(t!("home.greeting").to_string())
                 .font(type_::DISPLAY)
-                .color(p.fg),
+                .color(p.fg)
+                .grow(1.0),
         )
+        .child(refresh);
+
+    let mut hero = col()
+        .key("home-hero")
+        .gap(space::MD)
+        .child(greeting)
         .child(text(summary).font(type_::CAPTION).color(p.text_secondary));
     if !empty {
         // Wrap in a row so the pill takes its content width (left-aligned) rather
@@ -233,6 +258,7 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let mut content = col()
         .key("home-content")
         .padding(space::PANE)
+        .pb(space::XXL)
         .gap(space::SECTION)
         .child(hero);
 

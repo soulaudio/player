@@ -627,9 +627,10 @@ fn note_home_pick_build() {
 /// The Home genre-discovery section's pick (Task 2): a randomly chosen genre and up
 /// to [`views::home::GENRE_DISC_MAX`] of its albums, as indices into
 /// [`State::grouped_albums`]. Computed ONCE per `(library_fingerprint,
-/// home_genre_seed)`, independent of [`HomePicks`]' own `home_seed` so the
-/// discovery section rotates on its own ~3-minute timer (see the `Event::Tick`
-/// arm of [`State::apply`]) rather than the manual refresh control.
+/// home_genre_seed)`, a seed distinct from [`HomePicks`]' own `home_seed` so the
+/// discovery section can also rotate on its own ~3-minute timer (see the
+/// `Event::Tick` arm of [`State::apply`]), not only alongside the global manual
+/// refresh control (`refresh_home_all`, which bumps both seeds at once).
 pub(crate) struct GenreDiscovery {
     pub(crate) genre: String,
     pub(crate) albums: Vec<usize>,
@@ -1497,8 +1498,9 @@ struct State {
     scrub_secs: Option<f64>,
     /// The Home page's re-roll seed: every pick the page draws (the album preview
     /// grid's sampling, and the Random / crate-digging picks) is a pure function of
-    /// `(home_seed, library)`. Advanced by [`refresh_home`] (the refresh control) and
-    /// once per library change (see `reapply_sort`), so a rescan re-rolls the picks.
+    /// `(home_seed, library)`. Advanced by [`refresh_home_all`] (the Home page's
+    /// single global refresh control) and once per library change (see
+    /// `reapply_sort`), so a rescan re-rolls the picks.
     home_seed: u64,
     /// The Home page's memoized pick layer: `(fingerprint, seed, picks)`, mirrors
     /// [`albums_cache`](Self::albums_cache)'s shape. See [`State::home_picks`] /
@@ -1506,9 +1508,10 @@ struct State {
     /// and gets back the SAME `Rc<HomePicks>` rather than resampling, so the pick
     /// layer's cost is paid once per change, not every frame.
     home_picks_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<HomePicks>)>>,
-    /// The Home genre-discovery section's own re-roll seed (Task 2): independent of
-    /// [`home_seed`](Self::home_seed) so its ~3-minute auto-rotate (see `Event::Tick`)
-    /// never disturbs the manually-refreshed crate-digging / featured-band picks.
+    /// The Home genre-discovery section's own re-roll seed (Task 2): a separate
+    /// field from [`home_seed`](Self::home_seed) so its ~3-minute auto-rotate (see
+    /// `Event::Tick`) never disturbs the crate-digging / featured-band picks; the
+    /// Home page's global manual refresh ([`refresh_home_all`]) advances both at once.
     home_genre_seed: u64,
     /// When the genre-discovery seed was last stamped (Task 2); `None` until the
     /// first `Tick`, which stamps the clock WITHOUT rotating (nothing to compare
@@ -1827,8 +1830,8 @@ impl State {
     }
 
     /// The Home page's current re-roll seed, read by [`State::home_picks`] and the
-    /// pick functions in [`views::home`]. Advanced by [`refresh_home`] (the refresh
-    /// control) and once per library change (see `reapply_sort`).
+    /// pick functions in [`views::home`]. Advanced by [`refresh_home_all`] (the
+    /// global refresh control) and once per library change (see `reapply_sort`).
     pub(crate) fn home_seed(&self) -> u64 {
         self.home_seed
     }
@@ -1979,8 +1982,14 @@ impl State {
     /// of [`grouped_genres`](Self::grouped_genres) and up to
     /// [`views::home::GENRE_DISC_MAX`] of the albums that carry it (filtering
     /// [`grouped_albums`](Self::grouped_albums) by [`views::albums::Album::genres`]).
-    /// An empty library (no genres) yields an empty [`GenreDiscovery`], and the view
-    /// renders nothing for it.
+    /// The candidate genres EXCLUDE the importer's "Unknown Genre" sentinel (compared
+    /// on the canonical, un-localized `Genre::name`, never the display label) and any
+    /// genre with no matching album (a real gap: `grouped_genres` groups by a track's
+    /// full multi-genre membership while `Album::genres` only aggregates each member
+    /// track's single primary genre, so a genre that exists only via that multi-genre
+    /// list surfaces NO album here). An empty candidate list (no genres, or only
+    /// Unknown Genre / genre-less albums) yields an empty [`GenreDiscovery`], and the
+    /// view renders nothing for it.
     pub(crate) fn home_genre_pick(&self) -> std::rc::Rc<GenreDiscovery> {
         let fp = self.library_fingerprint();
         let seed = self.home_genre_seed;
@@ -1993,15 +2002,21 @@ impl State {
         note_home_genre_build();
 
         let genres = self.grouped_genres();
-        let disc = if genres.is_empty() {
+        let albums = self.grouped_albums();
+        let candidates: Vec<&str> = genres
+            .iter()
+            .map(|g| g.name.as_str())
+            .filter(|name| !name.is_empty() && *name != "Unknown Genre")
+            .filter(|name| albums.iter().any(|a| a.genres.iter().any(|g| g == name)))
+            .collect();
+        let disc = if candidates.is_empty() {
             GenreDiscovery {
                 genre: String::new(),
                 albums: Vec::new(),
             }
         } else {
-            let gi = views::home::pick::sample_indices(seed, genres.len(), 1);
-            let genre = genres[gi[0]].name.clone();
-            let albums = self.grouped_albums();
+            let gi = views::home::pick::sample_indices(seed, candidates.len(), 1);
+            let genre = candidates[gi[0]].to_string();
             let matching: Vec<usize> = albums
                 .iter()
                 .enumerate()
@@ -2826,6 +2841,28 @@ impl State {
             .collect()
     }
 
+    /// Home's "recently played" list: the currently-playing track first (it is the
+    /// most recent thing, and a play only enters the history log when the track
+    /// advances, so without this the now-playing track would not show until it
+    /// ends), then the recorded history, newest-first, deduped, capped at `limit`.
+    pub(crate) fn home_recents(&self, limit: usize) -> Vec<&TrackView> {
+        let mut out: Vec<&TrackView> = Vec::with_capacity(limit);
+        if let Some(np) = self.now_playing_id.and_then(|id| self.track(id)) {
+            out.push(np);
+        }
+        for t in self.recently_played(limit) {
+            if out.len() >= limit {
+                break;
+            }
+            if out.iter().any(|x| x.id == t.id) {
+                continue;
+            }
+            out.push(t);
+        }
+        out.truncate(limit);
+        out
+    }
+
     /// Tracks ranked by lifetime play count, resolved to current library
     /// tracks. Unresolvable refs are skipped.
     #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
@@ -3049,11 +3086,26 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.notify_last_id = s.notify_last_id.and_then(&map);
 }
 
-/// Re-roll the Home page's album preview (and the Random / crate-digging) picks:
-/// the refresh control advances the seed, which [`State::home_picks`] then folds
-/// against the current library to produce a fresh, still deterministic, selection.
+/// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and
+/// the Random / crate-digging) picks, which [`State::home_picks`] then folds
+/// against the current library to produce a fresh, still deterministic,
+/// selection. The home_seed half of [`refresh_home_all`] (the Home page's
+/// single global refresh control), factored out so the pick-layer
+/// memoization tests can bump `home_seed` in isolation from the
+/// genre-discovery seed.
 pub(crate) fn refresh_home(s: &mut State) {
     s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
+}
+
+/// The Home page's single global refresh control: re-roll the random/crate
+/// picks AND the genre-discovery pick together, restarting the
+/// genre-discovery auto-rotate clock from the moment of this manual refresh.
+pub(crate) fn refresh_home_all(s: &mut State) {
+    refresh_home(s);
+    s.home_genre_seed = s
+        .home_genre_seed
+        .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    s.home_genre_last_refresh = Some(std::time::Instant::now());
 }
 
 /// Fold a `WatchUpdate` (from add/remove/set-folders) into UI state: refresh the

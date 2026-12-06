@@ -17,15 +17,14 @@ use crate::views::media_card::{CardSpec, media_card};
 /// How many days either side of today the Time Capsule's query spans, across
 /// every past year (see [`State::time_capsule`]).
 const CAPSULE_SPAN_DAYS: u32 = 3;
-/// How many small tiles the band shows: up to [`RECENT_TILES`] Recently-Played,
-/// topped up with random albums. `pub(crate)` (not `pub(super)`): re-exported
-/// crate-wide from `views::home` so [`State::home_picks`](crate::State::home_picks)
-/// can size its band pick pool without reaching into this module directly; a
-/// re-export cannot widen an item's own visibility, so the item itself must
-/// already be `pub(crate)`.
+/// How many small tiles the band shows: up to all of them Recently-Played
+/// (preferred), topped up with random albums when history doesn't cover every
+/// slot. `pub(crate)` (not `pub(super)`): re-exported crate-wide from
+/// `views::home` so [`State::home_picks`](crate::State::home_picks) can size its
+/// band pick pool without reaching into this module directly; a re-export
+/// cannot widen an item's own visibility, so the item itself must already be
+/// `pub(crate)`.
 pub(crate) const SMALL_TILES: usize = 4;
-/// How many of the small tiles may be Recently-Played (the rest are random).
-const RECENT_TILES: usize = 2;
 
 /// The big tile's `album_card` slot: `album_card`'s element key is fixed as
 /// `"album-{slot}"`, so a duplicate slot number within one view build would
@@ -48,7 +47,7 @@ pub(super) enum Big {
 }
 
 /// One small tile's content.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Small {
     /// The k-th Recently-Played track (0-indexed into that resolved list).
     Recent(usize),
@@ -78,8 +77,10 @@ pub(super) struct BandPlan {
 /// and no Recently-Played, so the band would otherwise read as broken rather
 /// than empty by choice. The big tile prefers today's Time Capsule; absent one,
 /// `fallback_big`; absent that too (nothing to show at all), [`Big::Empty`].
-/// The smalls take up to [`RECENT_TILES`] Recently-Played (only when history is
-/// on and there are any), then fill the rest from `small_randoms`.
+/// The smalls PREFER Recently-Played for every one of the [`SMALL_TILES`]
+/// slots (only when history is on): history is stable regardless of the Home
+/// re-roll seed, so these slots never reshuffle on their own. Random is only a
+/// FALLBACK, filling whatever slots history didn't cover, from `small_randoms`.
 pub(super) fn band_plan(
     history_on: bool,
     capsule_len: usize,
@@ -99,7 +100,7 @@ pub(super) fn band_plan(
 
     let mut smalls = Vec::with_capacity(SMALL_TILES);
     if history_on {
-        for k in 0..recent_len.min(RECENT_TILES) {
+        for k in 0..recent_len.min(SMALL_TILES) {
             smalls.push(Small::Recent(k));
         }
     }
@@ -319,7 +320,9 @@ pub(super) fn featured_band(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     let history_on = s.history.enabled();
     let (month, day) = today_month_day();
     let capsule = s.time_capsule(month, day, CAPSULE_SPAN_DAYS, 1);
-    let recent = s.recently_played(RECENT_TILES);
+    // Now-playing first so playing something shows in recents immediately (a play
+    // only enters the history log on advance). See `State::home_recents`.
+    let recent = s.home_recents(SMALL_TILES);
     let albums = s.grouped_albums_ready();
     let home_picks = s.home_picks();
     let plan = band_plan(
@@ -377,7 +380,9 @@ mod tests {
     use super::*;
     #[test]
     fn with_history_big_is_capsule_and_smalls_include_recent() {
-        let plan = band_plan(true, 1, 5, Some(7), &[10, 20, 30, 40]);
+        // recent_len (1) is short of SMALL_TILES (4), so the remaining slots
+        // still fall back to random.
+        let plan = band_plan(true, 1, 1, Some(7), &[10, 20, 30, 40]);
         assert!(matches!(plan.big, Big::Capsule));
         assert!(!plan.nudge);
         assert!(plan.smalls.iter().any(|x| matches!(x, Small::Recent(_))));
@@ -386,6 +391,56 @@ mod tests {
                 .iter()
                 .any(|x| matches!(x, Small::RandomAlbum(_)))
         );
+    }
+    /// The small tiles PREFER history over random for every slot: when
+    /// `recent_len` covers all of [`SMALL_TILES`], every small is
+    /// `Small::Recent` and none falls back to random.
+    #[test]
+    fn recent_fills_every_small_slot_when_history_covers_them_all() {
+        let plan = band_plan(true, 0, 10, Some(7), &[10, 20, 30, 40]);
+        assert_eq!(plan.smalls.len(), SMALL_TILES);
+        assert!(
+            plan.smalls
+                .iter()
+                .enumerate()
+                .all(|(k, x)| matches!(x, Small::Recent(rk) if *rk == k)),
+            "expected every small to be Small::Recent(k) in order, got {:?}",
+            plan.smalls
+        );
+        assert!(
+            !plan
+                .smalls
+                .iter()
+                .any(|x| matches!(x, Small::RandomAlbum(_)))
+        );
+    }
+    /// A Home seed bump (a different `small_randoms` pick) must never disturb
+    /// the history-backed small slots: only the random-fallback slots may
+    /// reshuffle.
+    #[test]
+    fn a_seed_bump_leaves_recent_smalls_unchanged_only_randoms_reshuffle() {
+        let recent_len = 1; // short of SMALL_TILES, so 3 slots fall back to random
+        let before = band_plan(true, 0, recent_len, Some(7), &[10, 20, 30]);
+        let after = band_plan(true, 0, recent_len, Some(7), &[99, 98, 97]);
+        assert_eq!(before.smalls.len(), after.smalls.len());
+        let recent_count = before
+            .smalls
+            .iter()
+            .filter(|x| matches!(x, Small::Recent(_)))
+            .count();
+        assert_eq!(recent_count, recent_len);
+        for (b, a) in before.smalls.iter().zip(after.smalls.iter()) {
+            match (b, a) {
+                (Small::Recent(bk), Small::Recent(ak)) => assert_eq!(
+                    bk, ak,
+                    "a seed bump must not change a history-backed small slot"
+                ),
+                (Small::RandomAlbum(_), Small::RandomAlbum(_)) => {} // the fallback slots may reshuffle
+                _ => panic!("slot kind changed across a seed bump: {b:?} vs {a:?}"),
+            }
+        }
+        // the random-fallback slots actually differ, proving the seed bump took effect
+        assert_ne!(before.smalls, after.smalls);
     }
     #[test]
     fn no_capsule_falls_back_to_an_album() {

@@ -291,6 +291,31 @@ fn clicking_an_album_card_artist_opens_that_artist() {
     assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
 }
 
+/// Home's recents put the currently-playing track first so playing something shows
+/// up immediately (a play only enters the history log when the track advances).
+#[test]
+fn home_recents_puts_now_playing_first() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        album_track(1, "A"),
+        album_track(2, "B"),
+        album_track(3, "C"),
+    ];
+    s.now_playing_id = Some(2);
+    let r = s.home_recents(4);
+    assert_eq!(
+        r.first().map(|t| t.id),
+        Some(2),
+        "the now-playing track must be first in Home recents"
+    );
+    // Offline tracks mint no durable uid, so history resolves empty; the now-playing
+    // track is the sole entry and appears exactly once (deduped).
+    assert_eq!(r.iter().filter(|t| t.id == 2).count(), 1);
+    // Nothing playing -> empty (no history recorded in this offline harness).
+    s.now_playing_id = None;
+    assert!(s.home_recents(4).is_empty());
+}
+
 /// Clicking the playing track's artist (on the Now Playing page / player bar / queue
 /// row, which share the artist-link helper) navigates to that artist's page.
 #[test]
@@ -19886,6 +19911,52 @@ fn home_genre_pick_is_empty_when_the_library_has_no_genres() {
     assert!(disc.genre.is_empty());
 }
 
+/// The genre-discovery pick never surfaces the importer's "Unknown Genre"
+/// sentinel bucket: a library with one real, album-bearing genre alongside an
+/// Unknown-Genre album must always land on the real genre, across many seeds,
+/// and every returned album must carry the chosen genre.
+#[test]
+fn home_genre_pick_never_picks_unknown_genre() {
+    let mut s = State::new(PlayerHandle::offline());
+    let track = |id: u32, genre: &str, album: &str| soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some("A".into()),
+        album: Some(album.into()),
+        genre: Some(genre.into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some(album)),
+        ..Default::default()
+    };
+    s.library = vec![
+        track(1, "Rock", "Rock Album"),
+        track(2, "Unknown Genre", "Unknown Album"),
+    ];
+    for bump in 0..8u64 {
+        s.home_genre_seed = crate::views::home::HOME_SEED_STEP.wrapping_mul(bump.wrapping_add(1));
+        let disc = s.home_genre_pick();
+        assert_ne!(
+            disc.genre, "Unknown Genre",
+            "home_genre_pick must never pick the Unknown Genre sentinel"
+        );
+        assert_eq!(disc.genre, "Rock", "the only eligible candidate is Rock");
+        let albums = s.grouped_albums();
+        for &i in &disc.albums {
+            assert!(
+                albums[i].genres.iter().any(|g| g == &disc.genre),
+                "album {i} ({:?}) does not carry the picked genre {:?}",
+                albums[i].genres,
+                disc.genre
+            );
+        }
+    }
+}
+
 // --- Home: genre-discovery auto-rotate timer (Task 2) --------------------
 
 /// The genre-discovery section's ~3-minute rotation: the very FIRST tick only
@@ -19960,5 +20031,32 @@ fn a_tick_before_the_interval_does_not_rotate_the_genre_seed() {
     assert_eq!(
         s.home_genre_seed, before,
         "not due yet, the tick must not rotate"
+    );
+}
+
+/// The Home page's single global refresh control advances BOTH `home_seed`
+/// and `home_genre_seed` (a fresh pick for every rotating section at once)
+/// and re-stamps `home_genre_last_refresh`, restarting the genre-discovery
+/// auto-rotate clock from the moment of this manual refresh.
+#[test]
+fn refresh_home_all_advances_both_seeds_and_stamps_the_clock() {
+    let mut s = State::new(PlayerHandle::offline());
+    let before_home_seed = s.home_seed;
+    let before_genre_seed = s.home_genre_seed;
+    assert!(s.home_genre_last_refresh.is_none());
+    refresh_home_all(&mut s);
+    assert_eq!(
+        s.home_seed,
+        before_home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "a global refresh must advance the random/crate-digging seed"
+    );
+    assert_eq!(
+        s.home_genre_seed,
+        before_genre_seed.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "a global refresh must advance the genre-discovery seed"
+    );
+    assert!(
+        s.home_genre_last_refresh.is_some(),
+        "a global refresh must stamp the genre auto-rotate clock"
     );
 }

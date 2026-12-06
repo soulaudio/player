@@ -78,12 +78,17 @@ pub struct AppState {
     /// HTTP admin API, not the CLI; use the CLI only while the server is down,
     /// or restart it afterward.
     pub roots: Arc<crate::roots::RootsStore>,
+    /// Process-lifetime uptime and `/v0` request/byte counters, read by the
+    /// `status` admin command. Created fresh here, like `code_store`/
+    /// `throttle`, so no caller of `new` changes.
+    pub metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl AppState {
     /// Build the router state from the shared services, signer, issuer URL,
     /// access-token lifetime, and the managed roots store (a fresh in-memory
-    /// [`CodeStore`] + [`LoginThrottle`] are created here).
+    /// [`CodeStore`] + [`LoginThrottle`] + [`crate::metrics::Metrics`] are
+    /// created here).
     pub fn new(
         services: Arc<AppServices>,
         signer: Arc<Signer>,
@@ -99,6 +104,7 @@ impl AppState {
             code_store: Arc::new(CodeStore::new()),
             throttle: Arc::new(LoginThrottle::new()),
             roots,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         }
     }
 }
@@ -212,6 +218,7 @@ impl axum::extract::FromRequestParts<AppState> for StreamAuthed {
         if !Capability::grants(&authed.caps, Capability::Stream) {
             return Err(StatusCode::FORBIDDEN);
         }
+        state.metrics.record_request();
         Ok(StreamAuthed(authed.user))
     }
 }
@@ -400,16 +407,33 @@ fn range_not_satisfiable(len: u64) -> Response {
 }
 
 async fn track(
-    State(services): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<u32>,
     _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
-    let (reader, len) = match services.open_track(id) {
+    let (reader, len) = match state.open_track(id) {
         Ok(ok) => ok,
         Err(error) => return error_status(&error).into_response(),
     };
-    ranged_body(reader, len, &headers, "application/octet-stream").await
+    let resp = ranged_body(reader, len, &headers, "application/octet-stream").await;
+    if let Some(body_len) = response_body_len(&resp) {
+        state.metrics.record_bytes(body_len);
+    }
+    resp
+}
+
+/// The body length actually committed to `resp`'s `Content-Length` header (set
+/// by [`ranged_body`] for a served track/side body), or `None` for a response
+/// with no body (an error status, a `304`, or a `416`). Read back off the
+/// response rather than threading the length out of `ranged_body` itself, so
+/// callers that must NOT count bytes (`thumb`, whose decoded size varies) are
+/// simply the ones that never call this.
+fn response_body_len(resp: &Response) -> Option<u64> {
+    resp.headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
 }
 
 /// Chunk size for a streamed track body. Bounds the server's per-request read
@@ -557,6 +581,9 @@ async fn side(
                 _ => return status_with_version(StatusCode::NOT_FOUND, version),
             };
             let mut resp = ranged_body(reader, len, &headers, content_type).await;
+            if let Some(body_len) = response_body_len(&resp) {
+                state.metrics.record_bytes(body_len);
+            }
             if let Ok(value) = HeaderValue::from_str(&etag) {
                 resp.headers_mut().insert(header::ETAG, value);
             }
@@ -1441,6 +1468,7 @@ async fn admin_command(
     }
     let services = state.services.clone();
     let roots = state.roots.clone();
+    let metrics = state.metrics.clone();
     let actor = Actor::User {
         id: auth.user,
         caps: auth.caps,
@@ -1451,6 +1479,7 @@ async fn admin_command(
             actor,
             rescan: Some(&services.index),
             roots: Some(roots.as_ref()),
+            metrics: Some(&metrics),
         };
         cmd.run(&ctx)
     })
@@ -1585,6 +1614,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
     // over-privileged implicit operator.
     let services = state.services.clone();
     let roots = state.roots.clone();
+    let metrics = state.metrics.clone();
     let cmd = AdminCommand::Upload { source, root };
     let actor = Actor::User {
         id: auth.user,
@@ -1596,6 +1626,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
             actor,
             rescan: Some(&services.index),
             roots: Some(roots.as_ref()),
+            metrics: Some(&metrics),
         };
         cmd.run(&ctx)
     })

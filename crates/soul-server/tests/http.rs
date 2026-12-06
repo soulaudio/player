@@ -1658,6 +1658,67 @@ async fn admin_rescan_forbidden_without_library_manage() {
 }
 
 #[tokio::test]
+async fn admin_status_reports_version_and_live_v0_metrics() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All -> has library:manage
+
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "status");
+    assert_eq!(body["version"], soul_server::version());
+    assert!(
+        body["metrics"].is_object(),
+        "expected a metrics object for a live server, got {body:?}"
+    );
+    assert_eq!(body["metrics"]["v0_requests"], 0);
+
+    // Drive a couple of authenticated `/v0` media reads, then confirm the
+    // instrumentation picked them up.
+    for _ in 0..2 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/index")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let v0_requests = body["metrics"]["v0_requests"]
+        .as_u64()
+        .expect("v0_requests is a number");
+    assert!(
+        v0_requests > 0,
+        "expected v0_requests > 0 after /v0 reads, got {v0_requests}"
+    );
+}
+
+#[tokio::test]
+async fn admin_status_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "streamonly",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "streamonly", "pw").await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn admin_roots_add_list_remove_roundtrip_and_cap_gate() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await; // All -> library:manage

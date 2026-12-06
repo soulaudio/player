@@ -226,6 +226,18 @@ pub(super) fn upload(
     })
 }
 
+/// `status`: the server crate version, user/root counts, and (when `ctx`
+/// carries a live [`crate::metrics::Metrics`] handle, i.e. over HTTP, not the
+/// CLI) the current uptime and `/v0` request/byte counters.
+pub(super) fn status(ctx: &Ctx) -> Result<CommandOutput, CommandError> {
+    Ok(CommandOutput::Status {
+        version: crate::version().to_string(),
+        user_count: ctx.users.list().len(),
+        root_count: ctx.roots.map(|r| r.list().len()),
+        metrics: ctx.metrics.map(|m| m.snapshot()),
+    })
+}
+
 /// Place `source` at `dest`: create `dest` atomically-exclusive (`create_new`,
 /// which fails with `AlreadyExists` rather than silently overwriting, unlike
 /// a plain `rename`/`copy` on both Unix and Windows), copy the source bytes
@@ -312,6 +324,29 @@ mod tests {
         }
     }
 
+    /// A `UserStore` that reports a fixed user list, for the `status` tests.
+    struct FakeUsers(Vec<UserView>);
+    impl UserStore for FakeUsers {
+        fn verify(&self, _u: &str, _p: &str) -> Option<UserId> {
+            unreachable!("status does not verify credentials")
+        }
+        fn add_user(&self, _u: &str, _p: &str, _c: &[Capability]) -> anyhow::Result<UserId> {
+            unreachable!("status does not add users")
+        }
+        fn list(&self) -> Vec<UserView> {
+            self.0.clone()
+        }
+        fn remove(&self, _id: UserId) -> anyhow::Result<bool> {
+            unreachable!("status does not remove users")
+        }
+        fn set_caps(&self, _id: UserId, _c: &[Capability]) -> anyhow::Result<bool> {
+            unreachable!("status does not set caps")
+        }
+        fn set_password(&self, _id: UserId, _p: &str) -> anyhow::Result<bool> {
+            unreachable!("status does not set passwords")
+        }
+    }
+
     /// A fake [`Rescan`] that always succeeds with a fixed version.
     struct FakeRescan(u64);
     impl Rescan for FakeRescan {
@@ -367,6 +402,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = rescan(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -381,6 +417,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = rescan(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -396,6 +433,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: Some(&handle),
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = rescan(&ctx).unwrap();
         match out {
@@ -412,6 +450,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = roots_list(&ctx).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -426,6 +465,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = roots_list(&ctx).unwrap();
         match out {
@@ -442,6 +482,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = roots_add(&ctx, PathBuf::from("/music")).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -458,6 +499,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = roots_add(&ctx, root).unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
@@ -474,6 +516,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = roots_add(&ctx, root.clone()).unwrap();
         match out {
@@ -496,6 +539,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: Some(&handle),
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = roots_add(&ctx, root.clone()).unwrap();
         match out {
@@ -515,6 +559,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = roots_add(&ctx, missing).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -533,6 +578,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = roots_remove(&ctx, PathBuf::from("/music")).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -547,6 +593,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = roots_remove(&ctx, PathBuf::from("/other")).unwrap_err();
         assert!(matches!(err, CommandError::NotFound));
@@ -564,6 +611,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = roots_remove(&ctx, PathBuf::from("/music")).unwrap();
         match out {
@@ -592,6 +640,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: None,
+            metrics: None,
         };
         let err = upload(&ctx, &source, None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -612,6 +661,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: Some(&handle),
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = upload(&ctx, &source, None).unwrap();
         match out {
@@ -641,6 +691,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = upload(&ctx, &source, None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -662,6 +713,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = upload(&ctx, &source, Some(other.as_path())).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -682,6 +734,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = upload(&ctx, &source, None).unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
@@ -700,6 +753,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let err = upload(&ctx, &source, None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
@@ -719,6 +773,7 @@ mod tests {
             actor: Actor::Operator,
             rescan: None,
             roots: Some(&fake_roots),
+            metrics: None,
         };
         let out = upload(&ctx, &source, None).unwrap();
         match out {
@@ -782,5 +837,77 @@ mod tests {
             b"already here, not ours",
             "a pre-existing dest we did not create must be left untouched"
         );
+    }
+
+    #[test]
+    fn status_without_metrics_reports_version_and_counts() {
+        let users = FakeUsers(vec![
+            UserView {
+                id: 1,
+                name: "a".into(),
+                caps: vec![Capability::All],
+            },
+            UserView {
+                id: 2,
+                name: "b".into(),
+                caps: vec![Capability::Stream],
+            },
+        ]);
+        let fake_roots = FakeRoots(vec![PathBuf::from("/music")]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        let out = status(&ctx).unwrap();
+        match out {
+            CommandOutput::Status {
+                version,
+                user_count,
+                root_count,
+                metrics,
+            } => {
+                assert_eq!(version, crate::version());
+                assert_eq!(user_count, 2);
+                assert_eq!(root_count, Some(1));
+                assert!(metrics.is_none(), "the CLI has no live metrics handle");
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_with_a_metrics_handle_reports_a_snapshot() {
+        let users = FakeUsers(vec![UserView {
+            id: 1,
+            name: "a".into(),
+            caps: vec![Capability::All],
+        }]);
+        let metrics = crate::metrics::Metrics::new();
+        metrics.record_request();
+        metrics.record_bytes(42);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: None,
+            metrics: Some(&metrics),
+        };
+        let out = status(&ctx).unwrap();
+        match out {
+            CommandOutput::Status {
+                root_count,
+                metrics: snapshot,
+                ..
+            } => {
+                assert_eq!(root_count, None, "no roots store in this context");
+                let snapshot = snapshot.expect("a metrics handle was provided");
+                assert_eq!(snapshot.v0_requests, 1);
+                assert_eq!(snapshot.bytes_served, 42);
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
     }
 }

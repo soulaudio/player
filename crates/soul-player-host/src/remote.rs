@@ -1679,7 +1679,7 @@ mod tests {
         /// (that's [`oauth_code_exchange_and_refresh`]'s job).
         fn token(&self) -> String {
             self.signer
-                .mint(self.user_id, 3600, now_unix())
+                .mint(self.user_id, "*", 3600, now_unix())
                 .expect("mint a test access token")
         }
 
@@ -1687,7 +1687,7 @@ mod tests {
         /// server answers it `401`, for the refresh-on-401 test.
         fn expired_token(&self) -> String {
             self.signer
-                .mint(self.user_id, 1, now_unix().saturating_sub(7200))
+                .mint(self.user_id, "*", 1, now_unix().saturating_sub(7200))
                 .expect("mint an expired test access token")
         }
     }

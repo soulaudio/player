@@ -66,6 +66,21 @@ impl Capability {
     pub fn grants(held: &[Capability], required: Capability) -> bool {
         held.iter().any(|&c| c == Capability::All || c == required)
     }
+
+    /// Serialize a capability set into a space-delimited OAuth scope string.
+    #[must_use]
+    pub fn scopes_to_string(caps: &[Capability]) -> String {
+        caps.iter().map(|c| c.scope()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Parse a space-delimited OAuth scope string into capabilities, ignoring
+    /// any whitespace-separated token that is not a recognised capability.
+    #[must_use]
+    pub fn parse_scopes(s: &str) -> Vec<Capability> {
+        s.split_whitespace()
+            .filter_map(Capability::from_scope)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -105,5 +120,22 @@ mod tests {
             Capability::UsersManage
         ));
         assert!(!Capability::grants(&[], Capability::Stream));
+    }
+
+    #[test]
+    fn scopes_round_trip_through_a_space_delimited_string() {
+        let caps = vec![Capability::Stream, Capability::UsersManage];
+        let s = Capability::scopes_to_string(&caps);
+        assert_eq!(s, "stream users:manage");
+        assert_eq!(Capability::parse_scopes(&s), caps);
+    }
+
+    #[test]
+    fn parse_scopes_ignores_unknown_tokens() {
+        assert_eq!(
+            Capability::parse_scopes("stream library nonsense *"),
+            vec![Capability::Stream, Capability::All]
+        );
+        assert_eq!(Capability::parse_scopes(""), Vec::<Capability>::new());
     }
 }

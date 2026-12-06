@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
 use crate::auth::throttle::LoginThrottle;
+use crate::capability::Capability;
+use crate::command::{AdminCommand, CommandError, Ctx, authorize};
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
@@ -114,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", post(token))
         .route("/revoke", post(revoke))
+        .route("/admin/api/command", post(admin_command))
         .with_state(state)
 }
 
@@ -146,10 +149,13 @@ fn error_status(error: &DomainError) -> StatusCode {
 // ---------------------------------------------------------------------------
 
 /// A request authenticated via `Authorization: Bearer <token>`, resolved to
-/// the [`UserId`] the token was issued for. Any handler taking this as an
-/// argument rejects a missing or invalid token with `401` before the handler
-/// body runs.
-struct Authed(#[allow(dead_code)] UserId);
+/// the user id and the capabilities carried in the token's scope. Any handler
+/// taking this rejects a missing or invalid token with `401` before running.
+struct Authed {
+    #[allow(dead_code)]
+    user: UserId,
+    caps: Vec<Capability>,
+}
 
 #[async_trait]
 impl axum::extract::FromRequestParts<AppState> for Authed {
@@ -164,8 +170,31 @@ impl axum::extract::FromRequestParts<AppState> for Authed {
             .signer
             .verify(token, now_unix())
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        let user_id: UserId = claims.sub.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
-        Ok(Authed(user_id))
+        let user: UserId = claims.sub.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Ok(Authed {
+            user,
+            caps: Capability::parse_scopes(&claims.scope),
+        })
+    }
+}
+
+/// `Authed` plus the `stream` capability. Rejects an authenticated token that
+/// lacks `stream` with `403`. Used by the `/v0` media endpoints.
+struct StreamAuthed(#[allow(dead_code)] UserId);
+
+#[async_trait]
+impl axum::extract::FromRequestParts<AppState> for StreamAuthed {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let authed = Authed::from_request_parts(parts, state).await?;
+        if !Capability::grants(&authed.caps, Capability::Stream) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(StreamAuthed(authed.user))
     }
 }
 
@@ -200,7 +229,11 @@ async fn ping(State(services): State<AppState>) -> impl IntoResponse {
 // GET /v0/index: auth required
 // ---------------------------------------------------------------------------
 
-async fn index(State(services): State<AppState>, _auth: Authed, headers: HeaderMap) -> Response {
+async fn index(
+    State(services): State<AppState>,
+    _auth: StreamAuthed,
+    headers: HeaderMap,
+) -> Response {
     let (bytes, version) = match services.index() {
         Ok(ok) => ok,
         Err(error) => return error_status(&error).into_response(),
@@ -351,7 +384,7 @@ fn range_not_satisfiable(len: u64) -> Response {
 async fn track(
     State(services): State<AppState>,
     Path(id): Path<u32>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
     let (reader, len) = match services.open_track(id) {
@@ -462,7 +495,7 @@ fn parse_source_uid(s: &str) -> Option<u64> {
 async fn side(
     State(state): State<AppState>,
     Path((source_uid, album_uid, n)): Path<(String, u32, u32)>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
     let version = state.services.index.version().0;
@@ -557,7 +590,7 @@ fn snap_thumb_size(requested: Option<u32>) -> u32 {
 async fn thumb(
     State(state): State<AppState>,
     Path((source_uid, album_uid, slot)): Path<(String, u32, String)>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
     Query(params): Query<ThumbParams>,
 ) -> Response {
@@ -913,7 +946,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": ["library"],
+        "scopes_supported": ["stream", "library:upload", "library:manage", "users:manage"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
     }))
@@ -1251,7 +1284,7 @@ struct TokenSuccess {
     token_type: &'static str,
     expires_in: u64,
     refresh_token: String,
-    scope: &'static str,
+    scope: String,
 }
 
 #[derive(Serialize)]
@@ -1269,13 +1302,14 @@ fn oauth_error(status: StatusCode, error: &'static str) -> Response {
 /// body paired with `refresh_token` (either a brand-new one from the
 /// `authorization_code` grant, or a just-rotated one from `refresh_token`).
 fn mint_token_pair(state: &AppState, user: UserId, refresh_token: String, now: u64) -> Response {
-    match state.signer.mint(user, state.access_ttl, now) {
+    let scope = Capability::scopes_to_string(&state.caps_of(user));
+    match state.signer.mint(user, &scope, state.access_ttl, now) {
         Ok(access_token) => Json(TokenSuccess {
             access_token,
             token_type: "Bearer",
             expires_in: state.access_ttl,
             refresh_token,
-            scope: "library",
+            scope,
         })
         .into_response(),
         Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
@@ -1346,6 +1380,50 @@ async fn revoke(State(state): State<AppState>, Form(params): Form<RevokeParams>)
         let _ = state.revoke_refresh(token);
     }
     StatusCode::OK
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/command: auth required, capability-gated per command
+// ---------------------------------------------------------------------------
+
+/// Map a [`CommandError`] to an HTTP response: the documented status plus a
+/// `{"error": "..."}` JSON body. `Other` is an opaque `500` (no internals
+/// leaked), matching the `/v0` posture.
+fn command_error_response(error: &CommandError) -> Response {
+    let (status, message) = match error {
+        CommandError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
+        CommandError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
+        CommandError::Forbidden(cap) => {
+            (StatusCode::FORBIDDEN, format!("requires capability {cap}"))
+        }
+        CommandError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
+        CommandError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
+        CommandError::Other(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server error".to_string(),
+        ),
+    };
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// `POST /admin/api/command`: execute one `AdminCommand` carried as a JSON
+/// body, gated on the caller token's capabilities. The single HTTP door into
+/// the command layer; the CLI is the other.
+async fn admin_command(
+    State(state): State<AppState>,
+    auth: Authed,
+    Json(cmd): Json<AdminCommand>,
+) -> Response {
+    if let Err(error) = authorize(&cmd, &auth.caps) {
+        return command_error_response(&error);
+    }
+    let ctx = Ctx {
+        users: &state.services.users,
+    };
+    match cmd.run(&ctx) {
+        Ok(output) => (StatusCode::OK, Json(output)).into_response(),
+        Err(error) => command_error_response(&error),
+    }
 }
 
 #[cfg(test)]

@@ -256,18 +256,22 @@ pub fn remap_queue<K: Sink, D: SeekableDecoder>(
     true
 }
 
-/// Per-track ReplayGain tag data, read by the loader off the pump thread and
-/// keyed to the track id so the pump can apply the matching gain when that track
-/// becomes current. Both fields are `None` for an untagged track (then only the
-/// preamp applies). Peaks are deliberately omitted: tag-based v1 gain never reads
-/// them; a peak-limited / clipping-prevention mode is a follow-up that would add
-/// them here.
+/// Per-track ReplayGain data, read by the loader off the pump thread and keyed to
+/// the track id so the pump can apply the matching gain when that track becomes
+/// current. Gains are `None` for an untagged track (then only the preamp applies).
+/// Peaks are linear full scale (1.0 = 0 dBFS), `None` when the tag or analysis
+/// carries none; they feed clipping prevention in [`applied_gain_db`], which caps a
+/// positive gain so a boosted track cannot exceed full scale.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RgInfo {
     /// ReplayGain/R128 track gain, in dB (as parsed, reference level un-reconciled).
     pub track_gain_db: Option<f32>,
     /// ReplayGain/R128 album gain, in dB.
     pub album_gain_db: Option<f32>,
+    /// ReplayGain track peak, linear full scale (1.0 = 0 dBFS).
+    pub track_peak: Option<f32>,
+    /// ReplayGain album peak, linear full scale.
+    pub album_peak: Option<f32>,
 }
 
 /// The dB to apply for one track under `mode` + `preamp_db`, given its RG tags
@@ -277,16 +281,36 @@ pub struct RgInfo {
 ///   bit-identical passthrough).
 /// - `Track` → track gain (or `0.0` if that tag is absent) `+ preamp`.
 /// - `Album` → album gain, falling back to the track gain, (or `0.0`) `+ preamp`.
+///
+/// The result is then clip-capped by the matching peak (track, or album falling back
+/// to track) so a boosted track cannot exceed full scale (see [`cap_for_peak`]); an
+/// unknown peak leaves the gain unchanged.
 #[must_use]
 pub fn applied_gain_db(mode: ReplayGainMode, preamp_db: f32, info: Option<&RgInfo>) -> f32 {
-    match mode {
-        ReplayGainMode::Off => 0.0,
-        ReplayGainMode::Track => info.and_then(|i| i.track_gain_db).unwrap_or(0.0) + preamp_db,
-        ReplayGainMode::Album => {
-            info.and_then(|i| i.album_gain_db.or(i.track_gain_db))
-                .unwrap_or(0.0)
-                + preamp_db
-        }
+    let (gain, peak) = match mode {
+        // Off is a bit-identical passthrough: no gain, no preamp, no clip cap.
+        ReplayGainMode::Off => return 0.0,
+        ReplayGainMode::Track => (
+            info.and_then(|i| i.track_gain_db),
+            info.and_then(|i| i.track_peak),
+        ),
+        ReplayGainMode::Album => (
+            info.and_then(|i| i.album_gain_db.or(i.track_gain_db)),
+            info.and_then(|i| i.album_peak.or(i.track_peak)),
+        ),
+    };
+    cap_for_peak(gain.unwrap_or(0.0) + preamp_db, peak)
+}
+
+/// Lower `gain_db` so a signal whose linear `peak` (1.0 = full scale) cannot exceed
+/// full scale after the gain: the applied gain is at most `-20*log10(peak)`. This is
+/// the ReplayGain spec's clipping prevention; it only ever reduces the gain
+/// (attenuation is left untouched) and is a no-op when the peak is unknown or not a
+/// usable positive value.
+fn cap_for_peak(gain_db: f32, peak: Option<f32>) -> f32 {
+    match peak {
+        Some(p) if p.is_finite() && p > 0.0 => gain_db.min(-20.0 * p.log10()),
+        _ => gain_db,
     }
 }
 
@@ -3163,6 +3187,7 @@ mod tests {
         let tagged = RgInfo {
             track_gain_db: Some(-6.0),
             album_gain_db: Some(-9.0),
+            ..Default::default()
         };
         // Off ignores both the tags and the preamp (unity passthrough).
         assert_eq!(
@@ -3183,6 +3208,7 @@ mod tests {
         let track_only = RgInfo {
             track_gain_db: Some(-6.0),
             album_gain_db: None,
+            ..Default::default()
         };
         assert_eq!(
             applied_gain_db(ReplayGainMode::Album, 0.0, Some(&track_only)),
@@ -3192,6 +3218,68 @@ mod tests {
         assert_eq!(applied_gain_db(ReplayGainMode::Track, 4.0, None), 4.0);
         assert_eq!(applied_gain_db(ReplayGainMode::Album, 4.0, None), 4.0);
         assert_eq!(applied_gain_db(ReplayGainMode::Off, 4.0, None), 0.0);
+    }
+
+    #[test]
+    fn applied_gain_db_caps_a_boosting_gain_by_the_peak() {
+        // Peak 0.5 (-6 dBFS) leaves ~+6 dB of headroom to full scale.
+        let headroom = -20.0 * 0.5f32.log10();
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        // A quiet track boosted past its peak headroom is capped to the headroom.
+        let quiet = RgInfo {
+            track_gain_db: Some(8.0),
+            track_peak: Some(0.5),
+            ..Default::default()
+        };
+        assert!(close(
+            applied_gain_db(ReplayGainMode::Track, 0.0, Some(&quiet)),
+            headroom
+        ));
+        // The preamp is inside the cap too (the whole applied gain is bounded).
+        assert!(close(
+            applied_gain_db(ReplayGainMode::Track, 3.0, Some(&quiet)),
+            headroom
+        ));
+        // A gain already within the headroom is left untouched.
+        let ok = RgInfo {
+            track_gain_db: Some(4.0),
+            track_peak: Some(0.5),
+            ..Default::default()
+        };
+        assert!(close(
+            applied_gain_db(ReplayGainMode::Track, 0.0, Some(&ok)),
+            4.0
+        ));
+        // Attenuation is never raised, even at a full-scale peak (0 dB headroom).
+        let loud = RgInfo {
+            track_gain_db: Some(-9.0),
+            track_peak: Some(1.0),
+            ..Default::default()
+        };
+        assert!(close(
+            applied_gain_db(ReplayGainMode::Track, 0.0, Some(&loud)),
+            -9.0
+        ));
+        // No peak known: no cap, the full boost applies.
+        let no_peak = RgInfo {
+            track_gain_db: Some(8.0),
+            ..Default::default()
+        };
+        assert!(close(
+            applied_gain_db(ReplayGainMode::Track, 0.0, Some(&no_peak)),
+            8.0
+        ));
+        // Album mode caps by the album peak.
+        let album = RgInfo {
+            album_gain_db: Some(10.0),
+            album_peak: Some(0.5),
+            ..Default::default()
+        };
+        assert!(close(
+            applied_gain_db(ReplayGainMode::Album, 0.0, Some(&album)),
+            headroom
+        ));
     }
 
     #[test]
@@ -3212,6 +3300,7 @@ mod tests {
         let info = RgInfo {
             track_gain_db: Some(-6.0),
             album_gain_db: Some(-9.0),
+            ..Default::default()
         };
         let db = apply_replay_gain(&mut p, ReplayGainMode::Track, 3.0, Some(&info));
         assert!((db - (-3.0)).abs() < 1e-6, "track gain -6 + preamp 3 = -3");

@@ -983,7 +983,7 @@ pub(crate) fn scene_now_playing(s: &mut State) {
     // A few greyed "previously played" rows (oldest-first, `(id, pos)`) so the shallow snapshot +
     // a11y sweep capture the history band (the deep scene buries it under the long context).
     let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
-    s.history = ids
+    s.previously_played = ids
         .iter()
         .enumerate()
         .skip(9)
@@ -1006,7 +1006,7 @@ pub(crate) fn scene_now_playing_deep(s: &mut State) {
         s.context_len = s.library.len() as u32;
         // A few "previously played" rows (oldest-first, `(id, pos)`), so --snap and the a11y
         // sweep capture the greyed history band at the top of the page queue.
-        s.history = ids
+        s.previously_played = ids
             .iter()
             .enumerate()
             .skip(8)

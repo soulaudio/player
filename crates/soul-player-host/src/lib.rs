@@ -1046,6 +1046,12 @@ struct Inner {
     /// here instead of driving the actor, so a head's command wiring can be
     /// asserted headlessly. `None` (the default) in every real handle.
     recorder: Mutex<Option<Vec<Command>>>,
+    /// One-shot "the user actively chose the next thing to play" signal, set by
+    /// [`send`](PlayerHandle::send) for a start-playback command and cleared by
+    /// [`take_user_start`](PlayerHandle::take_user_start). A gapless auto-advance
+    /// sends no command, so this stays false across it; the rune history recorder
+    /// reads it on a track change to mark a play as user-chosen vs auto-advanced.
+    user_start: std::sync::atomic::AtomicBool,
     /// The live DSP chain. Shared with the device sink's [`eq::DspSink`] (created
     /// per spawn) so a change applies to the LIVE stream at its next block, like
     /// ReplayGain, not the output device. Persists across actor respawns (device
@@ -1214,6 +1220,7 @@ impl PlayerHandle {
                 loudness_seed: Mutex::new(HashMap::new()),
                 loudness_map: Mutex::new(Arc::new(HashMap::new())),
                 recorder: Mutex::new(None),
+                user_start: std::sync::atomic::AtomicBool::new(false),
                 dsp: Arc::new(Mutex::new(DspChain::default())),
                 spectrum: Arc::new(Mutex::new(SpectrumFrame::default())),
                 live_loudness: Arc::new(Mutex::new(LiveLoudnessFrame::default())),
@@ -3102,6 +3109,16 @@ impl PlayerHandle {
         lib.persistent_ref(id)
     }
 
+    /// The current (volatile) track id for a stable [`TrackRef`], or `None` (no
+    /// library open, or a ref that no longer resolves, e.g. the track was removed
+    /// or now sits on a different source). The inverse of
+    /// [`persistent_ref`](Self::persistent_ref); listening history stores refs and
+    /// resolves them back to current ids through this at read time.
+    pub fn resolve_persistent(&self, r: TrackRef) -> Option<u32> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.resolve_persistent(r)
+    }
+
     /// The stable [`TrackRef`] for the local file at `path`, or `None` (no library
     /// open, the path isn't a live track, or an ephemeral source that mints no
     /// uids). Resolves the path through the same locator key the catalog bakes
@@ -3390,6 +3407,24 @@ impl PlayerHandle {
     /// Fire one transport/queue command (fire-and-forget). No-op until a folder
     /// has been opened (the actor needs a library to start).
     pub fn send(&self, cmd: Command) {
+        // Mark a user-initiated start-playback command before any dispatch below, so
+        // the signal is set the same way whether this handle is recording (tests) or
+        // driving a live actor. See `user_start` on `Inner` and `take_user_start`.
+        if matches!(
+            cmd,
+            Command::Play
+                | Command::TogglePlay
+                | Command::PlayContext { .. }
+                | Command::Next
+                | Command::Prev
+                | Command::PlayNext(_)
+                | Command::PlayUpcoming(_)
+                | Command::Goto(_)
+        ) {
+            self.inner
+                .user_start
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Test-support: a recording handle captures the command instead of driving
         // a live actor, so a head's command wiring can be asserted without a
         // backend. A no-op for every real handle (recorder is `None`).
@@ -3401,6 +3436,16 @@ impl PlayerHandle {
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
             actor.send(cmd);
         }
+    }
+
+    /// Whether a user-initiated start-playback command has been sent since the last
+    /// call (then clears the flag). The rune history recorder reads this on a track
+    /// change to mark a play as user-chosen vs a gapless auto-advance (which sends
+    /// no command, so the flag stays false).
+    pub fn take_user_start(&self) -> bool {
+        self.inner
+            .user_start
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Translate a set of `TrackId`s the UI still holds (now-playing, selection,
@@ -4267,6 +4312,20 @@ mod tests {
         assert!(
             normal.recorded_commands().is_empty(),
             "a normal handle records nothing"
+        );
+    }
+
+    #[test]
+    fn user_start_signal_is_one_shot() {
+        let h = PlayerHandle::recording();
+        assert!(!h.take_user_start(), "nothing sent yet");
+        h.send(Command::Next);
+        assert!(h.take_user_start(), "Next is a start-playback command");
+        assert!(!h.take_user_start(), "cleared by the take");
+        h.send(Command::Seek { secs: 5.0 });
+        assert!(
+            !h.take_user_start(),
+            "a non-start command does not set the signal"
         );
     }
 

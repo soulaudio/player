@@ -44,6 +44,7 @@ mod app_location;
 mod arch_tests;
 mod config;
 mod covers;
+mod history;
 #[cfg(test)]
 mod i18n_tests;
 mod logging;
@@ -760,6 +761,16 @@ struct State {
     position_secs: f64,
     duration_secs: f64,
     playing: bool,
+    /// The per-device listening-history log plus its tick-to-`PlayEvent`
+    /// recorder, gated by the Settings -> Music Data "Record listening
+    /// history" toggle. Loaded from `history.bin` in [`State::new`], driven by
+    /// [`State::record_tick`] (hooked at the top of the `Event::Tick` arm) and
+    /// best-effort finalized on app exit (`flush_on_exit`).
+    history: history::HistoryStore,
+    /// Settings -> Music Data -> Listening History "Clear history"
+    /// destructive-action confirm step: `true` while the confirm is shown.
+    /// `None`-like default is `false` (closed).
+    history_clear_confirm: bool,
     /// A frame-interpolated playhead (seconds): snapped to `position_secs` on every
     /// 8 Hz `Tick`, advanced by the frame delta in between while playing. The lyrics
     /// highlight + auto-scroll read THIS (via `views::lyrics::active_line`) so a line
@@ -843,7 +854,7 @@ struct State {
     /// `(track_id, natural position)`, from the backend's `Event::Queue` (projected from position,
     /// so it un-greys on rewind). Rendered greyed as the Now Playing page's "Previously played"
     /// band; clicking a row sends `Command::Goto(pos)` to rewind to it. Empty elsewhere.
-    history: Vec<(u32, u32)>,
+    previously_played: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
     /// plays. Rendered as the now-playing signal-path line.
@@ -1400,12 +1411,28 @@ struct State {
     scrub_secs: Option<f64>,
 }
 
+/// The current Unix time in whole seconds, clamped to `0` if the system clock
+/// reads before the epoch. The listening-history engine is clockless (pure,
+/// `no_std`); this is the one place the app stamps it.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl State {
     fn new(host: PlayerHandle) -> Self {
         let library = host.views();
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
+        // Load the persisted listening-history log (if any), pruning anything
+        // older than the configured retention window. Disabled by default
+        // (opt-in via Settings -> Music Data); a disabled store is inert.
+        let history = history::HistoryStore::load(
+            config::load_history_enabled(),
+            Self::history_retention_cutoff(&config::load_history_retention(), now_unix_secs()),
+        );
         // Seed the per-source status from the host (its configured set, each with
         // live availability). Counts are 0 until the first rescan's WatchUpdate,
         // live edits refresh the full status via apply_watch.
@@ -1489,6 +1516,8 @@ impl State {
             position_secs: 0.0,
             duration_secs: 0.0,
             playing: false,
+            history,
+            history_clear_confirm: false,
             playhead_interp: 0.0,
             lyrics: crate::lyrics::LyricsCache::default(),
             lyrics_scroll_y: 0.0,
@@ -1507,7 +1536,7 @@ impl State {
             shuffle: false,
             repeat: RepeatMode::Off,
             up_next: Vec::new(),
-            history: Vec::new(),
+            previously_played: Vec::new(),
             context_ids: Vec::new(),
             queue_drag: None,
             context_pos: 0,
@@ -2520,10 +2549,116 @@ impl State {
         self.library.get(idx)
     }
 
+    /// Map a retention token (Settings -> Music Data) to a prune cutoff: events
+    /// strictly before it are dropped. `"off"` (or anything unrecognised) keeps
+    /// everything.
+    pub(crate) fn history_retention_cutoff(token: &str, now_unix: u64) -> Option<u64> {
+        let days = match token {
+            "6m" => 182u64,
+            "1y" => 365,
+            "2y" => 730,
+            _ => return None, // "off"
+        };
+        Some(now_unix.saturating_sub(days * 86_400))
+    }
+
+    /// Fold one tick into the listening-history recorder. `self.now_playing_id`/
+    /// `position_secs`/`duration_secs` still hold the OUTGOING track here: this
+    /// must run at the TOP of the `Event::Tick` arm, before they are
+    /// overwritten with the incoming tick's values.
+    pub(crate) fn record_tick(&mut self, new_id: Option<u32>, new_pos: f64, new_dur: f64) {
+        if !self.history.enabled() {
+            return;
+        }
+        let now = now_unix_secs();
+        let chosen = self.host.take_user_start();
+        // The track the tick is ABOUT is the incoming now-playing id: the
+        // recorder keys its in-progress entry by `new_id` and stamps it with
+        // this track's ref/duration when it starts, carrying them forward
+        // across same-track ticks until it later finalizes.
+        let track_ref = new_id.and_then(|id| self.track(id)).and_then(|tv| tv.uid);
+        let input = history::TickInput {
+            track_ref,
+            position_secs: new_pos,
+            duration_secs: new_dur,
+            now_unix: now,
+            playing: self.playing,
+        };
+        if let Some(ev) = self.history.recorder_mut().observe(new_id, input, chosen) {
+            self.history.record(ev);
+        }
+    }
+
+    /// The most recently PLAYED tracks (skips already excluded by the engine),
+    /// resolved to current library tracks. A stored ref that no longer resolves
+    /// (the track moved, was retagged off a source, or was removed) is skipped,
+    /// not rendered.
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
+    pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .recently_played(limit)
+            .into_iter()
+            .filter_map(|e| self.host.resolve_persistent(e.track))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// Tracks ranked by lifetime play count, resolved to current library
+    /// tracks. Unresolvable refs are skipped.
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
+    pub(crate) fn top_tracks_recent(&self, limit: usize) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .top_tracks(soul_audio_history::TimeWindow::ALL, limit)
+            .into_iter()
+            .filter_map(|(r, _n)| self.host.resolve_persistent(r))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// The Time Capsule query: plays within `span` days of (`month`, `day`)
+    /// across all years, newest-first, resolved to current library tracks.
+    /// Unresolvable refs are skipped.
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
+    pub(crate) fn time_capsule(
+        &self,
+        month: u32,
+        day: u32,
+        span: u32,
+        limit: usize,
+    ) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .played_around(month as u8, day as u8, span as u8)
+            .into_iter()
+            .take(limit)
+            .filter_map(|e| self.host.resolve_persistent(e.track))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// Lifetime listening totals (plays, listened ms, distinct tracks), a raw
+    /// aggregate over the stored log independent of whether a ref still
+    /// resolves to a current library track.
+    pub(crate) fn listening_totals(&self) -> soul_audio_history::Totals {
+        self.history.totals()
+    }
+
     /// Fold one backend event into the UI state (the UI's event sink).
     fn apply(&mut self, ev: &Event) {
         match ev {
             Event::Tick(t) => {
+                // Record listening history before `self.playing` below is
+                // overwritten with this tick's state: `record_tick` reads
+                // `self.playing`, which must still hold what was true for the
+                // ticks already folded into the in-progress entry, not this
+                // incoming tick's state.
+                self.record_tick(
+                    t.now_playing_id,
+                    t.position_secs,
+                    t.duration_secs.unwrap_or(0.0),
+                );
                 // A track change (next / prev / auto-advance) makes any held seek
                 // preview stale: it points into the previous track, so the new
                 // track's seek bar would freeze at the old position until live
@@ -2592,7 +2727,7 @@ impl State {
             }
             Event::Queue(q) => {
                 self.up_next = q.up_next_ids.clone();
-                self.history = q.history.clone();
+                self.previously_played = q.history.clone();
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
@@ -3678,6 +3813,62 @@ pub(crate) fn set_artist_credit_view(s: &mut State, view: config::ArtistCreditVi
 pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     s.minimize_to_tray = on;
     config::save_minimize_to_tray(on);
+}
+
+/// Set + persist whether listening history is recorded at all (Settings -> Music
+/// Data -> Listening History "Record listening history" toggle). Turning it off
+/// stops new recording; it does not erase what is already stored, only "Clear
+/// history" (`confirm_clear_history`) does that.
+pub(crate) fn set_history_enabled(s: &mut State, on: bool) {
+    s.history.set_enabled(on);
+    config::save_history_enabled(on);
+}
+
+/// Set + persist whether listening history is also shared with connected remote
+/// servers (the Listening History card's sub-toggle). Stage A only persists the
+/// preference, nothing consumes it until a later sync path exists; `s` stays in
+/// the signature for symmetry with the other Settings toggles, and so that
+/// future sync hook has state to act on.
+pub(crate) fn set_history_share_servers(_s: &mut State, on: bool) {
+    config::save_history_share_servers(on);
+}
+
+/// Set + persist the listening-history retention window (Settings -> Music
+/// Data -> Listening History), then immediately prune anything now outside it
+/// (via `State::history_retention_cutoff`), so the effect is visible right
+/// away, not just on the next load.
+pub(crate) fn set_history_retention(s: &mut State, token: &str) {
+    config::save_history_retention(token);
+    if let Some(cutoff) = State::history_retention_cutoff(token, now_unix_secs()) {
+        s.history.prune(cutoff);
+    }
+}
+
+/// Open the "Clear listening history" destructive-action confirm (the Clear
+/// button in the Listening History card).
+pub(crate) fn request_clear_history(s: &mut State) {
+    s.history_clear_confirm = true;
+}
+
+/// Dismiss the clear-history confirm without clearing anything.
+pub(crate) fn cancel_clear_history(s: &mut State) {
+    s.history_clear_confirm = false;
+}
+
+/// Confirmed: empty the listening-history log, in memory and on disk, and
+/// close the confirm.
+pub(crate) fn confirm_clear_history(s: &mut State) {
+    s.history.clear();
+    s.history_clear_confirm = false;
+}
+
+/// Write the whole listening-history log to `path` as JSON (the Export button;
+/// `path` comes from the native save-file dialog in the view, the only way the
+/// app opens a file dialog, see `views::dialog`/`FileDialogOptions` siblings).
+/// Best-effort: a write failure is silently dropped, mirroring
+/// `export_eq`/`export_profile`.
+pub(crate) fn export_history(s: &State, path: &std::path::Path) {
+    let _ = s.history.export_json(path);
 }
 
 /// What a window-close should do: either hide the window (keep running in the tray) or
@@ -5117,6 +5308,12 @@ fn flush_on_exit(s: &mut State) {
     // half is already durable, written before every publish), so the next launch is
     // warm with no re-read. The coalesce window is bypassed on exit.
     s.host.flush_scan_state();
+    // Best-effort finalize whatever listen was still in progress (e.g. the
+    // track playing when the window closed), so a Quit doesn't silently drop
+    // it. `record()` is itself a no-op when history recording is disabled.
+    if let Some(ev) = s.history.recorder_mut().finalize() {
+        s.history.record(ev);
+    }
     // Persist the window geometry so the next launch reopens where we left off.
     // `placement()` reads the live window, so it must happen before teardown.
     if let Some(p) = WINDOW

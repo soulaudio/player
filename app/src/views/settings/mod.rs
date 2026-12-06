@@ -263,6 +263,7 @@ mod appearance;
 pub(crate) use appearance::*;
 mod audio;
 pub(crate) use audio::*;
+mod history;
 
 /// Music Data: the watched-folder set (+ Add Source / Rescan, one row per
 /// folder). Named like the original soul-player so the heading doesn't clash
@@ -1688,7 +1689,8 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>, vp: crate::ui::View
             let mut c = col()
                 .key("settings-content")
                 .gap(space::LG)
-                .child(music_data_card(s, p));
+                .child(music_data_card(s, p))
+                .child(history::listening_history_card(s, p));
             // The Missing files card only shows when something is actually missing,
             // so the Sources page stays uncluttered on a healthy library.
             if !s.missing.is_empty() {
@@ -2190,9 +2192,28 @@ pub fn settings_overlays(s: &State, p: &Palette, cx: &Cx<State>) -> Vec<El> {
             p,
         ));
     }
+    if dropdown::is_open(s, history::HISTORY_RETENTION) {
+        // Match the panel width to the trigger (once it has a committed layout).
+        let width = cx.layout_size(history::HISTORY_RETENTION).map(|wh| wh[0]);
+        let selected = crate::config::load_history_retention();
+        overlays.push(dropdown::panel(
+            history::HISTORY_RETENTION,
+            &history::retention_options(),
+            &selected,
+            width,
+            |s: &mut State, id: &str| crate::set_history_retention(s, id),
+            None,
+            p,
+        ));
+    }
     // The Missing files review sub-view draws over the Sources page (below the
     // organize modal, which can still open from anywhere).
     if let Some(modal) = missing_files_overlay(s, p) {
+        overlays.push(modal);
+    }
+    // The Listening History "Clear history" confirm, same tier as the Missing
+    // files review above.
+    if let Some(modal) = history::clear_confirm_overlay(s, p) {
         overlays.push(modal);
     }
     // The managed-library organize modal draws over everything (and any route),

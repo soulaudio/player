@@ -291,31 +291,6 @@ fn clicking_an_album_card_artist_opens_that_artist() {
     assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
 }
 
-/// Home's recents put the currently-playing track first so playing something shows
-/// up immediately (a play only enters the history log when the track advances).
-#[test]
-fn home_recents_puts_now_playing_first() {
-    let mut s = State::new(PlayerHandle::offline());
-    s.library = vec![
-        album_track(1, "A"),
-        album_track(2, "B"),
-        album_track(3, "C"),
-    ];
-    s.now_playing_id = Some(2);
-    let r = s.home_recents(4);
-    assert_eq!(
-        r.first().map(|t| t.id),
-        Some(2),
-        "the now-playing track must be first in Home recents"
-    );
-    // Offline tracks mint no durable uid, so history resolves empty; the now-playing
-    // track is the sole entry and appears exactly once (deduped).
-    assert_eq!(r.iter().filter(|t| t.id == 2).count(), 1);
-    // Nothing playing -> empty (no history recorded in this offline harness).
-    s.now_playing_id = None;
-    assert!(s.home_recents(4).is_empty());
-}
-
 /// Clicking the playing track's artist (on the Now Playing page / player bar / queue
 /// row, which share the artist-link helper) navigates to that artist's page.
 #[test]
@@ -12825,10 +12800,10 @@ fn hiding_a_nav_item_fades_then_collapses_then_leaves() {
     );
 }
 
-/// Home composes the hero's Play-all over the (stub) featured band, the
-/// genre-discovery section, and the crate-digging section, reading
-/// `cx.layout_size("home")` to size them. The album-preview grid this test used
-/// to exercise is gone: Bento Home (SP3) replaces it with those three sections.
+/// Home composes the hero's Play-all over the Recently-Played, genre-discovery, and
+/// crate-digging shelves. The album-preview grid this test used to exercise is gone:
+/// Bento Home (SP3) replaces it with those sections (and the "For you" band was later
+/// dropped in favour of the Recently-Played shelf at the top).
 #[test]
 fn the_home_page_offers_play_all_and_the_bento_sections() {
     let mut s = State::new(PlayerHandle::recording());
@@ -12846,10 +12821,6 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
     );
     rt.frame(0.0);
     assert!(rt.find("home-play-all").is_some(), "Home offers Play all");
-    assert!(
-        rt.find("home-band").is_some(),
-        "Home composes the featured band section"
-    );
     assert!(
         rt.find("home-genre-disc").is_some(),
         "Home composes the genre-discovery section"
@@ -19875,17 +19846,12 @@ fn home_picks_are_disjoint_and_cached() {
         "home_picks must recompute only once per (fingerprint, seed)"
     );
     assert!(std::rc::Rc::ptr_eq(&a, &b));
-    // disjoint: no album index appears in more than one of fallback_big/small_randoms/crate_albums
+    // Distinct: the crate-digging strip never shows the same album twice.
     let mut seen = std::collections::HashSet::new();
-    for i in a
-        .fallback_big
-        .iter()
-        .chain(&a.small_randoms)
-        .chain(&a.crate_albums)
-    {
+    for i in &a.crate_albums {
         assert!(
             seen.insert(*i),
-            "album index {i} appears in two Home sections (dedup violated)"
+            "album index {i} appears twice in the crate-digging strip"
         );
     }
     // a refresh re-rolls -> one more recompute

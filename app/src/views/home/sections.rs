@@ -39,24 +39,30 @@ const CRATE_SLOT_BASE: usize = 1000;
 /// `CRATE_SLOT_BASE`'s doc for why a collision crashes Rune.
 const GENRE_DISC_SLOT_BASE: usize = 2000;
 
-/// Each shelf card's fixed width (and the resolution its cover is decoded at). The
-/// genre, crate, and recents sections are Spotify-style horizontal filmstrips
-/// (`scroll_x`) whose cards keep one comfortable size, close to the featured band's
-/// own tiles, and the row scrolls when they overflow the pane. Fixed via
-/// [`shelf_tile`]: `media_card` cards otherwise `grow` to fill (see its `max_w`), and
-/// a grown card upscales its cover (decoded at this width) to the grown size, which
-/// is exactly why the covers read soft before this cap.
-const SHELF_CARD_W: f32 = 200.0;
+/// A shelf card's smallest / largest width. The genre, crate, and recents sections
+/// are Spotify-style horizontal filmstrips (`scroll_x`); their cards keep a size
+/// RESPONSIVE to the pane (see [`shelf_card_w`]) so a narrow window shrinks them (and
+/// scrolls more) instead of overflowing with oversized covers, and a wide one keeps
+/// a comfortable cover.
+const SHELF_CARD_MIN: f32 = 120.0;
+const SHELF_CARD_MAX: f32 = 200.0;
 
-/// Pin a shelf card to exactly [`SHELF_CARD_W`]. `media_card` cards carry a `grow`,
-/// so inside a `scroll_x` row (whose content fills at least the viewport) they
-/// stretch and then upscale their cover. `max_w` is the hard cap `.w()` alone is
-/// not: it holds the card at its native, cover-sharp size. `slot` keys the wrapper
-/// uniquely across the three shelves.
-fn shelf_tile(slot: usize, card: El) -> El {
+/// The shelf card width for a pane: ~5 across, clamped to [`SHELF_CARD_MIN`] /
+/// [`SHELF_CARD_MAX`]. The cover is DECODED at exactly this width (album_card ->
+/// media_card), so sizing the card to the pane also keeps covers crisp at every
+/// window size (the texture matches the drawn size instead of being upscaled).
+fn shelf_card_w(pane_w: f32) -> f32 {
+    ((pane_w - 2.0 * space::PANE) / 5.0).clamp(SHELF_CARD_MIN, SHELF_CARD_MAX)
+}
+
+/// Pin a shelf card to exactly `card_w`. `media_card` cards carry a `grow`, so inside
+/// a `scroll_x` row (whose content fills at least the viewport) they stretch and then
+/// upscale their cover. `max_w` is the hard cap `.w()` alone is not: it holds the card
+/// at its native, cover-sharp size. `slot` keys the wrapper uniquely across shelves.
+fn shelf_tile(slot: usize, card: El, card_w: f32) -> El {
     el().key(format!("home-shelf-tile-{slot}"))
-        .w(SHELF_CARD_W)
-        .max_w(SHELF_CARD_W)
+        .w(card_w)
+        .max_w(card_w)
         .child(card)
 }
 
@@ -76,11 +82,12 @@ const RECENTS_SLOT_BASE: usize = 3000;
 /// tracks. Driven by listening history: renders NOTHING when history is off or
 /// nothing has been played (the featured band already carries the enable-history
 /// nudge, so an empty shelf would just be noise).
-pub(super) fn recently_played_section(s: &State, p: &Palette, scale: f32) -> El {
+pub(super) fn recently_played_section(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
     let albums = s.recently_played_albums(RECENTS_TILES);
     if albums.is_empty() {
         return col().key("home-recents");
     }
+    let card_w = shelf_card_w(pane_w);
 
     let mut strip = row()
         .key("home-recents-shelf")
@@ -88,11 +95,9 @@ pub(super) fn recently_played_section(s: &State, p: &Palette, scale: f32) -> El 
         .scroll_x();
     for (i, a) in albums.iter().enumerate() {
         let n = RECENTS_SLOT_BASE + i;
-        let card = super::card_drag_scroll(
-            album_card(s, p, n, a, SHELF_CARD_W, scale),
-            "home-recents-shelf",
-        );
-        strip = strip.child(shelf_tile(n, card));
+        let card =
+            super::card_drag_scroll(album_card(s, p, n, a, card_w, scale), "home-recents-shelf");
+        strip = strip.child(shelf_tile(n, card, card_w));
     }
     let strip = super::drag_scroll_x(strip, "home-recents-shelf");
 
@@ -120,7 +125,7 @@ pub(super) fn recently_played_section(s: &State, p: &Palette, scale: f32) -> El 
 /// rest of the bento. An empty library, or a chosen genre whose albums didn't
 /// survive into [`Album::genres`](crate::views::albums::Album::genres),
 /// renders nothing.
-pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El {
+pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
     let disc = s.home_genre_pick();
     if disc.albums.is_empty() {
         return col().key("home-genre-disc");
@@ -128,18 +133,19 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
     let Some(albums) = s.grouped_albums_ready() else {
         return col().key("home-genre-disc");
     };
+    let card_w = shelf_card_w(pane_w);
 
-    // A horizontal filmstrip (`scroll_x`): the chosen genre's albums at a fixed tile
-    // width, scrolling when they overflow the pane rather than wrapping. Pannable by
-    // mouse drag (`drag_scroll_x`), not only wheel/trackpad.
+    // A horizontal filmstrip (`scroll_x`): the chosen genre's albums at a pane-sized
+    // card width, scrolling when they overflow rather than wrapping. Pannable by mouse
+    // drag (`drag_scroll_x`), not only wheel/trackpad.
     let mut strip = row().key("home-genre-shelf").gap(space::GUTTER).scroll_x();
     for (slot, &i) in disc.albums.iter().take(GENRE_DISC_MAX).enumerate() {
         let n = GENRE_DISC_SLOT_BASE + slot;
         let card = super::card_drag_scroll(
-            album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
+            album_card(s, p, n, &albums[i], card_w, scale),
             "home-genre-shelf",
         );
-        strip = strip.child(shelf_tile(n, card));
+        strip = strip.child(shelf_tile(n, card, card_w));
     }
     let strip = super::drag_scroll_x(strip, "home-genre-shelf");
 
@@ -162,7 +168,7 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, scale: f32) -> El 
 /// tiles that skews away from recently played albums, rerolled by the Home
 /// page's single global refresh control (`crate::refresh_home_all`); an empty
 /// or not-yet-ready library renders nothing.
-pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
+pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> El {
     let Some(albums) = s.grouped_albums_ready() else {
         return col().key("home-crate");
     };
@@ -170,23 +176,24 @@ pub(super) fn crate_digging(s: &State, p: &Palette, scale: f32) -> El {
         return col().key("home-crate");
     }
 
-    // The rediscovery-biased pick, memoized (with the featured band's picks) by
-    // (library fingerprint, Home seed): see `State::home_picks`.
+    // The rediscovery-biased pick, memoized by (library fingerprint, Home seed): see
+    // `State::home_picks`.
     let home_picks = s.home_picks();
     let picks = &home_picks.crate_albums;
     if picks.is_empty() {
         return col().key("home-crate");
     }
+    let card_w = shelf_card_w(pane_w);
 
     // The rediscovery picks as a horizontal filmstrip, like the genre shelf above.
     let mut strip = row().key("home-crate-shelf").gap(space::GUTTER).scroll_x();
     for (slot, &i) in picks.iter().take(CRATE_TILES).enumerate() {
         let n = CRATE_SLOT_BASE + slot;
         let card = super::card_drag_scroll(
-            album_card(s, p, n, &albums[i], SHELF_CARD_W, scale),
+            album_card(s, p, n, &albums[i], card_w, scale),
             "home-crate-shelf",
         );
-        strip = strip.child(shelf_tile(n, card));
+        strip = strip.child(shelf_tile(n, card, card_w));
     }
     let strip = super::drag_scroll_x(strip, "home-crate-shelf");
 

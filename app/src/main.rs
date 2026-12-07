@@ -573,22 +573,11 @@ pub(crate) enum ScanReady {
     Ready(Option<std::rc::Rc<scans::ScanModel>>),
 }
 
-/// The Home page's memoized pick layer (see [`State::home_picks`]): the three
-/// bento sections' album picks, as indices into [`State::grouped_albums`],
-/// computed ONCE per `(library_fingerprint, home_seed)` and mutually DISJOINT
-/// (no album index appears in more than one of these three lists), so the
-/// featured band and the crate-digging strip never show the same album twice
-/// on one Home render.
+/// The Home page's memoized pick layer (see [`State::home_picks`]): the
+/// crate-digging strip's album picks, as indices into [`State::grouped_albums`],
+/// computed ONCE per `(library_fingerprint, home_seed)` so a ~8Hz re-render never
+/// repeats the O(albums) rediscovery sample.
 pub(crate) struct HomePicks {
-    /// The featured band's big-tile fallback album, shown when there is no
-    /// Time Capsule hit for today. `None` when there are no albums left to
-    /// fall back to (every album went to `crate_albums`, or the library has
-    /// none).
-    pub(crate) fallback_big: Option<usize>,
-    /// The featured band's small random-album tiles, up to the band's full
-    /// small-tile count: the view takes as many of these as it still needs
-    /// after its own (cheap, O(history)) Recently-Played tiles.
-    pub(crate) small_randoms: Vec<usize>,
     /// The crate-digging band's rediscovery-biased picks (steered away from
     /// recently played albums).
     pub(crate) crate_albums: Vec<usize>,
@@ -1952,26 +1941,8 @@ impl State {
             &recent_albums,
             views::home::CRATE_TILES,
         );
-        let excluded: std::collections::HashSet<usize> = crate_albums.iter().copied().collect();
-        // One band-slot pool, sampled in a SINGLE call, so the big-tile fallback and the
-        // small-random tiles are distinct from each other as well as from `crate_albums`
-        // (a second, independently seeded sample could otherwise land the same album in
-        // two tiles on one render).
-        let mut band_picks = views::home::pick::sample_excluding(
-            seed ^ 0x51,
-            albums.len(),
-            views::home::SMALL_TILES + 1,
-            &excluded,
-        )
-        .into_iter();
-        let fallback_big = band_picks.next();
-        let small_randoms: Vec<usize> = band_picks.collect();
 
-        let picks = std::rc::Rc::new(HomePicks {
-            fallback_big,
-            small_randoms,
-            crate_albums,
-        });
+        let picks = std::rc::Rc::new(HomePicks { crate_albums });
         *self.home_picks_cache.borrow_mut() = Some((fp, seed, picks.clone()));
         picks
     }
@@ -2831,6 +2802,7 @@ impl State {
     /// resolved to current library tracks. A stored ref that no longer resolves
     /// (the track moved, was retagged off a source, or was removed) is skipped,
     /// not rendered.
+    #[allow(dead_code)] // the Home recents shelf shows ALBUMS now; kept for the resolve-round-trip test
     pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
         self.history
             .history()
@@ -2878,28 +2850,6 @@ impl State {
         out
     }
 
-    /// Home's "recently played" list: the currently-playing track first (it is the
-    /// most recent thing, and a play only enters the history log when the track
-    /// advances, so without this the now-playing track would not show until it
-    /// ends), then the recorded history, newest-first, deduped, capped at `limit`.
-    pub(crate) fn home_recents(&self, limit: usize) -> Vec<&TrackView> {
-        let mut out: Vec<&TrackView> = Vec::with_capacity(limit);
-        if let Some(np) = self.now_playing_id.and_then(|id| self.track(id)) {
-            out.push(np);
-        }
-        for t in self.recently_played(limit) {
-            if out.len() >= limit {
-                break;
-            }
-            if out.iter().any(|x| x.id == t.id) {
-                continue;
-            }
-            out.push(t);
-        }
-        out.truncate(limit);
-        out
-    }
-
     /// Tracks ranked by lifetime play count, resolved to current library
     /// tracks. Unresolvable refs are skipped.
     #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
@@ -2916,6 +2866,7 @@ impl State {
     /// The Time Capsule query: plays within `span` days of (`month`, `day`)
     /// across all years, newest-first, resolved to current library tracks.
     /// Unresolvable refs are skipped.
+    #[allow(dead_code)] // the featured band (its only caller) was removed; kept for its test + future use
     pub(crate) fn time_capsule(
         &self,
         month: u32,

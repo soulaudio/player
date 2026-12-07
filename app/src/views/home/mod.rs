@@ -1,22 +1,16 @@
-//! Home: a bento landing page. A hero (greeting, one-line summary, and a
-//! Play-all button) sits over a responsive featured band (today's Time
-//! Capsule or a Recently-Played/Random mix, falling back to a random album
-//! when the library has no history match, with a nudge to enable history
-//! when it's off), an auto-rotating genre-discovery section, and a
-//! re-rollable crate-digging band. Our focused take on the original's Home tab.
+//! Home: a landing page. A hero (greeting, one-line summary, and a Play-all button)
+//! sits over three horizontal shelves: Recently Played (the albums you played from),
+//! an auto-rotating genre-discovery row, and a re-rollable crate-digging row. Each is
+//! a `scroll_x` filmstrip of responsive, drag-scrollable album cards. Our focused
+//! take on the original's Home tab.
 #![forbid(unsafe_code)]
 
-mod band;
 // `pub(crate)` (not the plain-private default): `State::home_picks` (main.rs) calls
-// `pick::rediscover` / `pick::sample_excluding` directly to build the memoized pick
-// layer, so the module itself must be reachable from outside `home`, not just its
-// `HOME_SEED_STEP` re-export below.
+// `pick::rediscover` directly to build the memoized pick layer, so the module itself
+// must be reachable from outside `home`, not just its `HOME_SEED_STEP` re-export.
 pub(crate) mod pick;
 mod sections;
 
-/// Re-exported so [`State::home_picks`] can size its band-pool sample without
-/// reaching into the private `band` submodule.
-pub(crate) use band::SMALL_TILES;
 /// Re-exported so `State` can name the Home re-roll step without reaching into
 /// the `pick` submodule directly.
 pub(crate) use pick::HOME_SEED_STEP;
@@ -28,7 +22,7 @@ pub(crate) use sections::CRATE_TILES;
 pub(crate) use sections::GENRE_DISC_MAX;
 
 use rune::{Cursor, Cx, Drag, El, Phase, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
-use soul_player_host::{Command, TrackView};
+use soul_player_host::Command;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -37,7 +31,6 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
-use crate::views::media_card::{CardSpec, media_card};
 
 /// Width of the Home skeleton's small placeholder tile: one of the band's 2x2
 /// smalls, or one genre placeholder. Close to `grid::MIN_CARD` so the preview
@@ -297,10 +290,9 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         );
     } else {
         content = content
-            .child(band::featured_band(s, p, pane_w, scale))
-            .child(sections::recently_played_section(s, p, scale))
-            .child(sections::genre_discovery_section(s, p, scale))
-            .child(sections::crate_digging(s, p, scale));
+            .child(sections::recently_played_section(s, p, pane_w, scale))
+            .child(sections::genre_discovery_section(s, p, pane_w, scale))
+            .child(sections::crate_digging(s, p, pane_w, scale));
     }
 
     // A trailing spacer gives the last section real scrollable breathing room at
@@ -330,7 +322,7 @@ pub(super) struct SeeAll {
 }
 
 /// A full-width section's title row, with an optional pressable "See all" link on
-/// the trailing edge. Shared by the band, genre-discovery, and crate-digging
+/// the trailing edge. Shared by the recents, genre-discovery, and crate-digging
 /// sections so their headers stay visually and behaviorally identical.
 pub(super) fn section_header(title: &str, see_all: Option<SeeAll>, p: &Palette) -> El {
     // The RIGHT inset home-content drops (so the shelf below bleeds to the edge)
@@ -365,48 +357,6 @@ pub(super) fn section_header(title: &str, see_all: Option<SeeAll>, p: &Palette) 
         );
     }
     r
-}
-
-/// A track tile: the track's cover, title, and artist. Unlike an album tile there
-/// is no track detail page, so the body press plays it directly, same as the hover
-/// overlay. Shared by the featured band (its Time-Capsule big tile and its
-/// Recently-Played smalls) and the Recently-Played shelf.
-pub(super) fn track_tile(
-    s: &State,
-    p: &Palette,
-    key: String,
-    t: &TrackView,
-    card_w: f32,
-    scale: f32,
-) -> El {
-    let title = t.title.clone().unwrap_or_default();
-    let subtitle = t.artist.as_deref().map(str::to_string);
-    let play_id = t.id;
-    media_card(
-        s,
-        p,
-        CardSpec {
-            key,
-            label: title.clone(),
-            title,
-            subtitle,
-            subtitle_artist: None,
-            cover_id: t.id,
-            album: t.album_ref,
-            cover_override: None,
-            circular: false,
-            play_ids: vec![t.id],
-            remote_source: t.remote_source.clone(),
-        },
-        card_w,
-        scale,
-        move |st: &mut State| {
-            st.host.send(Command::PlayContext {
-                ids: vec![play_id],
-                start: 0,
-            });
-        },
-    )
 }
 
 thread_local! {

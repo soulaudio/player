@@ -72,12 +72,9 @@ fn count_home_tiles(rt: &Runtime<State>) -> usize {
     rt.elements()
         .into_iter()
         .filter(|e| {
-            e.key.as_deref().is_some_and(|k| {
-                k.starts_with("album-")
-                    || k.starts_with("genre-tile-")
-                    || k.starts_with("home-band-")
-                    || k.starts_with("home-recents-")
-            })
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("album-") || k.starts_with("genre-tile-"))
         })
         .count()
 }

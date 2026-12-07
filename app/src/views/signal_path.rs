@@ -232,20 +232,32 @@ fn connector(dim: bool, p: &Palette) -> El {
         }))
 }
 
-/// The ReplayGain on/off toggle chip, the one real pipeline toggle today. Off ↔
-/// Track (the full Track/Album choice stays in Settings); flips `replaygain_mode`
-/// via [`set_replaygain_mode`], which persists + pushes it to the host.
+/// The next ReplayGain mode and the on-mode to remember, for the signal-path on/off
+/// toggle, given the current mode and the last non-off mode. Off restores the last
+/// on-mode; any on-mode flips to Off while remembering itself, so a quick off/on from
+/// Album returns to Album rather than collapsing to Track. Pure, so the round-trip is
+/// unit-tested.
+fn rg_toggle_target(
+    current: ReplayGainMode,
+    last_on: ReplayGainMode,
+) -> (ReplayGainMode, ReplayGainMode) {
+    if current == ReplayGainMode::Off {
+        (last_on, last_on)
+    } else {
+        (ReplayGainMode::Off, current)
+    }
+}
+
+/// The ReplayGain on/off toggle chip, the one real pipeline toggle today. Off <-> the
+/// last non-off mode (remembered in `rg_mode_last_on`, so a quick off/on from Album
+/// returns to Album, not Track); the full Track/Album choice stays in Settings. Flips
+/// `replaygain_mode` via [`set_replaygain_mode`], which persists + pushes it to the host.
 fn rg_toggle(mode: ReplayGainMode, p: &Palette) -> El {
     let on = mode != ReplayGainMode::Off;
     let label = if on {
         t!("player.signalPath.on")
     } else {
         t!("player.signalPath.off")
-    };
-    let next = if on {
-        ReplayGainMode::Off
-    } else {
-        ReplayGainMode::Track
     };
     let mut chip = text(label.to_string())
         .font(type_::LABEL)
@@ -256,7 +268,13 @@ fn rg_toggle(mode: ReplayGainMode, p: &Palette) -> El {
         .role("button")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State| set_replaygain_mode(s, next));
+        // Turning off remembers the current (non-off) mode; turning back on restores it,
+        // so a quick off/on from Album returns to Album rather than collapsing to Track.
+        .on_press(move |s: &mut State| {
+            let (next, last_on) = rg_toggle_target(s.replaygain_mode, s.rg_mode_last_on);
+            s.rg_mode_last_on = last_on;
+            set_replaygain_mode(s, next);
+        });
     chip = if on {
         chip.fill(p.primary.alpha(0.16)).color(p.primary)
     } else {
@@ -624,6 +642,19 @@ mod tests {
     use soul_player_host::EqUnit;
 
     use super::*;
+
+    #[test]
+    fn rg_toggle_round_trip_preserves_the_on_mode() {
+        use ReplayGainMode::{Album, Off, Track};
+        // From Album: off remembers Album, on restores it (not Track).
+        let (next, remembered) = rg_toggle_target(Album, Track);
+        assert_eq!((next, remembered), (Off, Album));
+        assert_eq!(rg_toggle_target(Off, remembered).0, Album);
+        // From Track: symmetric.
+        let (next, remembered) = rg_toggle_target(Track, Album);
+        assert_eq!((next, remembered), (Off, Track));
+        assert_eq!(rg_toggle_target(Off, remembered).0, Track);
+    }
 
     fn sp(
         source: SourceFormat,

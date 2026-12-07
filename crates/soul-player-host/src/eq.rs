@@ -105,7 +105,11 @@ impl<K: Sink> DspSink<K> {
     /// the generation) is rare. The lock is held only to read the generation + active
     /// flag (and to clone on the rare change), never across the filter-bank rebuild.
     fn chain_if_changed(&self) -> (Option<DspChain>, bool) {
-        let guard = self.shared.lock().expect("dsp chain mutex");
+        // Poison-tolerant, like the `live_shared` lock in `write`: if the UI thread ever
+        // panicked while holding this lock, keep the audio feeder running on the recovered
+        // chain instead of panicking the feeder too. `set_dsp_chain`'s critical section is
+        // two assignments, so a recovered read is at worst a missed update, not torn data.
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.is_active();
         let changed = (self.applied_gen != Some(guard.generation)).then(|| guard.clone());
         (changed, active)
@@ -169,16 +173,24 @@ impl<K: Sink> Sink for DspSink<K> {
     fn reopen(&mut self, rate: u32) -> Result<(), SinkError> {
         self.inner.reopen(rate)?;
         let info = self.inner.stream_info();
-        if info.sample_rate != self.rate {
+        let new_channels = usize::from(info.channels.max(1));
+        let rate_changed = info.sample_rate != self.rate;
+        // A reopen can change the channel count (a different device), not just the rate.
+        // The analyzer tap and the loudness meter deinterleave by `self.channels`, so a
+        // stale count would mis-read the signal; refresh it (and the channel-dependent
+        // meter) whenever either moves, independent of the rate-driven filter redesign.
+        if rate_changed || new_channels != self.channels {
+            self.channels = new_channels;
+            self.live_meter = LiveLoudnessMeter::new(info.sample_rate, self.channels as u8);
+        }
+        if rate_changed {
             self.rate = info.sample_rate;
-            self.channels = usize::from(info.channels.max(1));
             // Force `sync()` to redesign every unit for the new rate (clearing the old
             // filter bank so no stale history carries across the rate change).
             self.units.clear();
             self.preamps.clear();
             self.applied_gen = None;
             self.analyzer = Analyzer::new(self.rate as f32, self.spectrum.clone());
-            self.live_meter = LiveLoudnessMeter::new(self.rate, self.channels as u8);
         }
         Ok(())
     }
@@ -241,6 +253,36 @@ impl<K: Sink> Sink for DspSink<K> {
     }
 }
 
+/// Clamp every EQ unit's bands and preamp into the legal gain/freq/Q envelope, strip any
+/// non-finite value, and truncate bands to [`MAX_BANDS`]. Live edits and AutoEQ import
+/// already clamp, but a chain loaded from a hand-edited or corrupt config reaches the
+/// real-time biquad unvalidated: an out-of-range gain or preamp drives a full-scale blast
+/// on the next block, and a NaN/inf poisons the filter delay lines until the next seek.
+/// `f32::clamp` passes NaN straight through, so the finite check is load-bearing here, not
+/// redundant. The per-unit preamp is the sharpest edge: it bypasses the core's own band
+/// realizability guard entirely, so this is its only backstop.
+pub(crate) fn sanitize_chain(units: &mut [DspUnit]) {
+    let clamp_finite = |v: f32, lo: f32, hi: f32, fallback: f32| {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            fallback
+        }
+    };
+    for unit in units {
+        let Some(eq) = unit.as_eq_mut() else {
+            continue;
+        };
+        eq.bands.truncate(MAX_BANDS);
+        for b in &mut eq.bands {
+            b.freq = clamp_finite(b.freq, FREQ_MIN, FREQ_MAX, FREQ_MIN);
+            b.gain_db = clamp_finite(b.gain_db, -GAIN_LIMIT_DB, GAIN_LIMIT_DB, 0.0);
+            b.q = clamp_finite(b.q, Q_MIN, Q_MAX, Q_MIN);
+        }
+        eq.preamp_db = clamp_finite(eq.preamp_db, -GAIN_LIMIT_DB, GAIN_LIMIT_DB, 0.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +299,49 @@ mod tests {
             gain_db,
             q,
             enabled: true,
+        }
+    }
+
+    #[test]
+    fn sanitize_chain_clamps_out_of_range_and_strips_non_finite() {
+        // A chain as it could arrive from a hand-edited / corrupt config.toml: a wild
+        // preamp, a NaN/inf band, and an all-out-of-range band.
+        let unit = EqUnit {
+            enabled: true,
+            preamp_db: 100.0, // far past +GAIN_LIMIT_DB: a full-scale blast if unclamped
+            bands: vec![
+                bell(f32::NAN, f32::INFINITY, -5.0), // non-finite freq+gain, negative Q
+                bell(500_000.0, 80.0, 1.0e6),        // freq/gain/Q all out of range
+            ],
+            ..EqUnit::default()
+        };
+        let mut units = vec![DspUnit::Eq(unit)];
+        sanitize_chain(&mut units);
+
+        // `DspUnit` currently has the single `Eq` variant, so this destructuring is
+        // irrefutable (an `else`/`if let` would be a denied `irrefutable_let_patterns`).
+        let DspUnit::Eq(eq) = &units[0];
+        assert!(
+            eq.preamp_db.is_finite() && eq.preamp_db.abs() <= GAIN_LIMIT_DB,
+            "preamp must be clamped and finite, got {}",
+            eq.preamp_db
+        );
+        for b in &eq.bands {
+            assert!(
+                b.freq.is_finite() && (FREQ_MIN..=FREQ_MAX).contains(&b.freq),
+                "freq out of range: {}",
+                b.freq
+            );
+            assert!(
+                b.gain_db.is_finite() && b.gain_db.abs() <= GAIN_LIMIT_DB,
+                "gain out of range: {}",
+                b.gain_db
+            );
+            assert!(
+                b.q.is_finite() && (Q_MIN..=Q_MAX).contains(&b.q),
+                "q out of range: {}",
+                b.q
+            );
         }
     }
 

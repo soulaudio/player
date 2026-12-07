@@ -121,6 +121,7 @@ fn run_admin(config_path: &std::path::Path, cmd: AdminCommand) -> anyhow::Result
         actor: soul_server::command::Actor::Operator,
         rescan: None,
         roots: Some(&roots),
+        metrics: None,
     };
     // clap left the password fields empty (they are `#[arg(skip)]`, never on
     // argv); fill them here from a hidden prompt or piped stdin so a secret
@@ -193,6 +194,27 @@ fn render(output: &CommandOutput) {
                 path.display()
             ),
         },
+        CommandOutput::Status {
+            version,
+            user_count,
+            root_count,
+            metrics,
+        } => {
+            println!("soul-server {version}");
+            println!("users: {user_count}");
+            match root_count {
+                Some(n) => println!("roots: {n}"),
+                None => println!("roots: unavailable"),
+            }
+            match metrics {
+                Some(m) => {
+                    println!("uptime: {}s", m.uptime_secs);
+                    println!("v0 requests: {}", m.v0_requests);
+                    println!("bytes served: {}", m.bytes_served);
+                }
+                None => println!("metrics: unavailable (not a running server)"),
+            }
+        }
     }
 }
 

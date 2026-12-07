@@ -433,6 +433,28 @@ jobs:
           echo "cargo test exited $status"
           exit "$status"
 
+  admin-ui:
+    name: admin UI (build + test)
+    # The soul-server admin UI is an npm/Vite project embedded into the binary
+    # by rust-embed. The Rust `rust` job compiles the server with
+    # `#[allow_missing]`, so it is green without a build; this job type-checks,
+    # unit-tests, and production-builds the frontend so a broken UI fails CI.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/soul-server/admin-ui
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/soul-server/admin-ui/package-lock.json
+      - run: npm ci
+      - name: Type-check, unit test, build
+        run: npm run build && npm test
+
   prose:
     name: prose style
     runs-on: ubuntu-latest
@@ -461,7 +483,8 @@ jobs:
   ci-success:
     name: CI success
     runs-on: ubuntu-latest
-    needs: [rust, rune, rune-windows, rune-wayland, prose, installer-banner]
+    needs:
+      [rust, rune, rune-windows, rune-wayland, admin-ui, prose, installer-banner]
     if: always()
     steps:
       - name: Require all checks to pass
@@ -486,6 +509,7 @@ jobs:
                       "rune=${{ needs.rune.result }}" \
                       "rune-windows=${{ needs.rune-windows.result }}" \
                       "rune-wayland=${{ needs.rune-wayland.result }}" \
+                      "admin-ui=${{ needs.admin-ui.result }}" \
                       "installer-banner=${{ needs.installer-banner.result }}"; do
             job=${pair%%=*}
             result=${pair#*=}

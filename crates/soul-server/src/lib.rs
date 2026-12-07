@@ -5,6 +5,8 @@
 //! concrete adapters.
 #![deny(missing_docs)]
 
+/// The embedded admin single-page app served at `/admin`.
+pub mod admin_ui;
 /// OAuth 2.1 / OIDC authentication: the browser login, token refresh, and user store.
 pub mod auth;
 /// Authorization capabilities (the `--cap` values and, from Phase B, OAuth scopes).
@@ -19,6 +21,9 @@ pub mod domain;
 pub mod index;
 /// Filesystem media access (range reads over the library's track files).
 pub mod media;
+/// Lightweight in-process server metrics (uptime, `/v0` request/byte
+/// counters), read via the `status` admin command.
+pub mod metrics;
 /// The wire protocols the server speaks over HTTP.
 pub mod proto {
     /// The native `/v0` protocol the desktop player speaks.

@@ -6,11 +6,11 @@
 
 use std::process::exit;
 
+mod admin_ui;
 mod gate;
 mod perf;
 
-const USAGE: &str =
-    "usage: cargo xtask <precommit|verify|ci|perf --tier <pr|nightly|all> [--local]>";
+const USAGE: &str = "usage: cargo xtask <precommit|verify|ci|perf --tier <pr|nightly|all> [--local]|build-admin-ui>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
@@ -20,6 +20,7 @@ fn main() {
         "verify" => gate::verify(&rest),
         "ci" => gate::ci(),
         "perf" => perf::perf(&rest),
+        "build-admin-ui" => admin_ui::build(),
         "" => {
             eprintln!("{USAGE}");
             exit(2);

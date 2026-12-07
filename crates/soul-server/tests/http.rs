@@ -1658,6 +1658,67 @@ async fn admin_rescan_forbidden_without_library_manage() {
 }
 
 #[tokio::test]
+async fn admin_status_reports_version_and_live_v0_metrics() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All -> has library:manage
+
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "status");
+    assert_eq!(body["version"], soul_server::version());
+    assert!(
+        body["metrics"].is_object(),
+        "expected a metrics object for a live server, got {body:?}"
+    );
+    assert_eq!(body["metrics"]["v0_requests"], 0);
+
+    // Drive a couple of authenticated `/v0` media reads, then confirm the
+    // instrumentation picked them up.
+    for _ in 0..2 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/index")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let v0_requests = body["metrics"]["v0_requests"]
+        .as_u64()
+        .expect("v0_requests is a number");
+    assert!(
+        v0_requests > 0,
+        "expected v0_requests > 0 after /v0 reads, got {v0_requests}"
+    );
+}
+
+#[tokio::test]
+async fn admin_status_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "streamonly",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "streamonly", "pw").await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn admin_roots_add_list_remove_roundtrip_and_cap_gate() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await; // All -> library:manage
@@ -2131,4 +2192,67 @@ async fn upload_rejects_a_filename_containing_a_colon() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
     assert_eq!(body["error"], "invalid file name");
+}
+
+// ---------------------------------------------------------------------------
+// The embedded admin UI at `/admin` (the router's `fallback`)
+// ---------------------------------------------------------------------------
+
+// The admin API still wins over the UI fallback: an unauthenticated
+// /admin/api/command is a 401 (empty body, from the Authed extractor), never
+// the HTML shell.
+#[tokio::test]
+async fn admin_api_wins_over_ui_fallback() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"command\":\"status\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+// /v0 is unaffected by the fallback.
+#[tokio::test]
+async fn v0_ping_unaffected_by_fallback() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v0/ping")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// With no dist/ embedded (the CI/test default), /admin serves the 503
+// placeholder, and a non-/admin unknown path is a plain 404.
+#[tokio::test]
+async fn admin_root_serves_placeholder_when_unbuilt() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 503 when dist/ is absent, 200 when a build happens to be present on disk
+    // (debug reads disk): accept either so the test is robust to the dev env.
+    assert!(
+        resp.status() == StatusCode::SERVICE_UNAVAILABLE || resp.status() == StatusCode::OK,
+        "unexpected status: {}",
+        resp.status()
+    );
 }

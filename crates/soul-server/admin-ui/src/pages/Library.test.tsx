@@ -168,4 +168,33 @@ test("with only library:upload, the roots/rescan section does not render and roo
   expect(screen.queryByText(/^roots$/i)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /rescan library/i })).not.toBeInTheDocument();
   expect(apiCommandMock).not.toHaveBeenCalled();
+  // The upload section still renders, with no target-root select since
+  // there is no roots list to offer (the server defaults to its first root).
+  expect(screen.getByText(/^upload$/i)).toBeInTheDocument();
+  expect(screen.queryByLabelText(/upload to/i)).not.toBeInTheDocument();
+});
+
+test("with only library:manage, the upload section does not render", async () => {
+  mockCaps(["library:manage"]);
+  setupRootsApi(["/mnt/music"]);
+
+  render(<Library />);
+  await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
+
+  expect(screen.queryByText(/^upload$/i)).not.toBeInTheDocument();
+  expect(screen.queryByLabelText(/choose audio files to upload/i)).not.toBeInTheDocument();
+});
+
+test("with both library:manage and library:upload, the dropzone's target-root select is populated from the fetched roots", async () => {
+  mockCaps(["library:manage", "library:upload"]);
+  setupRootsApi(["/mnt/music", "/mnt/flac"]);
+
+  render(<Library />);
+
+  await waitFor(() => expect(screen.getByLabelText(/upload to/i)).toBeInTheDocument());
+
+  const select = screen.getByLabelText(/upload to/i);
+  expect(select).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "/mnt/music" })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "/mnt/flac" })).toBeInTheDocument();
 });

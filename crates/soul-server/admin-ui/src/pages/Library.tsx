@@ -1,18 +1,23 @@
-// The Library page: manage the server's library roots and trigger a
-// rescan. Roots/rescan require library:manage and are the only section
-// this task builds; Task 2 adds an upload section gated on
-// library:upload, rendered alongside (see the seam comment in the
-// `Library` component below). Every mutation here is an existing admin
-// command (roots_list/roots_add/roots_remove/rescan) called through
-// `apiCommand`; the server is the authority on whether a path is a
-// readable directory, so a rejection's message is shown verbatim rather
-// than reimplemented client-side.
+// The Library page: manage the server's library roots, trigger a rescan,
+// and upload audio files. Roots/rescan require library:manage; upload
+// requires library:upload. The two sections are independent, so a caller
+// with only one capability sees just that section. Every roots/rescan
+// mutation here is an existing admin command
+// (roots_list/roots_add/roots_remove/rescan) called through `apiCommand`;
+// the server is the authority on whether a path is a readable directory,
+// so a rejection's message is shown verbatim rather than reimplemented
+// client-side. RootsSection reports its roots up to this component (via
+// onRootsChange) so UploadDropzone can offer them as the target-root
+// select when the caller also holds library:manage; a caller without it
+// never sees RootsSection mount, so the select is simply omitted and the
+// server defaults to its first configured root.
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, AuthRequiredError, apiCommand } from "../api";
 import { useAuth } from "../auth";
 import type { CommandOutput } from "../types";
 import ConfirmDialog from "../components/ConfirmDialog";
 import Modal from "../components/Modal";
+import UploadDropzone from "../components/UploadDropzone";
 
 type RootsOutput = Extract<CommandOutput, { output: "roots" }>;
 type RescannedOutput = Extract<CommandOutput, { output: "rescanned" }>;
@@ -130,8 +135,11 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
  * The library:manage section: the roots list (with add/remove) and the
  * rescan control. Not mounted at all when the caller lacks library:manage,
  * so it never fires roots_list for a caller who would just get a 403.
+ * Reports every roots list it holds up to the Library page via
+ * `onRootsChange`, so UploadDropzone's target-root select (shown only
+ * alongside this section) can stay in sync without a second fetch.
  */
-function RootsSection() {
+function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => void }) {
   const [roots, setRoots] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -143,12 +151,20 @@ function RootsSection() {
   const [rescanning, setRescanning] = useState(false);
   const [rescanNote, setRescanNote] = useState<string | null>(null);
 
+  const applyRoots = useCallback(
+    (next: string[]) => {
+      setRoots(next);
+      onRootsChange(next);
+    },
+    [onRootsChange],
+  );
+
   const fetchRoots = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const result = await apiCommand<RootsOutput>({ command: "roots_list" });
-      setRoots(result.roots);
+      applyRoots(result.roots);
     } catch (err) {
       if (err instanceof AuthRequiredError) {
         // The auth store already flipped isAuthed to false on this same
@@ -159,7 +175,7 @@ function RootsSection() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyRoots]);
 
   useEffect(() => {
     fetchRoots();
@@ -167,7 +183,7 @@ function RootsSection() {
 
   async function handleAddRoot(path: string) {
     const result = await apiCommand<RootsOutput>({ command: "roots_add", path });
-    setRoots(result.roots);
+    applyRoots(result.roots);
   }
 
   function closeRemoveDialog() {
@@ -186,7 +202,7 @@ function RootsSection() {
         command: "roots_remove",
         path: removingRoot,
       });
-      setRoots(result.roots);
+      applyRoots(result.roots);
       setRemovingRoot(null);
     } catch (err) {
       setRemoveError(describeError(err, "Could not remove the root. Try again."));
@@ -286,6 +302,11 @@ function RootsSection() {
 
 export default function Library() {
   const { can } = useAuth();
+  // Owned here (not inside RootsSection) so UploadDropzone's target-root
+  // select can see the same roots list without a second roots_list fetch.
+  // Stays null when RootsSection never mounts (no library:manage), which
+  // is exactly when the select should be omitted.
+  const [rootsForUpload, setRootsForUpload] = useState<string[] | null>(null);
 
   return (
     <div className="flex flex-col gap-6">
@@ -297,14 +318,9 @@ export default function Library() {
         </p>
       </div>
 
-      {can("library:manage") && <RootsSection />}
+      {can("library:manage") && <RootsSection onRootsChange={setRootsForUpload} />}
 
-      {/*
-       * Seam for Task 2: an upload section gated on can("library:upload"),
-       * rendered here as a second card so a caller with both capabilities
-       * sees roots + rescan + upload, and a caller with only one sees just
-       * their section.
-       */}
+      {can("library:upload") && <UploadDropzone roots={rootsForUpload} />}
     </div>
   );
 }

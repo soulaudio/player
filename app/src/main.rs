@@ -6443,6 +6443,16 @@ fn main() -> anyhow::Result<()> {
         })
         .init(move || {
             let mut s = State::new(init_host.clone());
+            // Vary the Home re-roll seeds PER LAUNCH, so the random genre-discovery and
+            // crate-digging picks differ each time the app opens (otherwise every launch
+            // shows the same genre). `State::new`'s fixed default stays, so tests and
+            // `--snap` scenes remain deterministic; only the real app seeds from the clock.
+            // A nanosecond read is ample entropy; the pick layer hashes it (splitmix).
+            let boot = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            s.home_seed = boot | 1;
+            s.home_genre_seed = boot.rotate_left(32) | 1;
             apply_locale(&s.locale_pref);
             s.crashed_last_session = crashed_last_session;
             s.move_offer = move_offer.clone();

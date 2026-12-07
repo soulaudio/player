@@ -105,7 +105,11 @@ impl<K: Sink> DspSink<K> {
     /// the generation) is rare. The lock is held only to read the generation + active
     /// flag (and to clone on the rare change), never across the filter-bank rebuild.
     fn chain_if_changed(&self) -> (Option<DspChain>, bool) {
-        let guard = self.shared.lock().expect("dsp chain mutex");
+        // Poison-tolerant, like the `live_shared` lock in `write`: if the UI thread ever
+        // panicked while holding this lock, keep the audio feeder running on the recovered
+        // chain instead of panicking the feeder too. `set_dsp_chain`'s critical section is
+        // two assignments, so a recovered read is at worst a missed update, not torn data.
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.is_active();
         let changed = (self.applied_gen != Some(guard.generation)).then(|| guard.clone());
         (changed, active)
@@ -169,16 +173,24 @@ impl<K: Sink> Sink for DspSink<K> {
     fn reopen(&mut self, rate: u32) -> Result<(), SinkError> {
         self.inner.reopen(rate)?;
         let info = self.inner.stream_info();
-        if info.sample_rate != self.rate {
+        let new_channels = usize::from(info.channels.max(1));
+        let rate_changed = info.sample_rate != self.rate;
+        // A reopen can change the channel count (a different device), not just the rate.
+        // The analyzer tap and the loudness meter deinterleave by `self.channels`, so a
+        // stale count would mis-read the signal; refresh it (and the channel-dependent
+        // meter) whenever either moves, independent of the rate-driven filter redesign.
+        if rate_changed || new_channels != self.channels {
+            self.channels = new_channels;
+            self.live_meter = LiveLoudnessMeter::new(info.sample_rate, self.channels as u8);
+        }
+        if rate_changed {
             self.rate = info.sample_rate;
-            self.channels = usize::from(info.channels.max(1));
             // Force `sync()` to redesign every unit for the new rate (clearing the old
             // filter bank so no stale history carries across the rate change).
             self.units.clear();
             self.preamps.clear();
             self.applied_gen = None;
             self.analyzer = Analyzer::new(self.rate as f32, self.spectrum.clone());
-            self.live_meter = LiveLoudnessMeter::new(self.rate, self.channels as u8);
         }
         Ok(())
     }

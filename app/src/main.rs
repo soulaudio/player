@@ -1247,6 +1247,11 @@ struct State {
     /// ReplayGain preamp in dB (persisted), a constant offset on top of the mode's
     /// gain. Rendered as a slider in Settings → ReplayGain.
     replaygain_preamp: f32,
+    /// The non-`Off` ReplayGain mode to restore when the signal-path on/off toggle is
+    /// flipped back on, so a quick off/on from Album mode returns to Album rather than
+    /// collapsing to Track. Session-only (the persisted mode carries across launches);
+    /// seeded from the loaded mode.
+    rg_mode_last_on: ReplayGainMode,
     /// Saved audio profiles: each a named snapshot of the whole DSP chain, with one
     /// active. The *active* one's chain is the live `dsp_units`; editing writes back
     /// through to it (auto-save). The set, its switching and the exchange format all
@@ -1734,6 +1739,11 @@ impl State {
             exclusive_strict: config::load_output_exclusive_strict(),
             replaygain_mode,
             replaygain_preamp,
+            rg_mode_last_on: if replaygain_mode == ReplayGainMode::Off {
+                ReplayGainMode::Track
+            } else {
+                replaygain_mode
+            },
             dsp_units,
             dsp_expanded,
             eq_bands_expanded,

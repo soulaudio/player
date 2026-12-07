@@ -1,9 +1,15 @@
 // Login/logout and capability helpers for the admin UI, built on top of the
 // token store in api.ts. Capabilities are exposed through a tiny
 // subscribable store so useAuth() (useSyncExternalStore) and non-React
-// callers (RequireAuth, future nav) stay in sync without prop drilling.
+// callers (RequireAuth, the nav) stay in sync without prop drilling.
 import { useSyncExternalStore } from "react";
-import { ApiError, clearTokens, getAccessToken, setTokens } from "./api";
+import {
+  ApiError,
+  clearTokens,
+  getAccessToken,
+  setTokens,
+  subscribeTokens,
+} from "./api";
 import type { Capability, TokenPair } from "./types";
 
 interface AuthSnapshot {
@@ -12,15 +18,43 @@ interface AuthSnapshot {
 }
 
 let caps: Set<Capability> = new Set();
-let snapshot: AuthSnapshot = { isAuthed: false, caps };
+let snapshot: AuthSnapshot = { isAuthed: getAccessToken() !== null, caps };
 const listeners = new Set<() => void>();
 
-function publish(): void {
-  snapshot = { isAuthed: getAccessToken() !== null, caps };
+/**
+ * Derives the current snapshot live from the token store rather than from a
+ * value cached at login/logout time, so a background token loss (a failed
+ * silent refresh inside api.ts's `authedFetch`/`tryRefresh`) is reflected
+ * the next time anything reads the store, not only on an explicit login()
+ * or logout() call. Referentially stable: a new object is only allocated
+ * when `isAuthed` actually flips (or `caps` changes), so
+ * useSyncExternalStore does not re-render on every call.
+ */
+function getSnapshot(): AuthSnapshot {
+  const isAuthed = getAccessToken() !== null;
+  if (isAuthed !== snapshot.isAuthed) {
+    if (!isAuthed) {
+      caps = new Set();
+    }
+    snapshot = { isAuthed, caps };
+  } else if (snapshot.caps !== caps) {
+    snapshot = { isAuthed, caps };
+  }
+  return snapshot;
+}
+
+function notify(): void {
   for (const listener of listeners) {
     listener();
   }
 }
+
+// The token store (api.ts) is the single source of truth for "are we
+// signed in". Subscribing here means ANY token loss, not just an explicit
+// login()/logout() call below, flips useAuth().isAuthed: a background
+// refresh failure inside authedFetch calls api.ts's clearTokens(), which
+// notifies this subscription the same way logout() does.
+subscribeTokens(notify);
 
 function parseScope(scope: string): Set<Capability> {
   return new Set(scope.split(" ").filter(Boolean) as Capability[]);
@@ -50,31 +84,32 @@ export async function login(username: string, password: string): Promise<void> {
   }
 
   const pair = (await res.json()) as TokenPair;
-  setTokens(pair);
   caps = parseScope(pair.scope);
-  publish();
+  setTokens(pair);
 }
 
 /** Clears the session and sends the browser back to the login route. */
 export function logout(): void {
   clearTokens();
-  caps = new Set();
-  publish();
   window.location.assign("/admin/login");
 }
 
-/** True when the stored capabilities include `cap` or the wildcard `*`. */
+/**
+ * True when the stored capabilities include `cap` or the wildcard `*`.
+ * Checks the token store directly (not only the cached `caps` set) so a
+ * background token loss revokes capabilities immediately, even before
+ * anything has re-read the reactive snapshot above.
+ */
 export function can(cap: Capability): boolean {
+  if (getAccessToken() === null) {
+    return false;
+  }
   return caps.has("*") || caps.has(cap);
 }
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
-}
-
-function getSnapshot(): AuthSnapshot {
-  return snapshot;
 }
 
 /** React hook exposing the current auth state and the `can` predicate. */

@@ -30,15 +30,37 @@ export class AuthRequiredError extends Error {
 
 let tokens: TokenPair | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
+const tokenListeners = new Set<() => void>();
+
+/**
+ * Subscribes to changes in the token store, whether from an explicit
+ * login/logout or a background refresh failure inside `authedFetch` /
+ * `tryRefresh`. This is the single notification point `auth.ts` hangs its
+ * reactive `useAuth()` store off of, so token loss anywhere (not just an
+ * explicit logout) is reflected, not only the login/logout call sites.
+ * Returns an unsubscribe function.
+ */
+export function subscribeTokens(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => tokenListeners.delete(listener);
+}
+
+function notifyTokensChanged(): void {
+  for (const listener of tokenListeners) {
+    listener();
+  }
+}
 
 /** Stores the token pair returned by login or refresh. */
 export function setTokens(pair: TokenPair): void {
   tokens = pair;
+  notifyTokensChanged();
 }
 
 /** Drops the stored token pair. */
 export function clearTokens(): void {
   tokens = null;
+  notifyTokensChanged();
 }
 
 /** The current access token, or null when signed out. */

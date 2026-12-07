@@ -142,6 +142,7 @@ pub fn router(state: AppState) -> Router {
                 crate::command::MAX_UPLOAD_BYTES.saturating_add(1 << 20) as usize,
             )),
         )
+        .fallback(crate::admin_ui::fallback)
         .with_state(state)
 }
 

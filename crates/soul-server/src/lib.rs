@@ -5,6 +5,8 @@
 //! concrete adapters.
 #![deny(missing_docs)]
 
+/// The embedded admin single-page app served at `/admin`.
+pub mod admin_ui;
 /// OAuth 2.1 / OIDC authentication: the browser login, token refresh, and user store.
 pub mod auth;
 /// Authorization capabilities (the `--cap` values and, from Phase B, OAuth scopes).

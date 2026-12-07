@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+/*
+ * Soul Audio brand palette, ported verbatim from app/src/theme.rs (Day/Night).
+ * The Rune head decodes these hex literals to linear sRGB for the GPU; the
+ * browser wants plain sRGB, so the hex values drop straight in with no
+ * conversion. This file is the single source for both the app and the
+ * (Phase D) server-rendered login page.
+ */
+:root {
+  --bg: #fbfaf8;
+  --fg: #2c2621;
+  --card: #f7f6f2;
+  --primary: #563c29;
+  --accent: #c07859;
+  --muted: #f0eeea;
+  --border: #e5e1dc;
+  --text-secondary: #6b6157;
+  --online: #4f8a5b;
+  --warning: #b5811f;
+  --danger: #b23a32;
+  --format-lossless: #3f7cab;
+  --format-dsd: #8a4fa3;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #110f1a;
+    --fg: #e9e9ed;
+    --card: #1b1825;
+    --primary: #ac94db;
+    --accent: #dd9a3c;
+    --muted: #221f2d;
+    --border: #2a2735;
+    --text-secondary: #9a94ab;
+    --online: #7fd99a;
+    --warning: #e3b655;
+    --danger: #e2726a;
+    --format-lossless: #7fb8e8;
+    --format-dsd: #c678dd;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #110f1a;
+  --fg: #e9e9ed;
+  --card: #1b1825;
+  --primary: #ac94db;
+  --accent: #dd9a3c;
+  --muted: #221f2d;
+  --border: #2a2735;
+  --text-secondary: #9a94ab;
+  --online: #7fd99a;
+  --warning: #e3b655;
+  --danger: #e2726a;
+  --format-lossless: #7fb8e8;
+  --format-dsd: #c678dd;
+}
+
+:root[data-theme="light"] {
+  --bg: #fbfaf8;
+  --fg: #2c2621;
+  --card: #f7f6f2;
+  --primary: #563c29;
+  --accent: #c07859;
+  --muted: #f0eeea;
+  --border: #e5e1dc;
+  --text-secondary: #6b6157;
+  --online: #4f8a5b;
+  --warning: #b5811f;
+  --danger: #b23a32;
+  --format-lossless: #3f7cab;
+  --format-dsd: #8a4fa3;
+}
+
+/* Expose the tokens to Tailwind v4 utilities (bg-bg, text-fg, border-border, ...). */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
+  --color-card: var(--card);
+  --color-primary: var(--primary);
+  --color-accent: var(--accent);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-text-secondary: var(--text-secondary);
+  --color-online: var(--online);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-format-lossless: var(--format-lossless);
+  --color-format-dsd: var(--format-dsd);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}

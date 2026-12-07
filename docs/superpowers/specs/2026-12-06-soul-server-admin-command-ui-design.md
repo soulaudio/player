@@ -17,7 +17,7 @@ a command reachable identically from the CLI and the web.
 | D2 | Admin authorization | **Capability model, fully enforced in v1.** Per-user `caps: Vec<Capability>`; roles are presets, not stored; first user gets `*`. Enforced via OAuth token scopes. |
 | D3 | Theme | **Reuse the Soul Audio Day/Night brand palette** (ported from `app/rune/src/theme.rs`) as CSS variables, shared by the app and the login page. |
 | D4 | Frontend delivery | **Embed the Vite `dist/` in the binary** and serve at `/admin` (single binary + single container; reverse-proxy friendly). Research-backed: matches Rauthy/Atuin/Navidrome/Miniflux/Gitea. |
-| D5 | Web auth | **Reuse the existing OAuth 2.1 / PKCE server**; the SPA is a public client; the themed `/authorize` page serves both the desktop client and the web UI. |
+| D5 | Web auth | SUPERSEDED (see Addendum 2026-12-06 at the end). Original: reuse the existing OAuth 2.1 / PKCE server, SPA as a public client, themed `/authorize` serves both. Corrected: a first-party `POST /admin/api/login` for the web UI (the existing redirect flow is loopback + single-client, built for the desktop app, so a browser SPA cannot use it). |
 | D6 | Roots storage | Managed JSON store owned by the command layer, seeded from `config.toml` on first run (user-authored TOML left untouched). |
 | D7 | UI localisation | **English-only for v1** (i18n deferred; the desktop app's rust-i18n stack is not shared here). |
 | D8 | Web token storage | **In-memory access token, redirect-to-login on 401** for v1; httpOnly-cookie refresh is a documented hardening follow-up (see §11). |
@@ -271,3 +271,32 @@ New crate deps (smallest that do the job, per the project's dependency ethos): `
 Runtime-configurable base path; UI i18n; httpOnly-cookie refresh (hardening follow-up); Subsonic-compat shim
 (the reserved `subsonic_secret` field is untouched); per-user *private* libraries / quotas; shared playlists
 (the capability seam is in place, so `PlaylistsShare` + a command land when the feature does).
+
+## Addendum 2026-12-06: web auth correction (supersedes D5 and section 8)
+
+A pre-implementation review of the live code found the existing OAuth `/authorize` + `/token` flow is
+hard-wired for exactly one client, the desktop app: `client_id` must be the literal `"soul-player"` (no client
+registry) and `redirect_uri` must be a loopback URL (`http://127.0.0.1...` or `[::1]`, scheme `http` only).
+A browser admin SPA served from the server's own `https://` origin is rejected with 400, so D5's "the SPA
+reuses the existing redirect flow" is not achievable without broadening the OAuth server. Decision (approved
+2026-12-06): the web UI authenticates via a first-party, same-origin login endpoint instead. The auth-code /
+PKCE redirect exists to protect third-party public clients; the admin UI is first-party and same-origin, so it
+gains nothing from the redirect dance.
+
+Corrected contract:
+- New `POST /admin/api/login` (JSON `{ "username", "password" }`): verifies via the existing blocking Argon2id
+  `verify_credentials`, IP-throttled through the same `state.throttle` as `/authorize` POST (429 on trip), and
+  on success mints the same token pair as `/token` (reusing `mint_token_pair` / caps -> scope). Response is the
+  existing `TokenSuccess` shape: `{ access_token, token_type: "Bearer", expires_in, refresh_token, scope }`.
+  401 on bad credentials (JSON `{ "error": "invalid_credentials" }`), 429 when throttled.
+- Token refresh reuses the existing `POST /token` with `grant_type=refresh_token` (form-urlencoded), which is
+  NOT client_id/redirect-gated, so the SPA can refresh without any OAuth server change.
+- The desktop OAuth 2.1 loopback flow is UNCHANGED. The server-rendered `/authorize` login page remains for the
+  desktop client and is what Phase D restyles. The web SPA gets its own themed login route (Phase C) that POSTs
+  to `/admin/api/login`; both share the same `theme.css` tokens, so both login screens look like one product.
+- Token handling (per D8): access token in memory; the refresh token is held in memory and used to silently
+  renew on a 401 once, else redirect to the SPA login route. httpOnly-cookie refresh remains the documented
+  hardening follow-up.
+
+This adds one small backend endpoint to Phase C (folded into the auth slice) and one SPA login page; it removes
+the need to touch the OAuth client/redirect validation at all.

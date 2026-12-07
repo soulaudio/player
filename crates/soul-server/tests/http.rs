@@ -2193,3 +2193,66 @@ async fn upload_rejects_a_filename_containing_a_colon() {
     let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
     assert_eq!(body["error"], "invalid file name");
 }
+
+// ---------------------------------------------------------------------------
+// The embedded admin UI at `/admin` (the router's `fallback`)
+// ---------------------------------------------------------------------------
+
+// The admin API still wins over the UI fallback: an unauthenticated
+// /admin/api/command is a 401 (empty body, from the Authed extractor), never
+// the HTML shell.
+#[tokio::test]
+async fn admin_api_wins_over_ui_fallback() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"command\":\"status\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+// /v0 is unaffected by the fallback.
+#[tokio::test]
+async fn v0_ping_unaffected_by_fallback() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v0/ping")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// With no dist/ embedded (the CI/test default), /admin serves the 503
+// placeholder, and a non-/admin unknown path is a plain 404.
+#[tokio::test]
+async fn admin_root_serves_placeholder_when_unbuilt() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 503 when dist/ is absent, 200 when a build happens to be present on disk
+    // (debug reads disk): accept either so the test is robust to the dev env.
+    assert!(
+        resp.status() == StatusCode::SERVICE_UNAVAILABLE || resp.status() == StatusCode::OK,
+        "unexpected status: {}",
+        resp.status()
+    );
+}

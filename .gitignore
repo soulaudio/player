@@ -74,3 +74,9 @@ packaging/flathub/cargo-sources.json
 *.tfstate.*
 *.tfvars
 !*.tfvars.example
+
+# soul-server admin UI (npm project, not a cargo member): dependencies and the
+# Vite build output. dist/ is embedded into the binary at build time by
+# rust-embed, rebuilt by `cargo xtask build-admin-ui` and in CI.
+/crates/soul-server/admin-ui/node_modules/
+/crates/soul-server/admin-ui/dist/

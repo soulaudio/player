@@ -1177,25 +1177,42 @@ fn render_login_form(valid: &ValidAuthorize, error: Option<&str>) -> Response {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in</title>
 <style>
-:root {{ color-scheme: light dark; }}
-body {{ font-family: system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#f4f4f6; }}
-.card {{ width:min(360px,90vw); box-sizing:border-box; padding:26px 28px 24px; border-radius:14px; background:#fff; box-shadow:0 8px 30px rgba(0,0,0,.12); }}
-h1 {{ font-size:1.15rem; margin:0 0 2px; }}
-.sub {{ margin:0 0 6px; opacity:.6; font-size:.82rem; }}
-label {{ display:block; font-size:.78rem; opacity:.75; margin:14px 0 5px; }}
-input {{ display:block; width:100%; box-sizing:border-box; padding:10px 12px; border-radius:9px; border:1px solid rgba(128,128,128,.4); background:transparent; color:inherit; font-size:.95rem; }}
-input:focus {{ outline:2px solid #8b7ff0; outline-offset:1px; border-color:transparent; }}
-button {{ margin-top:20px; width:100%; padding:11px; border:0; border-radius:9px; background:#8b7ff0; color:#fff; font-size:.95rem; font-weight:600; cursor:pointer; }}
-button:hover {{ background:#796ced; }}
-.error {{ color:#d9534f; font-size:.85rem; margin:8px 0 0; }}
-@media (prefers-color-scheme: dark) {{
-  body {{ background:#17171c; color:#e8e8ee; }}
-  .card {{ background:#22222a; box-shadow:0 8px 30px rgba(0,0,0,.45); }}
+:root {{
+  color-scheme: light dark;
+  --bg:#fbfaf8; --card:#f7f6f2; --fg:#2c2621; --accent:#c07859; --accent-fg:#1b140f;
+  --border:#e5e1dc; --muted:#6b6157; --danger:#b23a32;
 }}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg:#110f1a; --card:#1b1825; --fg:#e9e9ed; --accent:#dd9a3c; --accent-fg:#1b140f;
+    --border:#2a2735; --muted:#9a94ab; --danger:#e2726a;
+  }}
+}}
+* {{ box-sizing:border-box; }}
+body {{ font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--fg); }}
+.card {{ width:min(380px,92vw); padding:28px 30px 26px; border-radius:16px; background:var(--card); border:1px solid var(--border); box-shadow:0 10px 34px rgba(0,0,0,.14); }}
+.brand {{ display:flex; align-items:center; gap:10px; margin:0 0 4px; }}
+.brand svg {{ color:var(--accent); flex:0 0 auto; }}
+.brand .name {{ font-weight:700; font-size:.98rem; line-height:1.1; }}
+.brand .tag {{ font-size:.66rem; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); }}
+hr {{ border:0; border-top:1px solid var(--border); margin:16px 0 4px; }}
+h1 {{ font-size:1.16rem; margin:12px 0 2px; }}
+.sub {{ margin:0 0 6px; color:var(--muted); font-size:.82rem; }}
+label {{ display:block; font-size:.78rem; color:var(--muted); margin:14px 0 5px; }}
+input {{ display:block; width:100%; padding:10px 12px; border-radius:9px; border:1px solid var(--border); background:transparent; color:inherit; font-size:.95rem; }}
+input:focus {{ outline:2px solid var(--accent); outline-offset:1px; border-color:transparent; }}
+button {{ margin-top:22px; width:100%; padding:11px; border:0; border-radius:9px; background:var(--accent); color:var(--accent-fg); font-size:.95rem; font-weight:600; cursor:pointer; }}
+button:hover {{ filter:brightness(1.05); }}
+.error {{ color:var(--danger); font-size:.85rem; margin:10px 0 0; }}
 </style>
 </head>
 <body>
 <form class="card" method="post" action="/authorize">
+<div class="brand">
+<svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><rect x="2" y="9" width="3" height="11" rx="1.5" fill="currentColor"/><rect x="7" y="5" width="3" height="15" rx="1.5" fill="currentColor"/><rect x="12" y="2" width="3" height="18" rx="1.5" fill="currentColor"/><rect x="17" y="11" width="3" height="9" rx="1.5" fill="currentColor"/></svg>
+<div><div class="name">Soul Audio</div><div class="tag">Remote source</div></div>
+</div>
+<hr>
 <h1>Sign in to soul-player</h1>
 <p class="sub">Connecting a remote source</p>
 {error_html}

@@ -509,6 +509,19 @@ async fn oauth_authorization_code_and_refresh_flow_end_to_end() {
         html.contains(r#"type="password""#),
         "expected a password field, got {html}"
     );
+    // The login page is themed with the Soul Audio brand palette, but the
+    // restyle must not disturb the OAuth form contract it renders.
+    assert!(
+        html.contains("#c07859"),
+        "expected the brand accent color, got {html}"
+    );
+    assert!(
+        html.contains("Soul Audio"),
+        "expected the brand mark, got {html}"
+    );
+    assert!(html.contains(r#"name="code_challenge""#));
+    assert!(html.contains(r#"name="state""#));
+    assert!(html.contains(r#"action="/authorize""#));
 
     // Step 2: POST /authorize with correct creds -> 302 to redirect_uri with
     // a code + the echoed state.

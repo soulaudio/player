@@ -88,7 +88,10 @@ fn response(status: StatusCode, content_type: &str, cache: &str, body: Vec<u8>) 
 /// - any other `/admin/...` with a file-like last segment: the asset, else `404`.
 /// - any other extension-less `/admin/...`: `index.html` (SPA deep link).
 pub fn serve(path: &str, assets: &impl AssetSource) -> Response {
-    let Some(rest) = path.strip_prefix("/admin") else {
+    let Some(rest) = path
+        .strip_prefix("/admin")
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+    else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::empty())
@@ -217,6 +220,15 @@ mod tests {
     #[tokio::test]
     async fn non_admin_path_is_404() {
         let resp = serve("/nope", &fixture());
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_prefix_boundary_is_404() {
+        // "/administrators" shares the "/admin" prefix but is not an "/admin"
+        // path; strip_prefix alone would leave "istrators" and fall through to
+        // the SPA shell. Only an exact "/admin" or an "/admin/..." path matches.
+        let resp = serve("/administrators", &fixture());
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

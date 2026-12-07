@@ -4,11 +4,16 @@
 // varies is which capabilities that session carries.
 import { Outlet } from "react-router-dom";
 import { logout, useAuth } from "../auth";
+import { hasAdminAccess } from "../nav";
 import Nav from "./Nav";
 
-const ADMIN_CAPS = ["library:manage", "users:manage", "library:upload"] as const;
-
-function NoAdminAccess() {
+/**
+ * Shown when a signed-in caller holds no capability any nav section gates
+ * on. Exported so main.tsx's index-route redirect can render the identical
+ * panel for a no-access caller instead of bouncing to a route that would
+ * just land back here (which would be a redirect loop).
+ */
+export function NoAdminAccess() {
   return (
     <div className="mx-auto max-w-md rounded-2xl border border-border bg-card p-8 text-center">
       <h1 className="text-lg font-semibold text-fg">
@@ -25,7 +30,7 @@ function NoAdminAccess() {
 
 export default function AppLayout() {
   const { can } = useAuth();
-  const hasAdminAccess = ADMIN_CAPS.some(can);
+  const canAccessAdmin = hasAdminAccess(can);
 
   return (
     <div className="flex min-h-full flex-col md:flex-row">
@@ -49,7 +54,7 @@ export default function AppLayout() {
           </button>
         </header>
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          {hasAdminAccess ? <Outlet /> : <NoAdminAccess />}
+          {canAccessAdmin ? <Outlet /> : <NoAdminAccess />}
         </main>
       </div>
     </div>

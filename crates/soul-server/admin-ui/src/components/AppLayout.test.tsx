@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { firstPermittedPath } from "../nav";
 import type { Capability } from "../types";
 
 const useAuthMock = vi.fn();
@@ -72,4 +73,22 @@ test("the sign-out button calls logout", () => {
   fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
 
   expect(logoutMock).toHaveBeenCalledTimes(1);
+});
+
+test("firstPermittedPath sends a users:manage-only caller to /users", () => {
+  const can = (cap: Capability) => cap === "users:manage";
+
+  expect(firstPermittedPath(can)).toBe("/users");
+});
+
+test("firstPermittedPath sends a library:manage caller to the Dashboard path", () => {
+  const can = (cap: Capability) => cap === "library:manage";
+
+  expect(firstPermittedPath(can)).toBe("/");
+});
+
+test("firstPermittedPath returns null when no section is permitted", () => {
+  const can = (cap: Capability) => cap === "stream";
+
+  expect(firstPermittedPath(can)).toBeNull();
 });

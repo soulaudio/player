@@ -3,18 +3,12 @@
 // actually use (the server still enforces this per command; this is UX
 // only). The active item's tick mark echoes the level-meter motif on the
 // login page, a small nod to the signal-path idea the rest of the product
-// is built around.
+// is built around. The section list itself (paths, labels, capability
+// gates) lives in ../nav so AppLayout and main.tsx share the same source.
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
+import { NAV_ENTRIES, type NavIconKey } from "../nav";
 import type { Capability } from "../types";
-
-interface NavEntry {
-  to: string;
-  label: string;
-  end?: boolean;
-  caps: Capability[];
-  icon: ReactNode;
-}
 
 const ICON_PROPS = {
   viewBox: "0 0 24 24",
@@ -53,27 +47,11 @@ function LibraryIcon() {
   );
 }
 
-const NAV_ENTRIES: NavEntry[] = [
-  {
-    to: "/",
-    label: "Dashboard",
-    end: true,
-    caps: ["library:manage"],
-    icon: <DashboardIcon />,
-  },
-  {
-    to: "/users",
-    label: "Users",
-    caps: ["users:manage"],
-    icon: <UsersIcon />,
-  },
-  {
-    to: "/library",
-    label: "Library",
-    caps: ["library:manage", "library:upload"],
-    icon: <LibraryIcon />,
-  },
-];
+const ICONS: Record<NavIconKey, ReactNode> = {
+  dashboard: <DashboardIcon />,
+  users: <UsersIcon />,
+  library: <LibraryIcon />,
+};
 
 interface NavProps {
   can: (cap: Capability) => boolean;
@@ -94,8 +72,8 @@ export default function Nav({ can }: NavProps) {
     >
       {items.map((item) => (
         <NavLink
-          key={item.to}
-          to={item.to}
+          key={item.path}
+          to={item.path}
           end={item.end}
           className={({ isActive }) =>
             `relative flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
@@ -113,7 +91,7 @@ export default function Nav({ can }: NavProps) {
                   isActive ? "opacity-100" : "opacity-0"
                 }`}
               />
-              {item.icon}
+              {ICONS[item.icon]}
               {item.label}
             </>
           )}

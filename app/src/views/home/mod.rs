@@ -51,7 +51,7 @@ const CRATE_HEIGHT: f32 = 160.0;
 /// sits flush against the window bottom, a comfortable page end in the spirit of
 /// Spotify's Home. Noticeably deeper than the section gap (a single XXL read as
 /// tight once the page scrolled).
-const HOME_BOTTOM_PAD: f32 = 3.0 * space::XXL;
+const HOME_BOTTOM_PAD: f32 = space::XXL;
 
 /// Home's cold-first-visit SKELETON (F-P1): the greeting over a muted summary bar and
 /// muted placeholders shaped like the real bento (a big tile beside a 2x2 of small

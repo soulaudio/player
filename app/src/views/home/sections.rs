@@ -48,12 +48,19 @@ const SHELF_CARD_MIN: f32 = 120.0;
 const SHELF_CARD_MAX: f32 = 200.0;
 
 /// The shelf card width for a pane: ~5 across, clamped to [`SHELF_CARD_MIN`] /
-/// [`SHELF_CARD_MAX`]. The cover is DECODED at exactly this width (album_card ->
-/// media_card), so sizing the card to the pane also keeps covers crisp at every
-/// window size (the texture matches the drawn size instead of being upscaled).
+/// [`SHELF_CARD_MAX`].
 fn shelf_card_w(pane_w: f32) -> f32 {
     ((pane_w - 2.0 * space::PANE) / 5.0).clamp(SHELF_CARD_MIN, SHELF_CARD_MAX)
 }
+
+/// Decode-scale floor for shelf covers. `media_card` decodes a cover at
+/// `card_w * scale` device px; the window's reported `scale` can under-state the
+/// real display DPI (e.g. a scaled Windows desktop), which left covers soft/
+/// pixelated. Decoding at AT LEAST 2x the card width lands the 512-px thumb bucket
+/// for a full-size card, so covers stay crisp even when the card is drawn larger
+/// than its logical width. The card's own size is unchanged (this only feeds the
+/// cover's resolution).
+const SHELF_COVER_SCALE_MIN: f32 = 2.0;
 
 /// Pin a shelf card to exactly `card_w`. `media_card` cards carry a `grow`, so inside
 /// a `scroll_x` row (whose content fills at least the viewport) they stretch and then
@@ -95,8 +102,10 @@ pub(super) fn recently_played_section(s: &State, p: &Palette, pane_w: f32, scale
         .scroll_x();
     for (i, a) in albums.iter().enumerate() {
         let n = RECENTS_SLOT_BASE + i;
-        let card =
-            super::card_drag_scroll(album_card(s, p, n, a, card_w, scale), "home-recents-shelf");
+        let card = super::card_drag_scroll(
+            album_card(s, p, n, a, card_w, scale.max(SHELF_COVER_SCALE_MIN)),
+            "home-recents-shelf",
+        );
         strip = strip.child(shelf_tile(n, card, card_w));
     }
     let strip = super::drag_scroll_x(strip, "home-recents-shelf");
@@ -142,7 +151,14 @@ pub(super) fn genre_discovery_section(s: &State, p: &Palette, pane_w: f32, scale
     for (slot, &i) in disc.albums.iter().take(GENRE_DISC_MAX).enumerate() {
         let n = GENRE_DISC_SLOT_BASE + slot;
         let card = super::card_drag_scroll(
-            album_card(s, p, n, &albums[i], card_w, scale),
+            album_card(
+                s,
+                p,
+                n,
+                &albums[i],
+                card_w,
+                scale.max(SHELF_COVER_SCALE_MIN),
+            ),
             "home-genre-shelf",
         );
         strip = strip.child(shelf_tile(n, card, card_w));
@@ -190,7 +206,14 @@ pub(super) fn crate_digging(s: &State, p: &Palette, pane_w: f32, scale: f32) -> 
     for (slot, &i) in picks.iter().take(CRATE_TILES).enumerate() {
         let n = CRATE_SLOT_BASE + slot;
         let card = super::card_drag_scroll(
-            album_card(s, p, n, &albums[i], card_w, scale),
+            album_card(
+                s,
+                p,
+                n,
+                &albums[i],
+                card_w,
+                scale.max(SHELF_COVER_SCALE_MIN),
+            ),
             "home-crate-shelf",
         );
         strip = strip.child(shelf_tile(n, card, card_w));

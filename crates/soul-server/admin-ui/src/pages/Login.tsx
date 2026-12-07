@@ -130,7 +130,7 @@ export default function Login() {
           <button
             type="submit"
             disabled={pending}
-            className="mt-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-[#1b140f] transition-opacity disabled:opacity-60"
+            className="mt-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
           >
             {pending ? "Signing in..." : "Sign in"}
           </button>

@@ -21,6 +21,12 @@
   --danger: #b23a32;
   --format-lossless: #3f7cab;
   --format-dsd: #8a4fa3;
+  /*
+   * Text drawn on top of --accent. Both themes use a mid-to-bright accent
+   * swatch (terracotta / amber), so one dark, warm foreground reads cleanly
+   * on either; it does not need its own light/dark split.
+   */
+  --accent-foreground: #1b140f;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -88,6 +94,7 @@
   --color-danger: var(--danger);
   --color-format-lossless: var(--format-lossless);
   --color-format-dsd: var(--format-dsd);
+  --color-accent-foreground: var(--accent-foreground);
 }
 
 html,

@@ -288,7 +288,7 @@ Corrected contract:
   `verify_credentials`, IP-throttled through the same `state.throttle` as `/authorize` POST (429 on trip), and
   on success mints the same token pair as `/token` (reusing `mint_token_pair` / caps -> scope). Response is the
   existing `TokenSuccess` shape: `{ access_token, token_type: "Bearer", expires_in, refresh_token, scope }`.
-  401 on bad credentials (JSON `{ "error": "invalid_credentials" }`), 429 when throttled.
+  401 on bad credentials (JSON `{ "error": "unauthorized" }`, reusing the shared command-error helper so bad password and unknown user are indistinguishable), 429 when throttled (`{ "error": "throttled" }`).
 - Token refresh reuses the existing `POST /token` with `grant_type=refresh_token` (form-urlencoded), which is
   NOT client_id/redirect-gated, so the SPA can refresh without any OAuth server change.
 - The desktop OAuth 2.1 loopback flow is UNCHANGED. The server-rendered `/authorize` login page remains for the

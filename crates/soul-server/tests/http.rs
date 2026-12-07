@@ -1464,6 +1464,191 @@ async fn authorize_throttles_repeated_failed_logins_from_one_ip() {
 }
 
 // ---------------------------------------------------------------------------
+// POST /admin/api/login
+// ---------------------------------------------------------------------------
+
+/// Build a JSON POST request to `uri` with no auth header (this is how an
+/// unauthenticated client gets a token in the first place).
+fn post_json(uri: &str, body: &serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn login_with_valid_credentials_returns_a_token_pair() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "p" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let access_token = body["access_token"].as_str().unwrap().to_string();
+    assert!(!access_token.is_empty());
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(
+        body["refresh_token"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected a non-empty refresh_token, got {body}"
+    );
+    // The seeded test user is the first ever created, so it holds `*`.
+    assert_eq!(body["scope"], "*");
+
+    // The minted access token actually works against the admin API.
+    let status_resp = admin_command(
+        &router,
+        &access_token,
+        serde_json::json!({ "command": "status" }),
+    )
+    .await;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_with_bad_password_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    let resp = router
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "WRONG" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body, serde_json::json!({ "error": "unauthorized" }));
+    assert!(
+        body.get("access_token").is_none() && body.get("refresh_token").is_none(),
+        "a failed login must carry no token fields, got {body}"
+    );
+}
+
+#[tokio::test]
+async fn login_with_unknown_user_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    let resp = router
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "ghost", "password": "whatever" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "unauthorized" }),
+        "an unknown user must be indistinguishable from a bad password"
+    );
+}
+
+/// Both of axum's built-in `Json` extractor rejections fire before the
+/// handler body ever runs: well-formed JSON missing a required field is a
+/// *data* error (`422 Unprocessable Entity`), while a body that is not JSON
+/// at all is a *syntax* error (`400 Bad Request`). Neither reaches `login`.
+#[tokio::test]
+async fn login_rejects_non_json_or_missing_fields() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    // Missing `password`: well-formed JSON, but the target type won't
+    // deserialize -> axum's JsonDataError -> 422.
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Not JSON at all: axum's JsonSyntaxError -> 400.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("not json at all"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A `POST /admin/api/login` carrying a peer address, mirroring
+/// `post_authorize_from_ip`: `oneshot` has no real connection behind it, so a
+/// test that wants `ConnectInfo` populated (as the real server supplies via
+/// `into_make_service_with_connect_info`) must insert it directly.
+fn post_login_from_ip(body: &serde_json::Value, ip: &str) -> Request<Body> {
+    let mut req = post_json("/admin/api/login", body);
+    let addr: SocketAddr = format!("{ip}:54321").parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(addr));
+    req
+}
+
+/// Repeated failed logins from one IP are throttled (429) once past the cap,
+/// the exact same `state.throttle` gate `/authorize`'s POST handler uses,
+/// while a different IP is unaffected (no cross-IP lockout). Mirrors
+/// `authorize_throttles_repeated_failed_logins_from_one_ip`.
+#[tokio::test]
+async fn login_throttles_repeated_failed_attempts_from_one_ip() {
+    let (router, _dir, _services, _signer) = test_router();
+    let wrong = serde_json::json!({ "username": "u", "password": "WRONG" });
+
+    // The throttle cap is 10 failures per IP; the first 10 return a plain 401.
+    for i in 0..10 {
+        let resp = router
+            .clone()
+            .oneshot(post_login_from_ip(&wrong, "203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "failed attempt {i} under the cap is a plain 401"
+        );
+    }
+    // The next attempt from that IP is throttled without a verify.
+    let throttled = router
+        .clone()
+        .oneshot(post_login_from_ip(&wrong, "203.0.113.9"))
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "over the failure cap, the IP is throttled"
+    );
+    let body: Value = serde_json::from_slice(&body_bytes(throttled).await).unwrap();
+    assert_eq!(body, serde_json::json!({ "error": "throttled" }));
+
+    // A different IP is independent and still gets a normal response.
+    let other = router
+        .oneshot(post_login_from_ip(&wrong, "203.0.113.10"))
+        .await
+        .unwrap();
+    assert_eq!(
+        other.status(),
+        StatusCode::UNAUTHORIZED,
+        "a different IP is not affected by the first IP's throttle"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // POST /admin/api/command
 // ---------------------------------------------------------------------------
 

@@ -135,6 +135,7 @@ pub fn router(state: AppState) -> Router {
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", post(token))
         .route("/revoke", post(revoke))
+        .route("/admin/api/login", post(login))
         .route("/admin/api/command", post(admin_command))
         .route(
             "/admin/api/upload",
@@ -1426,6 +1427,75 @@ async fn revoke(State(state): State<AppState>, Form(params): Form<RevokeParams>)
         let _ = state.revoke_refresh(token);
     }
     StatusCode::OK
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/login: no Authed extractor (it's how the web UI gets a
+// token), rate-limited by the same per-IP throttle as /authorize.
+// ---------------------------------------------------------------------------
+
+/// The JSON body of `POST /admin/api/login`.
+#[derive(serde::Deserialize)]
+struct LoginParams {
+    /// The login name.
+    username: String,
+    /// The password.
+    password: String,
+}
+
+/// `POST /admin/api/login`: first-party, same-origin credential login for the
+/// web admin UI. Verifies the username/password and mints the same token pair
+/// as `/token`, so the SPA holds a normal bearer token whose scope is the
+/// user's capabilities. The desktop client keeps using the OAuth loopback
+/// flow; this endpoint is the web UI's equivalent and is rate-limited by the
+/// same per-IP throttle as `/authorize`.
+async fn login(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    Json(params): Json<LoginParams>,
+) -> Response {
+    let now = now_unix();
+    let peer_ip = connect.map(|ConnectInfo(addr)| addr.ip());
+
+    if let Some(ip) = peer_ip
+        && !state.throttle.allowed(ip, now)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "throttled" })),
+        )
+            .into_response();
+    }
+
+    let verify_state = state.clone();
+    let username = params.username.clone();
+    let password = params.password.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || verify_state.verify_credentials(&username, &password))
+            .await
+            .ok()
+            .flatten();
+
+    let Some(user) = verified else {
+        if let Some(ip) = peer_ip {
+            state.throttle.record_failure(ip, now);
+        }
+        return command_error_response(&CommandError::Unauthorized);
+    };
+
+    if let Some(ip) = peer_ip {
+        state.throttle.clear(ip);
+    }
+
+    let refresh_token = match state.issue_refresh(user, now) {
+        Ok(token) => token,
+        Err(_) => {
+            return command_error_response(&CommandError::Other(anyhow::anyhow!(
+                "refresh issue failed"
+            )));
+        }
+    };
+    mint_token_pair(&state, user, refresh_token, now)
 }
 
 // ---------------------------------------------------------------------------

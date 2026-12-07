@@ -5126,6 +5126,13 @@ fn content_pane(
     if let Some([w, _]) = cx.layout_size("content") {
         s.content_pane_w_px.set(w);
     }
+    // Image-decode scale for the zoomed page: the content pane is magnified by
+    // `ui_zoom` (the `content-zoom` wrapper below lays the page out at `pane / zoom`
+    // and scales it back up), so a cover drawn at `card_w * ui_zoom` must be DECODED
+    // at that size too. Folding the zoom into the scale the pages hand `media_card`
+    // makes Ctrl +/- load covers at the right resolution instead of upscaling the
+    // unzoomed texture. At 100% this is a no-op (`* 1.0`).
+    let scale = scale * s.ui_zoom;
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),

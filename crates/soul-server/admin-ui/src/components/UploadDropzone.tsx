@@ -16,6 +16,7 @@ import {
   type DragEvent,
 } from "react";
 import { ApiError, AuthRequiredError, uploadFile } from "../api";
+import { formatBytes } from "../format";
 
 const TWO_GIB = 2 * 1024 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS = 2;
@@ -28,6 +29,12 @@ interface UploadItem {
   status: UploadStatus;
   progress: number;
   oversized: boolean;
+  /**
+   * The target root in effect when this file was dropped/picked, captured
+   * at enqueue time so later changes to the target-root select (while this
+   * item is still queued behind MAX_CONCURRENT_UPLOADS) cannot redirect it.
+   */
+  root?: string;
   path?: string;
   indexVersion?: number | null;
   error?: string;
@@ -44,20 +51,6 @@ function describeUploadError(err: unknown): string {
     return err.message;
   }
   return "Could not upload this file. Try again.";
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unitIndex = -1;
-  do {
-    value /= 1024;
-    unitIndex += 1;
-  } while (value >= 1024 && unitIndex < units.length - 1);
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
 }
 
 let uploadSequence = 0;
@@ -175,9 +168,8 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
   const runUpload = useCallback(
     async (item: UploadItem) => {
       updateItem(item.id, { status: "uploading", progress: 0 });
-      const root = showRootSelect ? targetRoot || undefined : undefined;
       try {
-        const result = await uploadFile(item.file, root, (fraction) => {
+        const result = await uploadFile(item.file, item.root, (fraction) => {
           updateItem(item.id, { progress: fraction });
         });
         updateItem(item.id, {
@@ -190,7 +182,7 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
         updateItem(item.id, { status: "error", error: describeUploadError(err) });
       }
     },
-    [showRootSelect, targetRoot, updateItem],
+    [updateItem],
   );
 
   // A small worker-pool scheduler: at most MAX_CONCURRENT_UPLOADS files are
@@ -212,18 +204,20 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
 
   const enqueue = useCallback(
     (files: File[]) => {
+      const root = showRootSelect ? targetRoot || undefined : undefined;
       const newItems: UploadItem[] = files.map((file) => ({
         id: nextId(),
         file,
         status: "queued",
         progress: 0,
         oversized: file.size > TWO_GIB,
+        root,
       }));
       setItems((prev) => [...prev, ...newItems]);
       pendingRef.current.push(...newItems);
       drainQueue();
     },
-    [drainQueue],
+    [drainQueue, showRootSelect, targetRoot],
   );
 
   function handleDragEnter(event: DragEvent<HTMLLabelElement>) {

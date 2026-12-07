@@ -137,6 +137,58 @@ test("uploads pass the selected target root through to uploadFile", async () => 
   expect(uploadFileMock).toHaveBeenCalledWith(file, "/mnt/flac", expect.any(Function));
 });
 
+test("a queued upload keeps the target root selected when it was enqueued, not a later select change", async () => {
+  // Fill both concurrency slots with batch A (root = /mnt/music), then
+  // change the select twice around enqueuing batch B while the slots are
+  // still busy, so batch B's file sits in the queue. It should start with
+  // the root that was selected at the moment it was dropped (/mnt/flac),
+  // not whatever the select reads when a slot finally frees up
+  // (/mnt/music again).
+  const resolvers: Array<(value: { path: string; index_version: number | null }) => void> = [];
+  uploadFileMock.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  render(<UploadDropzone roots={["/mnt/music", "/mnt/flac"]} />);
+
+  const fileA1 = makeFile("a1.flac");
+  const fileA2 = makeFile("a2.flac");
+  fireEvent.change(screen.getByLabelText(/choose audio files to upload/i), {
+    target: { files: [fileA1, fileA2] },
+  });
+  await screen.findByText("a1.flac");
+  await screen.findByText("a2.flac");
+  expect(uploadFileMock).toHaveBeenCalledWith(fileA1, "/mnt/music", expect.any(Function));
+  expect(uploadFileMock).toHaveBeenCalledWith(fileA2, "/mnt/music", expect.any(Function));
+
+  // Both slots are now busy (2 unresolved uploads). Switch the select to
+  // /mnt/flac, drop a third file (it queues behind the full slots, so it
+  // should snapshot /mnt/flac now), then switch back to /mnt/music before
+  // a slot frees up.
+  fireEvent.change(screen.getByLabelText(/upload to/i), { target: { value: "/mnt/flac" } });
+
+  const fileB = makeFile("b.flac");
+  fireEvent.change(screen.getByLabelText(/choose audio files to upload/i), {
+    target: { files: [fileB] },
+  });
+  await screen.findByText("b.flac");
+  expect(uploadFileMock).toHaveBeenCalledTimes(2); // fileB is still queued, not started
+
+  fireEvent.change(screen.getByLabelText(/upload to/i), { target: { value: "/mnt/music" } });
+
+  // Free a slot: resolve fileA1's upload, which drains the queue and
+  // starts fileB.
+  await act(async () => {
+    resolvers[0]({ path: "/mnt/music/a1.flac", index_version: 1 });
+    await Promise.resolve();
+  });
+
+  await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(3));
+  expect(uploadFileMock).toHaveBeenCalledWith(fileB, "/mnt/flac", expect.any(Function));
+});
+
 test("an oversized file shows a soft note but is still uploaded", async () => {
   uploadFileMock.mockImplementation(() => new Promise(() => {}));
   render(<UploadDropzone roots={null} />);

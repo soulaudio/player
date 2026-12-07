@@ -7,20 +7,9 @@ import AppLayout, { NoAdminAccess } from "./components/AppLayout";
 import RequireAuth from "./components/RequireAuth";
 import { firstPermittedPath } from "./nav";
 import Dashboard from "./pages/Dashboard";
+import Library from "./pages/Library";
 import Login from "./pages/Login";
 import Users from "./pages/Users";
-
-/** Local stand-in for a section C4 will replace with a real page. */
-function ComingSoon({ title }: { title: string }) {
-  return (
-    <div className="mx-auto max-w-md rounded-2xl border border-border bg-card p-8 text-center">
-      <h1 className="text-lg font-semibold text-fg">{title}</h1>
-      <p className="mt-2 text-sm text-text-secondary">
-        This section is coming soon.
-      </p>
-    </div>
-  );
-}
 
 /**
  * The index ("/") element. Dashboard requires library:manage, so a caller
@@ -57,7 +46,7 @@ const router = createBrowserRouter(
           children: [
             { index: true, element: <IndexRedirect /> },
             { path: "users", element: <Users /> },
-            { path: "library", element: <ComingSoon title="Library" /> },
+            { path: "library", element: <Library /> },
           ],
         },
       ],

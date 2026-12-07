@@ -1,0 +1,310 @@
+// The Library page: manage the server's library roots and trigger a
+// rescan. Roots/rescan require library:manage and are the only section
+// this task builds; Task 2 adds an upload section gated on
+// library:upload, rendered alongside (see the seam comment in the
+// `Library` component below). Every mutation here is an existing admin
+// command (roots_list/roots_add/roots_remove/rescan) called through
+// `apiCommand`; the server is the authority on whether a path is a
+// readable directory, so a rejection's message is shown verbatim rather
+// than reimplemented client-side.
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ApiError, AuthRequiredError, apiCommand } from "../api";
+import { useAuth } from "../auth";
+import type { CommandOutput } from "../types";
+import ConfirmDialog from "../components/ConfirmDialog";
+import Modal from "../components/Modal";
+
+type RootsOutput = Extract<CommandOutput, { output: "roots" }>;
+type RescannedOutput = Extract<CommandOutput, { output: "rescanned" }>;
+
+function describeError(err: unknown, fallback: string): string {
+  return err instanceof ApiError ? err.message : fallback;
+}
+
+const INPUT_CLASS =
+  "flex-1 rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
+
+function FolderIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="h-4 w-4 shrink-0 text-text-secondary"
+      aria-hidden="true"
+    >
+      <path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h3.379a1.5 1.5 0 0 1 1.06.44l1.122 1.12a1.5 1.5 0 0 0 1.06.44H19A1.5 1.5 0 0 1 20.5 9v8A1.5 1.5 0 0 1 19 18.5H5A1.5 1.5 0 0 1 3.5 17V7Z" />
+    </svg>
+  );
+}
+
+/** One root in the list: its path plus the control to remove it. */
+function RootRow({ path, onRemove }: { path: string; onRemove: () => void }) {
+  return (
+    <li className="flex items-center justify-between gap-3 px-5 py-3">
+      <span className="flex min-w-0 items-center gap-2">
+        <FolderIcon />
+        <span className="truncate font-mono text-sm text-fg" title={path}>
+          {path}
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={onRemove}
+        className="shrink-0 rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted"
+      >
+        Remove
+      </button>
+    </li>
+  );
+}
+
+/**
+ * The "add a root" form. Owns its own input/pending/error state so a
+ * rejected path (not a readable directory, say) leaves the input filled in
+ * for a quick retry instead of clearing it.
+ */
+function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
+  const [path, setPath] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = path.trim();
+    if (!trimmed) {
+      return;
+    }
+    setError(null);
+    setPending(true);
+    try {
+      await onAdd(trimmed);
+      setPath("");
+    } catch (err) {
+      setError(describeError(err, "Could not add the root. Try again."));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="flex flex-col gap-2 border-t border-border px-5 py-4"
+    >
+      <label htmlFor="add-root-path" className="text-sm font-medium text-fg">
+        Add a root
+      </label>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <input
+          id="add-root-path"
+          type="text"
+          required
+          autoComplete="off"
+          value={path}
+          onChange={(event) => setPath(event.target.value)}
+          placeholder="/mnt/music"
+          className={INPUT_CLASS}
+        />
+        <button
+          type="submit"
+          disabled={pending || path.trim() === ""}
+          className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {pending ? "Adding..." : "Add root"}
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="text-sm text-danger">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+/**
+ * The library:manage section: the roots list (with add/remove) and the
+ * rescan control. Not mounted at all when the caller lacks library:manage,
+ * so it never fires roots_list for a caller who would just get a 403.
+ */
+function RootsSection() {
+  const [roots, setRoots] = useState<string[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [removingRoot, setRemovingRoot] = useState<string | null>(null);
+  const [removePending, setRemovePending] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+
+  const [rescanning, setRescanning] = useState(false);
+  const [rescanNote, setRescanNote] = useState<string | null>(null);
+
+  const fetchRoots = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await apiCommand<RootsOutput>({ command: "roots_list" });
+      setRoots(result.roots);
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        // The auth store already flipped isAuthed to false on this same
+        // throw; RequireAuth redirects to /login on its next render.
+        return;
+      }
+      setError(describeError(err, "Could not load the library roots. Try again."));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchRoots();
+  }, [fetchRoots]);
+
+  async function handleAddRoot(path: string) {
+    const result = await apiCommand<RootsOutput>({ command: "roots_add", path });
+    setRoots(result.roots);
+  }
+
+  function closeRemoveDialog() {
+    setRemovingRoot(null);
+    setRemoveError(null);
+  }
+
+  async function handleConfirmRemove() {
+    if (removingRoot === null) {
+      return;
+    }
+    setRemovePending(true);
+    setRemoveError(null);
+    try {
+      const result = await apiCommand<RootsOutput>({
+        command: "roots_remove",
+        path: removingRoot,
+      });
+      setRoots(result.roots);
+      setRemovingRoot(null);
+    } catch (err) {
+      setRemoveError(describeError(err, "Could not remove the root. Try again."));
+    } finally {
+      setRemovePending(false);
+    }
+  }
+
+  async function handleRescan() {
+    setRescanning(true);
+    setRescanNote(null);
+    setError(null);
+    try {
+      const result = await apiCommand<RescannedOutput>({ command: "rescan" });
+      setRescanNote(`Rescanned. Library is now at index v${result.index_version}.`);
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        return;
+      }
+      setError(describeError(err, "Could not rescan the library. Try again."));
+    } finally {
+      setRescanning(false);
+    }
+  }
+
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-sm font-semibold uppercase tracking-[0.12em] text-text-secondary">
+        Roots
+      </h2>
+
+      {loading && <p className="text-sm text-text-secondary">Loading roots...</p>}
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+        >
+          {error}
+        </div>
+      )}
+
+      {!loading && roots && (
+        <div className="overflow-hidden rounded-2xl border border-border bg-card">
+          {roots.length === 0 ? (
+            <p className="px-5 py-6 text-center text-sm text-text-secondary">
+              No roots yet. Add one below to start indexing.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border">
+              {roots.map((path) => (
+                <RootRow
+                  key={path}
+                  path={path}
+                  onRemove={() => setRemovingRoot(path)}
+                />
+              ))}
+            </ul>
+          )}
+          <AddRootForm onAdd={handleAddRoot} />
+        </div>
+      )}
+
+      {!loading && roots && (
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border bg-card p-5">
+          <button
+            type="button"
+            onClick={handleRescan}
+            disabled={rescanning}
+            className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {rescanning ? "Rescanning..." : "Rescan library"}
+          </button>
+          <p className="text-sm text-text-secondary">
+            Walks every root again and brings the index up to date.
+          </p>
+          {rescanNote && <p className="w-full text-sm text-online">{rescanNote}</p>}
+        </div>
+      )}
+
+      {removingRoot !== null && (
+        <Modal title="Remove root" onClose={closeRemoveDialog}>
+          <ConfirmDialog
+            message={`Remove root ${removingRoot}? Tracks under it leave the library on the next rescan.`}
+            confirmLabel="Remove"
+            danger
+            pending={removePending}
+            error={removeError}
+            onConfirm={handleConfirmRemove}
+            onCancel={closeRemoveDialog}
+          />
+        </Modal>
+      )}
+    </section>
+  );
+}
+
+export default function Library() {
+  const { can } = useAuth();
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div>
+        <h1 className="text-xl font-semibold text-fg">Library</h1>
+        <p className="mt-1 text-sm text-text-secondary">
+          Manage where the server looks for audio and bring the index up to
+          date.
+        </p>
+      </div>
+
+      {can("library:manage") && <RootsSection />}
+
+      {/*
+       * Seam for Task 2: an upload section gated on can("library:upload"),
+       * rendered here as a second card so a caller with both capabilities
+       * sees roots + rescan + upload, and a caller with only one sees just
+       * their section.
+       */}
+    </div>
+  );
+}

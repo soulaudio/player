@@ -4,6 +4,7 @@
 // holds it); the server still enforces that independently of the UI gate.
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError, AuthRequiredError, apiCommand } from "../api";
+import { formatBytes } from "../format";
 import type { CommandOutput } from "../types";
 
 type StatusOutput = Extract<CommandOutput, { output: "status" }>;
@@ -22,20 +23,6 @@ function formatUptime(totalSeconds: number): string {
   }
   parts.push(`${seconds}s`);
   return parts.join(" ");
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let value = bytes;
-  let unitIndex = -1;
-  do {
-    value /= 1024;
-    unitIndex += 1;
-  } while (value >= 1024 && unitIndex < units.length - 1);
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
 }
 
 function describeError(err: unknown, fallback: string): string {

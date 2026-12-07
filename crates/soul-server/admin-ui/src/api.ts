@@ -187,3 +187,107 @@ export async function apiCommand<T extends CommandOutput>(
 
   return (await res.json()) as T;
 }
+
+/** The `uploaded` command output, returned by POST /admin/api/upload. */
+export interface UploadResult {
+  path: string;
+  index_version: number | null;
+}
+
+/** Parses an upload error body as `{error}`, tolerating an empty body (as on a bare 401). */
+function parseUploadErrorMessage(status: number, text: string): string {
+  if (!text) {
+    return `Request failed with status ${status}.`;
+  }
+  try {
+    const body = JSON.parse(text) as { error?: string };
+    return body.error ?? `Request failed with status ${status}.`;
+  } catch {
+    return `Request failed with status ${status}.`;
+  }
+}
+
+interface RawUploadResponse {
+  status: number;
+  text: string;
+}
+
+/**
+ * Posts one multipart upload attempt and resolves with the raw status and
+ * body text; `uploadFile` below interprets the result (including the
+ * 401-refresh-and-retry dance) so this stays a single, easily mocked XHR
+ * round trip. Uses XMLHttpRequest rather than fetch because fetch exposes
+ * no cross-browser way to observe upload progress. The File is handed to
+ * FormData as-is, so the browser streams it from disk; nothing here reads
+ * the file into JS memory.
+ */
+function postUpload(
+  file: File,
+  root: string | undefined,
+  onProgress: (fraction: number) => void,
+): Promise<RawUploadResponse> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/admin/api/upload");
+    const access = getAccessToken();
+    if (access) {
+      xhr.setRequestHeader("Authorization", `Bearer ${access}`);
+    }
+    xhr.upload.onprogress = (event) => {
+      if (event.total > 0) {
+        onProgress(event.loaded / event.total);
+      }
+    };
+    xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
+    xhr.onerror = () => reject(new Error("A network error interrupted the upload."));
+    xhr.onabort = () => reject(new Error("The upload was aborted."));
+
+    const form = new FormData();
+    if (root) {
+      form.append("root", root);
+    }
+    form.append("file", file);
+    xhr.send(form);
+  });
+}
+
+/**
+ * Uploads `file` as multipart/form-data to POST /admin/api/upload, with
+ * `onProgress` driven by the upload's progress events. `root` names a
+ * managed root to store it under; omit it to let the server default to its
+ * first configured root.
+ *
+ * On a 401 this reuses the SAME single-flight refresh `authedFetch` relies
+ * on (`tryRefresh`, the shared in-flight promise above) rather than opening
+ * a second refresh path, which would double-rotate the refresh token and
+ * invalidate it. After a successful refresh the upload is retried exactly
+ * once with the new access token; a failed refresh clears the stored
+ * tokens and rejects with `AuthRequiredError`, the same contract
+ * `authedFetch` gives every other caller.
+ */
+export async function uploadFile(
+  file: File,
+  root: string | undefined,
+  onProgress: (fraction: number) => void,
+): Promise<UploadResult> {
+  const first = await postUpload(file, root, onProgress);
+  if (first.status >= 200 && first.status < 300) {
+    return JSON.parse(first.text) as UploadResult;
+  }
+
+  if (first.status === 401) {
+    const refreshed = await tryRefresh();
+    if (!refreshed) {
+      clearTokens();
+      throw new AuthRequiredError();
+    }
+
+    const retry = await postUpload(file, root, onProgress);
+    if (retry.status >= 200 && retry.status < 300) {
+      return JSON.parse(retry.text) as UploadResult;
+    }
+    throw new ApiError(retry.status, parseUploadErrorMessage(retry.status, retry.text));
+  }
+
+  throw new ApiError(first.status, parseUploadErrorMessage(first.status, first.text));
+}

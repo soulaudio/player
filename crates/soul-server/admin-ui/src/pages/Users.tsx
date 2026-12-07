@@ -1,13 +1,18 @@
 // The Users page: a roster of every account that can sign in to this
-// server and the capabilities each one carries. Read-only for this slice;
-// Task 2 wires the "Add user" button plus per-row edit/reset/remove
-// controls onto the same table. Reads the existing `user_list` command
-// (requires users:manage, which is why the nav only shows this page to a
-// token that holds it); the server still enforces that independently of
-// the UI gate.
-import { useCallback, useEffect, useState } from "react";
+// server, the capabilities each one carries, and the controls to add,
+// re-capability, re-password, and remove accounts. Every mutation is an
+// existing admin command called through `apiCommand`; the server enforces
+// `users:manage` plus its own authorization/integrity guards (last-admin,
+// grant-subset, self/target-subset). This page surfaces whatever message a
+// guard rejection returns rather than reimplementing it, and disables
+// exactly one destructive action client-side: removing your own account.
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, AuthRequiredError, apiCommand } from "../api";
+import { useAuth } from "../auth";
 import type { Capability, CommandOutput } from "../types";
+import ConfirmDialog from "../components/ConfirmDialog";
+import Modal from "../components/Modal";
+import UserForm from "../components/UserForm";
 
 type UsersOutput = Extract<CommandOutput, { output: "users" }>;
 type UserRow = UsersOutput["users"][number];
@@ -37,10 +42,118 @@ function CapabilityBadge({ cap }: { cap: Capability }) {
   );
 }
 
+const ROW_BUTTON_CLASS =
+  "rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
+
+/** A small dialog with a single new-password field, calling `user_passwd`. */
+function ResetPasswordForm({
+  user,
+  onDone,
+  onCancel,
+}: {
+  user: UserRow;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const [newPassword, setNewPassword] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setPending(true);
+    try {
+      await apiCommand({
+        command: "user_passwd",
+        id: user.id,
+        new_password: newPassword,
+      });
+      setDone(true);
+    } catch (err) {
+      setError(describeError(err, "Could not reset the password. Try again."));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (done) {
+    return (
+      <div className="flex flex-col gap-4">
+        <p className="text-sm text-online">
+          Password for {user.name} has been reset.
+        </p>
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={onDone}
+            className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="reset-password-field" className="text-sm font-medium text-fg">
+          New password for {user.name}
+        </label>
+        <input
+          id="reset-password-field"
+          type="password"
+          required
+          autoComplete="new-password"
+          value={newPassword}
+          onChange={(event) => setNewPassword(event.target.value)}
+          placeholder="............"
+          className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
+        />
+      </div>
+
+      {error && (
+        <p role="alert" className="text-sm text-danger">
+          {error}
+        </p>
+      )}
+
+      <div className="mt-2 flex justify-end gap-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={pending}
+          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          disabled={pending}
+          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {pending ? "Saving..." : "Reset password"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export default function Users() {
+  const { userId } = useAuth();
   const [users, setUsers] = useState<UserRow[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [addOpen, setAddOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<UserRow | null>(null);
+  const [resetUser, setResetUser] = useState<UserRow | null>(null);
+  const [removingUser, setRemovingUser] = useState<UserRow | null>(null);
+  const [removePending, setRemovePending] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
 
   const fetchUsers = useCallback(async () => {
     setLoading(true);
@@ -64,6 +177,28 @@ export default function Users() {
     fetchUsers();
   }, [fetchUsers]);
 
+  function closeRemoveDialog() {
+    setRemovingUser(null);
+    setRemoveError(null);
+  }
+
+  async function handleConfirmRemove() {
+    if (!removingUser) {
+      return;
+    }
+    setRemovePending(true);
+    setRemoveError(null);
+    try {
+      await apiCommand({ command: "user_remove", id: removingUser.id });
+      setRemovingUser(null);
+      await fetchUsers();
+    } catch (err) {
+      setRemoveError(describeError(err, "Could not remove the user. Try again."));
+    } finally {
+      setRemovePending(false);
+    }
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -76,9 +211,8 @@ export default function Users() {
         </div>
         <button
           type="button"
-          disabled
-          title="Adding users is coming soon."
-          className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground disabled:cursor-not-allowed disabled:opacity-60"
+          onClick={() => setAddOpen(true)}
+          className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
         >
           Add user
         </button>
@@ -117,33 +251,125 @@ export default function Users() {
                   <th scope="col" className="px-5 py-3 font-medium">
                     Capabilities
                   </th>
+                  <th scope="col" className="px-5 py-3 font-medium">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {users.map((user) => (
-                  <tr
-                    key={user.id}
-                    className="border-b border-border last:border-0 hover:bg-muted/50"
-                  >
-                    <td className="px-5 py-3 font-medium text-fg">
-                      {user.name}
-                    </td>
-                    <td className="px-5 py-3 font-mono text-xs text-text-secondary">
-                      #{user.id}
-                    </td>
-                    <td className="px-5 py-3">
-                      <div className="flex flex-wrap gap-1.5">
-                        {user.caps.map((cap) => (
-                          <CapabilityBadge key={cap} cap={cap} />
-                        ))}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {users.map((user) => {
+                  const isSelf = userId !== null && userId === user.id;
+                  return (
+                    <tr
+                      key={user.id}
+                      className="border-b border-border last:border-0 hover:bg-muted/50"
+                    >
+                      <td className="px-5 py-3 font-medium text-fg">
+                        {user.name}
+                      </td>
+                      <td className="px-5 py-3 font-mono text-xs text-text-secondary">
+                        #{user.id}
+                      </td>
+                      <td className="px-5 py-3">
+                        <div className="flex flex-wrap gap-1.5">
+                          {user.caps.map((cap) => (
+                            <CapabilityBadge key={cap} cap={cap} />
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-5 py-3">
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditingUser(user)}
+                            className={ROW_BUTTON_CLASS}
+                          >
+                            Edit caps
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setResetUser(user)}
+                            className={ROW_BUTTON_CLASS}
+                          >
+                            Reset password
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRemovingUser(user)}
+                            disabled={isSelf}
+                            title={
+                              isSelf ? "You cannot remove your own account." : undefined
+                            }
+                            className={`${ROW_BUTTON_CLASS} border-danger/40 text-danger hover:bg-danger/10 disabled:hover:bg-transparent`}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         ))}
+
+      {addOpen && (
+        <Modal title="Add user" onClose={() => setAddOpen(false)}>
+          <UserForm
+            mode="add"
+            onCancel={() => setAddOpen(false)}
+            onSuccess={() => {
+              setAddOpen(false);
+              fetchUsers();
+            }}
+          />
+        </Modal>
+      )}
+
+      {editingUser && (
+        <Modal
+          title={`Edit capabilities for ${editingUser.name}`}
+          onClose={() => setEditingUser(null)}
+        >
+          <UserForm
+            mode="edit"
+            user={editingUser}
+            onCancel={() => setEditingUser(null)}
+            onSuccess={() => {
+              setEditingUser(null);
+              fetchUsers();
+            }}
+          />
+        </Modal>
+      )}
+
+      {resetUser && (
+        <Modal title={`Reset password for ${resetUser.name}`} onClose={() => setResetUser(null)}>
+          <ResetPasswordForm
+            user={resetUser}
+            onCancel={() => setResetUser(null)}
+            onDone={() => {
+              setResetUser(null);
+              fetchUsers();
+            }}
+          />
+        </Modal>
+      )}
+
+      {removingUser && (
+        <Modal title="Remove user" onClose={closeRemoveDialog}>
+          <ConfirmDialog
+            message={`Remove ${removingUser.name}? This cannot be undone.`}
+            confirmLabel="Remove"
+            danger
+            pending={removePending}
+            error={removeError}
+            onConfirm={handleConfirmRemove}
+            onCancel={closeRemoveDialog}
+          />
+        </Modal>
+      )}
     </div>
   );
 }

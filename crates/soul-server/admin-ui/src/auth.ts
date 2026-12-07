@@ -60,6 +60,49 @@ function parseScope(scope: string): Set<Capability> {
   return new Set(scope.split(" ").filter(Boolean) as Capability[]);
 }
 
+/**
+ * Decodes a JWT's middle (payload) segment to a plain object. This does
+ * NOT verify the signature; the server already verified it when it minted
+ * the token, and every write this UI makes is re-checked by the server
+ * anyway. It is used display-only, to read the `sub` claim (the signed-in
+ * user's id) for the one client-side guard this app has: disabling
+ * self-removal in the Users list. No JWT library is pulled in for this; a
+ * JWT payload is just base64url(JSON), so a plain `atob` does the job.
+ */
+function decodeTokenPayload(token: string): Record<string, unknown> | null {
+  const segment = token.split(".")[1];
+  if (!segment) {
+    return null;
+  }
+  try {
+    const base64 = segment
+      .replace(/-/g, "+")
+      .replace(/_/g, "/")
+      .replace(/=+$/, "");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    return JSON.parse(atob(padded)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The signed-in user's id, read from the current access token's `sub`
+ * claim. Null when signed out or the token cannot be parsed as a JWT.
+ */
+export function currentUserId(): number | null {
+  const token = getAccessToken();
+  if (!token) {
+    return null;
+  }
+  const sub = decodeTokenPayload(token)?.sub;
+  if (typeof sub !== "string") {
+    return null;
+  }
+  const id = Number(sub);
+  return Number.isFinite(id) ? id : null;
+}
+
 /** Posts credentials to POST /admin/api/login and stores the resulting pair. */
 export async function login(username: string, password: string): Promise<void> {
   let res: Response;
@@ -117,7 +160,16 @@ export function useAuth(): {
   isAuthed: boolean;
   caps: Set<Capability>;
   can: typeof can;
+  userId: number | null;
 } {
   const state = useSyncExternalStore(subscribe, getSnapshot);
-  return { isAuthed: state.isAuthed, caps: state.caps, can };
+  // Read live rather than cached on the snapshot: it decodes straight off
+  // the current token, same as `can` does, so a login/refresh/logout is
+  // reflected on the very next render this hook participates in.
+  return {
+    isAuthed: state.isAuthed,
+    caps: state.caps,
+    can,
+    userId: currentUserId(),
+  };
 }

@@ -259,6 +259,31 @@ test("the current user's own row has a disabled Remove button, other rows stay e
   expect(within(otherRow!).getByRole("button", { name: /remove/i })).toBeEnabled();
 });
 
+test("the current user's own row has a disabled Edit caps button, other rows stay enabled", async () => {
+  useAuthMock.mockReturnValue({
+    isAuthed: true,
+    caps: new Set(["*"]),
+    can: () => true,
+    userId: 5,
+  });
+  setupApi([
+    { id: 5, name: "me", caps: ["*"] },
+    { id: 6, name: "other", caps: ["stream"] },
+  ]);
+
+  render(<Users />);
+  await waitFor(() => expect(screen.getByText("me")).toBeInTheDocument());
+
+  const rows = screen.getAllByRole("row");
+  const meRow = rows.find((row) => row.textContent?.includes("#5"));
+  const otherRow = rows.find((row) => row.textContent?.includes("#6"));
+  expect(meRow).toBeDefined();
+  expect(otherRow).toBeDefined();
+
+  expect(within(meRow!).getByRole("button", { name: /edit caps/i })).toBeDisabled();
+  expect(within(otherRow!).getByRole("button", { name: /edit caps/i })).toBeEnabled();
+});
+
 test("a user_remove 4xx (e.g. last-admin) shows the server's message and keeps the dialog open", async () => {
   apiCommandMock.mockImplementation(async (body: Record<string, unknown>) => {
     if (body.command === "user_list") {

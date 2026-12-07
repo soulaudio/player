@@ -282,6 +282,12 @@ export default function Users() {
                           <button
                             type="button"
                             onClick={() => setEditingUser(user)}
+                            disabled={isSelf}
+                            title={
+                              isSelf
+                                ? "You cannot change your own capabilities."
+                                : undefined
+                            }
                             className={ROW_BUTTON_CLASS}
                           >
                             Edit caps

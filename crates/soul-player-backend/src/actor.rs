@@ -576,7 +576,14 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
             rg_tags.insert(id, rg);
             match opened {
                 Ok(dec) => {
-                    if let Ok(Provided::Loaded) = player.provide(id, dec) {
+                    // Preload each track WITH its own ReplayGain (from the banked tags,
+                    // clip-capped by `applied_gain_db`) so a gapless swap plays the new
+                    // track's first block at the right gain instead of inheriting the
+                    // outgoing track's deck-wide gain for one block. Untagged tracks
+                    // resolve to preamp-only here and are corrected to their analyzed gain
+                    // by the per-pump re-apply when they become current.
+                    let gain = crate::driver::applied_gain_db(rg_mode, rg_preamp, Some(&rg));
+                    if let Ok(Provided::Loaded) = player.provide_with_gain(id, dec, gain) {
                         changed = true;
                     }
                 }

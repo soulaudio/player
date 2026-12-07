@@ -961,6 +961,10 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 },
                 None => el().key("scans-none"),
             })
+            // Breathing room below the last section (the tracklist when an album has
+            // no scans): a scroll viewport's own `.pb()` collapses out of taffy's
+            // scrollable size, so a sized spacer child is what actually scrolls in.
+            .child(el().key("album-detail-bottom-pad").h(space::XXL))
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })

@@ -573,22 +573,11 @@ pub(crate) enum ScanReady {
     Ready(Option<std::rc::Rc<scans::ScanModel>>),
 }
 
-/// The Home page's memoized pick layer (see [`State::home_picks`]): the three
-/// bento sections' album picks, as indices into [`State::grouped_albums`],
-/// computed ONCE per `(library_fingerprint, home_seed)` and mutually DISJOINT
-/// (no album index appears in more than one of these three lists), so the
-/// featured band and the crate-digging strip never show the same album twice
-/// on one Home render.
+/// The Home page's memoized pick layer (see [`State::home_picks`]): the
+/// crate-digging strip's album picks, as indices into [`State::grouped_albums`],
+/// computed ONCE per `(library_fingerprint, home_seed)` so a ~8Hz re-render never
+/// repeats the O(albums) rediscovery sample.
 pub(crate) struct HomePicks {
-    /// The featured band's big-tile fallback album, shown when there is no
-    /// Time Capsule hit for today. `None` when there are no albums left to
-    /// fall back to (every album went to `crate_albums`, or the library has
-    /// none).
-    pub(crate) fallback_big: Option<usize>,
-    /// The featured band's small random-album tiles, up to the band's full
-    /// small-tile count: the view takes as many of these as it still needs
-    /// after its own (cheap, O(history)) Recently-Played tiles.
-    pub(crate) small_randoms: Vec<usize>,
     /// The crate-digging band's rediscovery-biased picks (steered away from
     /// recently played albums).
     pub(crate) crate_albums: Vec<usize>,
@@ -1962,26 +1951,8 @@ impl State {
             &recent_albums,
             views::home::CRATE_TILES,
         );
-        let excluded: std::collections::HashSet<usize> = crate_albums.iter().copied().collect();
-        // One band-slot pool, sampled in a SINGLE call, so the big-tile fallback and the
-        // small-random tiles are distinct from each other as well as from `crate_albums`
-        // (a second, independently seeded sample could otherwise land the same album in
-        // two tiles on one render).
-        let mut band_picks = views::home::pick::sample_excluding(
-            seed ^ 0x51,
-            albums.len(),
-            views::home::SMALL_TILES + 1,
-            &excluded,
-        )
-        .into_iter();
-        let fallback_big = band_picks.next();
-        let small_randoms: Vec<usize> = band_picks.collect();
 
-        let picks = std::rc::Rc::new(HomePicks {
-            fallback_big,
-            small_randoms,
-            crate_albums,
-        });
+        let picks = std::rc::Rc::new(HomePicks { crate_albums });
         *self.home_picks_cache.borrow_mut() = Some((fp, seed, picks.clone()));
         picks
     }
@@ -2841,6 +2812,7 @@ impl State {
     /// resolved to current library tracks. A stored ref that no longer resolves
     /// (the track moved, was retagged off a source, or was removed) is skipped,
     /// not rendered.
+    #[allow(dead_code)] // the Home recents shelf shows ALBUMS now; kept for the resolve-round-trip test
     pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
         self.history
             .history()
@@ -2851,25 +2823,40 @@ impl State {
             .collect()
     }
 
-    /// Home's "recently played" list: the currently-playing track first (it is the
-    /// most recent thing, and a play only enters the history log when the track
-    /// advances, so without this the now-playing track would not show until it
-    /// ends), then the recorded history, newest-first, deduped, capped at `limit`.
-    pub(crate) fn home_recents(&self, limit: usize) -> Vec<&TrackView> {
-        let mut out: Vec<&TrackView> = Vec::with_capacity(limit);
-        if let Some(np) = self.now_playing_id.and_then(|id| self.track(id)) {
-            out.push(np);
-        }
-        for t in self.recently_played(limit) {
+    /// Recently-played ALBUMS (the context you played from), newest-first and
+    /// deduplicated, like Spotify's Recently Played. Unlike [`recently_played`] this
+    /// INCLUDES quick samples and skips: an album is "recent" if you played anything
+    /// from it, and the scrobble-qualified set (what `recently_played` returns) is
+    /// far narrower than what you actually opened. Scans only the newest slice of
+    /// the log, so a long history stays cheap per frame.
+    pub(crate) fn recently_played_albums(&self, limit: usize) -> Vec<views::albums::Album> {
+        let Some(albums) = self.grouped_albums_ready() else {
+            return Vec::new();
+        };
+        let by_key: std::collections::HashMap<u32, usize> =
+            albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        // A comfortable newest-first window: enough to find `limit` distinct albums
+        // for any real listener without walking a lifetime of events every frame.
+        const SCAN_CAP: usize = 128;
+        for ev in self.history.history().events().iter().rev().take(SCAN_CAP) {
             if out.len() >= limit {
                 break;
             }
-            if out.iter().any(|x| x.id == t.id) {
+            let Some(id) = self.host.resolve_persistent(ev.track) else {
                 continue;
+            };
+            let Some(tv) = self.track(id) else {
+                continue;
+            };
+            if !seen.insert(tv.album_key) {
+                continue; // an album already shown higher up the strip
             }
-            out.push(t);
+            if let Some(&idx) = by_key.get(&tv.album_key) {
+                out.push(albums[idx].clone());
+            }
         }
-        out.truncate(limit);
         out
     }
 
@@ -2889,6 +2876,7 @@ impl State {
     /// The Time Capsule query: plays within `span` days of (`month`, `day`)
     /// across all years, newest-first, resolved to current library tracks.
     /// Unresolvable refs are skipped.
+    #[allow(dead_code)] // the featured band (its only caller) was removed; kept for its test + future use
     pub(crate) fn time_capsule(
         &self,
         month: u32,
@@ -5156,6 +5144,13 @@ fn content_pane(
     if let Some([w, _]) = cx.layout_size("content") {
         s.content_pane_w_px.set(w);
     }
+    // Image-decode scale for the zoomed page: the content pane is magnified by
+    // `ui_zoom` (the `content-zoom` wrapper below lays the page out at `pane / zoom`
+    // and scales it back up), so a cover drawn at `card_w * ui_zoom` must be DECODED
+    // at that size too. Folding the zoom into the scale the pages hand `media_card`
+    // makes Ctrl +/- load covers at the right resolution instead of upscaling the
+    // unzoomed texture. At 100% this is a no-op (`* 1.0`).
+    let scale = scale * s.ui_zoom;
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
@@ -6473,6 +6468,16 @@ fn main() -> anyhow::Result<()> {
         })
         .init(move || {
             let mut s = State::new(init_host.clone());
+            // Vary the Home re-roll seeds PER LAUNCH, so the random genre-discovery and
+            // crate-digging picks differ each time the app opens (otherwise every launch
+            // shows the same genre). `State::new`'s fixed default stays, so tests and
+            // `--snap` scenes remain deterministic; only the real app seeds from the clock.
+            // A nanosecond read is ample entropy; the pick layer hashes it (splitmix).
+            let boot = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            s.home_seed = boot | 1;
+            s.home_genre_seed = boot.rotate_left(32) | 1;
             apply_locale(&s.locale_pref);
             s.crashed_last_session = crashed_last_session;
             s.move_offer = move_offer.clone();

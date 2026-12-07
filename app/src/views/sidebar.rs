@@ -280,7 +280,10 @@ pub fn sidebar(
             let mut nav = col()
                 .key("nav")
                 .px(space::LG)
-                .pt(space::LG)
+                // The content pane is zoomed (`ui_zoom`) but the sidebar is not, so its
+                // top inset must scale to keep the first nav item level with the first
+                // content element (whose own `space::PANE` top is scaled by the zoom).
+                .pt(space::LG * s.ui_zoom)
                 .pb(space::LG)
                 .instant_changes();
             for def in NAV_DEFS {

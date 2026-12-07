@@ -54,11 +54,9 @@ pub(crate) fn rediscover(seed: u64, len: usize, recent: &HashSet<usize>, k: usiz
 }
 
 /// Up to `k` distinct indices in `0..len`, deterministic for `seed`, NEVER
-/// including an index in `excluded`. Used to keep the Home pick layer's sections
-/// mutually disjoint: the band's fallback-big and small-random picks sample
-/// this way over the albums the crate-digging band did NOT already take, so no
-/// album lands in two sections on one render. Pure: samples positions within the
-/// non-excluded pool via [`sample_indices`], then maps back to real indices.
+/// including an index in `excluded`. Samples positions within the non-excluded pool
+/// via [`sample_indices`], then maps back to real indices. Pure.
+#[allow(dead_code)] // the featured band (its only caller) was removed; kept for its tests + future use
 pub(crate) fn sample_excluding(
     seed: u64,
     len: usize,

@@ -291,31 +291,6 @@ fn clicking_an_album_card_artist_opens_that_artist() {
     assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
 }
 
-/// Home's recents put the currently-playing track first so playing something shows
-/// up immediately (a play only enters the history log when the track advances).
-#[test]
-fn home_recents_puts_now_playing_first() {
-    let mut s = State::new(PlayerHandle::offline());
-    s.library = vec![
-        album_track(1, "A"),
-        album_track(2, "B"),
-        album_track(3, "C"),
-    ];
-    s.now_playing_id = Some(2);
-    let r = s.home_recents(4);
-    assert_eq!(
-        r.first().map(|t| t.id),
-        Some(2),
-        "the now-playing track must be first in Home recents"
-    );
-    // Offline tracks mint no durable uid, so history resolves empty; the now-playing
-    // track is the sole entry and appears exactly once (deduped).
-    assert_eq!(r.iter().filter(|t| t.id == 2).count(), 1);
-    // Nothing playing -> empty (no history recorded in this offline harness).
-    s.now_playing_id = None;
-    assert!(s.home_recents(4).is_empty());
-}
-
 /// Clicking the playing track's artist (on the Now Playing page / player bar / queue
 /// row, which share the artist-link helper) navigates to that artist's page.
 #[test]
@@ -1814,10 +1789,27 @@ fn click_key(rt: &mut Runtime<State>, key: &str) {
 /// x alone keeps scrolled content from reading as a failure.
 fn horizontal_overflows(rt: &Runtime<State>, viewport_w: f32) -> Vec<String> {
     const TOL: f32 = 1.0;
+    let els = rt.elements();
+    // A horizontal scroll viewport (Home's genre + crate filmstrips, `El::scroll_x`)
+    // lays its content out at its natural width, WIDER than the window, then clips and
+    // scrolls it. That content is no more "running off the window" than a vertical
+    // list's rows below the fold are, so exclude each horizontal scroller and its
+    // subtree, exactly as this check already tolerates vertical scroll by judging the
+    // X axis alone. A scroller's descendants carry its key in their `/`-joined `path`.
+    let hscroll_keys: Vec<String> = els
+        .iter()
+        .filter(|e| e.scroll_axes[0])
+        .filter_map(|e| e.key.clone())
+        .collect();
     let mut bad = Vec::new();
-    for e in rt.elements() {
+    for e in &els {
         // A node mid-exit or faded out is allowed off-stage.
         if e.exiting || e.opacity <= 0.01 {
+            continue;
+        }
+        // Itself a horizontal scroller, or inside one: its horizontal extent is managed
+        // by the filmstrip (clip + scroll), not an overflow bug.
+        if e.scroll_axes[0] || hscroll_keys.iter().any(|k| e.path.contains(k.as_str())) {
             continue;
         }
         let [x, _y, w, _h] = e.rect;
@@ -12808,10 +12800,10 @@ fn hiding_a_nav_item_fades_then_collapses_then_leaves() {
     );
 }
 
-/// Home composes the hero's Play-all over the (stub) featured band, the
-/// genre-discovery section, and the crate-digging section, reading
-/// `cx.layout_size("home")` to size them. The album-preview grid this test used
-/// to exercise is gone: Bento Home (SP3) replaces it with those three sections.
+/// Home composes the hero's Play-all over the Recently-Played, genre-discovery, and
+/// crate-digging shelves. The album-preview grid this test used to exercise is gone:
+/// Bento Home (SP3) replaces it with those sections (and the "For you" band was later
+/// dropped in favour of the Recently-Played shelf at the top).
 #[test]
 fn the_home_page_offers_play_all_and_the_bento_sections() {
     let mut s = State::new(PlayerHandle::recording());
@@ -12830,10 +12822,6 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
     rt.frame(0.0);
     assert!(rt.find("home-play-all").is_some(), "Home offers Play all");
     assert!(
-        rt.find("home-band").is_some(),
-        "Home composes the featured band section"
-    );
-    assert!(
         rt.find("home-genre-disc").is_some(),
         "Home composes the genre-discovery section"
     );
@@ -12849,6 +12837,55 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
             start: 0
         }],
         "Play all plays the whole library from the top"
+    );
+}
+
+/// Home's genre-discovery and crate-digging sections are Spotify-style horizontal
+/// filmstrips: each lays its album cards out in a single row that scrolls
+/// horizontally (`El::scroll_x`) when they overflow the pane, instead of wrapping
+/// to the responsive column count the featured band uses. Asserted on the
+/// viewport's scroll axes so a regression back to a wrapping grid is caught, and so
+/// the `horizontal_overflows` net's horizontal-scroll exemption stays earned.
+#[test]
+fn home_genre_and_crate_sections_are_horizontal_shelves() {
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    s.route = Route::Home;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1200.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let els = rt.elements();
+    let shelf = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key));
+
+    let crate_shelf = shelf("home-crate-shelf").expect("crate-digging renders a shelf");
+    assert!(
+        crate_shelf.scroll_axes[0] && !crate_shelf.scroll_axes[1],
+        "the crate-digging shelf must scroll horizontally only (axes {:?})",
+        crate_shelf.scroll_axes
+    );
+    // The genre shelf is present whenever the rolled genre has albums (it does for the
+    // seeded demo library); guard anyway so a future pick change can't flake this.
+    if let Some(genre_shelf) = shelf("home-genre-shelf") {
+        assert!(
+            genre_shelf.scroll_axes[0] && !genre_shelf.scroll_axes[1],
+            "the genre-discovery shelf must scroll horizontally only (axes {:?})",
+            genre_shelf.scroll_axes
+        );
+    }
+    // The Recently-Played shelf is history-driven: with no recorded plays (this
+    // offline harness records none) it stays hidden, so the band's history nudge is
+    // the single prompt rather than an empty shelf.
+    assert!(
+        shelf("home-recents-shelf").is_none(),
+        "the recents shelf must be hidden when there is no listening history"
     );
 }
 
@@ -19809,17 +19846,12 @@ fn home_picks_are_disjoint_and_cached() {
         "home_picks must recompute only once per (fingerprint, seed)"
     );
     assert!(std::rc::Rc::ptr_eq(&a, &b));
-    // disjoint: no album index appears in more than one of fallback_big/small_randoms/crate_albums
+    // Distinct: the crate-digging strip never shows the same album twice.
     let mut seen = std::collections::HashSet::new();
-    for i in a
-        .fallback_big
-        .iter()
-        .chain(&a.small_randoms)
-        .chain(&a.crate_albums)
-    {
+    for i in &a.crate_albums {
         assert!(
             seen.insert(*i),
-            "album index {i} appears in two Home sections (dedup violated)"
+            "album index {i} appears twice in the crate-digging strip"
         );
     }
     // a refresh re-rolls -> one more recompute

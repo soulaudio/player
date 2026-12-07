@@ -1,22 +1,16 @@
-//! Home: a bento landing page. A hero (greeting, one-line summary, and a
-//! Play-all button) sits over a responsive featured band (today's Time
-//! Capsule or a Recently-Played/Random mix, falling back to a random album
-//! when the library has no history match, with a nudge to enable history
-//! when it's off), an auto-rotating genre-discovery section, and a
-//! re-rollable crate-digging band. Our focused take on the original's Home tab.
+//! Home: a landing page. A hero (greeting, one-line summary, and a Play-all button)
+//! sits over three horizontal shelves: Recently Played (the albums you played from),
+//! an auto-rotating genre-discovery row, and a re-rollable crate-digging row. Each is
+//! a `scroll_x` filmstrip of responsive, drag-scrollable album cards. Our focused
+//! take on the original's Home tab.
 #![forbid(unsafe_code)]
 
-mod band;
 // `pub(crate)` (not the plain-private default): `State::home_picks` (main.rs) calls
-// `pick::rediscover` / `pick::sample_excluding` directly to build the memoized pick
-// layer, so the module itself must be reachable from outside `home`, not just its
-// `HOME_SEED_STEP` re-export below.
+// `pick::rediscover` directly to build the memoized pick layer, so the module itself
+// must be reachable from outside `home`, not just its `HOME_SEED_STEP` re-export.
 pub(crate) mod pick;
 mod sections;
 
-/// Re-exported so [`State::home_picks`] can size its band-pool sample without
-/// reaching into the private `band` submodule.
-pub(crate) use band::SMALL_TILES;
 /// Re-exported so `State` can name the Home re-roll step without reaching into
 /// the `pick` submodule directly.
 pub(crate) use pick::HOME_SEED_STEP;
@@ -27,8 +21,11 @@ pub(crate) use sections::CRATE_TILES;
 /// without reaching into the private `sections` submodule.
 pub(crate) use sections::GENRE_DISC_MAX;
 
-use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, Cx, Drag, El, Phase, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 use soul_player_host::Command;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::State;
 use crate::theme::Palette;
@@ -50,6 +47,11 @@ const BIG_TILE: f32 = 2.0 * SMALL_TILE + space::GUTTER;
 const GENRE_SLOTS: usize = 5;
 /// Height of the Home skeleton's crate-digging placeholder band.
 const CRATE_HEIGHT: f32 = 160.0;
+/// Generous breathing room below the last bento section so the final row never
+/// sits flush against the window bottom, a comfortable page end in the spirit of
+/// Spotify's Home. Noticeably deeper than the section gap (a single XXL read as
+/// tight once the page scrolled).
+const HOME_BOTTOM_PAD: f32 = space::XXL;
 
 /// Home's cold-first-visit SKELETON (F-P1): the greeting over a muted summary bar and
 /// muted placeholders shaped like the real bento (a big tile beside a 2x2 of small
@@ -131,7 +133,7 @@ fn home_skeleton(p: &Palette) -> El {
         col()
             .key("home-content")
             .padding(space::PANE)
-            .pb(space::XXL)
+            .pb(HOME_BOTTOM_PAD)
             .gap(space::SECTION)
             .child(hero)
             .child(band)
@@ -206,6 +208,9 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .on_press(crate::refresh_home_all);
     let greeting = row()
         .key("home-greeting-row")
+        // Home-content drops its RIGHT padding so the shelves bleed to the edge;
+        // put it back HERE so the refresh button keeps its inset from the edge.
+        .pr(space::PANE)
         .center_y()
         .child(
             text(t!("home.greeting").to_string())
@@ -257,8 +262,13 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     let mut content = col()
         .key("home-content")
-        .padding(space::PANE)
-        .pb(space::XXL)
+        // No RIGHT padding here, so the horizontal shelves bleed to the window edge
+        // (a filmstrip, not a boxed row). The refresh button and the section "See
+        // all" links add their own right inset back (greeting row + section_header),
+        // so only the covers reach the edge. Left/top keep their inset; the bottom
+        // spacer below adds the scroll breathing room.
+        .pt(space::PANE)
+        .pl(space::PANE)
         .gap(space::SECTION)
         .child(hero);
 
@@ -280,10 +290,16 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         );
     } else {
         content = content
-            .child(band::featured_band(s, p, pane_w, scale))
+            .child(sections::recently_played_section(s, p, pane_w, scale))
             .child(sections::genre_discovery_section(s, p, pane_w, scale))
             .child(sections::crate_digging(s, p, pane_w, scale));
     }
+
+    // A trailing spacer gives the last section real scrollable breathing room at
+    // the bottom. A `.pb()` on the scroll viewport itself does NOT: taffy leaves a
+    // scroll container's bottom padding out of the scrollable content size, so it
+    // collapses the moment the page scrolls. A sized child always counts.
+    content = content.child(el().key("home-bottom-spacer").h(HOME_BOTTOM_PAD));
 
     col().key("home").grow(1.0).min_h(0.0).child(
         content
@@ -296,18 +312,34 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     )
 }
 
-/// A full-width section's title row, with an optional pressable "see all" link
-/// on the trailing edge that navigates to `route`. Shared by the band, genres,
-/// and crate-digging sections (Task 6) so their headers stay visually and
-/// behaviorally identical.
-pub(super) fn section_header(title: &str, see_all: Option<crate::Route>, p: &Palette) -> El {
-    let mut r = row().key("home-section-header").center_y().child(
-        text(title.to_string())
-            .font(type_::HEADING)
-            .color(p.fg)
-            .grow(1.0),
-    );
-    if let Some(route) = see_all {
+/// Where a section's "See all" link goes: a [`crate::Route`], plus the genre name
+/// to open when that route is [`crate::Route::Genre`]. The genre-discovery shelf's
+/// link opens ITS OWN genre's page (not the generic Genres list), so the target
+/// carries the name; the crate shelf just routes to Albums (no genre).
+pub(super) struct SeeAll {
+    pub(super) route: crate::Route,
+    pub(super) open_genre: Option<String>,
+}
+
+/// A full-width section's title row, with an optional pressable "See all" link on
+/// the trailing edge. Shared by the recents, genre-discovery, and crate-digging
+/// sections so their headers stay visually and behaviorally identical.
+pub(super) fn section_header(title: &str, see_all: Option<SeeAll>, p: &Palette) -> El {
+    // The RIGHT inset home-content drops (so the shelf below bleeds to the edge)
+    // lives here instead, keeping the "See all" link clear of the window edge.
+    let mut r = row()
+        .key("home-section-header")
+        .pr(space::PANE)
+        .center_y()
+        .child(
+            text(title.to_string())
+                .font(type_::HEADING)
+                .color(p.fg)
+                .grow(1.0),
+        );
+    if let Some(sa) = see_all {
+        let route = sa.route;
+        let open_genre = sa.open_genre;
         r = r.child(
             el().key("home-see-all")
                 .role("button")
@@ -320,9 +352,63 @@ pub(super) fn section_header(title: &str, see_all: Option<crate::Route>, p: &Pal
                         .color(p.text_secondary),
                 )
                 .on_press(move |st: &mut State| {
-                    crate::navigate_to(st, route, None, None, None, None);
+                    crate::navigate_to(st, route, None, None, open_genre.clone(), None);
                 }),
         );
     }
     r
+}
+
+thread_local! {
+    /// Last reported scroll geometry per shelf key: bridges `on_scroll_offset`
+    /// (which knows the live offset + max) to `on_drag_any` (which needs them to
+    /// turn pointer travel into a scroll position). Mirrors `views::scrollbar`.
+    static SHELF_GEOM: RefCell<HashMap<String, ScrollPos>> = RefCell::new(HashMap::new());
+}
+
+/// The shared drag->pan gesture for a shelf keyed `key`: anchors to the scroll
+/// offset at the press ([`Drag::data`], read from [`SHELF_GEOM`]) and scrolls to
+/// `anchor - travel` so the content follows the pointer. A plain click carries no
+/// travel, so its Up leaves the offset where it was (the card's own `on_press`
+/// plays it). Used by BOTH the viewport (empty-gap drags) and each card: rune
+/// routes a press to the nearest element with `on_press`/`on_drag`, which is the
+/// card, not the viewport, so a card that only wired the viewport would swallow the
+/// drag. Giving the card the same handler lets a grab anywhere on the strip pan it.
+fn drag_pan(key: &str) -> impl Fn(&mut Drag, &mut Tx) + 'static {
+    let (kd, ks) = (key.to_string(), key.to_string());
+    move |d: &mut Drag, tx: &mut Tx| {
+        let Some(at) = SHELF_GEOM.with(|m| m.borrow().get(&kd).copied()) else {
+            return;
+        };
+        let max_x = at.max[0];
+        if max_x <= 0.5 {
+            return; // nothing to scroll
+        }
+        match d.phase {
+            Phase::Down => d.data = at.offset[0],
+            Phase::Move | Phase::Up => {
+                let x = (d.data - d.dx).clamp(0.0, max_x);
+                tx.scroll_to_x(ks.clone(), x);
+            }
+        }
+    }
+}
+
+/// The shelf viewport: record its live scroll geometry (for [`drag_pan`]) and pan
+/// on a drag that lands in an empty gap between cards.
+pub(super) fn drag_scroll_x(e: El, key: &str) -> El {
+    let kg = key.to_string();
+    e.on_scroll_offset(move |at| {
+        SHELF_GEOM.with(|m| {
+            m.borrow_mut().insert(kg.clone(), at);
+        });
+    })
+    .on_drag_any(drag_pan(key))
+}
+
+/// Let a card inside shelf `shelf_key` pan the strip on drag (see [`drag_pan`] for
+/// why the card, not just the viewport, needs this). The card keeps its `on_press`:
+/// a click plays, a drag scrolls.
+pub(super) fn card_drag_scroll(card: El, shelf_key: &str) -> El {
+    card.on_drag_any(drag_pan(shelf_key))
 }

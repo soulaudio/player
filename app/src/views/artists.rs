@@ -704,6 +704,9 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .child(hero)
                 .child(top)
                 .child(disc)
+                // Breathing room below the last section: a scroll viewport's own
+                // `.pb()` collapses out of taffy's scrollable size, so a sized child.
+                .child(el().key("artist-detail-bottom-pad").h(space::XXL))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

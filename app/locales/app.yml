@@ -138,6 +138,13 @@ home.forYou:
   zh: '为你'
   cs: 'Pro tebe'
   ja: 'あなたへ'
+home.recentlyPlayed:
+  en: 'Recently played'
+  de: 'Zuletzt gespielt'
+  es: 'Reproducido recientemente'
+  zh: '最近播放'
+  cs: 'Nedávno přehrané'
+  ja: '最近再生した曲'
 home.onThisDay:
   en: 'On this day'
   de: 'An diesem Tag'

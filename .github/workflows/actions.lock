@@ -5,6 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v5.0.0'
         - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/flathub.yml':
         - 'actions/checkout@v7.0.1'

@@ -1,20 +1,22 @@
-//! The **one** track context menu: a themed popover (not the native OS menu, which shows
-//! icons on macOS only and does not exist on Linux) opened by the row's hover "more" (⋯)
-//! button and by right-clicking the row. Icon + label rows, grouped with separators, and
-//! branched by track source: a remote / streaming track has no local file, so the file-ops
-//! group (Open containing folder) is hidden, not greyed. Mounted at the window root from
-//! `main.rs`'s `view`, like `views::add_to_playlist`.
+//! The **one** themed context menu: a popover (not the native OS menu, which shows icons on
+//! macOS only and does not exist on Linux) opened by right-clicking a track row (or its hover
+//! "more" ⋯ button) AND by right-clicking an album or artist grid card. Icon + label
+//! rows grouped with separators; the items and what they act on are branched by [`MenuTarget`].
+//! Mounted at the window root from `main.rs`'s `view`, like `views::add_to_playlist`.
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rune::{Align, Cursor, El, Icon, Side, col, el, icon, row, text};
 use soul_player_host::{Command, TrackLocator};
 
-use crate::State;
+use crate::covers::AlbumIdentity;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
+use crate::views::detail_page::ArtworkTarget;
 use crate::views::icons;
+use crate::{AlbumRef, State};
 
 /// One menu row: a stable `id` (also the element-key suffix and the `run_item` selector),
 /// the localized `label`, and the leading `icon`.
@@ -30,16 +32,13 @@ pub(crate) enum Entry {
     Separator,
 }
 
-/// The menu's entries in canonical order, branched by source. Playback (Play / Play next /
-/// Add to queue), then Add to playlist, then navigation (Go to artist / album, each only
-/// when the track carries that metadata), then the file group (Open containing folder),
-/// which is OMITTED for a remote track. Separators sit only between non-empty groups, so
-/// there is never a leading, trailing, or doubled separator when a group is gated away.
-pub(crate) fn menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entry> {
-    let item = |id, label: String, icon| Entry::Item(MenuItem { id, label, icon });
-    let mut groups: Vec<Vec<Entry>> = Vec::new();
+fn item(id: &'static str, label: String, icon: &'static Icon) -> Entry {
+    Entry::Item(MenuItem { id, label, icon })
+}
 
-    groups.push(vec![
+/// The Play / Play next / Add to queue group every target leads with.
+fn playback_group() -> Vec<Entry> {
+    vec![
         item("play", t!("player.play").to_string(), &icons::PLAY),
         item(
             "play-next",
@@ -51,20 +50,57 @@ pub(crate) fn menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec
             t!("library.addToQueue").to_string(),
             &icons::LIST_END,
         ),
-    ]);
-    groups.push(vec![item(
+    ]
+}
+
+fn add_to_playlist_item() -> Entry {
+    item(
         "add-to-playlist",
         t!("playlists.addTo").to_string(),
         &icons::LIST_PLUS,
-    )]);
+    )
+}
 
+fn go_to_artist_item() -> Entry {
+    item(
+        "go-to-artist",
+        t!("track.goToArtist").to_string(),
+        &icons::USER,
+    )
+}
+
+fn open_folder_item() -> Entry {
+    item("open-folder", reveal_label(), &icons::FOLDER)
+}
+
+fn edit_artwork_item() -> Entry {
+    item(
+        "edit-artwork",
+        t!("artwork.edit").to_string(),
+        &icons::PALETTE,
+    )
+}
+
+/// Flatten `groups`, inserting a separator between consecutive (non-empty) groups only, so there
+/// is never a leading, trailing, or doubled separator when a group is gated away.
+fn flatten(groups: Vec<Vec<Entry>>) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(Entry::Separator);
+        }
+        out.extend(group);
+    }
+    out
+}
+
+/// A track's menu: playback, Add to playlist, navigation (Go to artist / album, each only when
+/// the track carries that metadata), then the file group (Open containing folder), OMITTED for a
+/// remote track.
+fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entry> {
     let mut nav = Vec::new();
     if has_artist {
-        nav.push(item(
-            "go-to-artist",
-            t!("track.goToArtist").to_string(),
-            &icons::USER,
-        ));
+        nav.push(go_to_artist_item());
     }
     if has_album {
         nav.push(item(
@@ -73,23 +109,76 @@ pub(crate) fn menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec
             &icons::DISC,
         ));
     }
-    if !nav.is_empty() {
-        groups.push(nav);
-    }
+    let folder = if remote {
+        Vec::new()
+    } else {
+        vec![open_folder_item()]
+    };
+    flatten(vec![
+        playback_group(),
+        vec![add_to_playlist_item()],
+        nav,
+        folder,
+    ])
+}
 
-    if !remote {
-        groups.push(vec![item("open-folder", reveal_label(), &icons::FOLDER)]);
-    }
+/// An album's menu: playback, Add to playlist, Go to artist (when known), Open folder (local
+/// albums only), Edit artwork. Clicking the card itself already opens the album, so there is no
+/// Go to album item.
+fn album_menu_items(remote: bool, has_artist: bool, can_edit_artwork: bool) -> Vec<Entry> {
+    let nav = if has_artist {
+        vec![go_to_artist_item()]
+    } else {
+        Vec::new()
+    };
+    let folder = if remote {
+        Vec::new()
+    } else {
+        vec![open_folder_item()]
+    };
+    // A title-only (unlocated) album is shared by every same-title album, so there is no
+    // single artwork to edit.
+    let artwork = if can_edit_artwork {
+        vec![edit_artwork_item()]
+    } else {
+        Vec::new()
+    };
+    flatten(vec![
+        playback_group(),
+        vec![add_to_playlist_item()],
+        nav,
+        folder,
+        artwork,
+    ])
+}
 
-    // Flatten, inserting a separator between consecutive (non-empty) groups only.
-    let mut out = Vec::new();
-    for (i, mut group) in groups.into_iter().enumerate() {
-        if i > 0 {
-            out.push(Entry::Separator);
-        }
-        out.append(&mut group);
+/// An artist's menu: playback, Add to playlist, Edit artwork. No Open folder (an artist spans
+/// many folders) and no Go to artist (clicking the card already opens the artist).
+fn artist_menu_items() -> Vec<Entry> {
+    flatten(vec![
+        playback_group(),
+        vec![add_to_playlist_item()],
+        vec![edit_artwork_item()],
+    ])
+}
+
+/// The menu entries for `target`, in canonical order.
+fn menu_items(target: &MenuTarget) -> Vec<Entry> {
+    match target {
+        MenuTarget::Track {
+            remote,
+            artist,
+            album,
+            ..
+        } => track_menu_items(*remote, artist.is_some(), album.is_some()),
+        MenuTarget::Album {
+            remote,
+            artist,
+            identity,
+            ..
+        } => album_menu_items(*remote, artist.is_some(), identity.is_located()),
+        MenuTarget::Artist { .. } => artist_menu_items(),
     }
-    out
 }
 
 /// The folder to reveal for a track: the PARENT directory of its local file, or `None` when
@@ -130,20 +219,58 @@ pub(crate) enum MenuAnchor {
     At(f32, f32),
 }
 
-/// An open track context menu: which track it acts on, its play context, and where it sits.
-/// `artist`/`album` drive the navigation items (and whether they show); `remote` hides the
-/// file group. Captured when the menu opens so a row's `on_press` carries only its item id.
-pub(crate) struct TrackMenu {
-    pub id: u32,
-    pub ids: std::rc::Rc<[u32]>,
-    pub start: u32,
-    pub anchor: MenuAnchor,
-    pub remote: bool,
-    pub artist: Option<String>,
-    pub album: Option<crate::AlbumRef>,
+/// What an open menu acts on, captured when it opens so a row's `on_press` carries only its
+/// item id. `ids` is the play context (the whole list for a track; the album/artist/playlist's
+/// tracks otherwise).
+#[derive(Clone)]
+pub(crate) enum MenuTarget {
+    Track {
+        id: u32,
+        ids: Rc<[u32]>,
+        start: u32,
+        remote: bool,
+        artist: Option<String>,
+        album: Option<AlbumRef>,
+    },
+    Album {
+        ids: Rc<[u32]>,
+        artist: Option<String>,
+        remote: bool,
+        identity: AlbumIdentity,
+    },
+    Artist {
+        ids: Rc<[u32]>,
+        name: String,
+    },
 }
 
-/// Open the menu for a track, replacing any already-open one.
+impl MenuTarget {
+    /// The play context: the tracks Play / Play next / Add to queue act on.
+    fn ids(&self) -> &Rc<[u32]> {
+        match self {
+            MenuTarget::Track { ids, .. }
+            | MenuTarget::Album { ids, .. }
+            | MenuTarget::Artist { ids, .. } => ids,
+        }
+    }
+
+    /// The track this menu is for, if it is a track menu (test helper).
+    #[cfg(test)]
+    pub(crate) fn track_id(&self) -> Option<u32> {
+        match self {
+            MenuTarget::Track { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// An open context menu: where it sits and what it acts on.
+pub(crate) struct TrackMenu {
+    pub anchor: MenuAnchor,
+    pub target: MenuTarget,
+}
+
+/// Open the menu, replacing any already-open one.
 pub(crate) fn open_track_menu(s: &mut State, menu: TrackMenu) {
     s.track_menu = Some(menu);
 }
@@ -158,8 +285,9 @@ pub(crate) fn close_track_menu(s: &mut State) {
 const POINT_ANCHOR: &str = "track-menu-point";
 
 /// The root-mounted overlay: `None` when closed. Just the themed panel (dismissal is the panel's
-/// own `on_any_press`, no backdrop), anchored under the ⋯ button or at the right-click point (via
-/// a 0-size point element, so rune's `anchored_fit` flips/clamps it to the window either way).
+/// own `on_any_press`, no backdrop), anchored under the ⋯ button / card or at the right-click
+/// point (via a 0-size point element, so rune's `anchored_fit` flips/clamps it to the window
+/// either way).
 pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let menu = s.track_menu.as_ref()?;
     let (anchor_key, point): (String, Option<El>) = match &menu.anchor {
@@ -173,11 +301,11 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let mut panel = col()
         .key("track-menu")
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 4.0)
-        // Draw at WINDOW scale, not the anchor's zoom. The ⋯ button lives inside the content
-        // pane (drawn at the content zoom), so without this the ⋯-opened menu inflated to the
-        // content zoom while the right-click menu (anchored to a root-mounted point) stayed at
-        // window scale: the same menu came out two different sizes. A context menu tracks the
-        // OS/window scale like the right-click one, never the zoom of what it was opened from.
+        // Draw at WINDOW scale, not the anchor's zoom. The ⋯ button / card lives inside the
+        // content pane (drawn at the content zoom), so without this the content-anchored menu
+        // inflated to the content zoom while a right-click menu (anchored to a root-mounted
+        // point) stayed at window scale: the same menu came out two different sizes. A context
+        // menu tracks the OS/window scale, never the zoom of what it was opened from.
         .anchored_unscaled()
         // Dismiss-AND-propagate: `on_any_press` observes any button going down (before normal
         // dispatch) WITHOUT consuming it or taking the hit, so a press OUTSIDE the panel closes
@@ -204,12 +332,7 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         .min_w(220.0)
         .min_h(0.0);
 
-    let has_artist = menu.artist.is_some();
-    let has_album = menu.album.is_some();
-    for (i, entry) in menu_items(menu.remote, has_artist, has_album)
-        .into_iter()
-        .enumerate()
-    {
+    for (i, entry) in menu_items(&menu.target).into_iter().enumerate() {
         panel = panel.child(match entry {
             Entry::Separator => el()
                 .key(format!("track-menu-sep-{i}"))
@@ -245,8 +368,8 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
 
     // NO blocking scrim: a full-window catcher on top would swallow the next click, so a
     // click could not reach (and act on) what is under it. Instead the click PROPAGATES and
-    // the menu closes from what the click lands on: a track row (left-click plays + closes,
-    // right-click opens that row's menu), the sidebar / nav (closes + navigates), a menu
+    // the menu closes from what the click lands on: a row/card (left-click acts + closes,
+    // right-click opens that item's menu), the sidebar / nav (closes + navigates), a menu
     // item, Escape, and, for a press on dead space that nothing else handles, the root-level
     // catch `view` mounts only while a menu is open. The wrapper has no fill and no handler,
     // so it is not a hit target and never blocks the content beneath it.
@@ -261,36 +384,82 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     Some(root.child(panel))
 }
 
-/// Dispatch the picked item against the currently-open menu, reading its context (ids,
-/// start, navigation targets) off `State::track_menu`. A no-op if the menu already closed.
+/// Append each of `ids` to the queue (order preserved).
+fn enqueue_all(st: &mut State, ids: &[u32]) {
+    for &i in ids {
+        st.host.send(Command::Enqueue(i));
+    }
+}
+
+/// Queue each of `ids` to play next, in order: `PlayNext` inserts at the front of upcoming, so
+/// send them in REVERSE and the list ends up right after the current track in `ids` order.
+fn play_next_all(st: &mut State, ids: &[u32]) {
+    for &i in ids.iter().rev() {
+        st.host.send(Command::PlayNext(i));
+    }
+}
+
+/// Dispatch the picked item against the currently-open menu, reading its [`MenuTarget`] off
+/// `State::track_menu`. A no-op if the menu already closed. The target is cloned out first so the
+/// rest can borrow `st` mutably.
 fn run_item(st: &mut State, id: &str) {
-    let Some(menu) = st.track_menu.as_ref() else {
+    let Some(target) = st.track_menu.as_ref().map(|m| m.target.clone()) else {
         return;
     };
-    let tid = menu.id;
+    let ids = target.ids().clone();
     match id {
-        "play" => st.host.send(Command::PlayContext {
-            ids: menu.ids.to_vec(),
-            start: menu.start,
-        }),
-        "play-next" => st.host.send(Command::PlayNext(tid)),
-        "enqueue" => st.host.send(Command::Enqueue(tid)),
+        "play" => {
+            let start = match &target {
+                MenuTarget::Track { start, .. } => *start,
+                _ => 0,
+            };
+            st.host.send(Command::PlayContext {
+                ids: ids.to_vec(),
+                start,
+            });
+        }
+        "play-next" => match &target {
+            MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
+            _ => play_next_all(st, &ids),
+        },
+        "enqueue" => match &target {
+            MenuTarget::Track { id, .. } => st.host.send(Command::Enqueue(*id)),
+            _ => enqueue_all(st, &ids),
+        },
+        "add-to-playlist" => match &target {
+            MenuTarget::Track { id, .. } => crate::open_add_to_playlist(st, *id),
+            MenuTarget::Album { .. } | MenuTarget::Artist { .. } => {
+                crate::open_add_to_playlist_many(st, ids.to_vec());
+            }
+        },
         "go-to-artist" => {
-            if let Some(a) = menu.artist.clone() {
+            let artist = match &target {
+                MenuTarget::Track { artist, .. } | MenuTarget::Album { artist, .. } => {
+                    artist.clone()
+                }
+                _ => None,
+            };
+            if let Some(a) = artist {
                 crate::navigate_to(st, crate::Route::Artist, None, Some(a), None, None);
             }
         }
         "go-to-album" => {
-            if let Some(a) = menu.album.clone() {
+            if let MenuTarget::Track { album: Some(a), .. } = &target {
+                let a = a.clone();
                 crate::navigate_to(st, crate::Route::Album, Some(a), None, None, None);
             }
         }
-        "add-to-playlist" => crate::open_add_to_playlist(st, tid),
         "open-folder" => {
-            // Resolve the durable local path off the host and reveal its PARENT folder off
-            // the UI thread (launching the file manager can block), the same pattern Settings
-            // "Open logs folder" uses. A remote / unresolved track yields `None` and no-ops.
-            if let Some(dir) = containing_folder(st.host.locator_of(tid)) {
+            // The track (or the album's first track) whose PARENT folder to reveal.
+            let tid = match &target {
+                MenuTarget::Track { id, .. } => Some(*id),
+                MenuTarget::Album { .. } => ids.first().copied(),
+                _ => None,
+            };
+            // Resolve the durable local path off the host and reveal off the UI thread
+            // (launching the file manager can block), the same pattern Settings "Open logs
+            // folder" uses. A remote / unresolved track yields `None` and no-ops.
+            if let Some(dir) = tid.and_then(|t| containing_folder(st.host.locator_of(t))) {
                 std::thread::spawn(move || {
                     if let Err(e) = open::that(&dir) {
                         tracing::error!("open containing folder failed: {e}");
@@ -298,6 +467,15 @@ fn run_item(st: &mut State, id: &str) {
                 });
             }
         }
+        "edit-artwork" => match &target {
+            MenuTarget::Album { identity, .. } if identity.is_located() => {
+                st.artwork_edit = Some(ArtworkTarget::Album(identity.clone()));
+            }
+            MenuTarget::Artist { name, .. } => {
+                st.artwork_edit = Some(ArtworkTarget::Artist(name.clone()));
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -306,8 +484,8 @@ fn run_item(st: &mut State, id: &str) {
 mod tests {
     use super::*;
 
-    fn ids(remote: bool, has_artist: bool, has_album: bool) -> Vec<&'static str> {
-        menu_items(remote, has_artist, has_album)
+    fn item_ids(entries: &[Entry]) -> Vec<&'static str> {
+        entries
             .iter()
             .filter_map(|e| match e {
                 Entry::Item(m) => Some(m.id),
@@ -320,7 +498,7 @@ mod tests {
     #[test]
     fn local_track_shows_the_full_menu_in_order() {
         assert_eq!(
-            ids(false, true, true),
+            item_ids(&track_menu_items(false, true, true)),
             vec![
                 "play",
                 "play-next",
@@ -336,10 +514,10 @@ mod tests {
     /// A remote / streaming track hides the file-ops group (there is no local file).
     #[test]
     fn remote_track_hides_open_folder() {
-        let items = ids(true, true, true);
+        let items = item_ids(&track_menu_items(true, true, true));
         assert!(
             !items.contains(&"open-folder"),
-            "no file ops on a remote track",
+            "no file ops on a remote track"
         );
         assert!(items.contains(&"play") && items.contains(&"add-to-playlist"));
     }
@@ -347,8 +525,49 @@ mod tests {
     /// Navigation items appear only when the track carries that metadata.
     #[test]
     fn navigation_items_follow_metadata() {
-        assert!(!ids(false, false, true).contains(&"go-to-artist"));
-        assert!(!ids(false, true, false).contains(&"go-to-album"));
+        assert!(!item_ids(&track_menu_items(false, false, true)).contains(&"go-to-artist"));
+        assert!(!item_ids(&track_menu_items(false, true, false)).contains(&"go-to-album"));
+    }
+
+    /// The album menu: playback, add-to-playlist, go-to-artist, open-folder, edit-artwork. No
+    /// go-to-album (the card click already opens it).
+    #[test]
+    fn album_menu_has_entity_actions_and_no_go_to_album() {
+        let items = item_ids(&album_menu_items(false, true, true));
+        assert_eq!(
+            items,
+            vec![
+                "play",
+                "play-next",
+                "enqueue",
+                "add-to-playlist",
+                "go-to-artist",
+                "open-folder",
+                "edit-artwork",
+            ],
+        );
+        // A remote album hides Open folder; no artist hides Go to artist; an unlocated
+        // (shared-title) album hides Edit artwork.
+        assert!(!item_ids(&album_menu_items(true, true, true)).contains(&"open-folder"));
+        assert!(!item_ids(&album_menu_items(false, false, true)).contains(&"go-to-artist"));
+        assert!(!item_ids(&album_menu_items(false, true, false)).contains(&"edit-artwork"));
+    }
+
+    /// The artist menu has playback + add-to-playlist + edit-artwork, no file/nav items.
+    #[test]
+    fn artist_menu_has_playback_and_artwork() {
+        let items = item_ids(&artist_menu_items());
+        assert_eq!(
+            items,
+            vec![
+                "play",
+                "play-next",
+                "enqueue",
+                "add-to-playlist",
+                "edit-artwork"
+            ],
+        );
+        assert!(!items.contains(&"open-folder") && !items.contains(&"go-to-artist"));
     }
 
     /// Separators sit only BETWEEN non-empty groups: never leading, trailing, or doubled.
@@ -356,7 +575,7 @@ mod tests {
     /// exactly one separator, interior.
     #[test]
     fn separators_are_only_between_groups() {
-        let entries = menu_items(true, false, false);
+        let entries = track_menu_items(true, false, false);
         let sep_positions: Vec<usize> = entries
             .iter()
             .enumerate()

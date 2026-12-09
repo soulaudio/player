@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{
-    Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
-};
-use soul_player_host::{AlbumUidRef, Command, TrackView};
+use rune::{Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, icon, row, text};
+#[cfg(test)]
+use soul_player_host::Command;
+use soul_player_host::{AlbumUidRef, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
@@ -352,10 +352,12 @@ pub(crate) fn album_card(
     // The right-click menu's play context + artwork target (cloned so the outer
     // handler stays `Fn`, like the track row's menu above).
     let menu_ids = a.ids.clone();
+    // The album's identity (for Edit artwork; a title-only / unlocated album is shared by
+    // every same-title album, so the menu hides the item), artist (for Go to artist), and
+    // whether it is remote (hides Open folder).
     let menu_identity = a.identity.clone();
-    // A title-only identity is shared by every same-title album: no artwork
-    // editor for it, so an edit can't land on all of them.
-    let can_edit_artwork = a.identity.is_located();
+    let menu_artist = (!a.artist.is_empty()).then(|| a.artist.clone());
+    let menu_remote = a.remote_source.is_some();
     // What the body click opens: the album's identity, not just its title.
     let open = a.open_ref();
     media_card(
@@ -392,34 +394,17 @@ pub(crate) fn album_card(
     )
     // Right-click the grid card for the old app's album actions (Play the album,
     // Edit Artwork). Mirrors the track row's `on_secondary_press` popup.
-    .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-        let play_ids = menu_ids.clone();
-        let art_identity = menu_identity.clone();
-        let mut menu = PopupMenu::new()
-            .item(PopupItem::new("play", t!("player.play").to_string()))
-            .item(PopupItem::new(
-                "add-to-playlist",
-                t!("playlists.addTo").to_string(),
-            ));
-        if can_edit_artwork {
-            menu = menu.item(PopupItem::new(
-                "edit-artwork",
-                t!("artwork.edit").to_string(),
-            ));
-        }
-        tx.popup_menu(
-            menu,
-            press,
-            move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids,
-                    start: 0,
-                }),
-                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids),
-                Some("edit-artwork") if art_identity.is_located() => {
-                    st.artwork_edit = Some(ArtworkTarget::Album(art_identity));
-                }
-                _ => {}
+    .on_secondary_press(move |st: &mut State, press: PointerPress, _tx: &mut Tx| {
+        crate::views::track_menu::open_track_menu(
+            st,
+            crate::views::track_menu::TrackMenu {
+                anchor: crate::views::track_menu::MenuAnchor::At(press.x, press.y),
+                target: crate::views::track_menu::MenuTarget::Album {
+                    ids: menu_ids.clone().into(),
+                    artist: menu_artist.clone(),
+                    remote: menu_remote,
+                    identity: menu_identity.clone(),
+                },
             },
         );
     })

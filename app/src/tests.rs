@@ -9043,10 +9043,9 @@ fn selecting_a_template_preset_persists() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    // Tall enough that the managed-library card (below the new Listening
-    // History card) is inside the viewport, a click only lands on a visible
-    // control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1100.0), env);
+    // Tall enough that the managed-library card (below the Listening History and
+    // Radio cards) is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     // Open the template dropdown, then settle its enter transition (it fades in
     // from opacity 0, so the option isn't hit-testable until it finishes).
@@ -9079,10 +9078,9 @@ fn multi_disc_choice_composes_and_persists_the_template() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    // Tall enough that the managed-library card (below the new Listening
-    // History card) is inside the viewport, a click only lands on a visible
-    // control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1100.0), env);
+    // Tall enough that the managed-library card (below the Listening History and
+    // Radio cards) is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-template");
     rt.settle_all();

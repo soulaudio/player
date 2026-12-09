@@ -264,6 +264,10 @@ pub(crate) fn scene_crash_dialog(s: &mut State) {
 /// Both notification toasts at once (minimized-to-tray + an available update), so `--snap`
 /// captures the bottom-right `views::toast` stack and the a11y sweep checks its controls.
 pub(crate) fn scene_toasts(s: &mut State) {
+    // Include the "can't play that track" card (the longest, Unsupported variant) so --snap
+    // and the a11y sweep cover its wording/overflow and labeled dismiss, alongside the tray
+    // and update toasts.
+    s.playback_notice = Some(crate::PlaybackNotice::Unsupported);
     s.tray_hint_pending = true;
     s.update.supported = true;
     s.update.status = updater::UpdateStatus::Available(scene_update_found());

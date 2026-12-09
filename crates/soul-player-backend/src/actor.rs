@@ -1292,7 +1292,11 @@ mod tests {
         let mut saw_failed = false;
         while std::time::Instant::now() < deadline {
             match ev_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(Event::PlaybackFailed { .. }) => {
+                Ok(Event::PlaybackFailed { unsupported }) => {
+                    assert!(
+                        !unsupported,
+                        "a generic open failure is the couldn't-play case, not unsupported-format"
+                    );
                     saw_failed = true;
                     break;
                 }

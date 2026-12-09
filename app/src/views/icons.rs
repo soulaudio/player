@@ -203,6 +203,15 @@ pub static CLOUD: Icon = stroke_icon!(
     r#"<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>"#
 );
 
+/// lucide `rss`: two broadcast arcs over a dot, the queue's small "this track
+/// came from the generated radio" marker (`State::radio_active`). A simple
+/// signal-wave glyph reads clearly at the badge's small size, like `CLOUD`
+/// above. Source: lucide.dev/icons/rss.
+pub static RADIO: Icon = stroke_icon!(
+    "rss",
+    r#"<path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/>"#
+);
+
 /// lucide `github`: on the About page's "Report a problem" button (it files a
 /// GitHub issue). Source: lucide.dev/icons/github.
 pub static GITHUB: Icon = stroke_icon!(

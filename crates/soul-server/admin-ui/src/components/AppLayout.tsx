@@ -2,10 +2,12 @@
 // product name and sign-out, and the current page's content. Mounted under
 // RequireAuth, so by the time this renders we always have a session; what
 // varies is which capabilities that session carries.
+import { useState } from "react";
 import { Outlet } from "react-router-dom";
 import { useAuth } from "../auth";
 import { hasAdminAccess } from "../nav";
 import Logo from "./Logo";
+import MobileNav from "./MobileNav";
 import Nav from "./Nav";
 import UserMenu from "./UserMenu";
 
@@ -33,24 +35,49 @@ export function NoAdminAccess() {
 export default function AppLayout() {
   const { can } = useAuth();
   const canAccessAdmin = hasAdminAccess(can);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
 
   return (
-    <div className="flex min-h-full flex-col md:flex-row">
-      <Nav can={can} />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex items-center justify-between gap-4 border-b border-border px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <Logo className="h-7 w-7 text-primary" />
-            <p className="text-base font-semibold tracking-tight text-fg">
-              Soul Server
-            </p>
-          </div>
-          <UserMenu />
-        </header>
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+    <div className="flex h-full flex-col">
+      <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-6">
+        <div className="flex items-center gap-2.5">
+          {canAccessAdmin && (
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((open) => !open)}
+              aria-label="Toggle sidebar"
+              aria-expanded={sidebarOpen}
+              className="hidden rounded-md p-1.5 text-text-secondary hover:bg-fg/10 hover:text-fg md:inline-flex"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                strokeLinecap="round"
+                className="h-5 w-5"
+                aria-hidden="true"
+              >
+                <path d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
+            </button>
+          )}
+          <Logo className="h-7 w-7 text-primary" />
+          <p className="text-base font-semibold tracking-tight text-fg">
+            Soul Server
+          </p>
+        </div>
+        <UserMenu />
+      </header>
+
+      <div className="flex min-h-0 flex-1">
+        {canAccessAdmin && sidebarOpen && <Nav can={can} />}
+        <main className="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {canAccessAdmin ? <Outlet /> : <NoAdminAccess />}
         </main>
       </div>
+
+      {canAccessAdmin && <MobileNav can={can} />}
     </div>
   );
 }

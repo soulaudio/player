@@ -9043,10 +9043,9 @@ fn selecting_a_template_preset_persists() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    // Tall enough that the managed-library card (below the new Listening
-    // History card) is inside the viewport, a click only lands on a visible
-    // control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1100.0), env);
+    // Tall enough that the managed-library card (below the Listening History and
+    // Radio cards) is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     // Open the template dropdown, then settle its enter transition (it fades in
     // from opacity 0, so the option isn't hit-testable until it finishes).
@@ -9079,10 +9078,9 @@ fn multi_disc_choice_composes_and_persists_the_template() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    // Tall enough that the managed-library card (below the new Listening
-    // History card) is inside the viewport, a click only lands on a visible
-    // control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1100.0), env);
+    // Tall enough that the managed-library card (below the Listening History and
+    // Radio cards) is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-template");
     rt.settle_all();
@@ -19814,6 +19812,540 @@ fn time_capsule_matches_the_date_window_and_totals_aggregate_raw_events() {
     assert_eq!(totals.plays, 3);
     assert_eq!(totals.listened_ms, 200_000 + 180_000 + 50_000);
     assert_eq!(totals.distinct_tracks, 3);
+}
+
+// --- Radio continuation: the context-end trigger (Task 3) ----------------
+
+/// A headless `Stopped` tick (nothing playing), the shape the backend sends on
+/// both a user Stop and a natural queue-end (it collapses the two).
+fn stopped_tick() -> soul_player_host::Tick {
+    soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }
+}
+
+/// A `Runtime` mid-playback of a two-track context, built from a real scan.
+/// Four same-artist library tracks are scanned; the first two are the just-
+/// finished context (the radio SEED, fed through the live queue's played-tracks
+/// band by `drive_to_context_end`, and so excluded from the batch), leaving the
+/// other two as eligible radio candidates. Returns the runtime and the two
+/// context ids. Listening history is DELIBERATELY left disabled (the default):
+/// the radio seeds from the finished context, not the opt-in history log, so a
+/// radio must still start here. The caller already holds `use_test_config_dir`.
+fn runtime_playing_a_two_track_context() -> (Runtime<State>, Vec<u32>) {
+    let dir = e2e_lib_dir("radio");
+    for (i, title) in ["T1", "T2", "T3", "T4"].iter().enumerate() {
+        test_fixtures::put(
+            &dir,
+            &format!("{title}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ARTIST=Radiohead",
+                "ALBUM=OK Computer",
+                "GENRE=Alt Rock",
+                &format!("TITLE={title}"),
+                &format!("TRACKNUMBER={}", i + 1),
+            ]),
+        );
+    }
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir])
+        .expect("scan the temp radio library");
+    let mut s = State::new(host);
+    assert!(
+        !s.history.enabled(),
+        "history stays off by default: the radio must not depend on it"
+    );
+    assert_eq!(s.library.len(), 4, "all four fixtures must scan");
+    // The first two tracks are the just-played context (the radio seed).
+    let ids = vec![s.library[0].id, s.library[1].id];
+    // Playback is live on that context, so a later Stopped tick is the
+    // Playing -> Stopped transition the trigger keys on.
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    (rt, ids)
+}
+
+/// Drive the context to its natural end: the last Queue snapshot shows the
+/// final track playing with nothing queued after it and the EARLIER tracks in
+/// the played-tracks band (`history`, the seed the radio reads), then playback
+/// stops. Mirrors the host-event closure (capture `prev_playing` and the
+/// now-playing id BEFORE `apply` clears them, then run the trigger), and finally
+/// replays the backend's Queue echo of the started radio context so the radio
+/// session reflects the now-live batch.
+fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
+    let len = ids.len() as u32;
+    let last = *ids.last().expect("a context has at least one track");
+    // The final track is the one playing; everything before it is the played
+    // band the backend sends in `QueueState::history` (oldest-first). Nothing is
+    // queued ahead of the last track, so the upcoming context is empty.
+    rt.state.now_playing_id = Some(last);
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: len - 1,
+        context_len: len,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    let prev_playing = rt.state.playing;
+    let prev_now_playing = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing, prev_now_playing);
+    // The backend answers a started context with its Queue snapshot. Its
+    // `context_ids` is the UPCOMING context: it EXCLUDES the now-playing first
+    // track (so it is `batch[1..]`, the realistic projection), may be reordered
+    // under shuffle, and is capped at 64. Replay that realistic echo so the
+    // `Event::Queue` arm recognises the live context as our radio by MEMBERSHIP.
+    if let Some(Command::PlayContext { ids: batch, .. }) =
+        rt.state.host.recorded_commands().last().cloned()
+    {
+        let blen = batch.len() as u32;
+        let projected: Vec<u32> = batch.iter().skip(1).copied().collect();
+        rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+            up_next_ids: Vec::new(),
+            context_ids: projected,
+            context_pos: 0,
+            context_len: blen,
+            history: Vec::new(),
+        }));
+    }
+}
+
+/// A user Stop MID-context: the last Queue snapshot shows an early position
+/// (the context is NOT exhausted), then a Stopped tick. The trigger must not
+/// fire.
+fn stop_on_first_track(rt: &mut Runtime<State>, ids: &[u32]) {
+    rt.state.now_playing_id = ids.first().copied();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: ids.to_vec(),
+        context_pos: 0,
+        context_len: ids.len() as u32,
+        history: Vec::new(),
+    }));
+    let prev_playing = rt.state.playing;
+    let prev_now_playing = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing, prev_now_playing);
+}
+
+#[test]
+fn a_context_ending_naturally_starts_a_radio_when_enabled() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Advance to the last track, then let playback stop with the queue exhausted.
+    drive_to_context_end(&mut rt, &ids);
+    let cmds = rt.state.host.recorded_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PlayContext { .. })),
+        "a radio context is started after the queue ends"
+    );
+    assert!(
+        rt.state.radio_session,
+        "the radio session is live after it starts"
+    );
+}
+
+/// Regression for the two production-only bugs the whole-branch review caught:
+///
+/// (1) The radio must NOT depend on the opt-in listening history (off by
+/// default). `runtime_playing_a_two_track_context` leaves history disabled, so a
+/// radio starting here proves the seed is drawn from the just-finished context
+/// (the queue's played-tracks band + the last now-playing track), not the empty
+/// history log.
+///
+/// (2) The session must stay live on the backend's REALISTIC echo, whose
+/// `context_ids` is the batch MINUS the now-playing first track (`batch[1..]`),
+/// not an ordered copy of the full batch. `drive_to_context_end` replays exactly
+/// that projection, so the assertion only holds under the membership derivation.
+#[test]
+fn a_radio_starts_with_history_disabled_from_the_finished_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    assert!(
+        !rt.state.history.enabled(),
+        "this regression runs with history OFF (the default)"
+    );
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    // A batch was generated purely from the finished context.
+    let batch: Vec<u32> = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("a radio context must start with history disabled");
+    assert!(
+        batch.len() >= 2,
+        "the finished-context seed yields a multi-track batch"
+    );
+    // The seed tracks (the just-finished context) are excluded from the batch.
+    for id in &ids {
+        assert!(
+            !batch.contains(id),
+            "a seed track must not reappear in its own radio batch"
+        );
+    }
+    // The realistic `batch[1..]` echo keeps the session live by membership.
+    assert!(
+        rt.state.radio_session,
+        "the session stays live on the batch-minus-now-playing echo"
+    );
+}
+
+#[test]
+fn a_user_stop_mid_context_starts_no_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    let before = rt.state.host.recorded_commands().len();
+    stop_on_first_track(&mut rt, &ids); // queue NOT exhausted
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "stopping mid-context issues no radio"
+    );
+}
+
+#[test]
+fn no_radio_when_the_toggle_is_off() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = false;
+    let before = rt.state.host.recorded_commands().len();
+    drive_to_context_end(&mut rt, &ids);
+    assert_eq!(rt.state.host.recorded_commands().len(), before);
+}
+
+/// Once a radio is live, playing a DIFFERENT context (a foreign album, a
+/// playlist) must end the radio session: the session tracks whether the live
+/// queue still contains any of the generated tracks, not whether a radio was
+/// ever started.
+#[test]
+fn playing_another_context_clears_the_radio_session() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "the started radio session must be live first"
+    );
+    // A foreign album's ids, disjoint from the live radio batch, and nothing
+    // playing from the radio: the generated set no longer intersects the queue.
+    rt.state.now_playing_id = Some(9_000);
+    let foreign_ids = vec![9_001u32, 9_002u32];
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: foreign_ids,
+        context_pos: 0,
+        context_len: 2,
+        history: Vec::new(),
+    }));
+    assert!(
+        !rt.state.radio_session,
+        "playing another context ends the radio session"
+    );
+}
+
+/// A live radio keeps the manual Up-Next band topped up with its own tracks.
+/// When the user then plays a DIFFERENT (non-radio) context, those leftover
+/// radio tracks must be REMOVED from the queue, not merely un-badged: the user
+/// asked for an album, so they should get the album plus only what THEY queued.
+/// ADR 0001: only the radio's own topped-up tracks are pulled, never a track the
+/// user explicitly enqueued, and never the user's context.
+#[test]
+fn starting_a_new_context_removes_the_radios_leftover_tracks() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    // A live radio session whose generated set is a known handful of ids.
+    let radio_set = [101u32, 102, 103, 104, 105];
+    s.radio_session = true;
+    s.radio_context = Some(radio_set.iter().copied().collect());
+    s.radio_reasons
+        .insert(102, "similar to Radiohead".to_string());
+    s.now_playing_id = Some(101);
+    // The realistic live echo: the radio is playing (its context band is its own
+    // batch) and has topped up the MANUAL band with several of its tracks. A
+    // track the USER explicitly enqueued (7_777, not a radio track) sits in the
+    // middle, and a radio track is duplicated (103 twice) to prove per-occurrence
+    // removal.
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![102, 103, 7_777, 104, 103],
+        context_ids: vec![101],
+        context_pos: 0,
+        context_len: 1,
+        history: Vec::new(),
+    }));
+    assert!(
+        s.radio_session,
+        "the radio's own echo keeps the session live (its context is in-set)"
+    );
+    let before = s.host.recorded_commands().len();
+
+    // The user plays a different album: `PlayContext` replaces only the context
+    // band, so the radio's leftover tracks still sit in the manual band in the
+    // echo the backend emits right after.
+    s.now_playing_id = Some(9_001);
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![102, 103, 7_777, 104, 103],
+        context_ids: vec![9_002, 9_003],
+        context_pos: 0,
+        context_len: 3,
+        history: Vec::new(),
+    }));
+
+    // (a) Exactly the radio-owned rows were removed, HIGH index first so each
+    // index stays valid as the band shrinks; the user's 7_777 row (index 2) is
+    // never removed. RemoveFromQueue carries a manual-band INDEX, not an id.
+    let removed: Vec<u32> = s
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .filter_map(|c| match c {
+            Command::RemoveFromQueue(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        vec![4, 3, 1, 0],
+        "the radio-owned rows are removed high-index-first; the user's row (2) survives"
+    );
+    // (b) The session is over and no radio track is considered live anymore.
+    assert!(
+        !s.radio_session,
+        "the session ends when a foreign context starts"
+    );
+    assert!(
+        !s.radio_set_intersects_live(),
+        "no radio track is considered live after cleanup"
+    );
+    assert!(
+        s.radio_reasons.is_empty(),
+        "the per-track reasons are cleared with the session"
+    );
+
+    // (c) No loop: the follow-up echo (as the backend re-emits the queue after
+    // the removals) issues no further removals.
+    let after_cleanup = s.host.recorded_commands().len();
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![7_777],
+        context_ids: vec![9_002, 9_003],
+        context_pos: 0,
+        context_len: 3,
+        history: Vec::new(),
+    }));
+    assert_eq!(
+        s.host.recorded_commands().len(),
+        after_cleanup,
+        "once the session is cleared, later echoes never remove again"
+    );
+}
+
+/// A `Runtime` with a LIVE radio session over a large same-artist library, so a
+/// top-up has plenty of similar candidates to draw on. Returns the runtime and
+/// the scanned library ids. The caller stages the live queue via an
+/// `Event::Queue` and inspects the `Command::Enqueue`s the top-up issues.
+/// `radio_autoplay` is irrelevant here (it gates only the queue-end START); the
+/// durable session flag is what gates the refills.
+fn runtime_with_live_radio_session(track_count: usize) -> (Runtime<State>, Vec<u32>) {
+    let dir = e2e_lib_dir("radio_topup");
+    for i in 0..track_count {
+        test_fixtures::put(
+            &dir,
+            &format!("T{i:02}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ARTIST=Radiohead",
+                "ALBUM=OK Computer",
+                "GENRE=Alt Rock",
+                &format!("TITLE=T{i:02}"),
+                &format!("TRACKNUMBER={}", i + 1),
+            ]),
+        );
+    }
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir])
+        .expect("scan the temp radio library");
+    let mut s = State::new(host);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    assert_eq!(ids.len(), track_count, "all fixtures scan");
+    // A live session: the generated set is the whole library and a radio track
+    // is playing.
+    s.radio_session = true;
+    s.radio_context = Some(ids.iter().copied().collect());
+    s.now_playing_id = Some(ids[0]);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    (rt, ids)
+}
+
+/// A live radio whose upcoming buffer has run low refills itself by appending
+/// more similar tracks to the MANUAL band with `Command::Enqueue` (ADR 0001:
+/// the sanctioned append, never an interrupt), toward a full batch, capped per
+/// event, and never re-appending a track that is already live or behind us.
+#[test]
+fn a_low_radio_buffer_tops_up_toward_the_target_via_enqueue() {
+    let _g = config::use_test_config_dir();
+    let _locale = config::use_test_locale("en");
+    let (mut rt, ids) = runtime_with_live_radio_session(50);
+    // A low upcoming buffer: one manual + one context track ahead (ahead = 2),
+    // an earlier track in the played band as the seed. Realistic bands.
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![ids[1]],
+        context_ids: vec![ids[2]],
+        context_pos: 1,
+        context_len: 4,
+        history: vec![(ids[3], 0)],
+    }));
+    let enqueued: Vec<u32> = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .filter_map(|c| match c {
+            Command::Enqueue(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !enqueued.is_empty(),
+        "a low radio buffer appends more similar tracks"
+    );
+    assert!(
+        enqueued.len() <= RADIO_BATCH,
+        "a single queue event is capped, it never enqueues thousands"
+    );
+    // The current track is never interrupted: no PlayContext / Play / Next.
+    assert!(
+        rt.state
+            .host
+            .recorded_commands()
+            .iter()
+            .skip(before)
+            .all(|c| matches!(c, Command::Enqueue(_))),
+        "a top-up only ever enqueues; it never interrupts the current track"
+    );
+    // It refills PAST the min-ahead threshold toward a full batch.
+    assert!(
+        2 + enqueued.len() >= RADIO_MIN_AHEAD,
+        "the buffer refills toward the target"
+    );
+    // No duplicates: nothing already live or behind us is re-appended.
+    let live: std::collections::HashSet<u32> =
+        [ids[0], ids[1], ids[2], ids[3]].into_iter().collect();
+    assert!(
+        enqueued.iter().all(|id| !live.contains(id)),
+        "a top-up never re-appends a track already in the queue/history"
+    );
+    assert_eq!(
+        enqueued
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        enqueued.len(),
+        "a top-up appends distinct tracks"
+    );
+}
+
+/// A live radio whose buffer is already full tops up nothing.
+#[test]
+fn a_full_radio_buffer_tops_up_nothing() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_with_live_radio_session(50);
+    // At the min-ahead threshold already: RADIO_MIN_AHEAD tracks queued.
+    let full: Vec<u32> = ids[1..=RADIO_MIN_AHEAD].to_vec();
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: full,
+        context_ids: Vec::new(),
+        context_pos: 0,
+        context_len: RADIO_MIN_AHEAD as u32 + 1,
+        history: Vec::new(),
+    }));
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "a full buffer issues no top-up"
+    );
+}
+
+/// A NON-radio low queue is never topped up: the top-up only extends the
+/// radio's own live session, never a user-curated queue (ADR 0001).
+#[test]
+fn a_low_non_radio_queue_tops_up_nothing() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_with_live_radio_session(50);
+    rt.state.radio_session = false;
+    rt.state.radio_context = None;
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![ids[1]],
+        context_ids: vec![ids[2]],
+        context_pos: 1,
+        context_len: 4,
+        history: vec![(ids[3], 0)],
+    }));
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "a non-radio low queue is never topped up"
+    );
+}
+
+/// The initial batch records a short, non-empty "why" reason for its picks, and
+/// a same-artist batch names that artist (so the badge tooltip can say it).
+#[test]
+fn a_radio_batch_records_a_why_reason_for_each_pick() {
+    let _g = config::use_test_config_dir();
+    let _locale = config::use_test_locale("en");
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        !rt.state.radio_reasons.is_empty(),
+        "the batch records why each picked track was chosen"
+    );
+    assert!(
+        rt.state.radio_reasons.values().all(|r| !r.is_empty()),
+        "every reason is a non-empty phrase"
+    );
+    // The seed and batch are all the same artist, so the reason names it.
+    assert!(
+        rt.state
+            .radio_reasons
+            .values()
+            .any(|r| r.contains("Radiohead")),
+        "a same-artist batch is explained by the artist"
+    );
 }
 
 // --- Listening history: Settings UI handlers (Task 8) --------------------

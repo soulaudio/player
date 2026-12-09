@@ -37,22 +37,31 @@ beforeEach(() => {
   logoutMock.mockReset();
 });
 
-test("a wildcard capability shows all three nav items", () => {
+test("a wildcard capability shows all three nav sections", () => {
   renderWithCaps(["*"]);
 
-  expect(screen.getByRole("link", { name: /dashboard/i })).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: /users/i })).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: /library/i })).toBeInTheDocument();
+  // Each section renders in both the desktop sidebar and the mobile bar.
+  expect(
+    screen.getAllByRole("link", { name: /dashboard/i }).length,
+  ).toBeGreaterThan(0);
+  expect(
+    screen.getAllByRole("link", { name: /users/i }).length,
+  ).toBeGreaterThan(0);
+  expect(
+    screen.getAllByRole("link", { name: /library/i }).length,
+  ).toBeGreaterThan(0);
 });
 
 test("library:manage shows Dashboard and Library but not Users", () => {
   renderWithCaps(["library:manage"]);
 
-  expect(screen.getByRole("link", { name: /dashboard/i })).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: /library/i })).toBeInTheDocument();
   expect(
-    screen.queryByRole("link", { name: /users/i }),
-  ).not.toBeInTheDocument();
+    screen.getAllByRole("link", { name: /dashboard/i }).length,
+  ).toBeGreaterThan(0);
+  expect(
+    screen.getAllByRole("link", { name: /library/i }).length,
+  ).toBeGreaterThan(0);
+  expect(screen.queryAllByRole("link", { name: /users/i })).toHaveLength(0);
 });
 
 test("a stream-only token shows the no-admin-access panel instead of the outlet", () => {
@@ -62,9 +71,7 @@ test("a stream-only token shows the no-admin-access panel instead of the outlet"
     screen.getByText(/you do not have admin access/i),
   ).toBeInTheDocument();
   expect(screen.queryByText(/dashboard stub/i)).not.toBeInTheDocument();
-  expect(
-    screen.queryByRole("link", { name: /dashboard/i }),
-  ).not.toBeInTheDocument();
+  expect(screen.queryAllByRole("link", { name: /dashboard/i })).toHaveLength(0);
 });
 
 test("the account menu's sign-out calls logout", () => {

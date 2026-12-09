@@ -47,7 +47,7 @@ function LibraryIcon() {
   );
 }
 
-const ICONS: Record<NavIconKey, ReactNode> = {
+export const ICONS: Record<NavIconKey, ReactNode> = {
   dashboard: <DashboardIcon />,
   users: <UsersIcon />,
   library: <LibraryIcon />,
@@ -68,7 +68,7 @@ export default function Nav({ can }: NavProps) {
   return (
     <nav
       aria-label="Admin sections"
-      className="flex gap-1 overflow-x-auto p-2 md:w-56 md:shrink-0 md:flex-col md:gap-0.5 md:overflow-visible md:p-4"
+      className="hidden w-56 shrink-0 flex-col gap-0.5 p-4 md:flex"
     >
       {items.map((item) => (
         <NavLink

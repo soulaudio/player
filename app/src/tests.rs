@@ -16910,6 +16910,38 @@ fn right_click_another_track_switches_the_menu() {
     );
 }
 
+/// The context menu is the SAME size whichever way it is opened. The ⋯ button lives inside
+/// the content pane (drawn at `ui_zoom`), while a right-click anchors to a window-root point
+/// (window scale): without `anchored_unscaled` the ⋯-opened menu inflated by the zoom, so the
+/// two triggers produced two different sizes. Reproduce a zoomed pane, open both ways, and
+/// assert the panel rect matches.
+#[test]
+fn the_context_menu_is_window_scaled_from_either_trigger() {
+    let (mut rt, id1, _id2) = tracks_with_menu_on_first_row();
+    rt.state.ui_zoom = 1.6;
+    rt.frame(0.0);
+    let menu_size = |rt: &Runtime<State>| {
+        // `presented` returns `[x, y, w, h]`.
+        let r = rt.presented("track-menu").expect("menu panel renders").0;
+        (r[2], r[3])
+    };
+
+    // The helper opened it by right-click (the `At` window-root anchor).
+    let right_click = menu_size(&rt);
+
+    // Switch the SAME open menu to the ⋯ button's `Below` anchor (inside the zoomed pane).
+    rt.state.track_menu.as_mut().expect("menu open").anchor =
+        views::track_menu::MenuAnchor::Below(format!("track-more-{id1}"));
+    rt.frame(0.0);
+    let from_dots = menu_size(&rt);
+
+    assert!(
+        (right_click.0 - from_dots.0).abs() < 1.0 && (right_click.1 - from_dots.1).abs() < 1.0,
+        "the ⋯ menu {from_dots:?} must be the same size as the right-click menu {right_click:?} \
+         (both window-scaled, not inflated by ui_zoom)"
+    );
+}
+
 /// Clicking a control in the sidebar (the play/pause button) while the menu is open must
 /// dismiss it too: `on_any_press` observes the outside press wherever it lands.
 #[test]

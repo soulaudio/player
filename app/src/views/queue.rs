@@ -35,10 +35,10 @@ thread_local! {
 /// Width of the scroll-edge fade that eases rows into the nav above (Rune
 /// suggests 16–32 pt).
 const FADE_H: f32 = 32.0;
-/// Nominal queue-row height (cover + vertical padding), used only to turn a
-/// drag's vertical travel into a target index. Approximate is fine: it just
-/// sets how far you drag to move one slot. `pub(crate)` so the drag e2e test can
-/// drive a gesture of a known slot count.
+/// Nominal queue-row height (cover + vertical padding): the grip's height, the virtual-list
+/// per-row estimate ([`QUEUE_ROW_EST_H`]), and the slot count the drag e2e test drives. The LIVE
+/// drag instead uses the row's ACTUAL measured height (from the drag event) so the drop line
+/// tracks the pointer 1:1 (see [`drop_index`]). `pub(crate)` for the e2e test.
 pub(crate) const QUEUE_ROW_H: f32 = 44.0;
 
 /// The most context ("Up next") rows ever laid out at once. A deep queue (a
@@ -131,6 +131,7 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
     let total = s.context_ids.len();
     let shown = total.min(CONTEXT_CAP);
     let target = s.queue_drag.map(|(_, to)| to);
+    let from = s.queue_drag.map(|(f, _)| f);
     let dragged = |i: usize| s.queue_drag.is_some_and(|(from, _)| from == i);
     let mut rows = Vec::new();
 
@@ -157,7 +158,10 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
         if manual_len > 0 {
             rows.push(Row::ManualHeader);
             for (i, &id) in s.up_next.iter().enumerate() {
-                if target == Some(i) {
+                // Page is top-down (soonest at the top): the drop line sits ABOVE the target row
+                // when the row is rising (to < from) and BELOW it when sinking (to > from), so it
+                // reaches the very top and very bottom, not just the gaps between rows.
+                if target == Some(i) && from.is_some_and(|f| i < f) {
                     rows.push(Row::DropLine);
                 }
                 rows.push(Row::Manual {
@@ -166,6 +170,9 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
                     k: (i + 1) as u32,
                     dragged: dragged(i),
                 });
+                if target == Some(i) && from.is_some_and(|f| i > f) {
+                    rows.push(Row::DropLine);
+                }
             }
         }
         if total > 0 {
@@ -199,7 +206,10 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
         if manual_len > 0 {
             rows.push(Row::ManualHeader);
             for i in (0..manual_len).rev() {
-                if target == Some(i) {
+                // Sidebar is bottom-up (soonest at the bottom): the drop line sits ABOVE the
+                // target row when it is rising toward the top (to > from) and BELOW it when sinking
+                // toward the bottom (to < from), so it reaches the very top and very bottom.
+                if target == Some(i) && from.is_some_and(|f| i > f) {
                     rows.push(Row::DropLine);
                 }
                 rows.push(Row::Manual {
@@ -208,6 +218,9 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
                     k: (i + 1) as u32,
                     dragged: dragged(i),
                 });
+                if target == Some(i) && from.is_some_and(|f| i < f) {
+                    rows.push(Row::DropLine);
+                }
             }
         }
     }
@@ -361,14 +374,16 @@ fn build_row(
     }
 }
 
-/// Where a dragged row lands: its own index plus one slot per `QUEUE_ROW_H` of
-/// vertical travel, clamped into the band. Pure, so the drag handler and its
+/// Where a dragged row lands: its own index plus one slot per `row_h` of vertical travel, clamped
+/// into the band. `row_h` is the dragged row's ACTUAL rendered height (from the drag event), not a
+/// nominal constant, so `dy / row_h` is an exact "rows travelled": the drop line tracks the pointer
+/// 1:1 at any scale and the error never accumulates over a long drag. Pure, so the handler and its
 /// test share one rule.
-fn drop_index(from: usize, dy: f32, len: usize) -> usize {
-    if len == 0 {
+fn drop_index(from: usize, dy: f32, row_h: f32, len: usize) -> usize {
+    if len == 0 || row_h <= 0.0 {
         return 0;
     }
-    let steps = (dy / QUEUE_ROW_H).round() as i64;
+    let steps = (dy / row_h).round() as i64;
     (from as i64 + steps).clamp(0, len as i64 - 1) as usize
 }
 
@@ -456,53 +471,17 @@ fn more_row(n: usize, p: &Palette) -> El {
 /// opens Play / Remove. `i` is the backend manual-queue index; `k` the 1-based
 /// upcoming offset for `PlayUpcoming`.
 fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dragged: bool) -> El {
-    // The drag grip: Down caches the item's current index, Move tracks the target
-    // (drives the drop line), Up commits the reorder. The backing list is unchanged
-    // until release, so `from` stays valid for the whole gesture.
+    // A visual drag affordance beside the cover. The DRAG handler is on the WHOLE row (`r`
+    // below), so you can grab anywhere on the track to reorder it, not just this grip. Hidden
+    // until the row is hovered; the row's `pl` insets it from the app's left border.
     let grip = el()
         .key(format!("grip-{i}"))
-        .role("button")
-        .label(t!("queue.reorder").to_string())
-        // A narrow left-gutter grip (8 pt), so the hover pill can carry a small
-        // left padding while the cover still lands at the 16 pt pane inset.
-        .size(space::SM, QUEUE_ROW_H)
+        // Match the COVER height (not the whole row), so placing the grip inside the body does
+        // not stack with the body's vertical padding and inflate the row.
+        .size(space::SM, QUEUE_COVER)
         .center()
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        // Hidden until the row is hovered (the original drawer reveals row
-        // controls on hover), so the resting list stays clean.
         .group_opacity(0.0, 1.0)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS))
-        .child(icon(&icons::GRIP, 12.0).color(p.text_secondary.alpha(0.6)))
-        .on_drag(move |st: &mut State, d: &mut Drag, _tx| match d.phase {
-            Phase::Down => {
-                // The row's own index is the drag origin, a search by track id
-                // would find the FIRST copy, so a track queued more than once
-                // would move the wrong row.
-                st.queue_drag = Some((i, i));
-            }
-            Phase::Move => {
-                if let Some((from, _)) = st.queue_drag {
-                    // Index 0 is drawn at the BOTTOM (the list reads bottom-up), so
-                    // dragging DOWN moves toward the front of the queue: negate dy.
-                    let to = drop_index(from, -d.dy, st.up_next.len());
-                    st.queue_drag = Some((from, to));
-                }
-            }
-            Phase::Up => {
-                // Abort on Escape / a cancelled gesture rather than committing the move.
-                if let Some((from, to)) = st.queue_drag.take()
-                    && from != to
-                    && !d.cancelled()
-                {
-                    st.host.send(Command::MoveInQueue {
-                        from: from as u32,
-                        to: to as u32,
-                    });
-                }
-            }
-        });
+        .child(icon(&icons::GRIP, 12.0).color(p.text_secondary.alpha(0.6)));
 
     let remove = el()
         .key(format!("remove-{i}"))
@@ -519,22 +498,23 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
         .child(icon(&icons::X, 14.0).color(p.text_secondary))
         .on_press(move |st: &mut State| st.host.send(Command::RemoveFromQueue(i as u32)));
 
-    // The hover "pill" lives on this inner body (cover + text + remove), not the
-    // whole row, so the highlight is an inset rounded pill rather than an odd
-    // edge-to-edge bar. Its own `pl` gives the pill a small left padding so the
-    // highlight has breathing room, while the cover (8 pt grip gutter + this
-    // 8 pt `pl` = 16) still lands at the pane inset, aligned with now-playing.
+    // The hover "pill" lives on this inner body (grip + cover + text + remove), not the whole
+    // row, so the highlight is an inset rounded pill rather than an odd edge-to-edge bar. The
+    // grip is the pill's FIRST child, right beside the cover; the row's `pl` is the left inset
+    // before it, so the grip sits just left of the cover (not flush with the app edge) and the
+    // cover still lands at the 16 pt pane inset (row `pl` 8 + grip 8), aligned with now-playing.
+    // `mut` because a topped-up radio track gets a per-track badge appended below.
     let mut body = row()
         .key(format!("queue-manual-body-{i}"))
         .grow(1.0)
         .min_w(0.0)
         .gap(space::NONE)
         .center_y()
-        .pl(space::SM)
         .py(space::XS)
         .radius(radius::SM)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
+        .child(grip)
         .child(
             cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
                 .key(format!("qcover-m-{i}")),
@@ -562,15 +542,46 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
         .role("button")
         .label(row_name)
         .focusable(true)
-        // No inter-child gap: the 16 pt grip IS the left gutter, so the body's
-        // cover lands at the 16 pt pane inset. `pr` insets the pill from the
-        // right edge; `hover_group` reveals the grip + remove on hover.
+        // `pl`/`pr` inset the pill from the pane edges; the grip (inside the body, just before
+        // the cover) then sits left of the cover rather than flush with the app's left border.
+        // `hover_group` reveals the grip + remove on hover.
         .gap(space::NONE)
         .center_y()
+        .pl(space::SM)
         .pr(space::SM)
         .cursor(Cursor::Pointer)
         .hover_group()
-        .child(grip)
+        // Drag the WHOLE row to reorder it (not just the grip). Down caches the current index,
+        // Move tracks the target (drives the drop line), Up commits via `MoveInQueue`. The list
+        // is unchanged until release, so `from` stays valid for the gesture; a press WITHOUT
+        // movement is a click, so `on_press` below still plays the row.
+        .on_drag(move |st: &mut State, d: &mut Drag, _tx| match d.phase {
+            Phase::Down => {
+                // The row's own index is the drag origin; a search by track id would find the
+                // FIRST copy, so a track queued more than once would move the wrong row.
+                st.queue_drag = Some((i, i));
+            }
+            Phase::Move => {
+                if let Some((from, _)) = st.queue_drag {
+                    // Index 0 is drawn at the BOTTOM (the list reads bottom-up), so dragging
+                    // DOWN moves toward the front of the queue: negate dy.
+                    let to = drop_index(from, -d.dy, d.h, st.up_next.len());
+                    st.queue_drag = Some((from, to));
+                }
+            }
+            Phase::Up => {
+                // Abort on Escape / a cancelled gesture rather than committing the move.
+                if let Some((from, to)) = st.queue_drag.take()
+                    && from != to
+                    && !d.cancelled()
+                {
+                    st.host.send(Command::MoveInQueue {
+                        from: from as u32,
+                        to: to as u32,
+                    });
+                }
+            }
+        })
         .child(body)
         .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
             tx.popup_menu(
@@ -1005,17 +1016,22 @@ mod tests {
 
     #[test]
     fn drop_index_moves_one_slot_per_row_height_and_clamps() {
+        let h = QUEUE_ROW_H;
         // No travel: stays put.
-        assert_eq!(drop_index(2, 0.0, 5), 2);
+        assert_eq!(drop_index(2, 0.0, h, 5), 2);
         // Down one+ row heights: moves down one/two, clamped to the last index.
-        assert_eq!(drop_index(0, QUEUE_ROW_H * 1.2, 5), 1);
-        assert_eq!(drop_index(1, QUEUE_ROW_H * 2.0, 5), 3);
-        assert_eq!(drop_index(3, QUEUE_ROW_H * 9.0, 5), 4); // clamps to len-1
+        assert_eq!(drop_index(0, h * 1.2, h, 5), 1);
+        assert_eq!(drop_index(1, h * 2.0, h, 5), 3);
+        assert_eq!(drop_index(3, h * 9.0, h, 5), 4); // clamps to len-1
         // Up: negative travel moves toward the front, clamped at 0.
-        assert_eq!(drop_index(3, -QUEUE_ROW_H * 2.0, 5), 1);
-        assert_eq!(drop_index(1, -QUEUE_ROW_H * 9.0, 5), 0);
-        // Degenerate.
-        assert_eq!(drop_index(0, 100.0, 0), 0);
+        assert_eq!(drop_index(3, -h * 2.0, h, 5), 1);
+        assert_eq!(drop_index(1, -h * 9.0, h, 5), 0);
+        // Travel is in ROW units: the same pixel travel over a TALLER row moves fewer slots.
+        assert_eq!(drop_index(0, 60.0, 30.0, 5), 2);
+        assert_eq!(drop_index(0, 60.0, 60.0, 5), 1);
+        // Degenerate: empty band or a non-positive height both no-op.
+        assert_eq!(drop_index(0, 100.0, h, 0), 0);
+        assert_eq!(drop_index(0, 100.0, 0.0, 5), 0);
     }
 
     fn model_keys(s: &State) -> Vec<String> {

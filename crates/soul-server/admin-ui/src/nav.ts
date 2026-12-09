@@ -11,7 +11,8 @@ export type NavIconKey = "dashboard" | "users" | "library";
 
 export interface NavEntry {
   path: string;
-  label: string;
+  /** i18n key for the section label; resolved through `t()` at render. */
+  labelKey: string;
   /** Matches react-router's NavLink `end` prop: true for exact-only match. */
   end?: boolean;
   icon: NavIconKey;
@@ -21,20 +22,20 @@ export interface NavEntry {
 export const NAV_ENTRIES: NavEntry[] = [
   {
     path: "/",
-    label: "Dashboard",
+    labelKey: "nav.dashboard",
     end: true,
     icon: "dashboard",
     caps: ["library:manage"],
   },
   {
     path: "/users",
-    label: "Users",
+    labelKey: "nav.users",
     icon: "users",
     caps: ["users:manage"],
   },
   {
     path: "/library",
-    label: "Library",
+    labelKey: "nav.library",
     icon: "library",
     caps: ["library:manage", "library:upload"],
   },

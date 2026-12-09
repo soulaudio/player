@@ -16681,13 +16681,15 @@ fn track_menu_open(remote: bool) -> Runtime<State> {
     views::track_menu::open_track_menu(
         &mut s,
         views::track_menu::TrackMenu {
-            id: 7,
-            ids: std::rc::Rc::from([7u32]),
-            start: 0,
             anchor: views::track_menu::MenuAnchor::At(100.0, 100.0),
-            remote,
-            artist: Some("Composer".into()),
-            album: Some(AlbumRef::by_name("Amp")),
+            target: views::track_menu::MenuTarget::Track {
+                id: 7,
+                ids: std::rc::Rc::from([7u32]),
+                start: 0,
+                remote,
+                artist: Some("Composer".into()),
+                album: Some(AlbumRef::by_name("Amp")),
+            },
         },
     );
     let mut rt = Runtime::new(
@@ -16861,13 +16863,15 @@ fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
         views::track_menu::open_track_menu(
             st,
             views::track_menu::TrackMenu {
-                id: id1,
-                ids,
-                start: 0,
                 anchor: views::track_menu::MenuAnchor::At(1200.0, 500.0),
-                remote: false,
-                artist: None,
-                album: None,
+                target: views::track_menu::MenuTarget::Track {
+                    id: id1,
+                    ids,
+                    start: 0,
+                    remote: false,
+                    artist: None,
+                    album: None,
+                },
             },
         );
     });
@@ -16897,16 +16901,125 @@ fn left_click_a_track_plays_and_closes_the_open_menu() {
 #[test]
 fn right_click_another_track_switches_the_menu() {
     let (mut rt, id1, id2) = tracks_with_menu_on_first_row();
-    assert_eq!(rt.state.track_menu.as_ref().map(|m| m.id), Some(id1));
+    assert_eq!(
+        rt.state
+            .track_menu
+            .as_ref()
+            .and_then(|m| m.target.track_id()),
+        Some(id1)
+    );
     let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
     rt.pointer_move(x, y);
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.0);
     assert_eq!(
-        rt.state.track_menu.as_ref().map(|m| m.id),
+        rt.state
+            .track_menu
+            .as_ref()
+            .and_then(|m| m.target.track_id()),
         Some(id2),
         "the menu moves to the right-clicked track"
+    );
+}
+
+/// The context menu is the SAME size whichever way it is opened. The ⋯ button lives inside
+/// the content pane (drawn at `ui_zoom`), while a right-click anchors to a window-root point
+/// (window scale): without `anchored_unscaled` the ⋯-opened menu inflated by the zoom, so the
+/// two triggers produced two different sizes. Reproduce a zoomed pane, open both ways, and
+/// assert the panel rect matches.
+#[test]
+fn the_context_menu_is_window_scaled_from_either_trigger() {
+    let (mut rt, id1, _id2) = tracks_with_menu_on_first_row();
+    rt.state.ui_zoom = 1.6;
+    rt.frame(0.0);
+    let menu_size = |rt: &Runtime<State>| {
+        // `presented` returns `[x, y, w, h]`.
+        let r = rt.presented("track-menu").expect("menu panel renders").0;
+        (r[2], r[3])
+    };
+
+    // The helper opened it by right-click (the `At` window-root anchor).
+    let right_click = menu_size(&rt);
+
+    // Switch the SAME open menu to the ⋯ button's `Below` anchor (inside the zoomed pane).
+    rt.state.track_menu.as_mut().expect("menu open").anchor =
+        views::track_menu::MenuAnchor::Below(format!("track-more-{id1}"));
+    rt.frame(0.0);
+    let from_dots = menu_size(&rt);
+
+    assert!(
+        (right_click.0 - from_dots.0).abs() < 1.0 && (right_click.1 - from_dots.1).abs() < 1.0,
+        "the ⋯ menu {from_dots:?} must be the same size as the right-click menu {right_click:?} \
+         (both window-scaled, not inflated by ui_zoom)"
+    );
+}
+
+/// An album menu's Play / Play next / Add to queue act on EVERY album track: Play starts the
+/// whole context, Play next queues them in order (so `PlayNext` is sent in reverse, since it
+/// inserts at the front), and Add to queue appends them in order.
+#[test]
+fn album_menu_playback_acts_on_every_album_track() {
+    use crate::views::track_menu::{MenuAnchor, MenuTarget, TrackMenu, open_track_menu};
+    let open = || {
+        let mut s = State::new(PlayerHandle::recording());
+        open_track_menu(
+            &mut s,
+            TrackMenu {
+                anchor: MenuAnchor::At(100.0, 100.0),
+                target: MenuTarget::Album {
+                    ids: std::rc::Rc::from([10u32, 20, 30]),
+                    artist: Some("Composer".into()),
+                    remote: false,
+                    identity: crate::covers::AlbumIdentity::new("Amp".into()),
+                },
+            },
+        );
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt
+    };
+
+    let mut rt = open();
+    click_key(&mut rt, "track-menu-play");
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().as_slice(),
+            [Command::PlayContext { ids, start: 0 }] if ids.as_slice() == [10, 20, 30]
+        ),
+        "Play starts the whole album from the top"
+    );
+
+    let mut rt = open();
+    click_key(&mut rt, "track-menu-play-next");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![
+            Command::PlayNext(30),
+            Command::PlayNext(20),
+            Command::PlayNext(10),
+        ],
+        "Play next queues every track, reversed so they land in album order"
+    );
+
+    let mut rt = open();
+    click_key(&mut rt, "track-menu-enqueue");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![
+            Command::Enqueue(10),
+            Command::Enqueue(20),
+            Command::Enqueue(30),
+        ],
+        "Add to queue appends every track in order"
     );
 }
 

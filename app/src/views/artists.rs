@@ -8,11 +8,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{
-    Color, Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row,
-    text,
-};
-use soul_player_host::{Command, TrackView};
+use rune::{Color, Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, icon, row, text};
+use soul_player_host::TrackView;
 
 use crate::State;
 use crate::config::ArtistCreditView;
@@ -283,33 +280,17 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
             st.artist_top_expanded = false;
         },
     )
-    // Right-click the grid card for the old app's artist actions (Play everything
-    // by the artist, Edit Artwork). Mirrors the album card's `on_secondary_press`.
-    .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-        let play_ids = menu_ids.clone();
-        let art_name = menu_name.clone();
-        tx.popup_menu(
-            PopupMenu::new()
-                .item(PopupItem::new("play", t!("player.play").to_string()))
-                .item(PopupItem::new(
-                    "add-to-playlist",
-                    t!("playlists.addTo").to_string(),
-                ))
-                .item(PopupItem::new(
-                    "edit-artwork",
-                    t!("artwork.edit").to_string(),
-                )),
-            press,
-            move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids,
-                    start: 0,
-                }),
-                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids),
-                Some("edit-artwork") => {
-                    st.artwork_edit = Some(ArtworkTarget::Artist(art_name));
-                }
-                _ => {}
+    // Right-click the card for the artist's actions, in the shared themed menu (not the
+    // native OS popup): see `views::track_menu`.
+    .on_secondary_press(move |st: &mut State, press: PointerPress, _tx: &mut Tx| {
+        crate::views::track_menu::open_track_menu(
+            st,
+            crate::views::track_menu::TrackMenu {
+                anchor: crate::views::track_menu::MenuAnchor::At(press.x, press.y),
+                target: crate::views::track_menu::MenuTarget::Artist {
+                    ids: menu_ids.clone().into(),
+                    name: menu_name.clone(),
+                },
             },
         );
     })

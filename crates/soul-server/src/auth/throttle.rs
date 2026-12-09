@@ -31,6 +31,16 @@ const MAX_FAILURES: usize = 10;
 /// guessing campaign is held to [`MAX_FAILURES`] tries per window.
 const WINDOW_SECS: u64 = 300;
 
+/// Upper bound on the number of distinct source IPs tracked at once. Entries
+/// are normally reclaimed lazily (an IP is dropped the next time it is seen and
+/// found expired), but an attacker spraying one-shot failures from a great many
+/// addresses, trivial over IPv6, where a single routed /64 is an effectively
+/// unlimited pool, would never revisit them, so those entries would accumulate
+/// without bound. When the map grows past this, [`LoginThrottle::record_failure`]
+/// does a full sweep of every expired entry, capping memory. Sized generously
+/// so the sweep is rare in normal operation.
+const MAX_TRACKED_IPS: usize = 100_000;
+
 /// Tracks recent failed-login timestamps per source IP.
 #[derive(Default)]
 pub struct LoginThrottle {
@@ -71,14 +81,33 @@ impl LoginThrottle {
     /// Record a failed attempt from `ip` (pruning expired entries first).
     pub fn record_failure(&self, ip: IpAddr, now: u64) {
         let mut map = self.lock();
-        let times = map.entry(ip).or_default();
-        times.retain(|&t| now.saturating_sub(t) < WINDOW_SECS);
-        times.push(now);
+        {
+            let times = map.entry(ip).or_default();
+            times.retain(|&t| now.saturating_sub(t) < WINDOW_SECS);
+            times.push(now);
+        }
+        // Bound memory: lazy per-IP pruning never reclaims an address that is
+        // seen once and never again, so once the map is large, sweep out every
+        // entry whose failures have all aged out. An attacker can hold at most
+        // `MAX_TRACKED_IPS` live entries (those still inside the window); stale
+        // ones can no longer accumulate past that.
+        if map.len() > MAX_TRACKED_IPS {
+            map.retain(|_, times| {
+                times.retain(|&t| now.saturating_sub(t) < WINDOW_SECS);
+                !times.is_empty()
+            });
+        }
     }
 
     /// Forget an IP's failures (called on a successful login).
     pub fn clear(&self, ip: IpAddr) {
         self.lock().remove(&ip);
+    }
+
+    /// Test-only: how many distinct IPs are currently tracked.
+    #[cfg(test)]
+    fn tracked_ips(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -136,6 +165,31 @@ mod tests {
         assert!(
             t.allowed(ip(4), now),
             "a different IP is unaffected (no cross-IP lockout)"
+        );
+    }
+
+    #[test]
+    fn the_tracked_map_is_swept_when_it_grows_past_the_cap() {
+        use std::net::Ipv6Addr;
+
+        let t = LoginThrottle::new();
+        let start = 1_000;
+        // Many distinct one-shot failures, each from a unique IPv6 address, just
+        // past the tracking cap. One-shot means the attacker never revisits an
+        // address, so the lazy per-IP pruning would never reclaim these.
+        for n in 0..=(MAX_TRACKED_IPS as u128) {
+            t.record_failure(IpAddr::from(Ipv6Addr::from(n)), start);
+        }
+
+        // Once the whole window has elapsed, one more failure triggers the full
+        // sweep, which reclaims every now-expired entry rather than letting them
+        // accumulate without bound.
+        let later = start + WINDOW_SECS + 1;
+        t.record_failure(IpAddr::from(Ipv6Addr::from(u128::MAX)), later);
+        assert!(
+            t.tracked_ips() <= 2,
+            "the sweep must reclaim expired entries once the map grows past the cap (got {})",
+            t.tracked_ips()
         );
     }
 

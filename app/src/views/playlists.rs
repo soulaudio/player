@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, row, text, text_input};
+use rune::{Color, Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::State;
 use crate::media::DisplaySize;
@@ -225,6 +225,21 @@ fn playlist_card_inner(
         )
         .on_press(move |st: &mut State| {
             crate::navigate_to(st, crate::Route::Playlist, None, None, None, Some(id));
+        })
+        // Right-click the card for the playlist's actions, in the shared themed menu. Resolve
+        // the durable locators to current track ids at click time (memoized by `resolved_playlist`).
+        .on_secondary_press(move |st: &mut State, press: PointerPress, _tx: &mut Tx| {
+            let ids = st.resolved_playlist(id).play_ids.clone();
+            if ids.is_empty() {
+                return;
+            }
+            crate::views::track_menu::open_track_menu(
+                st,
+                crate::views::track_menu::TrackMenu {
+                    anchor: crate::views::track_menu::MenuAnchor::At(press.x, press.y),
+                    target: crate::views::track_menu::MenuTarget::Playlist { ids: ids.into() },
+                },
+            );
         })
 }
 

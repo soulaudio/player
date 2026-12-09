@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, AuthRequiredError, apiCommand } from "../api";
 import { useAuth } from "../auth";
+import { useT } from "../i18n";
 import type { Capability, CommandOutput } from "../types";
 import ConfirmDialog from "../components/ConfirmDialog";
 import Modal from "../components/Modal";
@@ -28,22 +29,23 @@ function describeError(err: unknown, fallback: string): string {
  * value" idiom the Dashboard uses for the version string and byte counts.
  */
 function CapabilityBadge({ cap }: { cap: Capability }) {
+  const { t } = useT();
   if (cap === "*") {
     return (
-      <span className="rounded-full bg-accent px-2 py-0.5 text-[11px] font-semibold text-accent-foreground">
-        Admin
+      <span className="rounded-sm bg-accent px-2 py-0.5 text-[11px] font-semibold text-accent-foreground">
+        {t("users.adminBadge")}
       </span>
     );
   }
   return (
-    <span className="rounded-full border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-text-secondary">
+    <span className="rounded-sm border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-text-secondary">
       {cap}
     </span>
   );
 }
 
 const ROW_BUTTON_CLASS =
-  "rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
+  "rounded border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
 
 /** A small dialog with a single new-password field, calling `user_passwd`. */
 function ResetPasswordForm({
@@ -55,6 +57,7 @@ function ResetPasswordForm({
   onDone: () => void;
   onCancel: () => void;
 }) {
+  const { t } = useT();
   const [newPassword, setNewPassword] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,7 +75,7 @@ function ResetPasswordForm({
       });
       setDone(true);
     } catch (err) {
-      setError(describeError(err, "Could not reset the password. Try again."));
+      setError(describeError(err, t("users.errorReset")));
     } finally {
       setPending(false);
     }
@@ -82,15 +85,15 @@ function ResetPasswordForm({
     return (
       <div className="flex flex-col gap-4">
         <p className="text-sm text-online">
-          Password for {user.name} has been reset.
+          {t("users.resetDone", { name: user.name })}
         </p>
         <div className="flex justify-end">
           <button
             type="button"
             onClick={onDone}
-            className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
+            className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
           >
-            Done
+            {t("common.done")}
           </button>
         </div>
       </div>
@@ -101,7 +104,7 @@ function ResetPasswordForm({
     <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       <div className="flex flex-col gap-1.5">
         <label htmlFor="reset-password-field" className="text-sm font-medium text-fg">
-          New password for {user.name}
+          {t("users.resetNewPasswordLabel", { name: user.name })}
         </label>
         <input
           id="reset-password-field"
@@ -111,7 +114,7 @@ function ResetPasswordForm({
           value={newPassword}
           onChange={(event) => setNewPassword(event.target.value)}
           placeholder="............"
-          className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
+          className="rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
         />
       </div>
 
@@ -126,16 +129,16 @@ function ResetPasswordForm({
           type="button"
           onClick={onCancel}
           disabled={pending}
-          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
         >
-          Cancel
+          {t("common.cancel")}
         </button>
         <button
           type="submit"
           disabled={pending}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {pending ? "Saving..." : "Reset password"}
+          {pending ? t("users.resetSubmitting") : t("users.resetSubmit")}
         </button>
       </div>
     </form>
@@ -143,6 +146,7 @@ function ResetPasswordForm({
 }
 
 export default function Users() {
+  const { t } = useT();
   const { userId } = useAuth();
   const [users, setUsers] = useState<UserRow[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -167,11 +171,11 @@ export default function Users() {
         // throw; RequireAuth redirects to /login on its next render.
         return;
       }
-      setError(describeError(err, "Could not load users. Try again."));
+      setError(describeError(err, t("users.errorLoad")));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     fetchUsers();
@@ -193,7 +197,7 @@ export default function Users() {
       setRemovingUser(null);
       await fetchUsers();
     } catch (err) {
-      setRemoveError(describeError(err, "Could not remove the user. Try again."));
+      setRemoveError(describeError(err, t("users.errorRemove")));
     } finally {
       setRemovePending(false);
     }
@@ -203,29 +207,28 @@ export default function Users() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold text-fg">Users</h1>
+          <h1 className="text-xl font-semibold text-fg">{t("users.title")}</h1>
           <p className="mt-1 text-sm text-text-secondary">
-            Accounts that can sign in to this server and the capabilities
-            each one carries.
+            {t("users.subtitle")}
           </p>
         </div>
         <button
           type="button"
           onClick={() => setAddOpen(true)}
-          className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
+          className="shrink-0 rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
         >
-          Add user
+          {t("users.addUser")}
         </button>
       </div>
 
       {loading && (
-        <p className="text-sm text-text-secondary">Loading users...</p>
+        <p className="text-sm text-text-secondary">{t("users.loading")}</p>
       )}
 
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+          className="rounded border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
         >
           {error}
         </div>
@@ -234,25 +237,25 @@ export default function Users() {
       {!loading &&
         users &&
         (users.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card p-8 text-center">
-            <p className="text-sm text-text-secondary">No users yet.</p>
+          <div className="rounded border border-border bg-card p-8 text-center">
+            <p className="text-sm text-text-secondary">{t("users.empty")}</p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-border bg-card">
-            <table className="w-full text-left text-sm">
+          <div className="overflow-x-auto rounded border border-border bg-card">
+            <table data-responsive className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border text-xs uppercase tracking-[0.12em] text-text-secondary">
                   <th scope="col" className="px-5 py-3 font-medium">
-                    Name
+                    {t("users.columnName")}
                   </th>
                   <th scope="col" className="px-5 py-3 font-medium">
-                    ID
+                    {t("users.columnId")}
                   </th>
                   <th scope="col" className="px-5 py-3 font-medium">
-                    Capabilities
+                    {t("users.columnCapabilities")}
                   </th>
                   <th scope="col" className="px-5 py-3 font-medium">
-                    Actions
+                    {t("users.columnActions")}
                   </th>
                 </tr>
               </thead>
@@ -264,20 +267,34 @@ export default function Users() {
                       key={user.id}
                       className="border-b border-border last:border-0 hover:bg-muted/50"
                     >
-                      <td className="px-5 py-3 font-medium text-fg">
+                      <td
+                        data-label={t("users.columnName")}
+                        className="px-5 py-3 font-medium text-fg"
+                      >
                         {user.name}
                       </td>
-                      <td className="px-5 py-3 font-mono text-xs text-text-secondary">
+                      <td
+                        data-label={t("users.columnId")}
+                        className="px-5 py-3 font-mono text-xs text-text-secondary"
+                      >
                         #{user.id}
                       </td>
-                      <td className="px-5 py-3">
+                      <td
+                        data-label={t("users.columnCapabilities")}
+                        data-cell="stack"
+                        className="px-5 py-3"
+                      >
                         <div className="flex flex-wrap gap-1.5">
                           {user.caps.map((cap) => (
                             <CapabilityBadge key={cap} cap={cap} />
                           ))}
                         </div>
                       </td>
-                      <td className="px-5 py-3">
+                      <td
+                        data-label={t("users.columnActions")}
+                        data-cell="stack"
+                        className="px-5 py-3"
+                      >
                         <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"
@@ -285,30 +302,32 @@ export default function Users() {
                             disabled={isSelf}
                             title={
                               isSelf
-                                ? "You cannot change your own capabilities."
+                                ? t("users.selfEditCapsDisabled")
                                 : undefined
                             }
                             className={ROW_BUTTON_CLASS}
                           >
-                            Edit caps
+                            {t("users.editCaps")}
                           </button>
                           <button
                             type="button"
                             onClick={() => setResetUser(user)}
                             className={ROW_BUTTON_CLASS}
                           >
-                            Reset password
+                            {t("users.resetPassword")}
                           </button>
                           <button
                             type="button"
                             onClick={() => setRemovingUser(user)}
                             disabled={isSelf}
                             title={
-                              isSelf ? "You cannot remove your own account." : undefined
+                              isSelf
+                                ? t("users.selfRemoveDisabled")
+                                : undefined
                             }
                             className={`${ROW_BUTTON_CLASS} border-danger/40 text-danger hover:bg-danger/10 disabled:hover:bg-transparent`}
                           >
-                            Remove
+                            {t("users.remove")}
                           </button>
                         </div>
                       </td>
@@ -321,7 +340,7 @@ export default function Users() {
         ))}
 
       {addOpen && (
-        <Modal title="Add user" onClose={() => setAddOpen(false)}>
+        <Modal title={t("users.addTitle")} onClose={() => setAddOpen(false)}>
           <UserForm
             mode="add"
             onCancel={() => setAddOpen(false)}
@@ -335,7 +354,7 @@ export default function Users() {
 
       {editingUser && (
         <Modal
-          title={`Edit capabilities for ${editingUser.name}`}
+          title={t("users.editTitle", { name: editingUser.name })}
           onClose={() => setEditingUser(null)}
         >
           <UserForm
@@ -351,7 +370,10 @@ export default function Users() {
       )}
 
       {resetUser && (
-        <Modal title={`Reset password for ${resetUser.name}`} onClose={() => setResetUser(null)}>
+        <Modal
+          title={t("users.resetPasswordTitle", { name: resetUser.name })}
+          onClose={() => setResetUser(null)}
+        >
           <ResetPasswordForm
             user={resetUser}
             onCancel={() => setResetUser(null)}
@@ -364,10 +386,10 @@ export default function Users() {
       )}
 
       {removingUser && (
-        <Modal title="Remove user" onClose={closeRemoveDialog}>
+        <Modal title={t("users.removeTitle")} onClose={closeRemoveDialog}>
           <ConfirmDialog
-            message={`Remove ${removingUser.name}? This cannot be undone.`}
-            confirmLabel="Remove"
+            message={t("users.removeConfirm", { name: removingUser.name })}
+            confirmLabel={t("users.remove")}
             danger
             pending={removePending}
             error={removeError}

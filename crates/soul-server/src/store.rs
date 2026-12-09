@@ -57,6 +57,14 @@ struct Store {
     users: Vec<UserRec>,
     #[serde(default)]
     refresh: Vec<RefreshRecord>,
+    /// Monotonic id allocator: the next user id to hand out. Persisted so a
+    /// removed user's id is NEVER reused by a later `add_user`. Reuse would let
+    /// a stale reference (an un-revoked refresh token, say) bind to a different
+    /// account than the one it was issued for. `0` on a store written before
+    /// this field existed; `migrate` lifts it above the highest existing id on
+    /// load, and `add_user` only ever advances it.
+    #[serde(default)]
+    next_id: UserId,
 }
 
 /// Flat-file user/credential store.
@@ -118,6 +126,14 @@ impl FileUsers {
                 lowest.caps = vec![Capability::All];
                 changed = true;
             }
+        }
+        // Keep the id allocator ahead of every existing id, so a store written
+        // before `next_id` existed (or one whose highest-id user was since
+        // removed) still only ever hands out fresh ids.
+        let max_id = state.users.iter().map(|u| u.id).max().unwrap_or(0);
+        if state.next_id <= max_id {
+            state.next_id = max_id + 1;
+            changed = true;
         }
         changed
     }
@@ -213,7 +229,13 @@ impl UserStore for FileUsers {
         } else {
             caps.to_vec()
         };
-        let id = store.users.iter().map(|u| u.id).max().unwrap_or(0) + 1;
+        // Allocate from the monotonic counter, never by `max(existing) + 1`
+        // (which would reuse a removed user's freed id). The `.max(...)` is a
+        // belt-and-suspenders floor in case `next_id` was ever left stale-low.
+        let id = store
+            .next_id
+            .max(store.users.iter().map(|u| u.id).max().unwrap_or(0) + 1);
+        store.next_id = id + 1;
         store.users.push(UserRec {
             id,
             name: user.to_string(),
@@ -248,6 +270,11 @@ impl UserStore for FileUsers {
         store.users.retain(|u| u.id != id);
         let removed = store.users.len() != before;
         if removed {
+            // Revoke the removed user's sessions: drop every refresh token
+            // bound to them, so a token the user still holds cannot keep
+            // minting access (and, with ids now never reused, cannot later
+            // bind to a different account either).
+            store.refresh.retain(|r| r.user_id != id);
             self.persist(&store)?;
         }
         Ok(removed)
@@ -270,6 +297,11 @@ impl UserStore for FileUsers {
             return Ok(false);
         };
         user.pass_hash = pass_hash;
+        // A password change ends the user's existing sessions: drop their
+        // refresh tokens so a session established under the old password (or by
+        // an attacker who prompted the reset) cannot outlive the change. The
+        // caller re-authenticates with the new password to get a fresh session.
+        store.refresh.retain(|r| r.user_id != id);
         self.persist(&store)?;
         Ok(true)
     }
@@ -306,7 +338,19 @@ impl RefreshStore for FileUsers {
             let _ = self.persist(&store);
         }
         let idx = store.refresh.iter().position(|r| r.token_sha256 == hash)?;
-        let user_id = store.refresh.remove(idx).user_id;
+        let user_id = store.refresh[idx].user_id;
+
+        // Defense in depth: a refresh token whose user no longer exists must
+        // not rotate (it would otherwise mint access for a vanished, or an
+        // id-reused, account). `remove` already purges a deleted user's tokens,
+        // so this guards legacy records and any future removal path that forgets
+        // to; the orphan record is dropped on the way out.
+        if !store.users.iter().any(|u| u.id == user_id) {
+            store.refresh.remove(idx);
+            let _ = self.persist(&store);
+            return None;
+        }
+        store.refresh.remove(idx);
 
         let new_raw = refresh::generate_raw_token().ok()?;
         store.refresh.push(RefreshRecord {
@@ -348,10 +392,11 @@ mod tests {
         let now = 1_000;
 
         let s = FileUsers::open(&path).unwrap();
-        let t1 = s.issue(5, now).unwrap();
+        let uid = s.add_user("sessionuser", "pw", &[]).unwrap();
+        let t1 = s.issue(uid, now).unwrap();
 
         let (user, t2) = s.consume_rotate(&t1, now).expect("t1 rotates");
-        assert_eq!(user, 5);
+        assert_eq!(user, uid);
         assert_ne!(t2, t1, "rotation must mint a new token");
 
         assert!(
@@ -360,7 +405,7 @@ mod tests {
         );
 
         let (user2, t3) = s.consume_rotate(&t2, now).expect("t2 rotates");
-        assert_eq!(user2, 5);
+        assert_eq!(user2, uid);
         assert_ne!(t3, t2);
 
         assert!(s.revoke(&t3), "revoke must report the token existed");
@@ -371,14 +416,14 @@ mod tests {
 
         // Issue one more token that should survive a reopen, proving
         // persistence across process restarts.
-        let t4 = s.issue(5, now).unwrap();
+        let t4 = s.issue(uid, now).unwrap();
         drop(s);
 
         let s2 = FileUsers::open(&path).unwrap();
         let (user4, _t5) = s2
             .consume_rotate(&t4, now)
             .expect("surviving token rotates after reopen");
-        assert_eq!(user4, 5);
+        assert_eq!(user4, uid);
         drop(s2);
 
         let raw_file = std::fs::read_to_string(&path).unwrap();
@@ -395,9 +440,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("u.json");
         let s = FileUsers::open(&path).unwrap();
+        let uid = s.add_user("idleuser", "pw", &[]).unwrap();
 
         let issued_at = 1_000_000;
-        let stale = s.issue(7, issued_at).unwrap();
+        let stale = s.issue(uid, issued_at).unwrap();
 
         // A token still within its idle window rotates normally (sanity).
         let (_u, fresh) = s
@@ -528,6 +574,93 @@ mod tests {
             u2.caps,
             vec![Capability::Stream],
             "others default to stream"
+        );
+    }
+
+    #[test]
+    fn remove_revokes_the_users_refresh_tokens() {
+        use crate::auth::refresh::sha256_hex;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let s = FileUsers::open(&path).unwrap();
+        s.add_user("admin", "pw", &[]).unwrap(); // first -> All
+        let victim = s.add_user("victim", "pw", &[Capability::Stream]).unwrap();
+
+        let now = 1_000;
+        let token = s.issue(victim, now).unwrap();
+
+        assert!(s.remove(victim).unwrap(), "victim removed");
+        assert!(
+            s.consume_rotate(&token, now).is_none(),
+            "a removed user's refresh token must not rotate"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains(&sha256_hex(&token)),
+            "the removed user's refresh record must be purged from disk"
+        );
+    }
+
+    #[test]
+    fn user_ids_are_never_reused_after_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let s = FileUsers::open(&path).unwrap();
+        let a = s.add_user("a", "pw", &[]).unwrap(); // 1 (forced All)
+        let b = s.add_user("b", "pw", &[Capability::Stream]).unwrap(); // 2
+        let c = s.add_user("c", "pw", &[Capability::Stream]).unwrap(); // 3
+        assert_eq!((a, b, c), (1, 2, 3));
+
+        assert!(s.remove(c).unwrap());
+        let d = s.add_user("d", "pw", &[Capability::Stream]).unwrap();
+        assert_eq!(d, 4, "a new user must not reuse the removed highest id");
+
+        // The high-water mark survives a reopen: remove the new highest, reopen,
+        // add again, and the id still must not be reused.
+        assert!(s.remove(d).unwrap());
+        drop(s);
+        let s = FileUsers::open(&path).unwrap();
+        let e = s.add_user("e", "pw", &[Capability::Stream]).unwrap();
+        assert_eq!(e, 5, "the id allocator's high-water mark survives a reopen");
+    }
+
+    #[test]
+    fn set_password_revokes_existing_refresh_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let s = FileUsers::open(&path).unwrap();
+        let uid = s.add_user("u", "pw", &[]).unwrap();
+        let now = 1_000;
+        let token = s.issue(uid, now).unwrap();
+
+        assert!(s.set_password(uid, "newpw").unwrap());
+        assert!(
+            s.consume_rotate(&token, now).is_none(),
+            "a password change must invalidate the user's existing sessions"
+        );
+    }
+
+    #[test]
+    fn consume_rotate_rejects_a_token_whose_user_does_not_exist() {
+        use crate::auth::refresh::sha256_hex;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let s = FileUsers::open(&path).unwrap();
+        s.add_user("real", "pw", &[]).unwrap();
+
+        // A refresh record bound to a user id that never existed: belt-and-
+        // suspenders against legacy data or any removal path that forgets to
+        // purge. (`issue` does not validate the user, so this is reachable.)
+        let now = 1_000;
+        let orphan = s.issue(999_999, now).unwrap();
+        assert!(
+            s.consume_rotate(&orphan, now).is_none(),
+            "a token bound to a non-existent user must not rotate"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains(&sha256_hex(&orphan)),
+            "the orphan record must be pruned on the rejected rotation"
         );
     }
 }

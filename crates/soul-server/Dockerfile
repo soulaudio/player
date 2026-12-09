@@ -8,7 +8,7 @@
 # Three stages: build the Vite admin UI, compile the server with that UI embedded
 # (rust-embed bakes crates/soul-server/admin-ui/dist at compile time), then copy
 # just the binary into a slim runtime. The first two stages matter because a
-# plain `cargo build` embeds whatever happens to be in admin-ui/dist — here we
+# plain `cargo build` embeds whatever happens to be in admin-ui/dist, so here we
 # guarantee a freshly built UI is present before the Rust build runs.
 
 # 1. Build the admin UI.

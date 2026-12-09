@@ -50,7 +50,7 @@ export default function Modal({ title, onClose, children }: ModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-lg border border-border bg-card p-6 shadow-xl"
+        className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded border border-border bg-card p-6 shadow-xl"
       >
         <div className="flex items-start justify-between gap-4">
           <h2 id={titleId} className="text-lg font-semibold text-fg">
@@ -60,7 +60,7 @@ export default function Modal({ title, onClose, children }: ModalProps) {
             type="button"
             onClick={onClose}
             aria-label={t("common.close")}
-            className="shrink-0 rounded-md p-1 text-text-secondary hover:bg-muted hover:text-fg"
+            className="shrink-0 rounded p-1 text-text-secondary hover:bg-muted hover:text-fg"
           >
             <svg
               viewBox="0 0 24 24"

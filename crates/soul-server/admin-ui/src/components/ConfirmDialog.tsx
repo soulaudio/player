@@ -43,7 +43,7 @@ export default function ConfirmDialog({
           type="button"
           onClick={onCancel}
           disabled={pending}
-          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
         >
           {cancelLabel ?? t("common.cancel")}
         </button>
@@ -51,7 +51,7 @@ export default function ConfirmDialog({
           type="button"
           onClick={onConfirm}
           disabled={pending}
-          className={`rounded-lg px-4 py-2 text-sm font-semibold transition-opacity disabled:cursor-not-allowed disabled:opacity-60 ${
+          className={`rounded px-4 py-2 text-sm font-semibold transition-opacity disabled:cursor-not-allowed disabled:opacity-60 ${
             danger ? "bg-danger text-bg" : "bg-accent text-accent-foreground"
           }`}
         >

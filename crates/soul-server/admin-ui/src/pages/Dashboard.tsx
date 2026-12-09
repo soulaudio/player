@@ -37,7 +37,7 @@ interface StatCardProps {
 
 function StatCard({ label, value }: StatCardProps) {
   return (
-    <div className="rounded-lg bg-card p-5">
+    <div className="rounded bg-card p-5">
       <p className="text-xs font-medium uppercase tracking-[0.12em] text-text-secondary">
         {label}
       </p>
@@ -116,7 +116,7 @@ export default function Dashboard() {
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+          className="rounded border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
         >
           {error}
         </div>
@@ -151,12 +151,12 @@ export default function Dashboard() {
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 rounded-lg bg-card p-5">
+          <div className="flex flex-wrap items-center gap-3 border-t border-border pt-5">
             <button
               type="button"
               onClick={handleRescan}
               disabled={rescanning}
-              className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
+              className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
             >
               {rescanning
                 ? t("dashboard.rescanning")

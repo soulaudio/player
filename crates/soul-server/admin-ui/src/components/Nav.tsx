@@ -78,7 +78,7 @@ export default function Nav({ can }: NavProps) {
           to={item.path}
           end={item.end}
           className={({ isActive }) =>
-            `relative flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2 text-[15px] font-medium transition-colors ${
+            `relative flex shrink-0 items-center gap-2.5 rounded px-3 py-2 text-[15px] font-medium transition-colors ${
               isActive
                 ? "text-primary"
                 : "text-text-secondary hover:bg-fg/10 hover:text-fg"

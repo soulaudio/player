@@ -114,7 +114,7 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
               role="radio"
               aria-checked={selected}
               onClick={() => selectRole(candidate)}
-              className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors ${
+              className={`rounded border px-3 py-1.5 text-sm font-medium transition-colors ${
                 selected
                   ? "border-accent bg-accent text-accent-foreground"
                   : "border-border text-text-secondary hover:bg-muted hover:text-fg"
@@ -128,7 +128,7 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
 
       {role === "custom" && (
         <>
-          <div className="overflow-hidden rounded-lg border border-border">
+          <div className="overflow-hidden rounded border border-border">
             {ALL_CAPABILITIES.map((cap, index) => {
               const checked = value.includes(cap);
               const supersededByWildcard = cap !== "*" && hasWildcard;

@@ -32,20 +32,20 @@ function CapabilityBadge({ cap }: { cap: Capability }) {
   const { t } = useT();
   if (cap === "*") {
     return (
-      <span className="rounded-full bg-accent px-2 py-0.5 text-[11px] font-semibold text-accent-foreground">
+      <span className="rounded-sm bg-accent px-2 py-0.5 text-[11px] font-semibold text-accent-foreground">
         {t("users.adminBadge")}
       </span>
     );
   }
   return (
-    <span className="rounded-full border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-text-secondary">
+    <span className="rounded-sm border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-text-secondary">
       {cap}
     </span>
   );
 }
 
 const ROW_BUTTON_CLASS =
-  "rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
+  "rounded border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
 
 /** A small dialog with a single new-password field, calling `user_passwd`. */
 function ResetPasswordForm({
@@ -91,7 +91,7 @@ function ResetPasswordForm({
           <button
             type="button"
             onClick={onDone}
-            className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
+            className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
           >
             {t("common.done")}
           </button>
@@ -114,7 +114,7 @@ function ResetPasswordForm({
           value={newPassword}
           onChange={(event) => setNewPassword(event.target.value)}
           placeholder="............"
-          className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
+          className="rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
         />
       </div>
 
@@ -129,14 +129,14 @@ function ResetPasswordForm({
           type="button"
           onClick={onCancel}
           disabled={pending}
-          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
         >
           {t("common.cancel")}
         </button>
         <button
           type="submit"
           disabled={pending}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
         >
           {pending ? t("users.resetSubmitting") : t("users.resetSubmit")}
         </button>
@@ -215,7 +215,7 @@ export default function Users() {
         <button
           type="button"
           onClick={() => setAddOpen(true)}
-          className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
+          className="shrink-0 rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground"
         >
           {t("users.addUser")}
         </button>
@@ -228,7 +228,7 @@ export default function Users() {
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+          className="rounded border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
         >
           {error}
         </div>
@@ -237,12 +237,12 @@ export default function Users() {
       {!loading &&
         users &&
         (users.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card p-8 text-center">
+          <div className="rounded border border-border bg-card p-8 text-center">
             <p className="text-sm text-text-secondary">{t("users.empty")}</p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-border bg-card">
-            <table className="w-full text-left text-sm">
+          <div className="overflow-x-auto rounded border border-border bg-card">
+            <table data-responsive className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border text-xs uppercase tracking-[0.12em] text-text-secondary">
                   <th scope="col" className="px-5 py-3 font-medium">
@@ -267,20 +267,34 @@ export default function Users() {
                       key={user.id}
                       className="border-b border-border last:border-0 hover:bg-muted/50"
                     >
-                      <td className="px-5 py-3 font-medium text-fg">
+                      <td
+                        data-label={t("users.columnName")}
+                        className="px-5 py-3 font-medium text-fg"
+                      >
                         {user.name}
                       </td>
-                      <td className="px-5 py-3 font-mono text-xs text-text-secondary">
+                      <td
+                        data-label={t("users.columnId")}
+                        className="px-5 py-3 font-mono text-xs text-text-secondary"
+                      >
                         #{user.id}
                       </td>
-                      <td className="px-5 py-3">
+                      <td
+                        data-label={t("users.columnCapabilities")}
+                        data-cell="stack"
+                        className="px-5 py-3"
+                      >
                         <div className="flex flex-wrap gap-1.5">
                           {user.caps.map((cap) => (
                             <CapabilityBadge key={cap} cap={cap} />
                           ))}
                         </div>
                       </td>
-                      <td className="px-5 py-3">
+                      <td
+                        data-label={t("users.columnActions")}
+                        data-cell="stack"
+                        className="px-5 py-3"
+                      >
                         <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"

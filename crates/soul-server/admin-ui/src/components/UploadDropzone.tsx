@@ -268,7 +268,7 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
         {t("library.uploadHeading")}
       </h2>
 
-      <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <div className="overflow-hidden rounded border border-border bg-card">
         {showRootSelect && (
           <div className="flex flex-col gap-1.5 border-b border-border px-5 py-4">
             <label htmlFor="upload-target-root" className="text-sm font-medium text-fg">
@@ -278,7 +278,7 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
               id="upload-target-root"
               value={targetRoot}
               onChange={(event) => setTargetRoot(event.target.value)}
-              className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent/40"
+              className="rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent/40"
             >
               {roots?.map((path) => (
                 <option key={path} value={path}>

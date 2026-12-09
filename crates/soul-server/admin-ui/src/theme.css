@@ -151,3 +151,59 @@ button:disabled {
   background-color: var(--text-secondary);
   background-clip: content-box;
 }
+
+/* Slimmer bars on phones, where a 10px track eats real estate. Firefox is
+   already at its thinnest ("thin"); this narrows the Chromium/Safari track. */
+@media (max-width: 639px) {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+}
+
+/* Below the sm breakpoint, reflow wide data tables into stacked cards so they
+   never need sideways scrolling on a phone: the header row is hidden and each
+   cell shows its column label (from data-label) beside (or above) its value.
+   Scoped to tables opting in with `data-responsive`. */
+@media (max-width: 639px) {
+  table[data-responsive] thead {
+    display: none;
+  }
+
+  table[data-responsive] tr {
+    display: block;
+    border-bottom: 1px solid var(--border);
+    padding: 0.25rem 0;
+  }
+
+  table[data-responsive] tr:last-child {
+    border-bottom: 0;
+  }
+
+  table[data-responsive] td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.5rem 1.25rem;
+  }
+
+  table[data-responsive] td::before {
+    content: attr(data-label);
+    flex-shrink: 0;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  /* Cells whose content is a wrapping group (capability badges, row actions)
+     stack under their label rather than fighting for width beside it. */
+  table[data-responsive] td[data-cell="stack"] {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+}

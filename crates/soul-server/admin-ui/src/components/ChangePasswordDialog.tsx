@@ -12,7 +12,7 @@ interface ChangePasswordDialogProps {
 
 const LABEL = "mb-1 block text-xs font-medium text-text-secondary";
 const INPUT =
-  "w-full rounded-lg border border-border bg-transparent px-3 py-2 text-sm text-fg outline-none focus:border-accent";
+  "w-full rounded border border-border bg-transparent px-3 py-2 text-sm text-fg outline-none focus:border-accent";
 
 export default function ChangePasswordDialog({
   onClose,
@@ -62,7 +62,7 @@ export default function ChangePasswordDialog({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground"
+              className="rounded bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground"
             >
               {t("common.done")}
             </button>
@@ -113,14 +113,14 @@ export default function ChangePasswordDialog({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-muted"
+              className="rounded border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-muted"
             >
               {t("common.cancel")}
             </button>
             <button
               type="submit"
               disabled={pending}
-              className="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground disabled:opacity-60"
+              className="rounded bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground disabled:opacity-60"
             >
               {pending
                 ? t("changePassword.submitting")

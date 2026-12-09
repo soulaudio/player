@@ -31,7 +31,7 @@ export default function Login() {
 
   return (
     <main className="flex min-h-full items-center justify-center p-4 sm:p-8">
-      <section className="w-full max-w-sm rounded-lg border border-border bg-card p-6 shadow-sm sm:p-8">
+      <section className="w-full max-w-sm rounded border border-border bg-card p-6 shadow-sm sm:p-8">
         <div className="flex items-center gap-3">
           <Logo className="h-9 w-9 text-primary" />
           <p className="text-lg font-semibold tracking-tight text-fg">
@@ -59,7 +59,7 @@ export default function Login() {
               required
               value={username}
               onChange={(event) => setUsername(event.target.value)}
-              className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
+              className="rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
               placeholder={t("login.usernamePlaceholder")}
             />
           </div>
@@ -76,7 +76,7 @@ export default function Login() {
               required
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
+              className="rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
               placeholder="............"
             />
           </div>
@@ -90,7 +90,7 @@ export default function Login() {
           <button
             type="submit"
             disabled={pending}
-            className="mt-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
+            className="mt-2 rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
           >
             {pending ? t("login.submitting") : t("login.submit")}
           </button>

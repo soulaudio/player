@@ -21,7 +21,7 @@ import UserMenu from "./UserMenu";
 export function NoAdminAccess() {
   const { t } = useT();
   return (
-    <div className="mx-auto max-w-md rounded-lg border border-border bg-card p-8 text-center">
+    <div className="mx-auto max-w-md rounded border border-border bg-card p-8 text-center">
       <h1 className="text-lg font-semibold text-fg">{t("noAdmin.title")}</h1>
       <p className="mt-2 text-sm text-text-secondary">{t("noAdmin.body")}</p>
     </div>
@@ -44,7 +44,7 @@ export default function AppLayout() {
               onClick={() => setSidebarOpen((open) => !open)}
               aria-label={t("nav.toggleSidebar")}
               aria-expanded={sidebarOpen}
-              className="hidden rounded-md p-1.5 text-text-secondary hover:bg-fg/10 hover:text-fg md:inline-flex"
+              className="hidden rounded p-1.5 text-text-secondary hover:bg-fg/10 hover:text-fg md:inline-flex"
             >
               <svg
                 viewBox="0 0 24 24"

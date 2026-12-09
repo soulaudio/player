@@ -27,7 +27,7 @@ interface UserFormProps {
 const DEFAULT_ADD_CAPS: Capability[] = ["stream"];
 
 const INPUT_CLASS =
-  "rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
+  "rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
 
 export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormProps) {
   const { t } = useT();
@@ -77,7 +77,7 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
         ) : (
           <p
             id="user-form-name"
-            className="rounded-lg border border-border bg-muted px-3 py-2 text-sm text-fg"
+            className="rounded border border-border bg-muted px-3 py-2 text-sm text-fg"
           >
             {user?.name}
           </p>
@@ -120,14 +120,14 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
           type="button"
           onClick={onCancel}
           disabled={pending}
-          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
         >
           {t("common.cancel")}
         </button>
         <button
           type="submit"
           disabled={pending}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
         >
           {pending
             ? t("userForm.submitting")

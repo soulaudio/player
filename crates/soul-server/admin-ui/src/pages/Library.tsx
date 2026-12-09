@@ -28,7 +28,7 @@ function describeError(err: unknown, fallback: string): string {
 }
 
 const INPUT_CLASS =
-  "flex-1 rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
+  "flex-1 rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
 
 function FolderIcon() {
   return (
@@ -61,7 +61,7 @@ function RootRow({ path, onRemove }: { path: string; onRemove: () => void }) {
       <button
         type="button"
         onClick={onRemove}
-        className="shrink-0 rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted"
+        className="shrink-0 rounded border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted"
       >
         {t("common.remove")}
       </button>
@@ -120,7 +120,7 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
         <button
           type="submit"
           disabled={pending || path.trim() === ""}
-          className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+          className="shrink-0 rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
         >
           {pending ? t("library.adding") : t("library.addRoot")}
         </button>
@@ -245,14 +245,14 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+          className="rounded border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
         >
           {error}
         </div>
       )}
 
       {!loading && roots && (
-        <div className="overflow-hidden rounded-lg border border-border bg-card">
+        <div className="overflow-hidden rounded border border-border bg-card">
           {roots.length === 0 ? (
             <p className="px-5 py-6 text-center text-sm text-text-secondary">
               {t("library.noRoots")}
@@ -273,12 +273,12 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
       )}
 
       {!loading && roots && (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card p-5">
+        <div className="flex flex-wrap items-center gap-3 pt-1">
           <button
             type="button"
             onClick={handleRescan}
             disabled={rescanning}
-            className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+            className="shrink-0 rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
           >
             {rescanning ? t("library.rescanning") : t("library.rescan")}
           </button>

@@ -1,6 +1,6 @@
 //! The **one** themed context menu: a popover (not the native OS menu, which shows icons on
 //! macOS only and does not exist on Linux) opened by right-clicking a track row (or its hover
-//! "more" ⋯ button) AND by right-clicking an album or artist grid card. Icon + label
+//! "more" ⋯ button) AND by right-clicking an album, artist, or playlist grid card. Icon + label
 //! rows grouped with separators; the items and what they act on are branched by [`MenuTarget`].
 //! Mounted at the window root from `main.rs`'s `view`, like `views::add_to_playlist`.
 #![forbid(unsafe_code)]
@@ -162,6 +162,12 @@ fn artist_menu_items() -> Vec<Entry> {
     ])
 }
 
+/// A playlist's menu: playback plus Add to playlist (copy its tracks into another playlist).
+/// Shuffle, Rename, and Delete are follow-ups that need their own labels and flows.
+fn playlist_menu_items() -> Vec<Entry> {
+    flatten(vec![playback_group(), vec![add_to_playlist_item()]])
+}
+
 /// The menu entries for `target`, in canonical order.
 fn menu_items(target: &MenuTarget) -> Vec<Entry> {
     match target {
@@ -178,6 +184,7 @@ fn menu_items(target: &MenuTarget) -> Vec<Entry> {
             ..
         } => album_menu_items(*remote, artist.is_some(), identity.is_located()),
         MenuTarget::Artist { .. } => artist_menu_items(),
+        MenuTarget::Playlist { .. } => playlist_menu_items(),
     }
 }
 
@@ -242,6 +249,9 @@ pub(crate) enum MenuTarget {
         ids: Rc<[u32]>,
         name: String,
     },
+    Playlist {
+        ids: Rc<[u32]>,
+    },
 }
 
 impl MenuTarget {
@@ -250,7 +260,8 @@ impl MenuTarget {
         match self {
             MenuTarget::Track { ids, .. }
             | MenuTarget::Album { ids, .. }
-            | MenuTarget::Artist { ids, .. } => ids,
+            | MenuTarget::Artist { ids, .. }
+            | MenuTarget::Playlist { ids } => ids,
         }
     }
 
@@ -428,7 +439,7 @@ fn run_item(st: &mut State, id: &str) {
         },
         "add-to-playlist" => match &target {
             MenuTarget::Track { id, .. } => crate::open_add_to_playlist(st, *id),
-            MenuTarget::Album { .. } | MenuTarget::Artist { .. } => {
+            MenuTarget::Album { .. } | MenuTarget::Artist { .. } | MenuTarget::Playlist { .. } => {
                 crate::open_add_to_playlist_many(st, ids.to_vec());
             }
         },
@@ -568,6 +579,15 @@ mod tests {
             ],
         );
         assert!(!items.contains(&"open-folder") && !items.contains(&"go-to-artist"));
+    }
+
+    /// The playlist menu is playback plus add-to-playlist.
+    #[test]
+    fn playlist_menu_has_playback_and_add_to_playlist() {
+        assert_eq!(
+            item_ids(&playlist_menu_items()),
+            vec!["play", "play-next", "enqueue", "add-to-playlist"],
+        );
     }
 
     /// Separators sit only BETWEEN non-empty groups: never leading, trailing, or doubled.

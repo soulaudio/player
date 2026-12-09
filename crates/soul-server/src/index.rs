@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use soul_player_backend::{
     AlbumEntry, CoverChoice, Identity, IncrementalBuild, IndexBlob, Library, Metadata,
     SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, SideFileLocation, SideImage, SideLookup,
-    journal, load_covers,
+    TrackView, journal, load_covers,
 };
 
 use crate::domain::IndexVersion;
@@ -154,6 +154,15 @@ impl CoreIndex {
     #[must_use]
     pub fn album_refs(&self) -> Vec<(u64, u32)> {
         self.albums.keys().copied().collect()
+    }
+
+    /// Every track in the current catalog as a [`TrackView`], for the admin
+    /// library browser's search/inspect/browse endpoints. Materializes the full
+    /// list (one allocation per distinct interned string, not one per track);
+    /// callers page the result. Read-only; does not touch the filesystem.
+    #[must_use]
+    pub fn track_views(&self) -> Vec<TrackView> {
+        self.library.views()
     }
 
     /// Resolve side file `n` of album `(source_uid, album_uid)` for serving.

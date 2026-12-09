@@ -19959,6 +19959,102 @@ fn playing_another_context_clears_the_radio_session() {
     );
 }
 
+/// A live radio keeps the manual Up-Next band topped up with its own tracks.
+/// When the user then plays a DIFFERENT (non-radio) context, those leftover
+/// radio tracks must be REMOVED from the queue, not merely un-badged: the user
+/// asked for an album, so they should get the album plus only what THEY queued.
+/// ADR 0001: only the radio's own topped-up tracks are pulled, never a track the
+/// user explicitly enqueued, and never the user's context.
+#[test]
+fn starting_a_new_context_removes_the_radios_leftover_tracks() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    // A live radio session whose generated set is a known handful of ids.
+    let radio_set = [101u32, 102, 103, 104, 105];
+    s.radio_session = true;
+    s.radio_context = Some(radio_set.iter().copied().collect());
+    s.radio_reasons
+        .insert(102, "similar to Radiohead".to_string());
+    s.now_playing_id = Some(101);
+    // The realistic live echo: the radio is playing (its context band is its own
+    // batch) and has topped up the MANUAL band with several of its tracks. A
+    // track the USER explicitly enqueued (7_777, not a radio track) sits in the
+    // middle, and a radio track is duplicated (103 twice) to prove per-occurrence
+    // removal.
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![102, 103, 7_777, 104, 103],
+        context_ids: vec![101],
+        context_pos: 0,
+        context_len: 1,
+        history: Vec::new(),
+    }));
+    assert!(
+        s.radio_session,
+        "the radio's own echo keeps the session live (its context is in-set)"
+    );
+    let before = s.host.recorded_commands().len();
+
+    // The user plays a different album: `PlayContext` replaces only the context
+    // band, so the radio's leftover tracks still sit in the manual band in the
+    // echo the backend emits right after.
+    s.now_playing_id = Some(9_001);
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![102, 103, 7_777, 104, 103],
+        context_ids: vec![9_002, 9_003],
+        context_pos: 0,
+        context_len: 3,
+        history: Vec::new(),
+    }));
+
+    // (a) Exactly the radio-owned rows were removed, HIGH index first so each
+    // index stays valid as the band shrinks; the user's 7_777 row (index 2) is
+    // never removed. RemoveFromQueue carries a manual-band INDEX, not an id.
+    let removed: Vec<u32> = s
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .filter_map(|c| match c {
+            Command::RemoveFromQueue(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        vec![4, 3, 1, 0],
+        "the radio-owned rows are removed high-index-first; the user's row (2) survives"
+    );
+    // (b) The session is over and no radio track is considered live anymore.
+    assert!(
+        !s.radio_session,
+        "the session ends when a foreign context starts"
+    );
+    assert!(
+        !s.radio_set_intersects_live(),
+        "no radio track is considered live after cleanup"
+    );
+    assert!(
+        s.radio_reasons.is_empty(),
+        "the per-track reasons are cleared with the session"
+    );
+
+    // (c) No loop: the follow-up echo (as the backend re-emits the queue after
+    // the removals) issues no further removals.
+    let after_cleanup = s.host.recorded_commands().len();
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![7_777],
+        context_ids: vec![9_002, 9_003],
+        context_pos: 0,
+        context_len: 3,
+        history: Vec::new(),
+    }));
+    assert_eq!(
+        s.host.recorded_commands().len(),
+        after_cleanup,
+        "once the session is cleared, later echoes never remove again"
+    );
+}
+
 /// A `Runtime` with a LIVE radio session over a large same-artist library, so a
 /// top-up has plenty of similar candidates to draw on. Returns the runtime and
 /// the scanned library ids. The caller stages the live queue via an

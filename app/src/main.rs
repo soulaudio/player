@@ -3039,12 +3039,53 @@ impl State {
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
-                // A live radio session ends once none of the tracks it generated
-                // remain anywhere in the live queue: the user played a different
-                // album/playlist (its ids are disjoint from the batch), or stopped
-                // the radio outright. Membership, not context-band equality, so it
-                // survives the top-up filling the manual band with radio tracks.
-                if self.radio_session && !self.radio_set_intersects_live() {
+                // A genuine non-radio context just went live: the user played an
+                // album or playlist (its context band is non-empty and not one of
+                // the radio's own generated tracks). `PlayContext` replaces only the
+                // context band, so the radio's topped-up tracks can still linger in
+                // the MANUAL band; remove them so the user gets just their album,
+                // then end the session. ADR 0001: only the radio's OWN tracks are
+                // pulled, never a track the user explicitly enqueued, never their
+                // context.
+                let started_foreign_context = self.radio_session
+                    && !q.context_ids.is_empty()
+                    && !q.context_ids.iter().all(|id| {
+                        self.radio_context
+                            .as_ref()
+                            .is_some_and(|set| set.contains(id))
+                    });
+                if started_foreign_context {
+                    // `RemoveFromQueue` takes a manual-band INDEX and removes a
+                    // single occurrence, so collect the radio-owned rows and issue
+                    // them HIGHEST index first: removing a low index would shift
+                    // every later row down one (dropping a user-queued track
+                    // instead), while descending order keeps each index valid as the
+                    // band shrinks and clears duplicates per occurrence.
+                    let radio_rows: Vec<usize> = match self.radio_context.as_ref() {
+                        Some(set) => self
+                            .up_next
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, id)| set.contains(id))
+                            .map(|(i, _)| i)
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    for i in radio_rows.into_iter().rev() {
+                        self.host.send(Command::RemoveFromQueue(i as u32));
+                    }
+                    self.radio_session = false;
+                    self.radio_context = None;
+                    self.radio_reasons.clear();
+                }
+                // A live radio session also ends once none of the tracks it
+                // generated remain anywhere in the live queue: the user stopped the
+                // radio outright, or played a context that also displaced the manual
+                // band. Membership, not context-band equality, so a session survives
+                // the top-up filling the manual band with radio tracks. Guarding on
+                // the session being live keeps our own RemoveFromQueue echoes (which
+                // land after it is cleared) from re-entering either arm.
+                else if self.radio_session && !self.radio_set_intersects_live() {
                     self.radio_session = false;
                     self.radio_context = None;
                     self.radio_reasons.clear();

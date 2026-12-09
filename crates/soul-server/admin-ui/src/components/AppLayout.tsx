@@ -5,6 +5,7 @@
 import { Outlet } from "react-router-dom";
 import { useAuth } from "../auth";
 import { hasAdminAccess } from "../nav";
+import Logo from "./Logo";
 import Nav from "./Nav";
 import UserMenu from "./UserMenu";
 
@@ -16,7 +17,7 @@ import UserMenu from "./UserMenu";
  */
 export function NoAdminAccess() {
   return (
-    <div className="mx-auto max-w-md rounded-2xl border border-border bg-card p-8 text-center">
+    <div className="mx-auto max-w-md rounded-lg border border-border bg-card p-8 text-center">
       <h1 className="text-lg font-semibold text-fg">
         You do not have admin access
       </h1>
@@ -38,12 +39,10 @@ export default function AppLayout() {
       <Nav can={can} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex items-center justify-between gap-4 border-b border-border px-4 py-3 sm:px-6">
-          <div>
-            <p className="text-sm font-semibold tracking-tight text-fg">
-              Soul Audio
-            </p>
-            <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-text-secondary">
-              Admin console
+          <div className="flex items-center gap-2.5">
+            <Logo className="h-7 w-7 text-primary" />
+            <p className="text-base font-semibold tracking-tight text-fg">
+              Soul Server
             </p>
           </div>
           <UserMenu />

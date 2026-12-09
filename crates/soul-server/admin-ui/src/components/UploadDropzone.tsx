@@ -263,7 +263,7 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
         Upload
       </h2>
 
-      <div className="overflow-hidden rounded-2xl border border-border bg-card">
+      <div className="overflow-hidden rounded-lg border border-border bg-card">
         {showRootSelect && (
           <div className="flex flex-col gap-1.5 border-b border-border px-5 py-4">
             <label htmlFor="upload-target-root" className="text-sm font-medium text-fg">

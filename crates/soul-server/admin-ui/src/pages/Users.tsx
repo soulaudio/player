@@ -225,7 +225,7 @@ export default function Users() {
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+          className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
         >
           {error}
         </div>
@@ -234,11 +234,11 @@ export default function Users() {
       {!loading &&
         users &&
         (users.length === 0 ? (
-          <div className="rounded-2xl border border-border bg-card p-8 text-center">
+          <div className="rounded-lg border border-border bg-card p-8 text-center">
             <p className="text-sm text-text-secondary">No users yet.</p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-2xl border border-border bg-card">
+          <div className="overflow-x-auto rounded-lg border border-border bg-card">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border text-xs uppercase tracking-[0.12em] text-text-secondary">

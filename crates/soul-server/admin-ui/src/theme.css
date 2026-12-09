@@ -109,3 +109,16 @@ body {
   color: var(--fg);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
+
+/* Interactive controls read as interactive: a pointer cursor on anything
+   clickable, and the default arrow once it is disabled. */
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+label:has(input[type="checkbox"]),
+summary {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}

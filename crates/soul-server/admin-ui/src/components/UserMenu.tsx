@@ -67,7 +67,7 @@ export default function UserMenu() {
   }
 
   const itemClass =
-    "flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-fg hover:bg-muted";
+    "flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-fg hover:bg-fg/10";
 
   return (
     <div ref={containerRef} className="relative shrink-0">
@@ -77,7 +77,7 @@ export default function UserMenu() {
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label="Account menu"
-        className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-sm font-semibold text-accent-foreground outline-none ring-offset-2 ring-offset-bg focus-visible:ring-2 focus-visible:ring-accent"
+        className="flex h-9 w-9 items-center justify-center rounded-full bg-primary text-sm font-semibold text-bg outline-none ring-offset-2 ring-offset-bg focus-visible:ring-2 focus-visible:ring-accent"
       >
         {initials(username)}
       </button>
@@ -85,10 +85,10 @@ export default function UserMenu() {
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-full z-50 mt-2 w-64 rounded-xl border border-border bg-card p-1.5 shadow-xl"
+          className="absolute right-0 top-full z-50 mt-2 w-64 rounded-lg border border-border bg-card p-1.5 shadow-lg"
         >
           <div className="flex items-center gap-3 px-3 py-2">
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-sm font-semibold text-accent-foreground">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-semibold text-bg">
               {initials(username)}
             </span>
             <div className="min-w-0">
@@ -116,8 +116,8 @@ export default function UserMenu() {
                   aria-pressed={theme === option.value}
                   className={`flex-1 rounded-md px-2 py-1 text-xs font-medium ${
                     theme === option.value
-                      ? "bg-accent text-accent-foreground"
-                      : "text-text-secondary hover:bg-muted"
+                      ? "bg-primary text-bg"
+                      : "text-text-secondary hover:bg-fg/10"
                   }`}
                 >
                   {option.label}

@@ -271,7 +271,7 @@ pub(crate) fn theme_token(p: &Palette) -> u64 {
 /// `MediaFrame` is a snapshot), the display `scale` (folded in as `to_bits()`, since `cover()`
 /// requests its texture at `DisplaySize { px, scale }` and a row dragged to a different-DPI
 /// monitor must re-request at the new tier rather than stay pinned to the old one), and, for
-/// context rows, the live radio flag (`State::radio_active`, Task 3) that gates the row's badge.
+/// each row's radio-set membership (in `State::radio_context`) that gates its badge.
 /// A steady tick leaves all of these unchanged, so every mounted row is reused with no rebuild.
 fn build_row(
     s: &State,
@@ -296,13 +296,18 @@ fn build_row(
                 return context_row(s, p, scale, id, k);
             }
             let pal = *p;
-            // `radio_active` rides the memo key alongside the row's other inputs:
-            // without it, toggling the radio flag with everything else held fixed
-            // (same id/theme/media_gen/scale) would serve the PREVIOUS frame's
-            // memoized row (badge or no badge) instead of rebuilding.
+            // The row's radio-set membership rides the memo key alongside its
+            // other inputs: without it, a track entering or leaving the generated
+            // radio with everything else held fixed (same id/theme/media_gen/
+            // scale) would serve the PREVIOUS frame's memoized row (badge or no
+            // badge) instead of rebuilding.
+            let in_radio = s
+                .radio_context
+                .as_ref()
+                .is_some_and(|set| set.contains(&id));
             memo(
                 format!("queue-context-{k}"),
-                (id, theme, media_gen, scale.to_bits(), s.radio_active),
+                (id, theme, media_gen, scale.to_bits(), in_radio),
                 move || {
                     note_row_build();
                     context_row(s, &pal, scale, id, k)
@@ -326,9 +331,16 @@ fn build_row(
                 return manual_row(s, p, scale, i, id, k, dragged);
             }
             let pal = *p;
+            // Membership rides the manual row's memo key too: a topped-up radio
+            // track lands here and must gain/lose its badge when it joins/leaves
+            // the generated set, even with id/dragged/theme/media_gen/scale fixed.
+            let in_radio = s
+                .radio_context
+                .as_ref()
+                .is_some_and(|set| set.contains(&id));
             memo(
                 format!("queue-manual-{i}"),
-                (id, dragged, theme, media_gen, scale.to_bits()),
+                (id, dragged, theme, media_gen, scale.to_bits(), in_radio),
                 move || {
                     note_row_build();
                     manual_row(s, &pal, scale, i, id, k, dragged)
@@ -512,7 +524,7 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
     // edge-to-edge bar. Its own `pl` gives the pill a small left padding so the
     // highlight has breathing room, while the cover (8 pt grip gutter + this
     // 8 pt `pl` = 16) still lands at the pane inset, aligned with now-playing.
-    let body = row()
+    let mut body = row()
         .key(format!("queue-manual-body-{i}"))
         .grow(1.0)
         .min_w(0.0)
@@ -527,8 +539,17 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
             cover_inline(s, Some(id), QUEUE_COVER, radius::XS, p, scale)
                 .key(format!("qcover-m-{i}")),
         )
-        .child(row_text(s, p, id).pl(space::COZY).grow(1.0))
-        .child(remove);
+        .child(row_text(s, p, id).pl(space::COZY).grow(1.0));
+    // A topped-up radio track lands in the MANUAL band, so badge it per-track
+    // the same way the context rows are (membership in the generated set).
+    if s.radio_context
+        .as_ref()
+        .is_some_and(|set| set.contains(&id))
+    {
+        let reason = s.radio_reasons.get(&id).map(String::as_str);
+        body = body.child(radio_badge(k, reason, p));
+    }
+    let body = body.child(remove);
 
     let row_name = s
         .track(id)
@@ -569,18 +590,25 @@ fn manual_row(s: &State, p: &Palette, scale: f32, i: usize, id: u32, k: u32, dra
     if dragged { r.opacity(0.4) } else { r }
 }
 
-/// The small broadcast-glyph badge marking a context row that belongs to the
-/// live generated radio (`State::radio_active`, Task 3), mirroring
-/// `views::player::remote_badge_for`'s inline-badge shape (role "img", a
-/// label for assistive tech, nothing else interactive). Keyed by the row's
-/// upcoming-slot `k`, not the track id: the same track can appear more than
-/// once in a context (see [`context_row`]'s own keying), so an id key would
-/// collide.
-fn radio_badge(k: u32, p: &Palette) -> El {
-    el().key(format!("qrow-radio-badge-{k}"))
+/// The small broadcast-glyph badge marking a row (context OR manual band) whose
+/// track belongs to the live generated radio set (`State::radio_context`),
+/// mirroring `views::player::remote_badge_for`'s inline-badge shape (role "img",
+/// a label for assistive tech, nothing else interactive). `reason` threads the
+/// per-track "why it was picked" phrase into a `.help` hover tooltip when known.
+/// Keyed by the row's upcoming-slot `k`, not the track id: the same track can
+/// appear more than once in a context (see [`context_row`]'s own keying), so an
+/// id key would collide; manual and context `k` ranges are disjoint.
+fn radio_badge(k: u32, reason: Option<&str>, p: &Palette) -> El {
+    let mut badge = el()
+        .key(format!("qrow-radio-badge-{k}"))
         .role("img")
         .label(t!("queue.radioBadge").to_string())
-        .child(icon(&icons::RADIO, RADIO_BADGE_PX).color(p.text_secondary))
+        .child(icon(&icons::RADIO, RADIO_BADGE_PX).color(p.text_secondary));
+    // The "why this track is in the radio" hover tooltip, when we have a reason.
+    if let Some(reason) = reason {
+        badge = badge.help(t!("queue.radioBadgeReason", reason => reason).to_string());
+    }
+    badge
 }
 
 /// One context ("Next from") row: cover + title/artist, click to jump there.
@@ -604,10 +632,16 @@ fn context_row(s: &State, p: &Palette, scale: f32, id: u32, k: u32) -> El {
                 .key(format!("qcover-c-{k}")),
         )
         .child(row_text(s, p, id).pl(space::COZY).grow(1.0));
-    // A radio badge after the text column, only while the live context IS the
-    // generated radio; a normal album/playlist context shows none.
-    if s.radio_active {
-        body = body.child(radio_badge(k, p));
+    // A radio badge after the text column, PER TRACK: this row is badged iff its
+    // id belongs to the generated radio set, so a radio track shows the badge
+    // whether it rode in on the context band or was topped up into the manual
+    // band, while a normal album/playlist row never does.
+    if s.radio_context
+        .as_ref()
+        .is_some_and(|set| set.contains(&id))
+    {
+        let reason = s.radio_reasons.get(&id).map(String::as_str);
+        body = body.child(radio_badge(k, reason, p));
     }
     let row_name = s
         .track(id)
@@ -1168,26 +1202,23 @@ mod tests {
         assert_eq!(context_rows, CONTEXT_CAP);
     }
 
-    /// A context row gets a small radio badge while `State::radio_active` is set
-    /// (Task 3's live-context flag); a normal (non-radio) context shows none.
-    /// Renders through the REAL sidebar rail (`queue_section`), not a bare
-    /// `context_row` call, and drives the toggle on a SINGLE `Runtime`,
-    /// mirroring `a_landed_cover_rebuilds_the_memoized_rows_then_holds`'s "same
-    /// runtime, re-framed, `row_builds()` probe" pattern, rather than two
-    /// fresh runtimes (one per `radio_active` value): a fresh runtime's first
-    /// frame cold-builds every mounted row regardless of memo deps, so two
-    /// separate runtimes would pass even if `radio_active` were missing
-    /// entirely from the row's `memo` key and would NOT catch a regression
-    /// there. Plain field mutation (`rt.state.radio_active = x`) does not mark
-    /// the runtime dirty either, so no commit (and thus no row rebuild) would
-    /// happen without going through `rt.update` (or a raw mutation followed by
-    /// `rt.invalidate()`). Toggling through `rt.update` and re-framing forces a
-    /// REAL commit, so the memoized context row only picks up the new badge
-    /// state because `radio_active` rides its `memo` key (`build_row`'s
-    /// `Row::Context` arm, just above); reverting that key would leave the row
-    /// stale and this test failing.
+    /// The radio badge is PER TRACK across BOTH bands: a row is badged iff its id
+    /// is in the generated radio set (`State::radio_context`), so a topped-up
+    /// radio track in the MANUAL band is badged just like a radio track in the
+    /// context band, while foreign rows in either band are not. Renders through
+    /// the REAL sidebar rail (`queue_section`) and drives the toggle on a SINGLE
+    /// `Runtime`, mirroring `a_landed_cover_rebuilds_the_memoized_rows_then_holds`'s
+    /// "same runtime, re-framed, `row_builds()` probe" pattern rather than two
+    /// fresh runtimes: a fresh runtime's first frame cold-builds every mounted
+    /// row regardless of memo deps, so two separate runtimes would pass even if
+    /// the membership input were missing from a row's `memo` key and would NOT
+    /// catch a regression there. Toggling through `rt.update` and re-framing
+    /// forces a REAL commit, so the memoized rows pick up the new badge state
+    /// ONLY because per-track membership rides BOTH the `Row::Context` and
+    /// `Row::Manual` memo keys; dropping it from either would leave that band's
+    /// row stale and this test failing.
     #[test]
-    fn radio_rows_show_a_radio_badge_only_when_active() {
+    fn radio_badge_is_per_track_across_context_and_manual_bands() {
         use rune::{Cx, Env, Runtime};
 
         fn test_view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1196,19 +1227,29 @@ mod tests {
             queue_section(s, &p, scale, None)
         }
 
-        fn has_badge(rt: &Runtime<State>) -> bool {
-            rt.elements().iter().any(|e| {
-                e.key
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("qrow-radio-badge-"))
-            })
+        fn badge_keys(rt: &Runtime<State>) -> std::collections::HashSet<String> {
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.key.as_deref())
+                .filter(|k| k.starts_with("qrow-radio-badge-"))
+                .map(str::to_string)
+                .collect()
         }
 
         let _locale = crate::config::use_test_locale("en");
+        use crate::perf::generators::atv;
         let mut s = queue_state();
-        s.library = vec![crate::perf::generators::atv(1, "Radiohead", "OK Computer")];
-        s.context_ids = vec![1];
-        s.radio_active = false;
+        // Four tracks; ids 1 and 2 belong to the radio, 3 and 4 do not.
+        s.library = vec![
+            atv(1, "Radiohead", "OK Computer"),
+            atv(2, "Radiohead", "OK Computer"),
+            atv(3, "Pixies", "Doolittle"),
+            atv(4, "Pixies", "Doolittle"),
+        ];
+        // A radio track (1) and a foreign track (3) in the context band; a radio
+        // track (2) and a foreign track (4) in the manual band.
+        s.context_ids = vec![1, 3];
+        s.up_next = vec![2, 4];
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -1217,29 +1258,49 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0); // settle the virtual window
         assert!(
-            !has_badge(&rt),
-            "no badge when the context is a normal queue"
+            badge_keys(&rt).is_empty(),
+            "no radio set, no badge on any row"
         );
 
+        // Turn the radio on through a real commit so the per-track memo keys are
+        // exercised (both bands must rebuild only the rows whose membership flips).
         reset_row_builds();
-        rt.update(|s: &mut State, _tx: &mut Tx| s.radio_active = true);
+        rt.update(|s: &mut State, _tx: &mut Tx| {
+            s.radio_session = true;
+            s.radio_context = Some(std::collections::HashSet::from([1, 2]));
+            s.radio_reasons
+                .insert(1, "similar to Radiohead".to_string());
+            s.radio_reasons
+                .insert(2, "similar to Radiohead".to_string());
+        });
         rt.frame(2.0);
         assert!(
             row_builds() > 0,
-            "activating the radio rebuilds the memoized context row"
+            "entering the radio set rebuilds the memoized rows whose membership changed"
+        );
+        let keys = badge_keys(&rt);
+        // Manual band: i=0 -> id 2 (radio) -> k=1; i=1 -> id 4 -> k=2.
+        // Context band: j=0 -> id 1 (radio) -> k=manual_len(2)+0+1=3; j=1 -> id 3 -> k=4.
+        assert!(
+            keys.contains("qrow-radio-badge-1"),
+            "the manual-band radio track is badged"
         );
         assert!(
-            has_badge(&rt),
-            "a radio badge shows while the radio context is active"
+            keys.contains("qrow-radio-badge-3"),
+            "the context-band radio track is badged"
         );
-
-        reset_row_builds();
-        rt.update(|s: &mut State, _tx: &mut Tx| s.radio_active = false);
-        rt.frame(3.0);
         assert!(
-            row_builds() > 0,
-            "deactivating the radio rebuilds the memoized context row again"
+            !keys.contains("qrow-radio-badge-2"),
+            "a foreign manual-band track is not badged"
         );
-        assert!(!has_badge(&rt), "no badge once the radio context has ended");
+        assert!(
+            !keys.contains("qrow-radio-badge-4"),
+            "a foreign context-band track is not badged"
+        );
+        assert_eq!(
+            keys.len(),
+            2,
+            "exactly the two radio-set rows carry a badge"
+        );
     }
 }

@@ -204,7 +204,7 @@ pub static CLOUD: Icon = stroke_icon!(
 );
 
 /// lucide `rss`: two broadcast arcs over a dot, the queue's small "this track
-/// came from the generated radio" marker (`State::radio_active`). A simple
+/// came from the generated radio" marker (`State::radio_context` membership). A simple
 /// signal-wave glyph reads clearly at the badge's small size, like `CLOUD`
 /// above. Source: lucide.dev/icons/rss.
 pub static RADIO: Icon = stroke_icon!(

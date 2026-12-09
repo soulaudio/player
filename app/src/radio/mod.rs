@@ -31,11 +31,41 @@ pub(crate) struct RadioCandidate {
     pub recently_played: bool,
 }
 
+/// Which seed signal dominated a pick, for the "why was this picked" tooltip.
+/// Mirrors the score weights' precedence (artist beats genre beats decade), so
+/// the reason a track is shown matches why it actually ranked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RadioReason {
+    Artist,
+    Genre,
+    Decade,
+}
+
 /// Score weights. Same artist dominates, then genre, then decade; play-count is a
 /// mild boost and skips a mild penalty. Tuned by feel, not sacred.
 const W_ARTIST: i32 = 100;
 const W_GENRE: i32 = 40;
 const W_DECADE: i32 = 15;
+
+/// The seed component that best explains a candidate, highest-weighted match
+/// first. `None` when nothing in the seed matched (it rode in on play-count
+/// alone), so the caller can simply show no reason rather than a misleading one.
+fn dominant_reason(
+    c: &RadioCandidate,
+    seed_artists: &HashSet<u64>,
+    seed_genres: &HashSet<u64>,
+    seed_decades: &HashSet<u16>,
+) -> Option<RadioReason> {
+    if c.artist_key.is_some_and(|k| seed_artists.contains(&k)) {
+        Some(RadioReason::Artist)
+    } else if c.genre_key.is_some_and(|k| seed_genres.contains(&k)) {
+        Some(RadioReason::Genre)
+    } else if c.decade.is_some_and(|d| seed_decades.contains(&d)) {
+        Some(RadioReason::Decade)
+    } else {
+        None
+    }
+}
 
 fn score(
     c: &RadioCandidate,
@@ -96,6 +126,29 @@ pub(crate) fn rank_and_sample(
     picked.into_iter().map(|p| pool[p]).collect()
 }
 
+/// [`rank_and_sample`], but each returned index is paired with the seed component
+/// that best explains the pick (artist / genre / decade), so the caller can tell
+/// the user WHY a track is in the radio. Selection is identical to
+/// `rank_and_sample`; only the per-pick reason is attached.
+pub(crate) fn rank_and_sample_with_reasons(
+    seed_artists: &HashSet<u64>,
+    seed_genres: &HashSet<u64>,
+    seed_decades: &HashSet<u16>,
+    candidates: &[RadioCandidate],
+    seed: u64,
+    k: usize,
+) -> Vec<(usize, Option<RadioReason>)> {
+    rank_and_sample(seed_artists, seed_genres, seed_decades, candidates, seed, k)
+        .into_iter()
+        .map(|i| {
+            (
+                i,
+                dominant_reason(&candidates[i], seed_artists, seed_genres, seed_decades),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +207,28 @@ mod tests {
         c[1].skip_count = 20; // same match, but the user keeps skipping it
         let got = rank_and_sample(&a, &g, &d, &c, 3, 2);
         assert_eq!(got.first(), Some(&0), "the non-skipped track ranks higher");
+    }
+
+    #[test]
+    fn reason_reports_the_dominant_matched_component() {
+        let (a, g, d) = seeds();
+        let c = vec![
+            cand(1, 99, 100),  // 0: same artist only -> Artist
+            cand(99, 10, 100), // 1: same genre only  -> Genre
+        ];
+        let got = rank_and_sample_with_reasons(&a, &g, &d, &c, 1, 2);
+        let by_idx: std::collections::HashMap<usize, Option<RadioReason>> =
+            got.into_iter().collect();
+        assert_eq!(
+            by_idx.get(&0),
+            Some(&Some(RadioReason::Artist)),
+            "a same-artist pick is explained by the artist"
+        );
+        assert_eq!(
+            by_idx.get(&1),
+            Some(&Some(RadioReason::Genre)),
+            "a genre-only pick is explained by the genre"
+        );
     }
 
     #[test]

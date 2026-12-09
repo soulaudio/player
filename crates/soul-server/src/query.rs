@@ -234,7 +234,16 @@ impl<'a> LibraryQuery<'a> {
         let members: Vec<&TrackView> = views.iter().filter(|t| t.album_key == album_key).collect();
         let first = *members.first()?;
         let mut sorted = members.clone();
-        sorted.sort_by_key(|t| (t.disc_no.max(1), if t.track_no == 0 { u16::MAX } else { t.track_no }));
+        sorted.sort_by_key(|t| {
+            (
+                t.disc_no.max(1),
+                if t.track_no == 0 {
+                    u16::MAX
+                } else {
+                    t.track_no
+                },
+            )
+        });
         Some(AlbumDetailDto {
             album_key,
             title: arc_opt(&first.album),
@@ -277,11 +286,15 @@ impl<'a> LibraryQuery<'a> {
 }
 
 fn contains(field: &Option<String>, needle: &str) -> bool {
-    field.as_ref().is_some_and(|s| s.to_lowercase().contains(needle))
+    field
+        .as_ref()
+        .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
 fn contains_arc(field: &Option<std::sync::Arc<str>>, needle: &str) -> bool {
-    field.as_ref().is_some_and(|s| s.to_lowercase().contains(needle))
+    field
+        .as_ref()
+        .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
 fn album_summary(views: &[TrackView], album_key: u32, first: &TrackView) -> AlbumSummaryDto {
@@ -342,10 +355,10 @@ pub fn list_folder(
         return Ok(roots
             .iter()
             .map(|r| FolderEntryDto {
-                name: r
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| r.display().to_string()),
+                name: r.file_name().map_or_else(
+                    || r.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                ),
                 path: r.display().to_string(),
                 kind: FolderKind::Dir,
                 is_audio: false,
@@ -432,7 +445,10 @@ mod tests {
         let frag = &title[..title.len().min(4)];
         let results = q.search(&frag.to_uppercase(), DEFAULT_LIMIT);
         assert!(
-            results.tracks.iter().any(|t| t.title.as_deref() == Some(title.as_str())),
+            results
+                .tracks
+                .iter()
+                .any(|t| t.title.as_deref() == Some(title.as_str())),
             "search for {frag:?} should surface the track titled {title:?}"
         );
     }
@@ -442,7 +458,9 @@ mod tests {
         let idx = index();
         let q = LibraryQuery::new(&idx);
         let results = q.search("   ", DEFAULT_LIMIT);
-        assert!(results.tracks.is_empty() && results.albums.is_empty() && results.artists.is_empty());
+        assert!(
+            results.tracks.is_empty() && results.albums.is_empty() && results.artists.is_empty()
+        );
     }
 
     #[test]
@@ -463,7 +481,10 @@ mod tests {
         let any_title = views.iter().find_map(|t| t.title.clone()).unwrap();
         let frag = &any_title[..any_title.len().min(1)];
         let results = q.search(frag, 1);
-        assert!(results.tracks.len() <= 1, "limit must cap the track results");
+        assert!(
+            results.tracks.len() <= 1,
+            "limit must cap the track results"
+        );
     }
 
     #[test]
@@ -471,13 +492,19 @@ mod tests {
         let idx = index();
         let q = LibraryQuery::new(&idx);
         let albums = q.albums(MAX_LIMIT, 0);
-        assert!(!albums.is_empty(), "testdata must contain at least one album");
+        assert!(
+            !albums.is_empty(),
+            "testdata must contain at least one album"
+        );
         let key = albums[0].album_key;
         let detail = q.album(key).expect("album detail for a known key");
         assert_eq!(detail.album_key, key);
         assert!(!detail.tracks.is_empty(), "an album must have tracks");
         assert_eq!(detail.track_count, detail.tracks.len());
-        assert!(q.album(u32::MAX).is_none(), "an unknown album key has no detail");
+        assert!(
+            q.album(u32::MAX).is_none(),
+            "an unknown album key has no detail"
+        );
     }
 
     #[test]

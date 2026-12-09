@@ -2537,7 +2537,9 @@ async fn admin_root_serves_placeholder_when_unbuilt() {
 fn bearer(signer: &Signer, user: i64, scope: &str) -> String {
     format!(
         "Bearer {}",
-        signer.mint(user, scope, 3600, now_unix()).expect("mint token")
+        signer
+            .mint(user, scope, 3600, now_unix())
+            .expect("mint token")
     )
 }
 
@@ -2603,7 +2605,10 @@ async fn library_track_unknown_id_is_404() {
     let (router, _dir, _s, signer) = test_router();
     let token = bearer(&signer, 1, "*");
     let resp = router
-        .oneshot(get_with("/admin/api/library/tracks/4294967295", Some(&token)))
+        .oneshot(get_with(
+            "/admin/api/library/tracks/4294967295",
+            Some(&token),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);

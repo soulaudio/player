@@ -1,45 +1,8 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { ApiError } from "../api";
 import { login } from "../auth";
-
-// A static level-meter read, drawn from the same five amplitudes every
-// time. It settles into place once on mount rather than looping, a small
-// nod to the signal-path meters the rest of the product is built around.
-const BAR_HEIGHTS = [40, 72, 100, 58, 32];
-
-function SignalMark() {
-  const [settled, setSettled] = useState(false);
-
-  useEffect(() => {
-    const reduceMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    if (reduceMotion) {
-      setSettled(true);
-      return;
-    }
-    const id = requestAnimationFrame(() => setSettled(true));
-    return () => cancelAnimationFrame(id);
-  }, []);
-
-  return (
-    <div className="flex h-5 items-end gap-[3px]" aria-hidden="true">
-      {BAR_HEIGHTS.map((height, index) => (
-        <span
-          key={height}
-          className={`w-[3px] rounded-full transition-[height] duration-500 ease-out ${
-            index % 2 === 0 ? "bg-accent" : "bg-primary"
-          }`}
-          style={{
-            height: settled ? `${height}%` : "12%",
-            transitionDelay: `${index * 60}ms`,
-          }}
-        />
-      ))}
-    </div>
-  );
-}
+import Logo from "../components/Logo";
 
 export default function Login() {
   const [username, setUsername] = useState("");
@@ -66,17 +29,12 @@ export default function Login() {
 
   return (
     <main className="flex min-h-full items-center justify-center p-4 sm:p-8">
-      <section className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-sm sm:p-8">
+      <section className="w-full max-w-sm rounded-lg border border-border bg-card p-6 shadow-sm sm:p-8">
         <div className="flex items-center gap-3">
-          <SignalMark />
-          <div>
-            <p className="text-sm font-semibold tracking-tight text-fg">
-              Soul Audio
-            </p>
-            <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-text-secondary">
-              Admin console
-            </p>
-          </div>
+          <Logo className="h-9 w-9 text-primary" />
+          <p className="text-lg font-semibold tracking-tight text-fg">
+            Soul Server
+          </p>
         </div>
 
         <div className="mt-6 border-t border-border pt-6">

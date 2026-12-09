@@ -68,7 +68,7 @@ export default function Nav({ can }: NavProps) {
   return (
     <nav
       aria-label="Admin sections"
-      className="flex gap-1 overflow-x-auto border-b border-border p-2 md:w-56 md:shrink-0 md:flex-col md:gap-0.5 md:overflow-visible md:border-b-0 md:border-r md:p-4"
+      className="flex gap-1 overflow-x-auto p-2 md:w-56 md:shrink-0 md:flex-col md:gap-0.5 md:overflow-visible md:p-4"
     >
       {items.map((item) => (
         <NavLink
@@ -76,10 +76,10 @@ export default function Nav({ can }: NavProps) {
           to={item.path}
           end={item.end}
           className={({ isActive }) =>
-            `relative flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+            `relative flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2 text-[15px] font-medium transition-colors ${
               isActive
-                ? "bg-muted text-fg"
-                : "text-text-secondary hover:bg-muted hover:text-fg"
+                ? "text-primary"
+                : "text-text-secondary hover:bg-fg/10 hover:text-fg"
             }`
           }
         >
@@ -87,7 +87,7 @@ export default function Nav({ can }: NavProps) {
             <>
               <span
                 aria-hidden="true"
-                className={`absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-accent transition-opacity ${
+                className={`absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-primary transition-opacity ${
                   isActive ? "opacity-100" : "opacity-0"
                 }`}
               />

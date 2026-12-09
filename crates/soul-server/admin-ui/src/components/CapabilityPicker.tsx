@@ -123,7 +123,7 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
 
       {role === "custom" && (
         <>
-          <div className="overflow-hidden rounded-xl border border-border">
+          <div className="overflow-hidden rounded-lg border border-border">
             {ALL_CAPABILITIES.map((cap, index) => {
               const checked = value.includes(cap);
               const supersededByWildcard = cap !== "*" && hasWildcard;

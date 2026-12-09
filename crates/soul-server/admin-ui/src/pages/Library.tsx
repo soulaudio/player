@@ -239,14 +239,14 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+          className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
         >
           {error}
         </div>
       )}
 
       {!loading && roots && (
-        <div className="overflow-hidden rounded-2xl border border-border bg-card">
+        <div className="overflow-hidden rounded-lg border border-border bg-card">
           {roots.length === 0 ? (
             <p className="px-5 py-6 text-center text-sm text-text-secondary">
               No roots yet. Add one below to start indexing.
@@ -267,7 +267,7 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
       )}
 
       {!loading && roots && (
-        <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border bg-card p-5">
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card p-5">
           <button
             type="button"
             onClick={handleRescan}

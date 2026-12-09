@@ -65,6 +65,7 @@ fn headless_service_has_no_gui_dependencies() {
         "ARCHITECTURE VIOLATION: the headless `soul-player-backend` workspace pulled in \
          GUI/windowing crate(s) {offenders:?}. The UI head is just visualization, all \
          logic must stay outside it (in this service or soul-audio-core). Move the \
-         offending code into the Rune app (`app`) instead. See docs/ARCHITECTURE.md."
+         offending code into the Rune app (`app`) instead. See ADR 0002 \
+         (docs/adr/0002-ui-head-is-visualization-only.md) and docs/ARCHITECTURE.md."
     );
 }

@@ -1222,8 +1222,8 @@ mod tests {
         assert_eq!(
             rt.state.host.recorded_commands().len(),
             after_play,
-            "ADR 0001: editing a playing playlist must issue NO queue/playback command \
-             (snapshot, not live-context)"
+            "ADR 0001 (docs/adr/0001-play-queue-is-a-snapshot.md): editing a playing playlist \
+             must issue NO queue/playback command (snapshot, not live-context)"
         );
     }
 
@@ -1250,7 +1250,8 @@ mod tests {
         assert_eq!(
             rt.state.host.recorded_commands().len(),
             after_play,
-            "ADR 0001: removing from a playing playlist must issue NO queue/playback command"
+            "ADR 0001 (docs/adr/0001-play-queue-is-a-snapshot.md): removing from a playing \
+             playlist must issue NO queue/playback command"
         );
     }
 

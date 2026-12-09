@@ -9660,7 +9660,8 @@ fn dropdowns_only_use_the_shared_component() {
     }
     assert!(
         offenders.is_empty(),
-        "dropdowns must use views::dropdown, not rune's native PopupMenu::picker:\n{}",
+        "[ADR 0007: docs/adr/0007-overlays-use-shared-themed-components.md] dropdowns must use \
+         views::dropdown, not rune's native PopupMenu::picker:\n{}",
         offenders.join("\n")
     );
 }
@@ -9716,7 +9717,8 @@ fn track_rows_only_use_the_shared_component() {
     }
     assert!(
         offenders.is_empty(),
-        "every track list must build rows with views::track_row (one shared component):\n{}",
+        "[ADR 0008: docs/adr/0008-one-unified-track-row.md] every track list must build rows with \
+         views::track_row (one shared component):\n{}",
         offenders.join("\n")
     );
 }
@@ -9782,8 +9784,9 @@ fn views_use_design_tokens_for_spacing_radius_and_type() {
     }
     assert!(
         offenders.is_empty(),
-        "views must use ui::{{space, radius, type_}} design tokens, not pixel/TextStyle \
-             literals (keeps the 4pt grid + type scale consistent):\n{}",
+        "[ADR 0009: docs/adr/0009-views-use-design-tokens.md] views must use \
+             ui::{{space, radius, type_}} design tokens, not pixel/TextStyle literals (keeps the \
+             4pt grid + type scale consistent):\n{}",
         offenders.join("\n")
     );
 }
@@ -17338,7 +17341,8 @@ fn mobile_is_only_decided_through_the_viewport() {
     }
     assert!(
         offenders.is_empty(),
-        "responsive checks must go through ui::Viewport, not a bespoke breakpoint:\n{}",
+        "[ADR 0010: docs/adr/0010-responsive-only-through-viewport.md] responsive checks must go \
+         through ui::Viewport, not a bespoke breakpoint:\n{}",
         offenders.join("\n")
     );
 }
@@ -18672,7 +18676,8 @@ fn all_actionable_controls_are_labelled() {
     }
     assert!(
         violations.is_empty(),
-        "a11y sweep found {} unlabelled/mis-roled controls:\n{}",
+        "[ADR 0012: docs/adr/0012-controls-are-labelled.md] a11y sweep found {} \
+         unlabelled/mis-roled controls:\n{}",
         violations.len(),
         violations.join("\n")
     );

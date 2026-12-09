@@ -5674,6 +5674,47 @@ fn playback_failed_event_raises_the_matching_notice() {
     );
 }
 
+/// The full render path (not just the pure `active_toasts` derivation): a real re-exported
+/// `Event::PlaybackFailed`, applied through the same `State::apply` the event pump drives at
+/// runtime, must MOUNT the universal toast card in the overlay, and the card's dismiss must
+/// remove it. The backend's `actor_emits_playback_failed_when_the_current_track_cannot_open`
+/// proves a real broken open emits this event; the app depends on the host only, so the two
+/// halves of the chain live in separate crates.
+#[test]
+fn a_playback_failed_event_mounts_the_toast_and_dismiss_clears_it() {
+    let s = State::new(PlayerHandle::offline());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    let mut t = 0.0;
+    rt.frame(t);
+    assert!(
+        rt.presented("toast-playback").is_none(),
+        "no playback toast at rest"
+    );
+    // Both variants mount the card; dismissing clears the notice so it does not linger.
+    for unsupported in [true, false] {
+        rt.update(move |s: &mut State, _tx: &mut Tx| {
+            s.apply(&Event::PlaybackFailed { unsupported });
+        });
+        t += 1.0;
+        rt.frame(t);
+        assert!(
+            rt.presented("toast-playback").is_some(),
+            "a PlaybackFailed event (unsupported={unsupported}) must mount the toast card"
+        );
+        click_key(&mut rt, "toast-playback-dismiss");
+        t += 1.0;
+        rt.frame(t);
+        assert!(
+            rt.presented("toast-playback").is_none(),
+            "dismissing must remove the toast (unsupported={unsupported})"
+        );
+    }
+}
+
 #[test]
 fn a_playing_tick_retires_the_playback_notice() {
     let mut s = State::new(PlayerHandle::offline());

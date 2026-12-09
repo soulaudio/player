@@ -188,6 +188,29 @@ export async function apiCommand<T extends CommandOutput>(
   return (await res.json()) as T;
 }
 
+/**
+ * Changes the signed-in user's own password via POST /admin/api/change-password.
+ * The server verifies the current password before applying the change, so this
+ * works for any authenticated user regardless of capability. Throws `ApiError`
+ * on a non-ok response (e.g. 403 when the current password is wrong).
+ */
+export async function changePassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<void> {
+  const res = await authedFetch("/admin/api/change-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      old_password: oldPassword,
+      new_password: newPassword,
+    }),
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await readErrorMessage(res));
+  }
+}
+
 /** The `uploaded` command output, returned by POST /admin/api/upload. */
 export interface UploadResult {
   path: string;

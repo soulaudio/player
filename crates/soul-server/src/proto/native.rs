@@ -136,6 +136,7 @@ pub fn router(state: AppState) -> Router {
         .route("/token", post(token))
         .route("/revoke", post(revoke))
         .route("/admin/api/login", post(login))
+        .route("/admin/api/change-password", post(change_password))
         .route("/admin/api/command", post(admin_command))
         .route(
             "/admin/api/upload",
@@ -1513,6 +1514,68 @@ async fn login(
         }
     };
     mint_token_pair(&state, user, refresh_token, now)
+}
+
+/// The JSON body of `POST /admin/api/change-password`.
+#[derive(serde::Deserialize)]
+struct ChangePasswordParams {
+    /// The caller's current password, verified before the change.
+    old_password: String,
+    /// The replacement password.
+    new_password: String,
+}
+
+/// `POST /admin/api/change-password`: a logged-in user changes their OWN
+/// password. Any authenticated token is accepted (no capability required); the
+/// current password is verified first, so a stolen access token alone cannot
+/// change the password. Distinct from the `users:manage` admin reset
+/// (`user_passwd`), which deliberately does not require the old password.
+async fn change_password(
+    State(state): State<AppState>,
+    auth: Authed,
+    Json(params): Json<ChangePasswordParams>,
+) -> Response {
+    if params.new_password.is_empty() {
+        return command_error_response(&CommandError::BadRequest(
+            "new password must not be empty".to_string(),
+        ));
+    }
+
+    let user = auth.user;
+    let Some(name) = state.name_of(user) else {
+        return command_error_response(&CommandError::NotFound);
+    };
+
+    // Verify the current password (blocking argon2) off the async worker,
+    // mirroring the login handler.
+    let verify_state = state.clone();
+    let old = params.old_password.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || verify_state.verify_credentials(&name, &old))
+            .await
+            .ok()
+            .flatten();
+    if verified != Some(user) {
+        return command_error_response(&CommandError::Forbidden(
+            "current password is incorrect".to_string(),
+        ));
+    }
+
+    // Hash and store the new password (blocking argon2) off the worker.
+    let set_state = state.clone();
+    let new = params.new_password.clone();
+    let result = tokio::task::spawn_blocking(move || set_state.set_password(user, &new)).await;
+    match result {
+        Ok(Ok(true)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "output": "done" })),
+        )
+            .into_response(),
+        Ok(Ok(false)) => command_error_response(&CommandError::NotFound),
+        _ => command_error_response(&CommandError::Other(anyhow::anyhow!(
+            "failed to set password"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------

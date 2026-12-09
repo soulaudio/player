@@ -2,9 +2,11 @@
 // product name and sign-out, and the current page's content. Mounted under
 // RequireAuth, so by the time this renders we always have a session; what
 // varies is which capabilities that session carries.
+import { useState } from "react";
 import { Outlet } from "react-router-dom";
 import { logout, useAuth } from "../auth";
 import { hasAdminAccess } from "../nav";
+import ChangePasswordDialog from "./ChangePasswordDialog";
 import Nav from "./Nav";
 
 /**
@@ -31,6 +33,7 @@ export function NoAdminAccess() {
 export default function AppLayout() {
   const { can } = useAuth();
   const canAccessAdmin = hasAdminAccess(can);
+  const [showChangePassword, setShowChangePassword] = useState(false);
 
   return (
     <div className="flex min-h-full flex-col md:flex-row">
@@ -45,18 +48,30 @@ export default function AppLayout() {
               Admin console
             </p>
           </div>
-          <button
-            type="button"
-            onClick={logout}
-            className="shrink-0 rounded-lg border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-muted"
-          >
-            Sign out
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowChangePassword(true)}
+              className="rounded-lg border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-muted"
+            >
+              Change password
+            </button>
+            <button
+              type="button"
+              onClick={logout}
+              className="rounded-lg border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-muted"
+            >
+              Sign out
+            </button>
+          </div>
         </header>
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
           {canAccessAdmin ? <Outlet /> : <NoAdminAccess />}
         </main>
       </div>
+      {showChangePassword && (
+        <ChangePasswordDialog onClose={() => setShowChangePassword(false)} />
+      )}
     </div>
   );
 }

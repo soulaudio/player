@@ -48,6 +48,20 @@ impl<I: IndexPort, M: MediaStore, U: UserStore> Services<I, M, U> {
             .map(|u| u.caps)
             .unwrap_or_default()
     }
+
+    /// The login name for `user`, or `None` if the user no longer exists.
+    pub fn name_of(&self, user: UserId) -> Option<String> {
+        self.users
+            .list()
+            .into_iter()
+            .find(|u| u.id == user)
+            .map(|u| u.name)
+    }
+
+    /// Replace `user`'s password. Returns `false` if the user no longer exists.
+    pub fn set_password(&self, user: UserId, new_pass: &str) -> anyhow::Result<bool> {
+        self.users.set_password(user, new_pass)
+    }
 }
 
 /// Lift an [`io::Error`] into [`DomainError::Other`] (via `anyhow`).

@@ -1527,6 +1527,81 @@ async fn login_with_valid_credentials_returns_a_token_pair() {
     assert_eq!(status_resp.status(), StatusCode::OK);
 }
 
+fn change_password_req(token: &str, old: &str, new: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/admin/api/change-password")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "old_password": old, "new_password": new }))
+                .unwrap(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn change_password_with_correct_old_succeeds_and_rotates() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` / `p`
+
+    let resp = router
+        .clone()
+        .oneshot(change_password_req(&token, "p", "p2"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The old password no longer logs in; the new one does.
+    let old = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "p" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+    let new = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "p2" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(new.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn change_password_with_wrong_old_is_403() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await;
+    let resp = router
+        .oneshot(change_password_req(&token, "WRONG", "p2"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "current password is incorrect" })
+    );
+}
+
+#[tokio::test]
+async fn change_password_without_a_token_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(post_json(
+            "/admin/api/change-password",
+            &serde_json::json!({ "old_password": "p", "new_password": "p2" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn login_with_bad_password_is_401() {
     let (router, _dir, _services, _signer) = test_router();

@@ -4,6 +4,7 @@
 // the same action (e.g. a last-admin guard rejection) can surface the
 // server's own message instead of a client-invented one.
 import type { ReactNode } from "react";
+import { useT } from "../i18n";
 
 interface ConfirmDialogProps {
   message: ReactNode;
@@ -18,14 +19,15 @@ interface ConfirmDialogProps {
 
 export default function ConfirmDialog({
   message,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
+  confirmLabel,
+  cancelLabel,
   danger = false,
   pending = false,
   error = null,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const { t } = useT();
   return (
     <div className="flex flex-col gap-4">
       <p className="text-sm text-fg">{message}</p>
@@ -41,19 +43,19 @@ export default function ConfirmDialog({
           type="button"
           onClick={onCancel}
           disabled={pending}
-          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {cancelLabel}
+          {cancelLabel ?? t("common.cancel")}
         </button>
         <button
           type="button"
           onClick={onConfirm}
           disabled={pending}
-          className={`rounded-lg px-4 py-2 text-sm font-semibold transition-opacity disabled:cursor-not-allowed disabled:opacity-60 ${
+          className={`rounded px-4 py-2 text-sm font-semibold transition-opacity disabled:cursor-not-allowed disabled:opacity-60 ${
             danger ? "bg-danger text-bg" : "bg-accent text-accent-foreground"
           }`}
         >
-          {pending ? "Working..." : confirmLabel}
+          {pending ? t("common.working") : (confirmLabel ?? t("common.confirm"))}
         </button>
       </div>
     </div>

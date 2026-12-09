@@ -7,6 +7,7 @@
 // gates) lives in ../nav so AppLayout and main.tsx share the same source.
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
+import { useT } from "../i18n";
 import { NAV_ENTRIES, type NavIconKey } from "../nav";
 import type { Capability } from "../types";
 
@@ -59,6 +60,7 @@ interface NavProps {
 
 /** The capability-gated section list for the authenticated shell. */
 export default function Nav({ can }: NavProps) {
+  const { t } = useT();
   const items = NAV_ENTRIES.filter((entry) => entry.caps.some(can));
 
   if (items.length === 0) {
@@ -67,7 +69,7 @@ export default function Nav({ can }: NavProps) {
 
   return (
     <nav
-      aria-label="Admin sections"
+      aria-label={t("nav.sections")}
       className="hidden w-56 shrink-0 flex-col gap-0.5 p-4 md:flex"
     >
       {items.map((item) => (
@@ -76,7 +78,7 @@ export default function Nav({ can }: NavProps) {
           to={item.path}
           end={item.end}
           className={({ isActive }) =>
-            `relative flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2 text-[15px] font-medium transition-colors ${
+            `relative flex shrink-0 items-center gap-2.5 rounded px-3 py-2 text-[15px] font-medium transition-colors ${
               isActive
                 ? "text-primary"
                 : "text-text-secondary hover:bg-fg/10 hover:text-fg"
@@ -92,7 +94,7 @@ export default function Nav({ can }: NavProps) {
                 }`}
               />
               {ICONS[item.icon]}
-              {item.label}
+              {t(item.labelKey)}
             </>
           )}
         </NavLink>

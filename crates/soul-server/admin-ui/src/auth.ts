@@ -10,6 +10,7 @@ import {
   setTokens,
   subscribeTokens,
 } from "./api";
+import { translate } from "./i18n";
 import type { Capability, TokenPair } from "./types";
 
 interface AuthSnapshot {
@@ -114,17 +115,17 @@ export async function login(username: string, password: string): Promise<void> {
       body: JSON.stringify({ username, password }),
     });
   } catch {
-    throw new ApiError(0, "Could not reach the server. Check your connection.");
+    throw new ApiError(0, translate("login.errorUnreachable"));
   }
 
   if (res.status === 401) {
-    throw new ApiError(401, "Incorrect username or password.");
+    throw new ApiError(401, translate("login.errorBadCredentials"));
   }
   if (res.status === 429) {
-    throw new ApiError(429, "Too many attempts, try again shortly.");
+    throw new ApiError(429, translate("login.errorThrottled"));
   }
   if (res.status !== 200) {
-    throw new ApiError(res.status, "Could not sign in. Try again.");
+    throw new ApiError(res.status, translate("login.errorGeneric"));
   }
 
   const pair = (await res.json()) as TokenPair;

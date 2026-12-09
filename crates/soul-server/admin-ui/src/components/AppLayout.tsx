@@ -5,6 +5,7 @@
 import { useState } from "react";
 import { Outlet } from "react-router-dom";
 import { useAuth } from "../auth";
+import { useT } from "../i18n";
 import { hasAdminAccess } from "../nav";
 import Logo from "./Logo";
 import MobileNav from "./MobileNav";
@@ -18,21 +19,17 @@ import UserMenu from "./UserMenu";
  * just land back here (which would be a redirect loop).
  */
 export function NoAdminAccess() {
+  const { t } = useT();
   return (
-    <div className="mx-auto max-w-md rounded-lg border border-border bg-card p-8 text-center">
-      <h1 className="text-lg font-semibold text-fg">
-        You do not have admin access
-      </h1>
-      <p className="mt-2 text-sm text-text-secondary">
-        Your account can sign in, but no one has granted it a management
-        capability yet. Ask an administrator to add library or user
-        management to your account.
-      </p>
+    <div className="mx-auto max-w-md rounded border border-border bg-card p-8 text-center">
+      <h1 className="text-lg font-semibold text-fg">{t("noAdmin.title")}</h1>
+      <p className="mt-2 text-sm text-text-secondary">{t("noAdmin.body")}</p>
     </div>
   );
 }
 
 export default function AppLayout() {
+  const { t } = useT();
   const { can } = useAuth();
   const canAccessAdmin = hasAdminAccess(can);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -45,9 +42,9 @@ export default function AppLayout() {
             <button
               type="button"
               onClick={() => setSidebarOpen((open) => !open)}
-              aria-label="Toggle sidebar"
+              aria-label={t("nav.toggleSidebar")}
               aria-expanded={sidebarOpen}
-              className="hidden rounded-md p-1.5 text-text-secondary hover:bg-fg/10 hover:text-fg md:inline-flex"
+              className="hidden rounded p-1.5 text-text-secondary hover:bg-fg/10 hover:text-fg md:inline-flex"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -64,7 +61,7 @@ export default function AppLayout() {
           )}
           <Logo className="h-7 w-7 text-primary" />
           <p className="text-base font-semibold tracking-tight text-fg">
-            Soul Server
+            {t("app.name")}
           </p>
         </div>
         <UserMenu />

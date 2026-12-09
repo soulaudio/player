@@ -6,6 +6,7 @@
 // this form never reimplements those guards itself.
 import { useState, type FormEvent } from "react";
 import { ApiError, apiCommand } from "../api";
+import { useT } from "../i18n";
 import type { Capability } from "../types";
 import CapabilityPicker from "./CapabilityPicker";
 
@@ -26,9 +27,10 @@ interface UserFormProps {
 const DEFAULT_ADD_CAPS: Capability[] = ["stream"];
 
 const INPUT_CLASS =
-  "rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
+  "rounded border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40";
 
 export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormProps) {
+  const { t } = useT();
   const [name, setName] = useState(user?.name ?? "");
   const [password, setPassword] = useState("");
   const [caps, setCaps] = useState<Capability[]>(user?.caps ?? DEFAULT_ADD_CAPS);
@@ -48,7 +50,7 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
       onSuccess();
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : "Could not save the user. Try again.",
+        err instanceof ApiError ? err.message : t("userForm.errorGeneric"),
       );
     } finally {
       setPending(false);
@@ -59,7 +61,7 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
     <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       <div className="flex flex-col gap-1.5">
         <label htmlFor="user-form-name" className="text-sm font-medium text-fg">
-          Name
+          {t("userForm.name")}
         </label>
         {mode === "add" ? (
           <input
@@ -69,13 +71,13 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
             autoComplete="off"
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="jdoe"
+            placeholder={t("userForm.namePlaceholder")}
             className={INPUT_CLASS}
           />
         ) : (
           <p
             id="user-form-name"
-            className="rounded-lg border border-border bg-muted px-3 py-2 text-sm text-fg"
+            className="rounded border border-border bg-muted px-3 py-2 text-sm text-fg"
           >
             {user?.name}
           </p>
@@ -85,7 +87,7 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
       {mode === "add" && (
         <div className="flex flex-col gap-1.5">
           <label htmlFor="user-form-password" className="text-sm font-medium text-fg">
-            Password
+            {t("userForm.password")}
           </label>
           <input
             id="user-form-password"
@@ -101,7 +103,9 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
       )}
 
       <div className="flex flex-col gap-1.5">
-        <span className="text-sm font-medium text-fg">Capabilities</span>
+        <span className="text-sm font-medium text-fg">
+          {t("userForm.capabilities")}
+        </span>
         <CapabilityPicker value={caps} onChange={setCaps} />
       </div>
 
@@ -116,20 +120,20 @@ export default function UserForm({ mode, user, onSuccess, onCancel }: UserFormPr
           type="button"
           onClick={onCancel}
           disabled={pending}
-          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded border border-border px-4 py-2 text-sm font-medium text-fg hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
         >
-          Cancel
+          {t("common.cancel")}
         </button>
         <button
           type="submit"
           disabled={pending}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
+          className="rounded bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
         >
           {pending
-            ? "Saving..."
+            ? t("userForm.submitting")
             : mode === "add"
-              ? "Add user"
-              : "Save capabilities"}
+              ? t("userForm.addSubmit")
+              : t("userForm.editSubmit")}
         </button>
       </div>
     </form>

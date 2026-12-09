@@ -64,7 +64,6 @@ const cs: Catalog = {
   "dashboard.genres": "Žánry",
   "dashboard.libraryTime": "Délka",
   "dashboard.serverVersion": "Verze serveru",
-  "dashboard.indexVersion": "Verze indexu",
   "dashboard.dataServed": "Odeslaná data",
   "dashboard.rescan": "Znovu prohledat knihovnu",
   "dashboard.rescanning": "Prohledávání...",

@@ -214,12 +214,6 @@ export default function Dashboard() {
                 />
               </>
             )}
-            {stats && (
-              <StatCard
-                label={t("dashboard.indexVersion")}
-                value={count(stats.index_version)}
-              />
-            )}
           </Section>
 
           <div className="flex flex-wrap items-center gap-3 border-t border-border pt-5">

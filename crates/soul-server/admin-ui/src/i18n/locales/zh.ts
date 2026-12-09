@@ -62,7 +62,6 @@ const zh: Catalog = {
   "dashboard.genres": "流派",
   "dashboard.libraryTime": "总时长",
   "dashboard.serverVersion": "服务器版本",
-  "dashboard.indexVersion": "索引版本",
   "dashboard.dataServed": "已传输数据",
   "dashboard.rescan": "重新扫描音乐库",
   "dashboard.rescanning": "正在重新扫描...",

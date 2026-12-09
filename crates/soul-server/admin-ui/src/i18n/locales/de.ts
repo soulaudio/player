@@ -65,7 +65,6 @@ const de: Catalog = {
   "dashboard.genres": "Genres",
   "dashboard.libraryTime": "Spielzeit",
   "dashboard.serverVersion": "Serverversion",
-  "dashboard.indexVersion": "Indexversion",
   "dashboard.dataServed": "Ausgelieferte Daten",
   "dashboard.rescan": "Bibliothek neu einlesen",
   "dashboard.rescanning": "Wird neu eingelesen...",

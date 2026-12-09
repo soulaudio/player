@@ -70,7 +70,6 @@ const en: Catalog = {
   "dashboard.genres": "Genres",
   "dashboard.libraryTime": "Library time",
   "dashboard.serverVersion": "Server version",
-  "dashboard.indexVersion": "Index version",
   "dashboard.dataServed": "Data served",
   "dashboard.rescan": "Rescan library",
   "dashboard.rescanning": "Rescanning...",

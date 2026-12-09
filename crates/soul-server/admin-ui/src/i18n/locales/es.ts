@@ -65,7 +65,6 @@ const es: Catalog = {
   "dashboard.genres": "Géneros",
   "dashboard.libraryTime": "Duración",
   "dashboard.serverVersion": "Versión del servidor",
-  "dashboard.indexVersion": "Versión del índice",
   "dashboard.dataServed": "Datos servidos",
   "dashboard.rescan": "Volver a escanear",
   "dashboard.rescanning": "Escaneando...",

@@ -8,6 +8,7 @@ import type {
   AlbumSummary,
   CommandOutput,
   FolderEntry,
+  LibraryStats,
   SearchResults,
   TokenPair,
   TrackDetail,
@@ -252,6 +253,11 @@ export function getTrack(id: number): Promise<TrackDetail> {
 export function listFolders(path?: string): Promise<FolderEntry[]> {
   const query = path ? `?path=${encodeURIComponent(path)}` : "";
   return apiGet<FolderEntry[]>(`/admin/api/library/folders${query}`);
+}
+
+/** Aggregate library-content counts for the dashboard. */
+export function getLibraryStats(): Promise<LibraryStats> {
+  return apiGet<LibraryStats>("/admin/api/library/stats");
 }
 
 /**

@@ -3,22 +3,37 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { ApiError, AuthRequiredError } from "../api";
 
 const apiCommandMock = vi.fn();
+const getLibraryStatsMock = vi.fn();
 
 vi.mock("../api", async () => {
   const actual = await vi.importActual<typeof import("../api")>("../api");
   return {
     ...actual,
     apiCommand: (...args: unknown[]) => apiCommandMock(...args),
+    getLibraryStats: () => getLibraryStatsMock(),
   };
 });
 
 import Dashboard from "./Dashboard";
 
+const STATS = {
+  track_count: 1200,
+  album_count: 97,
+  artist_count: 42,
+  genre_count: 11,
+  total_duration_secs: 7200,
+  index_version: 3,
+};
+
 beforeEach(() => {
   apiCommandMock.mockReset();
+  getLibraryStatsMock.mockReset();
+  // A good default so the dashboard's parallel stats fetch always resolves;
+  // individual tests override only what they are exercising.
+  getLibraryStatsMock.mockResolvedValue(STATS);
 });
 
-test("renders counts and metrics from the status command", async () => {
+test("renders usage and operations stats", async () => {
   apiCommandMock.mockResolvedValueOnce({
     output: "status",
     version: "0.5.1",
@@ -30,11 +45,20 @@ test("renders counts and metrics from the status command", async () => {
   render(<Dashboard />);
 
   await waitFor(() => expect(screen.getByText("Users")).toBeInTheDocument());
+  // The two groups.
+  expect(screen.getByText("Usage")).toBeInTheDocument();
+  expect(screen.getByText("Operations")).toBeInTheDocument();
+  // Operations (server status).
   expect(screen.getByText("4")).toBeInTheDocument();
   expect(screen.getByText("2")).toBeInTheDocument();
   expect(screen.getByText("1h 2m 5s")).toBeInTheDocument();
+  expect(screen.getByText("0.5.1")).toBeInTheDocument();
+  // Usage (served metrics + library content).
   expect(screen.getByText("128")).toBeInTheDocument();
   expect(screen.getByText(/5(\.0)? MiB/)).toBeInTheDocument();
+  expect(screen.getByText("Tracks")).toBeInTheDocument();
+  expect(screen.getByText("97")).toBeInTheDocument();
+  expect(screen.getByText("2h 0m")).toBeInTheDocument();
 });
 
 test("renders n/a for a null root count and hides metric cards when metrics is null", async () => {

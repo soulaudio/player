@@ -144,6 +144,7 @@ pub fn router(state: AppState) -> Router {
                 crate::command::MAX_UPLOAD_BYTES.saturating_add(1 << 20) as usize,
             )),
         )
+        .route("/admin/api/library/stats", get(library_stats))
         .route("/admin/api/library/search", get(library_search))
         .route("/admin/api/library/albums", get(library_albums))
         .route("/admin/api/library/albums/:id", get(library_album))
@@ -2010,6 +2011,28 @@ struct LibraryPageParams {
 }
 
 /// `GET /admin/api/library/albums?limit=&offset=`: paged album summaries.
+/// `GET /admin/api/library/stats`: aggregate library-content counts (tracks,
+/// albums, artists, genres, total duration) plus the current index version, for
+/// the dashboard's "usage" panel. `library:manage`-gated like the rest of the
+/// browser's read endpoints.
+async fn library_stats(State(state): State<AppState>, auth: Authed) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let version = state.services.index.version().0;
+    let snapshot = state.index.snapshot();
+    match tokio::task::spawn_blocking(move || {
+        crate::query::LibraryQuery::new(&snapshot).stats(version)
+    })
+    .await
+    {
+        Ok(stats) => Json(stats).into_response(),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("stats task failed")))
+        }
+    }
+}
+
 async fn library_albums(
     State(state): State<AppState>,
     auth: Authed,

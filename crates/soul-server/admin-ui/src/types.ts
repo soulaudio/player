@@ -105,6 +105,15 @@ export interface SearchResults {
   artists: ArtistSummary[];
 }
 
+export interface LibraryStats {
+  track_count: number;
+  album_count: number;
+  artist_count: number;
+  genre_count: number;
+  total_duration_secs: number;
+  index_version: number;
+}
+
 export type FolderKind = "dir" | "file";
 
 export interface FolderEntry {

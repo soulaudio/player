@@ -2637,3 +2637,41 @@ async fn library_folders_lists_the_roots_at_the_top_level() {
         "one managed root at the top level"
     );
 }
+
+#[tokio::test]
+async fn library_stats_requires_library_manage() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "stream");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/stats", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn library_stats_reports_the_catalog_counts() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/stats", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let tracks = body["track_count"]
+        .as_u64()
+        .expect("track_count is a number");
+    assert!(tracks > 0, "the test catalog has tracks");
+    assert!(
+        body["album_count"].as_u64().expect("album_count") >= 1,
+        "at least one album"
+    );
+    assert!(body["artist_count"].is_number(), "artist_count present");
+    assert!(body["genre_count"].is_number(), "genre_count present");
+    assert!(
+        body["total_duration_secs"].as_f64().expect("duration") >= 0.0,
+        "duration present"
+    );
+    assert!(body["index_version"].is_number(), "index_version present");
+}

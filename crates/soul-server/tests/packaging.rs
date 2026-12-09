@@ -87,15 +87,24 @@ fn packaging_files_agree_on_port_image_and_volumes() {
     const IMAGE: &str = "ghcr.io/soulaudio/soul-server";
 
     assert!(config.contains("0.0.0.0:8080"), "config bind port drifted");
-    assert!(dockerfile.contains("EXPOSE 8080"), "Dockerfile EXPOSE drifted");
+    assert!(
+        dockerfile.contains("EXPOSE 8080"),
+        "Dockerfile EXPOSE drifted"
+    );
     assert!(
         dockerfile.contains("127.0.0.1:8080/v0/ping"),
         "Dockerfile healthcheck port/path drifted"
     );
-    assert!(compose.contains("8080:8080"), "compose port mapping drifted");
+    assert!(
+        compose.contains("8080:8080"),
+        "compose port mapping drifted"
+    );
 
     for (label, text) in [("compose", &compose), ("guide", &guide)] {
-        assert!(text.contains(IMAGE), "image name {IMAGE} missing from {label}");
+        assert!(
+            text.contains(IMAGE),
+            "image name {IMAGE} missing from {label}"
+        );
     }
     for mount in ["/data", "/music"] {
         assert!(dockerfile.contains(mount), "Dockerfile missing {mount}");

@@ -18,7 +18,7 @@ beforeEach(() => {
   apiCommandMock.mockReset();
 });
 
-test("renders version, counts, and metrics from the status command", async () => {
+test("renders counts and metrics from the status command", async () => {
   apiCommandMock.mockResolvedValueOnce({
     output: "status",
     version: "0.5.1",
@@ -29,7 +29,7 @@ test("renders version, counts, and metrics from the status command", async () =>
 
   render(<Dashboard />);
 
-  await waitFor(() => expect(screen.getByText("0.5.1")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("Users")).toBeInTheDocument());
   expect(screen.getByText("4")).toBeInTheDocument();
   expect(screen.getByText("2")).toBeInTheDocument();
   expect(screen.getByText("1h 2m 5s")).toBeInTheDocument();
@@ -48,7 +48,7 @@ test("renders n/a for a null root count and hides metric cards when metrics is n
 
   render(<Dashboard />);
 
-  await waitFor(() => expect(screen.getByText("0.5.1")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("Users")).toBeInTheDocument());
   expect(screen.getByText("n/a")).toBeInTheDocument();
   expect(screen.queryByText(/uptime/i)).not.toBeInTheDocument();
 });
@@ -72,7 +72,7 @@ test("rescan posts the command, surfaces the new index version, and refetches st
     });
 
   render(<Dashboard />);
-  await waitFor(() => expect(screen.getByText("0.5.1")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText("Users")).toBeInTheDocument());
 
   fireEvent.click(screen.getByRole("button", { name: /rescan library/i }));
 

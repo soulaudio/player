@@ -307,11 +307,16 @@ fn media_card_inner(
     // than on the title) is what keeps a one-line title's subtitle tucked right
     // beneath it. Matches `albums::ALBUM_CAPTION_H` (minus the cover→text gap).
     if !spec.circular {
-        text_col = text_col.min_h(
-            TITLE_LINES as f32 * type_::CARD_TITLE.line_height
-                + space::XXS
-                + type_::CARD_SUBTITLE.line_height,
-        );
+        // Reserve a uniform caption height so tiles in a grid align whether a title is one line or
+        // two. Reserve the subtitle line ONLY when there is a subtitle: a grid whose cards carry
+        // none (the "More from artist" strip, every card the same artist) would otherwise leave an
+        // empty subtitle-sized gap under every title.
+        let title_h = TITLE_LINES as f32 * type_::CARD_TITLE.line_height;
+        text_col = text_col.min_h(if spec.subtitle.is_some() {
+            title_h + space::XXS + type_::CARD_SUBTITLE.line_height
+        } else {
+            title_h
+        });
     }
     if let Some(sub) = spec.subtitle {
         let sub_el = text(sub)

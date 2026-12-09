@@ -117,7 +117,6 @@ export default function Dashboard() {
       {!loading && status && (
         <>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <StatCard label="Version" value={status.version} />
             <StatCard label="Users" value={status.user_count} />
             <StatCard
               label="Library roots"

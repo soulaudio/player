@@ -149,6 +149,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/library/albums/:id", get(library_album))
         .route("/admin/api/library/tracks/:id", get(library_track))
         .route("/admin/api/library/folders", get(library_folders))
+        .route(
+            "/admin/api/library/cover/:source_uid/:album_uid",
+            get(library_cover),
+        )
         .fallback(crate::admin_ui::fallback)
         .with_state(state)
 }
@@ -646,6 +650,46 @@ async fn thumb(
     _auth: StreamAuthed,
     headers: HeaderMap,
     Query(params): Query<ThumbParams>,
+) -> Response {
+    serve_thumb(state, source_uid, album_uid, slot, headers, params).await
+}
+
+/// `GET /admin/api/library/cover/:source_uid/:album_uid`: the album's cover
+/// thumbnail for the admin browser, gated on `library:manage` (the admin UI's
+/// own capability) rather than `stream`, so a manager who cannot stream still
+/// sees cover art. Reuses the same pipeline as `/v0/thumb`'s cover slot.
+async fn library_cover(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path((source_uid, album_uid)): Path<(String, u32)>,
+    headers: HeaderMap,
+    Query(params): Query<ThumbParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    serve_thumb(
+        state,
+        source_uid,
+        album_uid,
+        "cover".to_string(),
+        headers,
+        params,
+    )
+    .await
+}
+
+/// The shared thumbnail body behind [`thumb`] (`/v0/thumb`, `stream`-gated) and
+/// [`library_cover`] (admin cover, `library:manage`-gated), run after each
+/// handler's own auth check: resolve the source, honor If-None-Match and the
+/// disk cache, then decode/resize/encode a bounded JPEG.
+async fn serve_thumb(
+    state: AppState,
+    source_uid: String,
+    album_uid: u32,
+    slot: String,
+    headers: HeaderMap,
+    params: ThumbParams,
 ) -> Response {
     let version = state.services.index.version().0;
     if client_index_version(&headers).is_some_and(|client| client != version) {

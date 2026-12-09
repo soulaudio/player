@@ -204,6 +204,7 @@ const en: Catalog = {
   "caps.users": "Manage user accounts",
   "caps.all": "Administrator (every capability)",
   "caps.allSupersedes": "Administrator supersedes every other capability above.",
+  "library.backToLibrary": "Back to library",
 };
 
 export default en;

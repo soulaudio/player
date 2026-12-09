@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { AlbumSummary, SearchResults } from "../types";
 
@@ -13,8 +14,17 @@ vi.mock("../api", async () => {
     searchLibrary: (...args: unknown[]) => searchLibraryMock(...args),
     getAlbum: vi.fn(),
     getTrack: vi.fn(),
+    fetchCover: vi.fn().mockResolvedValue(null),
   };
 });
+
+function renderBrowse() {
+  return render(
+    <MemoryRouter>
+      <LibraryBrowse />
+    </MemoryRouter>,
+  );
+}
 
 import LibraryBrowse from "./LibraryBrowse";
 
@@ -25,6 +35,8 @@ const ALBUM: AlbumSummary = {
   year: 2010,
   track_count: 4,
   has_art: true,
+  source_uid: "a1b2",
+  album_uid: 3,
 };
 
 beforeEach(() => {
@@ -35,7 +47,7 @@ beforeEach(() => {
 test("renders the all-albums grid from listAlbums when the query is empty", async () => {
   listAlbumsMock.mockResolvedValue([ALBUM]);
 
-  render(<LibraryBrowse />);
+  renderBrowse();
 
   await waitFor(() => expect(screen.getByText("Slam Funk")).toBeInTheDocument());
   expect(screen.getByText(/broke for free/i)).toBeInTheDocument();
@@ -64,7 +76,7 @@ test("typing a query runs a grouped search and renders the track results", async
   };
   searchLibraryMock.mockResolvedValue(results);
 
-  render(<LibraryBrowse />);
+  renderBrowse();
   fireEvent.change(screen.getByRole("searchbox"), {
     target: { value: "funk" },
   });

@@ -203,6 +203,7 @@ const cs: Catalog = {
   "library.uploadFailed": "Nahrávání selhalo. Zkuste to znovu.",
   "library.dropHint":
     "Přetáhněte zvukové soubory na složku a nahrajte je tam.",
+  "library.backToLibrary": "Zpět do knihovny",
 };
 
 export default cs;

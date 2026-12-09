@@ -255,6 +255,25 @@ export function listFolders(path?: string): Promise<FolderEntry[]> {
 }
 
 /**
+ * Fetch an album's cover thumbnail as a JPEG blob (via the bearer-authed
+ * endpoint, so an `<img src>` cannot be used directly), or null when there is
+ * no cover. The caller turns the blob into an object URL and revokes it.
+ */
+export async function fetchCover(
+  sourceUid: string,
+  albumUid: number,
+  size = 256,
+): Promise<Blob | null> {
+  const res = await authedFetch(
+    `/admin/api/library/cover/${sourceUid}/${albumUid}?size=${size}`,
+  );
+  if (!res.ok) {
+    return null;
+  }
+  return res.blob();
+}
+
+/**
  * Changes the signed-in user's own password via POST /admin/api/change-password.
  * The server verifies the current password before applying the change, so this
  * works for any authenticated user regardless of capability. Throws `ApiError`

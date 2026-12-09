@@ -186,6 +186,7 @@ const zh: Catalog = {
   "library.uploadingN": "正在上传 {count}...",
   "library.uploadFailed": "上传失败。请重试。",
   "library.dropHint": "将音频文件拖到文件夹上即可上传到该位置。",
+  "library.backToLibrary": "返回音乐库",
 };
 
 export default zh;

@@ -92,6 +92,8 @@ pub struct TrackDetailDto {
     format: Option<String>,
     path: Option<String>,
     file_size: Option<u64>,
+    source_uid: Option<String>,
+    album_uid: Option<u32>,
 }
 
 /// One album as a browse/search result: its volatile catalog key, title,
@@ -104,6 +106,10 @@ pub struct AlbumSummaryDto {
     year: Option<u16>,
     track_count: usize,
     has_art: bool,
+    /// The album's durable `(source_uid, album_uid)` address, for the cover
+    /// endpoint. `None` on an ephemeral source (a stateless scan).
+    source_uid: Option<String>,
+    album_uid: Option<u32>,
 }
 
 /// Full album detail: the summary plus its tracks in disc/track order.
@@ -115,6 +121,8 @@ pub struct AlbumDetailDto {
     year: Option<u16>,
     track_count: usize,
     has_art: bool,
+    source_uid: Option<String>,
+    album_uid: Option<u32>,
     tracks: Vec<TrackSummaryDto>,
 }
 
@@ -251,6 +259,8 @@ impl<'a> LibraryQuery<'a> {
             year: track_year(first),
             track_count: members.len(),
             has_art: first.has_art,
+            source_uid: first.album_ref.map(|r| format!("{:x}", r.source_uid)),
+            album_uid: first.album_ref.map(|r| r.album_uid),
             tracks: sorted.into_iter().map(TrackSummaryDto::from_view).collect(),
         })
     }
@@ -281,6 +291,8 @@ impl<'a> LibraryQuery<'a> {
             format: arc_opt(&t.format),
             path: path.map(|p| p.display().to_string()),
             file_size,
+            source_uid: t.album_ref.map(|r| format!("{:x}", r.source_uid)),
+            album_uid: t.album_ref.map(|r| r.album_uid),
         })
     }
 }
@@ -305,6 +317,8 @@ fn album_summary(views: &[TrackView], album_key: u32, first: &TrackView) -> Albu
         year: track_year(first),
         track_count: views.iter().filter(|t| t.album_key == album_key).count(),
         has_art: first.has_art,
+        source_uid: first.album_ref.map(|r| format!("{:x}", r.source_uid)),
+        album_uid: first.album_ref.map(|r| r.album_uid),
     }
 }
 

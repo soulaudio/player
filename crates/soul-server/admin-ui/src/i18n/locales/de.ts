@@ -212,6 +212,7 @@ const de: Catalog = {
   "library.uploadFailed": "Hochladen fehlgeschlagen. Erneut versuchen.",
   "library.dropHint":
     "Audiodateien auf einen Ordner ziehen, um sie dort hochzuladen.",
+  "library.backToLibrary": "Zurück zur Bibliothek",
 };
 
 export default de;

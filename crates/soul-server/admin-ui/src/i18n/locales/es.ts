@@ -209,6 +209,7 @@ const es: Catalog = {
   "library.uploadFailed": "Error al subir. Inténtalo de nuevo.",
   "library.dropHint":
     "Arrastra archivos de audio a una carpeta para subirlos allí.",
+  "library.backToLibrary": "Volver a la biblioteca",
 };
 
 export default es;

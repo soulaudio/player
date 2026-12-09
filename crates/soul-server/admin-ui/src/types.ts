@@ -72,6 +72,8 @@ export interface TrackDetail {
   format: string | null;
   path: string | null;
   file_size: number | null;
+  source_uid: string | null;
+  album_uid: number | null;
 }
 
 export interface AlbumSummary {
@@ -81,6 +83,10 @@ export interface AlbumSummary {
   year: number | null;
   track_count: number;
   has_art: boolean;
+  // Durable album address for the cover endpoint (hex source uid). Null on an
+  // ephemeral source.
+  source_uid: string | null;
+  album_uid: number | null;
 }
 
 export interface AlbumDetail extends AlbumSummary {

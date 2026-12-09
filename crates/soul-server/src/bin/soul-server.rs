@@ -60,8 +60,50 @@ fn roots_store_path(cfg: &config::Config) -> PathBuf {
         .join("roots.json")
 }
 
+/// Install a stdout log subscriber for the running server so `docker logs`
+/// (and journald/systemd) see request/startup lines. Honors `RUST_LOG`
+/// (e.g. `RUST_LOG=soul_server=debug`), defaulting to `info`. Only the `serve`
+/// path installs it; the `admin` CLI keeps clean stdout for its rendered output.
+fn init_tracing() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).init();
+}
+
+/// Container first-run convenience: when the user store is still empty, seed an
+/// admin from `SOUL_ADMIN_USER` + `SOUL_ADMIN_PASSWORD` (both must be set and
+/// non-empty) so a fresh `docker run` is immediately usable. Once any user
+/// exists the variables are ignored, so this never overrides a configured
+/// store. The password reaches this process via the environment by deliberate
+/// choice for unattended deploys; rotate it in the UI after first login.
+fn bootstrap_admin_from_env(users: &FileUsers) -> anyhow::Result<()> {
+    let (Ok(name), Ok(password)) = (
+        std::env::var("SOUL_ADMIN_USER"),
+        std::env::var("SOUL_ADMIN_PASSWORD"),
+    ) else {
+        return Ok(());
+    };
+    if name.is_empty() || password.is_empty() {
+        return Ok(());
+    }
+    if soul_server::command::bootstrap_admin_if_empty(users, &name, &password)? {
+        tracing::info!(user = %name, "seeded admin from SOUL_ADMIN_USER/SOUL_ADMIN_PASSWORD");
+    }
+    Ok(())
+}
+
 async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
-    let cfg = config::load(config_path)?;
+    init_tracing();
+    let mut cfg = config::load(config_path)?;
+    // Behind a reverse proxy the public origin differs from `bind`, and the
+    // OAuth discovery document must advertise it. Let a container set it from the
+    // environment instead of having to mount a custom config just for this one
+    // field; a value in the config file is the fallback.
+    if let Ok(url) = std::env::var("SOUL_PUBLIC_URL")
+        && !url.is_empty()
+    {
+        cfg.public_url = Some(url);
+    }
     // The managed roots store is authoritative: seeded from `cfg.roots` only
     // when the store file is absent, so an unmodified deployment scans
     // exactly the configured roots, but a store that already exists (prior
@@ -87,6 +129,7 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     let index = SwappableIndex::scan_with_state(roots.list(), &cfg.state_dir())?;
     let media = FsMedia;
     let users = FileUsers::open(&cfg.db)?;
+    bootstrap_admin_from_env(&users)?;
     let services = Arc::new(Services {
         index,
         media,

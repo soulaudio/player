@@ -18,6 +18,7 @@ interface AuthSnapshot {
 }
 
 let caps: Set<Capability> = new Set();
+let currentName: string | null = null;
 let snapshot: AuthSnapshot = { isAuthed: getAccessToken() !== null, caps };
 const listeners = new Set<() => void>();
 
@@ -128,7 +129,17 @@ export async function login(username: string, password: string): Promise<void> {
 
   const pair = (await res.json()) as TokenPair;
   caps = parseScope(pair.scope);
+  currentName = username;
   setTokens(pair);
+}
+
+/**
+ * The signed-in user's login name, captured at login. Null when signed out
+ * (gated on the token store, so a background token loss clears it too). Used
+ * display-only, for the account menu's avatar and identity line.
+ */
+export function currentUsername(): string | null {
+  return getAccessToken() ? currentName : null;
 }
 
 /** Clears the session and sends the browser back to the login route. */
@@ -161,6 +172,7 @@ export function useAuth(): {
   caps: Set<Capability>;
   can: typeof can;
   userId: number | null;
+  username: string | null;
 } {
   const state = useSyncExternalStore(subscribe, getSnapshot);
   // Read live rather than cached on the snapshot: it decodes straight off
@@ -171,5 +183,6 @@ export function useAuth(): {
     caps: state.caps,
     can,
     userId: currentUserId(),
+    username: currentUsername(),
   };
 }

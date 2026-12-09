@@ -1254,6 +1254,13 @@ async fn thumb_size_snapping_and_cache_hit() {
         resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "image/jpeg"
     );
+    // The thumbnail is browser-cacheable so a scrolling cover grid does not
+    // re-fetch already-seen covers; `must-revalidate` is what permits caching a
+    // response to an `Authorization`-bearing request at all.
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=300, must-revalidate"
+    );
     let first = body_bytes(resp).await;
     assert_eq!(
         &first[..2],

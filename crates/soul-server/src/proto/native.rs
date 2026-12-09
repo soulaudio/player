@@ -724,7 +724,12 @@ async fn serve_thumb(
         .and_then(|v| v.to_str().ok())
         == Some(etag.as_str())
     {
-        return with_index_version(not_modified(&etag), version);
+        let mut resp = with_index_version(not_modified(&etag), version);
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(THUMB_CACHE_CONTROL),
+        );
+        return resp;
     }
 
     let cache_file = state
@@ -800,8 +805,20 @@ async fn jpeg_response(jpeg: Vec<u8>, etag: &str, headers: &HeaderMap) -> Respon
     if let Ok(value) = HeaderValue::from_str(etag) {
         resp.headers_mut().insert(header::ETAG, value);
     }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(THUMB_CACHE_CONTROL),
+    );
     resp
 }
+
+/// Browser cache policy for thumbnails. A cover is content-addressed by its
+/// `ETag`, so it is safe to cache; `must-revalidate` is also what lets a browser
+/// store a response to an `Authorization`-bearing request at all (RFC 7234), and
+/// `private` keeps it out of shared caches. The short `max-age` lets a scrolling
+/// grid re-show already-seen covers from the browser cache without re-fetching,
+/// while still re-validating often enough that art changed by a rescan heals.
+const THUMB_CACHE_CONTROL: &str = "private, max-age=300, must-revalidate";
 
 /// The biggest the thumbnail disk cache may grow before an LRU prune.
 const THUMB_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;

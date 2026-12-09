@@ -8,11 +8,11 @@
 
 use rune::{Cursor, El, col, el, icon, row, text};
 
-use crate::State;
 use crate::theme::Palette;
 use crate::ui::{Viewport, fx, radius, space, type_};
 use crate::updater::UpdateStatus;
 use crate::views::icons;
+use crate::{PlaybackNotice, State};
 
 /// A stable identity per toast kind, for keying, dismissal routing, and dedup.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +21,9 @@ pub(crate) enum ToastId {
     TrayMinimized,
     /// An update is downloaded/available and can be installed.
     Update,
+    /// The last track-start failed (unreadable/corrupt file, or a format this build
+    /// can't decode); raised from [`crate::State::playback_notice`].
+    PlaybackFailed,
 }
 
 impl ToastId {
@@ -28,12 +31,14 @@ impl ToastId {
         match self {
             ToastId::TrayMinimized => "toast-tray",
             ToastId::Update => "toast-update",
+            ToastId::PlaybackFailed => "toast-playback",
         }
     }
     fn dismiss_key(self) -> &'static str {
         match self {
             ToastId::TrayMinimized => "toast-tray-dismiss",
             ToastId::Update => "toast-update-dismiss",
+            ToastId::PlaybackFailed => "toast-playback-dismiss",
         }
     }
 }
@@ -69,6 +74,22 @@ fn update_busy(status: &UpdateStatus) -> bool {
 /// Pure, so the set is unit-testable without rendering.
 fn active_toasts(s: &State) -> Vec<Toast> {
     let mut out = Vec::new();
+
+    // The last track-start failed (unreadable/corrupt file, or a format this build can't
+    // decode): surfaced as a toast so a play attempt that produced silence says why,
+    // instead of a banner pinned over the page. Cleared when a track actually plays.
+    if let Some(notice) = s.playback_notice {
+        out.push(Toast {
+            id: ToastId::PlaybackFailed,
+            icon: &icons::VOLUME_X,
+            title: match notice {
+                PlaybackNotice::Unsupported => t!("playback.cantPlayUnsupported").to_string(),
+                PlaybackNotice::Failed => t!("playback.cantPlay").to_string(),
+            },
+            body: None,
+            actions: Vec::new(),
+        });
+    }
 
     // Minimized to tray: armed on the first hide-to-tray (`tray_hint_pending`), shown once.
     if s.tray_hint_pending {
@@ -129,6 +150,9 @@ pub(crate) fn dismiss(s: &mut State, id: ToastId) {
         ToastId::Update => {
             s.update_toast_dismissed = s.update.status.found().map(|f| f.version.clone());
         }
+        // Clear the notice so the failed-playback toast does not return until the next
+        // failed track-start (a successful play also clears it, in the Tick handler).
+        ToastId::PlaybackFailed => s.playback_notice = None,
     }
 }
 
@@ -282,5 +306,20 @@ mod tests {
             switch_to_native: false,
         });
         assert!(ids(&s).contains(&ToastId::Update));
+    }
+
+    #[test]
+    fn the_playback_toast_follows_the_notice_and_dismissal() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        assert!(
+            !ids(&s).contains(&ToastId::PlaybackFailed),
+            "none by default"
+        );
+        s.playback_notice = Some(PlaybackNotice::Failed);
+        assert!(ids(&s).contains(&ToastId::PlaybackFailed));
+        // The dismiss clears the notice, so the toast does not re-appear.
+        dismiss(&mut s, ToastId::PlaybackFailed);
+        assert_eq!(s.playback_notice, None);
+        assert!(!ids(&s).contains(&ToastId::PlaybackFailed));
     }
 }

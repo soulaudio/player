@@ -5084,46 +5084,6 @@ pub(crate) enum PlaybackNotice {
     Failed,
 }
 
-/// The dismissable "couldn't play that track" banner, or `None` when the last track-start
-/// succeeded. Rendered at the top of the content pane (always visible, unlike a per-page
-/// notice) so a track that silently refuses to play, a gated-off AAC file, say, tells the
-/// user WHY instead of being an unexplained no-op. The ✕ dismisses it; it also clears itself
-/// when a track actually plays (see the `Tick` handler).
-fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
-    use crate::ui::{radius, space};
-    let msg = match s.playback_notice? {
-        PlaybackNotice::Unsupported => t!("playback.cantPlayUnsupported"),
-        PlaybackNotice::Failed => t!("playback.cantPlay"),
-    };
-    let dismiss = el()
-        .key("playback-notice-dismiss")
-        .role("button")
-        .label(t!("playback.dismiss").to_string())
-        .focusable(true)
-        .padding(space::XS)
-        .radius(radius::SM)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(|st: &mut State| st.playback_notice = None)
-        .child(rune::text("\u{2715}".to_string()).color(p.text_secondary));
-    Some(
-        row()
-            .key("playback-notice")
-            .w_full()
-            .gap(space::SM)
-            .padding(space::MD)
-            .fill(p.card)
-            .border(1.0, p.border)
-            .child(
-                rune::text(msg.to_string())
-                    .key("playback-notice-text")
-                    .color(p.warning)
-                    .wrap()
-                    .grow(1.0),
-            )
-            .child(dismiss),
-    )
-}
-
 fn content_pane(
     s: &State,
     p: &theme::Palette,
@@ -5189,12 +5149,9 @@ fn content_pane(
     };
     // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
     // min-content can't hold it open when the window shrinks (reflow, don't overflow).
-    let mut content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
-    // A standing "couldn't play that track" banner sits above whatever page is showing, so the
-    // reason a play attempt produced silence is visible everywhere, not buried in one page.
-    if let Some(banner) = playback_notice_banner(s, p) {
-        content = content.child(banner);
-    }
+    // The "couldn't play that track" notice is a bottom-right toast now (views::toast),
+    // not a banner pinned above the page.
+    let content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
     content.child(inner)
 }
 

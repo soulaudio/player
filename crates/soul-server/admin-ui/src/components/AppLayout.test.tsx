@@ -67,10 +67,11 @@ test("a stream-only token shows the no-admin-access panel instead of the outlet"
   ).not.toBeInTheDocument();
 });
 
-test("the sign-out button calls logout", () => {
+test("the account menu's sign-out calls logout", () => {
   renderWithCaps(["*"]);
 
-  fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+  fireEvent.click(screen.getByRole("button", { name: /account menu/i }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /sign out/i }));
 
   expect(logoutMock).toHaveBeenCalledTimes(1);
 });

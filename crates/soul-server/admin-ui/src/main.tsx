@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { createBrowserRouter, Navigate, RouterProvider } from "react-router-dom";
 import "./theme.css";
 import { useAuth } from "./auth";
+import { initTheme } from "./theme";
 import AppLayout, { NoAdminAccess } from "./components/AppLayout";
 import RequireAuth from "./components/RequireAuth";
 import { firstPermittedPath } from "./nav";
@@ -54,6 +55,8 @@ const router = createBrowserRouter(
   ],
   { basename: "/admin" },
 );
+
+initTheme();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

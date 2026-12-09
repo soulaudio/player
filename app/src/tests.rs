@@ -19721,14 +19721,15 @@ fn stopped_tick() -> soul_player_host::Tick {
     }
 }
 
-/// A `Runtime` mid-playback of a two-track context, built from a real scan so
-/// `recently_played` resolves. Four same-artist library tracks are scanned; the
-/// first two are recorded as recent plays (the radio SEED, and so excluded from
-/// the batch), leaving the other two as eligible radio candidates. Returns the
-/// runtime and the two played context ids. Mirrors `history_query_state`'s
-/// real-fixture setup. The caller already holds `use_test_config_dir`.
+/// A `Runtime` mid-playback of a two-track context, built from a real scan.
+/// Four same-artist library tracks are scanned; the first two are the just-
+/// finished context (the radio SEED, fed through the live queue's played-tracks
+/// band by `drive_to_context_end`, and so excluded from the batch), leaving the
+/// other two as eligible radio candidates. Returns the runtime and the two
+/// context ids. Listening history is DELIBERATELY left disabled (the default):
+/// the radio seeds from the finished context, not the opt-in history log, so a
+/// radio must still start here. The caller already holds `use_test_config_dir`.
 fn runtime_playing_a_two_track_context() -> (Runtime<State>, Vec<u32>) {
-    crate::config::save_history_enabled(true);
     let dir = e2e_lib_dir("radio");
     for (i, title) in ["T1", "T2", "T3", "T4"].iter().enumerate() {
         test_fixtures::put(
@@ -19747,14 +19748,13 @@ fn runtime_playing_a_two_track_context() -> (Runtime<State>, Vec<u32>) {
     host.set_folders(&[dir])
         .expect("scan the temp radio library");
     let mut s = State::new(host);
+    assert!(
+        !s.history.enabled(),
+        "history stays off by default: the radio must not depend on it"
+    );
     assert_eq!(s.library.len(), 4, "all four fixtures must scan");
-    // The first two tracks are the just-played context (the radio seed): record
-    // them as qualified recent plays so `recently_played` resolves them.
+    // The first two tracks are the just-played context (the radio seed).
     let ids = vec![s.library[0].id, s.library[1].id];
-    let a = s.library[0].uid.expect("a scanned track has a stable ref");
-    let b = s.library[1].uid.expect("a scanned track has a stable ref");
-    s.history.record(qualified_play(a, 1_000, 200_000));
-    s.history.record(qualified_play(b, 2_000, 200_000));
     // Playback is live on that context, so a later Stopped tick is the
     // Playing -> Stopped transition the trigger keys on.
     s.playing = true;
@@ -19767,31 +19767,47 @@ fn runtime_playing_a_two_track_context() -> (Runtime<State>, Vec<u32>) {
 }
 
 /// Drive the context to its natural end: the last Queue snapshot shows the
-/// final track with nothing queued after it, then playback stops. Mirrors the
-/// host-event closure (capture `prev_playing` BEFORE `apply`, then run the
-/// trigger), and finally replays the backend's Queue echo of the started radio
-/// context so `radio_active` reflects the now-live batch.
+/// final track playing with nothing queued after it and the EARLIER tracks in
+/// the played-tracks band (`history`, the seed the radio reads), then playback
+/// stops. Mirrors the host-event closure (capture `prev_playing` and the
+/// now-playing id BEFORE `apply` clears them, then run the trigger), and finally
+/// replays the backend's Queue echo of the started radio context so
+/// `radio_active` reflects the now-live batch.
 fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
     let len = ids.len() as u32;
+    let last = *ids.last().expect("a context has at least one track");
+    // The final track is the one playing; everything before it is the played
+    // band the backend sends in `QueueState::history` (oldest-first). Nothing is
+    // queued ahead of the last track, so the upcoming context is empty.
+    rt.state.now_playing_id = Some(last);
     rt.state.apply(&Event::Queue(soul_player_host::QueueState {
         up_next_ids: Vec::new(),
-        context_ids: ids.to_vec(),
+        context_ids: Vec::new(),
         context_pos: len - 1,
         context_len: len,
-        history: Vec::new(),
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
     }));
     let prev_playing = rt.state.playing;
+    let prev_now_playing = rt.state.now_playing_id;
     rt.state.apply(&Event::Tick(stopped_tick()));
-    rt.state.maybe_start_radio(prev_playing);
-    // The backend answers a started context with its Queue snapshot; replay that
-    // so the `Event::Queue` arm can recognise the live context as our radio.
+    rt.state.maybe_start_radio(prev_playing, prev_now_playing);
+    // The backend answers a started context with its Queue snapshot. Its
+    // `context_ids` is the UPCOMING context: it EXCLUDES the now-playing first
+    // track (so it is `batch[1..]`, the realistic projection), may be reordered
+    // under shuffle, and is capped at 64. Replay that realistic echo so the
+    // `Event::Queue` arm recognises the live context as our radio by MEMBERSHIP.
     if let Some(Command::PlayContext { ids: batch, .. }) =
         rt.state.host.recorded_commands().last().cloned()
     {
         let blen = batch.len() as u32;
+        let projected: Vec<u32> = batch.iter().skip(1).copied().collect();
         rt.state.apply(&Event::Queue(soul_player_host::QueueState {
             up_next_ids: Vec::new(),
-            context_ids: batch,
+            context_ids: projected,
             context_pos: 0,
             context_len: blen,
             history: Vec::new(),
@@ -19803,6 +19819,7 @@ fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
 /// (the context is NOT exhausted), then a Stopped tick. The trigger must not
 /// fire.
 fn stop_on_first_track(rt: &mut Runtime<State>, ids: &[u32]) {
+    rt.state.now_playing_id = ids.first().copied();
     rt.state.apply(&Event::Queue(soul_player_host::QueueState {
         up_next_ids: Vec::new(),
         context_ids: ids.to_vec(),
@@ -19811,8 +19828,9 @@ fn stop_on_first_track(rt: &mut Runtime<State>, ids: &[u32]) {
         history: Vec::new(),
     }));
     let prev_playing = rt.state.playing;
+    let prev_now_playing = rt.state.now_playing_id;
     rt.state.apply(&Event::Tick(stopped_tick()));
-    rt.state.maybe_start_radio(prev_playing);
+    rt.state.maybe_start_radio(prev_playing, prev_now_playing);
 }
 
 #[test]
@@ -19831,6 +19849,58 @@ fn a_context_ending_naturally_starts_a_radio_when_enabled() {
     assert!(
         rt.state.radio_active,
         "the live context is flagged as radio"
+    );
+}
+
+/// Regression for the two production-only bugs the whole-branch review caught:
+///
+/// (1) The radio must NOT depend on the opt-in listening history (off by
+/// default). `runtime_playing_a_two_track_context` leaves history disabled, so a
+/// radio starting here proves the seed is drawn from the just-finished context
+/// (the queue's played-tracks band + the last now-playing track), not the empty
+/// history log.
+///
+/// (2) `radio_active` must go true on the backend's REALISTIC echo, whose
+/// `context_ids` is the batch MINUS the now-playing first track (`batch[1..]`),
+/// not an ordered copy of the full batch. `drive_to_context_end` replays exactly
+/// that projection, so the assertion only holds under the membership derivation.
+#[test]
+fn a_radio_starts_with_history_disabled_from_the_finished_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    assert!(
+        !rt.state.history.enabled(),
+        "this regression runs with history OFF (the default)"
+    );
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    // A batch was generated purely from the finished context.
+    let batch: Vec<u32> = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("a radio context must start with history disabled");
+    assert!(
+        batch.len() >= 2,
+        "the finished-context seed yields a multi-track batch"
+    );
+    // The seed tracks (the just-finished context) are excluded from the batch.
+    for id in &ids {
+        assert!(
+            !batch.contains(id),
+            "a seed track must not reappear in its own radio batch"
+        );
+    }
+    // The realistic `batch[1..]` echo flips the flag true by membership.
+    assert!(
+        rt.state.radio_active,
+        "radio_active goes true on the batch-minus-now-playing echo"
     );
 }
 

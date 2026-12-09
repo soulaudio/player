@@ -1526,10 +1526,13 @@ struct State {
     /// like [`home_seed`](Self::home_seed); the fixed `State::new` default keeps
     /// tests deterministic.
     radio_seed: u64,
-    /// The track ids of the radio batch we most recently generated, so the
-    /// [`Event::Queue`] echo that follows a `PlayContext` can recognise the live
-    /// context as our radio. `None` until a radio starts.
-    radio_context: Option<std::rc::Rc<[u32]>>,
+    /// The track ids of the radio batch we most recently generated, as a SET, so
+    /// the [`Event::Queue`] echo that follows a `PlayContext` can recognise the
+    /// live context as our radio by MEMBERSHIP. The backend's `context_ids` is the
+    /// upcoming context EXCLUDING the now-playing track, shuffle-reordered and
+    /// capped, so it is never an ordered copy of the batch; it is always a subset
+    /// of it. `None` until a radio starts.
+    radio_context: Option<std::collections::HashSet<u32>>,
     /// Whether the live playing context IS the radio batch we generated, kept in
     /// sync in the `Event::Queue` arm: playing anything else (an album, a playlist)
     /// clears it automatically.
@@ -3024,13 +3027,16 @@ impl State {
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
-                // The live context is "radio" only while it matches the batch we
-                // generated; playing anything else (an album, a playlist) clears
-                // the flag automatically.
-                self.radio_active = self
-                    .radio_context
-                    .as_deref()
-                    .is_some_and(|b| b == q.context_ids.as_slice());
+                // The live context is "radio" only while every upcoming context
+                // track belongs to the batch we generated. The backend's
+                // `context_ids` drops the now-playing track, reorders under
+                // shuffle and caps at 64, so an ordered-equality check against the
+                // full batch can never hold; membership survives all three.
+                // Playing anything else (an album, a playlist) brings in tracks
+                // outside the batch, so the flag clears automatically.
+                self.radio_active = self.radio_context.as_ref().is_some_and(|set| {
+                    !q.context_ids.is_empty() && q.context_ids.iter().all(|id| set.contains(id))
+                });
             }
             Event::SignalPath(sp) => {
                 self.signal_path = *sp;
@@ -3106,8 +3112,27 @@ const RADIO_SEED_WINDOW: usize = 8;
 impl State {
     /// Build a radio batch (track ids) similar to what was just played, or empty
     /// when there is no usable seed / library. Pure-ranked via `radio::rank_and_sample`.
-    pub(crate) fn radio_batch(&self) -> Vec<u32> {
-        let seed_tracks = self.recently_played(RADIO_SEED_WINDOW);
+    pub(crate) fn radio_batch(&self, last_now_playing: Option<u32>) -> Vec<u32> {
+        // Seed from the JUST-FINISHED CONTEXT, which is always available whether
+        // or not the opt-in listening history is enabled: its played-tracks band
+        // (`previously_played`, oldest-first) plus the track that was playing when
+        // it ended. Newest-first, deduped, capped at the seed window. The history
+        // log is no longer the seed source (it was empty unless `history_enabled`,
+        // which left the feature inert for default users); it still shapes scoring
+        // via `History::stat` and the recently-played exclusion below, both simply
+        // neutral when history is off.
+        let mut seed_ids_ordered: Vec<u32> = Vec::new();
+        if let Some(id) = last_now_playing {
+            seed_ids_ordered.push(id);
+        }
+        seed_ids_ordered.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        let mut seen = std::collections::HashSet::new();
+        let seed_tracks: Vec<&TrackView> = seed_ids_ordered
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .filter_map(|id| self.track(id))
+            .take(RADIO_SEED_WINDOW)
+            .collect();
         if seed_tracks.is_empty() {
             return Vec::new();
         }
@@ -3168,7 +3193,11 @@ impl State {
     /// naturally (exhausted, not a user stop, not repeat-all) and the toggle is on.
     /// This is a UI-level heuristic: the backend collapses Stopped and Ended, so
     /// the queue-position math is what distinguishes a natural end from a stop.
-    fn maybe_start_radio(&mut self, prev_playing: bool) {
+    ///
+    /// `prev_now_playing` is the track that was playing BEFORE this Stopped tick
+    /// cleared `now_playing_id`; it seeds the batch together with the finished
+    /// context's played-tracks band (see [`radio_batch`](Self::radio_batch)).
+    fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {
         // Must be a genuine Playing -> Stopped transition. `self.playing` is false
         // for both Paused and Stopped, so checking `!self.playing` would spuriously
         // fire on a pause of the context's last track. This heuristic relies on the
@@ -3183,11 +3212,11 @@ impl State {
         if !(self.radio_autoplay && just_stopped && queue_ended) {
             return;
         }
-        let ids = self.radio_batch();
+        let ids = self.radio_batch(prev_now_playing);
         if ids.is_empty() {
             return;
         }
-        self.radio_context = Some(ids.clone().into());
+        self.radio_context = Some(ids.iter().copied().collect());
         self.host.send(Command::PlayContext { ids, start: 0 });
         // Advance the seed so the next batch (reseed) differs.
         self.radio_seed = self
@@ -6855,7 +6884,9 @@ fn main() -> anyhow::Result<()> {
             // distinct queue-ended event), so it needs the outgoing state.
             let prev_playing = s.playing;
             s.apply(&ev);
-            s.maybe_start_radio(prev_playing);
+            // `prev_track` is the now-playing id captured BEFORE `apply` cleared
+            // it on a Stopped tick; it seeds the finished-context radio batch.
+            s.maybe_start_radio(prev_playing, prev_track);
             feed_media_session(s); // publish now-playing changes to the OS session
             // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
             // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing

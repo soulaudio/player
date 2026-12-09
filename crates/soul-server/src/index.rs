@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Context;
@@ -50,6 +51,12 @@ pub struct CoreIndex {
     /// legacy [`scan`](Self::scan), kept for tests).
     state_dir: Option<PathBuf>,
     version: AtomicU64,
+    /// The full `TrackView` list, materialized at most once per snapshot and
+    /// reused by every admin library query (search/browse/inspect). Building it
+    /// walks the whole catalog (~1-2us/track), so without this cache each
+    /// request would re-pay that over the entire library; a rescan mints a fresh
+    /// `CoreIndex`, so the cache is naturally keyed to the index version.
+    track_views: OnceLock<Vec<TrackView>>,
 }
 
 impl CoreIndex {
@@ -134,6 +141,7 @@ impl CoreIndex {
             albums,
             state_dir,
             version: AtomicU64::new(1),
+            track_views: OnceLock::new(),
         }
     }
 
@@ -157,12 +165,13 @@ impl CoreIndex {
     }
 
     /// Every track in the current catalog as a [`TrackView`], for the admin
-    /// library browser's search/inspect/browse endpoints. Materializes the full
-    /// list (one allocation per distinct interned string, not one per track);
-    /// callers page the result. Read-only; does not touch the filesystem.
+    /// library browser's search/inspect/browse endpoints. Materialized at most
+    /// once per snapshot and cached (see [`track_views`](Self::track_views)
+    /// field); subsequent calls return the same slice. Read-only; does not touch
+    /// the filesystem.
     #[must_use]
-    pub fn track_views(&self) -> Vec<TrackView> {
-        self.library.views()
+    pub fn track_views(&self) -> &[TrackView] {
+        self.track_views.get_or_init(|| self.library.views())
     }
 
     /// Resolve side file `n` of album `(source_uid, album_uid)` for serving.

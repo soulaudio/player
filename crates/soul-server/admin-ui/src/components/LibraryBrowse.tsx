@@ -9,6 +9,7 @@ import { formatDuration } from "../format";
 import { useT } from "../i18n";
 import type { AlbumSummary, SearchResults, TrackSummary } from "../types";
 import AlbumCover from "./AlbumCover";
+import VirtualAlbumGrid from "./VirtualAlbumGrid";
 
 function describe(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
@@ -102,7 +103,7 @@ export default function LibraryBrowse() {
     setLoading(true);
     setError(null);
     try {
-      setAlbums(await listAlbums(200, 0));
+      setAlbums(await listAlbums());
     } catch (err) {
       if (err instanceof AuthRequiredError) {
         return;
@@ -145,8 +146,8 @@ export default function LibraryBrowse() {
   const searching = query.trim() !== "";
 
   return (
-    <div className="flex flex-col gap-4">
-      <label className="flex items-center gap-2 rounded border border-border bg-bg px-3 py-2">
+    <div className="flex h-full flex-col gap-4">
+      <label className="flex shrink-0 items-center gap-2 rounded border border-border bg-bg px-3 py-2">
         <SearchIcon />
         <input
           type="search"
@@ -170,16 +171,10 @@ export default function LibraryBrowse() {
         <p className="text-sm text-text-secondary">{t("library.browseLoading")}</p>
       )}
 
-      {!searching && albums && (
-        <div className={GRID}>
-          {albums.map((album) => (
-            <AlbumCard key={album.album_key} album={album} />
-          ))}
-        </div>
-      )}
+      {!searching && albums && <VirtualAlbumGrid albums={albums} />}
 
       {searching && results && (
-        <div className="flex flex-col gap-5">
+        <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
           {results.albums.length === 0 &&
             results.tracks.length === 0 &&
             results.artists.length === 0 && (

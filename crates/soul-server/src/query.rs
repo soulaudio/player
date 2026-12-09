@@ -26,6 +26,17 @@ pub fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
+/// Upper bound on an album-list page. Albums are far fewer than tracks and each
+/// summary is tiny, and the admin grid virtualizes, so the whole album list can
+/// be returned in one request; this just caps a pathological ask.
+pub const MAX_ALBUMS: usize = 100_000;
+
+/// Clamp an album-list `limit`, defaulting to "all albums" ([`MAX_ALBUMS`]).
+#[must_use]
+pub fn clamp_album_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(MAX_ALBUMS).clamp(1, MAX_ALBUMS)
+}
+
 /// Unpack the year from a `soul_audio_catalog::PackedDate` (`year << 9 | ...`);
 /// `0` (unknown) becomes `None`.
 fn year_of(packed: u32) -> Option<u16> {
@@ -185,19 +196,19 @@ impl<'a> LibraryQuery<'a> {
 
         // Albums: dedupe by album_key, keep those whose title/album-artist match.
         let mut seen_albums: BTreeMap<u32, &TrackView> = BTreeMap::new();
-        for t in &views {
+        for t in views {
             seen_albums.entry(t.album_key).or_insert(t);
         }
         let albums: Vec<AlbumSummaryDto> = seen_albums
             .values()
             .filter(|t| contains_arc(&t.album, &needle) || contains_arc(&t.album_artist, &needle))
             .take(limit)
-            .map(|t| album_summary(&views, t.album_key, t))
+            .map(|t| album_summary(views, t.album_key, t))
             .collect();
 
         // Artists: distinct credited names that match.
         let mut artist_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for t in &views {
+        for t in views {
             if let Some(name) = &t.artist
                 && name.to_lowercase().contains(&needle)
             {
@@ -223,12 +234,12 @@ impl<'a> LibraryQuery<'a> {
     pub fn albums(&self, limit: usize, offset: usize) -> Vec<AlbumSummaryDto> {
         let views = self.index.track_views();
         let mut first: BTreeMap<u32, &TrackView> = BTreeMap::new();
-        for t in &views {
+        for t in views {
             first.entry(t.album_key).or_insert(t);
         }
         let mut summaries: Vec<AlbumSummaryDto> = first
             .values()
-            .map(|t| album_summary(&views, t.album_key, t))
+            .map(|t| album_summary(views, t.album_key, t))
             .collect();
         summaries.sort_by(|a, b| a.title.cmp(&b.title).then(a.album_key.cmp(&b.album_key)));
         summaries.into_iter().skip(offset).take(limit).collect()

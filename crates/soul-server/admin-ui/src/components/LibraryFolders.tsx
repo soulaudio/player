@@ -253,8 +253,10 @@ export default function LibraryFolders() {
   }, [t]);
 
   return (
-    <div className="flex flex-col gap-3">
-      <p className="text-sm text-text-secondary">{t("library.dropHint")}</p>
+    <div className="flex h-full flex-col gap-3">
+      <p className="shrink-0 text-sm text-text-secondary">
+        {t("library.dropHint")}
+      </p>
       {error && (
         <div
           role="alert"
@@ -267,7 +269,7 @@ export default function LibraryFolders() {
         <p className="text-sm text-text-secondary">{t("library.foldersLoading")}</p>
       )}
       {roots && (
-        <div className="overflow-hidden rounded border border-border bg-card p-1">
+        <div className="min-h-0 flex-1 overflow-y-auto rounded border border-border bg-card p-1">
           {roots.map((root) => (
             <FolderNode
               key={root.path}

@@ -331,8 +331,8 @@ export default function Library() {
   tabs.push({ id: "manage", label: t("library.manageTab") });
 
   return (
-    <div className="flex flex-col gap-6">
-      <div>
+    <div className="flex h-full flex-col gap-4">
+      <div className="shrink-0">
         <h1 className="text-xl font-semibold text-fg">{t("library.title")}</h1>
         <p className="mt-1 text-sm text-text-secondary">
           {t("library.subtitle")}
@@ -340,7 +340,7 @@ export default function Library() {
       </div>
 
       {tabs.length > 1 && (
-        <div className="flex gap-1 border-b border-border">
+        <div className="flex shrink-0 gap-1 border-b border-border">
           {tabs.map((entry) => (
             <button
               key={entry.id}
@@ -358,14 +358,16 @@ export default function Library() {
         </div>
       )}
 
-      {tab === "browse" && canManage && <LibraryBrowse />}
-      {tab === "folders" && canManage && <LibraryFolders />}
-      {tab === "manage" && (
-        <div className="flex flex-col gap-6">
-          {canManage && <RootsSection onRootsChange={setRootsForUpload} />}
-          {can("library:upload") && <UploadDropzone roots={rootsForUpload} />}
-        </div>
-      )}
+      <div className="min-h-0 flex-1">
+        {tab === "browse" && canManage && <LibraryBrowse />}
+        {tab === "folders" && canManage && <LibraryFolders />}
+        {tab === "manage" && (
+          <div className="flex h-full flex-col gap-6 overflow-y-auto">
+            {canManage && <RootsSection onRootsChange={setRootsForUpload} />}
+            {can("library:upload") && <UploadDropzone roots={rootsForUpload} />}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

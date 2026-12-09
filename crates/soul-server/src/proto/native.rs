@@ -2002,7 +2002,7 @@ async fn library_albums(
         return reject;
     }
     let snapshot = state.index.snapshot();
-    let limit = crate::query::clamp_limit(params.limit);
+    let limit = crate::query::clamp_album_limit(params.limit);
     let offset = params.offset.unwrap_or(0);
     match tokio::task::spawn_blocking(move || {
         crate::query::LibraryQuery::new(&snapshot).albums(limit, offset)

@@ -41,6 +41,12 @@ architectural boundary is worth an ADR. `architecture_decisions_are_all_recorded
 | [0010](0010-responsive-only-through-viewport.md) | Responsive/mobile is decided only through `ui::Viewport` | `app/src/tests.rs` |
 | [0011](0011-fade-collapse-in-reveal.md) | Fade + collapse animation math lives only in `views::reveal` | `app/src/views/reveal.rs` |
 | [0012](0012-controls-are-labelled.md) | Every actionable control is labelled and interactively-roled (a11y) | `app/src/tests.rs` |
+| [0013](0013-soulidx-durable-identity-and-remap.md) | Durable identity: the uid is the stable key, the TrackId is volatile; remap follows the song | `crates/soul-player-host/src/lib.rs` |
+| [0014](0014-persist-identity-before-publishing-a-bake.md) | Persist identity before publishing a bake (crash-safe scans) | `crates/soul-player-host/src/lib.rs` |
+| [0015](0015-ghost-lifecycle-and-content-reattach.md) | Ghosts are purged only on explicit action; data re-attaches by content on reset | `crates/soul-player-host/src/lib.rs` |
+| [0016](0016-one-sanctioned-catalog-read-path.md) | One sanctioned catalog read path through `soul-audio-library` (no raw reader) | `app/src/arch_tests.rs` + `clippy.toml` |
+| [0017](0017-layers-depend-downward-only.md) | Layers depend downward only (app to host to backend to core) | `crates/soul-player-backend/tests/architecture.rs` |
+| [0018](0018-aac-is-deliberately-not-decodable.md) | AAC and HE-AAC are deliberately not decodable (patent) | `crates/soul-player-host/tests/format_matrix_e2e.rs` |
 
 Policy guards that fail the build but are not architecture boundaries (i18n string
 completeness in `app/src/i18n_tests.rs`, release-mode perf-budget ratios in

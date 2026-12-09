@@ -173,6 +173,12 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     let mut panel = col()
         .key("track-menu")
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 4.0)
+        // Draw at WINDOW scale, not the anchor's zoom. The ⋯ button lives inside the content
+        // pane (drawn at the content zoom), so without this the ⋯-opened menu inflated to the
+        // content zoom while the right-click menu (anchored to a root-mounted point) stayed at
+        // window scale: the same menu came out two different sizes. A context menu tracks the
+        // OS/window scale like the right-click one, never the zoom of what it was opened from.
+        .anchored_unscaled()
         // Dismiss-AND-propagate: `on_any_press` observes any button going down (before normal
         // dispatch) WITHOUT consuming it or taking the hit, so a press OUTSIDE the panel closes
         // the menu AND still reaches whatever is under it (sidebar Play, another row, a transport

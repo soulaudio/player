@@ -321,6 +321,38 @@ pub fn authorize(cmd: &AdminCommand, held: &[Capability]) -> Result<(), CommandE
     }
 }
 
+/// First-run convenience for unattended (container) deploys: seed ONE
+/// full-authority admin from `name`/`password` IFF the user store is currently
+/// empty, returning whether a user was created. The very first user is always
+/// granted `*` (see [`AdminCommand::UserAdd`]), so the seeded account is a full
+/// admin regardless of the empty `caps`. A non-empty store is never touched, so
+/// this is a safe no-op on every later start, and credentials supplied once are
+/// not re-applied (rotate the password in the UI afterward).
+pub fn bootstrap_admin_if_empty(
+    users: &dyn UserStore,
+    name: &str,
+    password: &str,
+) -> anyhow::Result<bool> {
+    if !users.list().is_empty() {
+        return Ok(false);
+    }
+    let ctx = Ctx {
+        users,
+        actor: Actor::Operator,
+        rescan: None,
+        roots: None,
+        metrics: None,
+    };
+    AdminCommand::UserAdd {
+        name: name.to_string(),
+        password: password.to_string(),
+        caps: Vec::new(),
+    }
+    .run(&ctx)
+    .map_err(anyhow::Error::new)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +440,36 @@ mod tests {
             }
             other => panic!("expected UserCreated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bootstrap_seeds_a_full_admin_into_an_empty_store() {
+        let users = MemUsers::default();
+        let created = bootstrap_admin_if_empty(&users, "root", "pw").unwrap();
+        assert!(created, "an empty store is seeded");
+        let rows = users.list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "root");
+        assert_eq!(
+            rows[0].caps,
+            vec![Capability::All],
+            "the seeded first user is a full admin"
+        );
+    }
+
+    #[test]
+    fn bootstrap_is_a_noop_when_a_user_already_exists() {
+        let users = MemUsers::default();
+        users
+            .add_user("existing", "pw", &[Capability::Stream])
+            .unwrap();
+        let created = bootstrap_admin_if_empty(&users, "root", "pw").unwrap();
+        assert!(!created, "a non-empty store is left untouched");
+        assert_eq!(users.list().len(), 1, "no second user was added");
+        assert!(
+            users.list().iter().all(|u| u.name != "root"),
+            "the bootstrap name was not created"
+        );
     }
 
     #[test]

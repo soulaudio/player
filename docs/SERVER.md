@@ -7,6 +7,37 @@ bit-perfect as a local one. The client decodes it with exactly the same pipeline
 
 It is a single binary plus one TOML file. It never writes to your music folders.
 
+## Run with Docker
+
+The quickest path. The image bundles the admin UI and seeds its first admin from the
+environment, so one command gives you a working server:
+
+```sh
+docker run -d --name soul-server \
+  -p 8080:8080 \
+  -v soul-data:/data \
+  -v /path/to/your/music:/music:ro \
+  -e SOUL_ADMIN_USER=admin \
+  -e SOUL_ADMIN_PASSWORD='change-me-now' \
+  ghcr.io/soulaudio/soul-server:latest
+```
+
+Open `http://localhost:8080/admin`, sign in, and change that password. A ready-to-edit
+`docker-compose.yml` lives in `crates/soul-server/`. Images are published for
+`linux/amd64` and `linux/arm64`, tagged `:latest` and `:X.Y.Z`.
+
+| Env var | Effect |
+|---|---|
+| `SOUL_ADMIN_USER`, `SOUL_ADMIN_PASSWORD` | Seed one full admin on first start with an empty database, then ignored (rotate the password in the UI). |
+| `SOUL_PUBLIC_URL` | The public origin behind a reverse proxy (see [Behind a reverse proxy](#behind-a-reverse-proxy)); overrides `public_url`. |
+| `RUST_LOG` | Log filter (default `info`); logs go to stdout, so `docker logs` shows them. |
+
+The container reads `/etc/soul-server/config.toml` (bind `0.0.0.0:8080`, roots `/music`,
+db `/data/users.json`). Mount a volume at `/data` to persist users, the signing key, the
+managed-roots list, scan state and the thumbnail cache; mount your library at `/music`.
+Override any field by mounting your own file over that config path. The container runs as
+a non-root user (uid 10001), so a bind-mounted `/data` must be writable by it.
+
 ## Build
 
 The server is in the root workspace, on **stable** Rust, so no nightly is needed:
@@ -42,18 +73,23 @@ db = "/var/lib/soul-server/users.json"
 ## Add a user
 
 There is no self-registration and no default account: an empty `db` means nobody can log
-in. Create accounts from the CLI:
+in. Create accounts from the CLI (the first user created is always a full admin):
 
 ```sh
-soul-server --config soul-server.toml user add alice
+soul-server --config soul-server.toml admin user-add alice --cap stream
 # Password for alice: ‹prompted, not echoed›
 ```
 
-`--password` takes it non-interactively, at the usual cost of landing in your shell
-history and the process table. Passwords are stored as Argon2id hashes; refresh tokens
-are stored only as SHA-256 digests, so the `db` file cannot be replayed as a credential
-if it leaks. It is still the server's identity, so keep it readable only by the service
-user.
+The password is read from a hidden prompt, or from piped stdin for scripting
+(`... admin user-add alice < pwfile`); it is never a command-line argument, so it stays
+out of your shell history and the process table. Capabilities are granted with `--cap`
+(repeatable): `stream`, `library:upload`, `library:manage`, `users:manage`, or `*`.
+Passwords are stored as Argon2id hashes; refresh tokens are stored only as SHA-256
+digests, so the `db` file cannot be replayed as a credential if it leaks. It is still the
+server's identity, so keep it readable only by the service user.
+
+For an unattended container, seed the first admin from the environment instead (see
+[Run with Docker](#run-with-docker)).
 
 ## Run
 
@@ -95,8 +131,8 @@ With `DynamicUser=yes` and `StateDirectory=soul-server`, point `db` at
 sudo systemctl enable --now soul-server
 ```
 
-Run `user add` as the same user that owns the state directory, or the server won't be
-able to read what you wrote.
+Run `admin user-add` as the same user that owns the state directory, or the server won't
+be able to read what you wrote.
 
 ## Putting it on the network
 

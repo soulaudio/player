@@ -157,6 +157,7 @@ jobs:
           cp target/release/soul-server "stage/${NAME}/"
           cp crates/soul-server/packaging/docker-config.toml "stage/${NAME}/config.example.toml"
           cp crates/soul-server/README.md "stage/${NAME}/README.md"
+          cp docs/SERVER.md "stage/${NAME}/SERVER.md"
           cp LICENSE "stage/${NAME}/LICENSE"
           tar -C stage -czf "${NAME}.tar.gz" "${NAME}"
           sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"

@@ -1,8 +1,9 @@
-//! Drift guards for the self-hosting story: the README, the Docker artifacts and
-//! the baked default config must stay consistent with the code, so install
+//! Drift guards for the self-hosting story: the install guide (docs/SERVER.md,
+//! the canonical reference), the crate README, the Docker artifacts and the
+//! baked default config must stay consistent with the code, so install
 //! instructions cannot quietly rot. All of this runs in the ordinary `cargo
-//! test` gate. Everything is resolved from `CARGO_MANIFEST_DIR`, so it is the
-//! real shipped files that are checked, not copies.
+//! test` gate. Paths are resolved from `CARGO_MANIFEST_DIR`, so it is the real
+//! shipped files that are checked (`../../` reaches repo-root files).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ fn read(rel: &str) -> String {
 }
 
 /// The container's baked default config must still parse into `Config` (through
-/// the real `config::load` path) and carry the values the README documents. If a
+/// the real `config::load` path) and carry the values the guide documents. If a
 /// `Config` field is renamed or the documented defaults change, this fails.
 #[test]
 fn docker_config_loads_and_matches_the_documented_defaults() {
@@ -37,33 +38,52 @@ fn docker_config_loads_and_matches_the_documented_defaults() {
 }
 
 /// Every `SOUL_*` environment variable the server actually reads must be
-/// documented in the README, and the README must not advertise one the server
-/// does not read. Keeps the env-var contract and its docs in lockstep.
+/// documented in the install guide, and the guide must not advertise one the
+/// server does not read. Keeps the env-var contract and its docs in lockstep.
 #[test]
 fn documented_env_vars_match_the_ones_the_server_reads() {
     let read_by_code = env_vars_read(&read("src/bin/soul-server.rs"));
-    let in_readme = soul_tokens(&read("README.md"));
+    let documented = soul_tokens(&read("../../docs/SERVER.md"));
 
     assert!(
         !read_by_code.is_empty(),
         "expected the server to read at least one SOUL_* env var"
     );
     assert_eq!(
-        read_by_code, in_readme,
-        "SOUL_* env vars read by the server and documented in the README have drifted \
-         (left = read by code, right = in README)"
+        read_by_code, documented,
+        "SOUL_* env vars read by the server and documented in docs/SERVER.md have drifted \
+         (left = read by code, right = in the guide)"
     );
 }
 
-/// The Dockerfile, Compose file, baked config and README must agree on the port,
-/// the published image name and the volume mount points. A change in one place
-/// that is not mirrored in the others fails here.
+/// The admin CLI the guide tells operators to run must actually exist, and the
+/// guide must use the real `admin <command>` form (this would have caught the
+/// stale `user add` the guide carried before the Docker release work).
+#[test]
+fn documented_admin_commands_exist() {
+    for sub in ["user-add", "user-list"] {
+        assert_cmd::Command::cargo_bin("soul-server")
+            .expect("soul-server bin builds")
+            .args(["admin", sub, "--help"])
+            .assert()
+            .success();
+    }
+    let guide = read("../../docs/SERVER.md");
+    assert!(
+        guide.contains("admin user-add"),
+        "docs/SERVER.md must document the real `admin user-add` command"
+    );
+}
+
+/// The Dockerfile, Compose file, baked config and install guide must agree on
+/// the port, the published image name and the volume mount points. A change in
+/// one place that is not mirrored in the others fails here.
 #[test]
 fn packaging_files_agree_on_port_image_and_volumes() {
     let dockerfile = read("Dockerfile");
     let compose = read("docker-compose.yml");
     let config = read("packaging/docker-config.toml");
-    let readme = read("README.md");
+    let guide = read("../../docs/SERVER.md");
     const IMAGE: &str = "ghcr.io/soulaudio/soul-server";
 
     assert!(config.contains("0.0.0.0:8080"), "config bind port drifted");
@@ -74,14 +94,25 @@ fn packaging_files_agree_on_port_image_and_volumes() {
     );
     assert!(compose.contains("8080:8080"), "compose port mapping drifted");
 
-    for file in [&compose, &readme] {
-        assert!(file.contains(IMAGE), "image name {IMAGE} missing");
+    for (label, text) in [("compose", &compose), ("guide", &guide)] {
+        assert!(text.contains(IMAGE), "image name {IMAGE} missing from {label}");
     }
     for mount in ["/data", "/music"] {
         assert!(dockerfile.contains(mount), "Dockerfile missing {mount}");
         assert!(compose.contains(mount), "compose missing {mount}");
-        assert!(readme.contains(mount), "README missing {mount}");
+        assert!(guide.contains(mount), "docs/SERVER.md missing {mount}");
     }
+}
+
+/// The tarball/crate README stays a thin quick-start that points at the single
+/// canonical guide, so the two never grow into two full guides that disagree.
+#[test]
+fn crate_readme_points_to_the_canonical_guide() {
+    let readme = read("README.md");
+    assert!(
+        readme.contains("docs/SERVER.md"),
+        "crate README should link docs/SERVER.md as the full guide"
+    );
 }
 
 /// The `SOUL_*` names inside `env::var("...")` calls in `src`.

@@ -5,8 +5,8 @@
 //! writes: it only reads the current catalog snapshot plus, for a single track
 //! detail, that track's file size.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use soul_player_backend::TrackView;
@@ -295,6 +295,116 @@ fn album_summary(views: &[TrackView], album_key: u32, first: &TrackView) -> Albu
     }
 }
 
+/// Whether a folder entry is a directory or a file.
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderKind {
+    /// A subdirectory.
+    Dir,
+    /// A regular file.
+    File,
+}
+
+/// One entry in a folder listing.
+#[derive(Serialize)]
+pub struct FolderEntryDto {
+    name: String,
+    path: String,
+    kind: FolderKind,
+    is_audio: bool,
+    indexed_track_id: Option<u32>,
+}
+
+/// Why a folder listing was refused.
+#[derive(Debug)]
+pub enum FolderError {
+    /// The requested path is not inside any managed root (or does not exist).
+    Outside,
+    /// The directory could not be read.
+    Io(std::io::Error),
+}
+
+/// List one directory level for the admin folder browser.
+///
+/// `path == None` returns the managed `roots` themselves as the tree's top
+/// level. A `Some(path)` must resolve, canonically (so `..` and symlink escapes
+/// are collapsed and caught), inside one of `roots`, or [`FolderError::Outside`]
+/// is returned; a path that does not exist is also `Outside`. Otherwise its
+/// immediate children are listed (directories and files, audio files flagged,
+/// each cross-linked to its indexed track id when the scanner knows the path).
+/// Reads a single level, never recursing: the client expands lazily.
+pub fn list_folder(
+    roots: &[PathBuf],
+    path: Option<&Path>,
+    index: &CoreIndex,
+) -> Result<Vec<FolderEntryDto>, FolderError> {
+    let Some(path) = path else {
+        return Ok(roots
+            .iter()
+            .map(|r| FolderEntryDto {
+                name: r
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| r.display().to_string()),
+                path: r.display().to_string(),
+                kind: FolderKind::Dir,
+                is_audio: false,
+                indexed_track_id: None,
+            })
+            .collect());
+    };
+
+    // Safety gate: the resolved (symlink- and `..`-collapsed) target must sit
+    // inside a managed root. Canonicalize both sides; a path that cannot be
+    // canonicalized (missing, unreadable) is treated as outside.
+    let canon_target = path.canonicalize().map_err(|_| FolderError::Outside)?;
+    let inside = roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|cr| canon_target.starts_with(cr))
+            .unwrap_or(false)
+    });
+    if !inside {
+        return Err(FolderError::Outside);
+    }
+
+    // Reverse map (scanner's track path -> id) for the file cross-link. Keyed by
+    // the stored path and matched against the ORIGINAL (root-derived) listing
+    // path, so the frontend's root-rooted navigation lines up without a
+    // per-file canonicalize.
+    let path_ids: HashMap<PathBuf, u32> = index
+        .track_views()
+        .iter()
+        .filter_map(|t| index.locate(t.id).map(|p| (p, t.id)))
+        .collect();
+
+    let mut entries: Vec<FolderEntryDto> = Vec::new();
+    for entry in std::fs::read_dir(path).map_err(FolderError::Io)? {
+        let entry = entry.map_err(FolderError::Io)?;
+        let file_type = entry.file_type().map_err(FolderError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let full = path.join(&name);
+        let is_dir = file_type.is_dir();
+        let is_audio = !is_dir && crate::command::is_audio_ext(&full);
+        entries.push(FolderEntryDto {
+            name,
+            path: full.display().to_string(),
+            kind: if is_dir {
+                FolderKind::Dir
+            } else {
+                FolderKind::File
+            },
+            is_audio,
+            indexed_track_id: path_ids.get(&full).copied(),
+        });
+    }
+    // Directories first, then files, each case-insensitively alphabetical.
+    entries.sort_by(|a, b| {
+        (a.kind != FolderKind::Dir, a.name.to_lowercase())
+            .cmp(&(b.kind != FolderKind::Dir, b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +490,55 @@ mod tests {
         assert!(detail.path.is_some(), "a local track resolves to a path");
         assert!(detail.file_size.is_some(), "a resolved path has a size");
         assert!(q.track(u32::MAX).is_none(), "an unknown id has no detail");
+    }
+
+    #[test]
+    fn folders_lists_the_roots_at_the_top_level() {
+        let idx = index();
+        let roots = vec![testdata_dir()];
+        let entries = list_folder(&roots, None, &idx).expect("top level");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].kind == FolderKind::Dir);
+    }
+
+    #[test]
+    fn folders_lists_a_directory_within_a_root() {
+        let idx = index();
+        let roots = vec![testdata_dir()];
+        let entries = list_folder(&roots, Some(&testdata_dir()), &idx).expect("list root");
+        assert!(!entries.is_empty(), "testdata has children");
+    }
+
+    #[test]
+    fn folders_rejects_a_path_outside_every_root() {
+        let idx = index();
+        let roots = vec![testdata_dir()];
+        let parent = testdata_dir().parent().unwrap().to_path_buf();
+        assert!(matches!(
+            list_folder(&roots, Some(&parent), &idx),
+            Err(FolderError::Outside)
+        ));
+    }
+
+    #[test]
+    fn folders_rejects_a_dotdot_escape() {
+        let idx = index();
+        let roots = vec![testdata_dir()];
+        let escape = testdata_dir().join("..").join("..");
+        assert!(matches!(
+            list_folder(&roots, Some(&escape), &idx),
+            Err(FolderError::Outside)
+        ));
+    }
+
+    #[test]
+    fn folders_rejects_a_nonexistent_path() {
+        let idx = index();
+        let roots = vec![testdata_dir()];
+        let missing = testdata_dir().join("no-such-subdir-xyz-123");
+        assert!(matches!(
+            list_folder(&roots, Some(&missing), &idx),
+            Err(FolderError::Outside)
+        ));
     }
 }

@@ -370,6 +370,34 @@ mod tests {
         }
     }
 
+    /// A sink whose device reports a DIFFERENT channel count after a reopen (a device
+    /// swap, not just a rate change). Used to prove `DspSink::reopen` refreshes its own
+    /// channel count (the #582 fix); see `dsp_sink_reopen_refreshes_the_channel_count`.
+    struct ChannelSwitch {
+        info: StreamInfo,
+        next_channels: u16,
+        out: Vec<i32>,
+    }
+    impl Sink for ChannelSwitch {
+        fn stream_info(&self) -> StreamInfo {
+            self.info
+        }
+        fn write(&mut self, frames: &[i32]) -> Result<(), SinkError> {
+            self.out.extend_from_slice(frames);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn reopen(&mut self, rate: u32) -> Result<(), SinkError> {
+            // The reopened device has a new rate AND a new channel count.
+            self.info.sample_rate = rate;
+            self.info.channels = self.next_channels;
+            self.out.clear();
+            Ok(())
+        }
+    }
+
     fn info(rate: u32, channels: u16) -> StreamInfo {
         StreamInfo {
             sample_rate: rate,
@@ -730,6 +758,49 @@ mod tests {
         assert!(
             (gain96 / db_to_lin(6.0) - 1.0).abs() < 0.15,
             "the 1 kHz band must follow the rate change (redesigned for 96k): gain {gain96:.3}"
+        );
+    }
+
+    #[test]
+    fn dsp_sink_reopen_refreshes_the_channel_count() {
+        // A reopen can land on a device with a DIFFERENT channel count, not only a new
+        // rate (#582). DspSink deinterleaves the EQ, analyzer, and loudness meter by its
+        // OWN channel count, so a reopen must refresh it. Start stereo, reopen onto a MONO
+        // device, then feed a mono 1 kHz tone: a +6 dB bell must still boost it. If the
+        // stale stereo count survived, DspSink would split the mono buffer into two
+        // half-rate "channels" and filter the wrong frequency, so the boost would be off.
+        let n = 24_000;
+        let amp = 3_000_000.0;
+        let shared = chain_with(|c| c.bands[3] = bell(1000.0, 6.0, 1.0));
+        let mut sink = DspSink::new(
+            ChannelSwitch {
+                info: info(48_000, 2),
+                next_channels: 1,
+                out: Vec::new(),
+            },
+            shared,
+            Arc::new(Mutex::new(SpectrumFrame::default())),
+            Arc::new(Mutex::new(LiveLoudnessFrame::default())),
+        );
+
+        // Reopen onto the mono device at 96k.
+        sink.reopen(96_000).unwrap();
+        assert_eq!(
+            sink.stream_info().channels,
+            1,
+            "reopen forwards the device's new channel count"
+        );
+
+        // A mono 1 kHz tone at the new rate must be boosted ~+6 dB: proof the EQ
+        // deinterleaves by the refreshed mono count (and was redesigned for 96k).
+        let input = sine(1000.0, 96_000.0, n, amp);
+        let in_peak = tail_peak(&input);
+        sink.write(&input).unwrap();
+        let gain = tail_peak(&sink.inner.out) / in_peak;
+        assert!(
+            (gain / db_to_lin(6.0) - 1.0).abs() < 0.15,
+            "after a reopen to mono the 1 kHz band must still boost the mono tone \
+             (channels refreshed): gain {gain:.3}"
         );
     }
 

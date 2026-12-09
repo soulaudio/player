@@ -144,6 +144,11 @@ pub fn router(state: AppState) -> Router {
                 crate::command::MAX_UPLOAD_BYTES.saturating_add(1 << 20) as usize,
             )),
         )
+        .route("/admin/api/library/search", get(library_search))
+        .route("/admin/api/library/albums", get(library_albums))
+        .route("/admin/api/library/albums/:id", get(library_album))
+        .route("/admin/api/library/tracks/:id", get(library_track))
+        .route("/admin/api/library/folders", get(library_folders))
         .fallback(crate::admin_ui::fallback)
         .with_state(state)
 }
@@ -1681,6 +1686,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
 
     // Find the file field and an optional `root` text field.
     let mut root: Option<std::path::PathBuf> = None;
+    let mut subpath: Option<std::path::PathBuf> = None;
     let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
     loop {
         let mut field = match multipart.next_field().await {
@@ -1700,6 +1706,15 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
                 };
                 if !text.is_empty() {
                     root = Some(std::path::PathBuf::from(text));
+                }
+            }
+            Some("subpath") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                if !text.is_empty() {
+                    subpath = Some(std::path::PathBuf::from(text));
                 }
             }
             Some("file") => {
@@ -1766,7 +1781,11 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
     let services = state.services.clone();
     let roots = state.roots.clone();
     let metrics = state.metrics.clone();
-    let cmd = AdminCommand::Upload { source, root };
+    let cmd = AdminCommand::Upload {
+        source,
+        root,
+        subpath,
+    };
     let actor = Actor::User {
         id: auth.user,
         caps: auth.caps,
@@ -1872,6 +1891,163 @@ async fn read_bounded_root_field(
         }
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// GET /admin/api/library/*: read-only catalog browser, gated on library:manage
+// ---------------------------------------------------------------------------
+
+/// Reject a caller lacking `library:manage` with a `403`, mirroring the upload
+/// handler's gate. Returns the rejection to short-circuit with, or `None` when
+/// the caller is permitted.
+fn require_library_manage(auth: &Authed) -> Option<Response> {
+    if Capability::grants(&auth.caps, Capability::LibraryManage) {
+        None
+    } else {
+        Some(command_error_response(&CommandError::Forbidden(format!(
+            "requires capability {}",
+            Capability::LibraryManage.scope()
+        ))))
+    }
+}
+
+#[derive(Deserialize)]
+struct LibrarySearchParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /admin/api/library/search?q=&limit=`: grouped track/album/artist search.
+/// The catalog read runs on the blocking pool (it materializes track views).
+async fn library_search(
+    State(state): State<AppState>,
+    auth: Authed,
+    Query(params): Query<LibrarySearchParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let query = params.q.unwrap_or_default();
+    let limit = crate::query::clamp_limit(params.limit);
+    match tokio::task::spawn_blocking(move || {
+        crate::query::LibraryQuery::new(&snapshot).search(&query, limit)
+    })
+    .await
+    {
+        Ok(results) => Json(results).into_response(),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("search task failed")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LibraryPageParams {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// `GET /admin/api/library/albums?limit=&offset=`: paged album summaries.
+async fn library_albums(
+    State(state): State<AppState>,
+    auth: Authed,
+    Query(params): Query<LibraryPageParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let limit = crate::query::clamp_limit(params.limit);
+    let offset = params.offset.unwrap_or(0);
+    match tokio::task::spawn_blocking(move || {
+        crate::query::LibraryQuery::new(&snapshot).albums(limit, offset)
+    })
+    .await
+    {
+        Ok(albums) => Json(albums).into_response(),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("albums task failed")))
+        }
+    }
+}
+
+/// `GET /admin/api/library/albums/:id`: one album's detail + tracks, or `404`.
+async fn library_album(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<u32>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    match tokio::task::spawn_blocking(move || crate::query::LibraryQuery::new(&snapshot).album(id))
+        .await
+    {
+        Ok(Some(album)) => Json(album).into_response(),
+        Ok(None) => command_error_response(&CommandError::NotFound),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("album task failed")))
+        }
+    }
+}
+
+/// `GET /admin/api/library/tracks/:id`: one track's full detail, or `404`.
+async fn library_track(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<u32>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    match tokio::task::spawn_blocking(move || crate::query::LibraryQuery::new(&snapshot).track(id))
+        .await
+    {
+        Ok(Some(track)) => Json(track).into_response(),
+        Ok(None) => command_error_response(&CommandError::NotFound),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("track task failed")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LibraryFoldersParams {
+    path: Option<String>,
+}
+
+/// `GET /admin/api/library/folders?path=`: one directory level inside a managed
+/// root (the roots themselves when `path` is absent). `400` when `path` escapes.
+async fn library_folders(
+    State(state): State<AppState>,
+    auth: Authed,
+    Query(params): Query<LibraryFoldersParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let roots = crate::roots::RootsPort::list(state.roots.as_ref());
+    let path = params.path.map(std::path::PathBuf::from);
+    match tokio::task::spawn_blocking(move || {
+        crate::query::list_folder(&roots, path.as_deref(), &snapshot)
+    })
+    .await
+    {
+        Ok(Ok(entries)) => Json(entries).into_response(),
+        Ok(Err(crate::query::FolderError::Outside)) => command_error_response(
+            &CommandError::BadRequest("path is not within a managed root".into()),
+        ),
+        Ok(Err(crate::query::FolderError::Io(_))) => command_error_response(&CommandError::Other(
+            anyhow::anyhow!("could not read folder"),
+        )),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("folders task failed")))
+        }
+    }
 }
 
 #[cfg(test)]

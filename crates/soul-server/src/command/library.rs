@@ -126,6 +126,7 @@ pub(super) fn upload(
     ctx: &Ctx,
     source: &Path,
     root: Option<&Path>,
+    subpath: Option<&Path>,
 ) -> Result<CommandOutput, CommandError> {
     let Some(roots) = ctx.roots else {
         return Err(CommandError::BadRequest("roots store unavailable".into()));
@@ -192,7 +193,17 @@ pub(super) fn upload(
     if has_unsafe_filename_chars(&name) {
         return Err(CommandError::BadRequest("invalid file name".into()));
     }
-    let dest = target.join(&name);
+    // Resolve the optional subfolder under the target root and ensure it
+    // exists. `resolve_subdir` rejects any path that is not a plain relative
+    // descent (no `..`, no absolute/prefix), so the destination can never
+    // escape the managed root.
+    let dest_dir = match subpath {
+        None => target,
+        Some(sub) => resolve_subdir(&target, sub)?,
+    };
+    std::fs::create_dir_all(&dest_dir).map_err(|e| CommandError::Other(e.into()))?;
+
+    let dest = dest_dir.join(&name);
     // A fast, clear Conflict for the common case; `place_file`'s
     // `create_new` below is the real race-safe guarantee (this check alone
     // is a TOCTOU under concurrent uploads of the same name).
@@ -224,6 +235,43 @@ pub(super) fn upload(
         path: dest,
         index_version,
     })
+}
+
+/// Resolve `sub` as a subfolder under `root` for an upload: it must be a plain
+/// relative descent (each component a safe filename, no `..`, no absolute or
+/// prefix component), and the joined directory must stay inside `root`. An
+/// empty `sub` resolves to `root` itself. This is the write-side guard that
+/// lets a drop onto a folder node land there without any path escaping the
+/// managed root.
+fn resolve_subdir(root: &Path, sub: &Path) -> Result<std::path::PathBuf, CommandError> {
+    use std::path::Component;
+    if sub.as_os_str().is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    for component in sub.components() {
+        match component {
+            Component::Normal(c) => {
+                let name = c
+                    .to_str()
+                    .ok_or_else(|| CommandError::BadRequest("invalid subpath".into()))?;
+                if has_unsafe_filename_chars(name) {
+                    return Err(CommandError::BadRequest("invalid subpath".into()));
+                }
+            }
+            _ => {
+                return Err(CommandError::BadRequest(
+                    "subpath must be a plain relative path (no '..' or absolute)".into(),
+                ));
+            }
+        }
+    }
+    let joined = root.join(sub);
+    // With only `Normal` components this always holds; re-check after the join
+    // so a future change can never silently escape the root.
+    if !joined.starts_with(root) {
+        return Err(CommandError::BadRequest("subpath escapes the root".into()));
+    }
+    Ok(joined)
 }
 
 /// `status`: the server crate version, user/root counts, and (when `ctx`
@@ -642,7 +690,7 @@ mod tests {
             roots: None,
             metrics: None,
         };
-        let err = upload(&ctx, &source, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -663,7 +711,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None).unwrap();
+        let out = upload(&ctx, &source, None, None).unwrap();
         match out {
             CommandOutput::Uploaded {
                 path,
@@ -693,7 +741,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -715,7 +763,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, Some(other.as_path())).unwrap_err();
+        let err = upload(&ctx, &source, Some(other.as_path()), None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -736,7 +784,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None).unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
     }
 
@@ -755,7 +803,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -775,7 +823,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None).unwrap();
+        let out = upload(&ctx, &source, None, None).unwrap();
         match out {
             CommandOutput::Uploaded {
                 path,
@@ -909,5 +957,41 @@ mod tests {
             }
             other => panic!("expected Status, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_subdir_accepts_a_plain_relative_descent() {
+        let root = PathBuf::from("/music");
+        let got = resolve_subdir(&root, Path::new("Artist/Album")).unwrap();
+        assert!(got.starts_with(&root));
+        assert!(got.ends_with("Album"));
+    }
+
+    #[test]
+    fn resolve_subdir_empty_is_the_root() {
+        let root = PathBuf::from("/music");
+        assert_eq!(resolve_subdir(&root, Path::new("")).unwrap(), root);
+    }
+
+    #[test]
+    fn resolve_subdir_rejects_dotdot() {
+        let root = PathBuf::from("/music");
+        assert!(matches!(
+            resolve_subdir(&root, Path::new("../etc")),
+            Err(CommandError::BadRequest(_))
+        ));
+        assert!(matches!(
+            resolve_subdir(&root, Path::new("a/../../b")),
+            Err(CommandError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_subdir_rejects_absolute_and_prefix_components() {
+        let root = PathBuf::from("/music");
+        assert!(matches!(
+            resolve_subdir(&root, Path::new("/etc/passwd")),
+            Err(CommandError::BadRequest(_))
+        ));
     }
 }

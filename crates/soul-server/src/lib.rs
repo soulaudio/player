@@ -24,6 +24,8 @@ pub mod media;
 /// Lightweight in-process server metrics (uptime, `/v0` request/byte
 /// counters), read via the `status` admin command.
 pub mod metrics;
+/// Read-only JSON query layer over the catalog for the admin Library browser.
+pub mod query;
 /// The wire protocols the server speaks over HTTP.
 pub mod proto {
     /// The native `/v0` protocol the desktop player speaks.

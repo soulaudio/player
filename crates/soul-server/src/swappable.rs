@@ -86,6 +86,15 @@ impl SwappableIndex {
         self.current.load().album_refs()
     }
 
+    /// The current catalog snapshot as an owned `Arc`, for the admin library
+    /// query endpoints: they need `CoreIndex`'s richer read surface than
+    /// `IndexPort` exposes and move it into a blocking task. A concurrent rescan
+    /// swaps in a new snapshot; the one returned here stays valid until dropped.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<CoreIndex> {
+        self.current.load_full()
+    }
+
     /// Rebuild the catalog from the roots source `roots` and atomically swap
     /// it in, returning the new version. Durable when this index was created
     /// with a state dir. Readers in flight keep serving the prior snapshot

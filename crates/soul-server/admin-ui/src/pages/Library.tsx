@@ -17,6 +17,8 @@ import { useAuth } from "../auth";
 import { useT } from "../i18n";
 import type { CommandOutput } from "../types";
 import ConfirmDialog from "../components/ConfirmDialog";
+import LibraryBrowse from "../components/LibraryBrowse";
+import LibraryFolders from "../components/LibraryFolders";
 import Modal from "../components/Modal";
 import UploadDropzone from "../components/UploadDropzone";
 
@@ -306,14 +308,27 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
   );
 }
 
+type LibraryTab = "browse" | "folders" | "manage";
+
 export default function Library() {
   const { t } = useT();
   const { can } = useAuth();
+  const canManage = can("library:manage");
   // Owned here (not inside RootsSection) so UploadDropzone's target-root
   // select can see the same roots list without a second roots_list fetch.
   // Stays null when RootsSection never mounts (no library:manage), which
   // is exactly when the select should be omitted.
   const [rootsForUpload, setRootsForUpload] = useState<string[] | null>(null);
+  const [tab, setTab] = useState<LibraryTab>(canManage ? "browse" : "manage");
+
+  // Browse and Folders read the library:manage-gated query endpoints, so they
+  // are offered only to a manager; everyone who reaches this page gets Manage.
+  const tabs: { id: LibraryTab; label: string }[] = [];
+  if (canManage) {
+    tabs.push({ id: "browse", label: t("library.browseTab") });
+    tabs.push({ id: "folders", label: t("library.foldersTab") });
+  }
+  tabs.push({ id: "manage", label: t("library.manageTab") });
 
   return (
     <div className="flex flex-col gap-6">
@@ -324,9 +339,33 @@ export default function Library() {
         </p>
       </div>
 
-      {can("library:manage") && <RootsSection onRootsChange={setRootsForUpload} />}
+      {tabs.length > 1 && (
+        <div className="flex gap-1 border-b border-border">
+          {tabs.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              onClick={() => setTab(entry.id)}
+              className={`-mb-px border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
+                tab === entry.id
+                  ? "border-primary text-fg"
+                  : "border-transparent text-text-secondary hover:text-fg"
+              }`}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {can("library:upload") && <UploadDropzone roots={rootsForUpload} />}
+      {tab === "browse" && canManage && <LibraryBrowse />}
+      {tab === "folders" && canManage && <LibraryFolders />}
+      {tab === "manage" && (
+        <div className="flex flex-col gap-6">
+          {canManage && <RootsSection onRootsChange={setRootsForUpload} />}
+          {can("library:upload") && <UploadDropzone roots={rootsForUpload} />}
+        </div>
+      )}
     </div>
   );
 }

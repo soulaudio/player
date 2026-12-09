@@ -180,6 +180,38 @@ const de: Catalog = {
   "caps.all": "Administrator (alle Berechtigungen)",
   "caps.allSupersedes":
     "Administrator ersetzt alle anderen Berechtigungen oben.",
+  "library.browseTab": "Durchsuchen",
+  "library.foldersTab": "Ordner",
+  "library.manageTab": "Verwalten",
+  "library.searchPlaceholder": "Titel, Alben, Interpreten suchen",
+  "library.browseLoading": "Bibliothek wird geladen...",
+  "library.browseError":
+    "Bibliothek konnte nicht geladen werden. Erneut versuchen.",
+  "library.noResults": "Keine Treffer.",
+  "library.sectionAlbums": "Alben",
+  "library.sectionTracks": "Titel",
+  "library.sectionArtists": "Interpreten",
+  "library.nTracks": "{count} Titel",
+  "library.unknownTitle": "Ohne Titel",
+  "library.unknownArtist": "Unbekannter Interpret",
+  "library.unknownAlbum": "Unbekanntes Album",
+  "library.detailArtist": "Interpret",
+  "library.detailAlbum": "Album",
+  "library.detailAlbumArtist": "Album-Interpret",
+  "library.detailGenre": "Genre",
+  "library.detailYear": "Jahr",
+  "library.detailTrackNo": "Titelnr.",
+  "library.detailDisc": "CD",
+  "library.detailDuration": "Dauer",
+  "library.detailFormat": "Format",
+  "library.detailPath": "Pfad",
+  "library.detailSize": "Größe",
+  "library.foldersLoading": "Wird geladen...",
+  "library.folderEmpty": "Leerer Ordner",
+  "library.uploadingN": "{count} werden hochgeladen...",
+  "library.uploadFailed": "Hochladen fehlgeschlagen. Erneut versuchen.",
+  "library.dropHint":
+    "Audiodateien auf einen Ordner ziehen, um sie dort hochzuladen.",
 };
 
 export default de;

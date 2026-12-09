@@ -60,11 +60,25 @@ beforeEach(() => {
   useAuthMock.mockReset();
 });
 
+/**
+ * Render the Library page and, when the caller can manage (whose default tab is
+ * Browse), switch to the Manage tab, where the roots / rescan / upload controls
+ * these tests exercise now live. An upload-only caller has a single tab and no
+ * tab bar, so there is nothing to click.
+ */
+function renderLibrary() {
+  render(<Library />);
+  const manageTab = screen.queryByRole("button", { name: "Manage" });
+  if (manageTab) {
+    fireEvent.click(manageTab);
+  }
+}
+
 test("renders roots from roots_list when the caller has library:manage", async () => {
   mockCaps(["library:manage"]);
   setupRootsApi(["/mnt/music", "/mnt/flac"]);
 
-  render(<Library />);
+  renderLibrary();
 
   await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
   expect(screen.getByText("/mnt/flac")).toBeInTheDocument();
@@ -75,7 +89,7 @@ test("adding a root calls roots_add with the path and updates the list from the 
   mockCaps(["library:manage"]);
   setupRootsApi(["/mnt/music"]);
 
-  render(<Library />);
+  renderLibrary();
   await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
 
   fireEvent.change(screen.getByLabelText(/add a root/i), {
@@ -104,7 +118,7 @@ test("a roots_add 4xx shows the server message inline and keeps the input filled
     throw new Error(`unexpected command: ${String(body.command)}`);
   });
 
-  render(<Library />);
+  renderLibrary();
   await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
 
   fireEvent.change(screen.getByLabelText(/add a root/i), {
@@ -124,7 +138,7 @@ test("Remove opens a confirm dialog and calls roots_remove with that path, then 
   mockCaps(["library:manage"]);
   setupRootsApi(["/mnt/music", "/mnt/flac"]);
 
-  render(<Library />);
+  renderLibrary();
   await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
 
   const musicRow = screen.getByText("/mnt/music").closest("li")!;
@@ -151,7 +165,7 @@ test("Rescan calls rescan and surfaces the new index_version", async () => {
   mockCaps(["library:manage"]);
   setupRootsApi(["/mnt/music"]);
 
-  render(<Library />);
+  renderLibrary();
   await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
 
   fireEvent.click(screen.getByRole("button", { name: /rescan library/i }));
@@ -163,7 +177,7 @@ test("Rescan calls rescan and surfaces the new index_version", async () => {
 test("with only library:upload, the roots/rescan section does not render and roots_list is not called", () => {
   mockCaps(["library:upload"]);
 
-  render(<Library />);
+  renderLibrary();
 
   expect(screen.queryByText(/^roots$/i)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /rescan library/i })).not.toBeInTheDocument();
@@ -178,7 +192,7 @@ test("with only library:manage, the upload section does not render", async () =>
   mockCaps(["library:manage"]);
   setupRootsApi(["/mnt/music"]);
 
-  render(<Library />);
+  renderLibrary();
   await waitFor(() => expect(screen.getByText("/mnt/music")).toBeInTheDocument());
 
   expect(screen.queryByText(/^upload$/i)).not.toBeInTheDocument();
@@ -189,7 +203,7 @@ test("with both library:manage and library:upload, the dropzone's target-root se
   mockCaps(["library:manage", "library:upload"]);
   setupRootsApi(["/mnt/music", "/mnt/flac"]);
 
-  render(<Library />);
+  renderLibrary();
 
   await waitFor(() => expect(screen.getByLabelText(/upload to/i)).toBeInTheDocument());
 

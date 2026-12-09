@@ -177,6 +177,38 @@ const es: Catalog = {
   "caps.all": "Administrador (todas las capacidades)",
   "caps.allSupersedes":
     "El administrador reemplaza todas las demás capacidades de arriba.",
+  "library.browseTab": "Explorar",
+  "library.foldersTab": "Carpetas",
+  "library.manageTab": "Gestionar",
+  "library.searchPlaceholder": "Buscar pistas, álbumes, artistas",
+  "library.browseLoading": "Cargando biblioteca...",
+  "library.browseError":
+    "No se pudo cargar la biblioteca. Inténtalo de nuevo.",
+  "library.noResults": "Sin resultados.",
+  "library.sectionAlbums": "Álbumes",
+  "library.sectionTracks": "Pistas",
+  "library.sectionArtists": "Artistas",
+  "library.nTracks": "{count} pistas",
+  "library.unknownTitle": "Sin título",
+  "library.unknownArtist": "Artista desconocido",
+  "library.unknownAlbum": "Álbum desconocido",
+  "library.detailArtist": "Artista",
+  "library.detailAlbum": "Álbum",
+  "library.detailAlbumArtist": "Artista del álbum",
+  "library.detailGenre": "Género",
+  "library.detailYear": "Año",
+  "library.detailTrackNo": "Pista",
+  "library.detailDisc": "Disco",
+  "library.detailDuration": "Duración",
+  "library.detailFormat": "Formato",
+  "library.detailPath": "Ruta",
+  "library.detailSize": "Tamaño",
+  "library.foldersLoading": "Cargando...",
+  "library.folderEmpty": "Carpeta vacía",
+  "library.uploadingN": "Subiendo {count}...",
+  "library.uploadFailed": "Error al subir. Inténtalo de nuevo.",
+  "library.dropHint":
+    "Arrastra archivos de audio a una carpeta para subirlos allí.",
 };
 
 export default es;

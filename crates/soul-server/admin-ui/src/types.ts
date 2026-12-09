@@ -41,3 +41,70 @@ export type CommandOutput =
   | { output: "user_created"; id: number; name: string; caps: Capability[] }
   | { output: "uploaded"; path: string; index_version: number | null }
   | { output: "done" };
+
+// --- Library browser (GET /admin/api/library/*) ----------------------------
+// Mirror the DTOs in crates/soul-server/src/query.rs.
+
+export interface TrackSummary {
+  id: number;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  album_artist: string | null;
+  track_no: number;
+  disc_no: number;
+  duration_secs: number;
+  format: string | null;
+}
+
+export interface TrackDetail {
+  id: number;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  album_artist: string | null;
+  genre: string | null;
+  year: number | null;
+  track_no: number;
+  disc_no: number;
+  disc_count: number;
+  duration_secs: number;
+  format: string | null;
+  path: string | null;
+  file_size: number | null;
+}
+
+export interface AlbumSummary {
+  album_key: number;
+  title: string | null;
+  album_artist: string | null;
+  year: number | null;
+  track_count: number;
+  has_art: boolean;
+}
+
+export interface AlbumDetail extends AlbumSummary {
+  tracks: TrackSummary[];
+}
+
+export interface ArtistSummary {
+  name: string;
+  track_count: number;
+}
+
+export interface SearchResults {
+  query: string;
+  tracks: TrackSummary[];
+  albums: AlbumSummary[];
+  artists: ArtistSummary[];
+}
+
+export type FolderKind = "dir" | "file";
+
+export interface FolderEntry {
+  name: string;
+  path: string;
+  kind: FolderKind;
+  is_audio: boolean;
+  indexed_track_id: number | null;
+}

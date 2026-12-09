@@ -15,3 +15,16 @@ export function formatBytes(bytes: number): string {
   } while (value >= 1024 && unitIndex < units.length - 1);
   return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
 }
+
+// A track length in `m:ss` (or `h:mm:ss` past an hour), from a seconds value.
+export function formatDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const secs = seconds % 60;
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  if (hours > 0) {
+    return `${hours}:${pad(minutes)}:${pad(secs)}`;
+  }
+  return `${minutes}:${pad(secs)}`;
+}

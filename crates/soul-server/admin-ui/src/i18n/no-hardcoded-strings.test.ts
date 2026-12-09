@@ -50,7 +50,13 @@ function literalChildText(expr: ts.Expression): string | null {
     return expr.text;
   }
   if (ts.isTemplateExpression(expr)) {
-    return expr.getText();
+    // Only the STATIC text parts are user-facing copy; the `${...}`
+    // interpolations are values (variable refs, t() calls, numbers). Check the
+    // literal spans alone, so a separator template like `` ` · ${year}` `` is
+    // allowed while `` `index v${n}` `` (real copy) is still flagged.
+    return (
+      expr.head.text + expr.templateSpans.map((span) => span.literal.text).join("")
+    );
   }
   if (ts.isConditionalExpression(expr)) {
     return literalChildText(expr.whenTrue) ?? literalChildText(expr.whenFalse);

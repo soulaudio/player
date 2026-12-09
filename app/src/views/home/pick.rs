@@ -56,7 +56,10 @@ pub(crate) fn rediscover(seed: u64, len: usize, recent: &HashSet<usize>, k: usiz
 /// Up to `k` distinct indices in `0..len`, deterministic for `seed`, NEVER
 /// including an index in `excluded`. Samples positions within the non-excluded pool
 /// via [`sample_indices`], then maps back to real indices. Pure.
-#[allow(dead_code)] // the featured band (its only caller) was removed; kept for its tests + future use
+// Called by `radio::rank_and_sample` (Task 2), which Task 3 wires into `State`
+// as the radio-autoplay batch picker; until then it is only reachable from
+// `#[test]`, so it reads as dead code to a non-test build.
+#[allow(dead_code)]
 pub(crate) fn sample_excluding(
     seed: u64,
     len: usize,

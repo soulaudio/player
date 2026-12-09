@@ -66,6 +66,7 @@ mod open_files;
 mod organize_job;
 mod playlists;
 mod plural;
+mod radio;
 mod report;
 mod scans;
 mod shortcuts;

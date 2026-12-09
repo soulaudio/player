@@ -1520,6 +1520,20 @@ struct State {
     /// home_genre_seed)`, mirroring [`home_picks_cache`](Self::home_picks_cache). See
     /// [`State::home_genre_pick`] / [`GenreDiscovery`].
     home_genre_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<GenreDiscovery>)>>,
+    /// The radio-continuation re-roll seed (ADR 0001): the splitmix seed
+    /// [`radio_batch`](Self::radio_batch) samples a batch with. Advanced each time a
+    /// batch starts so the next reseed differs. Seeded per launch from boot entropy
+    /// like [`home_seed`](Self::home_seed); the fixed `State::new` default keeps
+    /// tests deterministic.
+    radio_seed: u64,
+    /// The track ids of the radio batch we most recently generated, so the
+    /// [`Event::Queue`] echo that follows a `PlayContext` can recognise the live
+    /// context as our radio. `None` until a radio starts.
+    radio_context: Option<std::rc::Rc<[u32]>>,
+    /// Whether the live playing context IS the radio batch we generated, kept in
+    /// sync in the `Event::Queue` arm: playing anything else (an album, a playlist)
+    /// clears it automatically.
+    radio_active: bool,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1816,6 +1830,9 @@ impl State {
             home_genre_seed: crate::views::home::HOME_SEED_STEP,
             home_genre_last_refresh: None,
             home_genre_cache: std::cell::RefCell::new(None),
+            radio_seed: crate::views::home::HOME_SEED_STEP,
+            radio_context: None,
+            radio_active: false,
         }
     }
 
@@ -3007,6 +3024,13 @@ impl State {
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
+                // The live context is "radio" only while it matches the batch we
+                // generated; playing anything else (an album, a playlist) clears
+                // the flag automatically.
+                self.radio_active = self
+                    .radio_context
+                    .as_deref()
+                    .is_some_and(|b| b == q.context_ids.as_slice());
             }
             Event::SignalPath(sp) => {
                 self.signal_path = *sp;
@@ -3071,6 +3095,104 @@ impl State {
                 self.identity_reset_pending = true;
             }
         }
+    }
+}
+
+/// How many tracks a radio batch targets.
+const RADIO_BATCH: usize = 30;
+/// How many recent tracks seed the similarity.
+const RADIO_SEED_WINDOW: usize = 8;
+
+impl State {
+    /// Build a radio batch (track ids) similar to what was just played, or empty
+    /// when there is no usable seed / library. Pure-ranked via `radio::rank_and_sample`.
+    pub(crate) fn radio_batch(&self) -> Vec<u32> {
+        let seed_tracks = self.recently_played(RADIO_SEED_WINDOW);
+        if seed_tracks.is_empty() {
+            return Vec::new();
+        }
+        let hash = |s: &str| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let mut seed_artists = std::collections::HashSet::new();
+        let mut seed_genres = std::collections::HashSet::new();
+        let mut seed_decades = std::collections::HashSet::new();
+        let mut seed_ids = std::collections::HashSet::new();
+        for t in &seed_tracks {
+            seed_ids.insert(t.id);
+            if let Some(a) = t.artist_entity_key.as_deref().or(t.artist.as_deref()) {
+                seed_artists.insert(hash(a));
+            }
+            if let Some(g) = t.genre.as_deref() {
+                seed_genres.insert(hash(g));
+            }
+            seed_decades.insert(((t.original_date >> 9) / 10) as u16);
+        }
+        let recent_ids: std::collections::HashSet<u32> =
+            self.recently_played(40).iter().map(|t| t.id).collect();
+        let candidates: Vec<radio::RadioCandidate> = self
+            .library
+            .iter()
+            .map(|t| {
+                let stat = t.uid.as_ref().and_then(|r| self.history.history().stat(r));
+                radio::RadioCandidate {
+                    artist_key: t
+                        .artist_entity_key
+                        .as_deref()
+                        .or(t.artist.as_deref())
+                        .map(hash),
+                    genre_key: t.genre.as_deref().map(hash),
+                    decade: Some(((t.original_date >> 9) / 10) as u16),
+                    play_count: stat.map_or(0, |s| s.play_count),
+                    skip_count: stat.map_or(0, |s| s.skip_count),
+                    is_seed: seed_ids.contains(&t.id),
+                    recently_played: recent_ids.contains(&t.id),
+                }
+            })
+            .collect();
+        let picks = radio::rank_and_sample(
+            &seed_artists,
+            &seed_genres,
+            &seed_decades,
+            &candidates,
+            self.radio_seed,
+            RADIO_BATCH,
+        );
+        picks.into_iter().map(|i| self.library[i].id).collect()
+    }
+
+    /// After a `Playing -> Stopped` transition, start a radio if the queue ended
+    /// naturally (exhausted, not a user stop, not repeat-all) and the toggle is on.
+    /// This is a UI-level heuristic: the backend collapses Stopped and Ended, so
+    /// the queue-position math is what distinguishes a natural end from a stop.
+    fn maybe_start_radio(&mut self, prev_playing: bool) {
+        // Must be a genuine Playing -> Stopped transition. `self.playing` is false
+        // for both Paused and Stopped, so checking `!self.playing` would spuriously
+        // fire on a pause of the context's last track. This heuristic relies on the
+        // last Queue snapshot (context_len/context_pos/up_next) still being valid by
+        // the time the Stopped Tick lands; a backend `Ended` event would be the
+        // clean long-term fix.
+        let just_stopped = prev_playing && self.play_state == PlayState::Stopped;
+        let queue_ended = self.up_next.is_empty()
+            && self.context_len > 0
+            && self.context_pos + 1 >= self.context_len
+            && self.repeat != RepeatMode::All;
+        if !(self.radio_autoplay && just_stopped && queue_ended) {
+            return;
+        }
+        let ids = self.radio_batch();
+        if ids.is_empty() {
+            return;
+        }
+        self.radio_context = Some(ids.clone().into());
+        self.host.send(Command::PlayContext { ids, start: 0 });
+        // Advance the seed so the next batch (reseed) differs.
+        self.radio_seed = self
+            .radio_seed
+            .wrapping_add(crate::views::home::HOME_SEED_STEP);
     }
 }
 
@@ -6448,6 +6570,9 @@ fn main() -> anyhow::Result<()> {
                 .map_or(0u64, |d| d.as_nanos() as u64);
             s.home_seed = boot | 1;
             s.home_genre_seed = boot.rotate_left(32) | 1;
+            // The radio batch sampler gets its own per-launch seed too, so a
+            // queue-end radio differs run-to-run (reseed advances it from here).
+            s.radio_seed = boot.rotate_left(16) | 1;
             apply_locale(&s.locale_pref);
             s.crashed_last_session = crashed_last_session;
             s.move_offer = move_offer.clone();
@@ -6725,7 +6850,12 @@ fn main() -> anyhow::Result<()> {
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
             let prev_track = s.now_playing_id;
+            // Capture BEFORE `apply` overwrites it: the queue-end radio trigger
+            // keys on the Playing -> Stopped transition (the backend has no
+            // distinct queue-ended event), so it needs the outgoing state.
+            let prev_playing = s.playing;
             s.apply(&ev);
+            s.maybe_start_radio(prev_playing);
             feed_media_session(s); // publish now-playing changes to the OS session
             // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
             // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing

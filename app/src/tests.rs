@@ -19703,6 +19703,190 @@ fn time_capsule_matches_the_date_window_and_totals_aggregate_raw_events() {
     assert_eq!(totals.distinct_tracks, 3);
 }
 
+// --- Radio continuation: the context-end trigger (Task 3) ----------------
+
+/// A headless `Stopped` tick (nothing playing), the shape the backend sends on
+/// both a user Stop and a natural queue-end (it collapses the two).
+fn stopped_tick() -> soul_player_host::Tick {
+    soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }
+}
+
+/// A `Runtime` mid-playback of a two-track context, built from a real scan so
+/// `recently_played` resolves. Four same-artist library tracks are scanned; the
+/// first two are recorded as recent plays (the radio SEED, and so excluded from
+/// the batch), leaving the other two as eligible radio candidates. Returns the
+/// runtime and the two played context ids. Mirrors `history_query_state`'s
+/// real-fixture setup. The caller already holds `use_test_config_dir`.
+fn runtime_playing_a_two_track_context() -> (Runtime<State>, Vec<u32>) {
+    crate::config::save_history_enabled(true);
+    let dir = e2e_lib_dir("radio");
+    for (i, title) in ["T1", "T2", "T3", "T4"].iter().enumerate() {
+        test_fixtures::put(
+            &dir,
+            &format!("{title}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ARTIST=Radiohead",
+                "ALBUM=OK Computer",
+                "GENRE=Alt Rock",
+                &format!("TITLE={title}"),
+                &format!("TRACKNUMBER={}", i + 1),
+            ]),
+        );
+    }
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir])
+        .expect("scan the temp radio library");
+    let mut s = State::new(host);
+    assert_eq!(s.library.len(), 4, "all four fixtures must scan");
+    // The first two tracks are the just-played context (the radio seed): record
+    // them as qualified recent plays so `recently_played` resolves them.
+    let ids = vec![s.library[0].id, s.library[1].id];
+    let a = s.library[0].uid.expect("a scanned track has a stable ref");
+    let b = s.library[1].uid.expect("a scanned track has a stable ref");
+    s.history.record(qualified_play(a, 1_000, 200_000));
+    s.history.record(qualified_play(b, 2_000, 200_000));
+    // Playback is live on that context, so a later Stopped tick is the
+    // Playing -> Stopped transition the trigger keys on.
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    (rt, ids)
+}
+
+/// Drive the context to its natural end: the last Queue snapshot shows the
+/// final track with nothing queued after it, then playback stops. Mirrors the
+/// host-event closure (capture `prev_playing` BEFORE `apply`, then run the
+/// trigger), and finally replays the backend's Queue echo of the started radio
+/// context so `radio_active` reflects the now-live batch.
+fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
+    let len = ids.len() as u32;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: ids.to_vec(),
+        context_pos: len - 1,
+        context_len: len,
+        history: Vec::new(),
+    }));
+    let prev_playing = rt.state.playing;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing);
+    // The backend answers a started context with its Queue snapshot; replay that
+    // so the `Event::Queue` arm can recognise the live context as our radio.
+    if let Some(Command::PlayContext { ids: batch, .. }) =
+        rt.state.host.recorded_commands().last().cloned()
+    {
+        let blen = batch.len() as u32;
+        rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+            up_next_ids: Vec::new(),
+            context_ids: batch,
+            context_pos: 0,
+            context_len: blen,
+            history: Vec::new(),
+        }));
+    }
+}
+
+/// A user Stop MID-context: the last Queue snapshot shows an early position
+/// (the context is NOT exhausted), then a Stopped tick. The trigger must not
+/// fire.
+fn stop_on_first_track(rt: &mut Runtime<State>, ids: &[u32]) {
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: ids.to_vec(),
+        context_pos: 0,
+        context_len: ids.len() as u32,
+        history: Vec::new(),
+    }));
+    let prev_playing = rt.state.playing;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing);
+}
+
+#[test]
+fn a_context_ending_naturally_starts_a_radio_when_enabled() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Advance to the last track, then let playback stop with the queue exhausted.
+    drive_to_context_end(&mut rt, &ids);
+    let cmds = rt.state.host.recorded_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PlayContext { .. })),
+        "a radio context is started after the queue ends"
+    );
+    assert!(
+        rt.state.radio_active,
+        "the live context is flagged as radio"
+    );
+}
+
+#[test]
+fn a_user_stop_mid_context_starts_no_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    let before = rt.state.host.recorded_commands().len();
+    stop_on_first_track(&mut rt, &ids); // queue NOT exhausted
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "stopping mid-context issues no radio"
+    );
+}
+
+#[test]
+fn no_radio_when_the_toggle_is_off() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = false;
+    let before = rt.state.host.recorded_commands().len();
+    drive_to_context_end(&mut rt, &ids);
+    assert_eq!(rt.state.host.recorded_commands().len(), before);
+}
+
+/// Once a radio is live, playing a DIFFERENT context (a foreign album, a
+/// playlist) must clear `radio_active`: the flag tracks whether the live
+/// queue still matches the generated batch, not whether a radio was ever
+/// started.
+#[test]
+fn playing_another_context_clears_radio_active() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_active,
+        "the started radio batch must be flagged active first"
+    );
+    // A foreign album's ids, disjoint from the live radio batch.
+    let foreign_ids = vec![9_001u32, 9_002u32];
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: foreign_ids,
+        context_pos: 0,
+        context_len: 2,
+        history: Vec::new(),
+    }));
+    assert!(
+        !rt.state.radio_active,
+        "playing another context clears the radio flag"
+    );
+}
+
 // --- Listening history: Settings UI handlers (Task 8) --------------------
 
 /// `set_history_enabled` flips the store's live flag and persists it, in both

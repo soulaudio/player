@@ -216,13 +216,15 @@ pub(crate) fn scene_track_menu(s: &mut State) {
     views::track_menu::open_track_menu(
         s,
         views::track_menu::TrackMenu {
-            id: t.id,
-            ids,
-            start: 0,
             anchor: views::track_menu::MenuAnchor::At(200.0, 200.0),
-            remote: t.remote_source.is_some(),
-            artist: t.artist.as_deref().map(str::to_string),
-            album,
+            target: views::track_menu::MenuTarget::Track {
+                id: t.id,
+                ids,
+                start: 0,
+                remote: t.remote_source.is_some(),
+                artist: t.artist.as_deref().map(str::to_string),
+                album,
+            },
         },
     );
 }

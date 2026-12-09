@@ -568,15 +568,17 @@ fn track_row_inner(
                     crate::views::track_menu::open_track_menu(
                         st,
                         crate::views::track_menu::TrackMenu {
-                            id: tid,
-                            ids: std::rc::Rc::clone(&more_ids),
-                            start,
                             anchor: crate::views::track_menu::MenuAnchor::Below(
                                 more_anchor.clone(),
                             ),
-                            remote: more_remote,
-                            artist: more_artist.clone(),
-                            album: more_album.clone(),
+                            target: crate::views::track_menu::MenuTarget::Track {
+                                id: tid,
+                                ids: std::rc::Rc::clone(&more_ids),
+                                start,
+                                remote: more_remote,
+                                artist: more_artist.clone(),
+                                album: more_album.clone(),
+                            },
                         },
                     );
                 }),
@@ -587,13 +589,15 @@ fn track_row_inner(
             crate::views::track_menu::open_track_menu(
                 st,
                 crate::views::track_menu::TrackMenu {
-                    id: tid,
-                    ids: std::rc::Rc::clone(&menu_ids),
-                    start,
                     anchor: crate::views::track_menu::MenuAnchor::At(press.x, press.y),
-                    remote: rc_remote,
-                    artist: artist_nav.clone(),
-                    album: album_nav.clone(),
+                    target: crate::views::track_menu::MenuTarget::Track {
+                        id: tid,
+                        ids: std::rc::Rc::clone(&menu_ids),
+                        start,
+                        remote: rc_remote,
+                        artist: artist_nav.clone(),
+                        album: album_nav.clone(),
+                    },
                 },
             );
         })

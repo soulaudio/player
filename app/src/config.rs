@@ -272,6 +272,10 @@ struct Config {
     /// (default off), so a config from before this setting keeps tracking off.
     #[serde(default)]
     history_enabled: bool,
+    /// Settings -> Music Data: after the queue ends, autoplay a radio of similar
+    /// tracks. Opt-in (default off), so an older config keeps it off.
+    #[serde(default)]
+    radio_autoplay: bool,
     /// Settings -> Music Data: also report plays of a remote source's tracks to
     /// that server (per-user history). Requires `history_enabled`. Opt-in.
     #[serde(default)]
@@ -487,6 +491,7 @@ impl Default for Config {
             minimize_to_tray: false,
             tray_hint_seen: false,
             history_enabled: false,
+            radio_autoplay: false,
             history_share_with_servers: false,
             history_retention: "off".into(),
             album_artists_only: false,
@@ -998,6 +1003,19 @@ pub fn load_history_enabled() -> bool {
 pub fn save_history_enabled(on: bool) {
     let mut c = load();
     c.history_enabled = on;
+    save(&c);
+}
+
+/// Settings -> Music Data: after the queue ends, autoplay a radio of similar
+/// tracks. Default `false`.
+pub fn load_radio_autoplay() -> bool {
+    load().radio_autoplay
+}
+
+/// Persist the radio-autoplay preference.
+pub fn save_radio_autoplay(on: bool) {
+    let mut c = load();
+    c.radio_autoplay = on;
     save(&c);
 }
 
@@ -2469,6 +2487,7 @@ mod tests {
             minimize_to_tray: true,
             tray_hint_seen: true,
             history_enabled: true,
+            radio_autoplay: true,
             history_share_with_servers: true,
             history_retention: "1y".into(),
             album_artists_only: true,
@@ -2508,6 +2527,7 @@ mod tests {
             "history prefs round-trip"
         );
         assert_eq!(back.history_retention, "1y");
+        assert!(back.radio_autoplay, "radio-autoplay round-trips");
         assert_eq!(
             back.artist_credit_view,
             Some(ArtistCreditView::Performers),
@@ -2588,6 +2608,16 @@ mod tests {
         assert!(load_history_enabled());
         assert!(load_history_share_servers());
         assert_eq!(load_history_retention(), "1y");
+    }
+
+    #[test]
+    fn radio_autoplay_defaults_off_and_round_trips() {
+        let _g = use_test_config_dir();
+        assert!(!load_radio_autoplay(), "radio autoplay is off by default");
+        save_radio_autoplay(true);
+        assert!(load_radio_autoplay(), "the saved value loads back");
+        save_radio_autoplay(false);
+        assert!(!load_radio_autoplay());
     }
 
     #[test]

@@ -1028,6 +1028,9 @@ struct State {
     /// Settings -> Behavior: when the window is closed, keep running in the system tray
     /// (still playing) instead of quitting. Persisted; drives [`close_action`] in `on_close`.
     minimize_to_tray: bool,
+    /// Settings -> Music Data: after the queue ends, autoplay a radio of similar tracks.
+    /// Persisted; opt-in (default off), see ADR 0001.
+    radio_autoplay: bool,
     /// Whether the one-time "still running in the tray" hint has been shown (persisted),
     /// so it never repeats across sessions.
     tray_hint_seen: bool,
@@ -1677,6 +1680,7 @@ impl State {
             show_loudness_columns: config::load_show_loudness_columns(),
             artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
+            radio_autoplay: config::load_radio_autoplay(),
             tray_hint_seen: config::load_tray_hint_seen(),
             tray_hint_pending: false,
             update_toast_dismissed: None,
@@ -4112,6 +4116,14 @@ pub(crate) fn set_artist_credit_view(s: &mut State, view: config::ArtistCreditVi
 pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     s.minimize_to_tray = on;
     config::save_minimize_to_tray(on);
+}
+
+/// Set + persist whether a radio autoplays when the queue ends (the Music Data
+/// settings toggle). See ADR 0001: this opt-in is the explicit action that lets
+/// playback continue past the user's queue.
+pub(crate) fn set_radio_autoplay(s: &mut State, on: bool) {
+    s.radio_autoplay = on;
+    config::save_radio_autoplay(on);
 }
 
 /// Set + persist whether listening history is recorded at all (Settings -> Music

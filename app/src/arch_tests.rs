@@ -480,17 +480,13 @@ fn architecture_decisions_are_all_recorded() {
         adr_dir.display()
     );
 
-    // The ADRs cited by an enforcing test: scan the app sources and the backend arch test
-    // (ADR 0002 lives there) for a literal `ADR NNNN` tag.
+    // The ADRs cited by an enforcing test: scan the app sources and every workspace crate
+    // (host/backend/server src + tests) for a literal `ADR NNNN` tag. The identity (0013-0015),
+    // catalog (0016), layering (0017) and AAC (0018) ADRs are enforced by tests outside
+    // app/src, so the scan spans all of crates/.
     let mut sources = Vec::new();
     rust_sources(&app.join("src"), &mut sources);
-    rust_sources(
-        &repo
-            .join("crates")
-            .join("soul-player-backend")
-            .join("tests"),
-        &mut sources,
-    );
+    rust_sources(&repo.join("crates"), &mut sources);
     let all: String = sources.into_iter().map(|(_, t)| t).collect();
     let index = std::fs::read_to_string(adr_dir.join("README.md")).expect("read the ADR index");
 
@@ -512,5 +508,37 @@ fn architecture_decisions_are_all_recorded() {
     assert!(
         unindexed.is_empty(),
         "every ADR must be listed in docs/adr/README.md; missing from the index: {unindexed:?}"
+    );
+}
+
+/// [ADR 0016] the catalog is read only through `soul-audio-library`; the raw readers are fenced
+/// off in `clippy.toml` (applied by `clippy -D warnings`). This asserts those fences stay present
+/// in both the app and the root workspace configs so they cannot be quietly deleted.
+#[test]
+fn catalog_read_path_is_fenced_in_clippy_config() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = app
+        .parent()
+        .expect("the app crate has a parent (repo root)");
+    let configs = [app.join("clippy.toml"), repo.join("clippy.toml")];
+    let required = [
+        "soul_audio_index::IndexReader",
+        "soul_audio_repository::CachedSource",
+        "soul_audio_multicatalog::MultiCatalog::new",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    for cfg in &configs {
+        let text = std::fs::read_to_string(cfg).unwrap_or_default();
+        for pat in &required {
+            if !text.contains(pat) {
+                missing.push(format!("{} lacks `{pat}`", cfg.display()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "[ADR 0016: docs/adr/0016-one-sanctioned-catalog-read-path.md] clippy.toml must fence the \
+         raw catalog readers so catalog access goes through soul-audio-library:\n  {}",
+        missing.join("\n  ")
     );
 }

@@ -5820,7 +5820,8 @@ mod tests {
         assert_eq!(
             remap.get(old_id),
             Some(new_id),
-            "the remap follows the song, not the stale id"
+            "[ADR 0013: docs/adr/0013-soulidx-durable-identity-and-remap.md] the remap follows \
+             the song, not the stale id"
         );
     }
 
@@ -6147,7 +6148,8 @@ mod tests {
         assert_eq!(
             library_track_count(&h),
             before,
-            "a bake carrying unpersisted uids is NOT published"
+            "[ADR 0014: docs/adr/0014-persist-identity-before-publishing-a-bake.md] a bake \
+             carrying unpersisted uids is NOT published"
         );
         assert!(
             events
@@ -7024,7 +7026,11 @@ mod tests {
         assert_eq!(h.ghosts().len(), 2, "both deleted tracks are ghosts");
 
         let purged = h.purge_ghosts(&root, &[g1]).expect("purge persists");
-        assert_eq!(purged, 1, "exactly the selected ghost is forgotten");
+        assert_eq!(
+            purged, 1,
+            "[ADR 0015: docs/adr/0015-ghost-lifecycle-and-content-reattach.md] exactly the \
+             selected ghost is forgotten"
+        );
         let remaining: Vec<u32> = h.ghosts().iter().map(|g| g.uid).collect();
         assert_eq!(remaining, vec![g2], "only the unselected ghost remains");
     }

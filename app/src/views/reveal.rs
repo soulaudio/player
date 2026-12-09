@@ -164,8 +164,9 @@ mod tests {
         }
         assert!(
             offenders.is_empty(),
-            "fade+collapse math must live in `views::reveal` and be reused, not \
-             re-implemented. Reuse reveal::{{tick,opacity,height_factor}} in: {offenders:?}"
+            "[ADR 0011: docs/adr/0011-fade-collapse-in-reveal.md] fade+collapse math must live in \
+             `views::reveal` and be reused, not re-implemented. Reuse \
+             reveal::{{tick,opacity,height_factor}} in: {offenders:?}"
         );
     }
 

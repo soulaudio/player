@@ -102,7 +102,8 @@ fn image_decode_is_confined_to_the_media_module() {
     }
     assert!(
         offenders.is_empty(),
-        "image decode must live in app/src/media; move these or mark `// arch-allow:`:\n{}",
+        "[ADR 0003: docs/adr/0003-one-image-decoder-in-media.md] image decode must live in \
+         app/src/media; move these or mark `// arch-allow:`:\n{}",
         offenders.join("\n")
     );
 }
@@ -269,8 +270,9 @@ fn no_blocking_media_or_file_io_on_the_ui_thread_in_views() {
     }
     assert!(
         offenders.is_empty(),
-        "no blocking media/file I/O belongs on the UI thread in a view; route these through \
-         crate::media (image/scan_image) or mark `// arch-allow:`:\n{}",
+        "[ADR 0004: docs/adr/0004-no-blocking-io-in-views.md] no blocking media/file I/O belongs \
+         on the UI thread in a view; route these through crate::media (image/scan_image) or mark \
+         `// arch-allow:`:\n{}",
         offenders.join("\n")
     );
 }
@@ -322,9 +324,10 @@ fn all_cover_rendering_goes_through_the_shared_media_component() {
     }
     assert!(
         offenders.is_empty(),
-        "cover/artwork must render through the shared `views::player::image_el` component (one \
-         progressive-load + caching path for the whole app), not a direct `pixels_fit`; route it \
-         through `image_el` or add an audited `// arch-allow:`:\n{}",
+        "[ADR 0005: docs/adr/0005-covers-render-through-image-el.md] cover/artwork must render \
+         through the shared `views::player::image_el` component (one progressive-load + caching \
+         path for the whole app), not a direct `pixels_fit`; route it through `image_el` or add an \
+         audited `// arch-allow:`:\n{}",
         offenders.join("\n")
     );
 }
@@ -425,9 +428,10 @@ fn keyboard_actions_route_through_the_shortcut_table() {
     }
     assert!(
         offenders.is_empty(),
-        "keyboard ACTIONS must go through the rebindable shortcut table (register a \
-         ShortcutAction in shortcuts.rs), not ad-hoc Key:: handling in handle_key; a genuine \
-         non-action exception carries `// arch-allow: <reason>`:\n{}",
+        "[ADR 0006: docs/adr/0006-keyboard-through-shortcut-table.md] keyboard ACTIONS must go \
+         through the rebindable shortcut table (register a ShortcutAction in shortcuts.rs), not \
+         ad-hoc Key:: handling in handle_key; a genuine non-action exception carries \
+         `// arch-allow: <reason>`:\n{}",
         offenders.join("\n")
     );
 }
@@ -443,4 +447,70 @@ fn fn_body_extracts_a_brace_balanced_block() {
     );
     assert!(body.contains("nest()"), "includes the inner block");
     assert!(!body.contains("trailing"), "stops at the matching brace");
+}
+
+/// Every architecture decision is both RECORDED (a `docs/adr/NNNN-*.md` document, listed in
+/// the ADR index) and ENFORCED (cited as `ADR NNNN` by a test's failure message somewhere in
+/// the source). This meta-test fails if the two drift apart: a new ADR document with no
+/// enforcing test, an ADR cited by a test but never written down, or one missing from the
+/// index. It is the guard the ADR README promises, so "each ADR is properly tested" cannot rot.
+#[test]
+fn architecture_decisions_are_all_recorded() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = app
+        .parent()
+        .expect("the app crate has a parent (repo root)");
+    let adr_dir = repo.join("docs").join("adr");
+
+    // The ADRs that exist as documents: the `NNNN` prefix of each `NNNN-*.md` (not README).
+    let mut documented = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&adr_dir)
+        .expect("read docs/adr")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let prefix = name.split('-').next().unwrap_or("");
+        if prefix.len() == 4 && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            documented.insert(prefix.to_string());
+        }
+    }
+    assert!(
+        !documented.is_empty(),
+        "no ADR documents found in {}",
+        adr_dir.display()
+    );
+
+    // The ADRs cited by an enforcing test: scan the app sources and the backend arch test
+    // (ADR 0002 lives there) for a literal `ADR NNNN` tag.
+    let mut sources = Vec::new();
+    rust_sources(&app.join("src"), &mut sources);
+    rust_sources(
+        &repo
+            .join("crates")
+            .join("soul-player-backend")
+            .join("tests"),
+        &mut sources,
+    );
+    let all: String = sources.into_iter().map(|(_, t)| t).collect();
+    let index = std::fs::read_to_string(adr_dir.join("README.md")).expect("read the ADR index");
+
+    let mut unenforced = Vec::new();
+    let mut unindexed = Vec::new();
+    for num in &documented {
+        if !all.contains(&format!("ADR {num}")) {
+            unenforced.push(num.clone());
+        }
+        if !index.contains(&format!("{num}-")) {
+            unindexed.push(num.clone());
+        }
+    }
+    assert!(
+        unenforced.is_empty(),
+        "every ADR needs an enforcing test that cites it (`ADR NNNN` in a failure message); \
+         documented but not enforced anywhere: {unenforced:?}"
+    );
+    assert!(
+        unindexed.is_empty(),
+        "every ADR must be listed in docs/adr/README.md; missing from the index: {unindexed:?}"
+    );
 }

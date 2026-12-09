@@ -2529,3 +2529,99 @@ async fn admin_root_serves_placeholder_when_unbuilt() {
         resp.status()
     );
 }
+
+// --- Admin library browser (GET /admin/api/library/*) ----------------------
+
+/// A `Bearer` header for `user` carrying `scope`, minted directly with the test
+/// signer (skips the full OAuth dance; the handlers only read the token).
+fn bearer(signer: &Signer, user: i64, scope: &str) -> String {
+    format!(
+        "Bearer {}",
+        signer.mint(user, scope, 3600, now_unix()).expect("mint token")
+    )
+}
+
+fn get_with(uri: &str, auth: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().uri(uri);
+    if let Some(value) = auth {
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn library_search_requires_auth() {
+    let (router, _dir, _s, _signer) = test_router();
+    let resp = router
+        .oneshot(get_with("/admin/api/library/search?q=a", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn library_search_requires_library_manage() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "stream");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/search?q=a", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn library_search_returns_grouped_results() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/search?q=a", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(body["tracks"].is_array());
+    assert!(body["albums"].is_array());
+    assert!(body["artists"].is_array());
+}
+
+#[tokio::test]
+async fn library_albums_returns_an_array() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/albums", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(body.is_array());
+}
+
+#[tokio::test]
+async fn library_track_unknown_id_is_404() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/tracks/4294967295", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn library_folders_lists_the_roots_at_the_top_level() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/folders", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(
+        body.as_array().expect("folders returns an array").len(),
+        1,
+        "one managed root at the top level"
+    );
+}

@@ -263,9 +263,11 @@ export async function fetchCover(
   sourceUid: string,
   albumUid: number,
   size = 256,
+  signal?: AbortSignal,
 ): Promise<Blob | null> {
   const res = await authedFetch(
     `/admin/api/library/cover/${sourceUid}/${albumUid}?size=${size}`,
+    { signal },
   );
   if (!res.ok) {
     return null;

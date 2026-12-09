@@ -2,6 +2,12 @@
 // cannot carry the token; this fetches the JPEG blob, turns it into an object
 // URL, and revokes it on unmount. Falls back to a themed placeholder when the
 // album has no art or sits on an ephemeral source.
+//
+// Mounted inside a virtualized grid, a tile unmounts the moment it scrolls out
+// of view, so the fetch is aborted on cleanup: a fast scroll through a large
+// library then cancels the covers it flew past instead of leaving them queued
+// ahead of the ones the user actually landed on (and it frees the server's
+// bounded decode permit for those visible covers).
 import { useEffect, useState } from "react";
 import { fetchCover } from "../api";
 
@@ -45,7 +51,8 @@ export default function AlbumCover({
     }
     let live = true;
     let objectUrl: string | null = null;
-    fetchCover(sourceUid, albumUid, size)
+    const controller = new AbortController();
+    fetchCover(sourceUid, albumUid, size, controller.signal)
       .then((blob) => {
         if (!live || !blob) {
           return;
@@ -54,10 +61,12 @@ export default function AlbumCover({
         setUrl(objectUrl);
       })
       .catch(() => {
-        // A network/auth failure just leaves the placeholder.
+        // A network/auth failure (or this tile scrolling out mid-fetch, which
+        // aborts the request) just leaves the placeholder.
       });
     return () => {
       live = false;
+      controller.abort();
       if (objectUrl) {
         URL.revokeObjectURL(objectUrl);
       }

@@ -1,8 +1,11 @@
 // A windowed album cover grid. Only the rows currently in its scroll viewport
-// (plus a small overscan) are mounted, so a library with thousands of albums
-// renders a constant handful of cards, and since AlbumCover fetches one cover
-// per mounted card, the cover-fetch load is bounded to what is on screen. The
-// column count tracks the container width. Cards link to the album detail page.
+// (plus an overscan) are mounted, so a library with thousands of albums renders
+// a constant handful of cards, and since AlbumCover fetches one cover per
+// mounted card, the cover-fetch load is bounded to what is on (or near) screen.
+// The column count tracks the container width. Cards link to the album detail
+// page. Each tile requests the cover at the size it actually paints (snapped to
+// the server's ladder, scaled for the display) rather than a fixed 256, so a
+// 1x grid fetches lighter covers and a HiDPI grid stays crisp.
 import {
   type ReactNode,
   useLayoutEffect,
@@ -11,13 +14,18 @@ import {
 } from "react";
 import { Link } from "react-router-dom";
 import { useT } from "../i18n";
+import { snapThumbSize } from "../thumbs";
 import type { AlbumSummary } from "../types";
 import AlbumCover from "./AlbumCover";
 
 const MIN_COL = 150; // smallest cover width before another column is added, px
 const GAP = 16; // grid gap, px
 const LABEL_H = 46; // the title + artist block under each cover, px
-const OVERSCAN = 2; // extra rows rendered above and below the viewport
+// Rows kept mounted beyond the viewport, each side. Larger than strictly needed
+// so covers a scroll-length ahead are already fetching (and warming the caches)
+// before they enter view; a tile scrolled past unmounts and aborts, so this
+// prefetch never piles up behind the visible covers.
+const OVERSCAN = 4;
 
 export default function VirtualAlbumGrid({
   albums,
@@ -50,6 +58,11 @@ export default function VirtualAlbumGrid({
   const cols = Math.max(1, Math.floor((width + GAP) / (MIN_COL + GAP)));
   const colWidth = width > 0 ? (width - (cols - 1) * GAP) / cols : 0;
   const rowHeight = colWidth + LABEL_H + GAP;
+  // The painted tile width in device pixels, snapped to the server's size ladder:
+  // every tile shares this one value, so the grid issues a few stable cover URLs
+  // (good for the browser + disk caches) rather than one per fractional colWidth.
+  const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+  const thumbPx = snapThumbSize(colWidth * dpr);
   const rows = Math.ceil(albums.length / cols);
   const totalHeight = rows * rowHeight;
 
@@ -83,6 +96,7 @@ export default function VirtualAlbumGrid({
               sourceUid={album.source_uid}
               albumUid={album.album_uid}
               hasArt={album.has_art}
+              size={thumbPx}
               className="ring-1 ring-border transition group-hover:ring-primary/50"
             />
             <div className="min-w-0 px-0.5">

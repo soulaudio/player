@@ -171,6 +171,12 @@ pub enum AdminCommand {
         #[arg(long = "root")]
         #[serde(default)]
         root: Option<std::path::PathBuf>,
+        /// An optional relative subfolder under the target root to place the
+        /// file in (created if missing). Must be relative with no `..`; a drop
+        /// onto a folder node in the admin browser sets this.
+        #[arg(long = "subpath")]
+        #[serde(default)]
+        subpath: Option<std::path::PathBuf>,
     },
     /// Report server version, user/root counts, and (when served over HTTP)
     /// live uptime and `/v0` metrics.
@@ -290,7 +296,11 @@ impl AdminCommand {
             AdminCommand::RootsList => library::roots_list(ctx),
             AdminCommand::RootsAdd { path } => library::roots_add(ctx, path),
             AdminCommand::RootsRemove { path } => library::roots_remove(ctx, path),
-            AdminCommand::Upload { source, root } => library::upload(ctx, &source, root.as_deref()),
+            AdminCommand::Upload {
+                source,
+                root,
+                subpath,
+            } => library::upload(ctx, &source, root.as_deref(), subpath.as_deref()),
             AdminCommand::Status => library::status(ctx),
         }
     }

@@ -1686,6 +1686,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
 
     // Find the file field and an optional `root` text field.
     let mut root: Option<std::path::PathBuf> = None;
+    let mut subpath: Option<std::path::PathBuf> = None;
     let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
     loop {
         let mut field = match multipart.next_field().await {
@@ -1705,6 +1706,15 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
                 };
                 if !text.is_empty() {
                     root = Some(std::path::PathBuf::from(text));
+                }
+            }
+            Some("subpath") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                if !text.is_empty() {
+                    subpath = Some(std::path::PathBuf::from(text));
                 }
             }
             Some("file") => {
@@ -1771,7 +1781,11 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
     let services = state.services.clone();
     let roots = state.roots.clone();
     let metrics = state.metrics.clone();
-    let cmd = AdminCommand::Upload { source, root };
+    let cmd = AdminCommand::Upload {
+        source,
+        root,
+        subpath,
+    };
     let actor = Actor::User {
         id: auth.user,
         caps: auth.caps,
@@ -2027,9 +2041,9 @@ async fn library_folders(
         Ok(Err(crate::query::FolderError::Outside)) => command_error_response(
             &CommandError::BadRequest("path is not within a managed root".into()),
         ),
-        Ok(Err(crate::query::FolderError::Io(_))) => {
-            command_error_response(&CommandError::Other(anyhow::anyhow!("could not read folder")))
-        }
+        Ok(Err(crate::query::FolderError::Io(_))) => command_error_response(&CommandError::Other(
+            anyhow::anyhow!("could not read folder"),
+        )),
         Err(_) => {
             command_error_response(&CommandError::Other(anyhow::anyhow!("folders task failed")))
         }

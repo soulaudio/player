@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, AuthRequiredError, apiCommand } from "../api";
 import { useAuth } from "../auth";
+import { useT } from "../i18n";
 import type { CommandOutput } from "../types";
 import ConfirmDialog from "../components/ConfirmDialog";
 import Modal from "../components/Modal";
@@ -48,6 +49,7 @@ function FolderIcon() {
 
 /** One root in the list: its path plus the control to remove it. */
 function RootRow({ path, onRemove }: { path: string; onRemove: () => void }) {
+  const { t } = useT();
   return (
     <li className="flex items-center justify-between gap-3 px-5 py-3">
       <span className="flex min-w-0 items-center gap-2">
@@ -61,7 +63,7 @@ function RootRow({ path, onRemove }: { path: string; onRemove: () => void }) {
         onClick={onRemove}
         className="shrink-0 rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-fg hover:bg-muted"
       >
-        Remove
+        {t("common.remove")}
       </button>
     </li>
   );
@@ -73,6 +75,7 @@ function RootRow({ path, onRemove }: { path: string; onRemove: () => void }) {
  * for a quick retry instead of clearing it.
  */
 function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
+  const { t } = useT();
   const [path, setPath] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,7 +92,7 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
       await onAdd(trimmed);
       setPath("");
     } catch (err) {
-      setError(describeError(err, "Could not add the root. Try again."));
+      setError(describeError(err, t("library.errorAddRoot")));
     } finally {
       setPending(false);
     }
@@ -101,7 +104,7 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
       className="flex flex-col gap-2 border-t border-border px-5 py-4"
     >
       <label htmlFor="add-root-path" className="text-sm font-medium text-fg">
-        Add a root
+        {t("library.addRootLabel")}
       </label>
       <div className="flex flex-col gap-2 sm:flex-row">
         <input
@@ -111,7 +114,7 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
           autoComplete="off"
           value={path}
           onChange={(event) => setPath(event.target.value)}
-          placeholder="/mnt/music"
+          placeholder={t("library.addRootPlaceholder")}
           className={INPUT_CLASS}
         />
         <button
@@ -119,7 +122,7 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
           disabled={pending || path.trim() === ""}
           className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {pending ? "Adding..." : "Add root"}
+          {pending ? t("library.adding") : t("library.addRoot")}
         </button>
       </div>
       {error && (
@@ -140,6 +143,7 @@ function AddRootForm({ onAdd }: { onAdd: (path: string) => Promise<void> }) {
  * alongside this section) can stay in sync without a second fetch.
  */
 function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => void }) {
+  const { t } = useT();
   const [roots, setRoots] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -171,11 +175,11 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
         // throw; RequireAuth redirects to /login on its next render.
         return;
       }
-      setError(describeError(err, "Could not load the library roots. Try again."));
+      setError(describeError(err, t("library.errorLoad")));
     } finally {
       setLoading(false);
     }
-  }, [applyRoots]);
+  }, [applyRoots, t]);
 
   useEffect(() => {
     fetchRoots();
@@ -205,7 +209,7 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
       applyRoots(result.roots);
       setRemovingRoot(null);
     } catch (err) {
-      setRemoveError(describeError(err, "Could not remove the root. Try again."));
+      setRemoveError(describeError(err, t("library.errorRemoveRoot")));
     } finally {
       setRemovePending(false);
     }
@@ -217,12 +221,12 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
     setError(null);
     try {
       const result = await apiCommand<RescannedOutput>({ command: "rescan" });
-      setRescanNote(`Rescanned. Library is now at index v${result.index_version}.`);
+      setRescanNote(t("library.rescanned", { version: result.index_version }));
     } catch (err) {
       if (err instanceof AuthRequiredError) {
         return;
       }
-      setError(describeError(err, "Could not rescan the library. Try again."));
+      setError(describeError(err, t("library.errorRescan")));
     } finally {
       setRescanning(false);
     }
@@ -231,10 +235,12 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
   return (
     <section className="flex flex-col gap-3">
       <h2 className="text-sm font-semibold uppercase tracking-[0.12em] text-text-secondary">
-        Roots
+        {t("library.rootsHeading")}
       </h2>
 
-      {loading && <p className="text-sm text-text-secondary">Loading roots...</p>}
+      {loading && (
+        <p className="text-sm text-text-secondary">{t("library.loading")}</p>
+      )}
 
       {error && (
         <div
@@ -249,7 +255,7 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
         <div className="overflow-hidden rounded-lg border border-border bg-card">
           {roots.length === 0 ? (
             <p className="px-5 py-6 text-center text-sm text-text-secondary">
-              No roots yet. Add one below to start indexing.
+              {t("library.noRoots")}
             </p>
           ) : (
             <ul className="divide-y divide-border">
@@ -274,20 +280,20 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
             disabled={rescanning}
             className="shrink-0 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {rescanning ? "Rescanning..." : "Rescan library"}
+            {rescanning ? t("library.rescanning") : t("library.rescan")}
           </button>
           <p className="text-sm text-text-secondary">
-            Walks every root again and brings the index up to date.
+            {t("library.rescanHint")}
           </p>
           {rescanNote && <p className="w-full text-sm text-online">{rescanNote}</p>}
         </div>
       )}
 
       {removingRoot !== null && (
-        <Modal title="Remove root" onClose={closeRemoveDialog}>
+        <Modal title={t("library.removeRootTitle")} onClose={closeRemoveDialog}>
           <ConfirmDialog
-            message={`Remove root ${removingRoot}? Tracks under it leave the library on the next rescan.`}
-            confirmLabel="Remove"
+            message={t("library.removeRootConfirm", { path: removingRoot })}
+            confirmLabel={t("common.remove")}
             danger
             pending={removePending}
             error={removeError}
@@ -301,6 +307,7 @@ function RootsSection({ onRootsChange }: { onRootsChange: (roots: string[]) => v
 }
 
 export default function Library() {
+  const { t } = useT();
   const { can } = useAuth();
   // Owned here (not inside RootsSection) so UploadDropzone's target-root
   // select can see the same roots list without a second roots_list fetch.
@@ -311,10 +318,9 @@ export default function Library() {
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-xl font-semibold text-fg">Library</h1>
+        <h1 className="text-xl font-semibold text-fg">{t("library.title")}</h1>
         <p className="mt-1 text-sm text-text-secondary">
-          Manage where the server looks for audio and bring the index up to
-          date.
+          {t("library.subtitle")}
         </p>
       </div>
 

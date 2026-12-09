@@ -3,8 +3,10 @@ import { useNavigate } from "react-router-dom";
 import { ApiError } from "../api";
 import { login } from "../auth";
 import Logo from "../components/Logo";
+import { useT } from "../i18n";
 
 export default function Login() {
+  const { t } = useT();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -20,7 +22,7 @@ export default function Login() {
       navigate("/", { replace: true });
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : "Could not sign in. Try again.",
+        err instanceof ApiError ? err.message : t("login.errorGeneric"),
       );
     } finally {
       setPending(false);
@@ -33,21 +35,21 @@ export default function Login() {
         <div className="flex items-center gap-3">
           <Logo className="h-9 w-9 text-primary" />
           <p className="text-lg font-semibold tracking-tight text-fg">
-            Soul Server
+            {t("app.name")}
           </p>
         </div>
 
         <div className="mt-6 border-t border-border pt-6">
-          <h1 className="text-xl font-semibold text-fg">Sign in</h1>
+          <h1 className="text-xl font-semibold text-fg">{t("login.title")}</h1>
           <p className="mt-1 text-sm text-text-secondary">
-            Enter your admin credentials to manage this server.
+            {t("login.subtitle")}
           </p>
         </div>
 
         <form className="mt-6 flex flex-col gap-4" onSubmit={handleSubmit}>
           <div className="flex flex-col gap-1.5">
             <label htmlFor="username" className="text-sm font-medium text-fg">
-              Username
+              {t("login.username")}
             </label>
             <input
               id="username"
@@ -58,13 +60,13 @@ export default function Login() {
               value={username}
               onChange={(event) => setUsername(event.target.value)}
               className="rounded-lg border border-border bg-bg px-3 py-2 text-sm text-fg outline-none placeholder:text-text-secondary focus:border-accent focus:ring-2 focus:ring-accent/40"
-              placeholder="admin"
+              placeholder={t("login.usernamePlaceholder")}
             />
           </div>
 
           <div className="flex flex-col gap-1.5">
             <label htmlFor="password" className="text-sm font-medium text-fg">
-              Password
+              {t("login.password")}
             </label>
             <input
               id="password"
@@ -90,7 +92,7 @@ export default function Login() {
             disabled={pending}
             className="mt-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
           >
-            {pending ? "Signing in..." : "Sign in"}
+            {pending ? t("login.submitting") : t("login.submit")}
           </button>
         </form>
       </section>

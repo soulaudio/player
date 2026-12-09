@@ -2,6 +2,7 @@
 // as the desktop sidebar, laid out as evenly-spaced tabs pinned to the bottom.
 // Hidden at md and up (the sidebar takes over there).
 import { NavLink } from "react-router-dom";
+import { useT } from "../i18n";
 import { NAV_ENTRIES } from "../nav";
 import type { Capability } from "../types";
 import { ICONS } from "./Nav";
@@ -11,6 +12,7 @@ interface MobileNavProps {
 }
 
 export default function MobileNav({ can }: MobileNavProps) {
+  const { t } = useT();
   const items = NAV_ENTRIES.filter((entry) => entry.caps.some(can));
 
   if (items.length === 0) {
@@ -19,7 +21,7 @@ export default function MobileNav({ can }: MobileNavProps) {
 
   return (
     <nav
-      aria-label="Admin sections"
+      aria-label={t("nav.sections")}
       className="flex shrink-0 border-t border-border bg-card md:hidden"
     >
       {items.map((item) => (
@@ -34,7 +36,7 @@ export default function MobileNav({ can }: MobileNavProps) {
           }
         >
           {ICONS[item.icon]}
-          {item.label}
+          {t(item.labelKey)}
         </NavLink>
       ))}
     </nav>

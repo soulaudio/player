@@ -1,8 +1,10 @@
 // The top-right account control: an avatar button that opens a dropdown with
-// the signed-in identity, an appearance (theme) switch, and the account
-// actions (change password, sign out). Closes on an outside click or Escape.
+// the signed-in identity, an appearance (theme) switch, a language switch, and
+// the account actions (change password, sign out). Closes on an outside click
+// or Escape.
 import { useEffect, useRef, useState } from "react";
 import { logout, useAuth } from "../auth";
+import { LOCALES, LOCALE_LABELS, useT } from "../i18n";
 import {
   getThemePref,
   setThemePref,
@@ -10,10 +12,10 @@ import {
 } from "../theme";
 import ChangePasswordDialog from "./ChangePasswordDialog";
 
-const THEME_OPTIONS: { value: ThemePref; label: string }[] = [
-  { value: "system", label: "System" },
-  { value: "light", label: "Light" },
-  { value: "dark", label: "Dark" },
+const THEME_OPTIONS: { value: ThemePref; labelKey: string }[] = [
+  { value: "system", labelKey: "account.themeSystem" },
+  { value: "light", labelKey: "account.themeLight" },
+  { value: "dark", labelKey: "account.themeDark" },
 ];
 
 function initials(name: string | null): string {
@@ -24,15 +26,16 @@ function initials(name: string | null): string {
   return trimmed.slice(0, 2).toUpperCase();
 }
 
-function roleLabel(caps: Set<string>): string {
+function roleLabel(caps: Set<string>, t: (key: string) => string): string {
   if (caps.has("*")) {
-    return "Administrator";
+    return t("account.administrator");
   }
   const shown = [...caps];
-  return shown.length > 0 ? shown.join(" · ") : "No access";
+  return shown.length > 0 ? shown.join(" · ") : t("account.noAccess");
 }
 
 export default function UserMenu() {
+  const { t, locale, setLocale } = useT();
   const { username, caps } = useAuth();
   const [open, setOpen] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
@@ -76,7 +79,7 @@ export default function UserMenu() {
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label="Account menu"
+        aria-label={t("account.menu")}
         className="flex h-9 w-9 items-center justify-center rounded-full bg-primary text-sm font-semibold text-bg outline-none ring-offset-2 ring-offset-bg focus-visible:ring-2 focus-visible:ring-accent"
       >
         {initials(username)}
@@ -93,10 +96,10 @@ export default function UserMenu() {
             </span>
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-fg">
-                {username ?? "Signed in"}
+                {username ?? t("account.signedIn")}
               </p>
               <p className="truncate text-xs text-text-secondary">
-                {roleLabel(caps)}
+                {roleLabel(caps, t)}
               </p>
             </div>
           </div>
@@ -105,7 +108,7 @@ export default function UserMenu() {
 
           <div className="px-3 py-2">
             <p className="mb-1.5 text-xs font-medium text-text-secondary">
-              Appearance
+              {t("account.appearance")}
             </p>
             <div className="flex gap-1 rounded-lg border border-border p-0.5">
               {THEME_OPTIONS.map((option) => (
@@ -120,7 +123,30 @@ export default function UserMenu() {
                       : "text-text-secondary hover:bg-fg/10"
                   }`}
                 >
-                  {option.label}
+                  {t(option.labelKey)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-3 py-2">
+            <p className="mb-1.5 text-xs font-medium text-text-secondary">
+              {t("account.language")}
+            </p>
+            <div className="flex flex-wrap gap-1">
+              {LOCALES.map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  onClick={() => setLocale(option)}
+                  aria-pressed={locale === option}
+                  className={`rounded-md px-2 py-1 text-xs font-medium ${
+                    locale === option
+                      ? "bg-primary text-bg"
+                      : "text-text-secondary hover:bg-fg/10"
+                  }`}
+                >
+                  {LOCALE_LABELS[option]}
                 </button>
               ))}
             </div>
@@ -137,7 +163,7 @@ export default function UserMenu() {
             }}
             className={itemClass}
           >
-            Change password
+            {t("account.changePassword")}
           </button>
           <button
             type="button"
@@ -145,7 +171,7 @@ export default function UserMenu() {
             onClick={logout}
             className={itemClass}
           >
-            Sign out
+            {t("account.signOut")}
           </button>
         </div>
       )}

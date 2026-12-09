@@ -5,6 +5,7 @@
 // following the same "plain language first, literal wire token underneath"
 // idiom the Users table's capability badges already use.
 import { useState } from "react";
+import { useT } from "../i18n";
 import type { Capability } from "../types";
 
 type Role = "admin" | "uploader" | "member" | "custom";
@@ -15,11 +16,11 @@ const ROLE_CAPS: Record<Exclude<Role, "custom">, Capability[]> = {
   member: ["stream"],
 };
 
-const ROLE_LABELS: Record<Role, string> = {
-  admin: "Admin",
-  uploader: "Uploader",
-  member: "Member",
-  custom: "Custom",
+const ROLE_LABEL_KEYS: Record<Role, string> = {
+  admin: "caps.roleAdmin",
+  uploader: "caps.roleUploader",
+  member: "caps.roleMember",
+  custom: "caps.roleCustom",
 };
 
 const ROLE_ORDER: Role[] = ["admin", "uploader", "member", "custom"];
@@ -33,15 +34,14 @@ export const ALL_CAPABILITIES: Capability[] = [
   "*",
 ];
 
-const CAPABILITY_COPY: Record<Capability, { label: string; hint: string }> = {
-  stream: { label: "Stream and browse the library", hint: "stream" },
-  "library:upload": { label: "Upload files to the library", hint: "library:upload" },
-  "library:manage": {
-    label: "Manage library roots and rescans",
-    hint: "library:manage",
-  },
-  "users:manage": { label: "Manage user accounts", hint: "users:manage" },
-  "*": { label: "Administrator (every capability)", hint: "*" },
+// `labelKey` resolves through `t()`; `hint` is the literal wire token the
+// server actually understands, shown in mono and never translated.
+const CAPABILITY_COPY: Record<Capability, { labelKey: string; hint: string }> = {
+  stream: { labelKey: "caps.stream", hint: "stream" },
+  "library:upload": { labelKey: "caps.upload", hint: "library:upload" },
+  "library:manage": { labelKey: "caps.manage", hint: "library:manage" },
+  "users:manage": { labelKey: "caps.users", hint: "users:manage" },
+  "*": { labelKey: "caps.all", hint: "*" },
 };
 
 function sameCapSet(a: Capability[], b: Capability[]): boolean {
@@ -79,6 +79,7 @@ interface CapabilityPickerProps {
  * where the resulting set happens to match another preset exactly.
  */
 export default function CapabilityPicker({ value, onChange }: CapabilityPickerProps) {
+  const { t } = useT();
   const [role, setRole] = useState<Role>(() => deriveRole(value));
   const hasWildcard = value.includes("*");
 
@@ -99,7 +100,11 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
 
   return (
     <div className="flex flex-col gap-3">
-      <div role="radiogroup" aria-label="Role" className="flex flex-wrap gap-2">
+      <div
+        role="radiogroup"
+        aria-label={t("caps.role")}
+        className="flex flex-wrap gap-2"
+      >
         {ROLE_ORDER.map((candidate) => {
           const selected = role === candidate;
           return (
@@ -115,7 +120,7 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
                   : "border-border text-text-secondary hover:bg-muted hover:text-fg"
               }`}
             >
-              {ROLE_LABELS[candidate]}
+              {t(ROLE_LABEL_KEYS[candidate])}
             </button>
           );
         })}
@@ -144,7 +149,7 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
                     className="h-4 w-4 shrink-0"
                   />
                   <span className="flex flex-col">
-                    <span className="text-sm text-fg">{copy.label}</span>
+                    <span className="text-sm text-fg">{t(copy.labelKey)}</span>
                     <span className="font-mono text-[11px] text-text-secondary">
                       {copy.hint}
                     </span>
@@ -155,7 +160,7 @@ export default function CapabilityPicker({ value, onChange }: CapabilityPickerPr
           </div>
           {hasWildcard && (
             <p className="text-xs text-text-secondary">
-              Administrator supersedes every other capability above.
+              {t("caps.allSupersedes")}
             </p>
           )}
         </>

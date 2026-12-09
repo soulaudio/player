@@ -4,6 +4,7 @@
 // overlay itself (not a click that bubbles up from inside the card), and
 // focuses the first focusable control on mount.
 import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useT } from "../i18n";
 
 interface ModalProps {
   title: string;
@@ -14,6 +15,7 @@ interface ModalProps {
 const FOCUSABLE_SELECTOR = "input, select, textarea, button";
 
 export default function Modal({ title, onClose, children }: ModalProps) {
+  const { t } = useT();
   // Focus is scoped to the content area, not the whole card: the card also
   // contains the header's Close (X) button, which comes first in DOM order
   // and would otherwise win the "first focusable control" query.
@@ -57,7 +59,7 @@ export default function Modal({ title, onClose, children }: ModalProps) {
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t("common.close")}
             className="shrink-0 rounded-md p-1 text-text-secondary hover:bg-muted hover:text-fg"
           >
             <svg

@@ -3,6 +3,7 @@
 // verifies the current password rather than gating on a capability.
 import { useState, type FormEvent } from "react";
 import { ApiError, changePassword } from "../api";
+import { useT } from "../i18n";
 import Modal from "./Modal";
 
 interface ChangePasswordDialogProps {
@@ -16,6 +17,7 @@ const INPUT =
 export default function ChangePasswordDialog({
   onClose,
 }: ChangePasswordDialogProps) {
+  const { t } = useT();
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -27,11 +29,11 @@ export default function ChangePasswordDialog({
     event.preventDefault();
     setError(null);
     if (!next) {
-      setError("Enter a new password.");
+      setError(t("changePassword.errorEmpty"));
       return;
     }
     if (next !== confirm) {
-      setError("The new passwords do not match.");
+      setError(t("changePassword.errorMismatch"));
       return;
     }
     setPending(true);
@@ -42,7 +44,7 @@ export default function ChangePasswordDialog({
       setError(
         err instanceof ApiError
           ? err.message
-          : "Could not change the password. Please try again.",
+          : t("changePassword.errorGeneric"),
       );
     } finally {
       setPending(false);
@@ -50,11 +52,11 @@ export default function ChangePasswordDialog({
   }
 
   return (
-    <Modal title="Change password" onClose={onClose}>
+    <Modal title={t("changePassword.title")} onClose={onClose}>
       {done ? (
         <div>
           <p className="text-sm text-text-secondary">
-            Your password has been changed.
+            {t("changePassword.done")}
           </p>
           <div className="mt-6 flex justify-end">
             <button
@@ -62,7 +64,7 @@ export default function ChangePasswordDialog({
               onClick={onClose}
               className="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground"
             >
-              Done
+              {t("common.done")}
             </button>
           </div>
         </div>
@@ -74,7 +76,7 @@ export default function ChangePasswordDialog({
             </p>
           )}
           <label className="block">
-            <span className={LABEL}>Current password</span>
+            <span className={LABEL}>{t("changePassword.current")}</span>
             <input
               type="password"
               autoComplete="current-password"
@@ -86,7 +88,7 @@ export default function ChangePasswordDialog({
             />
           </label>
           <label className="block">
-            <span className={LABEL}>New password</span>
+            <span className={LABEL}>{t("changePassword.new")}</span>
             <input
               type="password"
               autoComplete="new-password"
@@ -97,7 +99,7 @@ export default function ChangePasswordDialog({
             />
           </label>
           <label className="block">
-            <span className={LABEL}>Confirm new password</span>
+            <span className={LABEL}>{t("changePassword.confirm")}</span>
             <input
               type="password"
               autoComplete="new-password"
@@ -113,14 +115,16 @@ export default function ChangePasswordDialog({
               onClick={onClose}
               className="rounded-lg border border-border px-3 py-1.5 text-sm font-medium text-fg hover:bg-muted"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
               disabled={pending}
               className="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground disabled:opacity-60"
             >
-              {pending ? "Saving..." : "Change password"}
+              {pending
+                ? t("changePassword.submitting")
+                : t("changePassword.submit")}
             </button>
           </div>
         </form>

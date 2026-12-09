@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError, AuthRequiredError, apiCommand } from "../api";
 import { formatBytes } from "../format";
+import { useT } from "../i18n";
 import type { CommandOutput } from "../types";
 
 type StatusOutput = Extract<CommandOutput, { output: "status" }>;
@@ -46,6 +47,7 @@ function StatCard({ label, value }: StatCardProps) {
 }
 
 export default function Dashboard() {
+  const { t } = useT();
   const [status, setStatus] = useState<StatusOutput | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -64,11 +66,11 @@ export default function Dashboard() {
         // throw; RequireAuth redirects to /login on its next render.
         return;
       }
-      setError(describeError(err, "Could not load server status. Try again."));
+      setError(describeError(err, t("dashboard.errorLoad")));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     fetchStatus();
@@ -80,13 +82,15 @@ export default function Dashboard() {
     setError(null);
     try {
       const result = await apiCommand<RescannedOutput>({ command: "rescan" });
-      setRescanNote(`Rescanned. Library is now at index v${result.index_version}.`);
+      setRescanNote(
+        t("dashboard.rescanned", { version: result.index_version }),
+      );
       await fetchStatus();
     } catch (err) {
       if (err instanceof AuthRequiredError) {
         return;
       }
-      setError(describeError(err, "Could not rescan the library. Try again."));
+      setError(describeError(err, t("dashboard.errorRescan")));
     } finally {
       setRescanning(false);
     }
@@ -95,14 +99,18 @@ export default function Dashboard() {
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-xl font-semibold text-fg">Dashboard</h1>
+        <h1 className="text-xl font-semibold text-fg">
+          {t("dashboard.title")}
+        </h1>
         <p className="mt-1 text-sm text-text-secondary">
-          Server status and library controls.
+          {t("dashboard.subtitle")}
         </p>
       </div>
 
       {loading && (
-        <p className="text-sm text-text-secondary">Loading status...</p>
+        <p className="text-sm text-text-secondary">
+          {t("dashboard.loading")}
+        </p>
       )}
 
       {error && (
@@ -117,23 +125,26 @@ export default function Dashboard() {
       {!loading && status && (
         <>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <StatCard label="Users" value={status.user_count} />
             <StatCard
-              label="Library roots"
-              value={status.root_count ?? "n/a"}
+              label={t("dashboard.users")}
+              value={status.user_count}
+            />
+            <StatCard
+              label={t("dashboard.libraryRoots")}
+              value={status.root_count ?? t("dashboard.na")}
             />
             {status.metrics && (
               <>
                 <StatCard
-                  label="Uptime"
+                  label={t("dashboard.uptime")}
                   value={formatUptime(status.metrics.uptime_secs)}
                 />
                 <StatCard
-                  label="/v0 requests"
+                  label={t("dashboard.v0Requests")}
                   value={status.metrics.v0_requests}
                 />
                 <StatCard
-                  label="Data served"
+                  label={t("dashboard.dataServed")}
                   value={formatBytes(status.metrics.bytes_served)}
                 />
               </>
@@ -147,10 +158,12 @@ export default function Dashboard() {
               disabled={rescanning}
               className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-foreground transition-opacity disabled:opacity-60"
             >
-              {rescanning ? "Rescanning..." : "Rescan library"}
+              {rescanning
+                ? t("dashboard.rescanning")
+                : t("dashboard.rescan")}
             </button>
             <p className="text-sm text-text-secondary">
-              Walks the library roots again and rebuilds the index.
+              {t("dashboard.rescanHint")}
             </p>
             {rescanNote && (
               <p className="w-full text-sm text-online">{rescanNote}</p>

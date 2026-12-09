@@ -17,6 +17,7 @@ import {
 } from "react";
 import { ApiError, AuthRequiredError, uploadFile } from "../api";
 import { formatBytes } from "../format";
+import { translate, useT } from "../i18n";
 
 const TWO_GIB = 2 * 1024 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS = 2;
@@ -45,12 +46,12 @@ function describeUploadError(err: unknown): string {
     return err.message;
   }
   if (err instanceof AuthRequiredError) {
-    return "Your session expired. Sign in again to keep uploading.";
+    return translate("library.uploadErrorAuth");
   }
   if (err instanceof Error && err.message) {
     return err.message;
   }
-  return "Could not upload this file. Try again.";
+  return translate("library.uploadErrorGeneric");
 }
 
 let uploadSequence = 0;
@@ -80,6 +81,7 @@ function UploadIcon({ active }: { active: boolean }) {
 
 /** One queued/uploading/finished file, with its progress bar or terminal state. */
 function UploadRow({ item }: { item: UploadItem }) {
+  const { t } = useT();
   const pct = Math.round(item.progress * 100);
   const showBar = item.status === "queued" || item.status === "uploading";
 
@@ -96,7 +98,7 @@ function UploadRow({ item }: { item: UploadItem }) {
 
       {item.oversized && item.status !== "error" && (
         <p className="text-xs text-warning">
-          Over 2 GiB; the server will reject this file.
+          {t("library.uploadOversized")}
         </p>
       )}
 
@@ -106,7 +108,7 @@ function UploadRow({ item }: { item: UploadItem }) {
           aria-valuenow={pct}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-label={`Uploading ${item.file.name}`}
+          aria-label={t("library.uploadingAria", { name: item.file.name })}
           className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
         >
           <div
@@ -120,8 +122,10 @@ function UploadRow({ item }: { item: UploadItem }) {
 
       {item.status === "done" && (
         <p className="text-sm text-online">
-          Uploaded to <span className="font-mono">{item.path}</span>
-          {item.indexVersion != null && ` (index v${item.indexVersion})`}
+          {t("library.uploadedTo")}{" "}
+          <span className="font-mono">{item.path}</span>
+          {item.indexVersion != null &&
+            t("library.uploadedIndex", { version: item.indexVersion })}
         </p>
       )}
 
@@ -145,6 +149,7 @@ interface UploadDropzoneProps {
 }
 
 export default function UploadDropzone({ roots }: UploadDropzoneProps) {
+  const { t } = useT();
   const [items, setItems] = useState<UploadItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
@@ -260,14 +265,14 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
   return (
     <section className="flex flex-col gap-3">
       <h2 className="text-sm font-semibold uppercase tracking-[0.12em] text-text-secondary">
-        Upload
+        {t("library.uploadHeading")}
       </h2>
 
       <div className="overflow-hidden rounded-lg border border-border bg-card">
         {showRootSelect && (
           <div className="flex flex-col gap-1.5 border-b border-border px-5 py-4">
             <label htmlFor="upload-target-root" className="text-sm font-medium text-fg">
-              Upload to
+              {t("library.uploadTo")}
             </label>
             <select
               id="upload-target-root"
@@ -300,21 +305,24 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
             type="file"
             accept="audio/*"
             multiple
-            aria-label="Choose audio files to upload"
+            aria-label={t("library.dropzoneLabel")}
             onChange={handleInputChange}
             className="sr-only"
           />
           <UploadIcon active={dragging} />
           <p className="text-sm text-fg">
             {dragging ? (
-              "Drop to upload"
+              t("library.dropToUpload")
             ) : (
               <>
-                Drag audio files here, or <span className="font-medium text-accent">browse</span>
+                {t("library.dropHere")}{" "}
+                <span className="font-medium text-accent">
+                  {t("library.browse")}
+                </span>
               </>
             )}
           </p>
-          <p className="text-xs text-text-secondary">Up to 2 GiB per file.</p>
+          <p className="text-xs text-text-secondary">{t("library.sizeHint")}</p>
         </label>
 
         {items.length > 0 && (

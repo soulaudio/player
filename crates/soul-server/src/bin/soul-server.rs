@@ -130,10 +130,13 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         root_count = roots.list().len(),
         "loaded library roots"
     );
-    // Persist the library identity durably under `state_dir` so each root's
-    // `source_uid` + uids survive a restart (a remote client's playlist refs stay
-    // valid), instead of minting a fresh namespace every launch.
-    let index = SwappableIndex::scan_with_state(roots.list(), &cfg.state_dir())?;
+    // Start with an EMPTY index so the server binds and answers immediately, then
+    // scan the library in the background and swap the full catalog in when done.
+    // On a cold first run over a large collection this is the difference between
+    // "up in a moment (`/readyz` 503 until the scan finishes)" and "unreachable
+    // for minutes". `state_dir` keeps each root's `source_uid` stable across
+    // restarts (a remote client's playlist refs stay valid).
+    let index = SwappableIndex::empty_with_state(&cfg.state_dir())?;
     let media = FsMedia;
     let users = FileUsers::open(&cfg.db)?;
     bootstrap_admin_from_env(&users)?;
@@ -142,6 +145,29 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         media,
         users,
     });
+
+    // Background initial scan: rescans from the authoritative roots store and
+    // atomically swaps the result in, then flips `scan_ready` so `/readyz` returns
+    // 200. Runs on the blocking pool (scanning is CPU/IO-heavy). A warm restart
+    // reuses the persisted scan state, so the full library is back within seconds.
+    let scan_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let services = services.clone();
+        let roots = roots.clone();
+        let ready = scan_ready.clone();
+        tokio::spawn(async move {
+            let outcome =
+                tokio::task::spawn_blocking(move || services.index.rescan(roots.as_ref())).await;
+            match outcome {
+                Ok(Ok(version)) => {
+                    tracing::info!(version = version.0, "initial library scan complete");
+                }
+                Ok(Err(e)) => tracing::error!(error = %e, "initial library scan failed"),
+                Err(e) => tracing::error!(error = %e, "initial library scan task panicked"),
+            }
+            ready.store(true, std::sync::atomic::Ordering::Release);
+        });
+    }
 
     let issuer = cfg.issuer();
     // The signing key lives next to the user db: both are the server's
@@ -157,6 +183,7 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     if state.metrics_token.is_some() {
         tracing::info!("Prometheus /metrics endpoint enabled (bearer-guarded)");
     }
+    state.scan_ready = scan_ready;
     native::serve(&cfg.bind, state).await
 }
 

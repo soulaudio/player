@@ -106,6 +106,36 @@ fn test_router_with_metrics(token: &str) -> (Router, tempfile::TempDir) {
     (native::router(state), dir)
 }
 
+/// Like [`test_router`] but with the initial scan marked NOT yet complete, so
+/// `/readyz` reports `503`.
+fn test_router_scan_pending() -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &dir.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
+    let mut state = AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    state.scan_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (native::router(state), dir)
+}
+
 /// `base64url_no_pad(sha256(verifier))`: the PKCE `S256` code-challenge
 /// derivation (RFC 7636 §4.2), computed inline for tests rather than
 /// depending on a `pub` helper in `soul_server::auth::oauth` (that module
@@ -2670,6 +2700,27 @@ async fn healthz_and_readyz_are_unauthenticated_and_ok() {
         let resp = router.oneshot(get_with(path, None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path} should be 200");
     }
+}
+
+#[tokio::test]
+async fn readyz_is_503_while_scanning_but_healthz_stays_200() {
+    let (router, _dir) = test_router_scan_pending();
+    let ready = router
+        .clone()
+        .oneshot(get_with("/readyz", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        ready.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "/readyz is 503 until the initial scan finishes"
+    );
+    let live = router.oneshot(get_with("/healthz", None)).await.unwrap();
+    assert_eq!(
+        live.status(),
+        StatusCode::OK,
+        "/healthz is 200 the moment the server binds, even mid-scan"
+    );
 }
 
 #[tokio::test]

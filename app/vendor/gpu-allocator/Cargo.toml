@@ -106,7 +106,7 @@ optional = true
 default-features = false
 
 [dependencies.hashbrown]
-version = "0.16.0"
+version = "0.17.2"
 optional = true
 
 [dependencies.log]

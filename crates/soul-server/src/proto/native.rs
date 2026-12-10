@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, async_trait};
 use serde::{Deserialize, Serialize};
+use tower_http::trace::TraceLayer;
 
 use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
@@ -82,6 +84,10 @@ pub struct AppState {
     /// `status` admin command. Created fresh here, like `code_store`/
     /// `throttle`, so no caller of `new` changes.
     pub metrics: Arc<crate::metrics::Metrics>,
+    /// Bearer token guarding the Prometheus `/metrics` endpoint. `None` (the
+    /// default from `new`) disables the endpoint entirely; the binary sets it
+    /// from config / `SOUL_METRICS_TOKEN` after construction.
+    pub metrics_token: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -105,6 +111,7 @@ impl AppState {
             throttle: Arc::new(LoginThrottle::new()),
             roots,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            metrics_token: None,
         }
     }
 }
@@ -120,8 +127,17 @@ impl std::ops::Deref for AppState {
 /// Build the `/v0` router, plus the unauthenticated OIDC discovery and JWKS
 /// endpoints, over `state`.
 pub fn router(state: AppState) -> Router {
+    // Per-request metrics (in-flight gauge + status-class counters), wrapping
+    // every route. Access logging (`TraceLayer`) sits outside it.
+    let metrics_layer = from_fn_with_state(state.clone(), metrics_middleware);
     Router::new()
         .route("/v0/ping", get(ping))
+        // Orchestrator-standard health probes, unauthenticated and unversioned.
+        // `/v0/ping` stays for the desktop client (it carries the index version).
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        // Opt-in Prometheus metrics, guarded by `metrics_token` (404 when unset).
+        .route("/metrics", get(metrics_endpoint))
         .route("/v0/index", get(index))
         .route("/v0/track/:id", get(track))
         .route("/v0/side/:source_uid/:album_uid/:n", get(side))
@@ -150,10 +166,80 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/library/tracks/:id", get(library_track))
         .route("/admin/api/library/folders", get(library_folders))
         .fallback(crate::admin_ui::fallback)
+        .layer(metrics_layer)
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-/// Bind `bind` and serve the router until the process stops.
+/// Constant-time byte-slice equality for the metrics bearer check: content
+/// comparison does not short-circuit on the first differing byte, so it does not
+/// leak how much of the token a guess got right. A length mismatch returns early
+/// (acceptable for a fixed operator-set token).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Count every finished response by status class and keep an in-flight gauge
+/// (balanced on panic via the guard's `Drop`). Feeds the `/metrics` endpoint.
+async fn metrics_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let _in_flight = state.metrics.enter();
+    let response = next.run(req).await;
+    state.metrics.record_response(response.status().as_u16());
+    response
+}
+
+/// `GET /healthz`: liveness. Unauthenticated; `200` whenever the server is up.
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// `GET /readyz`: readiness. Unauthenticated; `200` once the server is serving
+/// (today the catalog is already indexed before the listener binds, so a server
+/// that answers at all is ready; kept distinct for orchestrators).
+async fn readyz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "ready" })),
+    )
+}
+
+/// `GET /metrics`: Prometheus text exposition. Disabled (`404`) unless a
+/// `metrics_token` is configured; when it is, a scraper must present it as
+/// `Authorization: Bearer <token>` (constant-time compared). Kept off by default
+/// so metrics are never exposed to the open internet unasked.
+async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = state.metrics_token.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !ct_eq(presented.as_bytes(), token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    let body = state
+        .metrics
+        .render_prometheus(crate::version(), state.services.index.version().0);
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Bind `bind` and serve the router until a shutdown signal arrives.
 pub async fn serve(bind: &str, state: AppState) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     // `into_make_service_with_connect_info` surfaces each connection's peer
@@ -163,8 +249,36 @@ pub async fn serve(bind: &str, state: AppState) -> anyhow::Result<()> {
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: `SIGTERM` (how `docker stop`,
+/// systemd and Kubernetes ask) or `Ctrl-C`. Lets `axum` drain in-flight requests
+/// instead of being hard-killed, so streams and writes finish cleanly.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown signal received, draining in-flight requests");
 }
 
 /// Map a [`DomainError`] to its HTTP status. `v0` doesn't leak `Other`'s

@@ -104,6 +104,13 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     {
         cfg.public_url = Some(url);
     }
+    // Enabling + guarding the Prometheus /metrics endpoint from the environment,
+    // so a container can turn it on without a custom config. Env wins over file.
+    if let Ok(token) = std::env::var("SOUL_METRICS_TOKEN")
+        && !token.is_empty()
+    {
+        cfg.metrics_token = Some(token);
+    }
     // The managed roots store is authoritative: seeded from `cfg.roots` only
     // when the store file is absent, so an unmodified deployment scans
     // exactly the configured roots, but a store that already exists (prior
@@ -145,7 +152,11 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     );
     let signer = Arc::new(Signer::load_or_create(&signer_dir, issuer.clone())?);
 
-    let state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS, roots);
+    let mut state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS, roots);
+    state.metrics_token = cfg.metrics_token.as_deref().map(Arc::from);
+    if state.metrics_token.is_some() {
+        tracing::info!("Prometheus /metrics endpoint enabled (bearer-guarded)");
+    }
     native::serve(&cfg.bind, state).await
 }
 

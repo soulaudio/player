@@ -92,7 +92,7 @@ fn packaging_files_agree_on_port_image_and_volumes() {
         "Dockerfile EXPOSE drifted"
     );
     assert!(
-        dockerfile.contains("127.0.0.1:8080/v0/ping"),
+        dockerfile.contains("127.0.0.1:8080/healthz"),
         "Dockerfile healthcheck port/path drifted"
     );
     assert!(
@@ -121,6 +121,25 @@ fn crate_readme_points_to_the_canonical_guide() {
     assert!(
         readme.contains("docs/SERVER.md"),
         "crate README should link docs/SERVER.md as the full guide"
+    );
+}
+
+/// The health and metrics endpoints the guide documents must be real routes,
+/// and the Dockerfile healthcheck must hit the documented liveness path.
+#[test]
+fn health_and_metrics_endpoints_match_the_routes_and_docs() {
+    let routes = read("src/proto/native.rs");
+    let guide = read("../../docs/SERVER.md");
+    for ep in ["/healthz", "/readyz", "/metrics"] {
+        assert!(
+            routes.contains(&format!("\"{ep}\"")),
+            "native.rs has no route for {ep}"
+        );
+        assert!(guide.contains(ep), "docs/SERVER.md does not document {ep}");
+    }
+    assert!(
+        read("Dockerfile").contains("/healthz"),
+        "the Dockerfile healthcheck no longer hits /healthz"
     );
 }
 

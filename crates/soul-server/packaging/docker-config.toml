@@ -21,3 +21,7 @@ db = "/data/users.json"
 # Behind a reverse proxy terminating TLS, set the public origin so the OAuth
 # discovery document advertises a reachable address (or use SOUL_PUBLIC_URL):
 # public_url = "https://music.example.com"
+
+# Prometheus /metrics is disabled until you set a token (here or via
+# SOUL_METRICS_TOKEN). Once set, /metrics requires Authorization: Bearer <token>.
+# metrics_token = "a-long-random-token"

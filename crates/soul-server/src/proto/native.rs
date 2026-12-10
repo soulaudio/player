@@ -851,10 +851,14 @@ async fn thumb(
 
     if let Some(file) = cache_file {
         // Writing the JPEG and (especially) pruning the cache walks the whole
-        // cache tree, so run it on the blocking pool, never on the async worker,
-        // and fire-and-forget: the response does not depend on the cache write.
+        // cache tree, so run it on the blocking pool rather than the async
+        // worker. Await it (the worker is free while the blocking thread runs)
+        // so the cache is populated before we respond: a fire-and-forget task
+        // would race the response, leaving a just-served thumbnail uncached
+        // until the write happened to land.
         let jpeg_for_cache = jpeg.clone();
-        tokio::task::spawn_blocking(move || write_thumb_cache(&file, &jpeg_for_cache));
+        let _ =
+            tokio::task::spawn_blocking(move || write_thumb_cache(&file, &jpeg_for_cache)).await;
     }
     with_index_version(jpeg_response(jpeg, &etag, &headers).await, version)
 }

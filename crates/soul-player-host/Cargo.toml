@@ -99,7 +99,7 @@ libm = "0.2"
 # Per-OS cache directory for the remote-source download cache
 # (`add_remote_source`'s `DownloadCache`). Same version the app head uses
 # for its own config dir.
-dirs = "6"
+dirs = "7"
 # OS keychain storage for the remote-source OAuth refresh token
 # (`remote::KeyringStore`). keyring 3.x ships NO backend by default, so the
 # native platform backends must be enabled explicitly: `windows-native`

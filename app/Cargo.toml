@@ -135,7 +135,7 @@ soul-player-host = { path = "../crates/soul-player-host" }
 soul-window-icon = { path = "../crates/soul-window-icon" }
 anyhow = "1"
 # Per-user config dir, to persist settings across launches.
-dirs = "6"
+dirs = "7"
 # Settings persistence (best practice): one structured TOML file in the OS config
 # dir, (de)serialised via serde, replaces the earlier scattered plain-text files.
 serde = { version = "1", features = ["derive"] }

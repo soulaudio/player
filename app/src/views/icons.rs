@@ -37,6 +37,15 @@ pub static SHUFFLE: Icon = stroke_icon!(
 /// indicator; it pulses (opacity) while a library scan runs.
 pub static ACTIVITY: Icon = stroke_icon!("activity", r#"<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>"#);
 
+/// Lucide "mic-vocal" (the vintage/stage vocal mic): a round head on a diagonal
+/// handle, matching the microphone glyph Spotify uses for its lyrics button (not the
+/// condenser-capsule `mic`). Drives the transport-row lyrics toggle. Source:
+/// lucide.dev/icons/mic-vocal.
+pub static MIC: Icon = stroke_icon!(
+    "mic-vocal",
+    r#"<path d="m12 8-9.04 9.06a2.82 2.82 0 1 0 3.98 3.98L16 12"/><circle cx="17" cy="7" r="5"/>"#
+);
+
 /// Lucide "user": a person silhouette, for the circular artist-card avatar
 /// (the original overlays this profile glyph on the artist's artwork). Source:
 /// lucide.dev/icons/user.
@@ -192,6 +201,15 @@ pub static SERVER: Icon = stroke_icon!(
 pub static CLOUD: Icon = stroke_icon!(
     "cloud",
     r#"<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>"#
+);
+
+/// lucide `rss`: two broadcast arcs over a dot, the queue's small "this track
+/// came from the generated radio" marker (`State::radio_context` membership). A simple
+/// signal-wave glyph reads clearly at the badge's small size, like `CLOUD`
+/// above. Source: lucide.dev/icons/rss.
+pub static RADIO: Icon = stroke_icon!(
+    "rss",
+    r#"<path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/>"#
 );
 
 /// lucide `github`: on the About page's "Report a problem" button (it files a

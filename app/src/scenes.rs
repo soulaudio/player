@@ -216,13 +216,15 @@ pub(crate) fn scene_track_menu(s: &mut State) {
     views::track_menu::open_track_menu(
         s,
         views::track_menu::TrackMenu {
-            id: t.id,
-            ids,
-            start: 0,
             anchor: views::track_menu::MenuAnchor::At(200.0, 200.0),
-            remote: t.remote_source.is_some(),
-            artist: t.artist.as_deref().map(str::to_string),
-            album,
+            target: views::track_menu::MenuTarget::Track {
+                id: t.id,
+                ids,
+                start: 0,
+                remote: t.remote_source.is_some(),
+                artist: t.artist.as_deref().map(str::to_string),
+                album,
+            },
         },
     );
 }
@@ -262,6 +264,10 @@ pub(crate) fn scene_crash_dialog(s: &mut State) {
 /// Both notification toasts at once (minimized-to-tray + an available update), so `--snap`
 /// captures the bottom-right `views::toast` stack and the a11y sweep checks its controls.
 pub(crate) fn scene_toasts(s: &mut State) {
+    // Include the "can't play that track" card (the longest, Unsupported variant) so --snap
+    // and the a11y sweep cover its wording/overflow and labeled dismiss, alongside the tray
+    // and update toasts.
+    s.playback_notice = Some(crate::PlaybackNotice::Unsupported);
     s.tray_hint_pending = true;
     s.update.supported = true;
     s.update.status = updater::UpdateStatus::Available(scene_update_found());
@@ -766,6 +772,29 @@ pub(crate) fn scene_album_detail(s: &mut State) {
     });
     s.now_playing_id = s.library.first().map(|t| t.id);
     s.playing = true;
+    // Prewarm the hero cover so `--snap` captures the real cover, not the decoding
+    // placeholder. A `--scene` runs in `into_parts` BEFORE `runtime_for` calls
+    // `setup_art` (which wires the cache + builds its `MediaStore`), so wire + rebind
+    // here (mirrors `scene_album_scans`), then schedule the `TrackCover` request the
+    // hero itself uses, pump the pool via `settle`, and block on the decoded texture.
+    if let Some(id) = s.now_playing_id {
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media.rebind_library(&s.host);
+        // Warm the EXACT request the hero issues: `cover()` builds
+        // `DisplaySize { px: DETAIL_COVER, scale }` and the snap renders at --scale 2,
+        // so a mismatched px here lands in a different cache bucket and the hero stays
+        // on its placeholder. settle() pumps the pool and land() records art presence.
+        let want = media::DisplaySize {
+            px: views::detail_page::DETAIL_COVER,
+            scale: 2.0,
+        };
+        let req = soul_player_host::media::MediaRequest::TrackCover(id);
+        let _ = s.media.image(req.clone(), want);
+        s.media.settle();
+        if let Some(img) = s.media.image(req, want).full {
+            let _ = img.wait(); // headless: block until decoded so --snap sees pixels
+        }
+    }
 }
 /// The full-screen cover viewer open over an album, so `--snap` captures the lightbox and
 /// the a11y sweep checks it (its backdrop + image panel).
@@ -791,10 +820,23 @@ pub(crate) fn warm_scan_for_scene(
     item: &scans::ScanItem,
     want: media::DisplaySize,
 ) {
-    let host = s.host.clone();
-    let _ = s.media.scan_image(item, album, &host, None, want);
-    s.media.settle();
-    if let Some(img) = s.media.scan_image(item, album, &host, None, want).full {
+    let _ = s.media.scan_image(item, album, want); // schedule the decode
+    // A single `settle()` bails after ~15ms of quiet pumps, which is SHORTER than a big scan's
+    // decode (e.g. a 15 MB 3000x3000 PNG), so it can return before the in-flight decode lands and
+    // the thumb would snapshot blank. Pump in a loop until THIS scan's texture is resident (or a
+    // real deadline), so a slow scan still warms before --snap. (The test-only
+    // `settle_until_warmed` does the same, but scenes compile into the bin and cannot call it.)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        s.media.settle();
+        if s.media.scan_image(item, album, want).full.is_some()
+            || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(img) = s.media.scan_image(item, album, want).full {
         let _ = img.wait(); // headless: block until decoded so --snap sees pixels
     }
 }
@@ -837,12 +879,14 @@ pub(crate) fn scene_album_scans(s: &mut State) {
             album: Some(a),
         });
         if let Some(model) = s.scan_model(&a) {
-            // Wire the media cache BEFORE prewarming: a `--scene` runs in `into_parts` BEFORE
-            // `runtime_for` calls `setup_art`, so without this the cache is unwired and `finish`
-            // drops every decode, leaving the snapshot on muted placeholders. A no-op waker is
-            // enough headless; the later `setup_art` re-wire only swaps the `ImageCache`, and the
-            // already-decoded `Image` handles survive it.
+            // Wire + rebind the media wrapper BEFORE prewarming: a `--scene` runs in `into_parts`
+            // BEFORE `runtime_for` calls `setup_art` (which normally wires it) and before any
+            // `reapply_sort` (which normally builds its `MediaStore`), so without this the wrapper
+            // is unwired and store-less, `finish` drops every decode, and the snapshot lands on
+            // muted placeholders. A no-op waker is enough headless; the later `setup_art` re-wire
+            // only swaps the `ImageCache`, and the already-decoded `Image` handles survive it.
             s.media.wire(std::sync::Arc::new(|| {}));
+            s.media.rebind_library(&s.host);
             // Seed the render-only grid's pane width to the snapshot `--size` (1100), so the
             // first laid-out frame already sizes the cells for the captured width; the second
             // frame's measured content width then confirms it.
@@ -942,6 +986,17 @@ pub(crate) fn scene_queue(s: &mut State) {
 /// the large-cover-plus-queue layout.
 pub(crate) fn scene_now_playing(s: &mut State) {
     scene_queue(s);
+    // A few greyed "previously played" rows (oldest-first, `(id, pos)`) so the shallow snapshot +
+    // a11y sweep capture the history band (the deep scene buries it under the long context).
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    s.previously_played = ids
+        .iter()
+        .enumerate()
+        .skip(9)
+        .take(3)
+        .map(|(i, &id)| (id, i as u32))
+        .collect();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
 }
 /// Now Playing with a DEEP queue (the whole loaded library upcoming), so `--snap`
@@ -955,7 +1010,17 @@ pub(crate) fn scene_now_playing_deep(s: &mut State) {
         s.context_ids = ids.iter().skip(4).copied().collect();
         s.context_pos = 0;
         s.context_len = s.library.len() as u32;
+        // A few "previously played" rows (oldest-first, `(id, pos)`), so --snap and the a11y
+        // sweep capture the greyed history band at the top of the page queue.
+        s.previously_played = ids
+            .iter()
+            .enumerate()
+            .skip(8)
+            .take(5)
+            .map(|(i, &id)| (id, i as u32))
+            .collect();
     }
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
 }
 /// Now Playing with a track playing but NOTHING queued or upcoming, so `--snap`
@@ -966,6 +1031,7 @@ pub(crate) fn scene_now_playing_empty(s: &mut State) {
     s.playing = first.is_some();
     s.up_next = Vec::new();
     s.context_ids = Vec::new();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
 }
 /// Now Playing with NOTHING playing at all (no current track), so `--snap` shows
@@ -975,6 +1041,7 @@ pub(crate) fn scene_now_playing_idle(s: &mut State) {
     s.playing = false;
     s.up_next = Vec::new();
     s.context_ids = Vec::new();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
     s.route = Route::NowPlaying;
 }
 /// Now Playing on the LIGHT ("day") theme, so `--snap` verifies the ambient cover
@@ -982,6 +1049,83 @@ pub(crate) fn scene_now_playing_idle(s: &mut State) {
 pub(crate) fn scene_now_playing_light(s: &mut State) {
     scene_queue(s);
     s.active_theme = "day".to_string();
+    s.sidebar_collapsed = false; // deterministic snapshot regardless of saved config
+    s.route = Route::NowPlaying;
+}
+/// Now Playing with the richest-scan album's track playing and its scan thumbnails warmed
+/// headless, so `--snap --scene now-playing-scans` captures the embedded Scans strip with
+/// REAL decoded images (verifies the album-scans path on the Now Playing page).
+pub(crate) fn scene_now_playing_scans(s: &mut State) {
+    scene_queue(s);
+    // `SOUL_PROBE_ALBUM` picks a specific album by name substring (to diagnose one album);
+    // otherwise the richest-scan album (mirrors `scene_album_scans`).
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .ok()
+        .map(|n| n.to_lowercase());
+    let chosen: Option<AlbumUidRef> = if let Some(needle) = &needle {
+        s.library
+            .iter()
+            .find(|t| {
+                t.album
+                    .as_deref()
+                    .is_some_and(|a| a.to_lowercase().contains(needle))
+            })
+            .and_then(|t| t.album_ref)
+    } else {
+        let mut best: Option<(AlbumUidRef, usize)> = None;
+        let mut seen = std::collections::HashSet::new();
+        for a in s.library.iter().filter_map(|t| t.album_ref) {
+            if !seen.insert((a.source_uid, a.album_uid)) {
+                continue;
+            }
+            if let Some(m) = s.scan_model(&a) {
+                let n = m.items.len();
+                if best.is_none_or(|(_, bn)| n > bn) {
+                    best = Some((a, n));
+                }
+            }
+        }
+        best.map(|(a, _)| a)
+    };
+    if let Some(a) = chosen {
+        if let Some(id) = s
+            .library
+            .iter()
+            .find(|t| t.album_ref == Some(a))
+            .map(|t| t.id)
+        {
+            s.now_playing_id = Some(id);
+            s.np_cover_shown = Some(id);
+            s.playing = true;
+        }
+        s.media.wire(std::sync::Arc::new(|| {}));
+        s.media.rebind_library(&s.host);
+        s.content_pane_w_px.set(1600.0);
+        if let Some(model) = s.scan_model(&a) {
+            // Warm at the SAME size the NP strip's `cell` requests (`cell_w.max(cell_h)`,
+            // cell_w ~122 at a 1600-wide pane), so the snapshot's cache read hits.
+            let cell_w = 122.0_f32;
+            for it in &model.items {
+                let aspect = it
+                    .dims
+                    .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+                    .clamp(0.3, 3.0);
+                warm_scan_for_scene(
+                    s,
+                    a,
+                    it,
+                    media::DisplaySize {
+                        px: cell_w.max(cell_w * aspect),
+                        scale: 2.0,
+                    },
+                );
+            }
+        }
+    }
+    s.sidebar_collapsed = false;
+    // Show the PAGE (not the mobile menu) when snapped at a phone-width `--size`, so the
+    // Now Playing page's mobile reflow is what the snapshot captures. Ignored on desktop.
+    s.mobile_show_content = true;
     s.route = Route::NowPlaying;
 }
 

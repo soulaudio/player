@@ -12,21 +12,25 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Form, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, async_trait};
 use serde::{Deserialize, Serialize};
+use tower_http::trace::TraceLayer;
 
 use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
 use crate::auth::throttle::LoginThrottle;
+use crate::capability::Capability;
+use crate::command::{Actor, AdminCommand, CommandError, Ctx, authorize};
 use crate::domain::ports::{IndexPort, MediaStore};
 use crate::domain::service::Services;
 use crate::domain::{DomainError, UserId};
-use crate::index::{CoreIndex, SideServe, ThumbSlot, ThumbSource};
+use crate::index::{SideServe, ThumbSlot, ThumbSource};
 use crate::media::FsMedia;
 use crate::store::FileUsers;
 
@@ -39,7 +43,7 @@ const INDEX_VERSION_HEADER: &str = "x-soul-index-version";
 /// The concrete `Services` instantiation the native protocol serves,
 /// the real core/filesystem/flat-file adapters, not the domain layer's test
 /// fakes.
-pub type AppServices = Services<CoreIndex, FsMedia, FileUsers>;
+pub type AppServices = Services<crate::swappable::SwappableIndex, FsMedia, FileUsers>;
 
 /// Router/extractor state: the shared `Services`, plus the pieces needed to
 /// mint and verify OIDC-standard tokens, the signing key, this server's
@@ -65,17 +69,43 @@ pub struct AppState {
     /// Per-IP failed-login throttle (brute-force mitigation). Process-local, like
     /// `code_store`, and created fresh here so no caller of `new` changes.
     pub throttle: Arc<LoginThrottle>,
+    /// The authoritative, durable library-roots store: the source of truth
+    /// `rescan` reads its roots from (Phase B3).
+    ///
+    /// A running server OWNS this store's file (`roots.json`): a CLI
+    /// `admin roots-add`/`roots-remove` edit against the same file while a
+    /// server is running is not picked up until the server restarts, and may
+    /// itself be silently overwritten by a later HTTP roots mutation on the
+    /// live server (last write wins). Administer a running server through the
+    /// HTTP admin API, not the CLI; use the CLI only while the server is down,
+    /// or restart it afterward.
+    pub roots: Arc<crate::roots::RootsStore>,
+    /// Process-lifetime uptime and `/v0` request/byte counters, read by the
+    /// `status` admin command. Created fresh here, like `code_store`/
+    /// `throttle`, so no caller of `new` changes.
+    pub metrics: Arc<crate::metrics::Metrics>,
+    /// Bearer token guarding the Prometheus `/metrics` endpoint. `None` (the
+    /// default from `new`) disables the endpoint entirely; the binary sets it
+    /// from config / `SOUL_METRICS_TOKEN` after construction.
+    pub metrics_token: Option<Arc<str>>,
+    /// Whether the initial library scan has finished. `/readyz` reports `503`
+    /// until it flips true. Defaults to `true` from `new` (an already-scanned
+    /// index); the binary, which binds before its background scan completes,
+    /// shares a `false` flag it sets when that scan finishes.
+    pub scan_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
-    /// Build the router state from the shared services, signer, issuer URL, and
-    /// access-token lifetime (a fresh in-memory [`CodeStore`] + [`LoginThrottle`]
-    /// are created here).
+    /// Build the router state from the shared services, signer, issuer URL,
+    /// access-token lifetime, and the managed roots store (a fresh in-memory
+    /// [`CodeStore`] + [`LoginThrottle`] + [`crate::metrics::Metrics`] are
+    /// created here).
     pub fn new(
         services: Arc<AppServices>,
         signer: Arc<Signer>,
         issuer: String,
         access_ttl: u64,
+        roots: Arc<crate::roots::RootsStore>,
     ) -> Self {
         Self {
             services,
@@ -84,6 +114,10 @@ impl AppState {
             access_ttl,
             code_store: Arc::new(CodeStore::new()),
             throttle: Arc::new(LoginThrottle::new()),
+            roots,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+            metrics_token: None,
+            scan_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 }
@@ -99,8 +133,17 @@ impl std::ops::Deref for AppState {
 /// Build the `/v0` router, plus the unauthenticated OIDC discovery and JWKS
 /// endpoints, over `state`.
 pub fn router(state: AppState) -> Router {
+    // Per-request metrics (in-flight gauge + status-class counters), wrapping
+    // every route. Access logging (`TraceLayer`) sits outside it.
+    let metrics_layer = from_fn_with_state(state.clone(), metrics_middleware);
     Router::new()
         .route("/v0/ping", get(ping))
+        // Orchestrator-standard health probes, unauthenticated and unversioned.
+        // `/v0/ping` stays for the desktop client (it carries the index version).
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        // Opt-in Prometheus metrics, guarded by `metrics_token` (404 when unset).
+        .route("/metrics", get(metrics_endpoint))
         .route("/v0/index", get(index))
         .route("/v0/track/:id", get(track))
         .route("/v0/side/:source_uid/:album_uid/:n", get(side))
@@ -114,10 +157,103 @@ pub fn router(state: AppState) -> Router {
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", post(token))
         .route("/revoke", post(revoke))
+        .route("/admin/api/login", post(login))
+        .route("/admin/api/change-password", post(change_password))
+        .route("/admin/api/command", post(admin_command))
+        .route(
+            "/admin/api/upload",
+            post(upload).layer(DefaultBodyLimit::max(
+                crate::command::MAX_UPLOAD_BYTES.saturating_add(1 << 20) as usize,
+            )),
+        )
+        .route("/admin/api/library/search", get(library_search))
+        .route("/admin/api/library/albums", get(library_albums))
+        .route("/admin/api/library/albums/:id", get(library_album))
+        .route("/admin/api/library/tracks/:id", get(library_track))
+        .route("/admin/api/library/folders", get(library_folders))
+        .fallback(crate::admin_ui::fallback)
+        .layer(metrics_layer)
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-/// Bind `bind` and serve the router until the process stops.
+/// Constant-time byte-slice equality for the metrics bearer check: content
+/// comparison does not short-circuit on the first differing byte, so it does not
+/// leak how much of the token a guess got right. A length mismatch returns early
+/// (acceptable for a fixed operator-set token).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Count every finished response by status class and keep an in-flight gauge
+/// (balanced on panic via the guard's `Drop`). Feeds the `/metrics` endpoint.
+async fn metrics_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let _in_flight = state.metrics.enter();
+    let response = next.run(req).await;
+    state.metrics.record_response(response.status().as_u16());
+    response
+}
+
+/// `GET /healthz`: liveness. Unauthenticated; `200` whenever the server is up.
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// `GET /readyz`: readiness. Unauthenticated. `200` once the initial library
+/// scan has finished; `503` with `status: "scanning"` while it is still running
+/// in the background, so an orchestrator holds traffic until the catalog is
+/// populated (liveness, `/healthz`, is already `200` the moment the server binds).
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.scan_ready.load(std::sync::atomic::Ordering::Acquire) {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "scanning" })),
+        )
+    }
+}
+
+/// `GET /metrics`: Prometheus text exposition. Disabled (`404`) unless a
+/// `metrics_token` is configured; when it is, a scraper must present it as
+/// `Authorization: Bearer <token>` (constant-time compared). Kept off by default
+/// so metrics are never exposed to the open internet unasked.
+async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = state.metrics_token.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !ct_eq(presented.as_bytes(), token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    let body = state
+        .metrics
+        .render_prometheus(crate::version(), state.services.index.version().0);
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Bind `bind` and serve the router until a shutdown signal arrives.
 pub async fn serve(bind: &str, state: AppState) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     // `into_make_service_with_connect_info` surfaces each connection's peer
@@ -127,8 +263,36 @@ pub async fn serve(bind: &str, state: AppState) -> anyhow::Result<()> {
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: `SIGTERM` (how `docker stop`,
+/// systemd and Kubernetes ask) or `Ctrl-C`. Lets `axum` drain in-flight requests
+/// instead of being hard-killed, so streams and writes finish cleanly.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown signal received, draining in-flight requests");
 }
 
 /// Map a [`DomainError`] to its HTTP status. `v0` doesn't leak `Other`'s
@@ -146,10 +310,12 @@ fn error_status(error: &DomainError) -> StatusCode {
 // ---------------------------------------------------------------------------
 
 /// A request authenticated via `Authorization: Bearer <token>`, resolved to
-/// the [`UserId`] the token was issued for. Any handler taking this as an
-/// argument rejects a missing or invalid token with `401` before the handler
-/// body runs.
-struct Authed(#[allow(dead_code)] UserId);
+/// the user id and the capabilities carried in the token's scope. Any handler
+/// taking this rejects a missing or invalid token with `401` before running.
+struct Authed {
+    user: UserId,
+    caps: Vec<Capability>,
+}
 
 #[async_trait]
 impl axum::extract::FromRequestParts<AppState> for Authed {
@@ -164,8 +330,32 @@ impl axum::extract::FromRequestParts<AppState> for Authed {
             .signer
             .verify(token, now_unix())
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        let user_id: UserId = claims.sub.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
-        Ok(Authed(user_id))
+        let user: UserId = claims.sub.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Ok(Authed {
+            user,
+            caps: Capability::parse_scopes(&claims.scope),
+        })
+    }
+}
+
+/// `Authed` plus the `stream` capability. Rejects an authenticated token that
+/// lacks `stream` with `403`. Used by the `/v0` media endpoints.
+struct StreamAuthed(#[allow(dead_code)] UserId);
+
+#[async_trait]
+impl axum::extract::FromRequestParts<AppState> for StreamAuthed {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let authed = Authed::from_request_parts(parts, state).await?;
+        if !Capability::grants(&authed.caps, Capability::Stream) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        state.metrics.record_request();
+        Ok(StreamAuthed(authed.user))
     }
 }
 
@@ -200,7 +390,11 @@ async fn ping(State(services): State<AppState>) -> impl IntoResponse {
 // GET /v0/index: auth required
 // ---------------------------------------------------------------------------
 
-async fn index(State(services): State<AppState>, _auth: Authed, headers: HeaderMap) -> Response {
+async fn index(
+    State(services): State<AppState>,
+    _auth: StreamAuthed,
+    headers: HeaderMap,
+) -> Response {
     let (bytes, version) = match services.index() {
         Ok(ok) => ok,
         Err(error) => return error_status(&error).into_response(),
@@ -349,16 +543,33 @@ fn range_not_satisfiable(len: u64) -> Response {
 }
 
 async fn track(
-    State(services): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<u32>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
-    let (reader, len) = match services.open_track(id) {
+    let (reader, len) = match state.open_track(id) {
         Ok(ok) => ok,
         Err(error) => return error_status(&error).into_response(),
     };
-    ranged_body(reader, len, &headers, "application/octet-stream").await
+    let resp = ranged_body(reader, len, &headers, "application/octet-stream").await;
+    if let Some(body_len) = response_body_len(&resp) {
+        state.metrics.record_bytes(body_len);
+    }
+    resp
+}
+
+/// The body length actually committed to `resp`'s `Content-Length` header (set
+/// by [`ranged_body`] for a served track/side body), or `None` for a response
+/// with no body (an error status, a `304`, or a `416`). Read back off the
+/// response rather than threading the length out of `ranged_body` itself, so
+/// callers that must NOT count bytes (`thumb`, whose decoded size varies) are
+/// simply the ones that never call this.
+fn response_body_len(resp: &Response) -> Option<u64> {
+    resp.headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
 }
 
 /// Chunk size for a streamed track body. Bounds the server's per-request read
@@ -462,7 +673,7 @@ fn parse_source_uid(s: &str) -> Option<u64> {
 async fn side(
     State(state): State<AppState>,
     Path((source_uid, album_uid, n)): Path<(String, u32, u32)>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
 ) -> Response {
     let version = state.services.index.version().0;
@@ -506,6 +717,9 @@ async fn side(
                 _ => return status_with_version(StatusCode::NOT_FOUND, version),
             };
             let mut resp = ranged_body(reader, len, &headers, content_type).await;
+            if let Some(body_len) = response_body_len(&resp) {
+                state.metrics.record_bytes(body_len);
+            }
             if let Ok(value) = HeaderValue::from_str(&etag) {
                 resp.headers_mut().insert(header::ETAG, value);
             }
@@ -557,7 +771,7 @@ fn snap_thumb_size(requested: Option<u32>) -> u32 {
 async fn thumb(
     State(state): State<AppState>,
     Path((source_uid, album_uid, slot)): Path<(String, u32, String)>,
-    _auth: Authed,
+    _auth: StreamAuthed,
     headers: HeaderMap,
     Query(params): Query<ThumbParams>,
 ) -> Response {
@@ -636,7 +850,15 @@ async fn thumb(
     };
 
     if let Some(file) = cache_file {
-        write_thumb_cache(&file, &jpeg);
+        // Writing the JPEG and (especially) pruning the cache walks the whole
+        // cache tree, so run it on the blocking pool rather than the async
+        // worker. Await it (the worker is free while the blocking thread runs)
+        // so the cache is populated before we respond: a fire-and-forget task
+        // would race the response, leaving a just-served thumbnail uncached
+        // until the write happened to land.
+        let jpeg_for_cache = jpeg.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || write_thumb_cache(&file, &jpeg_for_cache)).await;
     }
     with_index_version(jpeg_response(jpeg, &etag, &headers).await, version)
 }
@@ -685,6 +907,17 @@ const THUMB_MAX_PIXELS: u64 = 100_000_000;
 /// memory-heavy, so a burst of thumbnail requests can't exhaust the box.
 static THUMB_DECODE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// At most this many Argon2id credential verifications run at once. Argon2id is
+/// deliberately memory-hard (~19 MiB each), so without a bound a burst of
+/// unauthenticated `POST /admin/api/login` or `/authorize` requests would spawn
+/// one blocking verify per request (capped only by tokio's 512-thread blocking
+/// pool) and spike resident memory into the gigabytes, an OOM on the modest
+/// hardware a self-hosted server runs on. The login throttle's `try_begin` caps
+/// the attempt COUNT per IP; this caps the concurrent memory/CPU of the verifies
+/// that do run.
+static CREDENTIAL_VERIFY: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
 /// A failure to turn a thumbnail source into a JPEG.
 #[derive(Debug, PartialEq, Eq)]
@@ -913,7 +1146,7 @@ async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json:
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": ["library"],
+        "scopes_supported": ["stream", "library:upload", "library:manage", "users:manage"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
     }))
@@ -1097,25 +1330,42 @@ fn render_login_form(valid: &ValidAuthorize, error: Option<&str>) -> Response {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in</title>
 <style>
-:root {{ color-scheme: light dark; }}
-body {{ font-family: system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#f4f4f6; }}
-.card {{ width:min(360px,90vw); box-sizing:border-box; padding:26px 28px 24px; border-radius:14px; background:#fff; box-shadow:0 8px 30px rgba(0,0,0,.12); }}
-h1 {{ font-size:1.15rem; margin:0 0 2px; }}
-.sub {{ margin:0 0 6px; opacity:.6; font-size:.82rem; }}
-label {{ display:block; font-size:.78rem; opacity:.75; margin:14px 0 5px; }}
-input {{ display:block; width:100%; box-sizing:border-box; padding:10px 12px; border-radius:9px; border:1px solid rgba(128,128,128,.4); background:transparent; color:inherit; font-size:.95rem; }}
-input:focus {{ outline:2px solid #8b7ff0; outline-offset:1px; border-color:transparent; }}
-button {{ margin-top:20px; width:100%; padding:11px; border:0; border-radius:9px; background:#8b7ff0; color:#fff; font-size:.95rem; font-weight:600; cursor:pointer; }}
-button:hover {{ background:#796ced; }}
-.error {{ color:#d9534f; font-size:.85rem; margin:8px 0 0; }}
-@media (prefers-color-scheme: dark) {{
-  body {{ background:#17171c; color:#e8e8ee; }}
-  .card {{ background:#22222a; box-shadow:0 8px 30px rgba(0,0,0,.45); }}
+:root {{
+  color-scheme: light dark;
+  --bg:#fbfaf8; --card:#f7f6f2; --fg:#2c2621; --accent:#c07859; --accent-fg:#1b140f;
+  --border:#e5e1dc; --muted:#6b6157; --danger:#b23a32;
 }}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg:#110f1a; --card:#1b1825; --fg:#e9e9ed; --accent:#dd9a3c; --accent-fg:#1b140f;
+    --border:#2a2735; --muted:#9a94ab; --danger:#e2726a;
+  }}
+}}
+* {{ box-sizing:border-box; }}
+body {{ font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--fg); }}
+.card {{ width:min(380px,92vw); padding:28px 30px 26px; border-radius:16px; background:var(--card); border:1px solid var(--border); box-shadow:0 10px 34px rgba(0,0,0,.14); }}
+.brand {{ display:flex; align-items:center; gap:10px; margin:0 0 4px; }}
+.brand svg {{ color:var(--accent); flex:0 0 auto; }}
+.brand .name {{ font-weight:700; font-size:.98rem; line-height:1.1; }}
+.brand .tag {{ font-size:.66rem; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); }}
+hr {{ border:0; border-top:1px solid var(--border); margin:16px 0 4px; }}
+h1 {{ font-size:1.16rem; margin:12px 0 2px; }}
+.sub {{ margin:0 0 6px; color:var(--muted); font-size:.82rem; }}
+label {{ display:block; font-size:.78rem; color:var(--muted); margin:14px 0 5px; }}
+input {{ display:block; width:100%; padding:10px 12px; border-radius:9px; border:1px solid var(--border); background:transparent; color:inherit; font-size:.95rem; }}
+input:focus {{ outline:2px solid var(--accent); outline-offset:1px; border-color:transparent; }}
+button {{ margin-top:22px; width:100%; padding:11px; border:0; border-radius:9px; background:var(--accent); color:var(--accent-fg); font-size:.95rem; font-weight:600; cursor:pointer; }}
+button:hover {{ filter:brightness(1.05); }}
+.error {{ color:var(--danger); font-size:.85rem; margin:10px 0 0; }}
 </style>
 </head>
 <body>
 <form class="card" method="post" action="/authorize">
+<div class="brand">
+<svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><rect x="2" y="9" width="3" height="11" rx="1.5" fill="currentColor"/><rect x="7" y="5" width="3" height="15" rx="1.5" fill="currentColor"/><rect x="12" y="2" width="3" height="18" rx="1.5" fill="currentColor"/><rect x="17" y="11" width="3" height="9" rx="1.5" fill="currentColor"/></svg>
+<div><div class="name">Soul Audio</div><div class="tag">Remote source</div></div>
+</div>
+<hr>
 <h1>Sign in to soul-player</h1>
 <p class="sub">Connecting a remote source</p>
 {error_html}
@@ -1169,7 +1419,7 @@ async fn authorize_post(
     // campaign can't keep the server checking. Keyed per IP (not per user) so one
     // source can't lock out a victim.
     if let Some(ip) = peer_ip
-        && !state.throttle.allowed(ip, now)
+        && !state.throttle.try_begin(ip, now)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1184,7 +1434,13 @@ async fn authorize_post(
     // Argon2id verification is CPU-heavy (tens of ms, ~19 MB) and the store
     // takes a lock across a file read: running it inline would block a Tokio
     // worker (a burst of login attempts could starve every other request).
-    // Hand it to the blocking pool so the async workers stay free.
+    // Hand it to the blocking pool so the async workers stay free, bounded by
+    // CREDENTIAL_VERIFY so a burst can't spike memory. `try_begin` already
+    // reserved the throttle slot.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let verified =
         tokio::task::spawn_blocking(move || verify_state.verify_credentials(&username, &password))
@@ -1227,9 +1483,7 @@ async fn authorize_post(
             }
         }
         None => {
-            if let Some(ip) = peer_ip {
-                state.throttle.record_failure(ip, now);
-            }
+            // `try_begin` already recorded this attempt against the window.
             render_login_form(&valid, Some("Incorrect username or password."))
         }
     }
@@ -1251,7 +1505,7 @@ struct TokenSuccess {
     token_type: &'static str,
     expires_in: u64,
     refresh_token: String,
-    scope: &'static str,
+    scope: String,
 }
 
 #[derive(Serialize)]
@@ -1269,13 +1523,14 @@ fn oauth_error(status: StatusCode, error: &'static str) -> Response {
 /// body paired with `refresh_token` (either a brand-new one from the
 /// `authorization_code` grant, or a just-rotated one from `refresh_token`).
 fn mint_token_pair(state: &AppState, user: UserId, refresh_token: String, now: u64) -> Response {
-    match state.signer.mint(user, state.access_ttl, now) {
+    let scope = Capability::scopes_to_string(&state.caps_of(user));
+    match state.signer.mint(user, &scope, state.access_ttl, now) {
         Ok(access_token) => Json(TokenSuccess {
             access_token,
             token_type: "Bearer",
             expires_in: state.access_ttl,
             refresh_token,
-            scope: "library",
+            scope,
         })
         .into_response(),
         Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
@@ -1346,6 +1601,610 @@ async fn revoke(State(state): State<AppState>, Form(params): Form<RevokeParams>)
         let _ = state.revoke_refresh(token);
     }
     StatusCode::OK
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/login: no Authed extractor (it's how the web UI gets a
+// token), rate-limited by the same per-IP throttle as /authorize.
+// ---------------------------------------------------------------------------
+
+/// The JSON body of `POST /admin/api/login`.
+#[derive(serde::Deserialize)]
+struct LoginParams {
+    /// The login name.
+    username: String,
+    /// The password.
+    password: String,
+}
+
+/// `POST /admin/api/login`: first-party, same-origin credential login for the
+/// web admin UI. Verifies the username/password and mints the same token pair
+/// as `/token`, so the SPA holds a normal bearer token whose scope is the
+/// user's capabilities. The desktop client keeps using the OAuth loopback
+/// flow; this endpoint is the web UI's equivalent and is rate-limited by the
+/// same per-IP throttle as `/authorize`.
+async fn login(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    Json(params): Json<LoginParams>,
+) -> Response {
+    let now = now_unix();
+    let peer_ip = connect.map(|ConnectInfo(addr)| addr.ip());
+
+    if let Some(ip) = peer_ip
+        && !state.throttle.try_begin(ip, now)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "throttled" })),
+        )
+            .into_response();
+    }
+
+    // Bound concurrent Argon2 work; `try_begin` above already reserved the
+    // throttle slot, so a failed verify needs no further `record_failure`.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
+    let verify_state = state.clone();
+    let username = params.username.clone();
+    let password = params.password.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || verify_state.verify_credentials(&username, &password))
+            .await
+            .ok()
+            .flatten();
+
+    let Some(user) = verified else {
+        return command_error_response(&CommandError::Unauthorized);
+    };
+
+    if let Some(ip) = peer_ip {
+        state.throttle.clear(ip);
+    }
+
+    let refresh_token = match state.issue_refresh(user, now) {
+        Ok(token) => token,
+        Err(_) => {
+            return command_error_response(&CommandError::Other(anyhow::anyhow!(
+                "refresh issue failed"
+            )));
+        }
+    };
+    mint_token_pair(&state, user, refresh_token, now)
+}
+
+/// The JSON body of `POST /admin/api/change-password`.
+#[derive(serde::Deserialize)]
+struct ChangePasswordParams {
+    /// The caller's current password, verified before the change.
+    old_password: String,
+    /// The replacement password.
+    new_password: String,
+}
+
+/// `POST /admin/api/change-password`: a logged-in user changes their OWN
+/// password. Any authenticated token is accepted (no capability required); the
+/// current password is verified first, so a stolen access token alone cannot
+/// change the password. Distinct from the `users:manage` admin reset
+/// (`user_passwd`), which deliberately does not require the old password.
+async fn change_password(
+    State(state): State<AppState>,
+    auth: Authed,
+    Json(params): Json<ChangePasswordParams>,
+) -> Response {
+    if let Err(e) = crate::command::validate_password(&params.new_password) {
+        return command_error_response(&e);
+    }
+
+    let user = auth.user;
+    let Some(name) = state.name_of(user) else {
+        return command_error_response(&CommandError::NotFound);
+    };
+
+    // Verify the current password (blocking argon2) off the async worker,
+    // mirroring the login handler and bounded by the same semaphore so this
+    // authenticated path can't be used to spike Argon2 memory either.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
+    let verify_state = state.clone();
+    let old = params.old_password.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || verify_state.verify_credentials(&name, &old))
+            .await
+            .ok()
+            .flatten();
+    if verified != Some(user) {
+        return command_error_response(&CommandError::Forbidden(
+            "current password is incorrect".to_string(),
+        ));
+    }
+
+    // Hash and store the new password (blocking argon2) off the worker.
+    let set_state = state.clone();
+    let new = params.new_password.clone();
+    let result = tokio::task::spawn_blocking(move || set_state.set_password(user, &new)).await;
+    match result {
+        Ok(Ok(true)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "output": "done" })),
+        )
+            .into_response(),
+        Ok(Ok(false)) => command_error_response(&CommandError::NotFound),
+        _ => command_error_response(&CommandError::Other(anyhow::anyhow!(
+            "failed to set password"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/command: auth required, capability-gated per command
+// ---------------------------------------------------------------------------
+
+/// Map a [`CommandError`] to an HTTP response: the documented status plus a
+/// `{"error": "..."}` JSON body. `Other` is an opaque `500` (no internals
+/// leaked), matching the `/v0` posture.
+fn command_error_response(error: &CommandError) -> Response {
+    let (status, message) = match error {
+        CommandError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
+        CommandError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
+        CommandError::Forbidden(message) => (StatusCode::FORBIDDEN, message.clone()),
+        CommandError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
+        CommandError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
+        CommandError::Other(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server error".to_string(),
+        ),
+    };
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// `POST /admin/api/command`: execute one `AdminCommand` carried as a JSON
+/// body, gated on the caller token's capabilities. The single HTTP door into
+/// the command layer; the CLI is the other.
+///
+/// `cmd.run` is synchronous and, for `Rescan`, runs a seconds-to-minutes
+/// library scan (user-add/passwd's argon2 hashing is similarly blocking but
+/// cheap), so it is offloaded to the blocking pool rather than run directly
+/// on this async handler's tokio worker. `authorize` stays on the worker,
+/// it is cheap and needs `auth.caps` before it moves into the closure.
+async fn admin_command(
+    State(state): State<AppState>,
+    auth: Authed,
+    Json(cmd): Json<AdminCommand>,
+) -> Response {
+    if let Err(error) = authorize(&cmd, &auth.caps) {
+        return command_error_response(&error);
+    }
+    let services = state.services.clone();
+    let roots = state.roots.clone();
+    let metrics = state.metrics.clone();
+    let actor = Actor::User {
+        id: auth.user,
+        caps: auth.caps,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = Ctx {
+            users: &services.users,
+            actor,
+            rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
+            metrics: Some(&metrics),
+        };
+        cmd.run(&ctx)
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(error)) => command_error_response(&error),
+        Err(_join) => command_error_response(&CommandError::Other(anyhow::anyhow!(
+            "admin command task failed"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/upload: auth required, `library:upload` capability-gated
+// ---------------------------------------------------------------------------
+
+/// Cap on the `root` multipart text field. This field is a single filesystem
+/// path, never user-paste scale; a few KiB is generous headroom. Enforced by
+/// reading it via `chunk()` in a bounded loop (see [`read_bounded_root_field`])
+/// rather than `field.text()`, which buffers the whole field unconditionally.
+/// The route's `DefaultBodyLimit` is sized for the `file` field's own stream
+/// cap, so this field needs its own small bound rather than riding on that.
+const MAX_ROOT_FIELD_BYTES: usize = 4096;
+
+/// `POST /admin/api/upload` (multipart/form-data): ingest an uploaded audio
+/// file into a managed root. Requires the `library:upload` capability. The
+/// file field's name is reduced to a bare filename before use, checked for
+/// unsafe characters, then checked against the audio-extension allowlist
+/// BEFORE any bytes are spooled (so a non-audio upload fails fast rather than
+/// streaming up to the size cap to disk first); the bytes are then streamed
+/// to a temp file under a size cap; then the `Upload` command places and
+/// indexes it (re-checking the extension and filename, defense in depth). The
+/// temp file is removed on any failure. The route carries its own
+/// `DefaultBodyLimit` (see [`router`]) sized to the `file` field's stream cap
+/// plus slack, so this handler's own `MAX_UPLOAD_BYTES`/[`MAX_ROOT_FIELD_BYTES`]
+/// checks are the real gates, not axum's much smaller implicit default. Any
+/// field other than `root`/`file` is rejected outright (never read into
+/// memory), and the `root` field itself is read bounded, so neither can become
+/// an OOM vector now that the route accepts a multi-gigabyte body.
+async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Multipart) -> Response {
+    if !Capability::grants(&auth.caps, Capability::LibraryUpload) {
+        return command_error_response(&CommandError::Forbidden(format!(
+            "requires capability {}",
+            Capability::LibraryUpload.scope()
+        )));
+    }
+
+    // Find the file field and an optional `root` text field.
+    let mut root: Option<std::path::PathBuf> = None;
+    let mut subpath: Option<std::path::PathBuf> = None;
+    let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => {
+                return command_error_response(&CommandError::BadRequest(
+                    "malformed multipart".into(),
+                ));
+            }
+        };
+        match field.name() {
+            Some("root") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                if !text.is_empty() {
+                    root = Some(std::path::PathBuf::from(text));
+                }
+            }
+            Some("subpath") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                if !text.is_empty() {
+                    subpath = Some(std::path::PathBuf::from(text));
+                }
+            }
+            Some("file") => {
+                // Reduce the client filename to a single safe component: this
+                // is the real traversal guard, the name comes from the client.
+                let name = field
+                    .file_name()
+                    .map(|n| {
+                        std::path::Path::new(n)
+                            .file_name()
+                            .and_then(|c| c.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .filter(|n| !n.is_empty() && n != "." && n != "..");
+                let Some(name) = name else {
+                    return command_error_response(&CommandError::BadRequest(
+                        "missing or invalid file name".into(),
+                    ));
+                };
+                // Reject an NTFS alternate-data-stream colon or a control
+                // character BEFORE this name is ever used to create a temp
+                // file: not a traversal (the name is already a single
+                // component), but a surprising on-disk entry otherwise.
+                if crate::command::has_unsafe_filename_chars(&name) {
+                    return command_error_response(&CommandError::BadRequest(
+                        "invalid file name".into(),
+                    ));
+                }
+                // Reject a non-audio extension BEFORE spooling the body: without
+                // this, a non-audio upload would stream up to MAX_UPLOAD_BYTES to
+                // disk before the `Upload` command's own (still-kept, defense in
+                // depth) extension check ever ran. Same allowlist both places.
+                if !crate::command::is_audio_ext(std::path::Path::new(&name)) {
+                    return command_error_response(&CommandError::BadRequest(
+                        "unsupported file type".into(),
+                    ));
+                }
+                // Stream to a temp dir file named `name`, capped at MAX_UPLOAD_BYTES.
+                match spool_capped(field, &name).await {
+                    Ok(pair) => spooled = Some(pair),
+                    Err(resp) => return resp,
+                }
+            }
+            _ => {
+                // Do NOT `field.bytes().await` this: that buffers the whole
+                // field unconditionally, and with the route's big body limit
+                // now in place, an unknown field is otherwise an OOM vector.
+                // The `file` and `root` fields are the only expected ones.
+                return command_error_response(&CommandError::BadRequest(
+                    "unexpected field".into(),
+                ));
+            }
+        }
+    }
+
+    let Some((source, _tmp)) = spooled else {
+        return command_error_response(&CommandError::BadRequest("no file field".into()));
+    };
+
+    // Run the Upload command off the async worker (the move + rescan block),
+    // as the authenticated user (matching `admin_command`), not an
+    // over-privileged implicit operator.
+    let services = state.services.clone();
+    let roots = state.roots.clone();
+    let metrics = state.metrics.clone();
+    let cmd = AdminCommand::Upload {
+        source,
+        root,
+        subpath,
+    };
+    let actor = Actor::User {
+        id: auth.user,
+        caps: auth.caps,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = Ctx {
+            users: &services.users,
+            actor,
+            rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
+            metrics: Some(&metrics),
+        };
+        cmd.run(&ctx)
+    })
+    .await;
+    // `_tmp` (the TempDir) is dropped here, cleaning the spooled file up after
+    // the move (and on every earlier return above).
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(e)) => command_error_response(&e),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("upload task failed")))
+        }
+    }
+}
+
+/// Stream `field` to a fresh temp dir as `name`, aborting with `413` if it
+/// exceeds [`crate::command::MAX_UPLOAD_BYTES`]. Returns the spooled path and
+/// its owning `TempDir` (kept alive until the caller finishes moving the file
+/// out; dropping it removes the spooled file, so every error path here and in
+/// the caller cleans up).
+async fn spool_capped(
+    mut field: axum::extract::multipart::Field<'_>,
+    name: &str,
+) -> Result<(std::path::PathBuf, tempfile::TempDir), Response> {
+    use tokio::io::AsyncWriteExt;
+    let dir =
+        tempfile::tempdir().map_err(|e| command_error_response(&CommandError::Other(e.into())))?;
+    let path = dir.path().join(name);
+    let mut file = tokio::fs::File::create(&path)
+        .await
+        .map_err(|e| command_error_response(&CommandError::Other(e.into())))?;
+    let mut total: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                total += chunk.len() as u64;
+                if total > crate::command::MAX_UPLOAD_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(serde_json::json!({"error": "file too large"})),
+                    )
+                        .into_response());
+                }
+                if file.write_all(&chunk).await.is_err() {
+                    return Err(command_error_response(&CommandError::Other(
+                        anyhow::anyhow!("write failed"),
+                    )));
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(command_error_response(&CommandError::BadRequest(
+                    "upload stream error".into(),
+                )));
+            }
+        }
+    }
+    if file.flush().await.is_err() {
+        return Err(command_error_response(&CommandError::Other(
+            anyhow::anyhow!("flush failed"),
+        )));
+    }
+    Ok((path, dir))
+}
+
+/// Read the `root` multipart field's whole value into a `String`, bounded at
+/// [`MAX_ROOT_FIELD_BYTES`]: unlike `field.text()`/`field.bytes()` (which
+/// buffer the entire field unconditionally, however large), this reads via
+/// `chunk()` in a loop and bails with a `400` the moment the accumulated size
+/// would exceed the cap. Non-UTF-8 bytes are replaced (lossy), this field is
+/// a filesystem path, never meaningfully binary.
+async fn read_bounded_root_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+) -> Result<String, Response> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > MAX_ROOT_FIELD_BYTES {
+                    return Err(command_error_response(&CommandError::BadRequest(
+                        "root field too large".into(),
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(command_error_response(&CommandError::BadRequest(
+                    "upload stream error".into(),
+                )));
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// GET /admin/api/library/*: read-only catalog browser, gated on library:manage
+// ---------------------------------------------------------------------------
+
+/// Reject a caller lacking `library:manage` with a `403`, mirroring the upload
+/// handler's gate. Returns the rejection to short-circuit with, or `None` when
+/// the caller is permitted.
+fn require_library_manage(auth: &Authed) -> Option<Response> {
+    if Capability::grants(&auth.caps, Capability::LibraryManage) {
+        None
+    } else {
+        Some(command_error_response(&CommandError::Forbidden(format!(
+            "requires capability {}",
+            Capability::LibraryManage.scope()
+        ))))
+    }
+}
+
+#[derive(Deserialize)]
+struct LibrarySearchParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /admin/api/library/search?q=&limit=`: grouped track/album/artist search.
+/// The catalog read runs on the blocking pool (it materializes track views).
+async fn library_search(
+    State(state): State<AppState>,
+    auth: Authed,
+    Query(params): Query<LibrarySearchParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let query = params.q.unwrap_or_default();
+    let limit = crate::query::clamp_limit(params.limit);
+    match tokio::task::spawn_blocking(move || {
+        crate::query::LibraryQuery::new(&snapshot).search(&query, limit)
+    })
+    .await
+    {
+        Ok(results) => Json(results).into_response(),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("search task failed")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LibraryPageParams {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// `GET /admin/api/library/albums?limit=&offset=`: paged album summaries.
+async fn library_albums(
+    State(state): State<AppState>,
+    auth: Authed,
+    Query(params): Query<LibraryPageParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let limit = crate::query::clamp_limit(params.limit);
+    let offset = params.offset.unwrap_or(0);
+    match tokio::task::spawn_blocking(move || {
+        crate::query::LibraryQuery::new(&snapshot).albums(limit, offset)
+    })
+    .await
+    {
+        Ok(albums) => Json(albums).into_response(),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("albums task failed")))
+        }
+    }
+}
+
+/// `GET /admin/api/library/albums/:id`: one album's detail + tracks, or `404`.
+async fn library_album(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<u32>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    match tokio::task::spawn_blocking(move || crate::query::LibraryQuery::new(&snapshot).album(id))
+        .await
+    {
+        Ok(Some(album)) => Json(album).into_response(),
+        Ok(None) => command_error_response(&CommandError::NotFound),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("album task failed")))
+        }
+    }
+}
+
+/// `GET /admin/api/library/tracks/:id`: one track's full detail, or `404`.
+async fn library_track(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<u32>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    match tokio::task::spawn_blocking(move || crate::query::LibraryQuery::new(&snapshot).track(id))
+        .await
+    {
+        Ok(Some(track)) => Json(track).into_response(),
+        Ok(None) => command_error_response(&CommandError::NotFound),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("track task failed")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LibraryFoldersParams {
+    path: Option<String>,
+}
+
+/// `GET /admin/api/library/folders?path=`: one directory level inside a managed
+/// root (the roots themselves when `path` is absent). `400` when `path` escapes.
+async fn library_folders(
+    State(state): State<AppState>,
+    auth: Authed,
+    Query(params): Query<LibraryFoldersParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let roots = crate::roots::RootsPort::list(state.roots.as_ref());
+    let path = params.path.map(std::path::PathBuf::from);
+    match tokio::task::spawn_blocking(move || {
+        crate::query::list_folder(&roots, path.as_deref(), &snapshot)
+    })
+    .await
+    {
+        Ok(Ok(entries)) => Json(entries).into_response(),
+        Ok(Err(crate::query::FolderError::Outside)) => command_error_response(
+            &CommandError::BadRequest("path is not within a managed root".into()),
+        ),
+        Ok(Err(crate::query::FolderError::Io(_))) => command_error_response(&CommandError::Other(
+            anyhow::anyhow!("could not read folder"),
+        )),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("folders task failed")))
+        }
+    }
 }
 
 #[cfg(test)]

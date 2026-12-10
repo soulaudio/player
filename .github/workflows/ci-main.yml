@@ -1,0 +1,537 @@
+name: CI - Main
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # on-demand (e.g. to validate after re-enabling)
+
+permissions:
+  contents: read
+
+# A newer push to a PR supersedes the older one, so its run is cancelled. On
+# main every commit keeps its own run (its own group: a shared group still lets
+# only one run wait, so a third push would cancel the second's). A release tag
+# waits for "CI success" on its exact commit, and a merge landing right after a
+# release bump used to cancel that commit's CI and fail the release (v0.4.5's
+# first attempt).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: rust (service + host)
+    # Run the whole suite on Linux, Windows, and macOS so platform regressions
+    # (paths, audio backend, toolchain) are caught. fmt + clippy are
+    # platform-independent and run once (Linux); every OS still compiles
+    # everything via `cargo test`.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    defaults:
+      run:
+        shell: bash # available on all three runners; keeps one syntax everywhere
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # soul-player-host links cpal → ALSA on Linux. Windows uses WASAPI and macOS
+      # CoreAudio, which need no extra packages. It also links keyring →
+      # dbus-secret-service → libdbus-sys (the OS keychain / Secret Service),
+      # which needs libdbus-1-dev at build time on Linux, and reqwest →
+      # native-tls → openssl-sys, which needs libssl-dev. (libssl-dev happens to
+      # be preinstalled on ubuntu-latest, so the build passed here without it
+      # while failing on a clean Linux box, it is declared explicitly so this
+      # list is the real dependency set, not the runner image's leftovers.)
+      - name: Audio + keychain + TLS build deps (cpal/ALSA, D-Bus, OpenSSL, Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          # Ubuntu's apt mirrors intermittently stall under GitHub Actions fleet
+          # load (actions/runner-images#14823, #15297), which a single apt-get
+          # surfaces as a hard "Could not wait for server fd" error instead of a
+          # clean retry. Retry update+install so a transient mirror hiccup
+          # self-heals rather than failing the job.
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update \
+              && sudo apt-get install -y -o Acquire::Retries=3 \
+                   libasound2-dev libdbus-1-dev libssl-dev pkg-config; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed, retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
+          echo "::error::apt-get failed after 5 attempts"; exit 1
+
+      - name: Set up Rust components (Linux, for fmt/clippy)
+        if: runner.os == 'Linux'
+        run: rustup component add rustfmt clippy
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            .
+            crates/soul-player-host
+
+      - name: Format (service + host)
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/soul-player-host/Cargo.toml --all -- --check
+
+      - name: Clippy (service + host)
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/soul-player-host/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test (service + host)
+        run: |
+          cargo test
+          cargo test --manifest-path crates/soul-player-host/Cargo.toml
+
+      # macOS real-device e2e for CoreAudio exclusive output, against a BlackHole
+      # virtual device (hosted runners have no audio hardware): every track at its native
+      # rate through the full PlayerHandle stack, honest fallback for over-max rates,
+      # exclusive-off releases hog mode and restores the rate, and strict/non-strict
+      # behaviour when another process hogs the device. BlackHole (GPL-3.0) is a CI-only
+      # fixture, never linked or shipped.
+      - name: Install BlackHole virtual audio device (macOS only)
+        if: runner.os == 'macOS'
+        run: |
+          brew install --cask blackhole-2ch
+          brew install switchaudio-osx
+          sudo killall -9 coreaudiod || true
+          for i in $(seq 1 30); do
+            if system_profiler SPAudioDataType | grep -q "BlackHole 2ch"; then break; fi
+            sleep 1
+          done
+          system_profiler SPAudioDataType | grep -q "BlackHole 2ch" || { echo "::error::BlackHole did not load"; exit 1; }
+          # native_rate_hardware_e2e plays on the system default.
+          SwitchAudioSource -s "BlackHole 2ch" -t output
+
+      - name: CoreAudio exclusive e2e on BlackHole (macOS only)
+        if: runner.os == 'macOS'
+        env:
+          SOUL_CA_DEVICE: BlackHole 2ch
+        run: >
+          cargo test --manifest-path crates/soul-player-host/Cargo.toml
+          --test coreaudio_exclusive_e2e --test native_rate_hardware_e2e --
+          --ignored --nocapture --test-threads=1
+
+  rune:
+    name: rune (native UI head)
+    # The UI head's interaction tests click focusable controls, which routes
+    # through rune's window/GPU/accessibility stack. Linux provides it headlessly
+    # (Xvfb + software Vulkan + accesskit-unix) and macOS has Metal + a login
+    # session; the headless Windows runner has no window session, so a focus
+    # change on click aborts the process (STATUS_ACCESS_VIOLATION). The rune head
+    # still builds + bundles on Windows (release.yml) and runs on a real Windows
+    # desktop: only this headless UI test run skips it. The Windows-sensitive
+    # logic (paths, audio backend, config) is covered by the `rust` job on all
+    # three OSes.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Rune = wgpu + winit. The headless tests don't open a window, but on Linux
+      # the test binary still needs GPU/windowing libs + a software Vulkan adapter
+      # (Lavapipe via mesa-vulkan-drivers) under Xvfb to link/initialize. Windows
+      # and macOS link their native windowing/graphics and run `cargo test`
+      # directly. Plus ALSA for the host's cpal on Linux.
+      - name: GPU/windowing deps + software Vulkan (Linux only)
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          # Retry update+install so a transient Ubuntu apt-mirror stall
+          # (actions/runner-images#14823) self-heals rather than failing the job.
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update \
+              && sudo apt-get install -y -o Acquire::Retries=3 \
+                   libxkbcommon-x11-0 libxkbcommon-dev libwayland-dev libxcb1-dev \
+                   mesa-vulkan-drivers vulkan-tools libasound2-dev libdbus-1-dev libssl-dev pkg-config xvfb; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed, retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
+          echo "::error::apt-get failed after 5 attempts"; exit 1
+
+      # `cargo xtask perf` (below) builds the ROOT workspace's `xtask` binary too (it is
+      # the root workspace's alias, `app` being its own independent workspace), so this
+      # caches both: `.` (xtask, stable toolchain) and `app` (the UI head + benches,
+      # nightly toolchain). Mirrors perf.yml's identical scoping.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            .
+            app
+
+      # app/rust-toolchain.toml pins the nightly (rune uses unstable compiler
+      # features); the first cargo invocation auto-installs it. fmt + clippy are
+      # platform-independent, so they run once (Linux).
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test (headless)
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a cargo test
+          else
+            cargo test
+          fi
+
+      # Performance suite, PR tier (nav-latency-report B1 / responsiveness-audit F-Q1 /
+      # Resp-D Fix 1 / decoder-perf Resp-F, consolidated): a RELEASE run of every `bench_pr_*`
+      # test under app/src/perf/ (nav first-paint, queue op latency + steady-tick memo, scans
+      # dedup, decoder parity/alloc/throughput, load warm-vs-cold), driven by `cargo xtask perf
+      # --tier pr` so the local dev command and the CI gate are the exact same invocation. Each
+      # bench hard-asserts a runner-independent invariant or ratio, never an absolute wall-clock
+      # figure, with the sole sanctioned exception of the 16 ms single-frame paint deadline in
+      # `bench_pr_nav_first_paint` (see app/src/perf/mod.rs's gating-philosophy doc comment).
+      # Release-only + deterministic: the synthetic layer needs no real library; `bench_real_*`
+      # benches are a separate, unrun layer (SOUL_MEDIA_BENCH_LIB is stripped by the xtask
+      # outside `--local`). Output is teed to a log so the follow-up step can build a step-summary
+      # table; `set -o pipefail` keeps a non-zero xtask exit failing the job even through the pipe.
+      # `cargo xtask` is the ROOT workspace's alias (`.cargo/config.toml`: `run --package xtask --`);
+      # `app` has its own `[workspace]` marker (an independent workspace, see xtask/src/gate.rs's
+      # module doc), so this step overrides the job's `app` default working-directory back to the
+      # repo root. xtask itself cd's into `app` for the actual `cargo test` invocation.
+      - name: Performance suite (PR tier, release)
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          set -o pipefail
+          xvfb-run -a cargo xtask perf --tier pr 2>&1 | tee perf-pr.log
+
+      # Always runs (even after the gate above fails) so a regression's actual numbers are visible
+      # without digging through the raw log: scrapes the `PERF area/name metric=value [n=N]` lines
+      # the perf! macro emits (app/src/perf/mod.rs) into a markdown table in the job's step summary.
+      # Same working-directory override as above: perf-pr.log was written at the repo root.
+      - name: Performance suite summary (release)
+        if: always() && runner.os == 'Linux'
+        working-directory: .
+        run: |
+          {
+            echo "### Performance suite (PR tier)"
+            echo
+            echo "| area/name | metric | value | n |"
+            echo "|---|---|---|---|"
+            if [ -f perf-pr.log ]; then
+              grep -o 'PERF .*' perf-pr.log | while read -r _ area_name rest; do
+                metric=${rest%%=*}
+                value_n=${rest#*=}
+                value=${value_n%% n=*}
+                case "$value_n" in
+                  *" n="*) n=${value_n##* n=} ;;
+                  *) n="" ;;
+                esac
+                echo "| $area_name | $metric | $value | $n |"
+              done
+            else
+              echo "| (no perf-pr.log found) | | | |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # macOS e2e against the system Now Playing service (what Control Center, the lock
+      # screen, media keys and AirPods read/drive): the real app autoplays silent tagged
+      # tracks into a BlackHole output; `media-control` asserts metadata + artwork and
+      # sends remote commands: shared, then hog-mode exclusive. Non-blocking until it has
+      # been seen green on hosted runners (needs a GUI login session for MediaRemote).
+      - name: Now Playing e2e (macOS only)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        working-directory: .
+        run: |
+          brew install media-control switchaudio-osx
+          brew install --cask blackhole-2ch
+          sudo killall -9 coreaudiod || true
+          for i in $(seq 1 30); do
+            system_profiler SPAudioDataType | grep -q "BlackHole 2ch" && break; sleep 1
+          done
+          SwitchAudioSource -s "BlackHole 2ch" -t output
+          scripts/e2e-now-playing-macos.sh
+          EXCLUSIVE=1 scripts/e2e-now-playing-macos.sh
+
+  # The app built for Windows. The `rune` job cannot run the UI tests there
+  # (a headless Windows runner has no window session), so before this nothing in
+  # CI compiled the app for Windows at all, and a lockfile refresh that broke
+  # only the Windows build (gpu-allocator resolved against `windows` 0.54 while
+  # wgpu-hal used 0.62, so D3D12 types did not line up) was first seen by a
+  # release rehearsal. A check of every target is enough to catch that class.
+  rune-windows:
+    name: rune (Windows build)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: app
+
+      - name: Check (all targets)
+        run: cargo check --locked --all-targets
+
+  rune-wayland:
+    name: rune (Wayland)
+    # The `rune` job above runs under Xvfb, X11 only. Wayland is the default
+    # session on most current Linux desktops AND a materially different path:
+    # winit picks a different backend, wgpu a different surface, and (the reason
+    # this job exists) Rune places no window controls there, so the app draws its
+    # own. A Wayland-specific regression is invisible to an Xvfb run by
+    # construction, which is exactly how the "no _ [] X on Wayland" bug shipped.
+    #
+    # wlroots' headless backend gives a real compositor with no monitor and no
+    # input hardware; `WLR_RENDERER=pixman` keeps the COMPOSITOR off the GPU,
+    # while the app still gets software Vulkan from mesa (Lavapipe).
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Wayland compositor + build deps
+        working-directory: .
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update \
+              && sudo apt-get install -y -o Acquire::Retries=3 \
+                   sway \
+                   libxkbcommon-dev libwayland-dev libxcb1-dev \
+                   mesa-vulkan-drivers vulkan-tools \
+                   xwayland pulseaudio pulseaudio-utils libasound2-plugins dbus-x11 \
+                   libasound2-dev libdbus-1-dev libssl-dev pkg-config; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed, retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
+          echo "::error::apt-get failed after 5 attempts"; exit 1
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: app
+
+      - name: Test (headless Wayland)
+        # The suite runs as a CHILD of sway (its config's `exec`) so it inherits
+        # the compositor's full session environment, both WAYLAND_DISPLAY and
+        # the Xwayland DISPLAY. That matters: a real Wayland desktop always has
+        # Xwayland running, winit still prefers Wayland when WAYLAND_DISPLAY is
+        # set, and parts of the suite wedge in a Wayland session with no X at
+        # all: a configuration no actual user has.
+        #
+        # Presetting WAYLAND_DISPLAY instead would make sway try to NEST inside
+        # an existing compositor rather than take its headless backend.
+        #
+        # `timeout` bounds the whole thing: a wedged compositor or test must
+        # FAIL the job, never hang it until GitHub's own limit.
+        run: |
+          # A runner has no XDG_RUNTIME_DIR of its own, and BOTH the audio server
+          # and the compositor put their sockets there, if they disagree, the app
+          # finds no sink and the session E2E sees a player that never plays.
+          export XDG_RUNTIME_DIR=/tmp/soul-ci-runtime
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+          unset WAYLAND_DISPLAY DISPLAY
+          rm -f /tmp/test-status
+
+          # The whole session, audio server included, runs inside ONE
+          # `dbus-run-session`, as a script file rather than a nested-quoted
+          # `sh -c`. PulseAudio is a session service: started outside this bus it
+          # is a different session, and clients inside it get "Connection
+          # refused" however healthy the daemon looks from the step that spawned
+          # it. That is exactly what the first version of this job did.
+          cat > /tmp/run-tests.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -o pipefail
+          cd "$GITHUB_WORKSPACE/app"
+
+          # A CI runner has NO sound card, and the session E2E needs playback to
+          # really run: the player's offline sink can't stand in, because it
+          # discards writes with no backpressure, so a track "plays" instantly and
+          # there is never a playing state to observe. A PulseAudio null sink is
+          # the portable answer: `snd-dummy` is not in the runner image's kernel
+          # modules. `libasound2-plugins` supplies the ALSA->Pulse bridge cpal opens.
+          # Started in the FOREGROUND, backgrounded by the shell, with its log on
+          # stderr: `pulseaudio -D` daemonizes through a fork whose startup
+          # failures never reached this log, which is why the first attempts here
+          # failed with a bare "Connection refused" and nothing to diagnose.
+          # `module-native-protocol-unix` is NOT optional here: `-n` skips
+          # `default.pa`, which is what normally loads it, so without this the
+          # daemon starts and runs happily while listening on nothing at all: 
+          # every client gets "Connection refused" from a process that looks
+          # perfectly healthy in `ps`. That is precisely what failed here before.
+          pulseaudio --exit-idle-time=-1 --disallow-exit -n \
+            --log-target=stderr --log-level=notice \
+            --load="module-native-protocol-unix" \
+            --load="module-null-sink sink_name=ci_sink" \
+            --load="module-always-sink" &
+          pulse_pid=$!
+
+          # Poll rather than assume readiness: the daemon has to bind its socket
+          # and load both modules before a client can connect, and a race here
+          # looks exactly like a broken sink.
+          # `pactl info` is the real check, it proves a CLIENT in this session
+          # can reach the daemon, which `pulseaudio --check` does not.
+          for _ in $(seq 1 30); do
+            pactl info >/dev/null 2>&1 && break
+            kill -0 "$pulse_pid" 2>/dev/null || break
+            sleep 1
+          done
+          if ! pactl info; then
+            echo "::error::no reachable PulseAudio sink in this session"
+            # Without a sink every playback assertion fails for a reason that is
+            # not a code bug, so stop here, and say what was actually running.
+            jobs -l || true
+            exit 1
+          fi
+
+          cargo test --locked \
+            && cargo test --locked --test linux_session_e2e -- --ignored --test-threads=1
+          SCRIPT
+          chmod +x /tmp/run-tests.sh
+
+          # `dbus-run-session` gives the app a session bus: without one it
+          # publishes no MPRIS session, and every assertion in the session E2E
+          # would have nothing to read.
+          cat > /tmp/sway-ci.conf <<'CONF'
+          default_border none
+          exec "dbus-run-session -- /tmp/run-tests.sh; echo $? > /tmp/test-status; swaymsg exit"
+          CONF
+          timeout 30m sway -c /tmp/sway-ci.conf || true
+          status=$(cat /tmp/test-status 2>/dev/null || echo 1)
+          echo "cargo test exited $status"
+          exit "$status"
+
+  admin-ui:
+    name: admin UI (build + test)
+    # The soul-server admin UI is an npm/Vite project embedded into the binary
+    # by rust-embed. The Rust `rust` job compiles the server with
+    # `#[allow_missing]`, so it is green without a build; this job type-checks,
+    # unit-tests, and production-builds the frontend so a broken UI fails CI.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/soul-server/admin-ui
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/soul-server/admin-ui/package-lock.json
+      - run: npm ci
+      - name: Type-check, unit test, build
+        run: npm run build && npm test
+
+  prose:
+    name: prose style
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      # The pre-commit hook runs this too, but hooks are opt-in per clone and
+      # a PR can be authored in the GitHub UI, so the gate lives here as well.
+      - name: No em dashes
+        run: sh scripts/check-em-dashes.sh
+
+  installer-banner:
+    name: installer banner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      # The installer's presentation layer (packaging/install.sh banner): shell
+      # lint, then the network-free banner tests. --severity=warning ignores the
+      # two pre-existing SC2086 info notes on $curl_retry while still failing on
+      # any new warning or error. test-banner.sh re-runs itself under dash
+      # (Ubuntu's /bin/sh) to catch bashisms sh tolerates.
+      - name: Lint and test the installer banner
+        run: |
+          shellcheck --severity=warning -s sh packaging/install.sh packaging/test-banner.sh
+          sh packaging/test-banner.sh
+
+  ci-success:
+    name: CI success
+    runs-on: ubuntu-latest
+    needs:
+      [rust, rune, rune-windows, rune-wayland, admin-ui, prose, installer-banner]
+    if: always()
+    steps:
+      - name: Require all checks to pass
+        # For a matrix job, `needs.<job>.result` is success only when EVERY matrix
+        # leg (ubuntu/windows/macos) succeeded: so this gate covers all platforms.
+        #
+        # The gate stays strict: anything other than success fails it, because
+        # "we don't know" is not "it passed". What changed is that it now SAYS
+        # which job and in what way, because `cancelled` and `failure` call for
+        # opposite responses and the old message ("a required CI job failed")
+        # could not tell them apart.
+        #
+        # A cancelled job is usually a hosted-runner shortage, macOS especially:
+        # the job sits with zero steps until GitHub gives up. Nothing is wrong
+        # with the code and the remedy is `gh run rerun <id> --failed`. Reading
+        # that as a real failure sends you looking for a bug that is not there;
+        # it cost three separate diagnoses in one afternoon to learn that.
+        run: |
+          bad=0
+          for pair in "prose=${{ needs.prose.result }}" \
+                      "rust=${{ needs.rust.result }}" \
+                      "rune=${{ needs.rune.result }}" \
+                      "rune-windows=${{ needs.rune-windows.result }}" \
+                      "rune-wayland=${{ needs.rune-wayland.result }}" \
+                      "admin-ui=${{ needs.admin-ui.result }}" \
+                      "installer-banner=${{ needs.installer-banner.result }}"; do
+            job=${pair%%=*}
+            result=${pair#*=}
+            case "$result" in
+              success)
+                printf '  ok         %s\n' "$job"
+                ;;
+              cancelled)
+                echo "::error::$job was CANCELLED, not failed, it never ran to completion."
+                echo "           Usually a hosted-runner shortage (check whether the job has"
+                echo "           zero steps). Re-run it: gh run rerun \$GITHUB_RUN_ID --failed"
+                bad=1
+                ;;
+              skipped)
+                echo "::error::$job was SKIPPED, a required job must actually run."
+                bad=1
+                ;;
+              *)
+                echo "::error::$job: $result, a real failure; read its log."
+                bad=1
+                ;;
+            esac
+          done
+          [ "$bad" = 0 ] || exit 1
+          echo "all green"

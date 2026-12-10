@@ -1,0 +1,209 @@
+@import "tailwindcss";
+
+/*
+ * Soul Audio brand palette, ported verbatim from app/src/theme.rs (Day/Night).
+ * The Rune head decodes these hex literals to linear sRGB for the GPU; the
+ * browser wants plain sRGB, so the hex values drop straight in with no
+ * conversion. This file is the single source for both the app and the
+ * (Phase D) server-rendered login page.
+ */
+:root {
+  --bg: #fbfaf8;
+  --fg: #2c2621;
+  --card: #f7f6f2;
+  --primary: #563c29;
+  --accent: #c07859;
+  --muted: #f0eeea;
+  --border: #e5e1dc;
+  --text-secondary: #6b6157;
+  --online: #4f8a5b;
+  --warning: #b5811f;
+  --danger: #b23a32;
+  --format-lossless: #3f7cab;
+  --format-dsd: #8a4fa3;
+  /*
+   * Text drawn on top of --accent. Both themes use a mid-to-bright accent
+   * swatch (terracotta / amber), so one dark, warm foreground reads cleanly
+   * on either; it does not need its own light/dark split.
+   */
+  --accent-foreground: #1b140f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #110f1a;
+    --fg: #e9e9ed;
+    --card: #1b1825;
+    --primary: #ac94db;
+    --accent: #dd9a3c;
+    --muted: #221f2d;
+    --border: #2a2735;
+    --text-secondary: #9a94ab;
+    --online: #7fd99a;
+    --warning: #e3b655;
+    --danger: #e2726a;
+    --format-lossless: #7fb8e8;
+    --format-dsd: #c678dd;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #110f1a;
+  --fg: #e9e9ed;
+  --card: #1b1825;
+  --primary: #ac94db;
+  --accent: #dd9a3c;
+  --muted: #221f2d;
+  --border: #2a2735;
+  --text-secondary: #9a94ab;
+  --online: #7fd99a;
+  --warning: #e3b655;
+  --danger: #e2726a;
+  --format-lossless: #7fb8e8;
+  --format-dsd: #c678dd;
+}
+
+:root[data-theme="light"] {
+  --bg: #fbfaf8;
+  --fg: #2c2621;
+  --card: #f7f6f2;
+  --primary: #563c29;
+  --accent: #c07859;
+  --muted: #f0eeea;
+  --border: #e5e1dc;
+  --text-secondary: #6b6157;
+  --online: #4f8a5b;
+  --warning: #b5811f;
+  --danger: #b23a32;
+  --format-lossless: #3f7cab;
+  --format-dsd: #8a4fa3;
+}
+
+/* Expose the tokens to Tailwind v4 utilities (bg-bg, text-fg, border-border, ...). */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
+  --color-card: var(--card);
+  --color-primary: var(--primary);
+  --color-accent: var(--accent);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-text-secondary: var(--text-secondary);
+  --color-online: var(--online);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-format-lossless: var(--format-lossless);
+  --color-format-dsd: var(--format-dsd);
+  --color-accent-foreground: var(--accent-foreground);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+/* Interactive controls read as interactive: a pointer cursor on anything
+   clickable, and the default arrow once it is disabled. */
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+label:has(input[type="checkbox"]),
+summary {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+/* Scrollbars follow the palette rather than the OS default, so they read as
+   part of the surface in both light and dark. Firefox uses scrollbar-color;
+   the ::-webkit rules cover Chromium and Safari. */
+* {
+  scrollbar-color: var(--border) transparent;
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  background-clip: content-box;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--text-secondary);
+  background-clip: content-box;
+}
+
+/* Slimmer bars on phones, where a 10px track eats real estate. Firefox is
+   already at its thinnest ("thin"); this narrows the Chromium/Safari track. */
+@media (max-width: 639px) {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+}
+
+/* Below the sm breakpoint, reflow wide data tables into stacked cards so they
+   never need sideways scrolling on a phone: the header row is hidden and each
+   cell shows its column label (from data-label) beside (or above) its value.
+   Scoped to tables opting in with `data-responsive`. */
+@media (max-width: 639px) {
+  table[data-responsive] thead {
+    display: none;
+  }
+
+  table[data-responsive] tr {
+    display: block;
+    border-bottom: 1px solid var(--border);
+    padding: 0.25rem 0;
+  }
+
+  table[data-responsive] tr:last-child {
+    border-bottom: 0;
+  }
+
+  table[data-responsive] td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.5rem 1.25rem;
+  }
+
+  table[data-responsive] td::before {
+    content: attr(data-label);
+    flex-shrink: 0;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  /* Cells whose content is a wrapping group (capability badges, row actions)
+     stack under their label rather than fighting for width beside it. */
+  table[data-responsive] td[data-cell="stack"] {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+}

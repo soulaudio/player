@@ -44,12 +44,14 @@ mod app_location;
 mod arch_tests;
 mod config;
 mod covers;
+mod history;
 #[cfg(test)]
 mod i18n_tests;
 mod logging;
+mod lyrics;
 mod media;
 #[cfg(test)]
-mod media_bench;
+mod perf;
 #[cfg(unix)]
 mod signal_quit;
 mod uninstall;
@@ -64,6 +66,7 @@ mod open_files;
 mod organize_job;
 mod playlists;
 mod plural;
+mod radio;
 mod report;
 mod scans;
 mod shortcuts;
@@ -156,6 +159,9 @@ pub(crate) enum Route {
     /// The full-page Now Playing view (large cover + the live play queue),
     /// reached by clicking the now-playing row in the player panel.
     NowPlaying,
+    /// The full-page synced-lyrics view (Spotify-style), reached by the sidebar
+    /// microphone. Shows the now-playing track's lyrics; `State::lyrics` holds them.
+    Lyrics,
     Settings,
 }
 
@@ -239,15 +245,15 @@ pub(crate) fn prefetch_viewer(s: &State) {
     let Some(model) = s.scan_model(&v.album) else {
         return;
     };
-    let host = s.host.clone();
     let last = model.items.len().saturating_sub(1);
     for i in [v.cur.saturating_sub(1), v.cur, (v.cur + 1).min(last)] {
         if let Some(item) = model.items.get(i) {
+            // Warm the wrapper's cache for the shown page and its neighbours (core's
+            // `MediaStore` owns the host and wakes the view via `on_ready` when each
+            // full-size decode lands), so Previous/Next land on a decoded image.
             let _ = s.media.scan_image(
                 item,
                 v.album,
-                &host,
-                s.app_handle.clone(),
                 media::DisplaySize {
                     px: 2048.0,
                     scale: 2.0,
@@ -310,6 +316,11 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
     }
 }
 
+/// Upper bound on the navigation back-stack. Deep browsing (every album/artist/genre visited
+/// in a session) would otherwise grow `nav_history` without bound; a user never steps back
+/// through more than a handful of entries, so the oldest beyond this are dropped.
+const NAV_HISTORY_CAP: usize = 64;
+
 /// One entry in the navigation back-stack: a full location (route + which
 /// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
 #[derive(Clone, PartialEq)]
@@ -353,6 +364,10 @@ pub(crate) fn navigate_to(
     let current = here(s);
     if current != target {
         s.nav_history.push(current);
+        if s.nav_history.len() > NAV_HISTORY_CAP {
+            let overflow = s.nav_history.len() - NAV_HISTORY_CAP;
+            s.nav_history.drain(0..overflow);
+        }
     }
     s.route = route;
     s.open_album = open_album;
@@ -559,6 +574,86 @@ pub(crate) enum ScanReady {
     Ready(Option<std::rc::Rc<scans::ScanModel>>),
 }
 
+/// The Home page's memoized pick layer (see [`State::home_picks`]): the
+/// crate-digging strip's album picks, as indices into [`State::grouped_albums`],
+/// computed ONCE per `(library_fingerprint, home_seed)` so a ~8Hz re-render never
+/// repeats the O(albums) rediscovery sample.
+pub(crate) struct HomePicks {
+    /// The crate-digging band's rediscovery-biased picks (steered away from
+    /// recently played albums).
+    pub(crate) crate_albums: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::home_picks`] recomputes (cache MISSes), so a test can
+    /// assert the pick layer is memoized by `(library_fingerprint, home_seed)`: a
+    /// repeated read over an unchanged library/seed must not advance this. Test-only,
+    /// so the shipped binary carries no counter. Mirrors `views::queue::ROW_BUILDS`.
+    static HOME_PICK_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::home_picks`] recomputes since the last
+/// [`reset_home_pick_builds`]. Test-only probe for the "memoized by
+/// `(fingerprint, seed)`" assertion.
+#[cfg(test)]
+pub(crate) fn home_pick_builds() -> u32 {
+    HOME_PICK_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the Home-pick recompute probe (see [`home_pick_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_home_pick_builds() {
+    HOME_PICK_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the Home-pick recompute probe from inside [`State::home_picks`]'s cache-miss arm.
+#[inline]
+fn note_home_pick_build() {
+    #[cfg(test)]
+    HOME_PICK_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+/// The Home genre-discovery section's pick (Task 2): a randomly chosen genre and up
+/// to [`views::home::GENRE_DISC_MAX`] of its albums, as indices into
+/// [`State::grouped_albums`]. Computed ONCE per `(library_fingerprint,
+/// home_genre_seed)`, a seed distinct from [`HomePicks`]' own `home_seed` so the
+/// discovery section can also rotate on its own ~3-minute timer (see the
+/// `Event::Tick` arm of [`State::apply`]), not only alongside the global manual
+/// refresh control (`refresh_home_all`, which bumps both seeds at once).
+pub(crate) struct GenreDiscovery {
+    pub(crate) genre: String,
+    pub(crate) albums: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::home_genre_pick`] recomputes (cache MISSes), mirroring
+    /// [`HOME_PICK_BUILDS`] for the genre-discovery pick layer.
+    static HOME_GENRE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::home_genre_pick`] recomputes since the last
+/// [`reset_home_genre_builds`]. Test-only probe mirroring [`home_pick_builds`].
+#[cfg(test)]
+pub(crate) fn home_genre_builds() -> u32 {
+    HOME_GENRE_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the Home-genre-pick recompute probe (see [`home_genre_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_home_genre_builds() {
+    HOME_GENRE_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the Home-genre-pick recompute probe from inside [`State::home_genre_pick`]'s
+/// cache-miss arm.
+#[inline]
+fn note_home_genre_build() {
+    #[cfg(test)]
+    HOME_GENRE_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -607,15 +702,11 @@ struct State {
     /// first album-detail request of a fresh visit re-lists the album's side set off the UI
     /// thread and rebuilds the cached model when its digest moved; set once that lands.
     scan_revalidated: std::cell::Cell<bool>,
-    /// A shared `Rc` snapshot of the library for the virtualized Tracks list, so its
-    /// per-row closures index the track data by `Rc` instead of CLONING every
-    /// visible track every frame, a million clones/frame otherwise. Rebuilt only
-    /// when the library changes (keyed by the same fingerprint as the groupings).
-    library_rc_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[TrackView]>)>>,
-    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders (the
-    /// `Rc` snapshot above is `!Send`). Rebuilt only when the library changes (same
-    /// fingerprint key), so a warm build borrows nothing from `State` and the snapshot
-    /// copy is paid once per change, off any per-frame path.
+    /// A single shared `Arc` snapshot of the library, serving BOTH the virtualized Tracks list
+    /// (whose per-row closures index it instead of cloning every visible track per frame) AND the
+    /// off-thread warm builders (`Arc` is `Send`, so one snapshot covers both; a prior design kept
+    /// a separate `Rc` copy for the UI, a second full library copy at 1M-track scale). Rebuilt
+    /// only when the library changes (keyed by the same fingerprint as the groupings).
     library_arc_cache: std::cell::RefCell<Option<(u64, std::sync::Arc<[TrackView]>)>>,
     /// The off-UI-thread builder for the cold first-visit models (album/artist
     /// groupings, playlist resolution, album scan model). See [`warm::Warmer`]. Wired
@@ -674,11 +765,6 @@ struct State {
     /// ([`playlists::PlaylistStore::load`]). Every mutation
     /// (create/rename/delete/reorder) persists through the store itself.
     playlists: playlists::PlaylistStore,
-    /// User-uploaded custom covers for artists/albums (the old app's "Edit
-    /// Artwork"), loaded from `<config>/covers` at startup. A set cover wins
-    /// over the generated/embedded art everywhere that artist/album appears
-    /// (grid cards + detail heroes). Mirrors the playlist custom-cover store.
-    covers: covers::CoverStore,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -752,6 +838,58 @@ struct State {
     position_secs: f64,
     duration_secs: f64,
     playing: bool,
+    /// The per-device listening-history log plus its tick-to-`PlayEvent`
+    /// recorder, gated by the Settings -> Music Data "Record listening
+    /// history" toggle. Loaded from `history.bin` in [`State::new`], driven by
+    /// [`State::record_tick`] (hooked at the top of the `Event::Tick` arm) and
+    /// best-effort finalized on app exit (`flush_on_exit`).
+    history: history::HistoryStore,
+    /// Settings -> Music Data -> Listening History "Clear history"
+    /// destructive-action confirm step: `true` while the confirm is shown.
+    /// `None`-like default is `false` (closed).
+    history_clear_confirm: bool,
+    /// A frame-interpolated playhead (seconds): snapped to `position_secs` on every
+    /// 8 Hz `Tick`, advanced by the frame delta in between while playing. The lyrics
+    /// highlight + auto-scroll read THIS (via `views::lyrics::active_line`) so a line
+    /// lights on time instead of up to one tick (~125 ms) late.
+    playhead_interp: f64,
+    /// The single-slot lyrics cache for the now-playing track (an off-thread fetch
+    /// kicked on every track change). The lyrics surfaces read it; `None`-slot means
+    /// loading, absent, or nothing playing. See [`crate::lyrics::LyricsCache`].
+    lyrics: crate::lyrics::LyricsCache,
+    /// The lyrics auto-scroll, stepped by hand (backend ticks commit with `tx.instant()`,
+    /// which snaps rune's own scroll glide, so we animate it ourselves like the Now
+    /// Playing crossfade). `lyrics_scroll_y` is the current offset; the view stashes the
+    /// offset that centres the active line in `lyrics_target_y` (a `Cell`, written from
+    /// the pure view) and `lyrics_scroll_poll` springs the former toward it each frame.
+    /// `lyrics_scroll_primed` is cleared on a track change / leaving the surface so the
+    /// first frame snaps instead of gliding from a stale position.
+    lyrics_scroll_y: f32,
+    lyrics_target_y: std::cell::Cell<f32>,
+    lyrics_scroll_primed: bool,
+    /// The active lyric line the scroll poll last saw, so it re-renders the lyric list
+    /// ONLY when the active line changes (for the highlight + a fresh centre target),
+    /// not every frame. The scroll glide itself only repaints (cheap `scroll_to_y`), so
+    /// forcing a full rebuild per frame is what made the animation stutter.
+    lyrics_active: Option<usize>,
+    /// Whether the lyrics auto-scroll (follow the active line). A manual wheel/scroll
+    /// PAUSES it (so it stops yanking back to the active line while you read ahead);
+    /// clicking a lyric line resumes it (and a track change). See `lyrics_scroll_poll`.
+    lyrics_autoscroll: bool,
+    /// The lyric line the pointer is currently over (tracked via each line's
+    /// `on_hover_change`), so the view can brighten it by opacity. `None` when not
+    /// hovering any line.
+    lyrics_hovered: Option<usize>,
+    /// A user sync nudge (milliseconds) added to the playhead when picking the active
+    /// lyric line, so a `.lrc` timed to a different master than this file can be pulled
+    /// into alignment live (`+` leads / earlier, `-` lags / later, `0` resets, on the
+    /// lyrics page). Positive = lyrics appear sooner. See `views::lyrics::active_line`.
+    lyrics_nudge_ms: i32,
+    /// Whether the sync popover's offset value is being typed, and the edit buffer
+    /// (mirrors `eq_edit`/`eq_edit_buf`): double-clicking the value opens it, Enter or
+    /// blur commits the parsed seconds via `commit_lyrics_sync`.
+    lyrics_sync_editing: bool,
+    lyrics_sync_buf: rune::TextEdit,
     /// Whether the window is maximized (or full screen), so the title bar can
     /// show the RESTORE glyph in place of maximize, the same swap Windows
     /// makes on its native caption button.
@@ -789,6 +927,11 @@ struct State {
     queue_drag: Option<(usize, usize)>,
     context_pos: u32,
     context_len: u32,
+    /// "Previously played": the context tracks BEHIND the current position, OLDEST-first,
+    /// `(track_id, natural position)`, from the backend's `Event::Queue` (projected from position,
+    /// so it un-greys on rewind). Rendered greyed as the Now Playing page's "Previously played"
+    /// band; clicking a row sends `Command::Goto(pos)` to rewind to it. Empty elsewhere.
+    previously_played: Vec<(u32, u32)>,
     /// The current track's decode→output chain (source/rate/bits/ReplayGain/
     /// resample), from the backend's `Event::SignalPath`. `None` when nothing
     /// plays. Rendered as the now-playing signal-path line.
@@ -878,9 +1021,17 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
+    /// Which artist credits the Artists list groups by (Roon-style Main / Performers /
+    /// All-credits). Persisted (Settings -> Appearance); folded into
+    /// [`State::artists_fingerprint`] so every artist memo (grid, discography, search)
+    /// invalidates when it changes.
+    artist_credit_view: config::ArtistCreditView,
     /// Settings -> Behavior: when the window is closed, keep running in the system tray
     /// (still playing) instead of quitting. Persisted; drives [`close_action`] in `on_close`.
     minimize_to_tray: bool,
+    /// Settings -> Music Data: after the queue ends, autoplay a radio of similar tracks.
+    /// Persisted; opt-in (default off), see ADR 0001.
+    radio_autoplay: bool,
     /// Whether the one-time "still running in the tray" hint has been shown (persisted),
     /// so it never repeats across sessions.
     tray_hint_seen: bool,
@@ -897,9 +1048,13 @@ struct State {
     /// LUFS). `None` = the plain baked-axis order. Loudness is joined from the live cache,
     /// not a baked axis, so this sort runs in memory and is re-applied on each refresh.
     loudness_sort: Option<LoudnessKey>,
-    /// Set when a `TrackLoudnessAnalyzed` event arrives; the next Tick re-fetches the library
+    /// Set when a `TrackLoudnessAnalyzed` event arrives; a later Tick re-fetches the library
     /// so the loudness/DR column fills in, coalescing a sweep's event burst.
     loudness_dirty: bool,
+    /// When the library was last re-fetched for loudness. A full sweep keeps `loudness_dirty`
+    /// set every tick, so the re-fetch (an O(library) `views_by` + re-group) is THROTTLED to a
+    /// few Hz against this, not run at the full 8 Hz tick rate during the whole sweep.
+    loudness_last_refresh: Option<std::time::Instant>,
     /// The background loudness sweep's remaining work (from `Tick.analysis_pending`), shown as
     /// an "Analyzing N tracks" line in the Settings loudness section while > 0.
     analysis_pending: u32,
@@ -1068,6 +1223,11 @@ struct State {
     /// The chosen output device (persisted), rendered by Settings → Output;
     /// `None` = follow the system default. Applies to the next playback session.
     output_device: Option<String>,
+    /// The live active device from the backend, distinct from the user's pinned
+    /// `output_device`: reflects both a manual pick AND a follow-default auto-switch,
+    /// refreshed every tick from [`soul_player_host::PlayerHandle::output_device`].
+    /// `None` = the system default is in effect.
+    output_device_active: Option<String>,
     /// The output devices enumerated from the host, the picker's choices. Enumerated
     /// OFF the UI thread (cpal's WASAPI enumeration can take seconds on a Bluetooth-heavy
     /// system) and refreshed on a loop, so this starts seeded with just the selected device
@@ -1089,9 +1249,6 @@ struct State {
     /// `pending_open` (their track ids would be resolved against a library that's about to
     /// be replaced) and are opened when it lands (`apply_startup_scan`).
     startup_scan_pending: bool,
-    /// The incomplete sources last logged as deferring the retirement of legacy
-    /// title-keyed covers (see [`deferral_changed`]); empty when nothing waits.
-    cover_retirement_waiting: Vec<String>,
     /// Whether **exclusive** (bit-perfect) output is requested (persisted), rendered
     /// as a toggle in Settings → Output. Applies to the next playback session; the
     /// device may fall back to shared if it can't open exclusive (reflected live in
@@ -1101,12 +1258,22 @@ struct State {
     /// `exclusive`, the next session won't fall back to shared if exclusive can't open,
     /// playback stops instead (the purist stance). Only meaningful when `exclusive`.
     exclusive_strict: bool,
+    /// Whether playback follows the OS default output device when it changes
+    /// (persisted), rendered as a toggle in Settings -> Output. Off by default;
+    /// applies to shared output only, a pinned exclusive device is never
+    /// retargeted (see `soul_player_host::PlayerHandle::set_follow_default`).
+    follow_default: bool,
     /// ReplayGain normalization mode (persisted), rendered by Settings →
     /// ReplayGain; `Off` = no normalization.
     replaygain_mode: ReplayGainMode,
     /// ReplayGain preamp in dB (persisted), a constant offset on top of the mode's
     /// gain. Rendered as a slider in Settings → ReplayGain.
     replaygain_preamp: f32,
+    /// The non-`Off` ReplayGain mode to restore when the signal-path on/off toggle is
+    /// flipped back on, so a quick off/on from Album mode returns to Album rather than
+    /// collapsing to Track. Session-only (the persisted mode carries across launches);
+    /// seeded from the loaded mode.
+    rg_mode_last_on: ReplayGainMode,
     /// Saved audio profiles: each a named snapshot of the whole DSP chain, with one
     /// active. The *active* one's chain is the live `dsp_units`; editing writes back
     /// through to it (auto-save). The set, its switching and the exchange format all
@@ -1245,10 +1412,11 @@ struct State {
     /// Last track id a now-playing toast was considered for, independent of the
     /// media session (`media_last_id`) so the toast fires on every platform.
     notify_last_id: Option<u32>,
-    /// The unified media-loading cache (`media::MediaCache`): covers, artists, generated,
-    /// custom images AND the album-scans gallery decode through one priority pool into a
-    /// byte-budgeted LRU + content-addressed disk thumb cache, with ThumbHash placeholders.
-    /// Wired with the app's `Waker` in `setup_art`.
+    /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCache`): covers,
+    /// artists, generated, custom images AND the album-scans gallery resolve through it.
+    /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
+    /// each frame (`view`) so a decode that lands while the app is idle still appears. A later
+    /// step renames this field to `media` and drops the `V2` suffixes crate-wide.
     media: media::MediaCache,
     /// The open fullscreen scans viewer (`None` = closed), opened from a grid cell
     /// (`open_scans_viewer`). The overlay compositing + keyboard navigation land in
@@ -1315,6 +1483,32 @@ struct State {
     /// can recover the real per-frame delta (Rune's poll arg is the absolute clock,
     /// not a delta). Drives every manual, time-based animation (the nav reveal).
     reveal_clock: f64,
+    /// Now Playing cover/backdrop crossfade, driven MANUALLY from the poll clock (rune's
+    /// spring/`.transition` animations can't survive the `tx.instant()` every backend event
+    /// commits with, see `spectrum_poll`). `np_cover_shown` is the settled cover id; when
+    /// `now_playing_id` changes the poll moves the old one to `np_cover_prev` and runs
+    /// `np_cover_fade` 0->1. The page renders the new cover under the old one (which fades out) and
+    /// lerps the backdrop colours by the same eased progress.
+    np_cover_shown: Option<u32>,
+    np_cover_prev: Option<u32>,
+    np_cover_fade: f32,
+    /// Whether the INCOMING cover (`np_cover_shown`) already has a decoded tier to show, set each
+    /// render by the view. The track crossfade holds (keeps the old cover fully opaque on top)
+    /// until this is true, so the outgoing cover never fades out into a not-yet-decoded (dark) new
+    /// one. Read by the poll's `tick_np_crossfade`.
+    np_cover_ready: std::cell::Cell<bool>,
+    /// Seconds the track crossfade has held waiting for the incoming cover, so it releases rather
+    /// than holding (and waking) forever if a cover's art never decodes.
+    np_cover_wait: f32,
+    /// The hero's blur-up sharpen progress (0 = the soft low-res tier only, 1 = the sharp high-res
+    /// tier fully faded in OVER it). Poll-driven (rune animates only input-caused commits, and a
+    /// decode landing is a wake), reset to 0 on a track change so each new cover blurs in from its
+    /// low-res tier. Advanced by `tick_np_crossfade` while `np_sharp_ready` is set.
+    np_sharp: f32,
+    /// Whether the hero's SHARP (requested high) tier is decoded and present, set each render by the
+    /// view. The poll advances `np_sharp` only while this is true (so the sharpen fades in exactly as
+    /// the high-res tier lands, not before).
+    np_sharp_ready: std::cell::Cell<bool>,
     /// UI language preference ("system"/"en"/"de"/…); drives the global
     /// `rust_i18n` locale via [`apply_locale`]. Changed by Settings → Language.
     locale_pref: String,
@@ -1329,6 +1523,69 @@ struct State {
     /// the knob and the elapsed-time label follow it, and the real `Seek` fires
     /// only on release. `None` when not scrubbing. Ephemeral.
     scrub_secs: Option<f64>,
+    /// The Home page's re-roll seed: every pick the page draws (the album preview
+    /// grid's sampling, and the Random / crate-digging picks) is a pure function of
+    /// `(home_seed, library)`. Advanced by [`refresh_home_all`] (the Home page's
+    /// single global refresh control) and once per library change (see
+    /// `reapply_sort`), so a rescan re-rolls the picks.
+    home_seed: u64,
+    /// The Home page's memoized pick layer: `(fingerprint, seed, picks)`, mirrors
+    /// [`albums_cache`](Self::albums_cache)'s shape. See [`State::home_picks`] /
+    /// [`HomePicks`]: a re-render reads the same `(library_fingerprint, home_seed)`
+    /// and gets back the SAME `Rc<HomePicks>` rather than resampling, so the pick
+    /// layer's cost is paid once per change, not every frame.
+    home_picks_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<HomePicks>)>>,
+    /// The Home genre-discovery section's own re-roll seed (Task 2): a separate
+    /// field from [`home_seed`](Self::home_seed) so its ~3-minute auto-rotate (see
+    /// `Event::Tick`) never disturbs the crate-digging / featured-band picks; the
+    /// Home page's global manual refresh ([`refresh_home_all`]) advances both at once.
+    home_genre_seed: u64,
+    /// When the genre-discovery seed was last stamped (Task 2); `None` until the
+    /// first `Tick`, which stamps the clock WITHOUT rotating (nothing to compare
+    /// against yet). A later `Tick` past the ~3-minute interval rotates
+    /// `home_genre_seed` and re-stamps.
+    home_genre_last_refresh: Option<std::time::Instant>,
+    /// The Home genre-discovery pick, memoized by `(library_fingerprint,
+    /// home_genre_seed)`, mirroring [`home_picks_cache`](Self::home_picks_cache). See
+    /// [`State::home_genre_pick`] / [`GenreDiscovery`].
+    home_genre_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<GenreDiscovery>)>>,
+    /// The radio-continuation re-roll seed (ADR 0001): the splitmix seed
+    /// [`radio_batch`](Self::radio_batch) samples a batch with. Advanced each time a
+    /// batch starts so the next reseed differs. Seeded per launch from boot entropy
+    /// like [`home_seed`](Self::home_seed); the fixed `State::new` default keeps
+    /// tests deterministic.
+    radio_seed: u64,
+    /// The track ids of the radio batch we most recently generated, as a SET, so
+    /// the [`Event::Queue`] echo that follows a `PlayContext` can recognise the
+    /// live context as our radio by MEMBERSHIP. The backend's `context_ids` is the
+    /// upcoming context EXCLUDING the now-playing track, shuffle-reordered and
+    /// capped, so it is never an ordered copy of the batch; it is always a subset
+    /// of it. `None` until a radio starts.
+    radio_context: Option<std::collections::HashSet<u32>>,
+    /// Whether a radio session is LIVE: set when a radio starts (see
+    /// [`maybe_start_radio`](Self::maybe_start_radio)) and cleared in the
+    /// `Event::Queue` arm once the generated set no longer intersects the live
+    /// queue (the user played a different album/playlist, or stopped the radio).
+    /// A durable session signal, NOT a context-band membership check: once the
+    /// top-up fills the manual band with appended radio tracks the context band
+    /// alone no longer identifies the radio, but this still does. It gates the
+    /// infinite top-up so refills only ever extend the radio's own session,
+    /// never a user-curated queue (ADR 0001).
+    radio_session: bool,
+    /// Per-track "why this is in the radio" reason (id -> a short, already
+    /// localized phrase like "similar to Radiohead"), populated on the initial
+    /// batch and every top-up. The queue radio badge reads it by resolved id for
+    /// its hover tooltip. Only ever holds entries for the radio's own tracks.
+    radio_reasons: std::collections::HashMap<u32, String>,
+}
+
+/// The current Unix time in whole seconds, clamped to `0` if the system clock
+/// reads before the epoch. The listening-history engine is clockless (pure,
+/// `no_std`); this is the one place the app stamps it.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl State {
@@ -1337,9 +1594,13 @@ impl State {
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
-        // Load user-uploaded custom artist/album covers from `<config>/covers`
-        // (empty if the folder doesn't exist / nothing has been set yet).
-        let covers = covers::CoverStore::load();
+        // Load the persisted listening-history log (if any), pruning anything
+        // older than the configured retention window. Disabled by default
+        // (opt-in via Settings -> Music Data); a disabled store is inert.
+        let history = history::HistoryStore::load(
+            config::load_history_enabled(),
+            Self::history_retention_cutoff(&config::load_history_retention(), now_unix_secs()),
+        );
         // Seed the per-source status from the host (its configured set, each with
         // live availability). Counts are 0 until the first rescan's WatchUpdate,
         // live edits refresh the full status via apply_watch.
@@ -1351,6 +1612,10 @@ impl State {
         // device is plugged/unplugged. Seed with the currently-selected device so the picker
         // shows that one immediately; the refresh fills in the rest a moment later.
         let output_devices: Vec<String> = config::load_output_device().into_iter().collect();
+        // Seed the live active device from the host's config, read back before `host`
+        // moves into the struct literal below; the per-tick refresh in `apply` keeps
+        // this current as the pump switches (manual pick or follow-default).
+        let output_device_active = host.output_device();
         // Restore the persisted ReplayGain choice (defaults: Off, 0 dB); main()
         // has already pushed the same value to the host before the first spawn.
         let (replaygain_mode, replaygain_preamp) = config::load_replaygain();
@@ -1393,7 +1658,6 @@ impl State {
             scan_model_cache: std::cell::RefCell::new(None),
             scan_model_async_cache: std::cell::RefCell::new(None),
             scan_revalidated: std::cell::Cell::new(false),
-            library_rc_cache: std::cell::RefCell::new(None),
             library_arc_cache: std::cell::RefCell::new(None),
             warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
@@ -1406,7 +1670,6 @@ impl State {
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
-            covers,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -1424,6 +1687,19 @@ impl State {
             position_secs: 0.0,
             duration_secs: 0.0,
             playing: false,
+            history,
+            history_clear_confirm: false,
+            playhead_interp: 0.0,
+            lyrics: crate::lyrics::LyricsCache::default(),
+            lyrics_scroll_y: 0.0,
+            lyrics_target_y: std::cell::Cell::new(0.0),
+            lyrics_scroll_primed: false,
+            lyrics_active: None,
+            lyrics_autoscroll: true,
+            lyrics_hovered: None,
+            lyrics_nudge_ms: 0,
+            lyrics_sync_editing: false,
+            lyrics_sync_buf: rune::TextEdit::new(""),
             maximized: false,
             play_state: PlayState::Stopped,
             volume: 1.0,
@@ -1431,6 +1707,7 @@ impl State {
             shuffle: false,
             repeat: RepeatMode::Off,
             up_next: Vec::new(),
+            previously_played: Vec::new(),
             context_ids: Vec::new(),
             queue_drag: None,
             context_pos: 0,
@@ -1463,13 +1740,16 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
+            artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
+            radio_autoplay: config::load_radio_autoplay(),
             tray_hint_seen: config::load_tray_hint_seen(),
             tray_hint_pending: false,
             update_toast_dismissed: None,
             sort_axis: BrowseAxis::ArtistAlbumTrack,
             loudness_sort: None,
             loudness_dirty: false,
+            loudness_last_refresh: None,
             analysis_pending: 0,
             sources,
             remote_health_refreshing: false,
@@ -1506,6 +1786,7 @@ impl State {
             // Restore the persisted device choice (None = system default); the
             // enumerated list came from `host` just above.
             output_device: config::load_output_device(),
+            output_device_active,
             output_devices,
             // Cleared when the first off-thread enumeration lands (see the device-refresh
             // loop in `main`); until then the picker shows a "scanning" row.
@@ -1513,11 +1794,16 @@ impl State {
             output_transports: Default::default(),
             pending_open: Vec::new(),
             startup_scan_pending: false,
-            cover_retirement_waiting: Vec::new(),
             exclusive: config::load_output_exclusive(),
             exclusive_strict: config::load_output_exclusive_strict(),
+            follow_default: config::load_output_follow_default(),
             replaygain_mode,
             replaygain_preamp,
+            rg_mode_last_on: if replaygain_mode == ReplayGainMode::Off {
+                ReplayGainMode::Track
+            } else {
+                replaygain_mode
+            },
             dsp_units,
             dsp_expanded,
             eq_bands_expanded,
@@ -1580,10 +1866,26 @@ impl State {
             nav_reveal: std::collections::HashMap::new(),
             albums_filters_reveal: 0.0,
             reveal_clock: 0.0,
+            np_cover_shown: None,
+            np_cover_prev: None,
+            np_cover_fade: 1.0,
+            np_cover_ready: std::cell::Cell::new(false),
+            np_cover_wait: 0.0,
+            np_sharp: 1.0,
+            np_sharp_ready: std::cell::Cell::new(false),
             locale_pref,
             open_dropdown: None,
             dragging_slider: None,
             scrub_secs: None,
+            home_seed: crate::views::home::HOME_SEED_STEP,
+            home_picks_cache: std::cell::RefCell::new(None),
+            home_genre_seed: crate::views::home::HOME_SEED_STEP,
+            home_genre_last_refresh: None,
+            home_genre_cache: std::cell::RefCell::new(None),
+            radio_seed: crate::views::home::HOME_SEED_STEP,
+            radio_context: None,
+            radio_session: false,
+            radio_reasons: std::collections::HashMap::new(),
         }
     }
 
@@ -1601,9 +1903,16 @@ impl State {
             .unwrap_or(if self.nav_visible(id) { 1.0 } else { 0.0 })
     }
 
+    /// The Home page's current re-roll seed, read by [`State::home_picks`] and the
+    /// pick functions in [`views::home`]. Advanced by [`refresh_home_all`] (the
+    /// global refresh control) and once per library change (see `reapply_sort`).
+    pub(crate) fn home_seed(&self) -> u64 {
+        self.home_seed
+    }
+
     /// A cheap fingerprint of the current library that changes whenever the set,
     /// ORDER, or per-track LOUDNESS of tracks changes, used to invalidate the
-    /// grouping / `library_rc` caches. Samples ~16 tracks at even strides plus the
+    /// grouping / `library_arc` caches. Samples ~16 tracks at even strides plus the
     /// length rather than hashing every track, so it stays O(1)-ish even at a
     /// million tracks. A scan (content change) moves the length/ids (and the sampled
     /// album keys, which a rescan can re-group under the same ids); a sort
@@ -1642,6 +1951,25 @@ impl State {
         h.finish()
     }
 
+    /// The fingerprint that keys every ARTIST memo (grid grouping, discography,
+    /// search): the library fingerprint salted by the `artist_credit_view`, so switching
+    /// Main/Performers/All-credits invalidates the artist caches (and schedules a
+    /// distinct warm build) without disturbing the albums/genres/library caches, which
+    /// stay on the plain [`library_fingerprint`]. The salt is a fixed 64-bit constant
+    /// (golden-ratio bits) XOR-ed in, so the two modes never collide.
+    pub(crate) fn artists_fingerprint(&self) -> u64 {
+        // Salt the library fingerprint by the credit view so switching Main/Performers/
+        // All-credits invalidates every artist memo. A fixed 64-bit constant (golden-ratio
+        // bits) times the view's discriminant, so the three modes never collide.
+        const CREDIT_VIEW_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+        let discriminant = match self.artist_credit_view {
+            config::ArtistCreditView::Main => 1,
+            config::ArtistCreditView::Performers => 2,
+            config::ArtistCreditView::AllCredits => 3,
+        };
+        self.library_fingerprint() ^ CREDIT_VIEW_SALT.wrapping_mul(discriminant)
+    }
+
     /// The library grouped into albums, memoized against [`library_fingerprint`]
     /// so the O(n) grouping runs only when the library changes, not every frame.
     /// Returns a cheap `Rc` clone of the shared grouping.
@@ -1659,9 +1987,121 @@ impl State {
         grouped
     }
 
-    /// A `Send` `Arc` snapshot of the library for the off-thread warm builders, memoized
-    /// like [`library_rc`](Self::library_rc) by the library fingerprint.
-    fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
+    /// The Home page's memoized pick layer (see [`HomePicks`]), read-or-fill against
+    /// `(library_fingerprint, home_seed)` exactly like [`grouped_albums`](Self::grouped_albums).
+    /// On a cache MISS this builds the three bento sections' album picks ONCE and keeps
+    /// them mutually DISJOINT: the crate-digging band is picked first (rediscovery-biased,
+    /// steered away from recently played albums), then the featured band's fallback-big and
+    /// small-random picks are sampled from the albums the crate band did NOT take, so no
+    /// album is ever shown twice on the same Home render. Previously `band::featured_band`
+    /// and `sections::crate_digging` each resampled (and `crate_digging` also rebuilt a
+    /// `recently_played` -> album-index map) EVERY render, an O(albums) cost per frame;
+    /// this pays that cost once per `(fingerprint, seed)` change instead.
+    pub(crate) fn home_picks(&self) -> std::rc::Rc<HomePicks> {
+        let fp = self.library_fingerprint();
+        let seed = self.home_seed();
+        if let Some((cfp, cseed, rc)) = self.home_picks_cache.borrow().as_ref()
+            && *cfp == fp
+            && *cseed == seed
+        {
+            return rc.clone();
+        }
+        note_home_pick_build();
+
+        // How many recently played tracks the crate-digging pick steers away from.
+        const RECENT_HISTORY: usize = 40;
+
+        let albums = self.grouped_albums();
+        let key_to_idx: std::collections::HashMap<u32, usize> =
+            albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
+        let recent_albums: std::collections::HashSet<usize> = self
+            .recently_played(RECENT_HISTORY)
+            .iter()
+            .filter_map(|t| key_to_idx.get(&t.album_key).copied())
+            .collect();
+
+        let crate_albums = views::home::pick::rediscover(
+            seed,
+            albums.len(),
+            &recent_albums,
+            views::home::CRATE_TILES,
+        );
+
+        let picks = std::rc::Rc::new(HomePicks { crate_albums });
+        *self.home_picks_cache.borrow_mut() = Some((fp, seed, picks.clone()));
+        picks
+    }
+
+    /// The Home genre-discovery section's pick (Task 2, see [`GenreDiscovery`]):
+    /// read-or-fill against `(library_fingerprint, home_genre_seed)`, mirroring
+    /// [`home_picks`](Self::home_picks). On a cache MISS, picks one random genre out
+    /// of [`grouped_genres`](Self::grouped_genres) and up to
+    /// [`views::home::GENRE_DISC_MAX`] of the albums that carry it (filtering
+    /// [`grouped_albums`](Self::grouped_albums) by [`views::albums::Album::genres`]).
+    /// The candidate genres EXCLUDE the importer's "Unknown Genre" sentinel (compared
+    /// on the canonical, un-localized `Genre::name`, never the display label) and any
+    /// genre with no matching album (a real gap: `grouped_genres` groups by a track's
+    /// full multi-genre membership while `Album::genres` only aggregates each member
+    /// track's single primary genre, so a genre that exists only via that multi-genre
+    /// list surfaces NO album here). An empty candidate list (no genres, or only
+    /// Unknown Genre / genre-less albums) yields an empty [`GenreDiscovery`], and the
+    /// view renders nothing for it.
+    pub(crate) fn home_genre_pick(&self) -> std::rc::Rc<GenreDiscovery> {
+        let fp = self.library_fingerprint();
+        let seed = self.home_genre_seed;
+        if let Some((cfp, cseed, rc)) = self.home_genre_cache.borrow().as_ref()
+            && *cfp == fp
+            && *cseed == seed
+        {
+            return rc.clone();
+        }
+        note_home_genre_build();
+
+        let genres = self.grouped_genres();
+        let albums = self.grouped_albums();
+        let candidates: Vec<&str> = genres
+            .iter()
+            .map(|g| g.name.as_str())
+            .filter(|name| !name.is_empty() && *name != "Unknown Genre")
+            .filter(|name| albums.iter().any(|a| a.genres.iter().any(|g| g == name)))
+            .collect();
+        let disc = if candidates.is_empty() {
+            GenreDiscovery {
+                genre: String::new(),
+                albums: Vec::new(),
+            }
+        } else {
+            let gi = views::home::pick::sample_indices(seed, candidates.len(), 1);
+            let genre = candidates[gi[0]].to_string();
+            let matching: Vec<usize> = albums
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.genres.iter().any(|g| g == &genre))
+                .map(|(i, _)| i)
+                .collect();
+            let picks = views::home::pick::sample_indices(
+                seed ^ 0xA1,
+                matching.len(),
+                views::home::GENRE_DISC_MAX,
+            )
+            .into_iter()
+            .map(|p| matching[p])
+            .collect();
+            GenreDiscovery {
+                genre,
+                albums: picks,
+            }
+        };
+
+        let rc = std::rc::Rc::new(disc);
+        *self.home_genre_cache.borrow_mut() = Some((fp, seed, rc.clone()));
+        rc
+    }
+
+    /// The single shared `Arc` snapshot of the library, memoized by the library fingerprint.
+    /// Serves both the off-thread warm builders (`Arc` is `Send`) and the virtualized Tracks
+    /// list, so there is ONE snapshot copy, not a separate `Rc` one for the UI.
+    pub(crate) fn library_arc(&self) -> std::sync::Arc<[TrackView]> {
         let fp = self.library_fingerprint();
         if let Some((cfp, rc)) = self.library_arc_cache.borrow().as_ref()
             && *cfp == fp
@@ -1688,15 +2128,32 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_albums());
         }
+        // During a scan the library changes faster than the async warmer can rebuild the
+        // O(library) grouping, so the async path would just flash a skeleton on every
+        // partial. Build SYNCHRONOUSLY while a scan is live so the grid fills in with each
+        // partial (memoized per fingerprint, so one build per partial, not per frame);
+        // normal navigation keeps the async, skeleton-first path (no first-paint stall).
+        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
+            return Some(self.grouped_albums());
+        }
         self.warmer
             .ensure_albums(fp, &self.host, self.library_arc(), self.app_handle.clone());
-        None
+        // Stale-while-revalidate: while the off-thread rebuild runs, show the LAST-built
+        // grouping (if any) rather than a skeleton, so a CHANGING library (a streaming
+        // scan that lands a new partial every tick) fills in progressively instead of
+        // flashing a skeleton on every partial - a completed build would otherwise be
+        // discarded the instant the next partial moves the fingerprint. Only a cold first
+        // load (no grouping built yet) paints the skeleton.
+        self.albums_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// The artist grouping if READY, else `None` after scheduling the off-thread build
     /// (F-P1). See [`grouped_albums_ready`](Self::grouped_albums_ready).
     pub(crate) fn grouped_artists_ready(&self) -> Option<std::rc::Rc<[views::artists::Artist]>> {
-        let fp = self.library_fingerprint();
+        let fp = self.artists_fingerprint();
         if let Some((cfp, rc)) = self.artists_cache.borrow().as_ref()
             && *cfp == fp
         {
@@ -1705,9 +2162,23 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_artists());
         }
-        self.warmer
-            .ensure_artists(fp, self.library_arc(), self.app_handle.clone());
-        None
+        // Build synchronously while a scan is live so the Artists grid fills in with each
+        // partial (see `grouped_albums_ready`); normal navigation keeps the async path.
+        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
+            return Some(self.grouped_artists());
+        }
+        self.warmer.ensure_artists(
+            fp,
+            self.artist_credit_view,
+            self.library_arc(),
+            self.app_handle.clone(),
+        );
+        // Stale-while-revalidate (see `grouped_albums_ready`): show the last-built grouping
+        // while the rebuild runs, so a streaming scan fills the Artists page progressively.
+        self.artists_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// The resolved playlist if READY, else `None` after scheduling the off-thread
@@ -1790,13 +2261,31 @@ impl State {
         for r in self.warmer.drain() {
             match r {
                 warm::WarmResult::Albums { fp, albums } => {
-                    if fp == self.library_fingerprint() {
+                    // Accept this build if it is the CURRENT library, OR the cached grouping
+                    // is already stale (not the current library). During a STREAMING scan
+                    // the fingerprint moves every partial, so an exact match rarely lands in
+                    // time; taking the latest completed build (while `grouped_albums_ready`
+                    // shows the last one) fills the grid in progressively instead of
+                    // discarding every intermediate build and only updating at the end.
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .albums_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
                         let rc: std::rc::Rc<[views::albums::Album]> = albums.into();
                         *self.albums_cache.borrow_mut() = Some((fp, rc));
                     }
                 }
                 warm::WarmResult::Artists { fp, artists } => {
-                    if fp == self.library_fingerprint() {
+                    let cur = self.artists_fingerprint();
+                    let stale = self
+                        .artists_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
                         let rc: std::rc::Rc<[views::artists::Artist]> = artists.into();
                         *self.artists_cache.borrow_mut() = Some((fp, rc));
                     }
@@ -1970,7 +2459,7 @@ impl State {
         ids: &[u32],
         src: crate::config::AlbumYearSource,
     ) -> std::rc::Rc<[views::albums::Album]> {
-        let fp = self.library_fingerprint();
+        let fp = self.artists_fingerprint();
         if let Some((cfp, ca, cs, d)) = self.artist_discography_cache.borrow().as_ref()
             && *cfp == fp
             && ca == artist
@@ -1993,14 +2482,14 @@ impl State {
 
     /// The library grouped into artists, memoized like [`grouped_albums`].
     pub(crate) fn grouped_artists(&self) -> std::rc::Rc<[views::artists::Artist]> {
-        let fp = self.library_fingerprint();
+        let fp = self.artists_fingerprint();
         if let Some((cfp, rc)) = self.artists_cache.borrow().as_ref()
             && *cfp == fp
         {
             return rc.clone();
         }
         let grouped: std::rc::Rc<[views::artists::Artist]> =
-            views::artists::group_artists(&self.library).into();
+            views::artists::group_artists(&self.library, self.artist_credit_view).into();
         *self.artists_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
     }
@@ -2017,22 +2506,6 @@ impl State {
             views::genres::group_genres(&self.library).into();
         *self.genres_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
-    }
-
-    /// A shared `Rc` snapshot of the library, memoized against the library
-    /// fingerprint. The virtualized Tracks list indexes this instead of cloning
-    /// every visible track every frame; the one copy here is rebuilt only when the
-    /// library changes.
-    pub(crate) fn library_rc(&self) -> std::rc::Rc<[TrackView]> {
-        let fp = self.library_fingerprint();
-        if let Some((cfp, rc)) = self.library_rc_cache.borrow().as_ref()
-            && *cfp == fp
-        {
-            return rc.clone();
-        }
-        let rc: std::rc::Rc<[TrackView]> = self.library.as_slice().into();
-        *self.library_rc_cache.borrow_mut() = Some((fp, rc.clone()));
-        rc
     }
 
     /// A memoized `track id -> library index` map, rebuilt only when the library
@@ -2160,7 +2633,20 @@ impl State {
     /// it a cache hit while scrolling or re-rendering at a fixed query/filter. `q`
     /// must already be lowercased, matching the caller's `album_search`.
     pub(crate) fn visible_albums(&self, q: &str) -> std::rc::Rc<[usize]> {
-        let fp = self.library_fingerprint();
+        // Filter the grouping the page is ACTUALLY showing (via `grouped_albums_ready`,
+        // which is the last-built one - possibly a partial during a streaming scan), keyed
+        // by THAT grouping's fingerprint, so the visible indices always match the displayed
+        // grouping and a scan never forces a synchronous O(library) regroup per frame. An
+        // unwired warmer builds the current grouping synchronously, so this is unchanged
+        // for tests/headless.
+        let Some(grouped) = self.grouped_albums_ready() else {
+            return std::rc::Rc::from([]);
+        };
+        let fp = self
+            .albums_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(cfp, _)| *cfp);
         if let Some((cfp, cq, cfilter, vis)) = self.visible_albums_cache.borrow().as_ref()
             && *cfp == fp
             && cq == q
@@ -2168,7 +2654,6 @@ impl State {
         {
             return vis.clone();
         }
-        let grouped = self.grouped_albums();
         let genre_filter = &self.album_genre_filter;
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
@@ -2214,14 +2699,23 @@ impl State {
     /// Mirrors [`visible_albums`](Self::visible_albums): the search otherwise allocated
     /// a lowercased `String` per artist every frame over the whole grouping.
     pub(crate) fn visible_artists(&self, q: &str) -> std::rc::Rc<[usize]> {
-        let fp = self.library_fingerprint();
+        // Filter the grouping the page is actually showing (the last-built one), keyed by
+        // its fingerprint, so a streaming scan never forces a synchronous regroup and the
+        // indices match the displayed grouping (see `visible_albums`).
+        let Some(grouped) = self.grouped_artists_ready() else {
+            return std::rc::Rc::from([]);
+        };
+        let fp = self
+            .artists_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(cfp, _)| *cfp);
         if let Some((cfp, cq, vis)) = self.visible_artists_cache.borrow().as_ref()
             && *cfp == fp
             && cq == q
         {
             return vis.clone();
         }
-        let grouped = self.grouped_artists();
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
             .enumerate()
@@ -2246,7 +2740,15 @@ impl State {
         let visible: std::rc::Rc<[usize]> = grouped
             .iter()
             .enumerate()
-            .filter(|(_, g)| q.is_empty() || g.name.to_lowercase().contains(q))
+            // Match the canonical English name OR its localized display, so a search
+            // typed in the UI language finds the genre too.
+            .filter(|(_, g)| {
+                q.is_empty()
+                    || g.name.to_lowercase().contains(q)
+                    || crate::views::genres::localize_genre(&g.name)
+                        .to_lowercase()
+                        .contains(q)
+            })
             .map(|(i, _)| i)
             .collect();
         *self.visible_genres_cache.borrow_mut() = Some((fp, q.to_string(), visible.clone()));
@@ -2341,10 +2843,153 @@ impl State {
         self.library.get(idx)
     }
 
+    /// Map a retention token (Settings -> Music Data) to a prune cutoff: events
+    /// strictly before it are dropped. `"off"` (or anything unrecognised) keeps
+    /// everything.
+    pub(crate) fn history_retention_cutoff(token: &str, now_unix: u64) -> Option<u64> {
+        let days = match token {
+            "6m" => 182u64,
+            "1y" => 365,
+            "2y" => 730,
+            _ => return None, // "off"
+        };
+        Some(now_unix.saturating_sub(days * 86_400))
+    }
+
+    /// Fold one tick into the listening-history recorder. `self.now_playing_id`/
+    /// `position_secs`/`duration_secs` still hold the OUTGOING track here: this
+    /// must run at the TOP of the `Event::Tick` arm, before they are
+    /// overwritten with the incoming tick's values.
+    pub(crate) fn record_tick(&mut self, new_id: Option<u32>, new_pos: f64, new_dur: f64) {
+        if !self.history.enabled() {
+            return;
+        }
+        let now = now_unix_secs();
+        let chosen = self.host.take_user_start();
+        // The track the tick is ABOUT is the incoming now-playing id: the
+        // recorder keys its in-progress entry by `new_id` and stamps it with
+        // this track's ref/duration when it starts, carrying them forward
+        // across same-track ticks until it later finalizes.
+        let track_ref = new_id.and_then(|id| self.track(id)).and_then(|tv| tv.uid);
+        let input = history::TickInput {
+            track_ref,
+            position_secs: new_pos,
+            duration_secs: new_dur,
+            now_unix: now,
+            playing: self.playing,
+        };
+        if let Some(ev) = self.history.recorder_mut().observe(new_id, input, chosen) {
+            self.history.record(ev);
+        }
+    }
+
+    /// The most recently PLAYED tracks (skips already excluded by the engine),
+    /// resolved to current library tracks. A stored ref that no longer resolves
+    /// (the track moved, was retagged off a source, or was removed) is skipped,
+    /// not rendered.
+    #[allow(dead_code)] // the Home recents shelf shows ALBUMS now; kept for the resolve-round-trip test
+    pub(crate) fn recently_played(&self, limit: usize) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .recently_played(limit)
+            .into_iter()
+            .filter_map(|e| self.host.resolve_persistent(e.track))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// Recently-played ALBUMS (the context you played from), newest-first and
+    /// deduplicated, like Spotify's Recently Played. Unlike [`recently_played`] this
+    /// INCLUDES quick samples and skips: an album is "recent" if you played anything
+    /// from it, and the scrobble-qualified set (what `recently_played` returns) is
+    /// far narrower than what you actually opened. Scans only the newest slice of
+    /// the log, so a long history stays cheap per frame.
+    pub(crate) fn recently_played_albums(&self, limit: usize) -> Vec<views::albums::Album> {
+        let Some(albums) = self.grouped_albums_ready() else {
+            return Vec::new();
+        };
+        let by_key: std::collections::HashMap<u32, usize> =
+            albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        // A comfortable newest-first window: enough to find `limit` distinct albums
+        // for any real listener without walking a lifetime of events every frame.
+        const SCAN_CAP: usize = 128;
+        for ev in self.history.history().events().iter().rev().take(SCAN_CAP) {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(id) = self.host.resolve_persistent(ev.track) else {
+                continue;
+            };
+            let Some(tv) = self.track(id) else {
+                continue;
+            };
+            if !seen.insert(tv.album_key) {
+                continue; // an album already shown higher up the strip
+            }
+            if let Some(&idx) = by_key.get(&tv.album_key) {
+                out.push(albums[idx].clone());
+            }
+        }
+        out
+    }
+
+    /// Tracks ranked by lifetime play count, resolved to current library
+    /// tracks. Unresolvable refs are skipped.
+    #[allow(dead_code)] // used by tests only; SP3 (Home page) is the first production caller
+    pub(crate) fn top_tracks_recent(&self, limit: usize) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .top_tracks(soul_audio_history::TimeWindow::ALL, limit)
+            .into_iter()
+            .filter_map(|(r, _n)| self.host.resolve_persistent(r))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// The Time Capsule query: plays within `span` days of (`month`, `day`)
+    /// across all years, newest-first, resolved to current library tracks.
+    /// Unresolvable refs are skipped.
+    #[allow(dead_code)] // the featured band (its only caller) was removed; kept for its test + future use
+    pub(crate) fn time_capsule(
+        &self,
+        month: u32,
+        day: u32,
+        span: u32,
+        limit: usize,
+    ) -> Vec<&TrackView> {
+        self.history
+            .history()
+            .played_around(month as u8, day as u8, span as u8)
+            .into_iter()
+            .take(limit)
+            .filter_map(|e| self.host.resolve_persistent(e.track))
+            .filter_map(|id| self.track(id))
+            .collect()
+    }
+
+    /// Lifetime listening totals (plays, listened ms, distinct tracks), a raw
+    /// aggregate over the stored log independent of whether a ref still
+    /// resolves to a current library track.
+    pub(crate) fn listening_totals(&self) -> soul_audio_history::Totals {
+        self.history.totals()
+    }
+
     /// Fold one backend event into the UI state (the UI's event sink).
     fn apply(&mut self, ev: &Event) {
         match ev {
             Event::Tick(t) => {
+                // Record listening history before `self.playing` below is
+                // overwritten with this tick's state: `record_tick` reads
+                // `self.playing`, which must still hold what was true for the
+                // ticks already folded into the in-progress entry, not this
+                // incoming tick's state.
+                self.record_tick(
+                    t.now_playing_id,
+                    t.position_secs,
+                    t.duration_secs.unwrap_or(0.0),
+                );
                 // A track change (next / prev / auto-advance) makes any held seek
                 // preview stale: it points into the previous track, so the new
                 // track's seek bar would freeze at the old position until live
@@ -2354,6 +2999,9 @@ impl State {
                 let track_changed = self.now_playing_id != t.now_playing_id;
                 self.now_playing_id = t.now_playing_id;
                 self.position_secs = t.position_secs;
+                // Snap the interpolated playhead to the authoritative tick; the frame
+                // poll advances it from here between ticks (see `playhead_interp`).
+                self.playhead_interp = t.position_secs;
                 if track_changed && self.dragging_slider.as_deref() != Some("seek") {
                     self.scrub_secs = None;
                 }
@@ -2380,6 +3028,11 @@ impl State {
                 }
                 // Mute lives in the backend (#105): reflect its `Tick.muted`.
                 self.muted = t.muted;
+                // The device actually in effect: a user pick or a follow-default
+                // auto-switch, both live in the host's `output_config`. Read back every
+                // tick so Settings' picker highlight and the signal-path popover show
+                // the device that is really playing, not just the pinned choice.
+                self.output_device_active = self.host.output_device();
                 self.shuffle = t.shuffle;
                 self.repeat = t.repeat;
                 // The menu bar's Shuffle / Repeat / Mute checkmarks follow.
@@ -2387,10 +3040,17 @@ impl State {
                 macos_menu::sync(self);
                 // Background loudness sweep progress, for the Settings "Analyzing N" line.
                 self.analysis_pending = t.analysis_pending;
-                // Fresh loudness analysis arrived since the last tick: re-fetch the library
-                // so the loudness/DR column fills in. Coalesced here (≤ tick rate) so a
-                // full-library sweep doesn't re-project per track.
-                if self.loudness_dirty {
+                // Fresh loudness analysis arrived since the last tick: re-fetch the library so the
+                // loudness/DR column fills in. A full-library sweep sets `loudness_dirty` EVERY
+                // tick, and the re-fetch is O(library) (a `views_by` Vec + the fingerprint moves, so
+                // every grouping/snapshot cache rebuilds), so throttle it to ~2.5 Hz rather than
+                // running it 8x/sec for the whole sweep. The dirty flag stays set until the throttle
+                // window opens, so no analyzed result is dropped, only coalesced.
+                if self.loudness_dirty
+                    && self
+                        .loudness_last_refresh
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+                {
                     self.library = self.host.views_by(self.sort_axis);
                     // Re-apply an active loudness sort so freshly-analyzed tracks slot into
                     // their place (and drop out of the un-analyzed tail) as values land.
@@ -2398,13 +3058,85 @@ impl State {
                         sort_by_loudness(&mut self.library, key);
                     }
                     self.loudness_dirty = false;
+                    self.loudness_last_refresh = Some(std::time::Instant::now());
+                }
+                // The genre-discovery section's own ~3-minute auto-rotate (Task 2),
+                // independent of the manual refresh control's `home_seed`: the first
+                // tick only stamps the clock (nothing to compare against yet); every
+                // tick after that past the interval rotates the seed and re-stamps.
+                if self
+                    .home_genre_last_refresh
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(180))
+                {
+                    if self.home_genre_last_refresh.is_some() {
+                        self.home_genre_seed = self
+                            .home_genre_seed
+                            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+                    }
+                    self.home_genre_last_refresh = Some(std::time::Instant::now());
                 }
             }
             Event::Queue(q) => {
                 self.up_next = q.up_next_ids.clone();
+                self.previously_played = q.history.clone();
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
+                // A genuine non-radio context just went live: the user played an
+                // album or playlist (its context band is non-empty and not one of
+                // the radio's own generated tracks). `PlayContext` replaces only the
+                // context band, so the radio's topped-up tracks can still linger in
+                // the MANUAL band; remove them so the user gets just their album,
+                // then end the session. ADR 0001: only the radio's OWN tracks are
+                // pulled, never a track the user explicitly enqueued, never their
+                // context.
+                let started_foreign_context = self.radio_session
+                    && !q.context_ids.is_empty()
+                    && !q.context_ids.iter().all(|id| {
+                        self.radio_context
+                            .as_ref()
+                            .is_some_and(|set| set.contains(id))
+                    });
+                if started_foreign_context {
+                    // `RemoveFromQueue` takes a manual-band INDEX and removes a
+                    // single occurrence, so collect the radio-owned rows and issue
+                    // them HIGHEST index first: removing a low index would shift
+                    // every later row down one (dropping a user-queued track
+                    // instead), while descending order keeps each index valid as the
+                    // band shrinks and clears duplicates per occurrence.
+                    let radio_rows: Vec<usize> = match self.radio_context.as_ref() {
+                        Some(set) => self
+                            .up_next
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, id)| set.contains(id))
+                            .map(|(i, _)| i)
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    for i in radio_rows.into_iter().rev() {
+                        self.host.send(Command::RemoveFromQueue(i as u32));
+                    }
+                    self.radio_session = false;
+                    self.radio_context = None;
+                    self.radio_reasons.clear();
+                }
+                // A live radio session also ends once none of the tracks it
+                // generated remain anywhere in the live queue: the user stopped the
+                // radio outright, or played a context that also displaced the manual
+                // band. Membership, not context-band equality, so a session survives
+                // the top-up filling the manual band with radio tracks. Guarding on
+                // the session being live keeps our own RemoveFromQueue echoes (which
+                // land after it is cleared) from re-entering either arm.
+                else if self.radio_session && !self.radio_set_intersects_live() {
+                    self.radio_session = false;
+                    self.radio_context = None;
+                    self.radio_reasons.clear();
+                }
+                // While the session is live, keep the upcoming buffer topped up so
+                // the radio never hits a wall (ADR 0001: append via Enqueue, which
+                // never interrupts the current track nor touches a user context).
+                self.maybe_top_up_radio();
             }
             Event::SignalPath(sp) => {
                 self.signal_path = *sp;
@@ -2478,6 +3210,238 @@ impl State {
     }
 }
 
+/// How many tracks a radio batch targets.
+const RADIO_BATCH: usize = 30;
+/// How many recent tracks seed the similarity.
+const RADIO_SEED_WINDOW: usize = 8;
+/// While a radio session is live, keep at least this many upcoming tracks ahead
+/// of the listener; below it the buffer tops itself up toward `RADIO_BATCH`.
+const RADIO_MIN_AHEAD: usize = 10;
+
+/// Resolve a [`radio::RadioReason`] into the short, localized phrase the queue
+/// badge shows as its "why" tooltip, named from the PICKED track's own tags (the
+/// value the user actually sees). `None` when the dominant component has no
+/// display value to name.
+fn radio_reason_text(reason: radio::RadioReason, track: &TrackView) -> Option<String> {
+    match reason {
+        radio::RadioReason::Artist => track
+            .artist
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| t!("queue.radioReasonArtist", artist => a).to_string()),
+        radio::RadioReason::Genre => track
+            .genre
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .map(|g| t!("queue.radioReasonGenre", genre => g).to_string()),
+        radio::RadioReason::Decade => Some(t!("queue.radioReasonEra").to_string()),
+    }
+}
+
+impl State {
+    /// Build a radio batch similar to what was just played: the track ids plus a
+    /// per-id "why it was picked" reason map, or empty when there is no usable
+    /// seed / library. Pure-ranked via `radio::rank_and_sample_with_reasons`.
+    pub(crate) fn radio_batch(
+        &self,
+        last_now_playing: Option<u32>,
+    ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
+        // Seed from the JUST-FINISHED CONTEXT, which is always available whether
+        // or not the opt-in listening history is enabled: its played-tracks band
+        // (`previously_played`, oldest-first) plus the track that was playing when
+        // it ended. Newest-first, deduped, capped at the seed window. The history
+        // log is no longer the seed source (it was empty unless `history_enabled`,
+        // which left the feature inert for default users); it still shapes scoring
+        // via `History::stat` and the recently-played exclusion below, both simply
+        // neutral when history is off.
+        let mut seed_ids_ordered: Vec<u32> = Vec::new();
+        if let Some(id) = last_now_playing {
+            seed_ids_ordered.push(id);
+        }
+        seed_ids_ordered.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        let mut seen = std::collections::HashSet::new();
+        let seed_tracks: Vec<&TrackView> = seed_ids_ordered
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .filter_map(|id| self.track(id))
+            .take(RADIO_SEED_WINDOW)
+            .collect();
+        if seed_tracks.is_empty() {
+            return (Vec::new(), std::collections::HashMap::new());
+        }
+        let hash = |s: &str| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let mut seed_artists = std::collections::HashSet::new();
+        let mut seed_genres = std::collections::HashSet::new();
+        let mut seed_decades = std::collections::HashSet::new();
+        let mut seed_ids = std::collections::HashSet::new();
+        for t in &seed_tracks {
+            seed_ids.insert(t.id);
+            if let Some(a) = t.artist_entity_key.as_deref().or(t.artist.as_deref()) {
+                seed_artists.insert(hash(a));
+            }
+            if let Some(g) = t.genre.as_deref() {
+                seed_genres.insert(hash(g));
+            }
+            seed_decades.insert(((t.original_date >> 9) / 10) as u16);
+        }
+        let recent_ids: std::collections::HashSet<u32> =
+            self.recently_played(40).iter().map(|t| t.id).collect();
+        let candidates: Vec<radio::RadioCandidate> = self
+            .library
+            .iter()
+            .map(|t| {
+                let stat = t.uid.as_ref().and_then(|r| self.history.history().stat(r));
+                radio::RadioCandidate {
+                    artist_key: t
+                        .artist_entity_key
+                        .as_deref()
+                        .or(t.artist.as_deref())
+                        .map(hash),
+                    genre_key: t.genre.as_deref().map(hash),
+                    decade: Some(((t.original_date >> 9) / 10) as u16),
+                    play_count: stat.map_or(0, |s| s.play_count),
+                    skip_count: stat.map_or(0, |s| s.skip_count),
+                    is_seed: seed_ids.contains(&t.id),
+                    recently_played: recent_ids.contains(&t.id),
+                }
+            })
+            .collect();
+        let picks = radio::rank_and_sample_with_reasons(
+            &seed_artists,
+            &seed_genres,
+            &seed_decades,
+            &candidates,
+            self.radio_seed,
+            RADIO_BATCH,
+        );
+        let mut ids = Vec::with_capacity(picks.len());
+        let mut reasons = std::collections::HashMap::new();
+        for (i, reason) in picks {
+            let track = &self.library[i];
+            ids.push(track.id);
+            if let Some(text) = reason.and_then(|r| radio_reason_text(r, track)) {
+                reasons.insert(track.id, text);
+            }
+        }
+        (ids, reasons)
+    }
+
+    /// After a `Playing -> Stopped` transition, start a radio if the queue ended
+    /// naturally (exhausted, not a user stop, not repeat-all) and the toggle is on.
+    /// This is a UI-level heuristic: the backend collapses Stopped and Ended, so
+    /// the queue-position math is what distinguishes a natural end from a stop.
+    ///
+    /// `prev_now_playing` is the track that was playing BEFORE this Stopped tick
+    /// cleared `now_playing_id`; it seeds the batch together with the finished
+    /// context's played-tracks band (see [`radio_batch`](Self::radio_batch)).
+    fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {
+        // Must be a genuine Playing -> Stopped transition. `self.playing` is false
+        // for both Paused and Stopped, so checking `!self.playing` would spuriously
+        // fire on a pause of the context's last track. This heuristic relies on the
+        // last Queue snapshot (context_len/context_pos/up_next) still being valid by
+        // the time the Stopped Tick lands; a backend `Ended` event would be the
+        // clean long-term fix.
+        let just_stopped = prev_playing && self.play_state == PlayState::Stopped;
+        let queue_ended = self.up_next.is_empty()
+            && self.context_len > 0
+            && self.context_pos + 1 >= self.context_len
+            && self.repeat != RepeatMode::All;
+        if !(self.radio_autoplay && just_stopped && queue_ended) {
+            return;
+        }
+        let (ids, reasons) = self.radio_batch(prev_now_playing);
+        if ids.is_empty() {
+            return;
+        }
+        self.radio_context = Some(ids.iter().copied().collect());
+        self.radio_reasons = reasons;
+        self.radio_session = true;
+        self.host.send(Command::PlayContext { ids, start: 0 });
+        // Advance the seed so the next batch (reseed) differs.
+        self.radio_seed = self
+            .radio_seed
+            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
+
+    /// Whether the generated radio set still overlaps the live queue (the
+    /// now-playing track, the manual band, or the upcoming context). While it
+    /// does, the radio is still the thing playing; once it is false the user has
+    /// moved on and the `Event::Queue` arm ends the session.
+    fn radio_set_intersects_live(&self) -> bool {
+        let Some(set) = self.radio_context.as_ref() else {
+            return false;
+        };
+        self.now_playing_id.is_some_and(|id| set.contains(&id))
+            || self.up_next.iter().any(|id| set.contains(id))
+            || self.context_ids.iter().any(|id| set.contains(id))
+    }
+
+    /// Keep the live radio's upcoming buffer topped up so it never hits a wall.
+    /// While a radio SESSION is live and the upcoming buffer (manual band +
+    /// context band) has fallen below `RADIO_MIN_AHEAD`, generate more similar
+    /// tracks and append them to the MANUAL band one id at a time via
+    /// `Command::Enqueue`. ADR 0001: Enqueue is the sanctioned append (it never
+    /// interrupts the current track and never edits a user-curated context), and
+    /// we only ever top up the radio's own session. Each Enqueue echoes an
+    /// `Event::Queue`, so a buffer that is still low re-triggers this until it
+    /// reaches `RADIO_BATCH`; a per-call cap bounds a single event so it can
+    /// never enqueue thousands.
+    fn maybe_top_up_radio(&mut self) {
+        if !self.radio_session {
+            return;
+        }
+        let ahead = self.up_next.len() + self.context_ids.len();
+        if ahead >= RADIO_MIN_AHEAD {
+            return;
+        }
+        // Reseed from the just-/recently-played context (as the initial batch
+        // does); `radio_batch` advances `radio_seed` nowhere, so we rotate it
+        // below once we actually append, making successive top-ups differ.
+        let (batch, reasons) = self.radio_batch(self.now_playing_id);
+        if batch.is_empty() {
+            return;
+        }
+        // Never re-append a track that is already live or already behind us.
+        let mut live: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        live.extend(self.up_next.iter().copied());
+        live.extend(self.context_ids.iter().copied());
+        live.extend(self.now_playing_id);
+        live.extend(self.previously_played.iter().map(|(id, _)| *id));
+        // Bring the buffer up toward a full batch, capped per event so a single
+        // queue echo can never enqueue thousands.
+        let want = RADIO_BATCH.saturating_sub(ahead);
+        let mut appended = 0usize;
+        for id in batch {
+            if appended >= want {
+                break;
+            }
+            if live.contains(&id) {
+                continue;
+            }
+            // ADR 0001: Enqueue appends to the manual band without interrupting
+            // the current track or touching a user-curated context.
+            self.host.send(Command::Enqueue(id));
+            if let Some(set) = self.radio_context.as_mut() {
+                set.insert(id);
+            }
+            if let Some(text) = reasons.get(&id) {
+                self.radio_reasons.insert(id, text.clone());
+            }
+            appended += 1;
+        }
+        if appended > 0 {
+            self.radio_seed = self
+                .radio_seed
+                .wrapping_add(crate::views::home::HOME_SEED_STEP);
+        }
+    }
+}
+
 /// Fold a library swap's id remap into every `TrackId` the UI still holds, so they
 /// keep pointing at the SAME songs after a rescan renumbered ids (v9 sorts ids by
 /// artist/album, so inserting one album shifts every later id). `map` is the swap's
@@ -2493,6 +3457,28 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.notify_last_id = s.notify_last_id.and_then(&map);
 }
 
+/// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and
+/// the Random / crate-digging) picks, which [`State::home_picks`] then folds
+/// against the current library to produce a fresh, still deterministic,
+/// selection. The home_seed half of [`refresh_home_all`] (the Home page's
+/// single global refresh control), factored out so the pick-layer
+/// memoization tests can bump `home_seed` in isolation from the
+/// genre-discovery seed.
+pub(crate) fn refresh_home(s: &mut State) {
+    s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
+}
+
+/// The Home page's single global refresh control: re-roll the random/crate
+/// picks AND the genre-discovery pick together, restarting the
+/// genre-discovery auto-rotate clock from the moment of this manual refresh.
+pub(crate) fn refresh_home_all(s: &mut State) {
+    refresh_home(s);
+    s.home_genre_seed = s
+        .home_genre_seed
+        .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    s.home_genre_last_refresh = Some(std::time::Instant::now());
+}
+
 /// Fold a `WatchUpdate` (from add/remove/set-folders) into UI state: refresh the
 /// library + Sources list. Playback is deliberately left untouched, managing
 /// what's watched is separate from what's playing (the host's own contract).
@@ -2500,8 +3486,10 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
     s.library = up.views;
     // `up.views` is the host's default (Artist-Album-Track) order; re-apply the
     // user's active sort so a rescan / Sources edit doesn't silently revert the
-    // Tracks list while the sort pill stays highlighted.
-    reapply_sort(s);
+    // Tracks list while the sort pill stays highlighted. This is the terminal,
+    // SETTLED update: it re-rolls the Home seed, and passes `streaming = false`
+    // for the authoritative cover-texture clear at scan end.
+    reapply_sort(s, false, true);
     s.sources = up.sources;
     // Rebuild the Missing files model from the host's ghost list so the Sources
     // card and its review sub-view reflect this scan (a relink/purge removes rows;
@@ -2686,17 +3674,13 @@ fn heal_fixes(
 /// Re-attach user data to a root's rebuilt identity BY FILE PATH, after an identity
 /// reset re-minted its `source_uid` (so every stored `(source_uid, uid)` /
 /// `(source_uid, album_uid)` ref is stale). Runs once per reset, from
-/// [`apply_watch`], against the freshly published library:
-///
-/// - **Playlists** re-resolve each stale ref through the locator / audio-key / MBID
-///   fallbacks ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so
-///   the entry points at the same song under its new ref (not missing).
-/// - **Custom album covers** re-attach from `covers/index.tsv` (the path identity a
-///   cover was stored under) to the album's new uid stem
-///   ([`covers::CoverStore::reattach_by_path`]), copied losslessly.
+/// [`apply_watch`], against the freshly published library: playlists re-resolve
+/// each stale ref through the locator / audio-key / MBID fallbacks
+/// ([`PlayerHandle::resolve_playlist`]) and HEAL onto the live track, so the entry
+/// points at the same song under its new ref (not missing).
 ///
 /// Nothing is read through the old uids: the new uids are resolved from the live
-/// catalog, and only a path identity bridges the old and new covers.
+/// catalog.
 fn reattach_after_identity_reset(s: &mut State) {
     // Heal every playlist against the new library. Clone each playlist's entries so
     // the resolve (borrows the host) and the heal (borrows the store mutably) don't
@@ -2711,21 +3695,6 @@ fn reattach_after_identity_reset(s: &mut State) {
         if !fixes.is_empty() {
             s.playlists.heal(id, fixes);
         }
-    }
-    // Re-attach custom album covers by their stable path identity. `grouped_albums`
-    // has already stamped each album's fresh uid identity + path key (the cache was
-    // refilled against the new library above).
-    let albums = s.grouped_albums();
-    let reattached = s.covers.reattach_by_path(
-        albums
-            .iter()
-            .map(|a| (&a.identity, a.identity_key.as_str())),
-    );
-    if reattached > 0 {
-        tracing::info!(
-            reattached,
-            "re-attached custom album covers by path after an identity reset"
-        );
     }
 }
 
@@ -2761,8 +3730,7 @@ fn reconcile_loudness(s: &State) {
 
 /// Whether every configured source has landed: the startup scan landed, no
 /// scan running, no remote connect or reconnect in flight, every listed source enabled and reachable, and every configured
-/// remote listed. Until then an album that showed a legacy title-keyed cover
-/// may still be missing, so the legacy file is not retired yet.
+/// remote listed.
 #[cfg(test)]
 fn source_set_complete(s: &State) -> bool {
     incomplete_sources(s).is_empty()
@@ -2794,9 +3762,8 @@ fn apply_album_identities(
                 source_uid: r.source_uid,
                 album_uid: r.album_uid,
             },
-            _ => covers::AlbumIdentity::new(key.clone()),
+            _ => covers::AlbumIdentity::new(key),
         };
-        album.identity_key = key;
     }
 }
 
@@ -2830,8 +3797,11 @@ pub(crate) fn build_grouped_albums(
 /// Group the library into artists OFF the UI thread (the warm worker, F-P1). A thin
 /// wrapper over [`views::artists::group_artists`] (no identity stamping) kept here so
 /// the warm module calls one build entry point per model.
-pub(crate) fn build_grouped_artists(lib: &[TrackView]) -> Vec<views::artists::Artist> {
-    views::artists::group_artists(lib)
+pub(crate) fn build_grouped_artists(
+    lib: &[TrackView],
+    view: config::ArtistCreditView,
+) -> Vec<views::artists::Artist> {
+    views::artists::group_artists(lib, view)
 }
 
 /// Resolve a playlist's entries against the live library OFF the UI thread (the warm
@@ -2873,6 +3843,7 @@ pub(crate) fn scan_model_from_views(
 /// source, and each configured remote not listed yet. Remote URLs compare
 /// normalized (`views::settings::normalize_remote_url`, case-insensitive), so a
 /// persisted `http://h/` and a live `http://h` are one source.
+#[cfg(test)]
 fn incomplete_sources(s: &State) -> Vec<String> {
     use views::settings::normalize_remote_url as norm;
     let same = |a: &str, b: &str| norm(a).eq_ignore_ascii_case(norm(b));
@@ -2910,59 +3881,40 @@ fn incomplete_sources(s: &State) -> Vec<String> {
     out
 }
 
-/// Record `now`, the sources a legacy-cover retirement waits for (empty when
-/// none), in `last`; `true` when a non-empty set differs from the one recorded,
-/// i.e. when the deferral is worth logging.
-fn deferral_changed(last: &mut Vec<String>, now: &[String]) -> bool {
-    if now.is_empty() {
-        last.clear();
-        return false;
-    }
-    if last.as_slice() == now {
-        return false;
-    }
-    *last = now.to_vec();
-    true
-}
+/// Guards the one-time `album-<slug>` title-cover migration (Task 12, below) so it runs AT
+/// MOST ONCE per process no matter how many times a library swap calls
+/// `adopt_legacy_album_covers` (every rescan, every Sources edit, every remote connect). The
+/// migration itself is idempotent (a second run finds no `album-` files left), so a stray extra
+/// run would be harmless, but gating avoids re-scanning `custom_dir` on every later rescan once
+/// the one-time re-link has already happened.
+static LEGACY_TITLE_COVER_MIGRATION: std::sync::Once = std::sync::Once::new();
 
-/// Reconcile the custom album covers against the albums now in the library: note
-/// each album's stable path identity (so a freshly-set uid cover is recorded in
-/// `covers/index.tsv` for a post-reset re-attach), then adopt any pre-v9
-/// (`albumid-`/`album-`) covers to their album uid (see
-/// `CoverStore::adopt_identity_covers`). A cheap no-op while the library is empty
-/// and once no legacy covers remain, so every library replacement calls it.
+/// Run the ONE-TIME `media::legacy_migrate::migrate_legacy_title_covers` pass (Task 12)
+/// against the albums now in the library: core's `CustomStore` (reached through `media`)
+/// recognizes only the `albumuid-`/`albumid-` stems, never the retired
+/// `album-<slug(title)>` title stem a pre-identity app wrote, so this re-links any such file
+/// in place, once per process. A cheap no-op while the library is empty.
 pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
     if s.library.is_empty() {
         return;
     }
     let albums = s.grouped_albums();
-    for a in albums.iter() {
-        s.covers.note_album_identity(&a.identity, &a.identity_key);
-    }
-    if !s.covers.has_legacy_album_covers() {
-        return;
-    }
-    let incomplete = incomplete_sources(s);
-    let out = s.covers.adopt_identity_covers(
-        albums
-            .iter()
-            .map(|a| (&a.identity, a.identity_key.as_str(), a.name.as_str())),
-        incomplete.is_empty(),
-    );
-    let waiting: &[String] = if out.kept > 0 { &incomplete } else { &[] };
-    if deferral_changed(&mut s.cover_retirement_waiting, waiting) {
-        tracing::info!(
-            incomplete = %incomplete.join(", "),
-            "deferring retirement of pre-v9 album covers until every source has landed"
+    let mut run_legacy_title_cover_migration = false;
+    LEGACY_TITLE_COVER_MIGRATION.call_once(|| run_legacy_title_cover_migration = true);
+    if run_legacy_title_cover_migration {
+        media::legacy_migrate::migrate_legacy_title_covers(
+            &media::store_wrapper::MediaCache::custom_dir_pub(),
+            albums.iter().map(|a| {
+                (
+                    a.name.clone(),
+                    views::detail_page::entity_of_album(&a.identity),
+                )
+            }),
         );
-    }
-    if out.adopted > 0 || out.retired > 0 {
-        tracing::info!(
-            adopted = out.adopted,
-            retired = out.retired,
-            kept = out.kept,
-            "migrated pre-v9 album covers to album uids"
-        );
+        // Re-seed the presence set: `rebind_library` (called by `reapply_sort` just before this
+        // function, from `apply_watch`) already scanned `custom_dir` once; the migration above
+        // may have just renamed a file in place, so re-scan now to pick it up as present.
+        s.media.reload_custom_presence_pub();
     }
 }
 
@@ -3049,6 +4001,79 @@ pub(crate) fn scan_in_background(
     }
 }
 
+/// Like [`scan_in_background`], but STREAMING: `op` is handed an `on_partial` callback
+/// it invokes with the growing library views as each source folder finishes baking, so
+/// the UI fills in folder-by-folder DURING the scan. Each partial is marshalled to the
+/// UI thread and applied via `apply_partial`; the final [`WatchUpdate`] lands through
+/// `apply_final` (the authoritative result). Falls back to synchronous (collect the
+/// partials, then apply them in order, then the final) when there is no `app_handle`,
+/// so headless tests exercise the same path.
+pub(crate) fn scan_in_background_streaming(
+    s: &mut State,
+    op: impl FnOnce(
+        &PlayerHandle,
+        &mut dyn FnMut(Vec<soul_player_host::TrackView>),
+    ) -> anyhow::Result<WatchUpdate>
+    + Send
+    + 'static,
+    apply_partial: fn(&mut State, Vec<soul_player_host::TrackView>),
+    apply_final: fn(&mut State, WatchUpdate),
+    on_err: fn(&mut State, anyhow::Error),
+) {
+    match s.app_handle.clone() {
+        Some(handle) => {
+            let host = s.host.clone();
+            let h2 = handle.clone();
+            std::thread::spawn(move || {
+                let mut on_partial = |views: Vec<soul_player_host::TrackView>| {
+                    h2.update(move |s: &mut State, _tx: &mut Tx| apply_partial(s, views));
+                };
+                match op(&host, &mut on_partial) {
+                    Ok(up) => handle.update(move |s: &mut State, _tx: &mut Tx| apply_final(s, up)),
+                    Err(e) => handle.update(move |s: &mut State, _tx: &mut Tx| on_err(s, e)),
+                }
+            });
+        }
+        None => {
+            // Synchronous (no app_handle, e.g. tests): can't borrow `s` while `s.host`
+            // is borrowed by `op`, so collect the partials, then apply them in order
+            // once the scan returns, then the final update.
+            let mut collected: Vec<Vec<soul_player_host::TrackView>> = Vec::new();
+            let r = {
+                let mut on_partial =
+                    |views: Vec<soul_player_host::TrackView>| collected.push(views);
+                op(&s.host, &mut on_partial)
+            };
+            for views in collected {
+                apply_partial(s, views);
+            }
+            match r {
+                Ok(up) => apply_final(s, up),
+                Err(e) => on_err(s, e),
+            }
+        }
+    }
+}
+
+/// Apply ONE streaming partial from an in-progress scan: grow the displayed library so
+/// Albums / Tracks / Artists fill in folder-by-folder while the scan runs. Deliberately
+/// minimal: it does NOT clear the scan UI (`scan_progress` / `scanning_sources` stay, the
+/// scan is still going) and does NOT persist or remap (the completing [`apply_watch`]
+/// replaces this with the authoritative library). Monotonic: a partial smaller than the
+/// current library is ignored, so an in-place rescan never momentarily SHRINKS the view
+/// before it grows past the old count.
+pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackView>) {
+    if views.len() < s.library.len() {
+        return;
+    }
+    s.library = views;
+    // A streaming partial: keep durable cover textures so on-screen covers don't flicker (#534).
+    // NOT settled: more partials (and then the terminal `apply_watch`) are still
+    // coming, so this must not re-roll the Home seed. Re-rolling here would
+    // reshuffle Home's picks on every partial while the scan is still running.
+    reapply_sort(s, true, false);
+}
+
 /// Default failure handler for a background scan: record it. Most scans (a Sources
 /// rescan, enable/disable, add/remove a folder) have no gating to unwind, so the only
 /// bug was the silent drop that made a failure undiagnosable.
@@ -3071,6 +4096,16 @@ pub(crate) fn mark_sources_scanning(s: &mut State, paths: impl IntoIterator<Item
             s.scanning_sources.push(p);
         }
     }
+}
+
+/// Stop the scan currently running: cancel it cooperatively (the scan aborts within a file,
+/// commits nothing, and keeps the current library) and clear the scanning UI at once so the
+/// control responds immediately. The aborting background scan lands a graceful result that
+/// reconciles state. A no-op when nothing is scanning (`cancel_scan` is itself a no-op then).
+pub(crate) fn stop_scan(s: &mut State) {
+    s.host.cancel_scan();
+    s.scan_progress = None;
+    s.scanning_sources.clear();
 }
 
 /// Optimistically show a freshly added local `root` in the Sources card RIGHT AWAY,
@@ -3455,11 +4490,84 @@ pub(crate) fn set_show_loudness_columns(s: &mut State, show: bool) {
     }
 }
 
+/// Set + persist which artist credits the Artists list groups by (Main / Performers /
+/// All-credits), used by the Appearance settings selector. The grouping memos key on
+/// [`State::artists_fingerprint`], which this changes, so the Artists grid, artist pages,
+/// and search all pick up the new grouping on the next frame with no explicit cache clear.
+pub(crate) fn set_artist_credit_view(s: &mut State, view: config::ArtistCreditView) {
+    s.artist_credit_view = view;
+    config::save_artist_credit_view(view);
+}
+
 /// Set + persist whether closing the window keeps Soul Player running in the tray,
 /// used by the Behavior settings toggle.
 pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     s.minimize_to_tray = on;
     config::save_minimize_to_tray(on);
+}
+
+/// Set + persist whether a radio autoplays when the queue ends (the Music Data
+/// settings toggle). See ADR 0001: this opt-in is the explicit action that lets
+/// playback continue past the user's queue.
+pub(crate) fn set_radio_autoplay(s: &mut State, on: bool) {
+    s.radio_autoplay = on;
+    config::save_radio_autoplay(on);
+}
+
+/// Set + persist whether listening history is recorded at all (Settings -> Music
+/// Data -> Listening History "Record listening history" toggle). Turning it off
+/// stops new recording; it does not erase what is already stored, only "Clear
+/// history" (`confirm_clear_history`) does that.
+pub(crate) fn set_history_enabled(s: &mut State, on: bool) {
+    s.history.set_enabled(on);
+    config::save_history_enabled(on);
+}
+
+/// Set + persist whether listening history is also shared with connected remote
+/// servers (the Listening History card's sub-toggle). Stage A only persists the
+/// preference, nothing consumes it until a later sync path exists; `s` stays in
+/// the signature for symmetry with the other Settings toggles, and so that
+/// future sync hook has state to act on.
+pub(crate) fn set_history_share_servers(_s: &mut State, on: bool) {
+    config::save_history_share_servers(on);
+}
+
+/// Set + persist the listening-history retention window (Settings -> Music
+/// Data -> Listening History), then immediately prune anything now outside it
+/// (via `State::history_retention_cutoff`), so the effect is visible right
+/// away, not just on the next load.
+pub(crate) fn set_history_retention(s: &mut State, token: &str) {
+    config::save_history_retention(token);
+    if let Some(cutoff) = State::history_retention_cutoff(token, now_unix_secs()) {
+        s.history.prune(cutoff);
+    }
+}
+
+/// Open the "Clear listening history" destructive-action confirm (the Clear
+/// button in the Listening History card).
+pub(crate) fn request_clear_history(s: &mut State) {
+    s.history_clear_confirm = true;
+}
+
+/// Dismiss the clear-history confirm without clearing anything.
+pub(crate) fn cancel_clear_history(s: &mut State) {
+    s.history_clear_confirm = false;
+}
+
+/// Confirmed: empty the listening-history log, in memory and on disk, and
+/// close the confirm.
+pub(crate) fn confirm_clear_history(s: &mut State) {
+    s.history.clear();
+    s.history_clear_confirm = false;
+}
+
+/// Write the whole listening-history log to `path` as JSON (the Export button;
+/// `path` comes from the native save-file dialog in the view, the only way the
+/// app opens a file dialog, see `views::dialog`/`FileDialogOptions` siblings).
+/// Best-effort: a write failure is silently dropped, mirroring
+/// `export_eq`/`export_profile`.
+pub(crate) fn export_history(s: &State, path: &std::path::Path) {
+    let _ = s.history.export_json(path);
 }
 
 /// What a window-close should do: either hide the window (keep running in the tray) or
@@ -3751,7 +4859,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                     seed_synced_baseline(s, &sources);
                     s.library = library;
                     s.sources = sources;
-                    reapply_sort(s);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -3768,7 +4876,7 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
             seed_synced_baseline(s, &sources);
             s.sources = sources;
             s.library = s.host.views();
-            reapply_sort(s);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
         }
     }
@@ -3872,7 +4980,7 @@ fn apply_remote_connect(s: &mut State, url: &str, result: anyhow::Result<()>) {
         Ok(()) => {
             s.library = s.host.views();
             s.sources = s.host.sources();
-            reapply_sort(s);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
             if !s.remote_urls.iter().any(|u| u == url) {
                 s.remote_urls.push(url.to_string());
@@ -3925,7 +5033,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -3938,7 +5046,7 @@ pub(crate) fn disconnect_remote_source(s: &mut State, url: String) {
             }
             s.sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
         }
     }
@@ -3963,7 +5071,7 @@ pub(crate) fn toggle_remote_enabled(s: &mut State, url: String, enabled: bool) {
     config::set_remote_enabled(&url, enabled);
     s.sources = s.host.sources();
     s.library = s.host.views();
-    reapply_sort(s);
+    reapply_sort(s, false, true);
     adopt_legacy_album_covers(s);
 }
 
@@ -4008,7 +5116,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
                     }
                     s.sources = sources;
                     s.library = library;
-                    reapply_sort(s);
+                    reapply_sort(s, false, true);
                     adopt_legacy_album_covers(s);
                 });
             });
@@ -4021,7 +5129,7 @@ pub(crate) fn reconnect_remote_now(s: &mut State, url: String) {
             let ok = result.is_ok();
             let sources = s.host.sources();
             s.library = s.host.views();
-            reapply_sort(s);
+            reapply_sort(s, false, true);
             adopt_legacy_album_covers(s);
             s.remote_reconnecting.retain(|u| u != &url);
             if ok {
@@ -4173,6 +5281,17 @@ pub(crate) fn set_exclusive_strict(s: &mut State, on: bool) {
     s.host.set_exclusive_strict(on);
 }
 
+/// Toggle + persist follow-default output (used by the Output settings toggle).
+/// Updates the UI, writes the config, and tells the host, which re-points a
+/// shared, unpinned stream to the new OS default from then on; exclusive owns
+/// its device and is never retargeted.
+pub(crate) fn set_follow_default(s: &mut State, on: bool) {
+    tracing::info!(follow_default = on, "follow-default output toggled");
+    s.follow_default = on;
+    config::save_output_follow_default(on);
+    s.host.set_follow_default(on);
+}
+
 /// Choose + persist the ReplayGain mode (used by the ReplayGain settings buttons).
 /// Updates the UI selection, writes the config, and tells the host, which applies
 /// it to the live actor immediately (and remembers it for the next session).
@@ -4182,25 +5301,33 @@ pub(crate) fn set_replaygain_mode(s: &mut State, mode: ReplayGainMode) {
     s.host.set_replay_gain(mode, s.replaygain_preamp);
 }
 
-/// Set + persist the ReplayGain preamp in dB (used by the preamp slider). Same
-/// store-persist-tell-host path as [`set_replaygain_mode`].
-pub(crate) fn set_replaygain_preamp(s: &mut State, preamp_db: f32) {
+/// Apply the ReplayGain preamp to the live stream WITHOUT persisting it, for a
+/// slider scrub: the knob tracks the pointer and the gain updates audibly on every
+/// drag tick, but the config file is not rewritten each tick. The commit is done
+/// once on release by [`set_replaygain_preamp`].
+pub(crate) fn set_replaygain_preamp_live(s: &mut State, preamp_db: f32) {
     s.replaygain_preamp = preamp_db;
-    config::save_replaygain(s.replaygain_mode, preamp_db);
     s.host.set_replay_gain(s.replaygain_mode, preamp_db);
+}
+
+/// Set, apply, and persist the ReplayGain preamp in dB (the slider's release
+/// commit). Same store-tell-host-persist path as [`set_replaygain_mode`].
+pub(crate) fn set_replaygain_preamp(s: &mut State, preamp_db: f32) {
+    set_replaygain_preamp_live(s, preamp_db);
+    config::save_replaygain(s.replaygain_mode, preamp_db);
 }
 
 mod state_ops;
 pub(crate) use state_ops::*;
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    // Drain the media cache's completion mailbox every frame: a decode finishes on the
-    // priority pool, lands its texture + ThumbHash sidecar in the mailbox, and is uploaded
-    // into the cache HERE on the UI thread. A worker also pokes `pump` via `AppHandle::update`
-    // when it finishes, but pumping each frame guarantees a decoded cover appears even for a
-    // request issued before the app handle was wired (`pump` is interior-mutable, so `&State`
-    // suffices and there is no per-frame tag read or disk I/O when the mailbox is empty).
-    s.media.pump();
+    // Drain the media wrapper's completion mailbox for a request issued BEFORE the store's
+    // `on_ready` callback was wired (the first `rebind_library`/`set_app_handle`). Once wired,
+    // `on_ready` is the authoritative drainer (it fires on every completion and commits animated),
+    // so this steps aside: draining again here every frame would, on the instant frames a scan
+    // pins at 60fps, land the decode on an instant commit before the animated `on_ready` update and
+    // eat the cover's blur-up enter fade. `pump` is interior-mutable, so `&State` suffices.
+    s.media.pump_fallback();
     // Drain the warm builder's mailbox too (F-P1): a landed album/artist grouping,
     // playlist resolution, or scan model lands in its memo cache here on the UI thread,
     // so the next view read is a cache hit. Cheap (one mutex peek) when nothing landed.
@@ -4323,6 +5450,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // the page to the top" bug). A constant structure keeps every scroll viewport's
     // identity, and thus its offset, stable whether or not an overlay is open.
     let mut overlays = views::settings::settings_overlays(s, &p, cx);
+    overlays.extend(views::lyrics::sync_overlay(s, &p));
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
@@ -4367,46 +5495,6 @@ pub(crate) enum PlaybackNotice {
     Failed,
 }
 
-/// The dismissable "couldn't play that track" banner, or `None` when the last track-start
-/// succeeded. Rendered at the top of the content pane (always visible, unlike a per-page
-/// notice) so a track that silently refuses to play, a gated-off AAC file, say, tells the
-/// user WHY instead of being an unexplained no-op. The ✕ dismisses it; it also clears itself
-/// when a track actually plays (see the `Tick` handler).
-fn playback_notice_banner(s: &State, p: &theme::Palette) -> Option<El> {
-    use crate::ui::{radius, space};
-    let msg = match s.playback_notice? {
-        PlaybackNotice::Unsupported => t!("playback.cantPlayUnsupported"),
-        PlaybackNotice::Failed => t!("playback.cantPlay"),
-    };
-    let dismiss = el()
-        .key("playback-notice-dismiss")
-        .role("button")
-        .label(t!("playback.dismiss").to_string())
-        .focusable(true)
-        .padding(space::XS)
-        .radius(radius::SM)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(|st: &mut State| st.playback_notice = None)
-        .child(rune::text("\u{2715}".to_string()).color(p.text_secondary));
-    Some(
-        row()
-            .key("playback-notice")
-            .w_full()
-            .gap(space::SM)
-            .padding(space::MD)
-            .fill(p.card)
-            .border(1.0, p.border)
-            .child(
-                rune::text(msg.to_string())
-                    .key("playback-notice-text")
-                    .color(p.warning)
-                    .wrap()
-                    .grow(1.0),
-            )
-            .child(dismiss),
-    )
-}
-
 fn content_pane(
     s: &State,
     p: &theme::Palette,
@@ -4427,6 +5515,13 @@ fn content_pane(
     if let Some([w, _]) = cx.layout_size("content") {
         s.content_pane_w_px.set(w);
     }
+    // Image-decode scale for the zoomed page: the content pane is magnified by
+    // `ui_zoom` (the `content-zoom` wrapper below lays the page out at `pane / zoom`
+    // and scales it back up), so a cover drawn at `card_w * ui_zoom` must be DECODED
+    // at that size too. Folding the zoom into the scale the pages hand `media_card`
+    // makes Ctrl +/- load covers at the right resolution instead of upscaling the
+    // unzoomed texture. At 100% this is a no-op (`* 1.0`).
+    let scale = scale * s.ui_zoom;
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
         Route::Library => views::library::track_list(s, p, cx, scale).grow(1.0),
@@ -4439,6 +5534,7 @@ fn content_pane(
         Route::Playlists => views::playlists::page(s, p, cx, scale).grow(1.0),
         Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
         Route::NowPlaying => views::now_playing::page(s, p, cx, scale).grow(1.0),
+        Route::Lyrics => views::lyrics::page(s, p, cx).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
@@ -4464,12 +5560,9 @@ fn content_pane(
     };
     // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
     // min-content can't hold it open when the window shrinks (reflow, don't overflow).
-    let mut content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
-    // A standing "couldn't play that track" banner sits above whatever page is showing, so the
-    // reason a play attempt produced silence is visible everywhere, not buried in one page.
-    if let Some(banner) = playback_notice_banner(s, p) {
-        content = content.child(banner);
-    }
+    // The "couldn't play that track" notice is a bottom-right toast now (views::toast),
+    // not a banner pinned above the page.
+    let content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
     content.child(inner)
 }
 
@@ -4897,6 +5990,12 @@ fn flush_on_exit(s: &mut State) {
     // half is already durable, written before every publish), so the next launch is
     // warm with no re-read. The coalesce window is bypassed on exit.
     s.host.flush_scan_state();
+    // Best-effort finalize whatever listen was still in progress (e.g. the
+    // track playing when the window closed), so a Quit doesn't silently drop
+    // it. `record()` is itself a no-op when history recording is disabled.
+    if let Some(ev) = s.history.recorder_mut().finalize() {
+        s.history.record(ev);
+    }
     // Persist the window geometry so the next launch reopens where we left off.
     // `placement()` reads the live window, so it must happen before teardown.
     if let Some(p) = WINDOW
@@ -5115,15 +6214,25 @@ fn start_taskbar_icon_theming(
     let _ = (hwnd, tray_host, ah);
 }
 
-/// `AppSpec::setup`: wires the app's `Waker` into the unified media cache (covers, artists,
+/// `AppSpec::setup`: wires the app's `Waker` into the media wrapper (covers, artists,
 /// custom/generated images and the album-scans gallery; cheat-sheet §5b/§6a) so a decoded cover
-/// or scan wakes a redraw instead of needing a poll loop.
+/// or scan wakes a redraw instead of needing a poll loop. The wrapper stays idle (`store` is
+/// `None`) until the first `rebind_library` call (`reapply_sort`, below) builds it over the
+/// live library.
 fn setup_art(s: &mut State, waker: Waker) {
     s.media.wire(waker);
     // Spin up the off-thread browse-model builder too (F-P1), so a cold first visit to
     // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy
     // O(library) build in, instead of stalling the UI thread on it.
     s.warmer.wire();
+    // A SOUL_PLAYER_FOLDER / demo launch loads the library synchronously BEFORE the window
+    // opens, so there is no deferred-scan completion to fire the first `rebind_library` that
+    // builds the `MediaStore` over the live library (covers would stay unresolved -> blank).
+    // Wire it now when a library is already present; a no-op for the normal deferred-scan
+    // path, where `core_library()` is still empty here and the scan completion rebinds.
+    if s.host.core_library().is_some() {
+        s.media.rebind_library(&s.host);
+    }
 }
 
 /// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:
@@ -5192,6 +6301,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.kbd_capturing = None;
         } else {
             if matches!(ev.key, Key::Escape) {
+                // arch-allow: Escape cancels keybind capture, not an action
                 s.kbd_capturing = None;
             } else if let Some(chord) = shortcuts::event_to_chord(ev) {
                 match s
@@ -5218,6 +6328,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // An open dropdown is light-dismiss (no modal): Escape closes it. Its backdrop
     // handles the outside-press + scroll dismissals.
     if s.open_dropdown.is_some() && matches!(ev.key, Key::Escape) {
+        // arch-allow: modal light-dismiss
         close_dropdown(s);
         return true;
     }
@@ -5235,12 +6346,13 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The track context menu is light-dismiss too: Escape closes it (its backdrop handles
     // the outside-press + scroll dismissals).
     if s.track_menu.is_some() && matches!(ev.key, Key::Escape) {
+        // arch-allow: modal light-dismiss
         views::track_menu::close_track_menu(s);
         return true;
     }
     // Focus the Tracks filter with "/" (a focused field then consumes keys itself); not a
     // rebindable transport action, and route-specific, so it stays a dedicated branch.
-    if let Key::Text(t) = &ev.key
+    if let Key::Text(t) = &ev.key // arch-allow: route-specific search focus, not a rebindable action
         && t == "/"
         && matches!(s.route, Route::Library)
     {
@@ -5256,9 +6368,9 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
     // 100 %. Ctrl/⌘ chords arrive as `Key::Command(char)`. Not rebindable.
     match &ev.key {
-        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)),
-        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)),
-        Key::Command('0') => set_zoom(s, 1.0),
+        Key::Command('=') | Key::Command('+') => set_zoom(s, stepped_zoom(s.ui_zoom, 1)), // arch-allow: non-rebindable content zoom chord
+        Key::Command('-') | Key::Command('_') => set_zoom(s, stepped_zoom(s.ui_zoom, -1)), // arch-allow: non-rebindable content zoom chord
+        Key::Command('0') => set_zoom(s, 1.0), // arch-allow: non-rebindable content zoom chord
         _ => return false,
     }
     true
@@ -5283,6 +6395,62 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
             };
             s.host.send(Command::SetRepeat(next));
         }
+        // The lyrics sync nudge acts only on the lyrics page (where the Sync control
+        // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound
+        // globally but a no-op elsewhere, so the key is free on every other page.
+        A::LyricsSyncEarlier => {
+            if s.route == Route::Lyrics {
+                set_lyrics_sync(s, s.lyrics_nudge_ms + LYRICS_SYNC_STEP_MS);
+            }
+        }
+        A::LyricsSyncLater => {
+            if s.route == Route::Lyrics {
+                set_lyrics_sync(s, s.lyrics_nudge_ms - LYRICS_SYNC_STEP_MS);
+            }
+        }
+        A::LyricsSyncReset => {
+            if s.route == Route::Lyrics {
+                set_lyrics_sync(s, 0);
+            }
+        }
+    }
+}
+
+/// One nudge step for the lyrics sync offset (ms), and the clamp bound.
+pub(crate) const LYRICS_SYNC_STEP_MS: i32 = 100;
+const LYRICS_SYNC_MAX_MS: i32 = 30_000;
+
+/// Clamp and set the lyrics sync nudge (ms); the shared path for the rebindable keybinds
+/// (`dispatch_shortcut`) and the Sync popover's -, + and reset buttons.
+pub(crate) fn set_lyrics_sync(s: &mut State, nudge_ms: i32) {
+    s.lyrics_nudge_ms = nudge_ms.clamp(-LYRICS_SYNC_MAX_MS, LYRICS_SYNC_MAX_MS);
+}
+
+/// Open the sync popover's value for typing (double-click): seed the buffer with the
+/// current offset in seconds and select-all, so typing replaces it. Mirrors
+/// `eq_edit_start`.
+pub(crate) fn lyrics_sync_edit_start(s: &mut State) {
+    commit_lyrics_sync(s);
+    let secs = s.lyrics_nudge_ms as f32 / 1000.0;
+    s.lyrics_sync_buf = rune::TextEdit::new(format!("{secs:.1}"));
+    s.lyrics_sync_buf.focused = true;
+    s.lyrics_sync_buf.anchor = 0; // caret at end, anchor at start => select-all
+    s.lyrics_sync_editing = true;
+}
+
+/// Commit the typed sync offset: parse the buffer as seconds (a trailing `s` is fine)
+/// and apply it clamped, then close the editor. A non-finite or unparsable value leaves
+/// the offset unchanged. Mirrors `commit_eq_edit`.
+pub(crate) fn commit_lyrics_sync(s: &mut State) {
+    if !s.lyrics_sync_editing {
+        return;
+    }
+    s.lyrics_sync_editing = false;
+    let txt = s.lyrics_sync_buf.text.trim().trim_end_matches('s').trim();
+    if let Ok(secs) = txt.parse::<f32>()
+        && secs.is_finite()
+    {
+        set_lyrics_sync(s, (secs * 1000.0).round() as i32);
     }
 }
 
@@ -5413,6 +6581,10 @@ fn main() -> anyhow::Result<()> {
     // to shared if the device refuses, which the signal path then shows.
     host.set_exclusive(config::load_output_exclusive());
     host.set_exclusive_strict(config::load_output_exclusive_strict());
+    // Restore the persisted follow-default choice too, so a shared, unpinned
+    // stream already tracks OS default-device changes from the first session if
+    // the user asked for it.
+    host.set_follow_default(config::load_output_follow_default());
     // Restore the persisted ReplayGain choice before any spawn, so the first
     // playback session is already normalized (the host banks it and tells the
     // actor on spawn).
@@ -5504,6 +6676,7 @@ fn main() -> anyhow::Result<()> {
             ("now-playing-empty", scene_now_playing_empty),
             ("now-playing-idle", scene_now_playing_idle),
             ("now-playing-light", scene_now_playing_light),
+            ("now-playing-scans", scene_now_playing_scans),
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-music-scanning", scene_settings_music_scanning),
@@ -5667,6 +6840,19 @@ fn main() -> anyhow::Result<()> {
         })
         .init(move || {
             let mut s = State::new(init_host.clone());
+            // Vary the Home re-roll seeds PER LAUNCH, so the random genre-discovery and
+            // crate-digging picks differ each time the app opens (otherwise every launch
+            // shows the same genre). `State::new`'s fixed default stays, so tests and
+            // `--snap` scenes remain deterministic; only the real app seeds from the clock.
+            // A nanosecond read is ample entropy; the pick layer hashes it (splitmix).
+            let boot = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            s.home_seed = boot | 1;
+            s.home_genre_seed = boot.rotate_left(32) | 1;
+            // The radio batch sampler gets its own per-launch seed too, so a
+            // queue-end radio differs run-to-run (reseed advances it from here).
+            s.radio_seed = boot.rotate_left(16) | 1;
             apply_locale(&s.locale_pref);
             s.crashed_last_session = crashed_last_session;
             s.move_offer = move_offer.clone();
@@ -5767,7 +6953,15 @@ fn main() -> anyhow::Result<()> {
             app_location::finish_move();
         })
         // Track focus so now-playing toasts fire only while backgrounded.
-        .on_focus(|s: &mut State, focused: bool, _tx: &mut Tx| s.focused = focused);
+        .on_focus(|s: &mut State, focused: bool, _tx: &mut Tx| s.focused = focused)
+        // When the window rests (hidden to the tray, minimised, or covered whole),
+        // rune has already given back its own renderer/GPU memory; drop the app's
+        // CPU-resident cover textures too (the decoded RGBA a `rune::Image` pins).
+        // Returns false: nothing is on screen, so there is no view to redraw.
+        .on_rest(|s: &mut State, _tx: &mut Tx| {
+            s.media.drop_resident_textures();
+            false
+        });
     let ah = app.handle();
     let _ = media_ah_cell.set(app.handle());
     // kill / Ctrl-C / a closed terminal quit like ⌘Q (quit hooks run, no crash report).
@@ -5819,7 +7013,11 @@ fn main() -> anyhow::Result<()> {
     {
         let h = ah.clone();
         ah.update(move |s: &mut State, _tx: &mut Tx| {
-            s.app_handle = Some(h);
+            s.app_handle = Some(h.clone());
+            // Give the new wrapper the handle too (Task 8), so its `on_ready` can schedule a
+            // pump + redraw the moment a decode lands, even before the next frame's manual
+            // pump (`view`) would have drained it anyway.
+            s.media.set_app_handle(h);
             // The event loop runs now: install the menus with the current language
             // and state; that also gives AppKit's app-menu items their labels.
             #[cfg(target_os = "macos")]
@@ -5838,9 +7036,13 @@ fn main() -> anyhow::Result<()> {
                     .map(|x| x.path.clone())
                     .collect();
                 mark_sources_scanning(s, local_roots);
-                scan_in_background(
+                // Streaming: the restored library fills in folder-by-folder as the scan
+                // runs (each folder's partial lands via `apply_partial`), instead of
+                // appearing all at once when the whole scan completes.
+                scan_in_background_streaming(
                     s,
-                    |host| host.rescan_sources(),
+                    |host, on_partial| host.rescan_sources_streaming(on_partial),
+                    apply_partial,
                     apply_startup_scan,
                     startup_scan_failed,
                 );
@@ -5887,28 +7089,74 @@ fn main() -> anyhow::Result<()> {
     // installing is the user's call (Settings → Updates), so a playing track is
     // never yanked away.
     updater::start(app.handle());
+    // Persist completed loudness analyses OFF the pump thread. The subscriber below runs on the
+    // backend's pump thread (under the fan-out lock), and `record_loudness*` does a blocking file
+    // append + flush. In `Full` analysis mode that lands DURING playback, so a slow or stalling disk
+    // write there could stall the pump past the audio ring depth and glitch. Hand the write to a
+    // dedicated thread via an unbounded channel so the subscriber stays non-blocking; the thread
+    // drains + appends at its own pace.
+    enum LoudWrite {
+        Keyed(u64, TrackLoudness),
+        Pathed(PathBuf, TrackLoudness),
+    }
+    let loud_tx = {
+        let (tx, rx) = std::sync::mpsc::channel::<LoudWrite>();
+        std::thread::spawn(move || {
+            for w in rx {
+                match w {
+                    LoudWrite::Keyed(key, l) => config::record_loudness_v2(key, &l),
+                    LoudWrite::Pathed(p, l) => config::record_loudness(&p, &l),
+                }
+            }
+        });
+        tx
+    };
     host.subscribe(move |ev: Event| {
-        // Persist a completed background analysis to the on-disk cache (best-effort,
-        // off the UI thread) so it seeds the NEXT launch; the fold into playback is
-        // the backend's, already in its in-memory cache. Keyed by the retag-stable
-        // audio key (`loudness.v2.tsv`) so it survives a move/retag; a keyless track
-        // (`audio_key == 0`, an ephemeral build) falls back to the path-keyed cache.
+        // Persist a completed background analysis to the on-disk cache (best-effort, OFF the pump
+        // thread via `loud_tx`) so it seeds the NEXT launch; the fold into playback is the backend's,
+        // already in its in-memory cache. Keyed by the retag-stable audio key (`loudness.v2.tsv`) so
+        // it survives a move/retag; a keyless track (`audio_key == 0`, ephemeral) falls back to path.
         if let Event::TrackLoudnessAnalyzed {
             path,
             loudness,
             audio_key,
         } = &ev
         {
-            if *audio_key != 0 {
-                config::record_loudness_v2(*audio_key, loudness);
+            let _ = if *audio_key != 0 {
+                loud_tx.send(LoudWrite::Keyed(*audio_key, *loudness))
             } else {
-                config::record_loudness(path, loudness);
-            }
+                loud_tx.send(LoudWrite::Pathed(path.clone(), *loudness))
+            };
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
+            let prev_track = s.now_playing_id;
+            // Capture BEFORE `apply` overwrites it: the queue-end radio trigger
+            // keys on the Playing -> Stopped transition (the backend has no
+            // distinct queue-ended event), so it needs the outgoing state.
+            let prev_playing = s.playing;
             s.apply(&ev);
+            // `prev_track` is the now-playing id captured BEFORE `apply` cleared
+            // it on a Stopped tick; it seeds the finished-context radio batch.
+            s.maybe_start_radio(prev_playing, prev_track);
             feed_media_session(s); // publish now-playing changes to the OS session
-            tx.instant(); // don't animate fast-moving numeric fields
+            // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
+            // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing
+            // cover crossfade and backdrop colour morph are driven by `now_playing_id`, and forcing
+            // the whole transaction instant was snapping them (no transition). So keep instant only
+            // while the track is unchanged.
+            if s.now_playing_id == prev_track {
+                tx.instant();
+            } else {
+                // Track changed: refresh the single-slot lyrics cache (kicks an
+                // off-thread fetch + parse for the new track) and reset the centred
+                // line so the new lyrics auto-centre from the top.
+                s.lyrics_scroll_primed = false;
+                s.lyrics_active = None;
+                s.lyrics_autoscroll = true;
+                s.lyrics_hovered = None;
+                s.lyrics
+                    .sync_now_playing(s.now_playing_id, &s.host, s.app_handle.as_ref());
+            }
         });
     });
     // Live filesystem watcher: when files change under a watched root while the app

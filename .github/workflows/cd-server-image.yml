@@ -1,0 +1,93 @@
+name: CD - Server image
+
+# Keeps the soul-server container build honest: builds the image and proves it
+# runs (admin bootstrap + /v0/ping + /admin). Scoped to the inputs that can break
+# the image build chain (the Dockerfile, the UI-embed glue, the serve entrypoint,
+# the locked deps), so ordinary UI/code changes -- already covered by the `rust`
+# and `admin UI` jobs in ci.yml -- do not pay for a full release compile.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/soul-server/Dockerfile'
+      - 'crates/soul-server/Dockerfile.dockerignore'
+      - 'crates/soul-server/packaging/**'
+      - 'crates/soul-server/src/bin/**'
+      - 'crates/soul-server/src/admin_ui.rs'
+      - 'Cargo.lock'
+      - '.github/workflows/cd-server-image.yml'
+  pull_request:
+    paths:
+      - 'crates/soul-server/Dockerfile'
+      - 'crates/soul-server/Dockerfile.dockerignore'
+      - 'crates/soul-server/packaging/**'
+      - 'crates/soul-server/src/bin/**'
+      - 'crates/soul-server/src/admin_ui.rs'
+      - 'Cargo.lock'
+      - '.github/workflows/cd-server-image.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-smoke:
+    name: build + smoke-test the image
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3.11.1
+      # Lint the Dockerfile for security smells (missing USER, unpinned apt, etc).
+      # Pinned binary, like the other security tools, so no new pinned Action.
+      # Threshold `error` so genuine mistakes block without wedging on style nits.
+      - name: Lint the Dockerfile (hadolint)
+        run: |
+          curl -sSL -o /usr/local/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64"
+          chmod +x /usr/local/bin/hadolint
+          hadolint --failure-threshold error crates/soul-server/Dockerfile
+      - name: Build the amd64 image
+        uses: docker/build-push-action@v6.18.0
+        with:
+          context: .
+          file: crates/soul-server/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: soul-server:ci
+          build-args: VERSION=ci
+      # Scan the built image for KNOWN, FIXABLE HIGH/CRITICAL CVEs (OS packages
+      # and the Rust binary's statically-linked deps). `--ignore-unfixed` so a
+      # base-image CVE with no upstream fix yet cannot wedge merges; it still
+      # shows in the weekly scheduled scan (CI - Security). Trivy pulls a fresh
+      # vuln DB at run time, so the pinned binary version does not age out.
+      - name: Scan the image (Trivy, fixable HIGH/CRITICAL)
+        run: |
+          curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
+          sudo mv trivy /usr/local/bin/
+          trivy image \
+            --scanners vuln \
+            --ignore-unfixed \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --no-progress \
+            --format table \
+            soul-server:ci
+      - name: Smoke-test
+        run: |
+          set -euo pipefail
+          docker run -d --name soul \
+            -e SOUL_ADMIN_USER=admin -e SOUL_ADMIN_PASSWORD=smoke-pw \
+            -p 8080:8080 soul-server:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/v0/ping >/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          [ "${ok:-}" = 1 ] || { echo "server never answered /v0/ping"; docker logs soul; exit 1; }
+          code=$(curl -fsS -o /dev/null -w '%{http_code}' -L http://127.0.0.1:8080/admin/)
+          [ "$code" = 200 ] || { echo "admin UI not served (HTTP $code)"; docker logs soul; exit 1; }
+          token=$(curl -fsS -X POST http://127.0.0.1:8080/admin/api/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"smoke-pw"}' | grep -o '"access_token":"[^"]*"')
+          [ -n "$token" ] || { echo "env-seeded admin could not log in"; docker logs soul; exit 1; }
+          echo "ok: ping 200, admin UI 200, env-seeded admin logged in"
+          docker rm -f soul

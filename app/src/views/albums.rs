@@ -9,15 +9,17 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{
-    Cursor, Cx, El, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
-};
-use soul_player_host::{AlbumUidRef, Command, TrackView};
+use rune::{Cursor, Cx, El, PointerPress, ScrollSpec, Tx, col, el, icon, row, text};
+#[cfg(test)]
+use soul_player_host::Command;
+use soul_player_host::{AlbumUidRef, TrackView};
 
 use crate::State;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
-use crate::views::detail_page::{ArtworkTarget, HeroArt, detail_actions, detail_hero};
+use crate::views::detail_page::{
+    ArtworkTarget, HeroArt, detail_actions, detail_hero, entity_of_album,
+};
 use crate::views::grid;
 use crate::views::media_card::{CardSpec, media_card};
 use crate::views::player::group_remote_source;
@@ -48,11 +50,6 @@ pub(crate) struct Album {
     /// fallback; `State::grouped_albums` stamps the real one (a uid when the
     /// album has an [`album_ref`](Self::album_ref), else a path identity) from the host.
     pub(crate) identity: crate::covers::AlbumIdentity,
-    /// The album's stable path identity key ([`soul_player_host::album_identity_key`]:
-    /// album folder + title). Kept alongside `identity` so a uid cover can be
-    /// adopted from, and re-attached to, its pre-uid path-identity file. Stamped by
-    /// `State::grouped_albums`; the fallback until then is the title-only key.
-    pub(crate) identity_key: String,
     pub(crate) name: String,
     /// The album artist, falling back to the first track's artist.
     pub(crate) artist: String,
@@ -149,8 +146,7 @@ pub(crate) fn group_albums(library: &[TrackView]) -> Vec<Album> {
                 // Every member of one album shares the same (source_uid, album_uid),
                 // so the first track's ref identifies the album durably.
                 album_ref: t.album_ref,
-                identity: crate::covers::AlbumIdentity::new(unlocated.clone()),
-                identity_key: unlocated,
+                identity: crate::covers::AlbumIdentity::new(unlocated),
                 name,
                 artist,
                 disc_count: t.disc_count.max(1),
@@ -345,14 +341,23 @@ pub(crate) fn discography_of(
 
 /// One album card: a square cover with a hover play-overlay, the title, and the
 /// artist. Clicking the body opens the album's detail page; the overlay plays.
-fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale: f32) -> El {
+pub(crate) fn album_card(
+    s: &State,
+    p: &Palette,
+    slot: usize,
+    a: &Album,
+    card_w: f32,
+    scale: f32,
+) -> El {
     // The right-click menu's play context + artwork target (cloned so the outer
     // handler stays `Fn`, like the track row's menu above).
     let menu_ids = a.ids.clone();
+    // The album's identity (for Edit artwork; a title-only / unlocated album is shared by
+    // every same-title album, so the menu hides the item), artist (for Go to artist), and
+    // whether it is remote (hides Open folder).
     let menu_identity = a.identity.clone();
-    // A title-only identity is shared by every same-title album: no artwork
-    // editor for it, so an edit can't land on all of them.
-    let can_edit_artwork = a.identity.is_located();
+    let menu_artist = (!a.artist.is_empty()).then(|| a.artist.clone());
+    let menu_remote = a.remote_source.is_some();
     // What the body click opens: the album's identity, not just its title.
     let open = a.open_ref();
     media_card(
@@ -363,11 +368,13 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
             label: a.name.clone(),
             title: a.name.clone(),
             subtitle: album_subtitle(a, s.album_year),
+            // The subtitle is "Artist · year"; link the leading artist name.
+            subtitle_artist: (!a.artist.is_empty()).then(|| a.artist.clone()),
             cover_id: a.cover_id,
             // A remote album draws the server's cover thumbnail (via `MediaKey::AlbumCover`);
             // a local album with no durable ref keeps the `cover_id`-embedded path.
             album: a.album_ref,
-            cover_override: s.covers.album_cover_path(&a.identity),
+            cover_override: s.media.custom_path(&entity_of_album(&a.identity)),
             circular: false,
             play_ids: a.ids.clone(),
             remote_source: a.remote_source.clone(),
@@ -387,34 +394,17 @@ fn album_card(s: &State, p: &Palette, slot: usize, a: &Album, card_w: f32, scale
     )
     // Right-click the grid card for the old app's album actions (Play the album,
     // Edit Artwork). Mirrors the track row's `on_secondary_press` popup.
-    .on_secondary_press(move |_st: &mut State, press: PointerPress, tx: &mut Tx| {
-        let play_ids = menu_ids.clone();
-        let art_identity = menu_identity.clone();
-        let mut menu = PopupMenu::new()
-            .item(PopupItem::new("play", t!("player.play").to_string()))
-            .item(PopupItem::new(
-                "add-to-playlist",
-                t!("playlists.addTo").to_string(),
-            ));
-        if can_edit_artwork {
-            menu = menu.item(PopupItem::new(
-                "edit-artwork",
-                t!("artwork.edit").to_string(),
-            ));
-        }
-        tx.popup_menu(
-            menu,
-            press,
-            move |st: &mut State, picked, _tx: &mut Tx| match picked {
-                Some("play") => st.host.send(Command::PlayContext {
-                    ids: play_ids,
-                    start: 0,
-                }),
-                Some("add-to-playlist") => crate::open_add_to_playlist_many(st, play_ids),
-                Some("edit-artwork") if art_identity.is_located() => {
-                    st.artwork_edit = Some(ArtworkTarget::Album(art_identity));
-                }
-                _ => {}
+    .on_secondary_press(move |st: &mut State, press: PointerPress, _tx: &mut Tx| {
+        crate::views::track_menu::open_track_menu(
+            st,
+            crate::views::track_menu::TrackMenu {
+                anchor: crate::views::track_menu::MenuAnchor::At(press.x, press.y),
+                target: crate::views::track_menu::MenuTarget::Album {
+                    ids: menu_ids.clone().into(),
+                    artist: menu_artist.clone(),
+                    remote: menu_remote,
+                    identity: menu_identity.clone(),
+                },
             },
         );
     })
@@ -553,11 +543,14 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         for (i, g) in genres.iter().enumerate() {
             let selected = s.album_genre_filter.contains(g);
             let g_owned = g.to_string();
+            // The chip label is localized to the UI locale; the filter key (`g_owned`,
+            // `album_genre_filter`) stays the canonical English genre name.
+            let shown = crate::views::genres::localize_genre(g);
             chip_row = chip_row.child(
                 row()
                     .key(format!("albums-genre-chip-{i}"))
                     .role("button")
-                    .label(g.to_string())
+                    .label(shown.clone())
                     .focusable(true)
                     .px(space::MD)
                     .py(space::XS)
@@ -569,7 +562,7 @@ pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                         p.muted
                     })
                     .hover(p.fg.alpha(fx::HOVER))
-                    .child(text(g.to_string()).font(type_::ITEM).color(if selected {
+                    .child(text(shown).font(type_::ITEM).color(if selected {
                         p.accent
                     } else {
                         p.fg
@@ -848,7 +841,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     // A user-uploaded custom cover (the old app's "Edit Artwork") wins over the
     // cover-track art, the same precedence the album grid card uses.
-    let art = match s.covers.album_cover_path(&album.identity) {
+    let art = match s.media.custom_path(&entity_of_album(&album.identity)) {
         Some(path) => HeroArt::Image {
             path,
             circular: false,
@@ -887,7 +880,10 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let row_spec = |number: u16| TrackRow {
         show_cover: false,
         number: TrackNumber::Explicit(number as u32),
-        show_artist: false,
+        // Show the per-track artist column: surfaces featured guests and per-track
+        // credits (and every artist on a Various-Artists compilation), each a link to
+        // that artist. A single-artist album just repeats its one artist down the column.
+        show_artist: true,
         show_album: false,
         width,
     };
@@ -909,6 +905,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     i,
                     &row_spec(number),
                     scale,
+                    &format!("track-{}", t.id),
                 ));
                 i += 1;
             }
@@ -949,6 +946,10 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 },
                 None => el().key("scans-none"),
             })
+            // Breathing room below the last section (the tracklist when an album has
+            // no scans): a scroll viewport's own `.pb()` collapses out of taffy's
+            // scrollable size, so a sized spacer child is what actually scrolls in.
+            .child(el().key("album-detail-bottom-pad").h(space::XXL))
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -961,6 +962,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perf::generators::{atv, synth_library};
 
     fn ktv(id: u32, album: &str, key: u32, disc: u16, track: u16) -> TrackView {
         TrackView {
@@ -1100,24 +1102,6 @@ mod tests {
         rt.frame(0.0);
     }
 
-    fn atv(id: u32, artist: &str, album: &str) -> TrackView {
-        TrackView {
-            id,
-            title: Some(format!("T{id}")),
-            artist: Some(artist.into()),
-            album: Some(album.into()),
-            genre: Some("Rock".into()),
-            duration_secs: 1.0,
-            remote_source: None,
-            original_date: 0,
-            release_date: 0,
-            loudness: None,
-            format: None,
-            album_key: crate::views::albums::test_album_key(Some(album)),
-            ..Default::default()
-        }
-    }
-
     /// The Albums page's per-frame filter and genre-chip scan are memoized on the
     /// State: repeated calls at unchanged inputs return the SAME `Rc` (a cache hit,
     /// not a recompute), and a changed input busts the cache.
@@ -1185,22 +1169,6 @@ mod tests {
         assert_eq!(a3.len(), 1, "the query narrows to the matching artist");
     }
 
-    /// A realistic library of `n` tracks: ~12 tracks per album, ~8 albums per
-    /// artist, so grouping produces a believable album/artist fan-out.
-    fn synth_library(n: u32) -> Vec<TrackView> {
-        (0..n)
-            .map(|i| {
-                let album_idx = i / 12;
-                let artist_idx = album_idx / 8;
-                atv(
-                    i,
-                    &format!("Artist {artist_idx}"),
-                    &format!("Album {album_idx}"),
-                )
-            })
-            .collect()
-    }
-
     /// Benchmark: how long per-render grouping + filtering takes as the library
     /// scales toward millions. `#[ignore]` so it never runs in the normal suite;
     /// run with `cargo test -p soul-player-rune bench_grouping -- --ignored --nocapture`.
@@ -1257,6 +1225,69 @@ mod tests {
         assert!(
             (1..60).contains(&rows),
             "the grid windows its rows at 100k tracks, got {rows}"
+        );
+    }
+
+    /// A steady re-render (a playback tick re-running the view with nothing a card depends on
+    /// changed) reuses every mounted album card: the shared `media_card`'s `memo` holds, so
+    /// the build probe does not advance. Without it, every mounted card rebuilt its artwork +
+    /// text + overlay closures on every scroll-remount commit and every frame (the dominant
+    /// per-frame cost on a full grid).
+    #[test]
+    fn a_steady_rerender_rebuilds_no_cards() {
+        use rune::{Env, Runtime, Tx};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            albums_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = synth_library(240); // ~20 albums
+        s.route = crate::Route::Albums;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        // Drive to steady state: force a view re-run each frame, landing the off-thread album
+        // grouping and draining the decode pool, until a re-run rebuilds NO cards (the grid
+        // window, the pane-width tier, and the covers have all settled, so the memo holds). A
+        // regression (an unstable version, or the memo removed) never reaches 0 and trips the
+        // frame budget below.
+        let mut built_any = false;
+        let mut t = 0.0f64;
+        let mut steady = false;
+        for _ in 0..30 {
+            rt.update(|s: &mut State, _tx: &mut Tx| {
+                s.settle_warm();
+                s.media.settle();
+            });
+            rt.invalidate();
+            crate::views::media_card::reset_card_builds();
+            rt.frame(t);
+            t += 1.0;
+            let builds = crate::views::media_card::card_builds();
+            built_any |= builds > 0;
+            if builds == 0 {
+                steady = true;
+                break;
+            }
+        }
+        assert!(built_any, "the grid built its visible cards at least once");
+        assert!(
+            steady,
+            "a forced re-render stopped rebuilding cards within the frame budget: the shared \
+             card's memo holds at steady state (every mounted card reused, no rebuild)"
+        );
+        // ...and a library rebind (the one choke point for a rescan/reindex/recache) MUST
+        // invalidate every card. The steady state just proven means a plain re-render rebuilds
+        // nothing, so a rebuild on the very next frame is caused by the rebind ALONE (it bumps
+        // art_generation, which the card version captures): no stale card survives a rescan.
+        crate::views::media_card::reset_card_builds();
+        rt.update(|s: &mut State, _tx: &mut Tx| s.media.rebind_library(&s.host));
+        rt.frame(t);
+        assert!(
+            crate::views::media_card::card_builds() > 0,
+            "a library rebind invalidated the card memo (every mounted card rebuilt on rescan)"
         );
     }
 
@@ -1474,7 +1505,6 @@ mod tests {
             key: 1,
             album_ref: None,
             identity: crate::covers::AlbumIdentity::new(String::new()),
-            identity_key: String::new(),
             name: "x".into(),
             artist: "y".into(),
             disc_count: 1,

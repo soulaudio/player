@@ -380,10 +380,10 @@ fn aac_files_are_not_imported_while_the_decoder_is_gated_off() {
         assert_eq!(
             lib.views().len(),
             0,
-            "{fixture}: a .aac file must not be imported when its decoder is gated \
-             off: listing it would show the user a track that fails on play. If \
-             the AAC licence was taken, restore the AAC cases in MATRIX and drop \
-             \"aac\" from UNDECODABLE."
+            "[ADR 0018: docs/adr/0018-aac-is-deliberately-not-decodable.md] {fixture}: a .aac \
+             file must not be imported when its decoder is gated off: listing it would show the \
+             user a track that fails on play. If the AAC licence was taken, restore the AAC \
+             cases in MATRIX and drop \"aac\" from UNDECODABLE."
         );
     }
 

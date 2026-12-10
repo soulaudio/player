@@ -5,7 +5,7 @@ Player is and where to download it, plus the `install.sh` the page tells people
 to pipe into a shell.
 
 Astro, static output, one small script for the platform switcher. Hosted on
-Bunny, deployed by `.github/workflows/site.yml`.
+Bunny, deployed by `.github/workflows/cd-site.yml`.
 
 ```
 website/

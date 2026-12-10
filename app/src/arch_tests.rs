@@ -11,8 +11,9 @@
 //!   * `app/src/media/**` itself (the one decoder);
 //!   * any line carrying the marker `// arch-allow:` (the crop export encode/dimension read, the
 //!     systray one-shot icon, a test that decodes a pipeline's own output);
-//!   * whole test-only files (`#![cfg(test)]`): the release benchmarks (`media_bench.rs`) and this
-//!     file's own forbidden-token list are fixtures, not a second app decoder.
+//!   * whole test-only files (`#![cfg(test)]`): the release benchmarks (`perf/decode.rs` and the
+//!     rest of `perf/*.rs`) and this file's own forbidden-token list are fixtures, not a second
+//!     app decoder.
 //!
 //! Test-fixture ENCODERS (`image::RgbImage::new`, `.save(...)`) are not decode entry points and
 //! never match the forbidden list.
@@ -101,7 +102,8 @@ fn image_decode_is_confined_to_the_media_module() {
     }
     assert!(
         offenders.is_empty(),
-        "image decode must live in app/src/media; move these or mark `// arch-allow:`:\n{}",
+        "[ADR 0003: docs/adr/0003-one-image-decoder-in-media.md] image decode must live in \
+         app/src/media; move these or mark `// arch-allow:`:\n{}",
         offenders.join("\n")
     );
 }
@@ -268,10 +270,75 @@ fn no_blocking_media_or_file_io_on_the_ui_thread_in_views() {
     }
     assert!(
         offenders.is_empty(),
-        "no blocking media/file I/O belongs on the UI thread in a view; route these through \
-         crate::media (image/scan_image) or mark `// arch-allow:`:\n{}",
+        "[ADR 0004: docs/adr/0004-no-blocking-io-in-views.md] no blocking media/file I/O belongs \
+         on the UI thread in a view; route these through crate::media (image/scan_image) or mark \
+         `// arch-allow:`:\n{}",
         offenders.join("\n")
     );
+}
+
+/// Whether `code` paints a GPU image surface directly (`pixels_fit` / `surface`). Every cover /
+/// artwork MUST render through the ONE shared component, `views::player::image_el`, so the whole
+/// app gets the same progressive load (ThumbHash blur backing + the decoded tier dissolving in,
+/// never the bare background) and the same caching, rather than each surface re-deriving it. A
+/// genuinely non-cover surface (the decorative grain, the scans gallery's own path, the live crop
+/// preview) opts out with an audited `// arch-allow:` on the line.
+fn offending_media_render(code: &str) -> Option<&'static str> {
+    [".pixels_fit(", ".surface("]
+        .into_iter()
+        .find(|pat| code.contains(pat))
+}
+
+/// Every cover/artwork paint flows through the single shared media component (`image_el`), so the
+/// progressive load + caching are universal and enforced: a new direct `pixels_fit` in a view must
+/// either route through `image_el` or carry an audited `// arch-allow:` (the non-cover exceptions).
+#[test]
+fn all_cover_rendering_goes_through_the_shared_media_component() {
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("views");
+    let mut files = Vec::new();
+    rust_sources(&views, &mut files);
+
+    let mut offenders = Vec::new();
+    for (path, text) in &files {
+        if text
+            .lines()
+            .any(|l| l.trim_start().starts_with("#![cfg(test)]"))
+        {
+            continue;
+        }
+        let test_lines = test_region_lines(text);
+        for (n, line) in text.lines().enumerate() {
+            if test_lines.contains(&n) {
+                continue;
+            }
+            if line.contains("//") && line.contains("arch-allow:") {
+                continue;
+            }
+            let code = line.split("//").next().unwrap_or(line);
+            if let Some(pat) = offending_media_render(code) {
+                offenders.push(format!("  {}:{} -> {}", path.display(), n + 1, pat));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "[ADR 0005: docs/adr/0005-covers-render-through-image-el.md] cover/artwork must render \
+         through the shared `views::player::image_el` component (one progressive-load + caching \
+         path for the whole app), not a direct `pixels_fit`; route it through `image_el` or add an \
+         audited `// arch-allow:`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The media-render matcher flags a direct surface paint, not an unrelated call.
+#[test]
+fn the_media_render_walker_flags_direct_surface_paints() {
+    assert!(offending_media_render("base.pixels_fit(img.pixels(), fit)").is_some());
+    assert!(offending_media_render("el().surface(native, fit)").is_some());
+    assert!(offending_media_render("image_el(frame, size, corner, p, fit)").is_none());
+    assert!(offending_media_render("let n = tracks.len();").is_none());
 }
 
 /// The view-I/O matcher flags each blocking primitive and the synchronous art probe, without
@@ -302,4 +369,176 @@ fn the_view_io_walker_flags_blocking_media_and_file_calls() {
     assert!(offending_view_io("let s = std::fs::read_to_string(path)?;").is_none());
     assert!(offending_view_io("for e in std::fs::read_dir(dir)? {").is_none());
     assert!(offending_view_io("let n = tracks.len();").is_none());
+}
+
+/// The brace-balanced body (including the outer `{}`) of the first free fn whose
+/// definition starts with `sig`, for scanning one function in isolation. A textual
+/// matcher: it assumes the fn has no `{`/`}` inside a string or char literal (true of
+/// `handle_key`), so it is a test fixture, not a general parser.
+fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
+    let start = src.find(sig).unwrap_or_else(|| panic!("`{sig}` not found"));
+    let open = start + src[start..].find('{').expect("the function has a body");
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    for i in open..bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[open..=i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced braces in `{sig}`");
+}
+
+/// Every key-triggered ACTION in `handle_key` must route through the rebindable shortcut
+/// table (`s.shortcuts.action_for` -> `dispatch_shortcut`), so Settings -> Keyboard is the
+/// single source of truth for bindings. This flags any `Key::` pattern-match in
+/// `handle_key` NOT marked `// arch-allow:` -- the sanctioned non-action exceptions are
+/// keybind-capture cancel, modal Escape dismissal, the "/" search focus, and the
+/// non-rebindable zoom chords, each carrying the marker with a reason. A new ad-hoc
+/// `if key == 'x' { do_thing() }` must instead become a `ShortcutAction`.
+#[test]
+fn keyboard_actions_route_through_the_shortcut_table() {
+    let main = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+    )
+    .expect("read main.rs");
+    let body = fn_body(&main, "fn handle_key(");
+    let mut offenders = Vec::new();
+    // A `Key::` match is exempt when `// arch-allow: <reason>` sits on its own line OR on the
+    // line directly above/below it: rustfmt relocates a comment written after an opening `{`
+    // onto the first line INSIDE the block, so a block-explaining marker legitimately lands
+    // one line off the match it annotates.
+    let lines: Vec<&str> = body.lines().collect();
+    for (n, line) in lines.iter().enumerate() {
+        let code = line.split("//").next().unwrap_or(line);
+        if !code.contains("Key::") {
+            continue;
+        }
+        let adjacent_marked = (n > 0 && lines[n - 1].contains("arch-allow:"))
+            || lines.get(n + 1).is_some_and(|l| l.contains("arch-allow:"));
+        if !line.contains("arch-allow:") && !adjacent_marked {
+            offenders.push(format!("  handle_key +{}: {}", n, line.trim()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "[ADR 0006: docs/adr/0006-keyboard-through-shortcut-table.md] keyboard ACTIONS must go \
+         through the rebindable shortcut table (register a ShortcutAction in shortcuts.rs), not \
+         ad-hoc Key:: handling in handle_key; a genuine non-action exception carries \
+         `// arch-allow: <reason>`:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Pin `fn_body`: it returns the brace-balanced block and stops at the matching close.
+#[test]
+fn fn_body_extracts_a_brace_balanced_block() {
+    let src = "lead\nfn handle_key(a) -> bool {\n    if a { nest() } else { 0 }\n}\ntrailing {";
+    let body = fn_body(src, "fn handle_key(");
+    assert!(
+        body.starts_with('{') && body.ends_with('}'),
+        "body is the braced block"
+    );
+    assert!(body.contains("nest()"), "includes the inner block");
+    assert!(!body.contains("trailing"), "stops at the matching brace");
+}
+
+/// Every architecture decision is both RECORDED (a `docs/adr/NNNN-*.md` document, listed in
+/// the ADR index) and ENFORCED (cited as `ADR NNNN` by a test's failure message somewhere in
+/// the source). This meta-test fails if the two drift apart: a new ADR document with no
+/// enforcing test, an ADR cited by a test but never written down, or one missing from the
+/// index. It is the guard the ADR README promises, so "each ADR is properly tested" cannot rot.
+#[test]
+fn architecture_decisions_are_all_recorded() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = app
+        .parent()
+        .expect("the app crate has a parent (repo root)");
+    let adr_dir = repo.join("docs").join("adr");
+
+    // The ADRs that exist as documents: the `NNNN` prefix of each `NNNN-*.md` (not README).
+    let mut documented = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&adr_dir)
+        .expect("read docs/adr")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let prefix = name.split('-').next().unwrap_or("");
+        if prefix.len() == 4 && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            documented.insert(prefix.to_string());
+        }
+    }
+    assert!(
+        !documented.is_empty(),
+        "no ADR documents found in {}",
+        adr_dir.display()
+    );
+
+    // The ADRs cited by an enforcing test: scan the app sources and every workspace crate
+    // (host/backend/server src + tests) for a literal `ADR NNNN` tag. The identity (0013-0015),
+    // catalog (0016), layering (0017) and AAC (0018) ADRs are enforced by tests outside
+    // app/src, so the scan spans all of crates/.
+    let mut sources = Vec::new();
+    rust_sources(&app.join("src"), &mut sources);
+    rust_sources(&repo.join("crates"), &mut sources);
+    let all: String = sources.into_iter().map(|(_, t)| t).collect();
+    let index = std::fs::read_to_string(adr_dir.join("README.md")).expect("read the ADR index");
+
+    let mut unenforced = Vec::new();
+    let mut unindexed = Vec::new();
+    for num in &documented {
+        if !all.contains(&format!("ADR {num}")) {
+            unenforced.push(num.clone());
+        }
+        if !index.contains(&format!("{num}-")) {
+            unindexed.push(num.clone());
+        }
+    }
+    assert!(
+        unenforced.is_empty(),
+        "every ADR needs an enforcing test that cites it (`ADR NNNN` in a failure message); \
+         documented but not enforced anywhere: {unenforced:?}"
+    );
+    assert!(
+        unindexed.is_empty(),
+        "every ADR must be listed in docs/adr/README.md; missing from the index: {unindexed:?}"
+    );
+}
+
+/// [ADR 0016] the catalog is read only through `soul-audio-library`; the raw readers are fenced
+/// off in `clippy.toml` (applied by `clippy -D warnings`). This asserts those fences stay present
+/// in both the app and the root workspace configs so they cannot be quietly deleted.
+#[test]
+fn catalog_read_path_is_fenced_in_clippy_config() {
+    let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = app
+        .parent()
+        .expect("the app crate has a parent (repo root)");
+    let configs = [app.join("clippy.toml"), repo.join("clippy.toml")];
+    let required = [
+        "soul_audio_index::IndexReader",
+        "soul_audio_repository::CachedSource",
+        "soul_audio_multicatalog::MultiCatalog::new",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    for cfg in &configs {
+        let text = std::fs::read_to_string(cfg).unwrap_or_default();
+        for pat in &required {
+            if !text.contains(pat) {
+                missing.push(format!("{} lacks `{pat}`", cfg.display()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "[ADR 0016: docs/adr/0016-one-sanctioned-catalog-read-path.md] clippy.toml must fence the \
+         raw catalog readers so catalog access goes through soul-audio-library:\n  {}",
+        missing.join("\n  ")
+    );
 }

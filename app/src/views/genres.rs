@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, row, text};
+use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 use soul_player_host::{TrackView, generated_cover};
 
 use crate::State;
@@ -34,31 +34,62 @@ use crate::views::track_row::{
 pub(crate) struct Genre {
     pub(crate) name: String,
     ids: Vec<u32>,
+    /// Summed track duration (seconds), accumulated once at group time so the detail header
+    /// doesn't re-sum (and re-hash the library fingerprint via `s.track`) over every member track
+    /// on every frame. A dominant genre is ~O(library), so the per-frame sum was a real stall.
+    total_secs: f64,
     remote_source: Option<String>,
 }
 
-/// Group the flat library by genre, preserving first-seen (library) order so the
-/// list follows the baked `Genre` axis clustering. A track with no genre value
-/// falls under the shared "Unknown" bucket (the backend normally supplies the
-/// real "Unknown Genre" bucket, so this only guards a resolve miss).
+/// Every genre a track belongs to, in order and de-duplicated: the full multi-genre
+/// membership (`t.genres`, so a `Rock; Pop` track belongs under BOTH Rock and Pop),
+/// falling back to the single primary `t.genre` (then the "Unknown" bucket) for a
+/// single-genre track, where `t.genres` is empty. So a single-genre library groups
+/// exactly as it did before multi-genre membership existed.
+fn genre_names(t: &TrackView) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for g in &t.genres {
+        let g = g.as_ref();
+        if !g.is_empty() && !names.iter().any(|existing| existing == g) {
+            names.push(g.to_string());
+        }
+    }
+    if !names.is_empty() {
+        return names;
+    }
+    // Empty multi-genre list (the common single-genre case): fall back to the primary.
+    vec![
+        t.genre
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .map_or_else(|| t!("library.unknown").to_string(), str::to_string),
+    ]
+}
+
+/// Group the flat library by genre, preserving first-seen (library) order so the list
+/// follows the baked `Genre` axis clustering. A track is attributed to every genre
+/// [`genre_names`] yields for it (its full multi-genre membership), falling back to the
+/// single primary / shared "Unknown" bucket for a single-genre track.
 pub(crate) fn group_genres(library: &[TrackView]) -> Vec<Genre> {
     let mut genres: Vec<Genre> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for t in library {
-        let name = t
-            .genre
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map_or_else(|| t!("library.unknown").to_string(), str::to_string);
-        let i = *index.entry(name.clone()).or_insert_with(|| {
-            genres.push(Genre {
-                name,
-                ids: Vec::new(),
-                remote_source: None, // resolved below, once every member track is known
+        // `genre_names` already de-dupes within a track, so each (track, genre) pair
+        // pushes the id at most once; a track's duration counts toward EACH genre it
+        // belongs to (matching the multi-membership id push).
+        for name in genre_names(t) {
+            let i = *index.entry(name.clone()).or_insert_with(|| {
+                genres.push(Genre {
+                    name,
+                    ids: Vec::new(),
+                    total_secs: 0.0,
+                    remote_source: None, // resolved below, once every member track is known
+                });
+                genres.len() - 1
             });
-            genres.len() - 1
-        });
-        genres[i].ids.push(t.id);
+            genres[i].ids.push(t.id);
+            genres[i].total_secs += t.duration_secs;
+        }
     }
     // See `group_albums`' matching second pass: a track id -> remote_source map
     // avoids an O(n²) `library.iter().find` per id.
@@ -75,13 +106,55 @@ pub(crate) fn group_genres(library: &[TrackView]) -> Vec<Genre> {
     genres
 }
 
+/// The genre name to SHOW for `name`, localized to the current UI locale. Genre identity
+/// and grouping key on the canonical English name (stable, from core canonicalization),
+/// so this is pure presentation: a curated `genre.<slug>` translation (en/de/es/zh/cs/ja)
+/// renders common genres in the settings language, and any genre without a translation
+/// falls back to the English canonical name unchanged. Mirrors Apple Music's "stable id,
+/// localized name": localization never regroups, re-sorts, or needs a rescan.
+pub(crate) fn localize_genre(name: &str) -> String {
+    let key = format!("genre.{}", genre_slug(name));
+    let localized = t!(key.as_str());
+    if localized.as_ref() == key.as_str() {
+        // No translation for this genre; show the canonical English name as-is.
+        name.to_string()
+    } else {
+        localized.into_owned()
+    }
+}
+
+/// Slugify a canonical genre name into its `genre.<slug>` i18n key component: lowercase,
+/// and each run of non-alphanumerics becomes a single `_` ("Hip-Hop" -> "hip_hop",
+/// "Drum & Bass" -> "drum_bass", "R&B" -> "r_b", "Unknown Genre" -> "unknown_genre").
+/// Deterministic so the key is stable across runs.
+fn genre_slug(name: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    let mut prev_us = true; // start true so leading non-alnum never adds a leading '_'
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            s.extend(c.to_lowercase());
+            prev_us = false;
+        } else if !prev_us {
+            s.push('_');
+            prev_us = true;
+        }
+    }
+    while s.ends_with('_') {
+        s.pop();
+    }
+    s
+}
+
 /// One genre tile: the genre name (bold) and its track count beneath, on a
 /// card background (the original's genre card grid; genres carry no cover
 /// art, so the tile is a flat card rather than an album-art square). Clicking
 /// it opens the genre's detail page (its track list + Play All).
-fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
+pub(crate) fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
+    // `name` drives navigation (open_genre keys on the canonical English name); the shown
+    // text + a11y label are localized to the UI locale.
     let name = g.name.clone();
-    let title = text(g.name.clone())
+    let shown = localize_genre(&g.name);
+    let title = text(shown.clone())
         .font(type_::ITEM_STRONG)
         .color(p.fg)
         .truncate();
@@ -107,7 +180,7 @@ fn genre_tile(p: &Palette, slot: usize, g: &Genre, card_w: f32) -> El {
     col()
         .key(format!("genre-tile-{slot}"))
         .role("button")
-        .label(g.name.clone())
+        .label(shown)
         .focusable(true)
         // Fixed to the computed column width (like the album/artist cards'
         // `size(card_w, ..)`), so every tile is exactly the same width and a
@@ -233,16 +306,12 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .padding(space::PANE);
     };
 
-    let total: f64 = genre
-        .ids
-        .iter()
-        .filter_map(|id| s.track(*id))
-        .map(|t| t.duration_secs)
-        .sum();
+    // `total_secs` is summed once at group time (memoized by library fingerprint), NOT re-summed
+    // per frame over every member track (which also re-hashed the fingerprint via each `s.track`).
     let meta = format!(
         "{} · {}",
         crate::views::library::tracks_label(genre.ids.len()),
-        fmt_total_dur(total)
+        fmt_total_dur(genre.total_secs)
     );
 
     // A deterministic generated cover seeded from the genre name (the same seed-art the
@@ -257,7 +326,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         "genre",
         HeroArt::Generated { seed },
         t!("genre.eyebrow").to_uppercase(),
-        genre.name.clone(),
+        localize_genre(&genre.name), // hero title localized; the seed above stays canonical
         genre.remote_source.clone(),
         None,
         meta,
@@ -327,7 +396,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     .color(p.text_secondary),
             )
     } else {
-        let lib = s.library_rc();
+        let lib = s.library_arc();
         let pal = *p;
         let count = idxs.len();
         let (key_lib, key_idxs) = (lib.clone(), idxs.clone());
@@ -346,14 +415,16 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     Cow::Owned(format!("track-{}", key_lib[key_idxs[i]].id))
                 },
                 move |s: &State, i: usize| {
+                    let t = &build_lib[build_idxs[i]];
                     track_row(
                         s,
                         &pal,
-                        &build_lib[build_idxs[i]],
+                        t,
                         &build_ids,
                         i,
                         &spec,
                         scale,
+                        &format!("track-{}", t.id),
                     )
                 },
             )
@@ -385,7 +456,12 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .px(space::PANE)
-                .child(body),
+                .child(body)
+                // A bottom gutter so the last track clears the window edge instead of sitting
+                // flush against it (matches album/artist detail). A fixed sibling, not a
+                // virtual row, so it always mounts below the virtualized list; `virtual_rows`
+                // explicitly supports sitting among other content in its scroll viewport.
+                .child(el().key("genre-tracks-bottom-pad").h(space::XXL)),
         )
 }
 
@@ -428,6 +504,74 @@ mod tests {
         assert_eq!(genres[1].ids, vec![2]);
         // A None/blank genre falls under the shared Unknown bucket.
         assert_eq!(genres[2].ids, vec![4]);
+        // Duration is summed once at group time (each `tv` is 1.0s), so the detail header reads it
+        // off the struct instead of re-summing + re-hashing the fingerprint per frame.
+        assert_eq!(genres[0].total_secs, 2.0, "Rock = two 1.0s tracks");
+        assert_eq!(genres[1].total_secs, 1.0);
+    }
+
+    /// Multi-genre membership: a track whose `genres` list carries more than one genre
+    /// appears under EACH of them (a `Rock; Pop` track is browsable from both Rock and
+    /// Pop), while a single-genre track (empty `genres`) still groups by its primary.
+    #[test]
+    fn a_multi_genre_track_appears_under_each_genre() {
+        let mut rock_pop = tv(1, Some("Rock"));
+        rock_pop.genres = vec!["Rock".into(), "Pop".into()];
+        let lib = vec![tv(0, Some("Jazz")), rock_pop];
+        let genres = group_genres(&lib);
+        let rock = genres
+            .iter()
+            .find(|g| g.name == "Rock")
+            .expect("a Rock genre");
+        let pop = genres
+            .iter()
+            .find(|g| g.name == "Pop")
+            .expect("a Pop genre");
+        assert_eq!(rock.ids, vec![1], "the Rock; Pop track is under Rock");
+        assert_eq!(pop.ids, vec![1], "and also under Pop");
+        assert!(
+            genres.iter().any(|g| g.name == "Jazz" && g.ids == vec![0]),
+            "a single-genre track is unaffected"
+        );
+    }
+
+    /// A `genres` list that repeats a genre attributes the track to it once.
+    #[test]
+    fn a_repeated_genre_in_one_track_counts_once() {
+        let mut t = tv(1, Some("Rock"));
+        t.genres = vec!["Rock".into(), "Rock".into()];
+        let genres = group_genres(&[t]);
+        let rock = genres
+            .iter()
+            .find(|g| g.name == "Rock")
+            .expect("a Rock genre");
+        assert_eq!(rock.ids, vec![1], "one id, not two");
+    }
+
+    #[test]
+    fn genre_slug_builds_stable_keys() {
+        assert_eq!(genre_slug("Hip-Hop"), "hip_hop");
+        assert_eq!(genre_slug("R&B"), "r_b");
+        assert_eq!(genre_slug("Drum & Bass"), "drum_bass");
+        assert_eq!(genre_slug("Unknown Genre"), "unknown_genre");
+        assert_eq!(genre_slug("Soundtrack"), "soundtrack");
+    }
+
+    #[test]
+    fn localize_genre_uses_the_ui_locale() {
+        let _locale = crate::config::use_test_locale("ja");
+        assert_eq!(localize_genre("Soundtrack"), "サウンドトラック");
+        assert_eq!(localize_genre("Rock"), "ロック");
+        // An uncurated genre falls back to the canonical English name.
+        assert_eq!(localize_genre("Vaporwave"), "Vaporwave");
+    }
+
+    #[test]
+    fn localize_genre_falls_back_to_english() {
+        let _locale = crate::config::use_test_locale("en");
+        assert_eq!(localize_genre("Soundtrack"), "Soundtrack");
+        assert_eq!(localize_genre("Jazz"), "Jazz");
+        assert_eq!(localize_genre("Vaporwave"), "Vaporwave");
     }
 
     /// A genre's `remote_source` is the unanimous host across every one of its

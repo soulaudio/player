@@ -347,7 +347,25 @@ pub(crate) fn add_music_row(s: &State, p: &Palette) -> El {
 /// Re-aggregate the current watched set, picks up files added/removed on disk
 /// and roots that came back online. The set is unchanged, so no save (apply_watch,
 /// not apply_and_save).
-pub(crate) fn rescan_button(p: &Palette) -> El {
+pub(crate) fn rescan_button(s: &State, p: &Palette) -> El {
+    // While a scan is running, this control becomes a Stop button that cancels it: the scan
+    // held the store lock for its whole run, so this is how a scan is stopped (and how a
+    // source removed mid-scan takes effect without waiting for the scan to finish).
+    if s.scan_progress.is_some() || !s.scanning_sources.is_empty() {
+        return el()
+            .key("stop-scan")
+            .role("button")
+            .label(t!("settings.stopScan").to_string())
+            .focusable(true)
+            .px(space::MD)
+            .py(space::SM)
+            .radius(radius::SM)
+            .fill(p.muted)
+            .center()
+            .cursor(Cursor::Pointer)
+            .child(text(t!("settings.stopScan").to_string()).color(p.fg))
+            .on_press(|s: &mut State| crate::stop_scan(s));
+    }
     el().key("rescan-sources")
         .role("button")
         .label(t!("settings.rescan").to_string())
@@ -374,13 +392,17 @@ pub(crate) fn rescan_button(p: &Palette) -> El {
                 .map(|x| x.path.clone())
                 .collect();
             // Each rescanned root shows its own "Scanning…" line while the reconcile runs.
-            crate::mark_sources_scanning(s, roots.clone());
+            crate::mark_sources_scanning(s, roots);
             // Off the UI thread: a reconcile of a big library must not freeze the
             // window, and running it in the background lets the title-bar activity
-            // widget animate while it scans.
-            scan_in_background(
+            // widget animate while it scans. STREAMING: the same full rescan of the
+            // unchanged config, but it reports one grand total and fills folder-by-folder
+            // (and within a cold folder); `apply_partial` is monotonic, so an existing
+            // library never flickers during a warm rescan.
+            crate::scan_in_background_streaming(
                 s,
-                move |h| h.set_folders(&roots),
+                |h, on_partial| h.rescan_sources_streaming(on_partial),
+                crate::apply_partial,
                 apply_watch,
                 log_scan_error,
             );

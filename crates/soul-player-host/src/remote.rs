@@ -1574,6 +1574,7 @@ mod tests {
     use soul_server::media::FsMedia;
     use soul_server::proto::native::{self, AppServices, AppState};
     use soul_server::store::FileUsers;
+    use soul_server::swappable::SwappableIndex;
 
     use super::*;
 
@@ -1679,7 +1680,7 @@ mod tests {
         /// (that's [`oauth_code_exchange_and_refresh`]'s job).
         fn token(&self) -> String {
             self.signer
-                .mint(self.user_id, 3600, now_unix())
+                .mint(self.user_id, "*", 3600, now_unix())
                 .expect("mint a test access token")
         }
 
@@ -1687,7 +1688,7 @@ mod tests {
         /// server answers it `401`, for the refresh-on-401 test.
         fn expired_token(&self) -> String {
             self.signer
-                .mint(self.user_id, 1, now_unix().saturating_sub(7200))
+                .mint(self.user_id, "*", 1, now_unix().saturating_sub(7200))
                 .expect("mint an expired test access token")
         }
     }
@@ -1718,9 +1719,13 @@ mod tests {
     /// be handed URLs with no port, to a server that isn't there.
     fn start_server_over(roots: Vec<PathBuf>) -> TestServer {
         let dir = tempfile::tempdir().expect("create temp dir");
-        let index = CoreIndex::scan(roots).expect("scan the given roots");
+        let index = SwappableIndex::scan(roots.clone()).expect("scan the given roots");
+        let roots_store = Arc::new(
+            soul_server::roots::RootsStore::open(&dir.path().join("roots.json"), &roots)
+                .expect("open test roots store"),
+        );
         let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-        let user_id = users.add_user("u", "p").expect("seed test user");
+        let user_id = users.add_user("u", "p", &[]).expect("seed test user");
         let services = Arc::new(Services {
             index,
             media: FsMedia,
@@ -1739,7 +1744,7 @@ mod tests {
         let signer = Arc::new(
             Signer::load_or_create(&signer_dir, issuer.clone()).expect("load_or_create signer"),
         );
-        let state = AppState::new(services.clone(), signer.clone(), issuer, 3600);
+        let state = AppState::new(services.clone(), signer.clone(), issuer, 3600, roots_store);
 
         let runtime = tokio::runtime::Runtime::new().expect("build tokio runtime");
         runtime.spawn(async move {

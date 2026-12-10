@@ -2,12 +2,12 @@
 //! - **pump**: owns the `Player` + sink, drains the command channel, services
 //!   decoder opens, pumps one block per cycle, and emits throttled state.
 //! - **loader**: resolves `id → path` against the current `Library` and opens
-//!   the (large, `Send`) `OwnedDecoder` off the pump thread.
+//!   the (large, `Send`) `PlaybackDecoder` off the pump thread.
 //!
 //! Sink-generic via a factory run ON the pump thread, so a `!Send` device sink
 //! (`CpalSink`) works and this crate never names `cpal`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -15,17 +15,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use soul_audio_control::Player;
-use soul_audio_core::{Deck, DeckError, DecodeError, Progress, Quality, Sink, SinkError};
-use soul_audio_desktop::OwnedDecoder;
+use soul_audio_core::{
+    BACKOFF_START, Deck, DeckError, DecodeError, Progress, Quality, Sink, SinkError,
+};
 use soul_audio_engine::{Engine, Provided};
 
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
-    apply_replay_gain, classify_pump_error, handle_device_lost, maybe_apply_output_change,
-    maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
-    rebuild_output_sink,
+    apply_replay_gain, classify_pump_error, drive_output_recovery, follow_default_if_changed,
+    handle_device_lost, maybe_apply_output_change, maybe_switch_native_rate, project_queue,
+    project_signal_path, project_tick, queue_for, rebuild_output_sink,
 };
-use crate::library::TrackSource;
+use crate::library::{PlaybackDecoder, TrackSource};
 use crate::loudness::LoudnessCache;
 use crate::types::{Command, Event, LoudnessAnalysisMode, PlayState, ReplayGainMode};
 
@@ -42,6 +43,7 @@ fn command_starts_playback(cmd: &Command) -> bool {
         Command::Play
             | Command::TogglePlay
             | Command::PlayContext { .. }
+            | Command::PlayShuffled { .. }
             | Command::Next
             | Command::Prev
             | Command::PlayNext(_)
@@ -86,7 +88,7 @@ fn track_failure_action(
     }
 }
 
-/// Classify a loader open failure (an `anyhow::Error` from [`TrackSource::open_decoder`])
+/// Classify a loader open failure (an `anyhow::Error` from [`TrackSource::open_playback`])
 /// for the `unsupported` flag on [`Event::PlaybackFailed`]: true only when the error
 /// chain carries a decode "unsupported" (a gated-off codec like AAC), so it reads as
 /// "this build can't decode that format" rather than the generic failure a remote
@@ -118,18 +120,20 @@ impl AudioPlayer {
     /// config the pump watches. `on_event` is called from the pump thread on every
     /// emitted event. `library` is the initial `id → path` map (swap later via
     /// [`set_library`](Self::set_library)).
-    pub fn spawn<K, Mk, Pk, Ev>(
+    pub fn spawn<K, Mk, Pk, Ev, Df>(
         make_sink: Mk,
         make_park: Pk,
         output_desired: Arc<Mutex<OutputConfig>>,
         library: Arc<dyn TrackSource>,
         on_event: Ev,
+        default_name_provider: Df,
     ) -> Self
     where
         K: Sink + 'static,
         Mk: Fn(&OutputConfig) -> anyhow::Result<K> + Send + 'static,
         Pk: Fn() -> K + Send + 'static,
         Ev: Fn(Event) + Send + 'static,
+        Df: Fn() -> Option<String> + Send + 'static,
     {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let library = Arc::new(Mutex::new(library));
@@ -153,6 +157,7 @@ impl AudioPlayer {
                     cmd_rx,
                     loader_lib,
                     on_event,
+                    default_name_provider,
                 );
             })
             .expect("spawn pump thread");
@@ -189,24 +194,26 @@ impl Drop for AudioPlayer {
     }
 }
 
-/// The loader thread: `id → (ReplayGain tags, OwnedDecoder)`, sent back to the
+/// The loader thread: `id → (ReplayGain tags, PlaybackDecoder)`, sent back to the
 /// pump. The RG tags are read here, on the loader thread, so the pump's hot loop
 /// never touches the filesystem for them; they ride the same message as the
 /// decoder, keyed to the id, and the pump banks them for when the track becomes
 /// current (see [`pump_thread`]).
 ///
-/// The decoder itself opens via [`TrackSource::open_decoder`], NOT a direct
-/// `path_of` + `open_track`, a local `Library` resolves that straight to
-/// `open_track` (the trait's default), but a remote source (the host's
-/// `RemoteLibrary`) overrides it to STREAM over HTTP Range instead of
-/// downloading the whole file first. RG tags still go through `path_of` (see
+/// The decoder itself opens via [`TrackSource::open_playback`], NOT a direct
+/// `path_of` + `open_track`: a local `Library` resolves that to `open_track` for
+/// an ordinary track, or `open_track_range` (a [`PlaybackDecoder::Range`]) for a
+/// cue-sheet virtual track; a remote source (the host's `RemoteLibrary`) keeps
+/// the trait's default (its tracks are never segmented) but overrides
+/// `open_decoder` underneath it to STREAM over HTTP Range instead of downloading
+/// the whole file first. RG tags still go through `path_of` (see
 /// [`read_rg_tags`]): a local path reads tags straight off disk, and a remote
 /// one resolves through the existing download-cache fetch, the same tag
 /// source remote playback already used before streaming, kept as-is so RG
 /// never regresses for either kind of track.
 fn loader_thread(
     req_rx: Receiver<u32>,
-    res_tx: Sender<(u32, RgInfo, anyhow::Result<OwnedDecoder>)>,
+    res_tx: Sender<(u32, RgInfo, anyhow::Result<PlaybackDecoder>)>,
     library: Arc<Mutex<Arc<dyn TrackSource>>>,
 ) {
     for id in req_rx {
@@ -215,7 +222,7 @@ fn loader_thread(
             let rg = lib
                 .path_of(id)
                 .map_or_else(RgInfo::default, |path| read_rg_tags(&path));
-            (rg, lib.open_decoder(id))
+            (rg, lib.open_playback(id))
         };
         if res_tx.send((id, rg, opened)).is_err() {
             break; // pump gone
@@ -237,23 +244,121 @@ fn read_rg_tags(path: &Path) -> RgInfo {
         Ok((tags, _facts)) => RgInfo {
             track_gain_db: tags.track_gain_db,
             album_gain_db: tags.album_gain_db,
+            track_peak: tags.track_peak,
+            album_peak: tags.album_peak,
         },
         Err(_) => RgInfo::default(),
     }
 }
 
-fn pump_thread<K, Mk, Pk, Ev>(
+/// The per-loop "follow the system default output device" step, extracted from
+/// `pump_thread` to keep it under the cognitive-complexity bound. In "system default" mode
+/// (`output_applied.device == None`), on a throttled cadence, if the OS default moved from
+/// `current_output_device` to a different name, rebuild onto the new default (gapless,
+/// position preserved) and update `current_output_device`. A pinned device is left alone.
+/// Request each open the engine wants, SKIPPING any track whose off-thread open already FAILED, so
+/// one unopenable track (a deleted/renamed file, a remote blip, a gated codec) cannot strand the
+/// queue on the engine's latched pending-open. A dead CURRENT target is skipped via `next` (or
+/// stops the queue cleanly at a non-repeating end); a dead PRELOAD target just stops preloading
+/// here (it is skipped once it becomes current). The skip count is bounded so an all-unopenable
+/// Repeat-All queue cannot spin forever. Extracted from `pump_thread` to keep it under the
+/// cognitive-complexity bound.
+fn request_or_skip_opens<K>(
+    player: &mut ServicePlayer<K, PlaybackDecoder>,
+    req_tx: &Sender<u32>,
+    failed_opens: &HashSet<u32>,
+) where
+    K: Sink,
+{
+    // Bound on consecutive dead-track skips in one call, so an all-unopenable Repeat-All queue
+    // cannot spin forever: past this, stop rather than skip endlessly.
+    const MAX_OPEN_SKIPS: u32 = 4096;
+    let mut skips = 0u32;
+    while let Some(id) = player.poll_open() {
+        if !failed_opens.contains(&id) {
+            let _ = req_tx.send(id);
+            continue;
+        }
+        if player.current() == Some(id) {
+            // The dead track is the current target: skip past it.
+            let _ = player.next();
+            if player.current() == Some(id) {
+                // `next` was a no-op (end of a non-repeating queue): stop cleanly.
+                player.stop();
+                break;
+            }
+        } else {
+            // The dead track is only the next preload target: un-latch and stop preloading; it is
+            // skipped when it becomes current.
+            player.abandon_open(id);
+            break;
+        }
+        skips += 1;
+        if skips >= MAX_OPEN_SKIPS {
+            player.stop();
+            break;
+        }
+    }
+}
+
+fn follow_default_step<K, Mk, Df>(
+    player: &mut ServicePlayer<K, PlaybackDecoder>,
+    output_applied: &OutputConfig,
+    output_live: bool,
+    make_sink: &Mk,
+    default_name_provider: &Df,
+    current_output_device: &mut Option<String>,
+    last_default_check: &mut Instant,
+) where
+    K: Sink,
+    Mk: Fn(&OutputConfig) -> anyhow::Result<K>,
+    Df: Fn() -> Option<String>,
+{
+    // How often to re-check the default. The lookup is itself cached ~5 s in
+    // soul-audio-desktop, so this only needs to be frequent enough that the switch feels
+    // prompt without polling cpal every audio block.
+    const FOLLOW_DEFAULT_EVERY: Duration = Duration::from_millis(1500);
+    if !(output_live
+        && output_applied.device.is_none()
+        && last_default_check.elapsed() >= FOLLOW_DEFAULT_EVERY)
+    {
+        return;
+    }
+    *last_default_check = Instant::now();
+    let new_default = default_name_provider();
+    if new_default.as_deref() == current_output_device.as_deref() {
+        return;
+    }
+    match follow_default_if_changed(
+        player,
+        output_applied,
+        current_output_device.as_deref(),
+        new_default.as_deref(),
+        make_sink,
+    ) {
+        Ok(Some(dev)) => *current_output_device = Some(dev),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            error = %format!("{e:#}"),
+            "following the system default device failed; kept the current output"
+        ),
+    }
+}
+
+fn pump_thread<K, Mk, Pk, Ev, Df>(
     make_sink: Mk,
     make_park: Pk,
     output_desired: Arc<Mutex<OutputConfig>>,
     cmd_rx: Receiver<Command>,
     library: Arc<Mutex<Arc<dyn TrackSource>>>,
     on_event: Ev,
+    default_name_provider: Df,
 ) where
     K: Sink + 'static,
     Mk: Fn(&OutputConfig) -> anyhow::Result<K>,
     Pk: Fn() -> K,
     Ev: Fn(Event),
+    Df: Fn() -> Option<String>,
 {
     // The output config the current sink was built for. Starts at the host's desired
     // config (the initial sink below), and tracks it: when the host mutates the shared
@@ -276,17 +381,25 @@ fn pump_thread<K, Mk, Pk, Ev>(
             (make_park(), false)
         }
     };
-    let rate = sink.stream_info().sample_rate;
     let deck = Deck::new(sink, Quality::Hq);
     let engine = Engine::new(deck, queue_for(Vec::new()));
-    let mut player: ServicePlayer<K, OwnedDecoder> =
-        Player::new(engine, u64::from(rate).saturating_mul(3)); // ~3 s prev threshold
+    // ~3 s prev-restart threshold in MILLISECONDS; `Player::prev` converts it to frames against
+    // the CURRENT track's source rate, so it is a true ~3 s regardless of the device/track rate.
+    let mut player: ServicePlayer<K, PlaybackDecoder> = Player::new(engine, 3000);
+
+    // Follow-the-default state: the device the live sink opened on (the pinned name, or
+    // the current system default at build time) and when the default was last checked.
+    let mut current_output_device = output_applied
+        .device
+        .clone()
+        .or_else(&default_name_provider);
+    let mut last_default_check = Instant::now();
 
     let (req_tx, req_rx) = mpsc::channel::<u32>();
-    let (res_tx, res_rx) = mpsc::channel::<(u32, RgInfo, anyhow::Result<OwnedDecoder>)>();
+    let (res_tx, res_rx) = mpsc::channel::<(u32, RgInfo, anyhow::Result<PlaybackDecoder>)>();
     let loader = {
         let lib = Arc::clone(&library);
-        // Same 64 MiB rationale as the pump: `open_track` builds an
+        // Same 64 MiB rationale as the pump: `open_playback` builds an
         // `OwnedDecoder` (the big `AnyDecoder`) here, off the pump thread.
         thread::Builder::new()
             .name("player-loader".into())
@@ -333,12 +446,34 @@ fn pump_thread<K, Mk, Pk, Ev>(
     const OUTPUT_RETRY_EVERY: Duration = Duration::from_millis(1000);
     let mut last_output_retry = Instant::now();
 
+    // --- Output self-heal (device-recovery) state ---
+    // Distinct from `output_apply_failed`/`last_output_retry` above (those recover from
+    // a CONFIG change or a sink build that failed outright by asking the host to build a
+    // brand-new sink via `make_sink`). This instead drives the deck's own SAME-device
+    // self-heal (`Deck::recover_output`, which asks the CURRENT sink to reclaim its own
+    // device via `Sink::reopen`) on the `next_backoff` cadence once the deck flips to
+    // `is_recovering()` (a live sink write reported the device gone). The deck owns no
+    // clock (core is `no_std`), so the pump owns it here.
+    let mut recover_delay = BACKOFF_START;
+    let mut last_recover_attempt = Instant::now();
+    // Whether the deck was presented as recovering on the PREVIOUS cycle, so a
+    // transition either way emits a Tick immediately rather than waiting out the
+    // ~8 Hz throttle.
+    let mut was_recovering = false;
+
     // A run of consecutive decode failures on the CURRENT track (corrupt data, or a
     // remote read error): `None` between runs. The deck re-attempts each pump, so a
     // transient blip inside the grace window still recovers; a failure persisting past
     // it means the track is dead, so stop + report rather than spin silently forever.
     const TRACK_FAILURE_GIVEUP: Duration = Duration::from_secs(5);
     let mut track_failing_since: Option<Instant> = None;
+
+    // Tracks whose off-thread OPEN failed (deleted/renamed file, a remote blip, a gated codec).
+    // The open-request loop below consults this to SKIP a dead track rather than strand the queue
+    // on the engine's latched pending-open (which only provide/next/stop clears). Cleared on any
+    // user playback action (a re-added or recovered track deserves a fresh attempt); within one
+    // auto-advance run it only holds the handful of consecutive dead tracks being skipped.
+    let mut failed_opens: HashSet<u32> = HashSet::new();
 
     // --- ReplayGain state ---
     // Config, updated by `Command::SetReplayGain` (the host sends the persisted
@@ -359,6 +494,12 @@ fn pump_thread<K, Mk, Pk, Ev>(
     // `path_of` can block on a remote cache miss (a whole-file download), so doing
     // it every tick churned the pump thread; resolve it once per track change.
     let mut sp_key_cache: Option<(u32, Option<PathBuf>)> = None;
+    // Emit `Queue`/`SignalPath` only when the projection actually CHANGES, not on every 8 Hz tick.
+    // The position (`Tick`) advances every tick, but the queue + signal path rarely do, so
+    // re-sending them each tick woke the UI and rebuilt the whole queue list ~8x/sec for nothing
+    // (an idle/paused player burned CPU + battery doing it forever). Both payloads derive `PartialEq`.
+    let mut last_queue = None;
+    let mut last_sp = None;
 
     loop {
         // 1. Drain commands.
@@ -420,6 +561,12 @@ fn pump_thread<K, Mk, Pk, Ev>(
                     // `apply_command` consumes it: a failure of such a command means the user
                     // got silence and should be told why.
                     let starts_playback = command_starts_playback(&applied);
+                    if starts_playback {
+                        // A user playback action (play / next / prev / jump / new context) gives
+                        // every track a fresh open attempt, so drop the dead-track memory: a file
+                        // that was missing and has since returned should be tried again.
+                        failed_opens.clear();
+                    }
                     if let Err(e) = apply_command(&mut player, applied, seed) {
                         tracing::warn!(error = ?e, "command error");
                         if starts_playback {
@@ -447,7 +594,14 @@ fn pump_thread<K, Mk, Pk, Ev>(
             rg_tags.insert(id, rg);
             match opened {
                 Ok(dec) => {
-                    if let Ok(Provided::Loaded) = player.provide(id, dec) {
+                    // Preload each track WITH its own ReplayGain (from the banked tags,
+                    // clip-capped by `applied_gain_db`) so a gapless swap plays the new
+                    // track's first block at the right gain instead of inheriting the
+                    // outgoing track's deck-wide gain for one block. Untagged tracks
+                    // resolve to preamp-only here and are corrected to their analyzed gain
+                    // by the per-pump re-apply when they become current.
+                    let gain = crate::driver::applied_gain_db(rg_mode, rg_preamp, Some(&rg));
+                    if let Ok(Provided::Loaded) = player.provide_with_gain(id, dec, gain) {
                         changed = true;
                     }
                 }
@@ -462,7 +616,15 @@ fn pump_thread<K, Mk, Pk, Ev>(
                     // any decoder loads), tell the app WHY, mirroring the command path
                     // above. A prefetch open failing while another track is current
                     // (`current() != Some(id)`) stays a silent log, so it never flashes
-                    // a banner over working audio.
+                    // a banner over working audio (it is skipped when it becomes current).
+                    //
+                    // Record the dead track and clear the engine's pending-open latch, so the
+                    // open-request loop below SKIPS it instead of stranding the queue: `poll_open`
+                    // latches `id` and returns `None` until provide/next/stop clears it, so without
+                    // `abandon_open` a failed CURRENT open sticks the queue, and a failed PRELOAD
+                    // silently drops the rest of the queue when the current track ends.
+                    failed_opens.insert(id);
+                    player.abandon_open(id);
                     if player.is_active() && player.current() == Some(id) {
                         on_event(Event::PlaybackFailed {
                             unsupported: open_error_is_unsupported(&e),
@@ -471,9 +633,9 @@ fn pump_thread<K, Mk, Pk, Ev>(
                 }
             }
         }
-        while let Some(id) = player.poll_open() {
-            let _ = req_tx.send(id);
-        }
+        // Request each open the engine wants, skipping any track whose open already failed so one
+        // dead track cannot strand the queue (extracted to keep this fn under the complexity bound).
+        request_or_skip_opens(&mut player, &req_tx, &failed_opens);
 
         // 2b. Native-rate switching (bit-perfect exclusive output): before the pump
         //     writes this track's audio, reopen the exclusive device at the track's
@@ -491,6 +653,7 @@ fn pump_thread<K, Mk, Pk, Ev>(
         //     doesn't hit device-in-use. A strict-only change is just recorded. On a
         //     failure it restores the old device (playback never dies) and we LATCH
         //     the failing config so we don't park/rebuild it every block.
+        let applied_before = output_applied.clone();
         {
             // Fast path: in the steady LIVE state the desired output config already
             // equals what's applied and there's no latched failure, so there is nothing
@@ -569,6 +732,28 @@ fn pump_thread<K, Mk, Pk, Ev>(
             }
         }
 
+        // If a user output change rebuilt the sink above, update which device we are on.
+        if output_applied != applied_before {
+            current_output_device = output_applied
+                .device
+                .clone()
+                .or_else(&default_name_provider);
+        }
+
+        // 2d. Follow the system DEFAULT output device: in "system default" mode, if the OS
+        //     default moved from the device the live sink is on (e.g. headphones were just
+        //     plugged in), rebuild onto the new default so output follows. Never overrides
+        //     an explicitly chosen device. Extracted to keep this fn under the complexity bound.
+        follow_default_step(
+            &mut player,
+            &output_applied,
+            output_live,
+            &make_sink,
+            &default_name_provider,
+            &mut current_output_device,
+            &mut last_default_check,
+        );
+
         // 3. Pump one block (paced by the real sink's backpressure; NullSink
         //    returns immediately, so tests run briefly then drop the actor). While
         //    PARKED on the silent placeholder (a failed / strict-stopped output), do NOT
@@ -639,6 +824,17 @@ fn pump_thread<K, Mk, Pk, Ev>(
         } else {
             Progress::Idle
         };
+        // Drive the deck's own device-recovery cadence (same-device self-heal via
+        // `Sink::reopen`; distinct from the output-apply-failed park/rebuild path above,
+        // which handles a device SWITCH or a sink build that failed outright). A no-op
+        // whenever the deck isn't recovering (the common case, and always true while
+        // parked on the silent placeholder, which never reports the device gone).
+        let recovering =
+            drive_output_recovery(&mut player, &mut last_recover_attempt, &mut recover_delay);
+        if recovering != was_recovering {
+            changed = true;
+            was_recovering = recovering;
+        }
         if matches!(progress, Progress::TrackChanged | Progress::Ended) {
             changed = true;
         }
@@ -710,11 +906,13 @@ fn pump_thread<K, Mk, Pk, Ev>(
                 tick.duration_secs = Some(d);
             }
             // Parked on the SILENT placeholder (output stopped: strict exclusive could not
-            // open, or the device vanished): the deck HOLDS its position but no audio
-            // flows, so present it as PAUSED rather than a frozen "Playing", the Settings
-            // exclusive card carries the reason. Only an actually-playing deck is overridden
-            // (a stopped/idle one stays as is), and the real state returns on recovery.
-            if !output_live && tick.state == PlayState::Playing {
+            // open, or the device vanished entirely) OR the deck is self-healing a live
+            // sink that lost its device (`recovering`, driven above): either way the deck
+            // HOLDS its position but no audio flows, so present it as PAUSED rather than a
+            // frozen "Playing", the Settings exclusive card carries the reason. Only an
+            // actually-playing deck is overridden (a stopped/idle one stays as is), and the
+            // real state returns on recovery.
+            if (!output_live || recovering) && tick.state == PlayState::Playing {
                 tick.state = PlayState::Paused;
             }
             // Playback-yield (#1 forum lesson): pause the background loudness sweep while a
@@ -724,10 +922,18 @@ fn pump_thread<K, Mk, Pk, Ev>(
             loudness.set_paused(loudness_mode.should_pause(tick.state == PlayState::Playing));
             let cur_id = tick.now_playing_id;
             on_event(Event::Tick(tick));
-            on_event(Event::Queue(project_queue(&player)));
-            // Attach the current track's cached loudness metrics to the signal path
-            // (the pure projection can't reach the actor's cache). Re-emitted every
-            // tick, so it fills in within ~125 ms of the background analysis landing.
+            // The queue state carries its own "Previously played" (the context tracks behind the
+            // current position, projected shuffle-correct from POSITION so it un-greys on rewind).
+            // Only emit when it CHANGED from the last one sent (vs every tick) so the UI doesn't
+            // rebuild the whole queue list on an idle/paused player.
+            let queue = project_queue(&player);
+            if last_queue.as_ref() != Some(&queue) {
+                on_event(Event::Queue(queue.clone()));
+                last_queue = Some(queue);
+            }
+            // Attach the current track's cached loudness metrics to the signal path (the pure
+            // projection can't reach the actor's cache). Also emit only on change; the cached
+            // loudness lands into it within ~125 ms once the background analysis records it.
             let mut sp = project_signal_path(&player);
             if let Some(sp) = sp.as_mut()
                 && let Some(id) = cur_id
@@ -736,7 +942,10 @@ fn pump_thread<K, Mk, Pk, Ev>(
             {
                 sp.loudness = loudness.metrics(&path);
             }
-            on_event(Event::SignalPath(sp));
+            if last_sp != Some(sp) {
+                on_event(Event::SignalPath(sp));
+                last_sp = Some(sp);
+            }
             last_tick = Instant::now();
         }
 
@@ -796,6 +1005,12 @@ fn resolve_rg_info(
         Some(RgInfo {
             track_gain_db: Some(gain),
             album_gain_db: None,
+            // The analyzer's true peak (dBTP) as a linear full-scale value, so a
+            // computed gain is clip-capped exactly like a tagged track's.
+            track_peak: loudness
+                .metrics(&path)
+                .map(|m| 10f32.powf(m.true_peak_dbtp / 20.0)),
+            album_peak: None,
         })
     } else {
         // Not analyzed yet: kick off a single-flight job (no-op if already
@@ -859,6 +1074,7 @@ mod tests {
     use super::*;
     use crate::library::Library;
     use crate::testutil::NullSink;
+    use soul_audio_desktop::OwnedDecoder;
     use std::path::PathBuf;
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -1095,6 +1311,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         player.send(Command::PlayContext {
@@ -1106,7 +1323,11 @@ mod tests {
         let mut saw_failed = false;
         while std::time::Instant::now() < deadline {
             match ev_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(Event::PlaybackFailed { .. }) => {
+                Ok(Event::PlaybackFailed { unsupported }) => {
+                    assert!(
+                        !unsupported,
+                        "a generic open failure is the couldn't-play case, not unsupported-format"
+                    );
                     saw_failed = true;
                     break;
                 }
@@ -1119,6 +1340,79 @@ mod tests {
             saw_failed,
             "a current-track open failure must surface a PlaybackFailed event"
         );
+    }
+
+    /// A track that fails to open must be SKIPPED, not strand the queue: playing a
+    /// `[dead, ok]` context must surface the failure for the dead track AND advance
+    /// to the next track (which plays), rather than sticking on the latched
+    /// pending-open forever. Guards the `abandon_open` + skip wiring.
+    #[test]
+    fn actor_skips_a_dead_current_track_and_plays_the_next() {
+        let dir = std::env::temp_dir().join(format!("sas_actor_skip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+
+        /// Delegates to the real fixture library, but FAILS the open of track 0.
+        struct SkipFirst(Arc<Library>);
+        impl TrackSource for SkipFirst {
+            fn path_of(&self, id: u32) -> Option<std::path::PathBuf> {
+                self.0.path_of(id)
+            }
+            fn open_decoder(&self, id: u32) -> anyhow::Result<OwnedDecoder> {
+                if id == 0 {
+                    anyhow::bail!("simulated dead track 0");
+                }
+                self.0.open_decoder(id)
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            |_cfg| Ok(NullSink::new(48_000, 2)),
+            || NullSink::new(48_000, 2),
+            Arc::new(Mutex::new(OutputConfig::default())),
+            {
+                let d: Arc<dyn TrackSource> = Arc::new(SkipFirst(Arc::clone(&lib)));
+                d
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            || None,
+        );
+
+        player.send(Command::PlayContext {
+            ids: vec![0, 1],
+            start: 0,
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_failed = false;
+        let mut played_next = false;
+        while std::time::Instant::now() < deadline && !played_next {
+            match ev_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(Event::PlaybackFailed { .. }) => saw_failed = true,
+                Ok(Event::Tick(t)) => {
+                    if t.now_playing_id == Some(1) && t.state == crate::types::PlayState::Playing {
+                        played_next = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_failed,
+            "the dead current track must surface a PlaybackFailed"
+        );
+        assert!(
+            played_next,
+            "playback must SKIP the dead track and reach the next one, not strand the queue"
+        );
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1140,6 +1434,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         player.send(Command::PlayContext {
@@ -1205,6 +1500,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         player.send(Command::PlayContext {
@@ -1282,6 +1578,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         }));
 
         let make_sink = {
@@ -1321,6 +1618,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // Repeat::All so playback never ends under the no-backpressure test sink, the switch
@@ -1394,6 +1692,225 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// End-to-end: in "system default" mode, when the OS default output device moves
+    /// (the user plugs in headphones), the pump FOLLOWS it -- rebuilds the sink onto the
+    /// new default and audio keeps flowing -- without the host touching the output config.
+    /// The default-name provider is injected so this is deterministic (no real device).
+    #[test]
+    fn plugging_headphones_follows_the_system_default_end_to_end() {
+        use crate::testutil::ConfigSink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("sas_actor_follow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+
+        let frames = Arc::new(AtomicUsize::new(0));
+        // The current OS default device (what the provider reports). Starts "Speakers".
+        let default_dev = Arc::new(Mutex::new(Some("Speakers".to_string())));
+        // Every device the pump actually opens (cfg.device, else the current default).
+        let builds: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        // "system default" mode: no pinned device.
+        let desired = Arc::new(Mutex::new(OutputConfig::default()));
+
+        let make_sink = {
+            let frames = Arc::clone(&frames);
+            let default_dev = Arc::clone(&default_dev);
+            let builds = Arc::clone(&builds);
+            move |cfg: &OutputConfig| -> anyhow::Result<ConfigSink> {
+                // The effective device: a pinned name, else the current system default.
+                let dev = cfg
+                    .device
+                    .clone()
+                    .or_else(|| default_dev.lock().unwrap().clone());
+                builds.lock().unwrap().push(dev.clone());
+                Ok(ConfigSink::new(
+                    dev,
+                    cfg.exclusive,
+                    48_000,
+                    2,
+                    Arc::clone(&frames),
+                ))
+            }
+        };
+        let make_park = {
+            let frames = Arc::clone(&frames);
+            move || ConfigSink::new(None, false, 48_000, 2, Arc::clone(&frames))
+        };
+        let default_provider = {
+            let default_dev = Arc::clone(&default_dev);
+            move || default_dev.lock().unwrap().clone()
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            make_sink,
+            make_park,
+            Arc::clone(&desired),
+            {
+                let c = Arc::clone(&lib);
+                let d: Arc<dyn TrackSource> = c;
+                d
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            default_provider,
+        );
+
+        // Repeat::All so playback never ends under the no-backpressure test sink.
+        player.send(Command::SetRepeat(crate::types::RepeatMode::All));
+        player.send(Command::PlayContext {
+            ids: vec![0, 1],
+            start: 0,
+        });
+        assert!(
+            wait_for_now_playing(&ev_rx, 0, 2.0),
+            "track 0 never started"
+        );
+        assert!(
+            frames.load(Ordering::Relaxed) > 0,
+            "audio flowing on Speakers"
+        );
+
+        // Headphones plugged in: the OS default moves Speakers -> Headphones.
+        *default_dev.lock().unwrap() = Some("Headphones".to_string());
+
+        // The pump re-checks the default on its own cadence and rebuilds onto it.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut followed = false;
+        while Instant::now() < deadline {
+            if builds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.as_deref() == Some("Headphones"))
+            {
+                followed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            followed,
+            "the pump did not follow the default to Headphones; builds = {:?}",
+            builds.lock().unwrap()
+        );
+
+        // Audio keeps flowing AFTER following onto headphones.
+        let frames_at_switch = frames.load(Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut flowing = false;
+        while Instant::now() < deadline {
+            if frames.load(Ordering::Relaxed) > frames_at_switch + 1000 {
+                flowing = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(flowing, "audio stopped after following to headphones");
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end: a PINNED device is never overridden by a default change. Plugging
+    /// headphones must NOT move output off the explicitly chosen device.
+    #[test]
+    fn a_pinned_device_ignores_a_system_default_change_end_to_end() {
+        use crate::testutil::ConfigSink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("sas_actor_pinned_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = fixture_library(&dir);
+
+        let frames = Arc::new(AtomicUsize::new(0));
+        let default_dev = Arc::new(Mutex::new(Some("Speakers".to_string())));
+        let builds: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        // PINNED to a specific device.
+        let desired = Arc::new(Mutex::new(OutputConfig {
+            device: Some("Studio Monitors".to_string()),
+            ..OutputConfig::default()
+        }));
+
+        let make_sink = {
+            let frames = Arc::clone(&frames);
+            let default_dev = Arc::clone(&default_dev);
+            let builds = Arc::clone(&builds);
+            move |cfg: &OutputConfig| -> anyhow::Result<ConfigSink> {
+                let dev = cfg
+                    .device
+                    .clone()
+                    .or_else(|| default_dev.lock().unwrap().clone());
+                builds.lock().unwrap().push(dev.clone());
+                Ok(ConfigSink::new(
+                    dev,
+                    cfg.exclusive,
+                    48_000,
+                    2,
+                    Arc::clone(&frames),
+                ))
+            }
+        };
+        let make_park = {
+            let frames = Arc::clone(&frames);
+            move || ConfigSink::new(None, false, 48_000, 2, Arc::clone(&frames))
+        };
+        let default_provider = {
+            let default_dev = Arc::clone(&default_dev);
+            move || default_dev.lock().unwrap().clone()
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let player = AudioPlayer::spawn(
+            make_sink,
+            make_park,
+            Arc::clone(&desired),
+            {
+                let c = Arc::clone(&lib);
+                let d: Arc<dyn TrackSource> = c;
+                d
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            default_provider,
+        );
+
+        player.send(Command::SetRepeat(crate::types::RepeatMode::All));
+        player.send(Command::PlayContext {
+            ids: vec![0, 1],
+            start: 0,
+        });
+        assert!(
+            wait_for_now_playing(&ev_rx, 0, 2.0),
+            "track 0 never started"
+        );
+        assert!(
+            frames.load(Ordering::Relaxed) > 0,
+            "audio flowing on the pinned device"
+        );
+
+        // Headphones plugged in (the default moves), but we are pinned.
+        *default_dev.lock().unwrap() = Some("Headphones".to_string());
+
+        // Wait out several follow-check cadences; the pump must NEVER rebuild onto Headphones.
+        std::thread::sleep(Duration::from_millis(3500));
+        let seen = builds.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|d| d.as_deref() == Some("Headphones")),
+            "a pinned device must not follow the default; builds = {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|d| d.as_deref() == Some("Studio Monitors")),
+            "output stayed on the pinned device throughout; builds = {seen:?}"
+        );
+
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The STRICT-blocking regression: when the output sink can't be built at startup
     /// (e.g. strict exclusive-or-stop and the device is in use), the pump must NOT die,
     /// a dead pump can't observe the user toggling exclusive/strict off or the device
@@ -1433,6 +1950,7 @@ mod tests {
                 device: None,
                 exclusive: true,
                 strict: true,
+                follow_default: false,
             })),
             {
                 let c = Arc::clone(&lib);
@@ -1442,6 +1960,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // The initial strict build FAILS, the old code would `return` here and the pump
@@ -1569,6 +2088,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // Play library A; confirm A's 2 s track 0 is the now-playing track.
@@ -1617,6 +2137,7 @@ mod tests {
             move |ev| {
                 let _ = ev_tx.send(ev);
             },
+            || None,
         );
 
         // Repeat::All means the player never becomes inactive on its own;
@@ -1702,6 +2223,10 @@ mod tests {
             Some(RgInfo {
                 track_gain_db: Some(-7.5),
                 album_gain_db: None,
+                // true_peak_dbtp 0.0 -> linear full scale (1.0); the analysis peak folds
+                // in alongside the gain so a computed gain is clip-capped like a tag's.
+                track_peak: Some(1.0),
+                album_peak: None,
             }),
             "a cached gain folds in as the track gain"
         );

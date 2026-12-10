@@ -153,8 +153,27 @@ pub(crate) fn format_badge(format: &str, p: &Palette) -> El {
 /// Case-insensitive substring match over the fields a user would search by.
 /// `q` is already lowercased by the caller.
 pub(crate) fn track_matches(t: &TrackView, q: &str) -> bool {
-    let hit = |s: Option<&str>| s.is_some_and(|v| v.to_lowercase().contains(q));
+    let hit = |s: Option<&str>| s.is_some_and(|v| contains_ci(v, q));
     hit(t.title.as_deref()) || hit(t.artist.as_deref()) || hit(t.album.as_deref())
+}
+
+/// Case-insensitive substring test WITHOUT allocating. `needle` is the (already-lowercased)
+/// query; the common all-ASCII haystack compares bytes with `eq_ignore_ascii_case`, so a library
+/// search no longer allocates a `to_lowercase()` String per field per track (~3M allocs/keystroke
+/// at 1M tracks). A haystack with any non-ASCII falls back to the allocating `to_lowercase()` to
+/// preserve exact Unicode-lowercasing semantics for that (rare) track.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        n.len() <= h.len()
+            && h.windows(n.len())
+                .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
 }
 
 /// The Tracks search bar: the SAME live [`search_box`] the other browse pages use
@@ -271,14 +290,21 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     .hover(p.bg.alpha(fx::HOVER_FILL))
                     .press(p.bg.alpha(fx::PRESS_FILL))
                     .child(text(t!("library.addSource").to_string()).color(p.bg))
-                    .on_press(|s: &mut State| s.route = crate::Route::Settings),
+                    .on_press(|s: &mut State| {
+                        // Land on the Music Data tab (where sources live), not just
+                        // whatever Settings tab was last open, mirroring the titlebar's
+                        // "open sources settings". `set_settings_tab` also refreshes
+                        // remote health on the way in.
+                        crate::navigate_to(s, crate::Route::Settings, None, None, None, None);
+                        crate::set_settings_tab(s, crate::SettingsTab::MusicData);
+                    }),
             );
     }
     let q = s.library_search.text.to_lowercase();
-    // A shared `Rc` snapshot of the library (memoized; see `State::library_rc`), so
+    // A shared `Arc` snapshot of the library (memoized; see `State::library_arc`), so
     // the virtual-row closures INDEX it rather than cloning every visible track every
     // frame.
-    let lib = s.library_rc();
+    let lib = s.library_arc();
     // The visible-INDEX list and its play-context ids, MEMOIZED by (library
     // fingerprint, query), see `State::visible_tracks`. Re-filtering the whole
     // library here otherwise ran every frame (O(n)/frame during a search, plus a
@@ -317,14 +343,16 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     std::borrow::Cow::Owned(format!("track-{}", key_lib[key_vis[i]].id))
                 },
                 move |s: &State, i: usize| {
+                    let t = &build_lib[build_vis[i]];
                     track_row(
                         s,
                         &pal,
-                        &build_lib[build_vis[i]],
+                        t,
                         &build_ids,
                         i,
                         &spec,
                         scale,
+                        &format!("track-{}", t.id),
                     )
                 },
             )
@@ -566,6 +594,20 @@ mod tests {
             ..tv(2, None)
         };
         assert!(!track_matches(&empty, "anything"));
+    }
+
+    #[test]
+    fn contains_ci_matches_case_insensitively_without_alloc_and_falls_back_for_unicode() {
+        // ASCII fast path: case-insensitive on BOTH sides, substring, with length bounds.
+        assert!(contains_ci("Blue in Green", "green"));
+        assert!(contains_ci("miles davis", "MILES"));
+        assert!(contains_ci("anything", ""), "empty needle matches");
+        assert!(!contains_ci("abc", "abcd"), "needle longer than haystack");
+        assert!(!contains_ci("abc", "x"));
+        // Non-ASCII haystack falls back to Unicode `to_lowercase` and still matches.
+        assert!(contains_ci("Björk", "björk"));
+        assert!(contains_ci("ПЕСНЯ", "песня"));
+        assert!(!contains_ci("café", "tea"));
     }
 
     /// End to end through the real Tracks table: a seeded library with a
@@ -830,5 +872,73 @@ mod tests {
                 vis.len(),
             );
         }
+    }
+
+    /// A steady re-render (a playback tick re-running the view with nothing a row depends
+    /// on changed) reuses every mounted track row: the shared row's `memo` holds, so the
+    /// build probe does not advance. Mirrors the album grid's
+    /// `a_steady_rerender_rebuilds_no_album_cards`. Without the row memo, every mounted row
+    /// rebuilt its text/cells/menu closures on every frame (the runtime re-runs the whole
+    /// view each playback tick), the dominant per-frame cost on a long track list.
+    #[test]
+    fn a_steady_rerender_reuses_every_mounted_row() {
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            let scale = cx.env().scale;
+            track_list(s, &p, cx, scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = (0..40u32).map(|i| tv(i, Some("FLAC"))).collect();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1400.0, 720.0), env);
+        // Reach the steady state the running app settles into a few frames after a page
+        // opens: run frames, draining the cover-decode pool each time, until the pane-width
+        // tier and the cover generation stop advancing. A Tracks row shows a cover, and a row
+        // CORRECTLY rebuilds when its cover lands (`art_generation` bumps), so the "memo
+        // holds" claim only applies once every visible cover is at rest.
+        // Drive to the steady state the running app reaches a few frames after a page opens:
+        // force a full view re-run each frame (as a playback tick does) and drain the decode
+        // pool, until a re-run rebuilds NO rows. The virtual window, the pane-width tier and
+        // the covers all settle within a few frames; once they have, the shared row's memo
+        // holds and a re-run reuses every mounted row. A regression (an unstable version, or
+        // the memo removed) never reaches 0 and trips the frame budget below.
+        let mut built_any = false;
+        let mut t = 0.0f64;
+        let mut steady = false;
+        for _ in 0..30 {
+            // `update` is queued (applied at the next frame's start), so settle BEFORE the
+            // frame that must observe a fully drained pool.
+            rt.update(|s: &mut State, _tx: &mut rune::Tx| s.media.settle());
+            rt.invalidate();
+            crate::views::track_row::reset_track_row_builds();
+            rt.frame(t);
+            t += 1.0;
+            let builds = crate::views::track_row::track_row_builds();
+            built_any |= builds > 0;
+            if builds == 0 {
+                steady = true;
+                break;
+            }
+        }
+        assert!(built_any, "the list built its visible rows at least once");
+        assert!(
+            steady,
+            "a forced re-render stopped rebuilding rows within the frame budget: the shared \
+             row's memo holds at steady state (every mounted row reused, no rebuild)"
+        );
+        // ...and a library rebind (the one choke point for a rescan/reindex/recache) MUST
+        // invalidate every row. The steady state just proven means a plain re-render rebuilds
+        // nothing, so a rebuild on the very next frame is caused by the rebind ALONE (it bumps
+        // art_generation, which the row version captures): no stale row survives a rescan.
+        crate::views::track_row::reset_track_row_builds();
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| s.media.rebind_library(&s.host));
+        rt.frame(t);
+        assert!(
+            crate::views::track_row::track_row_builds() > 0,
+            "a library rebind invalidated the row memo (every mounted row rebuilt on rescan)"
+        );
     }
 }

@@ -145,6 +145,11 @@ fn config_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("config.toml"))
 }
 
+/// `<config>/soul-player/history.bin`: the listening-history log.
+pub(crate) fn history_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("history.bin"))
+}
+
 /// The on-disk settings. `#[serde(default)]` fills any field a config written by
 /// an older build omits, so new settings never break an existing file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,12 +268,62 @@ struct Config {
     /// first time the window hides to the tray so the hint never repeats. Default off.
     #[serde(default)]
     tray_hint_seen: bool,
+    /// Settings -> Music Data: record what you listen to on this device. Opt-in
+    /// (default off), so a config from before this setting keeps tracking off.
+    #[serde(default)]
+    history_enabled: bool,
+    /// Settings -> Music Data: after the queue ends, autoplay a radio of similar
+    /// tracks. Opt-in (default off), so an older config keeps it off.
+    #[serde(default)]
+    radio_autoplay: bool,
+    /// Settings -> Music Data: also report plays of a remote source's tracks to
+    /// that server (per-user history). Requires `history_enabled`. Opt-in.
+    #[serde(default)]
+    history_share_with_servers: bool,
+    /// Settings -> Music Data: auto-prune token: `off` | `6m` | `1y` | `2y`.
+    /// Default `off` (keep everything). Mapped by the settings view.
+    #[serde(default = "default_history_retention")]
+    history_retention: String,
+    /// DEPRECATED (superseded by `artist_credit_view`): the old binary album-artists-only
+    /// grouping flag. Still read so a pre-enum config migrates: `true` -> `Main`, `false`
+    /// -> `AllCredits`. New writes set `artist_credit_view` and keep this in sync.
+    #[serde(default)]
+    album_artists_only: bool,
+    /// Settings → Appearance: which artist credits the Artists list groups by (Roon-style
+    /// Main / Performers / All-credits). `None` in a pre-enum config -> migrated from
+    /// `album_artists_only` on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artist_credit_view: Option<ArtistCreditView>,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
 /// older config (plain `#[serde(default)]` gives `false`).
 fn default_true() -> bool {
     true
+}
+
+/// serde field default for `history_retention`: `"off"` (keep everything) when
+/// absent from an older config.
+fn default_history_retention() -> String {
+    "off".into()
+}
+
+/// Settings → Appearance: which artist credits the Artists list groups by (Roon-style).
+/// Persisted. Defaults to `AllCredits` (the long-standing "every performing credit"
+/// behaviour, == the old `album_artists_only = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtistCreditView {
+    /// Album-artists only (the cleanest list).
+    Main,
+    /// Album-artists + featured + performers (performing credits; excludes
+    /// composer/production). The default: it matches the long-standing "every
+    /// performing credit is browsable" behaviour without flooding the grid with
+    /// composers/producers.
+    #[default]
+    Performers,
+    /// Every credited artist, including composers, producers, and remixers.
+    AllCredits,
 }
 
 /// Which date an album's "year" is read from: the track's original
@@ -435,13 +490,55 @@ impl Default for Config {
             keybinds: HashMap::new(),
             minimize_to_tray: false,
             tray_hint_seen: false,
+            history_enabled: false,
+            radio_autoplay: false,
+            history_share_with_servers: false,
+            history_retention: "off".into(),
+            album_artists_only: false,
+            artist_credit_view: None,
         }
     }
 }
 
-/// Load the config: defaults if missing/garbled, migrating the pre-TOML
-/// plain-text files (`sources.txt`/`theme.txt`/`sidebar.txt`) on first run.
+thread_local! {
+    /// Parsed-[`Config`] cache for [`load`], keyed by the file's `(path, mtime, len)`. Module-
+    /// scoped (not inside `load`) so [`save`] can invalidate it. Thread-local so the per-thread
+    /// test config dirs stay isolated.
+    static CONFIG_CACHE: std::cell::RefCell<Option<(PathBuf, std::time::SystemTime, u64, Config)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Load the config, memoized by the file's `(path, mtime, len)`. The cold-start path calls
+/// `load()` ~15x for one unchanged file (every `load_*` getter parses the whole TOML), and each
+/// `save_*` is a load-modify-write; parsing once per file version turns that startup burst into a
+/// single parse + cheap `Config` clones. Any `save` writes atomically (temp + rename -> a new
+/// mtime), so the next `load` re-parses on its own. Thread-local, so the per-thread test config
+/// dirs ([`THREAD_CONFIG_DIR`]) each keep their own cache and never bleed across tests.
 fn load() -> Config {
+    // Only memoize when the file exists + stats cleanly; the missing-file first-run path
+    // (migrate_legacy) is rare and cheap, so it stays uncached.
+    if let Some(p) = config_path()
+        && let Ok(meta) = std::fs::metadata(&p)
+        && let Ok(mtime) = meta.modified()
+    {
+        let len = meta.len();
+        if let Some(hit) = CONFIG_CACHE.with_borrow(|c| {
+            c.as_ref()
+                .filter(|(cp, cm, cl, _)| *cp == p && *cm == mtime && *cl == len)
+                .map(|(_, _, _, cfg)| cfg.clone())
+        }) {
+            return hit;
+        }
+        let cfg = load_uncached();
+        CONFIG_CACHE.with_borrow_mut(|c| *c = Some((p, mtime, len, cfg.clone())));
+        return cfg;
+    }
+    load_uncached()
+}
+
+/// Parse the config from disk (no cache): defaults if missing/garbled, migrating the pre-TOML
+/// plain-text files (`sources.txt`/`theme.txt`/`sidebar.txt`) on first run.
+fn load_uncached() -> Config {
     let mut cfg = if let Some(p) = config_path()
         && let Ok(body) = std::fs::read_to_string(&p)
         && let Ok(cfg) = toml::from_str::<Config>(&body)
@@ -566,6 +663,9 @@ fn save(cfg: &Config) {
     if let Some(p) = config_path() {
         save_to(&p, cfg);
     }
+    // Invalidate the parse cache so the next `load` re-reads the just-written file. Robust even
+    // if a same-second, same-length rewrite would not change the `(mtime, len)` key.
+    CONFIG_CACHE.with_borrow_mut(|c| *c = None);
 }
 
 /// Write `cfg` as pretty TOML to `path` (best-effort), atomically: into a
@@ -844,6 +944,28 @@ pub fn save_show_loudness_columns(show: bool) {
     save(&cfg);
 }
 
+/// Settings → Appearance: which artist credits the Artists list groups by. Migrates a
+/// pre-enum config: a missing `artist_credit_view` maps from the old `album_artists_only`
+/// flag (`true` -> `Main`, `false` -> `AllCredits`, the prior default).
+pub fn load_artist_credit_view() -> ArtistCreditView {
+    let cfg = load();
+    cfg.artist_credit_view.unwrap_or(if cfg.album_artists_only {
+        ArtistCreditView::Main
+    } else {
+        ArtistCreditView::Performers
+    })
+}
+
+/// Persist the artist-credit grouping view. Also keeps the deprecated
+/// `album_artists_only` bool in sync (`Main` -> `true`, else `false`) so an older build
+/// reading the same config still behaves sensibly.
+pub fn save_artist_credit_view(view: ArtistCreditView) {
+    let mut cfg = load();
+    cfg.artist_credit_view = Some(view);
+    cfg.album_artists_only = view == ArtistCreditView::Main;
+    save(&cfg);
+}
+
 /// Settings → Behavior: keep running in the tray when the window is closed. Default `false`.
 pub fn load_minimize_to_tray() -> bool {
     load().minimize_to_tray
@@ -866,6 +988,67 @@ pub fn save_tray_hint_seen(seen: bool) {
     let mut cfg = load();
     cfg.tray_hint_seen = seen;
     save(&cfg);
+}
+
+/// Settings -> Music Data: record listening history on this device. Default `false`.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn load_history_enabled() -> bool {
+    load().history_enabled
+}
+
+/// Persist the history-enabled preference.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn save_history_enabled(on: bool) {
+    let mut c = load();
+    c.history_enabled = on;
+    save(&c);
+}
+
+/// Settings -> Music Data: after the queue ends, autoplay a radio of similar
+/// tracks. Default `false`.
+pub fn load_radio_autoplay() -> bool {
+    load().radio_autoplay
+}
+
+/// Persist the radio-autoplay preference.
+pub fn save_radio_autoplay(on: bool) {
+    let mut c = load();
+    c.radio_autoplay = on;
+    save(&c);
+}
+
+/// Settings -> Music Data: report remote-source plays to their server. Default `false`.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn load_history_share_servers() -> bool {
+    load().history_share_with_servers
+}
+
+/// Persist the share-with-servers preference.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn save_history_share_servers(on: bool) {
+    let mut c = load();
+    c.history_share_with_servers = on;
+    save(&c);
+}
+
+/// Settings -> Music Data: retention token (`off` | `6m` | `1y` | `2y`). Default `off`.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn load_history_retention() -> String {
+    load().history_retention
+}
+
+/// Persist the retention token.
+// wired in Task 6/8
+#[allow(dead_code)]
+pub fn save_history_retention(token: &str) {
+    let mut c = load();
+    c.history_retention = token.to_string();
+    save(&c);
 }
 
 /// Settings → Updates: (check automatically, install automatically on quit).
@@ -1189,6 +1372,31 @@ pub fn load_output_exclusive_strict() -> bool {
 /// Persist the strict-exclusive choice (best-effort).
 pub fn save_output_exclusive_strict(on: bool) {
     if let Some(p) = output_exclusive_strict_path() {
+        let _ = save_exclusive_to(&p, on);
+    }
+}
+
+// --- follow-default output preference ---
+// Whether playback moves to the OS default output device when it changes (shared
+// mode only; a pinned exclusive device is never retargeted). See
+// `soul_player_host::PlayerHandle::set_follow_default`.
+
+/// `<config>/soul-player/output_follow_default.txt`: the persisted follow-default
+/// choice. `"1"` = follow; blank / missing / anything else = off (the default).
+pub fn output_follow_default_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("output_follow_default.txt"))
+}
+
+/// Whether follow-default is requested (default `false` if missing / unreadable).
+/// Reuses the same `"1"` semantics as [`load_output_exclusive`].
+pub fn load_output_follow_default() -> bool {
+    output_follow_default_path().is_some_and(|p| load_exclusive_from(&p))
+}
+
+/// Persist the follow-default choice (best-effort, a failed write never breaks
+/// the UI).
+pub fn save_output_follow_default(on: bool) {
+    if let Some(p) = output_follow_default_path() {
         let _ = save_exclusive_to(&p, on);
     }
 }
@@ -1565,54 +1773,58 @@ fn parse_loudness_v2_line(line: &str) -> Option<(u64, TrackLoudness)> {
     ))
 }
 
-/// Read the v2 cache from `path` (the testable core).
+/// Read the v2 cache from `path` (the testable core), deduped by audio key keeping the
+/// LAST line per key. The file is an append-only log (see [`record_loudness_v2_to`]), so a
+/// re-recorded key appears more than once and the newest write - the last - wins. Malformed
+/// lines are skipped. First-seen order is preserved; the value is the last recorded.
 fn load_loudness_v2_from(path: &Path) -> Vec<(u64, TrackLoudness)> {
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    body.lines().filter_map(parse_loudness_v2_line).collect()
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    let mut out: Vec<(u64, TrackLoudness)> = Vec::new();
+    for (key, metrics) in body.lines().filter_map(parse_loudness_v2_line) {
+        if let Some(&i) = at.get(&key) {
+            out[i].1 = metrics;
+        } else {
+            at.insert(key, out.len());
+            out.push((key, metrics));
+        }
+    }
+    out
 }
 
-/// Upsert `(audio_key, metrics)` into the v2 cache at `path` and rewrite it (the
-/// testable core of [`record_loudness_v2`]). Existing lines reload verbatim (keyed
-/// by the audio key) so the upsert dedups.
+/// Record `(audio_key, metrics)` by APPENDING one line (the testable core of
+/// [`record_loudness_v2`]). This runs on the audio pump thread via the analysis-done
+/// callback, so it must be O(1): the previous upsert re-read and rewrote the whole file
+/// per track (O(n), O(n^2) across a library loudness sweep). An append grows the log by one
+/// line; [`load_loudness_v2_from`] dedups by key keeping the last, so a re-analysis still
+/// reads as a single, newest entry. Each analyzed key is written once in normal use (the
+/// backend caches it), so the log stays ~= the unique-track count. A corrupt pre-existing
+/// line is never touched (so it is preserved) and simply skipped on load.
 fn record_loudness_v2_to(
     path: &Path,
     audio_key: u64,
     loudness: &TrackLoudness,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // (optional key, raw line): an unrecognized existing line is kept verbatim (keyless) so
-    // the upsert rewrite never silently drops it.
-    let mut lines: Vec<(Option<u64>, String)> = Vec::new();
-    if let Ok(body) = std::fs::read_to_string(path) {
-        for line in body.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let key = parse_loudness_v2_line(line).map(|(k, _)| k);
-            lines.push((key, line.to_string()));
-        }
+    // The format joins lines with '\n' and leaves NO trailing newline, so separate the new
+    // line with a LEADING '\n' whenever the file is already non-empty. This is correct for a
+    // legacy file the old upsert left without a trailing newline, and keeps the first line
+    // flush to the start (no leading blank line). A cheap length stat, not a full read.
+    let non_empty = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if non_empty {
+        f.write_all(b"\n")?;
     }
-    let fresh = loudness_v2_line(audio_key, loudness);
-    let mut replaced = false;
-    for entry in &mut lines {
-        if entry.0 == Some(audio_key) {
-            entry.1 = fresh.clone();
-            replaced = true;
-        }
-    }
-    if !replaced {
-        lines.push((Some(audio_key), fresh));
-    }
-    let body = lines
-        .iter()
-        .map(|(_, l)| l.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    atomic_write(path, body)
+    f.write_all(loudness_v2_line(audio_key, loudness).as_bytes())?;
+    f.flush()
 }
 
 /// Migrate the legacy path-keyed `loudness_cache.txt` into the audio-key
@@ -2299,6 +2511,12 @@ mod tests {
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
             minimize_to_tray: true,
             tray_hint_seen: true,
+            history_enabled: true,
+            radio_autoplay: true,
+            history_share_with_servers: true,
+            history_retention: "1y".into(),
+            album_artists_only: true,
+            artist_credit_view: Some(ArtistCreditView::Performers),
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
@@ -2329,6 +2547,17 @@ mod tests {
             back.minimize_to_tray && back.tray_hint_seen,
             "tray prefs round-trip"
         );
+        assert!(
+            back.history_enabled && back.history_share_with_servers,
+            "history prefs round-trip"
+        );
+        assert_eq!(back.history_retention, "1y");
+        assert!(back.radio_autoplay, "radio-autoplay round-trips");
+        assert_eq!(
+            back.artist_credit_view,
+            Some(ArtistCreditView::Performers),
+            "artist-credit view round-trips"
+        );
     }
 
     #[test]
@@ -2350,6 +2579,31 @@ mod tests {
     }
 
     #[test]
+    fn artist_credit_view_round_trips_and_defaults_to_performers() {
+        let _g = use_test_config_dir();
+        // Default: Performers (the long-standing "every performing credit" behaviour).
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::Performers);
+        save_artist_credit_view(ArtistCreditView::Main);
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::Main);
+        save_artist_credit_view(ArtistCreditView::AllCredits);
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::AllCredits);
+    }
+
+    #[test]
+    fn a_pre_enum_config_migrates_album_artists_only_to_a_view() {
+        // A config written before the enum (only the old bool) maps on load:
+        // album_artists_only = true -> Main, false -> Performers.
+        let _g = use_test_config_dir();
+        let cfg = Config {
+            album_artists_only: true,
+            artist_credit_view: None,
+            ..Default::default()
+        };
+        save(&cfg);
+        assert_eq!(load_artist_credit_view(), ArtistCreditView::Main);
+    }
+
+    #[test]
     fn minimize_to_tray_round_trips_and_defaults_to_off() {
         let _g = use_test_config_dir();
         assert!(!load_minimize_to_tray(), "off by default"); // opt-in
@@ -2365,6 +2619,30 @@ mod tests {
         assert!(!load_tray_hint_seen(), "unseen by default");
         save_tray_hint_seen(true);
         assert!(load_tray_hint_seen());
+    }
+
+    #[test]
+    fn history_prefs_round_trip_and_default_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_history_enabled());
+        assert!(!load_history_share_servers());
+        assert_eq!(load_history_retention(), "off");
+        save_history_enabled(true);
+        save_history_share_servers(true);
+        save_history_retention("1y");
+        assert!(load_history_enabled());
+        assert!(load_history_share_servers());
+        assert_eq!(load_history_retention(), "1y");
+    }
+
+    #[test]
+    fn radio_autoplay_defaults_off_and_round_trips() {
+        let _g = use_test_config_dir();
+        assert!(!load_radio_autoplay(), "radio autoplay is off by default");
+        save_radio_autoplay(true);
+        assert!(load_radio_autoplay(), "the saved value loads back");
+        save_radio_autoplay(false);
+        assert!(!load_radio_autoplay());
     }
 
     #[test]
@@ -3021,6 +3299,16 @@ mod tests {
     }
 
     #[test]
+    fn output_follow_default_round_trips_and_defaults_to_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_output_follow_default(), "off by default");
+        save_output_follow_default(true);
+        assert!(load_output_follow_default(), "follow=on reloads as on");
+        save_output_follow_default(false);
+        assert!(!load_output_follow_default(), "follow=off reloads as off");
+    }
+
+    #[test]
     fn save_then_load_replaygain_roundtrips() {
         let dir = std::env::temp_dir().join(format!("soul_rune_rg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3278,8 +3566,8 @@ mod tests {
 
     #[test]
     fn record_loudness_v2_preserves_an_unparseable_existing_line() {
-        // An upsert rewrites the whole file; a corrupt existing line must be kept verbatim,
-        // not silently dropped.
+        // An append never touches the existing lines, so a corrupt one is kept verbatim (and
+        // simply skipped on load), not silently dropped.
         let dir =
             std::env::temp_dir().join(format!("soul_rune_loud_v2keep_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3332,6 +3620,52 @@ mod tests {
             )],
             "only the well-formed line loads; malformed lines are skipped"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_loudness_v2_appends_and_load_keeps_the_newest() {
+        // The write is an append (O(1) on the audio thread), NOT a whole-file rewrite: a
+        // re-record of the same key adds a second line, and the load dedups to the newest.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        let key = 0xABCDu64;
+
+        record_loudness_v2_to(&v2, key, &tl(-9.0)).unwrap();
+        record_loudness_v2_to(&v2, key, &tl(-4.0)).unwrap(); // re-record: a second line
+        let body = std::fs::read_to_string(&v2).unwrap();
+        assert_eq!(
+            body.lines().filter(|l| !l.is_empty()).count(),
+            2,
+            "the second record APPENDS rather than rewriting: {body:?}"
+        );
+        let loaded = load_loudness_v2_from(&v2);
+        assert_eq!(loaded.len(), 1, "load dedups the appended key");
+        assert_eq!(loaded[0].1, tl(-4.0), "the newest (last) record wins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_loudness_v2_separates_from_a_legacy_line_with_no_trailing_newline() {
+        // The old upsert left the file with NO trailing newline; an append must not glue the
+        // new line onto that last one.
+        let dir = std::env::temp_dir().join(format!("soul_rune_loud_v2leg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v2 = dir.join("loudness.v2.tsv");
+        std::fs::write(&v2, "0000000000000005\t-5\t1\t-1\t2\t3").unwrap(); // no trailing '\n'
+
+        record_loudness_v2_to(&v2, 0xC3, &tl(-2.0)).unwrap();
+        let mut loaded = load_loudness_v2_from(&v2);
+        loaded.sort_by_key(|(k, _)| *k);
+        assert_eq!(
+            loaded.len(),
+            2,
+            "both the legacy line and the appended one parse (not merged into one)"
+        );
+        assert_eq!(loaded[1], (0xC3, tl(-2.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3506,7 +3840,7 @@ mod tests {
 
     #[test]
     fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
-        assert_eq!(SCAN_CACHE_VERSION, 6, "core v9 metadata version");
+        assert_eq!(SCAN_CACHE_VERSION, 10, "core scan-cache metadata version");
         let cfg = TmpDir::new();
         std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
         std::fs::write(

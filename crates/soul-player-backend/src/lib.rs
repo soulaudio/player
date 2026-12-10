@@ -50,8 +50,8 @@ pub use album::{
 };
 pub use art::{Cover, cover_bytes};
 pub use driver::{
-    OutputConfig, RgInfo, ServicePlayer, VolumeState, apply_command, project_queue,
-    project_signal_path, project_tick,
+    OutputConfig, RgInfo, ServicePlayer, VolumeState, apply_command, apply_default_change,
+    project_queue, project_signal_path, project_tick,
 };
 pub use fingerprint::{Fingerprint, fingerprint_file, fingerprint_pcm};
 pub use identify::{AcousticId, IdentifyCache};
@@ -75,6 +75,7 @@ pub use soul_audio_import::{
 };
 pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{
-    AlbumUidRef, Command, Event, LoudnessAnalysisMode, PlayState, QueueState, RepeatMode,
-    ReplayGainMode, SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackView,
+    AlbumUidRef, ArtistCredit, Command, Event, LoudnessAnalysisMode, PlayState, QueueState,
+    RepeatMode, ReplayGainMode, SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness,
+    TrackSegment, TrackView,
 };

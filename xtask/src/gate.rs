@@ -111,7 +111,7 @@ pub fn affected(files: &[String]) -> Affected {
     Affected::Some(set)
 }
 
-fn repo_root() -> PathBuf {
+pub(crate) fn repo_root() -> PathBuf {
     // xtask is a root-workspace member; CARGO_MANIFEST_DIR is <root>/xtask.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -124,7 +124,7 @@ fn repo_root() -> PathBuf {
 /// toolchain's bin to PATH and exports CARGO/RUSTC/RUSTUP_TOOLCHAIN, so a bare
 /// `cargo` would be the concrete root toolchain (1.93.1) and ignore `app/`'s
 /// nightly pin. We invoke the shim with those vars cleared instead.
-fn cargo_shim() -> PathBuf {
+pub(crate) fn cargo_shim() -> PathBuf {
     let base = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))
@@ -459,7 +459,7 @@ mod tests {
             "Cargo.lock",
             "rust-toolchain.toml",
             "lefthook.yml",
-            ".github/workflows/ci.yml",
+            ".github/workflows/ci-main.yml",
             "xtask/src/gate.rs",
             ".cargo/config.toml",
             "deny.toml",

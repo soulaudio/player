@@ -646,6 +646,11 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // delta, see `AppSpec::poll`. Recover the real time this frame covered for the
     // manual, time-based animations (clamped so an idle gap can't teleport them).
     let frame_dt = views::reveal::frame_delta(now, &mut s.reveal_clock);
+    // Advance the interpolated playhead while playing so the lyrics highlight + scroll
+    // track smoothly between the 8 Hz ticks (each `Tick` snaps it back to the truth).
+    if s.playing {
+        s.playhead_interp += f64::from(frame_dt);
+    }
     // Keep the title bar's maximize/restore glyph honest. Piggybacks on frames
     // that were going to happen anyway and never ASKS for one: maximizing,
     // restoring or going full screen always resizes the window, which draws a
@@ -695,7 +700,195 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if chips_animating {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
-    spectrum_poll_inner(s, now, tx) || scanning || nav_animating || chips_animating
+    // Now Playing cover/backdrop crossfade: start a fade when the track changes, then step it to
+    // completion. Driven here (not by a rune `.transition`/spring) because every backend event
+    // commits with `tx.instant()`, which snaps spring-based animations; a progress we step ourselves
+    // every frame always glides. See the `reveal` module for the same rationale.
+    let np_animating = tick_np_crossfade(s, frame_dt);
+    if np_animating {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    // Auto-scroll the lyrics to keep the active line centred while a lyrics surface is open.
+    let lyrics_scrolling = lyrics_scroll_poll(s, tx, frame_dt);
+    spectrum_poll_inner(s, now, tx)
+        || scanning
+        || nav_animating
+        || chips_animating
+        || np_animating
+        || lyrics_scrolling
+}
+
+/// Per-frame fraction the lyrics scroll closes toward its target (an exponential
+/// approach, no overshoot): the rate in the `1 - e^(-rate*dt)` step. ~9 settles the
+/// glide in roughly a third of a second.
+const LYRIC_SCROLL_RATE: f32 = 9.0;
+
+/// Auto-scroll the lyrics to keep the active line centred (Spotify-style), stepped by
+/// hand so it GLIDES smoothly. Backend ticks commit with `tx.instant()`, which snaps
+/// rune's own scroll glide, so (like the Now Playing crossfade above) we spring the
+/// offset ourselves: the pure view stashes the offset that centres the active line in
+/// `lyrics_target_y`, and this eases `lyrics_scroll_y` toward it and applies it with an
+/// INSTANT `scroll_to_y` each frame. Acts only on a lyrics surface with SYNCED lyrics;
+/// the first frame after a track change / entry snaps (primed), later frames glide.
+/// Returns whether it asked for a redraw.
+pub(crate) fn lyrics_scroll_poll(s: &mut State, tx: &mut Tx, frame_dt: f32) -> bool {
+    let scope = match s.route {
+        Route::Lyrics => Some(crate::views::lyrics::PAGE_SCROLL_KEY),
+        // The Now Playing embed puts the lyrics in the page's OWN free scroll (no
+        // auto-follow surface to drive); fall through to the highlight-only path below.
+        Route::NowPlaying => None,
+        _ => {
+            s.lyrics_scroll_primed = false;
+            return false;
+        }
+    };
+    // The active line, computed here too so a CHANGE forces a view rebuild (for the new
+    // highlight + a fresh centre target). Between changes the lyric list is NOT rebuilt,
+    // only the scroll offset repaints, which is what keeps the glide cheap.
+    let active = match s.lyrics.current() {
+        Some(l) if l.is_synced() => crate::views::lyrics::active_line(s, l),
+        _ => {
+            s.lyrics_scroll_primed = false;
+            return false;
+        }
+    };
+    let active_changed = active != s.lyrics_active;
+    s.lyrics_active = active;
+    let Some(scope) = scope else {
+        // Now Playing: the lyrics live in the page's free scroll, so just keep the
+        // active-line highlight live (redraw on a line change) and leave scrolling to the
+        // user.
+        if s.playing {
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+        return active_changed;
+    };
+    // Paused by a manual scroll: keep the highlight current (re-render on a line change)
+    // but DO NOT follow -- leave the viewport where the user put it until they click a
+    // line to resume (a track change also resumes, reset in the Tick handler).
+    if !s.lyrics_autoscroll {
+        if s.playing {
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+        return active_changed;
+    }
+    let target = s.lyrics_target_y.get();
+    let was_primed = s.lyrics_scroll_primed;
+    if was_primed {
+        let a = 1.0 - (-LYRIC_SCROLL_RATE * frame_dt).exp();
+        s.lyrics_scroll_y += (target - s.lyrics_scroll_y) * a;
+    } else {
+        s.lyrics_scroll_y = target;
+        s.lyrics_scroll_primed = true;
+    }
+    let moving = (target - s.lyrics_scroll_y).abs() > 0.5;
+    // Repaint the viewport only while the scroll is actually moving (or the first snap);
+    // a settled scroll needs no per-frame `scroll_to_y`, so idle playback does not churn.
+    if moving || !was_primed {
+        tx.scroll_to_y(scope, s.lyrics_scroll_y);
+    }
+    if s.playing || moving {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    // Re-render the lyric list ONLY on an active-line change (or the first frame); the
+    // scroll glide between changes just repaints the moved viewport, no rebuild.
+    active_changed || !was_primed
+}
+
+/// Seconds for the Now Playing cover/backdrop crossfade (fade phase).
+const NP_FADE_SECS: f32 = 0.34;
+/// Longest the crossfade holds for the incoming cover to decode before it fades anyway, so a cover
+/// whose art never lands can't pin the old one (or keep waking) forever.
+const NP_COVER_WAIT_CAP: f32 = 3.0;
+/// Seconds for the hero blur-up sharpen (the high-res tier fading in over the low-res one).
+const NP_SHARP_SECS: f32 = 0.3;
+
+/// Advance the Now Playing crossfade. When `now_playing_id` changes: if the new track shares the
+/// SAME cover source (e.g. skipping within an album) just swap it with NO fade; otherwise move the
+/// old cover to `prev` and restart the fade. Then step `np_cover_fade` 0->1 by one frame of `dt`.
+/// Returns true while still fading, so the caller's poll keeps requesting frames.
+pub(crate) fn tick_np_crossfade(s: &mut State, dt: f32) -> bool {
+    if s.now_playing_id != s.np_cover_shown {
+        if np_covers_match(s, s.np_cover_shown, s.now_playing_id) {
+            // Same cover source (e.g. another track on the same album): keep `np_cover_shown`
+            // where it is so the hero cover stays a decoded cache HIT and never blinks through a
+            // re-decode. Only the title/artist change, and those follow the live `now_playing_id`
+            // in `cover_hero`. End any in-progress fade so the current cover shows fully.
+            s.np_cover_prev = None;
+            s.np_cover_fade = 1.0;
+        } else {
+            // Different cover source: cross-dissolve the old cover out to reveal the new, and reset
+            // the blur-up so the new cover sharpens in from its low-res tier.
+            s.np_cover_prev = s.np_cover_shown;
+            s.np_cover_shown = s.now_playing_id;
+            s.np_cover_fade = 0.0;
+            s.np_cover_wait = 0.0;
+            s.np_sharp = 0.0;
+        }
+    }
+    let mut animating = false;
+    if s.np_cover_fade < 1.0 {
+        // Hold the crossfade (old cover stays fully opaque on top) until the INCOMING cover has a
+        // decoded tier to show, so the old never fades out into a not-yet-decoded, dark new one.
+        // The incoming cover is requested by the hero (and the queue) each frame, so it lands soon;
+        // keep ticking meanwhile. A fresh fade-in (no outgoing cover) never needs to hold, and the
+        // hold is bounded so a cover whose art never decodes still releases.
+        if s.np_cover_prev.is_some()
+            && !s.np_cover_ready.get()
+            && s.np_cover_wait < NP_COVER_WAIT_CAP
+        {
+            s.np_cover_wait += dt;
+            animating = true;
+        } else {
+            s.np_cover_fade = (s.np_cover_fade + dt / NP_FADE_SECS).min(1.0);
+            animating |= s.np_cover_fade < 1.0;
+        }
+    }
+    // Blur-up sharpen: fade the sharp (high-res) tier in over the soft (low-res) one, but only once
+    // the sharp tier is actually present (else wait for its off-thread decode to land, which wakes
+    // us), so the cover visibly resolves from low to high resolution instead of popping.
+    if s.np_sharp < 1.0 && s.np_sharp_ready.get() {
+        s.np_sharp = (s.np_sharp + dt / NP_SHARP_SECS).min(1.0);
+        animating |= s.np_sharp < 1.0;
+    }
+    animating
+}
+
+/// Whether tracks `a` and `b` show the SAME cover (so a change between them needs no crossfade and
+/// the hero just holds its decoded cache hit). Holds when they resolve to the same [`cover_request`]
+/// (same-album arted tracks share one `AlbumCover` key, art-less same-album tracks share one
+/// `Generated` seed), AND as a fallback when both are in the same album with a real cover even
+/// though they route to distinct per-track `TrackCover`s: that happens on an EPHEMERAL source (no
+/// durable `album_ref`), where every track of one album still shows that album's shared cover, so
+/// skipping between them must not re-fade. Different albums differ on both tests and cross-dissolve.
+/// Robust for remote too (a remote album's tracks share its `AlbumCover`). `None`/`None` matches.
+fn np_covers_match(s: &State, a: Option<u32>, b: Option<u32>) -> bool {
+    use crate::media::MediaRequest;
+    use crate::views::player::cover_request;
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            if a == b {
+                return true;
+            }
+            let (ra, rb) = (cover_request(s, a), cover_request(s, b));
+            if ra == rb {
+                return true;
+            }
+            // Same album, both real art, but per-track requests (ephemeral source): one shared album
+            // cover, so hold. A `Generated` request means genuinely art-less, which the seed compare
+            // above already settled, so exclude it here.
+            match (s.track(a), s.track(b)) {
+                (Some(ta), Some(tb)) => {
+                    ta.album_key == tb.album_key
+                        && !matches!(ra, MediaRequest::Generated(_))
+                        && !matches!(rb, MediaRequest::Generated(_))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The EQ spectrum half of [`spectrum_poll`] (kept separate so the scan-activity
@@ -732,6 +925,16 @@ pub(crate) fn spectrum_poll_inner(s: &mut State, _now: f64, tx: &mut Tx) -> bool
             tx.wake_after(std::time::Duration::from_millis(50));
         } else {
             commit_profile_rename(s);
+            return true;
+        }
+    }
+    // Same blur-commit for the sync popover's typed offset: once its field loses focus
+    // (click away, close the popover, Escape) commit the parsed seconds and close it.
+    if s.lyrics_sync_editing {
+        if s.lyrics_sync_buf.focused {
+            tx.wake_after(std::time::Duration::from_millis(50));
+        } else {
+            crate::commit_lyrics_sync(s);
             return true;
         }
     }
@@ -1210,7 +1413,10 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
     let albums = s.grouped_albums();
     albums
         .iter()
-        .filter(|a| s.covers.album_cover_path(&a.identity).is_some())
+        .filter(|a| {
+            s.media
+                .has_custom(&views::detail_page::entity_of_album(&a.identity))
+        })
         .filter_map(|a| {
             let rep = identity_rep(a);
             let entry = by_id.get(&rep)?;
@@ -1226,7 +1432,7 @@ pub(crate) fn organize_cover_carry(s: &State, plan: &organize::OrganizePlan) -> 
 /// Carry each snapshotted custom album cover to the album's identity AFTER the
 /// rescan: resolve where its representative track landed to the album's new
 /// identity in the live library, then a Move re-keys the cover
-/// ([`CoverStore::rekey_album_cover`], a no-op when an in-root move kept the same
+/// (`MediaCache::rekey_custom`, a no-op when an in-root move kept the same
 /// uid), a Copy copies it, and neither ever overwrites a cover the new identity
 /// already has. A move that did not land (failed/partial) resolves to nothing and
 /// is skipped.
@@ -1265,10 +1471,12 @@ pub(crate) fn carry_album_covers(
             .collect()
     };
     for (old, new, moved) in resolved {
+        let old_entity = views::detail_page::entity_of_album(&old);
+        let new_entity = views::detail_page::entity_of_album(&new);
         let carried = if moved {
-            s.covers.rekey_album_cover(&old, &new)
+            s.media.rekey_custom(old_entity, new_entity)
         } else {
-            s.covers.copy_album_cover(&old, &new)
+            s.media.copy_custom(old_entity, new_entity)
         };
         tracing::debug!(
             carried,
@@ -1345,12 +1553,58 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 /// no-op (no host round-trip) in the default-axis, no-loudness-sort case, the common
 /// one, so an ordinary rescan stays cheap. Precondition: `s.library` is in default
 /// order on entry (as every one of those refreshes leaves it).
-pub(crate) fn reapply_sort(s: &mut State) {
+///
+/// Also the ONE place `media.rebind_library` is called (Task 8): every path that
+/// swaps `host`'s underlying `Arc<Library>` lands here EXACTLY once before returning to
+/// the view (`apply_watch`'s callers above; the 8 remote connect/disconnect/toggle/
+/// reconnect paths in `main.rs`, none of which broadcast a `WatchUpdate`; a ghost relink
+/// (`relink_ghost`) DOES broadcast one, so it also funnels through `apply_watch` here).
+/// `PlayerHandle::open_folder` is the one swap site this does NOT cover, it is
+/// unreachable from the running app (test-only; production always goes through
+/// `set_sources`/`rescan_sources`/the remote ops). Rebinding here, unconditionally
+/// (not inside either `if`), re-fetches `host.core_library()`'s fresh `Arc` and clears
+/// the wrapper's own id-keyed caches, so a cover never resolves against a stale bake
+/// after a rescan renumbered ids. Order matters: `s.library`/`s.sources` are already
+/// refreshed by every caller before this runs, so `host.core_library()` always reflects
+/// the swap that just happened.
+///
+/// `streaming` marks a streaming-scan partial (append-only): it keeps the durable
+/// cover textures rather than clearing them all, so on-screen covers don't flicker on
+/// every partial (soul-player-ng#534); the terminal `apply_watch` at scan end passes
+/// `streaming = false` for the authoritative clear.
+///
+/// `settled` marks whether this call is the library's final, settled state for this
+/// change, as opposed to a streaming scan partial that will be followed by more
+/// partials and then a terminal update. Only a settled call re-rolls the Home page's
+/// picks (see below); `apply_partial` is the one caller that passes `settled = false`
+/// (and `streaming = true`), every other caller (the terminal `apply_watch`, and the
+/// remote connect/disconnect/toggle/reconnect paths) passes `settled = true` (and
+/// `streaming = false`). Without this, a streaming rescan would reshuffle Home's picks
+/// on every partial instead of once when the scan finishes.
+pub(crate) fn reapply_sort(s: &mut State, streaming: bool, settled: bool) {
     if s.sort_axis != BrowseAxis::ArtistAlbumTrack {
         s.library = s.host.views_by(s.sort_axis);
     }
     if let Some(key) = s.loudness_sort {
         sort_by_loudness(&mut s.library, key);
+    }
+    // A streaming-scan partial (append-only) keeps the durable cover textures rather than
+    // clearing them all, so on-screen covers don't flicker on every partial (soul-player-ng#534);
+    // the final `apply_watch` at scan end passes `streaming = false` for the authoritative clear.
+    if streaming {
+        s.media.rebind_library_streaming(&s.host);
+    } else {
+        s.media.rebind_library(&s.host);
+    }
+    if settled {
+        // Every settled caller has just refreshed `s.library` from the host (this is
+        // the one place that happens), so this is also the single choke point for a
+        // SETTLED library change: re-roll the Home page's picks once per change, so a
+        // finished rescan (or a Sources edit / remote connect-disconnect-reconnect)
+        // shows a fresh selection instead of the same one forever. A streaming
+        // partial (`settled: false`) skips this, so Home's picks don't reshuffle on
+        // every partial while a scan is still in progress.
+        s.home_seed = s.home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP);
     }
 }
 

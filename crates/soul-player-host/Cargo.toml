@@ -118,7 +118,7 @@ keyring = { version = "3", features = [
 # token opaquely as a `Bearer` header, so it needs zero JWT-validation
 # machinery (and the transitive `rsa` crate, RUSTSEC-2023-0071, that pulls
 # in), just the PKCE verifier/challenge hash and four plain HTTP calls.
-sha2 = "0.10"
+sha2 = "0.11"
 base64 = "0.22"
 # CSPRNG for the PKCE code verifier and the `/authorize` CSRF `state`.
 getrandom = "0.2"

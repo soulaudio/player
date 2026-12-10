@@ -41,6 +41,7 @@ fn command_starts_playback(cmd: &Command) -> bool {
         Command::Play
             | Command::TogglePlay
             | Command::PlayContext { .. }
+            | Command::PlayShuffled { .. }
             | Command::Next
             | Command::Prev
             | Command::PlayNext(_)

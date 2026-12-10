@@ -85,6 +85,13 @@ pub enum Command {
         /// Starting index into `ids`; u32 since track counts fit comfortably.
         start: u32,
     },
+    /// Play `ids` SHUFFLED: install them as the context from the TOP and turn shuffle on, so the
+    /// current track is the first id and every other track is shuffled into the upcoming, with
+    /// nothing dropped into history. The "Shuffle" action on an album / artist / playlist menu.
+    PlayShuffled {
+        /// The track ids forming the context, played in shuffled order.
+        ids: Vec<u32>,
+    },
     /// Toggle between play and pause.
     TogglePlay,
     /// Begin or resume playback.

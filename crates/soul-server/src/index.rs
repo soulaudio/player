@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Context;
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use soul_player_backend::{
     AlbumEntry, CoverChoice, Identity, IncrementalBuild, IndexBlob, Library, Metadata,
     SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, SideFileLocation, SideImage, SideLookup,
-    journal, load_covers,
+    TrackView, journal, load_covers,
 };
 
 use crate::domain::IndexVersion;
@@ -50,6 +51,16 @@ pub struct CoreIndex {
     /// legacy [`scan`](Self::scan), kept for tests).
     state_dir: Option<PathBuf>,
     version: AtomicU64,
+    /// Memoized materialized [`TrackView`]s. This index is immutable once
+    /// assembled (a rescan builds a brand-new `CoreIndex` and swaps it in), so
+    /// the full track list is built at most once and every query endpoint then
+    /// borrows it instead of rebuilding (and re-interning) the whole catalog
+    /// per request. Runtime-only; not part of the serialized index.
+    views_cache: OnceLock<Vec<TrackView>>,
+    /// Memoized reverse map (indexed track path -> id) for the folder browser's
+    /// file cross-link. Same immutability argument as `views_cache`: built once
+    /// (one `locate` per track) instead of per folder listing.
+    path_ids_cache: OnceLock<HashMap<PathBuf, u32>>,
 }
 
 impl CoreIndex {
@@ -134,6 +145,8 @@ impl CoreIndex {
             albums,
             state_dir,
             version: AtomicU64::new(1),
+            views_cache: OnceLock::new(),
+            path_ids_cache: OnceLock::new(),
         }
     }
 
@@ -154,6 +167,31 @@ impl CoreIndex {
     #[must_use]
     pub fn album_refs(&self) -> Vec<(u64, u32)> {
         self.albums.keys().copied().collect()
+    }
+
+    /// Every track in the current catalog as a [`TrackView`], for the admin
+    /// library browser's search/inspect/browse endpoints. Memoized: the full
+    /// list is materialized once (one allocation per distinct interned string,
+    /// not one per track) and every later call borrows the cached slice, since
+    /// this index never changes after assembly. Read-only; no filesystem access.
+    #[must_use]
+    pub fn track_views(&self) -> &[TrackView] {
+        self.views_cache.get_or_init(|| self.library.views())
+    }
+
+    /// Reverse map from each indexed track's on-disk path to its id, for the
+    /// folder browser's file cross-link. Memoized (one `locate` per track, built
+    /// once) rather than rebuilt on every folder listing; the map is keyed by the
+    /// scanner's stored path so a root-derived listing path lines up without a
+    /// per-file canonicalize. Read-only.
+    #[must_use]
+    pub fn path_ids(&self) -> &HashMap<PathBuf, u32> {
+        self.path_ids_cache.get_or_init(|| {
+            self.track_views()
+                .iter()
+                .filter_map(|t| self.locate(t.id).map(|p| (p, t.id)))
+                .collect()
+        })
     }
 
     /// Resolve side file `n` of album `(source_uid, album_uid)` for serving.
@@ -219,6 +257,13 @@ impl CoreIndex {
     #[must_use]
     pub fn thumb_cache_dir(&self) -> Option<PathBuf> {
         self.state_dir.as_ref().map(|d| d.join("thumbs"))
+    }
+
+    /// Stamp this index's internal version (used in the cover-thumbnail ETag)
+    /// so a rescanned snapshot's cached thumbnails invalidate. Called by
+    /// `SwappableIndex` when it swaps a fresh scan in.
+    pub fn stamp_version(&self, version: u64) {
+        self.version.store(version, Ordering::SeqCst);
     }
 }
 
@@ -342,9 +387,15 @@ fn side_etag(loc: &SideFileLocation) -> String {
 /// root, an empty [`ScanCache`] for a cold root). The server has no playback
 /// actor, so it bakes without loudness.
 fn run_scan(roots: &[PathBuf], priors: &[ScanCache]) -> anyhow::Result<IncrementalBuild> {
-    let threads = std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4);
+    // Scan with at most three quarters of the cores (and always leave at least
+    // one free) so the HTTP runtime stays responsive while a scan runs: the
+    // initial scan is in the background and an admin rescan runs on a live server,
+    // and a scan that pins every core starves request serving (health, ping,
+    // streaming) until it finishes, which defeats binding before the scan.
+    let threads = (cores * 3 / 4).max(1);
     let target = AtomicUsize::new(threads);
     let no_loudness = HashMap::new();
     Library::scan_many_incremental(roots, priors, threads, &target, &mut |_| {}, &no_loudness)
@@ -361,8 +412,10 @@ fn run_scan(roots: &[PathBuf], priors: &[ScanCache]) -> anyhow::Result<Increment
 //
 // This mirrors the desktop app's `config::FileScanState` (the two halves are
 // versioned and persisted separately; identity durably and before the bake is
-// kept, metadata best-effort), minus retirement: a server's roots come from its
-// config and never churn mid-process.
+// kept, metadata best-effort), minus retirement: a rescan re-scans whatever
+// root set is current in the managed roots store at the time, which can have
+// changed (via roots-add/roots-remove) since the server started or since the
+// prior rescan, not a fixed set frozen at boot.
 // ---------------------------------------------------------------------------
 
 /// The server's filesystem-backed [`ScanStatePersister`]: persists each library
@@ -480,7 +533,10 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// A root's canonical string form for hashing/matching: components joined with
 /// `/`, ASCII case-folded on Windows (whose filesystem is case-insensitive), so
 /// `E:/Lib` and `e:/lib` resolve to the same `key` and the same `source_uid`.
-fn normalized_root(root: &Path) -> String {
+/// Also the scanner's notion of "same root" in general (component-wise, not a
+/// raw string compare), reused by [`crate::roots`] so its store dedupe/remove
+/// agrees with this index.
+pub(crate) fn normalized_root(root: &Path) -> String {
     let mut s = String::new();
     for (i, c) in root.components().enumerate() {
         if i > 0 {

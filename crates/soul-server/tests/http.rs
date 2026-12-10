@@ -1,6 +1,6 @@
 //! HTTP-level tests for the native `/v0` protocol, exercised through
 //! [`tower::ServiceExt::oneshot`] over a real `Services` (no socket bound):
-//! a `CoreIndex` scanning the repo's `testdata/` fixtures, the real
+//! a `SwappableIndex` scanning the repo's `testdata/` fixtures, the real
 //! `FsMedia`, and a temp-file `FileUsers` with one seeded user.
 
 use std::net::SocketAddr;
@@ -22,10 +22,11 @@ use tower::ServiceExt;
 use soul_server::auth::signer::Signer;
 use soul_server::domain::ports::{IndexPort, UserStore};
 use soul_server::domain::service::Services;
-use soul_server::index::CoreIndex;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppServices, AppState};
+use soul_server::roots::RootsStore;
 use soul_server::store::FileUsers;
+use soul_server::swappable::SwappableIndex;
 
 /// Path to the committed `testdata/` fixtures, two levels up from this
 /// crate's manifest dir to the repo root (same convention `index.rs`'s own
@@ -34,17 +35,24 @@ fn testdata_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
 }
 
-/// Build a router over a real `Services`: `CoreIndex` scanning `testdata/`,
-/// `FsMedia`, and a fresh temp-file `FileUsers` with one seeded user
-/// (`"u"` / `"p"`). Returns the router plus the `TempDir` guard (keep it
+/// Build a [`RootsStore`] backed by a fresh `roots.json` under `dir`, seeded
+/// with `roots`. Tests construct one per `AppState` rather than sharing a
+/// store, mirroring how each test's `SwappableIndex` is also independent.
+fn test_roots_store(dir: &std::path::Path, roots: Vec<PathBuf>) -> Arc<RootsStore> {
+    Arc::new(RootsStore::open(&dir.join("roots.json"), &roots).expect("open test roots store"))
+}
+
+/// Build a router over a real `Services`: `SwappableIndex` scanning
+/// `testdata/`, `FsMedia`, and a fresh temp-file `FileUsers` with one seeded
+/// user (`"u"` / `"p"`). Returns the router plus the `TempDir` guard (keep it
 /// alive for the test's duration) and the `Services` handle for assertions
 /// that need to look something up directly (e.g. `locate`).
 fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
     let dir = tempfile::tempdir().unwrap();
-    let index = CoreIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
     let media = FsMedia;
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-    users.add_user("u", "p").expect("seed test user");
+    users.add_user("u", "p", &[]).expect("seed test user");
 
     let services = Arc::new(Services {
         index,
@@ -56,14 +64,76 @@ fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
         Signer::load_or_create(&signer_dir, "http://test.invalid".to_string())
             .expect("load_or_create signer"),
     );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
     let state = AppState::new(
         services.clone(),
         signer.clone(),
         "http://test.invalid".to_string(),
         3600,
+        roots,
     );
     let router = native::router(state);
     (router, dir, services, signer)
+}
+
+/// Like [`test_router`] but with the Prometheus `/metrics` endpoint enabled,
+/// guarded by `token`.
+fn test_router_with_metrics(token: &str) -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &dir.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
+    let mut state = AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    state.metrics_token = Some(std::sync::Arc::from(token));
+    (native::router(state), dir)
+}
+
+/// Like [`test_router`] but with the initial scan marked NOT yet complete, so
+/// `/readyz` reports `503`.
+fn test_router_scan_pending() -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &dir.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
+    let mut state = AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    state.scan_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (native::router(state), dir)
 }
 
 /// `base64url_no_pad(sha256(verifier))`: the PKCE `S256` code-challenge
@@ -142,11 +212,17 @@ async fn ping_reports_version_and_index_version() {
 /// a JWT access token. This replaces the old `/v0/auth` opaque-token helper,
 /// `/v0` now only accepts a JWT minted by this server's own `Signer`.
 async fn login(router: &Router) -> String {
+    login_as(router, "u", "p").await
+}
+
+/// Same OAuth2/PKCE login flow as [`login`], parametrized on the username and
+/// password so a test can sign in as a seeded user other than the default `u`.
+async fn login_as(router: &Router, username: &str, password: &str) -> String {
     let verifier = "fixed-test-code-verifier-0123456789abcdefghijk";
     let challenge = pkce_challenge(verifier);
     let redirect_uri = "http://127.0.0.1:12345/callback";
     let login_form = format!(
-        "username=u&password=p&response_type=code&client_id=soul-player\
+        "username={username}&password={password}&response_type=code&client_id=soul-player\
          &redirect_uri={redirect_uri}&code_challenge={challenge}\
          &code_challenge_method=S256&state=xyz"
     );
@@ -262,7 +338,7 @@ async fn index_rejects_a_jwt_signed_by_the_wrong_key() {
     let other_signer = Signer::load_or_create(other_dir.path(), "http://test.invalid".to_string())
         .expect("load_or_create a second, throwaway signer");
     let forged = other_signer
-        .mint(1, 3600, now_unix())
+        .mint(1, "stream", 3600, now_unix())
         .expect("mint with the wrong key");
 
     let response = router
@@ -276,6 +352,53 @@ async fn index_rejects_a_jwt_signed_by_the_wrong_key() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn v0_index_rejects_a_token_without_the_stream_capability() {
+    let (router, _dir, services, _signer) = test_router();
+    // Seed a user who can manage users but cannot stream.
+    services
+        .users
+        .add_user(
+            "nostream",
+            "pw",
+            &[soul_server::capability::Capability::UsersManage],
+        )
+        .unwrap();
+    let token = login_as(&router, "nostream", "pw").await;
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn v0_index_allows_a_token_with_stream() {
+    let (router, _dir, _services, _signer) = test_router();
+    // The seeded first user `u` holds `All`, which grants `stream`.
+    let token = login(&router).await;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -378,7 +501,10 @@ async fn openid_configuration_is_unauthenticated_and_well_formed() {
         body["token_endpoint_auth_methods_supported"],
         serde_json::json!(["none"])
     );
-    assert_eq!(body["scopes_supported"], serde_json::json!(["library"]));
+    assert_eq!(
+        body["scopes_supported"],
+        serde_json::json!(["stream", "library:upload", "library:manage", "users:manage"])
+    );
     assert_eq!(
         body["subject_types_supported"],
         serde_json::json!(["public"])
@@ -443,6 +569,19 @@ async fn oauth_authorization_code_and_refresh_flow_end_to_end() {
         html.contains(r#"type="password""#),
         "expected a password field, got {html}"
     );
+    // The login page is themed with the Soul Audio brand palette, but the
+    // restyle must not disturb the OAuth form contract it renders.
+    assert!(
+        html.contains("#c07859"),
+        "expected the brand accent color, got {html}"
+    );
+    assert!(
+        html.contains("Soul Audio"),
+        "expected the brand mark, got {html}"
+    );
+    assert!(html.contains(r#"name="code_challenge""#));
+    assert!(html.contains(r#"name="state""#));
+    assert!(html.contains(r#"action="/authorize""#));
 
     // Step 2: POST /authorize with correct creds -> 302 to redirect_uri with
     // a code + the echoed state.
@@ -482,7 +621,9 @@ async fn oauth_authorization_code_and_refresh_flow_end_to_end() {
     let access_token = body["access_token"].as_str().unwrap().to_string();
     let refresh_token = body["refresh_token"].as_str().unwrap().to_string();
     assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["scope"], "library");
+    // The seeded test user is the first ever created, so the store forces it
+    // to `Capability::All` regardless of the `&[]` passed to `add_user`.
+    assert_eq!(body["scope"], "*");
     assert!(body["expires_in"].as_u64().unwrap() > 0);
     assert!(
         signer.verify(&access_token, now_unix()).is_some(),
@@ -814,7 +955,8 @@ struct AlbumFixture {
 
 /// Build an [`AlbumFixture`]. With `with_state`, the index persists its identity
 /// under `<aux>/state` (needed for the thumbnail disk cache), using
-/// [`CoreIndex::scan_with_state`]; otherwise the stateless [`CoreIndex::scan`].
+/// [`SwappableIndex::scan_with_state`]; otherwise the stateless
+/// [`SwappableIndex::scan`].
 fn album_fixture(with_state: bool) -> AlbumFixture {
     let root = tempfile::tempdir().unwrap();
     let aux = tempfile::tempdir().unwrap();
@@ -828,8 +970,8 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
     let roots = vec![root.path().to_path_buf()];
     let state_dir = with_state.then(|| aux.path().join("state"));
     let index = match &state_dir {
-        Some(dir) => CoreIndex::scan_with_state(roots, dir).expect("scan with state"),
-        None => CoreIndex::scan(roots).expect("scan"),
+        Some(dir) => SwappableIndex::scan_with_state(roots.clone(), dir).expect("scan with state"),
+        None => SwappableIndex::scan(roots.clone()).expect("scan"),
     };
     let source_uid = index
         .source_uid_of(root.path())
@@ -842,7 +984,7 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
         .1;
 
     let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
-    users.add_user("u", "p").expect("seed test user");
+    users.add_user("u", "p", &[]).expect("seed test user");
     let services = Arc::new(Services {
         index,
         media: FsMedia,
@@ -855,11 +997,13 @@ fn album_fixture(with_state: bool) -> AlbumFixture {
         )
         .expect("signer"),
     );
+    let roots_store = test_roots_store(aux.path(), roots);
     let state = AppState::new(
         services.clone(),
         signer,
         "http://test.invalid".to_string(),
         3600,
+        roots_store,
     );
     AlbumFixture {
         router: native::router(state),
@@ -1216,7 +1360,7 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
     big.set_len(THUMB_MAX_INPUT_BYTES + 1).unwrap();
     drop(big);
 
-    let index = CoreIndex::scan(vec![root.path().to_path_buf()]).expect("scan");
+    let index = SwappableIndex::scan(vec![root.path().to_path_buf()]).expect("scan");
     let source_uid = index.source_uid_of(root.path()).unwrap();
     let album_uid = index
         .album_refs()
@@ -1225,7 +1369,7 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
         .unwrap()
         .1;
     let users = FileUsers::open(&aux.path().join("users.json")).unwrap();
-    users.add_user("u", "p").unwrap();
+    users.add_user("u", "p", &[]).unwrap();
     let services = Arc::new(Services {
         index,
         media: FsMedia,
@@ -1238,11 +1382,13 @@ async fn thumb_rejects_an_oversize_side_image_without_reading_it() {
         )
         .unwrap(),
     );
+    let roots_store = test_roots_store(aux.path(), vec![root.path().to_path_buf()]);
     let router = native::router(AppState::new(
         services,
         signer,
         "http://test.invalid".to_string(),
         3600,
+        roots_store,
     ));
     let token = login(&router).await;
 
@@ -1387,5 +1533,1243 @@ async fn authorize_throttles_repeated_failed_logins_from_one_ip() {
         other.status(),
         StatusCode::OK,
         "a different IP is not affected by the first IP's throttle"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/login
+// ---------------------------------------------------------------------------
+
+/// Build a JSON POST request to `uri` with no auth header (this is how an
+/// unauthenticated client gets a token in the first place).
+fn post_json(uri: &str, body: &serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn login_with_valid_credentials_returns_a_token_pair() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "p" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let access_token = body["access_token"].as_str().unwrap().to_string();
+    assert!(!access_token.is_empty());
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(
+        body["refresh_token"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected a non-empty refresh_token, got {body}"
+    );
+    // The seeded test user is the first ever created, so it holds `*`.
+    assert_eq!(body["scope"], "*");
+
+    // The minted access token actually works against the admin API.
+    let status_resp = admin_command(
+        &router,
+        &access_token,
+        serde_json::json!({ "command": "status" }),
+    )
+    .await;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+}
+
+fn change_password_req(token: &str, old: &str, new: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/admin/api/change-password")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "old_password": old, "new_password": new }))
+                .unwrap(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn change_password_with_correct_old_succeeds_and_rotates() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` / `p`
+
+    // The new password must clear the length floor (the old one is whatever the
+    // store was seeded with and is only matched, not validated).
+    let resp = router
+        .clone()
+        .oneshot(change_password_req(&token, "p", "new-password"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The old password no longer logs in; the new one does.
+    let old = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "p" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+    let new = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "new-password" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(new.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn change_password_with_wrong_old_is_403() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await;
+    // A valid-length new password so the request reaches the old-password check
+    // (which is what fails here) rather than tripping the length floor first.
+    let resp = router
+        .oneshot(change_password_req(&token, "WRONG", "new-password"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "current password is incorrect" })
+    );
+}
+
+#[tokio::test]
+async fn change_password_without_a_token_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(post_json(
+            "/admin/api/change-password",
+            &serde_json::json!({ "old_password": "p", "new_password": "p2" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn login_with_bad_password_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    let resp = router
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u", "password": "WRONG" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body, serde_json::json!({ "error": "unauthorized" }));
+    assert!(
+        body.get("access_token").is_none() && body.get("refresh_token").is_none(),
+        "a failed login must carry no token fields, got {body}"
+    );
+}
+
+#[tokio::test]
+async fn login_with_unknown_user_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    let resp = router
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "ghost", "password": "whatever" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "unauthorized" }),
+        "an unknown user must be indistinguishable from a bad password"
+    );
+}
+
+/// Both of axum's built-in `Json` extractor rejections fire before the
+/// handler body ever runs: well-formed JSON missing a required field is a
+/// *data* error (`422 Unprocessable Entity`), while a body that is not JSON
+/// at all is a *syntax* error (`400 Bad Request`). Neither reaches `login`.
+#[tokio::test]
+async fn login_rejects_non_json_or_missing_fields() {
+    let (router, _dir, _services, _signer) = test_router();
+
+    // Missing `password`: well-formed JSON, but the target type won't
+    // deserialize -> axum's JsonDataError -> 422.
+    let resp = router
+        .clone()
+        .oneshot(post_json(
+            "/admin/api/login",
+            &serde_json::json!({ "username": "u" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Not JSON at all: axum's JsonSyntaxError -> 400.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("not json at all"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A `POST /admin/api/login` carrying a peer address, mirroring
+/// `post_authorize_from_ip`: `oneshot` has no real connection behind it, so a
+/// test that wants `ConnectInfo` populated (as the real server supplies via
+/// `into_make_service_with_connect_info`) must insert it directly.
+fn post_login_from_ip(body: &serde_json::Value, ip: &str) -> Request<Body> {
+    let mut req = post_json("/admin/api/login", body);
+    let addr: SocketAddr = format!("{ip}:54321").parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(addr));
+    req
+}
+
+/// Repeated failed logins from one IP are throttled (429) once past the cap,
+/// the exact same `state.throttle` gate `/authorize`'s POST handler uses,
+/// while a different IP is unaffected (no cross-IP lockout). Mirrors
+/// `authorize_throttles_repeated_failed_logins_from_one_ip`.
+#[tokio::test]
+async fn login_throttles_repeated_failed_attempts_from_one_ip() {
+    let (router, _dir, _services, _signer) = test_router();
+    let wrong = serde_json::json!({ "username": "u", "password": "WRONG" });
+
+    // The throttle cap is 10 failures per IP; the first 10 return a plain 401.
+    for i in 0..10 {
+        let resp = router
+            .clone()
+            .oneshot(post_login_from_ip(&wrong, "203.0.113.9"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "failed attempt {i} under the cap is a plain 401"
+        );
+    }
+    // The next attempt from that IP is throttled without a verify.
+    let throttled = router
+        .clone()
+        .oneshot(post_login_from_ip(&wrong, "203.0.113.9"))
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "over the failure cap, the IP is throttled"
+    );
+    let body: Value = serde_json::from_slice(&body_bytes(throttled).await).unwrap();
+    assert_eq!(body, serde_json::json!({ "error": "throttled" }));
+
+    // A different IP is independent and still gets a normal response.
+    let other = router
+        .oneshot(post_login_from_ip(&wrong, "203.0.113.10"))
+        .await
+        .unwrap();
+    assert_eq!(
+        other.status(),
+        StatusCode::UNAUTHORIZED,
+        "a different IP is not affected by the first IP's throttle"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/command
+// ---------------------------------------------------------------------------
+
+/// POST a JSON AdminCommand with a bearer token; return the response.
+async fn admin_command(
+    router: &Router,
+    token: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn admin_command_user_list_succeeds_for_an_admin_token() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = body_bytes(resp).await;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["output"], "users");
+    assert!(
+        v["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["name"] == "u")
+    );
+}
+
+#[tokio::test]
+async fn admin_command_is_forbidden_without_users_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn http_users_manage_user_cannot_self_escalate() {
+    let (router, _dir, services, _signer) = test_router();
+    let member = services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::UsersManage],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_set_caps", "id": member, "caps": ["*"] }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_command_remove_unknown_user_is_404() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_remove", "id": 9999 }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_cannot_remove_the_last_admin() {
+    let (router, _dir, services, _signer) = test_router();
+    let u_id = services
+        .users
+        .list()
+        .into_iter()
+        .find(|x| x.name == "u")
+        .unwrap()
+        .id;
+    let token = login(&router).await; // u holds All
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "user_remove", "id": u_id }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn admin_command_without_a_token_is_401() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"command":"user_list"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// `GET /v0/index`'s served catalog version, read off its `ETag` (the index
+/// handler stamps `ETag: "<version>"`, the same number [`IndexPort::version`]
+/// reports; the skew tests above read the sibling `x-soul-index-version`
+/// header off `/v0/side` and `/v0/thumb` responses the same way).
+async fn fetch_index_version(router: &Router, token: &str) -> u64 {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v0/index")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    resp.headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header present on /v0/index")
+        .trim_matches('"')
+        .parse()
+        .expect("the index ETag is the numeric index version")
+}
+
+#[tokio::test]
+async fn admin_rescan_bumps_the_index_version() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All -> has library:manage
+
+    let before = fetch_index_version(&router, &token).await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "rescan" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after = fetch_index_version(&router, &token).await;
+    assert!(after > before, "rescan must bump the served index version");
+}
+
+#[tokio::test]
+async fn admin_rescan_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "rescan" })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_status_reports_version_and_live_v0_metrics() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // seed user `u` holds All -> has library:manage
+
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "status");
+    assert_eq!(body["version"], soul_server::version());
+    assert!(
+        body["metrics"].is_object(),
+        "expected a metrics object for a live server, got {body:?}"
+    );
+    assert_eq!(body["metrics"]["v0_requests"], 0);
+
+    // Drive a couple of authenticated `/v0` media reads, then confirm the
+    // instrumentation picked them up.
+    for _ in 0..2 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/index")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let v0_requests = body["metrics"]["v0_requests"]
+        .as_u64()
+        .expect("v0_requests is a number");
+    assert!(
+        v0_requests > 0,
+        "expected v0_requests > 0 after /v0 reads, got {v0_requests}"
+    );
+}
+
+#[tokio::test]
+async fn admin_status_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "streamonly",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "streamonly", "pw").await;
+    let resp = admin_command(&router, &token, serde_json::json!({ "command": "status" })).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_roots_add_list_remove_roundtrip_and_cap_gate() {
+    let (router, _dir, _services, _signer) = test_router();
+    let token = login(&router).await; // All -> library:manage
+
+    // Add a second root (a real temp dir, so a triggered live rescan can scan
+    // it) and confirm it is listed.
+    let extra_dir = tempfile::tempdir().unwrap();
+    let extra = extra_dir.path().to_str().unwrap().to_string();
+    let add = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_add", "path": extra }),
+    )
+    .await;
+    assert_eq!(add.status(), StatusCode::OK);
+
+    let list = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_list" }),
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body_bytes(list).await).unwrap();
+    assert!(
+        v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == &serde_json::json!(extra)),
+        "expected {extra} to be listed, got {v}"
+    );
+
+    // Adding it again is a conflict.
+    let dup = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_add", "path": extra }),
+    )
+    .await;
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // Remove it.
+    let rem = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_remove", "path": extra }),
+    )
+    .await;
+    assert_eq!(rem.status(), StatusCode::OK);
+    let rem_v: serde_json::Value = serde_json::from_slice(&body_bytes(rem).await).unwrap();
+    assert!(
+        rem_v["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r != &serde_json::json!(extra)),
+        "expected {extra} to be gone, got {rem_v}"
+    );
+
+    // Removing it again is a 404.
+    let missing = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_remove", "path": extra }),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_roots_forbidden_without_library_manage() {
+    let (router, _dir, services, _signer) = test_router();
+    services
+        .users
+        .add_user(
+            "member",
+            "pw",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let token = login_as(&router, "member", "pw").await;
+    let resp = admin_command(
+        &router,
+        &token,
+        serde_json::json!({ "command": "roots_list" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/api/upload
+// ---------------------------------------------------------------------------
+
+/// A router over a writable temporary library root (unlike `test_router`'s
+/// read-only `testdata/`), registered as the sole managed root, with a
+/// seeded admin (`"u"`/`"p"`, holds `*`) and an upload-only user
+/// (`"uploader"`/`"p"`, holds only `library:upload`).
+struct UploadFixture {
+    router: Router,
+    root: PathBuf,
+    services: Arc<AppServices>,
+    _root_dir: tempfile::TempDir,
+    _aux: tempfile::TempDir,
+}
+
+fn upload_fixture() -> UploadFixture {
+    let root_dir = tempfile::tempdir().unwrap();
+    let aux = tempfile::tempdir().unwrap();
+    let root = root_dir.path().to_path_buf();
+    let index = SwappableIndex::scan(vec![root.clone()]).expect("scan an empty root");
+    let media = FsMedia;
+    let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
+    users.add_user("u", "p", &[]).expect("seed admin"); // first user -> All
+    users
+        .add_user(
+            "uploader",
+            "p",
+            &[soul_server::capability::Capability::LibraryUpload],
+        )
+        .expect("seed the upload-only user");
+    let services = Arc::new(Services {
+        index,
+        media,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &aux.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(aux.path(), vec![root.clone()]);
+    let state = AppState::new(
+        services.clone(),
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    UploadFixture {
+        router: native::router(state),
+        root,
+        services,
+        _root_dir: root_dir,
+        _aux: aux,
+    }
+}
+
+/// Hand-build a `multipart/form-data` body with an optional `root` text field
+/// and a `file` field (`filename`, raw `bytes`), returning it alongside the
+/// matching `Content-Type` header value.
+fn multipart_upload(root: Option<&str>, filename: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    const BOUNDARY: &str = "----soul-server-test-boundary----";
+    let mut body = Vec::new();
+    if let Some(root) = root {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"root\"\r\n\r\n\
+                 {root}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={BOUNDARY}"), body)
+}
+
+/// POST a hand-built multipart upload body with a bearer token.
+async fn post_upload(
+    router: &Router,
+    token: &str,
+    root: Option<&str>,
+    filename: &str,
+    bytes: &[u8],
+) -> axum::response::Response {
+    let (content_type, body) = multipart_upload(root, filename, bytes);
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// A `library:upload`-capped token uploads a tiny `.flac`: `200 Uploaded`,
+/// the file lands under the managed root, and the served `/v0/index` ETag
+/// (the index version) increases.
+#[tokio::test]
+async fn upload_with_the_capability_ingests_and_bumps_the_index_version() {
+    let fx = upload_fixture();
+    let admin_token = login(&fx.router).await; // "u" holds All -> has `stream` too
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let before = fetch_index_version(&fx.router, &admin_token).await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "tiny.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "uploaded");
+
+    let expected_path = fx.root.join("tiny.flac");
+    assert!(
+        expected_path.is_file(),
+        "expected the upload to land at {}, got {body}",
+        expected_path.display()
+    );
+    assert_eq!(
+        body["path"].as_str().map(PathBuf::from).as_ref(),
+        Some(&expected_path)
+    );
+
+    let after = fetch_index_version(&fx.router, &admin_token).await;
+    assert!(
+        after > before,
+        "an upload must bump the served index version (before={before}, after={after})"
+    );
+}
+
+/// A token without `library:upload` (stream-only) is rejected with `403`,
+/// and no file is written.
+#[tokio::test]
+async fn upload_without_the_capability_is_forbidden() {
+    let fx = upload_fixture();
+    fx.services
+        .users
+        .add_user(
+            "streamer",
+            "p",
+            &[soul_server::capability::Capability::Stream],
+        )
+        .unwrap();
+    let streamer_token = login_as(&fx.router, "streamer", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &streamer_token,
+        None,
+        "nope.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !fx.root.join("nope.flac").exists(),
+        "a forbidden upload must not write a file"
+    );
+}
+
+/// A client-supplied filename carrying `../../` traversal segments is
+/// reduced to its bare final component and lands INSIDE the managed root,
+/// never escaping it.
+#[tokio::test]
+async fn upload_strips_traversal_from_the_client_filename() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "../../evil.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let expected_path = fx.root.join("evil.flac");
+    assert!(
+        expected_path.is_file(),
+        "the traversal filename must land inside the root as evil.flac"
+    );
+    // Nothing escaped above the root: its parent directory (the temp dir's
+    // parent) never gained an "evil.flac" of its own.
+    if let Some(outside) = fx.root.parent() {
+        assert!(
+            !outside.join("evil.flac").exists(),
+            "the traversal filename must not escape the managed root"
+        );
+    }
+}
+
+/// A non-audio file extension (`.txt`) is rejected with `400` BEFORE the body
+/// is spooled to disk (the sanitized name is checked against the audio
+/// allowlist up front), not merely later inside the `Upload` command. A small
+/// body is enough to prove the pre-check fires; nothing is written anywhere.
+#[tokio::test]
+async fn upload_rejects_a_non_audio_extension_before_spooling() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "notes.txt",
+        b"just some text, not audio",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "unsupported file type");
+    assert!(
+        !fx.root.join("notes.txt").exists(),
+        "a rejected non-audio upload must not write a file"
+    );
+}
+
+/// A body larger than axum's implicit 2 MB default succeeds: the regression
+/// guard for the `DefaultBodyLimit` scoped onto this route in `router()`.
+/// Before that fix, anything over ~2 MB tripped axum's default limit inside
+/// `field.chunk()` with a `400` long before `spool_capped`'s own `413` at
+/// `MAX_UPLOAD_BYTES` could ever fire, so real audio (routinely tens of MB)
+/// could never be uploaded at all.
+#[tokio::test]
+async fn upload_accepts_a_body_larger_than_the_axum_default_limit() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    // ~3 MiB: comfortably over axum's implicit 2 MB default, comfortably
+    // under MAX_UPLOAD_BYTES (2 GiB).
+    let bytes = vec![0xABu8; 3 * 1024 * 1024];
+    let resp = post_upload(&fx.router, &uploader_token, None, "big.flac", &bytes).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a >2 MB upload must succeed now that the route carries its own DefaultBodyLimit"
+    );
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "uploaded");
+
+    let expected_path = fx.root.join("big.flac");
+    let on_disk = std::fs::metadata(&expected_path)
+        .unwrap_or_else(|e| panic!("expected {} on disk: {e}", expected_path.display()))
+        .len();
+    assert_eq!(
+        on_disk,
+        bytes.len() as u64,
+        "the full >2 MB body must have landed on disk"
+    );
+}
+
+/// A `root` text field over the 4 KiB cap is rejected with `400` before it is
+/// ever interpreted as a path: the bounded reader bails as soon as the
+/// accumulated size would exceed the cap, it never buffers the whole field
+/// like `field.text()` would (an OOM vector now that the route accepts a
+/// multi-gigabyte body).
+#[tokio::test]
+async fn upload_rejects_an_oversize_root_field() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let huge_root = "x".repeat(5000); // over the 4096-byte cap
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        Some(&huge_root),
+        "tiny.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "root field too large");
+    assert!(
+        !fx.root.join("tiny.flac").exists(),
+        "a rejected upload must not write a file"
+    );
+}
+
+/// An unexpected multipart field name is rejected with `400` rather than
+/// drained unbounded (`field.bytes().await`, an OOM vector now that the
+/// route's body limit is sized for a multi-gigabyte `file` field). `file`
+/// and `root` are the only fields this endpoint expects.
+#[tokio::test]
+async fn upload_rejects_an_unexpected_field() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    const BOUNDARY: &str = "----soul-server-test-boundary-unexpected----";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"bogus\"\r\n\r\n\
+             whatever\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"tiny.flac\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"fake flac bytes");
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+
+    let resp = fx
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "unexpected field");
+    assert!(
+        !fx.root.join("tiny.flac").exists(),
+        "a rejected upload must not write a file"
+    );
+}
+
+/// A client-supplied filename carrying an NTFS alternate-data-stream colon is
+/// rejected with `400` before it is ever used to name a spooled temp file.
+#[tokio::test]
+async fn upload_rejects_a_filename_containing_a_colon() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload(
+        &fx.router,
+        &uploader_token,
+        None,
+        "evil:stream.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["error"], "invalid file name");
+}
+
+// ---------------------------------------------------------------------------
+// The embedded admin UI at `/admin` (the router's `fallback`)
+// ---------------------------------------------------------------------------
+
+// The admin API still wins over the UI fallback: an unauthenticated
+// /admin/api/command is a 401 (empty body, from the Authed extractor), never
+// the HTML shell.
+#[tokio::test]
+async fn admin_api_wins_over_ui_fallback() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/command")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"command\":\"status\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+// /v0 is unaffected by the fallback.
+#[tokio::test]
+async fn v0_ping_unaffected_by_fallback() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v0/ping")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// With no dist/ embedded (the CI/test default), /admin serves the 503
+// placeholder, and a non-/admin unknown path is a plain 404.
+#[tokio::test]
+async fn admin_root_serves_placeholder_when_unbuilt() {
+    let (router, _dir, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 503 when dist/ is absent, 200 when a build happens to be present on disk
+    // (debug reads disk): accept either so the test is robust to the dev env.
+    assert!(
+        resp.status() == StatusCode::SERVICE_UNAVAILABLE || resp.status() == StatusCode::OK,
+        "unexpected status: {}",
+        resp.status()
+    );
+}
+
+// --- Admin library browser (GET /admin/api/library/*) ----------------------
+
+/// A `Bearer` header for `user` carrying `scope`, minted directly with the test
+/// signer (skips the full OAuth dance; the handlers only read the token).
+fn bearer(signer: &Signer, user: i64, scope: &str) -> String {
+    format!(
+        "Bearer {}",
+        signer
+            .mint(user, scope, 3600, now_unix())
+            .expect("mint token")
+    )
+}
+
+fn get_with(uri: &str, auth: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().uri(uri);
+    if let Some(value) = auth {
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn library_search_requires_auth() {
+    let (router, _dir, _s, _signer) = test_router();
+    let resp = router
+        .oneshot(get_with("/admin/api/library/search?q=a", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn library_search_requires_library_manage() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "stream");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/search?q=a", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn library_search_returns_grouped_results() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/search?q=a", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(body["tracks"].is_array());
+    assert!(body["albums"].is_array());
+    assert!(body["artists"].is_array());
+}
+
+#[tokio::test]
+async fn library_albums_returns_an_array() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/albums", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(body.is_array());
+}
+
+#[tokio::test]
+async fn library_track_unknown_id_is_404() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with(
+            "/admin/api/library/tracks/4294967295",
+            Some(&token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn library_folders_lists_the_roots_at_the_top_level() {
+    let (router, _dir, _s, signer) = test_router();
+    let token = bearer(&signer, 1, "*");
+    let resp = router
+        .oneshot(get_with("/admin/api/library/folders", Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(
+        body.as_array().expect("folders returns an array").len(),
+        1,
+        "one managed root at the top level"
+    );
+}
+
+// --- Observability (health + metrics) --------------------------------------
+
+#[tokio::test]
+async fn healthz_and_readyz_are_unauthenticated_and_ok() {
+    for path in ["/healthz", "/readyz"] {
+        let (router, _dir, _s, _signer) = test_router();
+        let resp = router.oneshot(get_with(path, None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path} should be 200");
+    }
+}
+
+#[tokio::test]
+async fn readyz_is_503_while_scanning_but_healthz_stays_200() {
+    let (router, _dir) = test_router_scan_pending();
+    let ready = router
+        .clone()
+        .oneshot(get_with("/readyz", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        ready.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "/readyz is 503 until the initial scan finishes"
+    );
+    let live = router.oneshot(get_with("/healthz", None)).await.unwrap();
+    assert_eq!(
+        live.status(),
+        StatusCode::OK,
+        "/healthz is 200 the moment the server binds, even mid-scan"
+    );
+}
+
+#[tokio::test]
+async fn metrics_is_404_when_no_token_is_configured() {
+    let (router, _dir, _s, _signer) = test_router();
+    let resp = router.oneshot(get_with("/metrics", None)).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "/metrics is disabled without a token"
+    );
+}
+
+#[tokio::test]
+async fn metrics_requires_the_configured_bearer_token() {
+    // No header, and a wrong token, are both rejected.
+    for auth in [None, Some("Bearer wrong-token")] {
+        let (router, _dir) = test_router_with_metrics("right-token");
+        let resp = router.oneshot(get_with("/metrics", auth)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "auth={auth:?}");
+    }
+}
+
+#[tokio::test]
+async fn metrics_served_as_prometheus_text_with_the_token() {
+    let (router, _dir) = test_router_with_metrics("right-token");
+    let resp = router
+        .oneshot(get_with("/metrics", Some("Bearer right-token")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/plain")),
+        "metrics are text/plain"
+    );
+    let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+    assert!(
+        body.contains("soul_server_build_info"),
+        "exposition includes build_info"
+    );
+    assert!(
+        body.contains("soul_server_http_responses_total"),
+        "exposition includes the response counter"
     );
 }

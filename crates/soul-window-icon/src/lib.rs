@@ -96,6 +96,19 @@ fn watch(hwnd: isize, dark_png: &'static [u8], light_png: &'static [u8], on_chan
         return;
     }
 
+    // Warm-up: the taskbar button is created when the window is first shown, which can
+    // happen AFTER our first icon set; a button created before we point the icon keeps the
+    // default until it is re-pointed. Re-apply over the first ~1.5 s so we catch the button
+    // whenever it appears (idempotent, same variant, so no `on_change` here). This is what
+    // fixes the occasional missing taskbar logo at launch.
+    for &ms in &[0u64, 300, 800, 1500] {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        let dark = read_taskbar_dark(hkey);
+        set_window_icon(hwnd, if dark { dark_png } else { light_png });
+    }
+
     let mut last: Option<bool> = None;
     loop {
         let dark = read_taskbar_dark(hkey);

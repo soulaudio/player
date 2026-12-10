@@ -26,7 +26,7 @@ pub const COLLAPSE_THRESHOLD: f32 = 200.0;
 /// Width of the collapsed rail (the old app's `CollapsedSidebarStrip`, `w-3`).
 pub const STRIP_WIDTH: f32 = 12.0;
 /// Width of the invisible drag strip straddling the sidebar's right edge.
-const HANDLE_WIDTH: f32 = 6.0;
+pub(crate) const HANDLE_WIDTH: f32 = 6.0;
 
 /// The app version, shown muted in the footer beside the Settings gear.
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -280,7 +280,10 @@ pub fn sidebar(
             let mut nav = col()
                 .key("nav")
                 .px(space::LG)
-                .pt(space::LG)
+                // The content pane is zoomed (`ui_zoom`) but the sidebar is not, so its
+                // top inset must scale to keep the first nav item level with the first
+                // content element (whose own `space::PANE` top is scaled by the zoom).
+                .pt(space::LG * s.ui_zoom)
                 .pb(space::LG)
                 .instant_changes();
             for def in NAV_DEFS {
@@ -296,15 +299,10 @@ pub fn sidebar(
             }
             nav
         })
-        .child(if s.route == Route::NowPlaying {
-            // The Now Playing page shows the full queue in the main pane, so the
-            // rail would be a redundant second copy (and a second queue_section
-            // rendering in the same frame as the page's). Hold its space with a
-            // grow spacer so the player panel stays pinned at the bottom.
-            el().key("queue").grow(1.0)
-        } else {
-            queue_section(s, p, scale)
-        })
+        // The rail ("Up Next") always shows, even on the Now Playing route (the
+        // page renders its own copy; the page's queue skips memo so the two
+        // instances don't collide on the global row memo ids).
+        .child(queue_section(s, p, scale, None))
         .child(player_panel(s, p, cx, scale))
         .child(settings_footer(s, p, mode))
 }
@@ -332,8 +330,7 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                 .radius(radius::MD)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| {
-                    s.route = Route::Settings;
-                    s.mobile_show_content = true;
+                    crate::navigate_to(s, Route::Settings, None, None, None, None);
                 })
                 .child(icon(&icons::SETTINGS, 16.0).color(if active {
                     p.primary

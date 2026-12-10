@@ -20,6 +20,36 @@ use crate::views::player::{
 /// The hover play-overlay button, the old app's `w-14 h-14 rounded-xl` (56 px).
 const PLAY_BTN: f32 = 56.0;
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual card BUILDS (each `memo` MISS), so a test can assert the grid's memo
+    /// holds: a steady scroll-remount commit over an unchanged library/theme/playback reuses
+    /// every mounted card and must not advance this. Test-only, so the shipped binary carries
+    /// no counter. Mirrors `views::queue::ROW_BUILDS`.
+    static CARD_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of card builds since the last [`reset_card_builds`]. Test-only probe for the
+/// "a steady re-render does not rebuild the cards" assertion (the grid's memo holding).
+#[cfg(test)]
+pub(crate) fn card_builds() -> u64 {
+    CARD_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Reset the card-build probe (see [`card_builds`]).
+#[cfg(test)]
+pub(crate) fn reset_card_builds() {
+    CARD_BUILDS.with(|c| c.set(0));
+}
+
+/// Bump the card-build probe from inside a card's `memo` closure (a cache miss = a real
+/// build).
+#[inline]
+fn note_card_build() {
+    #[cfg(test)]
+    CARD_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 /// The command a card's play-overlay issues (the old app's MediaCard
 /// `handlePlayPause`): toggle pause/resume when a track of this card is the one
 /// playing, else start this card's context from the top. Pure: view and test
@@ -48,6 +78,10 @@ pub(crate) struct CardSpec {
     pub(crate) title: String,
     /// An optional muted subtitle under the title (album → artist; artist → count).
     pub(crate) subtitle: Option<String>,
+    /// When the subtitle BEGINS with an artist name (album cards: `"Artist · year"`),
+    /// this is that artist, so the leading name becomes a link to its page. `None` leaves
+    /// the subtitle inert (artist cards, whose subtitle is a count).
+    pub(crate) subtitle_artist: Option<String>,
     /// A member track id to draw the cover from.
     pub(crate) cover_id: u32,
     /// `Some(ref)` for an album card whose album has a durable `(source_uid, album_uid)`.
@@ -72,10 +106,18 @@ pub(crate) struct CardSpec {
     pub(crate) remote_source: Option<String>,
 }
 
-/// One library card: artwork (square or circular) with a hover play-overlay, a
-/// title, and an optional subtitle. The card body runs `on_open`; only the overlay
-/// button plays/pauses this card's context. Mirrors the original's MediaCard split
-/// of button = play, body = navigate.
+/// One library card, memoized. Artwork (square or circular) with a hover play-overlay, a
+/// title, and an optional subtitle. The card body runs `on_open`; only the overlay button
+/// plays/pauses this card's context. Mirrors the original's MediaCard split of button = play,
+/// body = navigate.
+///
+/// Memoized because `virtual_grid` re-runs its build closure for every mounted card on every
+/// scroll-remount commit (and the whole view re-runs each playback tick); without this, every
+/// mounted card rebuilt its artwork subtree + text + overlay closures each time. The version
+/// tuple captures everything a card's appearance and its play/open closures depend on; when
+/// unchanged, `memo` reuses the mounted card. The id is `spec.key` (unique within the grid),
+/// which `memo` also applies as the built card's key, so the inner build sets none. The tuple
+/// is nested because `Hash` is only implemented for tuples up to arity 12.
 pub(crate) fn media_card(
     s: &State,
     p: &Palette,
@@ -84,6 +126,46 @@ pub(crate) fn media_card(
     scale: f32,
     on_open: impl Fn(&mut State) + 'static,
 ) -> El {
+    use crate::views::queue::theme_token;
+    // When this card is the active, playing context the overlay shows a pause glyph.
+    let show_pause = s
+        .now_playing_id
+        .is_some_and(|id| spec.play_ids.contains(&id))
+        && s.playing;
+    let version = (
+        (spec.cover_id, spec.play_ids.len(), s.media.art_generation()),
+        (theme_token(p), scale.to_bits(), card_w.to_bits()),
+        (show_pause, spec.circular),
+        (
+            spec.title.clone(),
+            spec.label.clone(),
+            spec.subtitle.clone(),
+            spec.subtitle_artist.clone(),
+            spec.cover_override.clone(),
+            spec.remote_source.clone(),
+        ),
+        // `AlbumUidRef` is not `Hash`; fold its fields. It only changes a REMOTE card's cover
+        // source, but version it anyway so a durable-ref change never serves a stale tile.
+        spec.album.map(|a| (a.source_uid, a.album_uid)),
+    );
+    let key = spec.key.clone();
+    rune::memo(key, version, move || {
+        media_card_inner(s, p, spec, card_w, scale, show_pause, on_open)
+    })
+}
+
+/// A card's real build (a `memo` MISS): see [`media_card`] for the memoization and the
+/// `spec.key` that keys the result.
+fn media_card_inner(
+    s: &State,
+    p: &Palette,
+    spec: CardSpec,
+    card_w: f32,
+    scale: f32,
+    show_pause: bool,
+    on_open: impl Fn(&mut State) + 'static,
+) -> El {
+    note_card_build();
     // Circular artwork is just a cover with a half-side corner radius.
     let corner = if spec.circular {
         card_w * 0.5
@@ -91,11 +173,6 @@ pub(crate) fn media_card(
         radius::MD
     };
     let overlay_ids = spec.play_ids.clone();
-    // When this card is the active, playing context the overlay shows a pause glyph.
-    let show_pause = s
-        .now_playing_id
-        .is_some_and(|id| spec.play_ids.contains(&id))
-        && s.playing;
 
     // The base artwork: a user-uploaded custom cover wins over everything (the
     // old app's "Edit Artwork"); else an artist card draws its avatar and an
@@ -230,24 +307,38 @@ pub(crate) fn media_card(
     // than on the title) is what keeps a one-line title's subtitle tucked right
     // beneath it. Matches `albums::ALBUM_CAPTION_H` (minus the cover→text gap).
     if !spec.circular {
-        text_col = text_col.min_h(
-            TITLE_LINES as f32 * type_::CARD_TITLE.line_height
-                + space::XXS
-                + type_::CARD_SUBTITLE.line_height,
-        );
+        // Reserve a uniform caption height so tiles in a grid align whether a title is one line or
+        // two. Reserve the subtitle line ONLY when there is a subtitle: a grid whose cards carry
+        // none (the "More from artist" strip, every card the same artist) would otherwise leave an
+        // empty subtitle-sized gap under every title.
+        let title_h = TITLE_LINES as f32 * type_::CARD_TITLE.line_height;
+        text_col = text_col.min_h(if spec.subtitle.is_some() {
+            title_h + space::XXS + type_::CARD_SUBTITLE.line_height
+        } else {
+            title_h
+        });
     }
     if let Some(sub) = spec.subtitle {
-        text_col = text_col.child(
-            text(sub)
-                .font(type_::CARD_SUBTITLE)
-                .color(p.text_secondary)
-                .truncate()
-                .align(text_align),
-        );
+        let sub_el = text(sub)
+            .font(type_::CARD_SUBTITLE)
+            .color(p.text_secondary)
+            .truncate()
+            .align(text_align);
+        // Album cards: link the leading artist name (the subtitle is "Artist · year")
+        // to its page; the rest of the card still opens the album. Artist cards leave
+        // `subtitle_artist` None (their subtitle is a count), so it stays inert.
+        let sub_el = match &spec.subtitle_artist {
+            Some(artist) if !artist.is_empty() => {
+                crate::views::track_row::link_to_artist(sub_el, artist, p)
+            }
+            _ => sub_el,
+        };
+        text_col = text_col.child(sub_el);
     }
 
     col()
-        .key(spec.key)
+        // No `.key(...)`: the `media_card` wrapper's `memo` applies `spec.key` as this card's
+        // key (it would otherwise be replaced anyway).
         .role("button")
         .label(spec.label)
         .focusable(true)

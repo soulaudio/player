@@ -52,4 +52,4 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 # The audio engine is consumed from the sibling library repo as a git dependency.
-allow-git = ["https://github.com/soulaudio/soul-audio-core"]
+allow-git = ["https://github.com/soulaudio/core"]

@@ -9,6 +9,7 @@ use std::io;
 
 use super::ports::{IndexPort, MediaStore, ReadSeek, UserStore};
 use super::{DomainError, IndexVersion, UserId};
+use crate::capability::Capability;
 
 /// The use-case layer: one instance per running server, generic over the
 /// concrete port adapters so tests can swap in fakes.
@@ -24,7 +25,7 @@ pub struct Services<I, M, U> {
 impl<I: IndexPort, M: MediaStore, U: UserStore> Services<I, M, U> {
     /// The current catalog bytes plus the version they were baked at.
     pub fn index(&self) -> Result<(Vec<u8>, IndexVersion), DomainError> {
-        Ok((self.index.index_bytes()?, self.index.version()))
+        Ok(self.index.bytes_and_version()?)
     }
 
     /// Open a track for streaming by catalog id: resolves the id to a path
@@ -35,6 +36,31 @@ impl<I: IndexPort, M: MediaStore, U: UserStore> Services<I, M, U> {
         let reader = self.media.open(&path).map_err(io_err)?;
         let len = self.media.len(&path).map_err(io_err)?;
         Ok((reader, len))
+    }
+
+    /// The capabilities held by `user`, or an empty set if the user no longer
+    /// exists. Used at token-mint time to stamp the access token's scope.
+    pub fn caps_of(&self, user: UserId) -> Vec<Capability> {
+        self.users
+            .list()
+            .into_iter()
+            .find(|u| u.id == user)
+            .map(|u| u.caps)
+            .unwrap_or_default()
+    }
+
+    /// The login name for `user`, or `None` if the user no longer exists.
+    pub fn name_of(&self, user: UserId) -> Option<String> {
+        self.users
+            .list()
+            .into_iter()
+            .find(|u| u.id == user)
+            .map(|u| u.name)
+    }
+
+    /// Replace `user`'s password. Returns `false` if the user no longer exists.
+    pub fn set_password(&self, user: UserId, new_pass: &str) -> anyhow::Result<bool> {
+        self.users.set_password(user, new_pass)
     }
 }
 
@@ -110,6 +136,32 @@ mod tests {
         }
     }
 
+    /// An [`IndexPort`] whose `version`/`index_bytes` deliberately disagree
+    /// with its `bytes_and_version` override, standing in for a swappable
+    /// index caught mid-rescan between the two separate loads. Proves
+    /// `Services::index` reads the single composed pair, not the two
+    /// separate methods, by making those two paths return provably
+    /// different answers.
+    struct FakeSkewedIndex;
+
+    impl IndexPort for FakeSkewedIndex {
+        fn version(&self) -> IndexVersion {
+            IndexVersion(999)
+        }
+
+        fn index_bytes(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(b"stale separate-read bytes".to_vec())
+        }
+
+        fn locate(&self, _track_id: u32) -> Option<PathBuf> {
+            None
+        }
+
+        fn bytes_and_version(&self) -> anyhow::Result<(Vec<u8>, IndexVersion)> {
+            Ok((b"fresh composed bytes".to_vec(), IndexVersion(42)))
+        }
+    }
+
     /// In-memory [`UserStore`] fake: one fixed user.
     struct FakeUsers {
         user: &'static str,
@@ -122,8 +174,33 @@ mod tests {
             (user == self.user && pass == self.pass).then_some(self.user_id)
         }
 
-        fn add_user(&self, _user: &str, _pass: &str) -> anyhow::Result<UserId> {
+        fn add_user(
+            &self,
+            _user: &str,
+            _pass: &str,
+            _caps: &[crate::capability::Capability],
+        ) -> anyhow::Result<UserId> {
             anyhow::bail!("not needed by these tests")
+        }
+
+        fn list(&self) -> Vec<crate::domain::ports::UserView> {
+            Vec::new()
+        }
+
+        fn remove(&self, _id: UserId) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_caps(
+            &self,
+            _id: UserId,
+            _caps: &[crate::capability::Capability],
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_password(&self, _id: UserId, _new_pass: &str) -> anyhow::Result<bool> {
+            Ok(false)
         }
     }
 
@@ -185,6 +262,27 @@ mod tests {
         let (bytes, version) = services.index().unwrap();
         assert_eq!(bytes, b"index bytes");
         assert_eq!(version, IndexVersion(7));
+    }
+
+    /// `Services::index` must call `IndexPort::bytes_and_version` (the
+    /// single composed read), not combine separate `index_bytes`/`version`
+    /// calls itself. Regression guard for the `/v0/index` ETag/body skew
+    /// window: a swappable index that rescans between two separate loads
+    /// could otherwise serve stale bytes under a fresh ETag.
+    #[test]
+    fn index_returns_the_composed_pair_not_two_separate_reads() {
+        let services = Services {
+            index: FakeSkewedIndex,
+            media: FakeMedia,
+            users: FakeUsers {
+                user: "alice",
+                pass: "hunter2",
+                user_id: 42,
+            },
+        };
+        let (bytes, version) = services.index().unwrap();
+        assert_eq!(bytes, b"fresh composed bytes");
+        assert_eq!(version, IndexVersion(42));
     }
 
     #[test]

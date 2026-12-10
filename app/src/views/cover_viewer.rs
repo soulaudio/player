@@ -11,7 +11,7 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{radius, space};
 use crate::views::detail_page::HeroArt;
-use crate::views::player::{cover, cover_from_path};
+use crate::views::player::{cover_from_path_no_fade, cover_viewer_image};
 
 /// The largest the blown-up cover is drawn, in points; capped below by the window so the
 /// cover always fits with a margin. A smaller source only decodes up to this.
@@ -38,10 +38,13 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
     // the decode at DECODE_PX (never below the true DPI), while still drawing into the `size` box.
     let decode_scale = (DECODE_PX / size).max(scale);
     let img = match art {
-        HeroArt::Cover { id, .. } => cover(s, Some(*id), size, radius::LG, p, decode_scale),
-        HeroArt::Image { path, .. } => cover_from_path(s, path, size, radius::LG, p, decode_scale),
-        // `open_cover_viewer` never stores these, but keep the match total.
-        HeroArt::Generated { .. } | HeroArt::Icon(_) => return None,
+        HeroArt::Cover { id, .. } => cover_viewer_image(s, *id, size, radius::LG, p, decode_scale),
+        HeroArt::Image { path, .. } => {
+            cover_from_path_no_fade(s, path, size, radius::LG, p, decode_scale)
+        }
+        // `open_cover_viewer` never stores these (an avatar / gradient / icon has nothing to show
+        // full-screen), but keep the match total.
+        HeroArt::Avatar { .. } | HeroArt::Generated { .. } | HeroArt::Icon(_) => return None,
     };
     let panel = el()
         .key("cover-viewer-image")

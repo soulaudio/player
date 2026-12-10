@@ -30,6 +30,13 @@ pub struct Config {
     /// `<db parent>/state` (see [`state_dir`](Self::state_dir)).
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
+    /// Bearer token that enables and guards the Prometheus `/metrics` endpoint.
+    /// Unset (the default) means `/metrics` is disabled and returns `404`; set
+    /// it (here or via `SOUL_METRICS_TOKEN`) to expose metrics, which a scraper
+    /// then reads with `Authorization: Bearer <token>`. Kept off by default so a
+    /// server never leaks operational metrics to the open internet unasked.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
 }
 
 impl Config {

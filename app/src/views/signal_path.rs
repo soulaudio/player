@@ -104,14 +104,26 @@ pub(crate) const fn output_api() -> &'static str {
     }
 }
 
-/// Output stage: the backend API plus the device rate and bit depth it receives.
-fn output_value(sp: &SignalPath) -> String {
-    format!(
-        "{} · {} kHz · {}-bit",
-        output_api(),
-        khz(sp.device_rate),
-        sp.output_bits
-    )
+/// Output stage: the device actually in effect (if known), plus the backend API
+/// and the device rate and bit depth it receives. `device` is the LIVE active
+/// device from `State.output_device_active` (a manual pick or a follow-default
+/// auto-switch), not just the user's pinned choice, so this reads the device
+/// that is really playing. `None` falls back to the existing API-only string.
+fn output_value(sp: &SignalPath, device: Option<&str>) -> String {
+    match device {
+        Some(name) => format!(
+            "{name} · {} · {} kHz · {}-bit",
+            output_api(),
+            khz(sp.device_rate),
+            sp.output_bits
+        ),
+        None => format!(
+            "{} · {} kHz · {}-bit",
+            output_api(),
+            khz(sp.device_rate),
+            sp.output_bits
+        ),
+    }
 }
 
 /// Exclusive stage: name the backend API and the mode. When exclusive, the bit-perfect
@@ -232,20 +244,32 @@ fn connector(dim: bool, p: &Palette) -> El {
         }))
 }
 
-/// The ReplayGain on/off toggle chip, the one real pipeline toggle today. Off ↔
-/// Track (the full Track/Album choice stays in Settings); flips `replaygain_mode`
-/// via [`set_replaygain_mode`], which persists + pushes it to the host.
+/// The next ReplayGain mode and the on-mode to remember, for the signal-path on/off
+/// toggle, given the current mode and the last non-off mode. Off restores the last
+/// on-mode; any on-mode flips to Off while remembering itself, so a quick off/on from
+/// Album returns to Album rather than collapsing to Track. Pure, so the round-trip is
+/// unit-tested.
+fn rg_toggle_target(
+    current: ReplayGainMode,
+    last_on: ReplayGainMode,
+) -> (ReplayGainMode, ReplayGainMode) {
+    if current == ReplayGainMode::Off {
+        (last_on, last_on)
+    } else {
+        (ReplayGainMode::Off, current)
+    }
+}
+
+/// The ReplayGain on/off toggle chip, the one real pipeline toggle today. Off <-> the
+/// last non-off mode (remembered in `rg_mode_last_on`, so a quick off/on from Album
+/// returns to Album, not Track); the full Track/Album choice stays in Settings. Flips
+/// `replaygain_mode` via [`set_replaygain_mode`], which persists + pushes it to the host.
 fn rg_toggle(mode: ReplayGainMode, p: &Palette) -> El {
     let on = mode != ReplayGainMode::Off;
     let label = if on {
         t!("player.signalPath.on")
     } else {
         t!("player.signalPath.off")
-    };
-    let next = if on {
-        ReplayGainMode::Off
-    } else {
-        ReplayGainMode::Track
     };
     let mut chip = text(label.to_string())
         .font(type_::LABEL)
@@ -256,7 +280,13 @@ fn rg_toggle(mode: ReplayGainMode, p: &Palette) -> El {
         .role("button")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State| set_replaygain_mode(s, next));
+        // Turning off remembers the current (non-off) mode; turning back on restores it,
+        // so a quick off/on from Album returns to Album rather than collapsing to Track.
+        .on_press(move |s: &mut State| {
+            let (next, last_on) = rg_toggle_target(s.replaygain_mode, s.rg_mode_last_on);
+            s.rg_mode_last_on = last_on;
+            set_replaygain_mode(s, next);
+        });
     chip = if on {
         chip.fill(p.primary.alpha(0.16)).color(p.primary)
     } else {
@@ -329,7 +359,7 @@ pub(crate) fn pipeline_rows(s: &State, p: &Palette) -> El {
                 "sp-row-output",
                 &icons::VOLUME,
                 t!("player.signalPath.output").to_string(),
-                output_value(&sp),
+                output_value(&sp, s.output_device_active.as_deref()),
                 None,
                 p.primary,
                 false,
@@ -625,6 +655,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn rg_toggle_round_trip_preserves_the_on_mode() {
+        use ReplayGainMode::{Album, Off, Track};
+        // From Album: off remembers Album, on restores it (not Track).
+        let (next, remembered) = rg_toggle_target(Album, Track);
+        assert_eq!((next, remembered), (Off, Album));
+        assert_eq!(rg_toggle_target(Off, remembered).0, Album);
+        // From Track: symmetric.
+        let (next, remembered) = rg_toggle_target(Track, Album);
+        assert_eq!((next, remembered), (Off, Track));
+        assert_eq!(rg_toggle_target(Off, remembered).0, Track);
+    }
+
     fn sp(
         source: SourceFormat,
         codec: SourceCodec,
@@ -692,8 +735,12 @@ mod tests {
         assert_eq!(decode_value(&dsd), "44.1 kHz · 24-bit · 2 ch");
         assert_eq!(resample_value(&dsd), "44.1 → 48 kHz");
         assert_eq!(
-            output_value(&dsd),
+            output_value(&dsd, None),
             format!("{} · 48 kHz · 24-bit", output_api())
+        );
+        assert_eq!(
+            output_value(&dsd, Some("Speakers")),
+            format!("Speakers · {} · 48 kHz · 24-bit", output_api())
         );
 
         let flac = sp(

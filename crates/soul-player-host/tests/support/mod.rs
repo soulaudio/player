@@ -27,10 +27,11 @@ use soul_player_host::remote::Tokens;
 use soul_server::auth::signer::Signer;
 use soul_server::domain::ports::UserStore;
 use soul_server::domain::service::Services;
-use soul_server::index::CoreIndex;
 use soul_server::media::FsMedia;
 use soul_server::proto::native::{self, AppState};
+use soul_server::roots::RootsStore;
 use soul_server::store::FileUsers;
+use soul_server::swappable::SwappableIndex;
 
 /// Path to the repo's committed `testdata/` fixtures, three levels up from
 /// this crate's manifest dir to the repo root (same convention as
@@ -86,9 +87,13 @@ pub fn start_server_serving(dir: &Path) -> TestServer {
 /// `dir` is the temp dir whose lifetime the returned server must keep alive
 /// (the user store / signer live there).
 fn start_server_over_root(dir: tempfile::TempDir, library_root: PathBuf) -> TestServer {
-    let index = CoreIndex::scan(vec![library_root]).expect("scan the server library");
+    let index = SwappableIndex::scan(vec![library_root.clone()]).expect("scan the server library");
+    let roots = Arc::new(
+        RootsStore::open(&dir.path().join("roots.json"), &[library_root])
+            .expect("open test roots store"),
+    );
     let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
-    users.add_user("e2e", "pw").expect("seed the e2e user");
+    users.add_user("e2e", "pw", &[]).expect("seed the e2e user");
     let services = Arc::new(Services {
         index,
         media: FsMedia,
@@ -112,7 +117,7 @@ fn start_server_over_root(dir: tempfile::TempDir, library_root: PathBuf) -> Test
     let signer = Arc::new(
         Signer::load_or_create(&signer_dir, issuer.clone()).expect("load_or_create signer"),
     );
-    let state = AppState::new(services, signer, issuer, 3600);
+    let state = AppState::new(services, signer, issuer, 3600, roots);
 
     let runtime = tokio::runtime::Runtime::new().expect("build tokio runtime");
     runtime.spawn(async move {

@@ -121,67 +121,624 @@ fn shrinking_the_window_reflows_the_album_grid_and_keeps_the_controls_in_view() 
     );
 }
 
-/// The Now Playing page lays the big cover and the live queue side by side on a
-/// wide pane and stacks them (cover above the queue) on a narrow one, the
-/// responsive two-column layout the feature is built around. Both windows stay
-/// at/above the 640pt app mobile threshold so the sidebar stays put; the page's
-/// own pane width (not the window's) decides the split, so the narrow window still
-/// folds it. Rects are `[x, y, w, h]`.
+/// A non-full LAST row of the album grid must left-align its cards under the columns of the
+/// full rows above. Regression for the `grid::FILL_SLOP` cap leaking into a partial row: with
+/// fewer cards than `cols` sharing the full-width row, each grew to its `card_w + FILL_SLOP`
+/// max (the full rows sit at exactly `card_w`), so every column past the first crept right of
+/// the rows above by a growing multiple of `FILL_SLOP`. Rects are `[x, y, w, h]`.
 #[test]
-fn now_playing_page_is_cover_beside_queue_wide_and_stacked_narrow() {
+fn the_album_grids_partial_last_row_aligns_with_the_columns_above() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s); // 20 albums
+    s.route = Route::Albums;
+    // A wide window so the grid runs several columns and 20 albums leave a partial last row.
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    // Every visible album card's rect.
+    let mut cards: Vec<[f32; 4]> = Vec::new();
+    for slot in 0..20 {
+        if let Some((r, op)) = rt.presented(&format!("album-{slot}"))
+            && op > 0.01
+        {
+            cards.push(r);
+        }
+    }
+    assert!(cards.len() >= 12, "the demo album grid renders its cards");
+    // Bucket cards into rows by their top y (rows are ~a card height apart; same-row cards
+    // share a top edge), then order each row left to right.
+    let row_key = |y: f32| (y / 8.0).round() as i32;
+    cards.sort_by(|a, b| {
+        row_key(a[1])
+            .cmp(&row_key(b[1]))
+            .then(a[0].partial_cmp(&b[0]).unwrap())
+    });
+    let first_key = row_key(cards[0][1]);
+    let first_row: Vec<[f32; 4]> = cards
+        .iter()
+        .copied()
+        .filter(|c| row_key(c[1]) == first_key)
+        .collect();
+    let cols = first_row.len();
+    assert!(
+        cols >= 6,
+        "expected a multi-column grid, got {cols} columns"
+    );
+    let last_key = row_key(cards.last().unwrap()[1]);
+    let last_row: Vec<[f32; 4]> = cards
+        .iter()
+        .copied()
+        .filter(|c| row_key(c[1]) == last_key)
+        .collect();
+    assert!(
+        last_row.len() < cols,
+        "test needs a PARTIAL last row: {cols} columns but the last row has {} cards",
+        last_row.len()
+    );
+
+    // Each last-row card's left edge must sit under the same column of the full first row.
+    for (col, card) in last_row.iter().enumerate() {
+        let want_x = first_row[col][0];
+        let got_x = card[0];
+        assert!(
+            (got_x - want_x).abs() < 0.5,
+            "the last row's column {col} card is at x={got_x:.2} but the column above it is at \
+             x={want_x:.2} (drift {:.2}pt): a partial last row must align with the grid",
+            got_x - want_x
+        );
+    }
+}
+
+/// The Now Playing page's big cover scales with the content pane on a wide window
+/// (clamped to `[300, 720]`pt) and folds to the fixed mobile width on a narrow one. The
+/// page's own pane width (not the window's) decides the fold. Rects are `[x, y, w, h]`.
+#[test]
+fn now_playing_page_cover_scales_wide_and_narrow() {
     let env = Env {
         system_dark: true,
         scale: 1.0,
     };
     let _locale = config::use_test_locale("en"); // deterministic + no locale race
-
-    let present = |window_w: f32| -> ([f32; 4], [f32; 4]) {
+    let rect_of = |window_w: f32, key: &str| -> ([f32; 4], f32) {
         let mut s = State::new(PlayerHandle::offline());
         s.sidebar_width = 240.0; // deterministic pane width (window - 240)
         s.sidebar_collapsed = false;
+        s.mobile_show_content = true; // show the PAGE (not the menu) at phone-width windows
         seed_demo_library(&mut s);
-        scene_now_playing(&mut s); // seeds now-playing + queue, route = NowPlaying
+        scene_now_playing(&mut s); // route = NowPlaying with a current track
         let mut rt = Runtime::new(s, view, (window_w, 900.0), env);
         rt.frame(0.0); // first frame measures the page pane width
         rt.frame(0.0); // second frame picks desktop/mobile from that width
-        let (hero, hop) = rt.presented("np-hero").expect("the cover hero renders");
-        let (queue, qop) = rt.presented("np-queue").expect("the queue panel renders");
-        assert!(
-            hop > 0.01 && qop > 0.01,
-            "both the cover hero and the queue panel are visible"
-        );
-        (hero, queue)
+        rt.presented(key).unwrap_or(([0.0; 4], 0.0))
     };
-
-    // Wide window (1600pt -> ~1360pt pane, well above 640): the cover column sits
-    // to the LEFT of the queue, at its desktop width.
-    let (hero, queue) = present(1600.0);
+    let hero_rect = |window_w: f32| -> [f32; 4] {
+        let (hero, hop) = rect_of(window_w, "np-hero");
+        assert!(hop > 0.01, "the cover hero is visible at {window_w}pt");
+        hero
+    };
+    // Wide window (1600pt -> ~1360pt pane): the cover scales with the pane, clamped.
+    let hero = hero_rect(1600.0);
     assert!(
-        hero[0] + hero[2] <= queue[0] + 1.0,
-        "wide: the cover hero (ends at {}) must sit left of the queue (starts at {})",
-        hero[0] + hero[2],
-        queue[0]
-    );
-    assert!(
-        (hero[2] - 460.0).abs() < 2.0,
-        "wide: the cover hero should be its desktop width (460pt), got {}",
+        (300.0..=721.0).contains(&hero[2]),
+        "wide: the cover hero scales with the pane, clamped to [300, 720]pt, got {}",
         hero[2]
     );
-
-    // Narrow window (760pt -> ~520pt pane, below 640 but the window is still above
-    // the app mobile threshold so the sidebar stays): the cover stacks ABOVE the
-    // queue, at its mobile width.
-    let (hero, queue) = present(760.0);
+    // Narrow window (760pt -> ~520pt pane, below the 640 page-fold): fixed mobile width.
+    let hero = hero_rect(760.0);
     assert!(
-        hero[1] + hero[3] <= queue[1] + 1.0,
-        "narrow: the cover hero (bottom at {}) must stack above the queue (top at {})",
-        hero[1] + hero[3],
-        queue[1]
+        (hero[2] - 360.0).abs() < 2.0,
+        "narrow: the cover hero folds to its mobile width (360pt), got {}",
+        hero[2]
+    );
+    // Phone-width window (360pt, mobile shell showing the page full-width): the cover must FIT
+    // the content area (pane - 2*20pt mobile padding = ~320pt), not overflow at the fixed 360.
+    let hero = hero_rect(360.0);
+    assert!(
+        hero[2] > 0.0 && hero[2] <= 321.0,
+        "phone-width: the cover fits the content area (<=320pt), got {}",
+        hero[2]
+    );
+    // ...and the WHOLE content block (cover + stacked context + lyrics) fits the pane too, so
+    // no card/heading min-content latches the page wider than a phone screen (horizontal overflow).
+    let (block, bop) = rect_of(360.0, "np-block");
+    assert!(bop > 0.01, "the content block renders at phone width");
+    assert!(
+        block[0] + block[2] <= 361.0,
+        "phone-width: the content block stays within the 360pt pane (right edge {}pt)",
+        block[0] + block[2]
+    );
+}
+
+/// Clicking an album card's artist (the "Artist · year" subtitle on the Albums page)
+/// navigates to that artist's page, not the album.
+#[test]
+fn clicking_an_album_card_artist_opens_that_artist() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Some Song");
+    t.artist = Some("Zephyr Quartet".into());
+    t.album_artist = Some("Zephyr Quartet".into());
+    t.artists = Vec::new();
+    s.library = vec![t];
+    s.route = Route::Albums;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0); // let the album grouping build + the grid mount
+    assert!(
+        rt.state.route == Route::Albums,
+        "still on the Albums page before the click"
+    );
+    let (x, y) = rt
+        .find("Zephyr Quartet")
+        .expect("the album card's artist subtitle is a findable link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking the card's artist name navigates to the artist page, not the album"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
+}
+
+/// Clicking the playing track's artist (on the Now Playing page / player bar / queue
+/// row, which share the artist-link helper) navigates to that artist's page.
+#[test]
+fn clicking_the_now_playing_artist_opens_that_artist() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Solo");
+    t.artist = Some("Zephyr Quartet".into());
+    t.artists = Vec::new();
+    s.library = vec![t];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    s.route = Route::NowPlaying;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::NowPlaying,
+        "still on Now Playing before the click"
+    );
+    let (x, y) = rt
+        .find("Zephyr Quartet")
+        .expect("the playing track's artist is a findable link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking the now-playing artist navigates to the artist page"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
+}
+
+/// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
+/// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
+/// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same
+/// album), the "don't crossfade when the cover doesn't change" case.
+#[test]
+fn np_crossfade_fades_across_albums_but_not_within_one() {
+    use crate::state_ops::tick_np_crossfade;
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    let a = ids[0];
+    let seed_a = generated_seed_for_track(&s, a);
+    let other_album = ids
+        .iter()
+        .copied()
+        .find(|&i| generated_seed_for_track(&s, i) != seed_a)
+        .expect("a track in a different album (different cover)");
+
+    // Settle on `a` (a big step completes the fade-in at once).
+    s.now_playing_id = Some(a);
+    assert!(
+        !tick_np_crossfade(&mut s, 1.0),
+        "first fade completes in one big step"
+    );
+    assert_eq!(s.np_cover_shown, Some(a));
+    assert_eq!(s.np_cover_fade, 1.0);
+
+    // DIFFERENT album -> crossfade: the old becomes `prev`, the fade restarts and is partway.
+    // The incoming cover is decoded (`np_cover_ready`), so the crossfade runs rather than holding
+    // the old on top (the hold is exercised separately below).
+    s.now_playing_id = Some(other_album);
+    s.np_cover_ready.set(true);
+    let still = tick_np_crossfade(&mut s, 0.05);
+    assert_eq!(
+        s.np_cover_prev,
+        Some(a),
+        "the outgoing cover is kept to fade out"
+    );
+    assert_eq!(s.np_cover_shown, Some(other_album));
+    assert!(
+        s.np_cover_fade > 0.0 && s.np_cover_fade < 1.0,
+        "mid-fade progress: {}",
+        s.np_cover_fade
+    );
+    assert!(still, "still animating mid-fade (keeps the poll waking)");
+    tick_np_crossfade(&mut s, 1.0); // finish
+
+    // SAME album as the current -> NO crossfade: swap instantly, fade stays settled, no `prev`.
+    let cur = s.np_cover_shown.unwrap();
+    let same_as_cur = ids
+        .iter()
+        .copied()
+        .find(|&i| i != cur && generated_seed_for_track(&s, i) == generated_seed_for_track(&s, cur))
+        .expect("another track in the current album");
+    s.now_playing_id = Some(same_as_cur);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.05),
+        "same-album change does not animate"
+    );
+    // The shown cover is HELD at the album's current cover (NOT advanced to `same_as_cur`), so the
+    // hero image stays a decoded cache hit and never blinks through a re-decode; only the title/
+    // artist change, and those follow `now_playing_id` in `cover_hero`.
+    assert_eq!(
+        s.np_cover_shown,
+        Some(cur),
+        "the cover is held within the album (no re-decode blink)"
+    );
+    assert_ne!(
+        s.np_cover_shown,
+        Some(same_as_cur),
+        "the cover is NOT re-resolved for the same-album track"
+    );
+    assert_eq!(s.np_cover_prev, None, "no outgoing cover to fade");
+    assert_eq!(s.np_cover_fade, 1.0, "no crossfade within an album");
+}
+
+/// The cross-album crossfade HOLDS the outgoing cover fully opaque until the incoming one has a
+/// decoded tier (`np_cover_ready`), so the old never fades out into a not-yet-decoded (dark) new
+/// cover. The hold is bounded so an undecodable cover still releases.
+#[test]
+fn np_crossfade_holds_the_old_cover_until_the_new_one_has_a_tier() {
+    use crate::state_ops::tick_np_crossfade;
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    let a = ids[0];
+    let seed_a = generated_seed_for_track(&s, a);
+    let b = ids
+        .iter()
+        .copied()
+        .find(|&i| generated_seed_for_track(&s, i) != seed_a)
+        .expect("a different-album track");
+    s.now_playing_id = Some(a);
+    tick_np_crossfade(&mut s, 1.0); // settle on a
+
+    // Change to b, but b's cover has NOT decoded: the fade HOLDS at 0 (old cover stays on top).
+    s.now_playing_id = Some(b);
+    s.np_cover_ready.set(false);
+    assert!(
+        tick_np_crossfade(&mut s, 0.05),
+        "keeps waking while it holds"
+    );
+    assert_eq!(
+        s.np_cover_fade, 0.0,
+        "the old cover holds; it never fades out into a dark, undecoded new cover"
+    );
+    assert_eq!(
+        s.np_cover_prev,
+        Some(a),
+        "the old cover is still the one shown"
+    );
+
+    // Once b's cover has a tier, the crossfade runs.
+    s.np_cover_ready.set(true);
+    tick_np_crossfade(&mut s, 0.05);
+    assert!(
+        s.np_cover_fade > 0.0,
+        "the crossfade runs once the incoming cover is ready: {}",
+        s.np_cover_fade
+    );
+}
+
+/// Regression (bug a + b): two ARTED tracks of ONE album now resolve to a single durable
+/// `AlbumCover` key (via [`album_ref`](soul_player_host::TrackView::album_ref)), so skipping between
+/// them HOLDS the hero -- no re-decode, no fade, an instant cache hit -- instead of re-loading one
+/// shared album picture per track. (They formerly keyed per track id and needlessly re-faded.)
+#[test]
+fn arted_tracks_sharing_an_album_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32| TrackView {
+        id,
+        artist: Some(std::sync::Arc::from("Black Country, New Road")),
+        album: Some(std::sync::Arc::from("Live at Bush Hall")),
+        album_key: 10, // SAME album ...
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 1,
+            album_uid: 10, // ... SAME durable album identity -> one AlbumCover key
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2)];
+
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0); // settle on track 1
+    assert_eq!(s.np_cover_shown, Some(1));
+
+    // Jump to another track of the SAME album: both request the one shared AlbumCover, so the hero
+    // holds its decoded cache hit (only the text follows `now_playing_id`).
+    s.now_playing_id = Some(2);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.01),
+        "same-album arted tracks share one AlbumCover; the hero holds (no animation)"
+    );
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "the shared album cover is HELD (no re-decode blink)"
+    );
+    assert_eq!(s.np_cover_prev, None, "no crossfade for one shared cover");
+}
+
+/// Two ARTED tracks in DIFFERENT albums resolve to different `AlbumCover` keys, so the hero
+/// cross-dissolves between them (the counterpart to the same-album hold above).
+#[test]
+fn arted_tracks_in_different_albums_swap_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32, album_uid: u32, album: &str| TrackView {
+        id,
+        album: Some(std::sync::Arc::from(album)),
+        album_key: album_uid,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 1,
+            album_uid,
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1, 10, "First"), arted(2, 20, "Second")];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(2),
+        "different albums have different covers; the hero swaps"
+    );
+    assert_eq!(s.np_cover_prev, Some(1), "the old cover crossfades out");
+}
+
+/// Two ARTED tracks of ONE album on an EPHEMERAL source (`source_uid == 0`, no durable `album_ref`)
+/// route to distinct per-track `TrackCover(id)`s, yet they show the SAME album cover, so the hero
+/// still HOLDS: `np_covers_match`'s same-`album_key` fallback catches them even though their
+/// requests differ. (Regression guard for a scan/drop-in library re-fading on every same-album skip.)
+#[test]
+fn arted_tracks_without_album_identity_still_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let arted = |id: u32| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("Live at Bush Hall")),
+        album_key: 10, // SAME album, but album_ref is None (ephemeral) -> per-track TrackCover
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2)];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    assert!(
+        !tick_np_crossfade(&mut s, 0.01),
+        "same-album tracks share one cover even without album_ref; the hero holds (no animation)"
+    );
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "the shared album cover is held (no re-decode blink)"
+    );
+    assert_eq!(
+        s.np_cover_prev, None,
+        "no crossfade for one shared album cover"
+    );
+}
+
+/// Two ART-LESS tracks of the SAME album show the SAME generated gradient, so the hero is correctly
+/// HELD (no crossfade) when skipping between them: the counterpart to the per-track-art case above.
+#[test]
+fn art_less_tracks_of_one_album_hold_the_hero_cover() {
+    use crate::state_ops::tick_np_crossfade;
+    let art_less = |id: u32| TrackView {
+        id,
+        artist: Some(std::sync::Arc::from("Some Artist")),
+        album: Some(std::sync::Arc::from("Untitled")),
+        album_key: 7,
+        has_art: false, // both fall back to the album's generated gradient
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![art_less(1), art_less(2)];
+    s.now_playing_id = Some(1);
+    tick_np_crossfade(&mut s, 1.0);
+    assert_eq!(s.np_cover_shown, Some(1));
+    s.now_playing_id = Some(2);
+    tick_np_crossfade(&mut s, 0.01);
+    assert_eq!(
+        s.np_cover_shown,
+        Some(1),
+        "art-less same-album tracks share one gradient; the hero holds"
+    );
+    assert_eq!(s.np_cover_prev, None, "no crossfade for the same cover");
+}
+
+/// Cross-surface cache reuse (bug b): every track of one arted album resolves to the SAME
+/// `AlbumCover` request, so the Now Playing hero, the album detail hero, the grid card, the track
+/// rows and the full-screen viewer all key the cache identically. A cover decoded on one surface is
+/// an instant cache HIT on the next, and only one thumb is stored per album (not one per track id).
+#[test]
+fn arted_album_tracks_share_one_cover_request_across_surfaces() {
+    use crate::media::MediaRequest;
+    use crate::views::player::cover_request;
+    let arted = |id: u32| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("OK Computer")),
+        album_key: 42,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid: 42,
+        }),
+        has_art: true,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![arted(1), arted(2), arted(3)];
+    let r1 = cover_request(&s, 1);
+    assert_eq!(
+        r1,
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 42,
+        },
+        "an arted track routes through its album's durable cover key"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        r1,
+        "every track of the album shares ONE request ..."
+    );
+    assert_eq!(
+        cover_request(&s, 3),
+        r1,
+        "... so all surfaces hit one cache entry"
+    );
+}
+
+/// `cover_request` routing: an art-less LOCAL track goes straight to its seeded `Generated` gradient
+/// (no probe decode), and an arted track with no durable album identity (ephemeral `source_uid == 0`)
+/// falls back to the per-track `TrackCover`.
+#[test]
+fn cover_request_routes_art_less_to_generated_and_ephemeral_to_track_cover() {
+    use crate::media::MediaRequest;
+    use crate::views::player::{cover_request, generated_seed_for_track};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        TrackView {
+            id: 1,
+            album: Some(std::sync::Arc::from("Untitled")),
+            album_key: 1,
+            has_art: false, // local art-less -> Generated, no probe
+            ..Default::default()
+        },
+        TrackView {
+            id: 2,
+            album: Some(std::sync::Arc::from("Bootleg")),
+            album_key: 2,
+            has_art: true, // arted, but album_ref is None (ephemeral) -> TrackCover
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        cover_request(&s, 1),
+        MediaRequest::Generated(generated_seed_for_track(&s, 1).unwrap()),
+        "art-less local track -> seeded generated gradient"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        MediaRequest::TrackCover(2),
+        "arted ephemeral track (no album_ref) -> per-track cover"
+    );
+}
+
+/// Every existing track gets a generated-cover seed, so an art-less track shows our generated
+/// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
+/// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.
+#[test]
+fn an_art_less_track_always_has_a_generated_cover_seed() {
+    use crate::views::player::generated_seed_for_track;
+    let mut s = State::new(PlayerHandle::offline());
+    // A track stripped of ALL text metadata: previously this yielded `None` (-> music-note tile).
+    let mut bare = album_track(1, "x");
+    bare.album = None;
+    bare.artist = None;
+    bare.title = None;
+    // A second bare track with a different id gets a DISTINCT gradient (its own seed).
+    let mut bare2 = album_track(2, "y");
+    bare2.album = None;
+    bare2.artist = None;
+    bare2.title = None;
+    s.library = vec![bare, bare2];
+    assert!(
+        generated_seed_for_track(&s, 1).is_some(),
+        "a track with no album/artist/title still gets a generated-cover seed",
+    );
+    assert_ne!(
+        generated_seed_for_track(&s, 1),
+        generated_seed_for_track(&s, 2),
+        "two metadata-less tracks get distinct id-derived gradients",
     );
     assert!(
-        (hero[2] - 300.0).abs() < 2.0,
-        "narrow: the cover hero should be its mobile width (300pt), got {}",
-        hero[2]
+        generated_seed_for_track(&s, 999).is_none(),
+        "a nonexistent track id has no seed (nothing to show)",
+    );
+}
+
+/// Mid-fade, the page draws BOTH covers: the new one (`np-cover-cur`) and the outgoing one
+/// (`np-cover-prev`) fading out over it, so the change reads as a cross-dissolve, not a cut.
+#[test]
+fn now_playing_draws_both_covers_during_a_crossfade() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let _locale = config::use_test_locale("en");
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_width = 240.0;
+    s.sidebar_collapsed = false;
+    seed_demo_library(&mut s);
+    scene_now_playing(&mut s);
+    let a = s
+        .now_playing_id
+        .expect("the scene seeds a now-playing track");
+    let b = s
+        .library
+        .iter()
+        .map(|t| t.id)
+        .find(|&i| i != a)
+        .expect("the demo library has a second track");
+    // Put the crossfade explicitly mid-way (small fade so a poll step can't finish it this frame).
+    s.np_cover_prev = Some(a);
+    s.np_cover_shown = Some(b);
+    s.np_cover_fade = 0.2;
+
+    let mut rt = Runtime::new(s, view, (1600.0, 900.0), env);
+    rt.frame(0.0);
+    let cur = rt.presented("np-cover-cur");
+    let prev = rt.presented("np-cover-prev");
+    assert!(
+        cur.is_some() && prev.is_some(),
+        "both the new (cur) and outgoing (prev) covers draw mid-crossfade: cur={cur:?} prev={prev:?}"
+    );
+    // The outgoing cover is partway faded out (opacity strictly between 0 and 1).
+    let prev_op = prev.unwrap().1;
+    assert!(
+        prev_op > 0.0 && prev_op < 1.0,
+        "the outgoing cover is mid-fade, opacity {prev_op}"
     );
 }
 
@@ -522,749 +1079,6 @@ fn every_page_is_responsive_across_widths_and_on_resize_down() {
     );
 }
 
-/// End-to-end 1M-track profiling run. `#[ignore]` (slow: it builds a million
-/// synthetic tracks); run with:
-///   `cargo test -p soul-player-rune bench_browse_1m -- --ignored --nocapture`
-///
-/// Drives the REAL top-level [`view`] through the `Runtime` at a million tracks and
-/// reports, per browse page: the COLD first-frame cost (which builds that page's
-/// memoized grouping/filter) vs the WARM steady-state frame time (the "is it smooth
-/// at 1M?" number), and ALLOCATIONS PER WARM FRAME (the per-frame memoization holds
-/// iff this is ~0, no re-grouping/re-filtering/clone churn). Plus a resident-memory
-/// estimate for the view model. Not an assertion harness; it prints a report for a
-/// human to read, alongside the `bench_*_at_scale` micro-benchmarks it complements.
-#[test]
-#[ignore]
-fn bench_browse_1m_end_to_end() {
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    const N: u32 = 1_000_000;
-    // Realistic fan-out: ~12 tracks/album, ~8 albums/artist, 10 genres
-    // => ~83k albums, ~10.4k artists, 10 genres at 1M (the string-interning target).
-    let lib: Vec<TrackView> = (0..N)
-        .map(|i| {
-            let album = i / 12;
-            let artist = album / 8;
-            TrackView {
-                id: i,
-                title: Some(format!("Track {i}")),
-                artist: Some(Arc::from(format!("Artist {artist}"))),
-                album: Some(Arc::from(format!("Album {album}"))),
-                genre: Some(Arc::from(format!("Genre {}", artist % 10))),
-                duration_secs: 180.0,
-                remote_source: None,
-                original_date: 0,
-                release_date: 0,
-                loudness: None,
-                format: None,
-                album_key: album,
-                ..Default::default()
-            }
-        })
-        .collect();
-
-    // ---- Resident view-model footprint (the dominant terms) ----
-    let n = N as usize;
-    let struct_sz = std::mem::size_of::<TrackView>();
-    let vec_mb = (n * struct_sz) as f64 / 1e6;
-    // Unique titles ("Track {i}"): heap content only (the 24-byte String header sits
-    // inside the struct). Averaged over an even sample.
-    let sample: Vec<usize> = (0..N)
-        .step_by(n / 200)
-        .map(|i| format!("Track {i}").len())
-        .collect();
-    let title_mb = (sample.iter().sum::<usize>() as f64 / sample.len() as f64) * n as f64 / 1e6;
-    // Interned artist/album/genre: each DISTINCT value stored once (16-byte Arc
-    // header + content). The 16-byte fat pointers per field are already in struct_sz.
-    let distinct_mb = ((n / 96) * (16 + 12) + (n / 12) * (16 + 11) + 10 * (16 + 7)) as f64 / 1e6;
-    eprintln!(
-        "\nRESIDENT view model @ {N} tracks: {vec_mb:.0} MB structs ({struct_sz} B/TrackView) + \
-             {title_mb:.0} MB unique titles + {distinct_mb:.1} MB interned artist/album/genre \
-             = ~{:.0} MB. Grouping caches add O(distinct), bounded, built lazily per page.\n",
-        vec_mb + title_mb + distinct_mb
-    );
-
-    // ---- Frame-time + allocations per browse page ----
-    let mut s = State::new(PlayerHandle::offline());
-    s.library = lib;
-    let env = Env {
-        system_dark: true,
-        scale: 2.0,
-    };
-    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
-
-    let warm_avg = |rt: &mut Runtime<State>, frames: u32| -> Duration {
-        let t = Instant::now();
-        for i in 0..frames {
-            rt.frame(f64::from(i) * 0.016);
-        }
-        t.elapsed() / frames
-    };
-
-    for (label, route) in [
-        ("Library (tracks)", Route::Library),
-        ("Albums", Route::Albums),
-        ("Artists", Route::Artists),
-        ("Genres", Route::Genres),
-    ] {
-        rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
-        let t = Instant::now();
-        rt.frame(1000.0); // COLD: builds this page's memoized grouping / filter
-        let cold = t.elapsed();
-        let avg = warm_avg(&mut rt, 60); // WARM steady-state
-        // A COMMITTING frame: `invalidate` re-runs the view, which is what a playback
-        // tick does ~8x/sec. This is the per-frame cost that matters DURING use; a
-        // non-committing frame hides it. With `virtual_rows_version` in place this is
-        // O(window), not the O(count) per-row re-keying it was.
-        rt.invalidate();
-        let (_, p) = alloc_probe::measure(|| rt.frame(9999.0));
-        eprintln!(
-            "{label:<18} cold {cold:>11.2?}   warm {avg:>9.2?}/frame   allocs/committing-frame {}",
-            p.allocs
-        );
-    }
-
-    // ---- A search keystroke on the Tracks page: re-filter 1M once, memoized after ----
-    rt.update(|s: &mut State, _tx: &mut Tx| {
-        s.route = Route::Library;
-        s.library_search = rune::TextEdit::new("track 5");
-    });
-    let t = Instant::now();
-    rt.frame(5000.0); // COLD: visible_tracks re-filters the whole library once
-    let search_cold = t.elapsed();
-    let search_warm = warm_avg(&mut rt, 30);
-    eprintln!(
-        "search 'track 5'   cold-filter {search_cold:>11.2?}   warm {search_warm:>9.2?}/frame\n"
-    );
-}
-
-/// NAV-INSTANT benchmark (nav-latency-report B1/B2): click -> first-paint and click ->
-/// content-ready for the browse pages, driving the REAL top-level [`view`] through the
-/// `Runtime`. Per route it reports three figures:
-///
-/// * cold-first-paint = the first `rt.frame()` after `s.route = route` on the FIRST visit. It
-///   additionally pays the ONE-TIME, per-library grouping cold-fill (the diagnosis' secondary
-///   2b / F3 cost) on top of mounting + laying out the page. Reported, not gated.
-/// * re-nav-first-paint = the same nav after the page has been visited once (grouping warm):
-///   this isolates the COVER-INDEPENDENT first paint F1 guarantees (the diagnosis' "re-nav
-///   stays instant, size-independent" case). GATED below. BEFORE the fix, this frame paid up to
-///   two blocking `host.art` reads PER visible tile (~30-40 USB-drive cover reads) = the
-///   "noticeable moment"; now the covers stream in async and the frame never touches disk.
-/// * content-ready = settle the decode pool (pump every scheduled cover) + one frame: how long
-///   the first screenful of covers takes to resolve on the 3..6-worker pool.
-///
-/// B1 (synthetic, offline host): always runs. The offline host answers `host.art` instantly
-/// (None), so this layer measures the CPU mount/layout cost, NOT cover I/O (the real cover-I/O
-/// regression gate is the arch test + the F1 stamp test). The re-nav budget is gated at the
-/// Genshin-complaint scale (2047), where it is well under a frame. B2 (the REAL library,
-/// `SOUL_MEDIA_BENCH_LIB`, default `E:\audio-library`, READ-ONLY): opens the library through
-/// the host so `host.art` serves real embedded covers, and reports the real cold content-ready;
-/// skipped (printed) when the library is absent.
-///
-/// `#[ignore]`, release: run with (note `--bin soul-player` avoids rebuilding the normal release
-/// bin, which may be running and locked):
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_nav_first_paint -- --ignored --nocapture`.
-#[test]
-#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_nav_first_paint() {
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    /// One cold / re-nav / content-ready pass over the browse routes for an already-built
-    /// State. `budget_ms` gates the RE-NAV first-paint (where set); the cold first paint and
-    /// content-ready are reported.
-    /// Seed a playlist of the first `count` library tracks (fabricated locators so it
-    /// is non-empty for the offline synthetic host too), for the Playlist route.
-    fn seed_playlist(s: &mut State, count: usize) -> playlists::PlaylistId {
-        let pid = s.playlists.create("Bench Mix");
-        let ids: Vec<u32> = s.library.iter().take(count).map(|t| t.id).collect();
-        let entries: Vec<(soul_player_host::TrackLocator, _)> = ids
-            .iter()
-            .filter_map(|&id| {
-                let v = s.track(id)?;
-                let snapshot = v.snapshot();
-                let locator =
-                    s.host
-                        .locator_of(id)
-                        .unwrap_or(soul_player_host::TrackLocator::Local {
-                            path: format!("/bench/{id}.flac"),
-                        });
-                Some((locator, snapshot))
-            })
-            .collect();
-        for (locator, snapshot) in entries {
-            s.playlists.add_entry(
-                pid,
-                soul_player_host::PlaylistEntry {
-                    locator,
-                    snapshot,
-                    mbid: None,
-                    track_ref: None,
-                    audio_key: None,
-                },
-            );
-        }
-        pid
-    }
-
-    /// Point `open_album` / `open_artist` / `open_playlist` at a real target for a
-    /// detail route (the grid groupings are warm by the time the loop reaches a detail
-    /// route, so reading them here is a cache hit, not a cold build).
-    fn setup_route(s: &mut State, route: Route, pid: playlists::PlaylistId) {
-        match route {
-            Route::Album => s.open_album = s.grouped_albums().first().map(|a| a.open_ref()),
-            Route::Artist => {
-                s.open_artist = s.grouped_artists().first().map(|a| a.name.clone());
-            }
-            Route::Playlist => s.open_playlist = Some(pid),
-            _ => {}
-        }
-    }
-
-    fn run(label: &str, mut s: State, budget_ms: Option<f64>) {
-        s.media.wire(Arc::new(|| {})); // memory + pool (disk is skipped under cfg(test))
-        // NOTE: the warmer is left UNWIRED here, so the `*_ready` accessors build
-        // synchronously: this keeps the cold-first-paint a faithful RAW baseline (the
-        // one-time O(library) build) and the re-nav the warm steady state. The
-        // skeleton-first + pre-warmed path is measured separately in `run_prewarm`.
-        let pid = seed_playlist(&mut s, 24);
-        s.route = Route::Home;
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
-        rt.frame(0.0); // mount the chrome once so we time the NAV, not first startup
-        rt.frame(0.016);
-        // `gate` = enforce the <16 ms re-nav budget on this route. Every route is gated:
-        // a re-nav paints a warm (or library-independent) page, which must land within a
-        // frame. Settings is a large static form (~2 ms, well under budget), gated like the
-        // rest so a regression that put blocking work on its re-nav would fail the budget.
-        for (name, route, gate) in [
-            ("Albums", Route::Albums, true),
-            ("Artists", Route::Artists, true),
-            ("Tracks", Route::Library, true),
-            ("Album", Route::Album, true),
-            ("Artist", Route::Artist, true),
-            ("Playlist", Route::Playlist, true),
-            ("Settings", Route::Settings, true),
-            ("Home", Route::Home, true),
-        ] {
-            rt.update(move |s: &mut State, _tx: &mut Tx| setup_route(s, route, pid));
-            // COLD first visit: the first frame ALSO builds this page's memoized grouping /
-            // resolution (a ONE-TIME, per-library cost) on top of mounting + laying out the
-            // page. Reported, not gated. (The grid groupings are already warm once the loop
-            // reaches a detail route, so a detail COLD isolates its own build: scan model /
-            // playlist resolution / album page.)
-            rt.update(|s: &mut State, _tx: &mut Tx| s.route = route);
-            let t = Instant::now();
-            rt.frame(1.0);
-            let cold = t.elapsed();
-            // content-ready: pump the visible covers (async decode on the pool) + one frame.
-            let t = Instant::now();
-            rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
-            rt.frame(2.0);
-            let content_ready = t.elapsed();
-            // RE-NAV: leave to Home, then return, repeated; the grouping is now warm, so this
-            // isolates the COVER-INDEPENDENT first paint (F1). GATED on the BEST of three
-            // samples, so a one-off scheduler hiccup does not flake CI while a real regression
-            // (blocking work back on the view build) still fails every sample.
-            let mut renav = std::time::Duration::MAX;
-            for _ in 0..3 {
-                rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
-                rt.frame(3.0);
-                rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
-                let t = Instant::now();
-                rt.frame(4.0);
-                renav = renav.min(t.elapsed());
-            }
-            eprintln!(
-                "[nav {label}] {name:<8} cold-first-paint {cold:>9.2?}   re-nav-first-paint {renav:>9.2?}   content-ready {content_ready:>9.2?}"
-            );
-            if let Some(budget) = budget_ms.filter(|_| gate) {
-                let ms = renav.as_secs_f64() * 1000.0;
-                // The budget is a RELEASE figure; a debug build is unoptimized (~50-100x
-                // slower), so gate the assert on release only and just report in debug. Run
-                // `--release` to enforce it (the CI gate runs it in release).
-                if cfg!(debug_assertions) {
-                    if ms >= budget {
-                        eprintln!(
-                            "    (debug build: re-nav {ms:.2} ms over the {budget:.0} ms RELEASE budget, expected; run --release to gate)"
-                        );
-                    }
-                } else {
-                    assert!(
-                        ms < budget,
-                        "[nav {label}] {name} re-nav first-paint {ms:.2} ms exceeds the \
-                             {budget:.0} ms budget: a re-nav must paint within a frame, so a \
-                             regression here means blocking work (cover I/O) crept back onto the view."
-                    );
-                }
-            }
-            rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Home);
-            rt.frame(5.0);
-        }
-    }
-
-    /// Skeleton-first + pre-warmed measurement for the five cold-first-visit pages (F-P1),
-    /// including Home (the DEFAULT landing route, whose cold first paint builds BOTH the
-    /// album and artist groupings), with the warmer WIRED so the off-thread build path is
-    /// exercised. This is where a COLD Home landing is actually measured: the `run` loop
-    /// above mounts the chrome at `Route::Home` first (pre-warming it), so its re-nav "Home"
-    /// entry can never prove a cold Home fix; here Home is mounted on a neutral route and
-    /// navigated to cold, so a regression to a synchronous Home would redden its gate. Per
-    /// page it reports two figures:
-    ///
-    /// * `raw-cold` = the first frame at the page on a cold cache: the warmer has not
-    ///   landed, so the view paints a SKELETON (no O(library) build on the UI thread).
-    ///   Reported, not gated (it carries route-transition noise).
-    /// * `pre-warmed` = after the warmer (and covers) settle: the real page, windowed,
-    ///   covers cached. GATED (`<16` ms) on the synthetic layer; this is the steady state,
-    ///   the tripwire that reddens if the synchronous O(library) build returns to the view.
-    ///
-    /// The real library prints both as NON-gated baselines (`gated` = false).
-    fn run_prewarm(label: &str, make: impl Fn() -> State, gated: bool) {
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        for (name, route) in [
-            ("Albums", Route::Albums),
-            ("Artists", Route::Artists),
-            ("Album", Route::Album),
-            ("Playlist", Route::Playlist),
-            // Home is the DEFAULT landing route: its cold first paint builds BOTH the album
-            // and artist groupings, so gate it here (a synchronous Home would blow 16 ms).
-            ("Home", Route::Home),
-        ] {
-            let mut s = make();
-            s.media.wire(Arc::new(|| {}));
-            s.warmer.wire(); // the off-thread browse-model builder (F-P1)
-            let pid = seed_playlist(&mut s, 24);
-            // Targets for the detail routes WITHOUT warming the grid grouping: a manual
-            // album ref / artist name, so the cold cache below is genuinely cold.
-            if route == Route::Album {
-                s.open_album = s.library.first().and_then(|t| {
-                    t.album.as_deref().map(|name| AlbumRef {
-                        key: t.album_key,
-                        name: name.to_string(),
-                        album: t.album_ref,
-                    })
-                });
-            }
-            s.open_playlist = Some(pid);
-            // Mount the chrome on a NEUTRAL, light route (the Tracks list touches no album
-            // / artist grouping), so the grouping / resolution is still cold when we
-            // navigate to the page but the mount cost does not pollute the cold paint.
-            s.route = Route::Library;
-            let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
-            rt.frame(0.0);
-            rt.frame(0.016);
-            // RAW COLD: first paint at the page, warmer not yet landed -> a skeleton.
-            rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
-            let t = Instant::now();
-            rt.frame(1.0);
-            let raw_cold = t.elapsed();
-            // Let the off-thread builds (grouping / resolution, then the scan model the
-            // real album frame kicks) and the covers settle, then measure the warm frame.
-            rt.update(|s: &mut State, _tx: &mut Tx| {
-                s.settle_warm();
-                s.media.settle();
-            });
-            rt.frame(1.5);
-            rt.update(|s: &mut State, _tx: &mut Tx| {
-                s.settle_warm();
-                s.media.settle();
-            });
-            // The warm steady-state paint, BEST of three (like the re-nav gate), so a
-            // one-off scheduler hiccup does not flake the budget while a real regression
-            // (synchronous build / blocking cover read) still fails every sample.
-            let mut prewarmed = std::time::Duration::MAX;
-            for i in 0..3 {
-                rt.invalidate();
-                let t = Instant::now();
-                rt.frame(2.0 + i as f64);
-                prewarmed = prewarmed.min(t.elapsed());
-            }
-            eprintln!(
-                "[nav-prewarm {label}] {name:<8} raw-cold(skeleton) {raw_cold:>9.2?}   pre-warmed {prewarmed:>9.2?}"
-            );
-            // GATE the pre-warmed first-paint (the <16 ms steady state once the off-thread
-            // build + covers have landed): the tripwire that goes red if the synchronous
-            // O(library) build (or a blocking per-tile cover read) returns to the view. The
-            // raw-cold skeleton paint is REPORTED, not gated: it is subject to mount /
-            // route-transition noise, and the skeleton-first behaviour itself is pinned by
-            // the always-run `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`.
-            if gated && !cfg!(debug_assertions) {
-                let pw = prewarmed.as_secs_f64() * 1000.0;
-                assert!(
-                    pw < 16.0,
-                    "[nav-prewarm {label}] {name} pre-warmed first-paint {pw:.2} ms exceeds \
-                         16 ms: once the off-thread build has landed the page must paint within a \
-                         frame (did the synchronous O(library) build return to the view?)."
-                );
-            }
-        }
-    }
-
-    fn synth_lib(n: u32) -> Vec<TrackView> {
-        (0..n)
-            .map(|i| {
-                let album = i / 12;
-                let artist = album / 8;
-                TrackView {
-                    id: i,
-                    title: Some(format!("Track {i}")),
-                    artist: Some(Arc::from(format!("Artist {artist}"))),
-                    album: Some(Arc::from(format!("Album {album}"))),
-                    genre: Some(Arc::from(format!("Genre {}", artist % 10))),
-                    duration_secs: 180.0,
-                    album_key: album,
-                    ..Default::default()
-                }
-            })
-            .collect()
-    }
-
-    // ---- B1: synthetic, offline host (always runs) ----------------------------------------
-    // NOTE: the offline host answers `host.art` instantly (None), so this layer measures the
-    // CPU mount/layout/grouping cost, NOT cover I/O (the real cover-I/O regression gate is the
-    // arch test `no_blocking_media_or_file_io_on_the_ui_thread_in_views` + the F1 stamp test).
-    // The re-nav budget is gated at the Genshin-complaint scale (2047), where it is well under
-    // a frame; the larger scale is reported (its cold first paint pays a bigger one-time
-    // grouping cold-fill, and the 50k Tracks LIST mount is a heavier, pre-existing CPU cost
-    // that list-virtualization tuning / F3 owns, unrelated to this change).
-    for &n in &[2_047u32, 50_000] {
-        let mut s = State::new(PlayerHandle::offline());
-        s.library = synth_lib(n);
-        let budget = (n <= 2_047).then_some(16.0);
-        run(&format!("synthetic n={n}"), s, budget);
-    }
-    // Skeleton-first + pre-warmed gates (F-P1), gated at the Genshin-complaint scale.
-    run_prewarm(
-        "synthetic n=2047",
-        || {
-            let mut s = State::new(PlayerHandle::offline());
-            s.library = synth_lib(2_047);
-            s
-        },
-        true,
-    );
-
-    // ---- B2: the REAL library (read-only), if present -------------------------------------
-    let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
-        || std::path::PathBuf::from("E:/audio-library"),
-        std::path::PathBuf::from,
-    );
-    if root.is_dir() {
-        let host = PlayerHandle::offline();
-        match host.open_folder(&root) {
-            Ok(views) if !views.is_empty() => {
-                eprintln!(
-                    "[nav real] library {} -- {} tracks (real embedded covers, read-only)",
-                    root.display(),
-                    views.len()
-                );
-                // Pre-warmed/skeleton baselines on the REAL library (NON-gated: the real
-                // one-time build cost stays visible without flaking CI). Clone the host +
-                // views so each page gets a fresh, genuinely-cold State.
-                let host_c = host.clone();
-                let views_c = views.clone();
-                run_prewarm(
-                    "real",
-                    move || {
-                        let mut s = State::new(host_c.clone());
-                        s.library = views_c.clone();
-                        s
-                    },
-                    false,
-                );
-                let mut s = State::new(host);
-                s.library = views;
-                run("real", s, None);
-            }
-            _ => eprintln!("[nav real] SKIP: could not open {}", root.display()),
-        }
-    } else {
-        eprintln!(
-            "[nav real] SKIP: {} absent (set SOUL_MEDIA_BENCH_LIB to a library root)",
-            root.display()
-        );
-    }
-}
-
-/// QUEUE-INSTANT benchmark (responsiveness-audit F-Q1 / §1b): a queue op -> the frame that
-/// repaints after it, and a steady playback tick over a populated queue, must each land within
-/// one 60 Hz frame (16 ms). BEFORE virtualizing + memoizing the rail (`views/queue.rs`), a
-/// populated queue rebuilt + laid out + text-shaped ~150 context rows on EVERY frame, so a
-/// queue op cost 13-34 ms (add-album up to 34) and every ~8 Hz playback tick paid the same;
-/// now the rail windows its rows (only the viewport's worth build) and a steady tick reuses
-/// every built row via its `memo`.
-///
-/// Routed on Home to isolate the sidebar rail. Covers are warmed (`media.settle`) so a steady
-/// tick has no pending decode and the memo holds. `#[ignore]`, release-gated (a debug build is
-/// ~50-100x slower, so it only REPORTS there); run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_queue_op_latency -- --ignored --nocapture`.
-#[test]
-#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
-fn bench_queue_op_latency() {
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    const BUDGET_MS: f64 = 16.0;
-
-    fn gate(label: &str, name: &str, ms: f64) {
-        if cfg!(debug_assertions) {
-            if ms >= BUDGET_MS {
-                eprintln!(
-                    "    (debug build: {name} {ms:.2} ms over the {BUDGET_MS:.0} ms RELEASE budget, expected; run --release to gate)"
-                );
-            }
-        } else {
-            assert!(
-                ms < BUDGET_MS,
-                "[queue {label}] {name} {ms:.2} ms exceeds the {BUDGET_MS:.0} ms frame budget: \
-                     a queue op / steady tick must repaint within a frame (is the rail still \
-                     virtualized + memoized?)"
-            );
-        }
-    }
-
-    fn measure_op(
-        rt: &mut Runtime<State>,
-        label: &str,
-        name: &str,
-        t: f64,
-        mutate: impl FnOnce(&mut State),
-    ) {
-        rt.update(move |s: &mut State, _tx: &mut Tx| mutate(s));
-        let start = Instant::now();
-        rt.frame(t);
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("[queue {label}] {name:<10} {ms:>8.2} ms");
-        gate(label, name, ms);
-    }
-
-    fn run(label: &str, mut s: State) {
-        s.media.wire(Arc::new(|| {}));
-        s.sidebar_collapsed = false;
-        s.route = Route::Home; // isolate the rail (audit §1b)
-        let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
-        assert!(ids.len() >= 20, "need a realistic library");
-        s.now_playing_id = ids.first().copied();
-        // A populated queue: 8 manual rows + a 1000-long context (the view caps the band at
-        // CONTEXT_CAP built rows; the model windows it).
-        s.up_next = ids.iter().skip(1).take(8).copied().collect();
-        s.context_ids = ids.iter().copied().cycle().take(1000).collect();
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
-        rt.frame(0.0);
-        rt.frame(0.016);
-        // Warm covers so a steady tick has no decode landing (the memo holds).
-        rt.update(|s: &mut State, _tx: &mut Tx| s.media.settle());
-        rt.frame(0.02);
-        rt.frame(0.03);
-
-        // Steady playback tick over the UNCHANGED queue: re-run the view (as a ~8 Hz tick
-        // does) and time the repaint; it must rebuild NO rows (the memo holds).
-        crate::views::queue::reset_row_builds();
-        rt.invalidate();
-        let start = Instant::now();
-        rt.frame(0.1);
-        let steady_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let steady_builds = crate::views::queue::row_builds();
-        eprintln!("[queue {label}] steady-tick {steady_ms:>8.2} ms ({steady_builds} row builds)");
-        gate(label, "steady-tick", steady_ms);
-        if !cfg!(debug_assertions) {
-            assert_eq!(
-                steady_builds, 0,
-                "[queue {label}] a steady tick rebuilt {steady_builds} rows: the rail's memo \
-                     must hold over an unchanged queue"
-            );
-        }
-
-        // Each op mutates the queue; time the frame that repaints after it.
-        let album: Vec<u32> = ids.iter().copied().take(12).collect();
-        measure_op(&mut rt, label, "add-album", 1.0, move |s: &mut State| {
-            s.up_next.extend(album);
-        });
-        measure_op(&mut rt, label, "add-track", 2.0, |s: &mut State| {
-            let v = s.up_next.first().copied().unwrap_or(0);
-            s.up_next.push(v);
-        });
-        measure_op(&mut rt, label, "play-next", 3.0, |s: &mut State| {
-            let v = s.up_next.first().copied().unwrap_or(0);
-            s.up_next.insert(0, v);
-        });
-        measure_op(&mut rt, label, "reorder", 4.0, |s: &mut State| {
-            if s.up_next.len() >= 2 {
-                s.up_next.swap(0, 1);
-            }
-        });
-        measure_op(&mut rt, label, "remove", 5.0, |s: &mut State| {
-            if !s.up_next.is_empty() {
-                s.up_next.remove(0);
-            }
-        });
-        measure_op(&mut rt, label, "clear", 6.0, |s: &mut State| {
-            s.up_next.clear();
-        });
-    }
-
-    // B1: synthetic, offline host (always runs) at Genshin scale and larger.
-    for &n in &[2_047u32, 50_000] {
-        let mut s = State::new(PlayerHandle::offline());
-        s.library = synth_tracks(n);
-        run(&format!("synthetic n={n}"), s);
-    }
-
-    // B2: the REAL library (read-only), if present (real embedded covers on the rail).
-    let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
-        || std::path::PathBuf::from("E:/audio-library"),
-        std::path::PathBuf::from,
-    );
-    if root.is_dir() {
-        let host = PlayerHandle::offline();
-        if let Ok(views) = host.open_folder(&root)
-            && !views.is_empty()
-        {
-            eprintln!(
-                "[queue real] library {} -- {} tracks (real embedded covers, read-only)",
-                root.display(),
-                views.len()
-            );
-            let mut s = State::new(host);
-            s.library = views;
-            run("real", s);
-        }
-    } else {
-        eprintln!("[queue real] SKIP: {} absent", root.display());
-    }
-}
-
-/// Diagnostic: breaks the 1M cold-open cost down by memoized method, to pinpoint
-/// what a page's first frame actually spends its time on. `#[ignore]`; run with
-/// `cargo test -p soul-player-rune --release bench_cold_open -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn bench_cold_open_breakdown_1m() {
-    use std::sync::Arc;
-    use std::time::Instant;
-    const N: u32 = 1_000_000;
-    let lib: Vec<TrackView> = (0..N)
-        .map(|i| {
-            let album = i / 12;
-            let artist = album / 8;
-            TrackView {
-                id: i,
-                title: Some(format!("Track {i}")),
-                artist: Some(Arc::from(format!("Artist {artist}"))),
-                album: Some(Arc::from(format!("Album {album}"))),
-                genre: Some(Arc::from(format!("Genre {}", artist % 10))),
-                duration_secs: 180.0,
-                remote_source: None,
-                original_date: 0,
-                release_date: 0,
-                loudness: None,
-                format: None,
-                album_key: album,
-                ..Default::default()
-            }
-        })
-        .collect();
-    let mut s = State::new(PlayerHandle::offline());
-    s.library = lib;
-    macro_rules! timed {
-        ($label:expr, $e:expr) => {{
-            let t = Instant::now();
-            let v = $e;
-            eprintln!("  {:<28} {:>10.2?}", $label, t.elapsed());
-            v
-        }};
-    }
-    eprintln!("\nCOLD (first call after a library load):");
-    let _ = timed!("library_fingerprint", s.library_fingerprint());
-    let _ = timed!("library_rc (deep clone?)", s.library_rc());
-    let _ = timed!("track_positions (hashmap)", s.track_positions());
-    let _ = timed!("visible_tracks(\"\")", s.visible_tracks(""));
-    let _ = timed!("grouped_albums", s.grouped_albums());
-    let _ = timed!("grouped_artists", s.grouped_artists());
-    let _ = timed!("grouped_genres", s.grouped_genres());
-    eprintln!("WARM (cache hit):");
-    let _ = timed!("library_rc", s.library_rc());
-    let _ = timed!("track_positions", s.track_positions());
-    let _ = timed!("grouped_albums", s.grouped_albums());
-
-    // Isolate the FRAME cost from the data-prep: s's caches are now all warm, so
-    // the first frame below pays only view() + layout, not the memoized rebuilds.
-    eprintln!("FRAME (data-prep already warm):");
-    let mut rt = Runtime::new(
-        s,
-        view,
-        (1280.0, 900.0),
-        Env {
-            system_dark: true,
-            scale: 2.0,
-        },
-    );
-    rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Library);
-    let (first_frame, ff_probe) = {
-        let t = Instant::now();
-        let (_, p) = alloc_probe::measure(|| rt.frame(1.0));
-        (t.elapsed(), p)
-    };
-    eprintln!(
-        "  {:<28} {:>10.2?}  ({} allocs)",
-        "first frame @1M (warm prep)", first_frame, ff_probe.allocs
-    );
-    let _ = timed!("second frame @1M (all warm)", rt.frame(2.0));
-    // A COMMITTING frame: `invalidate` forces the view to re-run, which is what a
-    // playback Tick does ~8x/sec. WITHOUT virtual_rows_version the tracks list
-    // re-keys all 1M rows (a format! per row) on every such commit.
-    rt.invalidate();
-    let (_, commit_probe) = alloc_probe::measure(|| rt.frame(10.0));
-    rt.invalidate();
-    let _ = timed!("committing frame @1M", rt.frame(11.0));
-    eprintln!("    (committing frame allocs: {})", commit_probe.allocs);
-
-    // Same first frame at a TINY library, to see whether the frame cost scales
-    // with N (a layout/virtual_rows O(library) cost) or is fixed framework warmup.
-    let mut s2 = State::new(PlayerHandle::offline());
-    s2.library = (0..1000u32)
-        .map(|i| TrackView {
-            id: i,
-            title: Some(format!("Track {i}")),
-            artist: Some(Arc::from("A")),
-            album: Some(Arc::from("Al")),
-            genre: Some(Arc::from("G")),
-            duration_secs: 1.0,
-            remote_source: None,
-            original_date: 0,
-            release_date: 0,
-            loudness: None,
-            format: None,
-            album_key: crate::views::albums::test_album_key(Some("Al")),
-            ..Default::default()
-        })
-        .collect();
-    let mut rt2 = Runtime::new(
-        s2,
-        view,
-        (1280.0, 900.0),
-        Env {
-            system_dark: true,
-            scale: 2.0,
-        },
-    );
-    rt2.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Library);
-    let _ = timed!("first frame @1k library", rt2.frame(1.0));
-    eprintln!();
-}
-
 #[test]
 fn prewarm_only_in_shared_mode_with_a_library() {
     // Pre-warm opens the output device at startup so the first play is instant. That's a
@@ -1318,6 +1132,37 @@ fn empty_library_points_to_sources() {
     assert!(
         rt.find("open-folder").is_none(),
         "the single-folder Open Folder button is gone"
+    );
+}
+
+/// Pressing the empty-state "Add source" button must land the user on the Music
+/// Data tab (where sources are actually added), not merely on Settings at
+/// whatever tab was last open, matching the title-bar's "open sources settings".
+#[test]
+fn add_source_button_opens_the_music_data_tab() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(
+        State::new(PlayerHandle::offline()),
+        view,
+        (1100.0, 720.0),
+        env,
+    );
+    // Start on a DIFFERENT settings tab, so the assertion proves the button
+    // actively selects Music Data rather than coasting on the default tab.
+    rt.state.settings_tab = SettingsTab::Appearance;
+    rt.frame(0.0);
+    click_key(&mut rt, "go-to-sources");
+    assert!(
+        matches!(rt.state.route, Route::Settings),
+        "Add source navigates into Settings"
+    );
+    assert_eq!(
+        rt.state.settings_tab,
+        SettingsTab::MusicData,
+        "Add source selects the Music Data (sources) tab, not the last-used tab"
     );
 }
 
@@ -1944,10 +1789,27 @@ fn click_key(rt: &mut Runtime<State>, key: &str) {
 /// x alone keeps scrolled content from reading as a failure.
 fn horizontal_overflows(rt: &Runtime<State>, viewport_w: f32) -> Vec<String> {
     const TOL: f32 = 1.0;
+    let els = rt.elements();
+    // A horizontal scroll viewport (Home's genre + crate filmstrips, `El::scroll_x`)
+    // lays its content out at its natural width, WIDER than the window, then clips and
+    // scrolls it. That content is no more "running off the window" than a vertical
+    // list's rows below the fold are, so exclude each horizontal scroller and its
+    // subtree, exactly as this check already tolerates vertical scroll by judging the
+    // X axis alone. A scroller's descendants carry its key in their `/`-joined `path`.
+    let hscroll_keys: Vec<String> = els
+        .iter()
+        .filter(|e| e.scroll_axes[0])
+        .filter_map(|e| e.key.clone())
+        .collect();
     let mut bad = Vec::new();
-    for e in rt.elements() {
+    for e in &els {
         // A node mid-exit or faded out is allowed off-stage.
         if e.exiting || e.opacity <= 0.01 {
+            continue;
+        }
+        // Itself a horizontal scroller, or inside one: its horizontal extent is managed
+        // by the filmstrip (clip + scroll), not an overflow bug.
+        if e.scroll_axes[0] || hscroll_keys.iter().any(|k| e.path.contains(k.as_str())) {
             continue;
         }
         let [x, _y, w, _h] = e.rect;
@@ -2789,7 +2651,10 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "no custom cover yet"
     );
 
@@ -2819,7 +2684,10 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
         "the crop dialogue renders"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "picking alone stores no cover (the crop confirm does)"
     );
 }
@@ -2913,7 +2781,10 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
         "the crop state is set (picking opens the crop step, not a direct cover set)"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "no cover is stored until the crop is confirmed"
     );
 
@@ -2928,8 +2799,8 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
     click_key(&mut rt, "artwork-crop-confirm");
     let stored = rt
         .state
-        .covers
-        .album_cover_path(&album_id)
+        .media
+        .custom_path(&views::detail_page::entity_of_album(&album_id))
         .expect("Set as cover stored a cropped cover");
     assert!(
         rt.state.artwork_crop.is_none(),
@@ -2959,7 +2830,10 @@ fn edit_artwork_crop_cancel_sets_no_cover() {
         "cancel closes the crop dialogue"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "cancelling stored no cover"
     );
 }
@@ -2974,7 +2848,8 @@ fn hovering_an_album_hero_reveals_edit_artwork_and_opens_the_manage_dialogue() {
     let mut s = populated_state();
     let album = first_album_name(&s);
     let album_id = album_identity_named(&s, &album);
-    s.covers.clear_album_cover(&album_id);
+    s.media
+        .clear_custom(views::detail_page::entity_of_album(&album_id));
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album));
 
@@ -3038,7 +2913,8 @@ fn hovering_an_artist_hero_reveals_the_edit_artwork_overlay() {
         .expect("the testdata library has a named artist");
     // A plain avatar (no custom cover) so the hero is the circular
     // `artist-cover`, and sibling tests can't leave a cover behind.
-    s.covers.clear_artist_cover(&artist);
+    s.media
+        .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist);
 
@@ -3093,7 +2969,8 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
         .filter_map(|t| t.artist.as_deref().map(str::to_string))
         .find(|a| !a.is_empty())
         .expect("the testdata library has a named artist");
-    s.covers.clear_artist_cover(&artist);
+    s.media
+        .clear_custom(media::MediaEntity::Artist(artist.clone()));
     s.route = Route::Artist;
     s.open_artist = Some(artist.clone());
 
@@ -3168,8 +3045,8 @@ fn e2e_artist_hover_edit_crop_sets_the_cover() {
     );
     let stored = rt
         .state
-        .covers
-        .artist_cover_path(&artist)
+        .media
+        .custom_path(&media::MediaEntity::Artist(artist))
         .expect("the artist now has a stored custom cover");
     assert!(stored.exists(), "the stored cover file exists on disk");
     assert_eq!(
@@ -3198,10 +3075,17 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
     let album_id = album_identity_named(&s, &album_name);
     // Pre-set a custom cover so the manage dialogue offers Delete.
     assert!(
-        s.covers.set_album_cover(&album_id, &write_temp_real_png()),
+        s.media.set_custom(
+            views::detail_page::entity_of_album(&album_id),
+            &write_temp_real_png()
+        ),
         "the test PNG is a valid cover"
     );
-    assert!(s.covers.album_cover_path(&album_id).is_some());
+    assert!(
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_some()
+    );
     s.route = Route::Album;
     s.open_album = Some(AlbumRef::by_name(&album_name));
 
@@ -3234,7 +3118,10 @@ fn e2e_manage_dialogue_delete_clears_an_existing_cover() {
         "deleting closes the dialogue"
     );
     assert!(
-        rt.state.covers.album_cover_path(&album_id).is_none(),
+        rt.state
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&album_id))
+            .is_none(),
         "Delete cleared the custom cover"
     );
 }
@@ -3368,7 +3255,10 @@ fn organize_an_album_with_a_cover(
     let up = s.host.add_folder(&src).expect("scan the source");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Carried");
-    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&old),
+        &write_temp_real_png()
+    ));
 
     run_organize(&mut s, &src, &dest, template, strategy);
     (s, old)
@@ -3395,11 +3285,15 @@ fn assert_moved_cover(s: &State, old: &covers::AlbumIdentity, template: &str) {
         "{template}: its album root changed"
     );
     assert!(
-        s.covers.album_cover_path(&carried[0].identity).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&carried[0].identity))
+            .is_some(),
         "{template}: the moved album keeps its cover"
     );
     assert!(
-        s.covers.album_cover_path(old).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(old))
+            .is_none(),
         "{template}: moved, not copied"
     );
 }
@@ -3413,9 +3307,10 @@ fn an_organize_copy_gives_the_copy_the_custom_album_cover_too() {
     assert_eq!(carried.len(), 2, "the source and the copy");
     assert!(carried.iter().any(|a| a.identity == old));
     assert!(
-        carried
-            .iter()
-            .all(|a| s.covers.album_cover_path(&a.identity).is_some()),
+        carried.iter().all(|a| s
+            .media
+            .custom_path(&views::detail_page::entity_of_album(&a.identity))
+            .is_some()),
         "both show the cover"
     );
 }
@@ -3473,7 +3368,10 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         matches!(before, covers::AlbumIdentity::Uid { .. }),
         "the album is keyed by its uid"
     );
-    assert!(s.covers.set_album_cover(&before, &write_temp_real_png()));
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&before),
+        &write_temp_real_png()
+    ));
     run_organize(
         &mut s,
         &root.join("Incoming"),
@@ -3487,7 +3385,9 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         "an in-root move keeps the album uid (so the cover carry is a no-op)"
     );
     assert!(
-        s.covers.album_cover_path(&after).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&after))
+            .is_some(),
         "the cover follows the in-root move, under the same identity"
     );
 
@@ -3508,7 +3408,10 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
         .expect("scan A and B");
     apply_watch(&mut s, up);
     let old = album_identity_named(&s, "Xover");
-    assert!(s.covers.set_album_cover(&old, &write_temp_real_png()));
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&old),
+        &write_temp_real_png()
+    ));
     run_organize(
         &mut s,
         &a.join("MoverFolder"),
@@ -3519,11 +3422,15 @@ fn cover_follows_an_in_root_move_without_rekey_and_a_cross_root_move_with_rekey(
     let new = album_identity_named(&s, "Xover");
     assert_ne!(new, old, "a cross-root move gives the album a new uid");
     assert!(
-        s.covers.album_cover_path(&new).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&new))
+            .is_some(),
         "the cover is re-keyed to the destination identity"
     );
     assert!(
-        s.covers.album_cover_path(&old).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&old))
+            .is_none(),
         "re-keyed off the source identity, not duplicated"
     );
 }
@@ -3573,10 +3480,10 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     views::add_to_playlist::add_track_to_playlist(&mut s, mover_id, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s, stayer_id, pl);
     let mover_album = album_identity_named(&s, "Mover");
-    assert!(
-        s.covers
-            .set_album_cover(&mover_album, &write_temp_real_png())
-    );
+    assert!(s.media.set_custom(
+        views::detail_page::entity_of_album(&mover_album),
+        &write_temp_real_png()
+    ));
 
     // Delete Stayer's file and rescan A: it becomes an UNRELATED ghost in A.
     std::fs::remove_file(a.join("StayerFolder/01.flac")).unwrap();
@@ -3604,11 +3511,15 @@ fn a_cross_root_move_rekeys_playlists_and_covers_and_purges_only_that_ghost() {
     };
     assert_ne!(b_source_uid, mover_ref.source_uid, "it moved to root B");
     assert!(
-        s.covers.album_cover_path(&new_album).is_some(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&new_album))
+            .is_some(),
         "the cover re-keyed to the destination album"
     );
     assert!(
-        s.covers.album_cover_path(&mover_album).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&mover_album))
+            .is_none(),
         "the source album identity no longer holds the cover"
     );
 
@@ -3778,152 +3689,26 @@ fn same_title_editions_keep_separate_custom_covers() {
     assert_ne!(eds[0], eds[1]);
     let target = views::detail_page::ArtworkTarget::Album(eds[0].clone());
     assert!(target.set_cover(&mut s, &write_temp_real_png()));
-    assert!(s.covers.album_cover_path(&eds[0]).is_some());
     assert!(
-        s.covers.album_cover_path(&eds[1]).is_none(),
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&eds[0]))
+            .is_some()
+    );
+    assert!(
+        s.media
+            .custom_path(&views::detail_page::entity_of_album(&eds[1]))
+            .is_none(),
         "the other edition keeps its own art"
     );
-}
-
-#[test]
-fn a_title_keyed_cover_is_adopted_by_both_editions_when_the_library_lands() {
-    let root = same_title_editions_library("legacy_cover_adoption");
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline()); // loads the legacy stem
-    let up = s.host.add_folder(&root).expect("scan");
-    apply_watch(&mut s, up); // adopts
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 2);
-    for id in &eds {
-        assert!(
-            s.covers.album_cover_path(id).is_some(),
-            "{id:?} adopted the cover"
-        );
-    }
-    assert!(!legacy.exists(), "retired");
-    assert!(
-        covers_dir
-            .join("legacy-title-keyed")
-            .join("album-footprints-of-the-traveler.png")
-            .exists(),
-        "kept as a backup"
-    );
-}
-
-/// A legacy cover's retirement waits for the full source set: a local library
-/// landing while a remote is still reconnecting adopts what it can but keeps
-/// the legacy file; once the rest lands (a third edition here, standing in for
-/// the remote's album) that album adopts it too and only then is it retired.
-#[test]
-fn a_title_keyed_cover_is_retired_only_once_every_source_has_landed() {
-    let root = same_title_editions_library("legacy_cover_deferred");
-    let later = std::env::temp_dir().join(format!(
-        "soul_rune_legacy_cover_deferred_later_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&later);
-    test_fixtures::put(
-        &later,
-        "Footprints JP/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Footprints of the Traveler",
-            "ARTIST=HOYO-MiX",
-            "TRACKNUMBER=1",
-            "TITLE=Ichi",
-        ]),
-    );
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    s.remote_reconnecting = vec!["http://later.test".to_string()];
-    let up = s.host.add_folder(&root).expect("scan");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 2);
-    assert!(eds.iter().all(|id| s.covers.album_cover_path(id).is_some()));
-    assert!(
-        legacy.exists(),
-        "not retired while a source is still reconnecting"
-    );
-
-    s.remote_reconnecting.clear();
-    let up = s.host.add_folder(&later).expect("scan the late source");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 3);
-    assert!(
-        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
-        "the late album adopted the cover too"
-    );
-    assert!(!legacy.exists(), "retired once the source set is complete");
-}
-
-/// A source landing while the restored library's startup scan is still
-/// pending (a remote reconnect is the usual case) must not retire a legacy
-/// cover: the local albums that showed it are not in the library yet. Once
-/// the startup scan lands, those albums adopt it and only then is it retired.
-#[test]
-fn a_title_keyed_cover_waits_for_the_startup_scan_before_retiring() {
-    let root = same_title_editions_library("legacy_cover_startup");
-    let early = std::env::temp_dir().join(format!(
-        "soul_rune_legacy_cover_startup_early_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&early);
-    test_fixtures::put(
-        &early,
-        "Footprints JP/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Footprints of the Traveler",
-            "ARTIST=HOYO-MiX",
-            "TRACKNUMBER=1",
-            "TITLE=Ichi",
-        ]),
-    );
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-footprints-of-the-traveler.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    s.startup_scan_pending = true;
-    let up = s.host.add_folder(&early).expect("scan the early source");
-    apply_watch(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 1, "only the early source's edition so far");
-    assert!(s.covers.album_cover_path(&eds[0]).is_some(), "it adopted");
-    assert!(
-        legacy.exists(),
-        "not retired while the startup scan is still pending"
-    );
-
-    let up = s.host.add_folder(&root).expect("the startup scan");
-    apply_startup_scan(&mut s, up);
-    let eds = editions(&s);
-    assert_eq!(eds.len(), 3);
-    assert!(
-        eds.iter().all(|id| s.covers.album_cover_path(id).is_some()),
-        "the startup scan's editions adopted the cover too"
-    );
-    assert!(!legacy.exists(), "retired once the startup scan landed");
 }
 
 /// After an identity reset (a root's durable identity is lost, so a fresh cold
 /// scan mints a new `source_uid`), a playlist entry that pointed at the OLD
 /// `(source_uid, uid)` re-resolves BY FILE PATH and heals to the NEW `TrackRef`
-/// (the same song, not missing), and a custom album cover re-attaches by its
-/// stable path identity to the album's new uid. The one-time notice names the
-/// rebuilt root, and a following NORMAL rescan (no reset) neither re-attaches
-/// nor re-raises the notice.
+/// (the same song, not missing). The one-time notice names the rebuilt root,
+/// and a following NORMAL rescan (no reset) does not re-raise the notice.
 #[test]
-fn playlists_and_covers_reattach_by_path_after_a_reset() {
+fn playlists_reattach_by_path_after_a_reset() {
     let root =
         std::env::temp_dir().join(format!("soul_rune_identity_reset_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -3945,9 +3730,9 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         );
     }
 
-    // First launch: scan, store two playlist entries + a custom album cover, all
-    // keyed to the ORIGINAL source_uid. (Config is this test thread's own temp
-    // dir, so the second launch below shares the playlists + covers on disk.)
+    // First launch: scan, store two playlist entries, all keyed to the ORIGINAL
+    // source_uid. (Config is this test thread's own temp dir, so the second
+    // launch below shares the playlists on disk.)
     // v9 sorts by disc/track within an album, so library[0] is 01.flac (kept)
     // and library[1] is 02.flac (deleted before the reset below).
     let mut s1 = State::new(PlayerHandle::offline());
@@ -3958,15 +3743,6 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
     let pl = s1.playlists.create("My Mix");
     views::add_to_playlist::add_track_to_playlist(&mut s1, kept, pl);
     views::add_to_playlist::add_track_to_playlist(&mut s1, deleted, pl);
-    let old_album = album_identity_named(&s1, "Resettable");
-    assert!(
-        matches!(old_album, covers::AlbumIdentity::Uid { source_uid, .. } if source_uid == old_source_uid),
-        "the album is keyed by its original uid"
-    );
-    assert!(
-        s1.covers
-            .set_album_cover(&old_album, &write_temp_real_png())
-    );
     drop(s1);
 
     // Delete the second track's file BEFORE the reset: after the cold rescan it
@@ -4029,17 +3805,6 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         "the deleted track stays unavailable, not falsely re-attached"
     );
 
-    // The custom cover re-attached by path to the new album uid.
-    let new_album = album_identity_named(&s2, "Resettable");
-    assert!(
-        matches!(&new_album, covers::AlbumIdentity::Uid { source_uid, .. } if *source_uid == new_source_uid),
-        "the album is now keyed by the new uid"
-    );
-    assert!(
-        s2.covers.album_cover_path(&new_album).is_some(),
-        "the custom cover re-attached by its stable path identity"
-    );
-
     // The one-time notice names the rebuilt root; the re-attach one-shot is spent.
     assert_eq!(
         s2.identity_rebuilt_notice.as_deref(),
@@ -4051,19 +3816,12 @@ fn playlists_and_covers_reattach_by_path_after_a_reset() {
         "the re-attach one-shot is consumed"
     );
 
-    // A following NORMAL rescan (unchanged source_uid) does NOT re-attach and
-    // clears the one-time notice: clearing the cover and rescanning must not
-    // resurrect it from the index.
-    s2.covers.clear_album_cover(&new_album);
+    // A following NORMAL rescan (unchanged source_uid) clears the one-time notice.
     let up = s2.host.rescan_sources().expect("a plain rescan");
     apply_watch(&mut s2, up);
     assert!(
         s2.identity_rebuilt_notice.is_none(),
         "a normal rescan clears the one-time notice"
-    );
-    assert!(
-        s2.covers.album_cover_path(&new_album).is_none(),
-        "a normal rescan never re-attaches (a cleared cover stays cleared)"
     );
 }
 
@@ -4718,6 +4476,386 @@ fn disabling_one_local_source_leaves_the_other_then_re_enabling_restores_it() {
     );
 }
 
+/// CROSS-REPO e2e: a streaming rescan (app -> host -> core `scan_many_incremental_streaming`)
+/// publishes the library growing FOLDER-BY-FOLDER (`on_partial` fires once per source folder
+/// with the cumulative views), and the final `WatchUpdate` carries the whole library. This
+/// exercises the real core streaming path through the host against real files on disk.
+#[test]
+fn rescan_sources_streaming_fills_folder_by_folder_e2e() {
+    let a = e2e_lib_dir("hstream_a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &a,
+        "Aa/02.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=2", "TITLE=A2"]),
+    );
+    let b = e2e_lib_dir("hstream_b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(a, true), (b, true)])
+        .expect("configure the two sources");
+
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .rescan_sources_streaming(&mut |views| partial_counts.push(views.len()))
+        .expect("streaming rescan");
+
+    assert_eq!(
+        partial_counts,
+        vec![2, 3],
+        "the library is published folder-by-folder: folder A (2), then A+B (3): {partial_counts:?}"
+    );
+    assert_eq!(
+        final_up.views.len(),
+        3,
+        "the final WatchUpdate carries the whole library"
+    );
+}
+
+/// `apply_partial` grows the displayed library as streaming partials arrive, WITHOUT
+/// clearing the scan UI (the scan is still running), and is monotonic (a smaller partial
+/// never shrinks the view before it grows past the old count).
+#[test]
+fn apply_partial_grows_the_library_and_keeps_the_scan_ui() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 3,
+    });
+    s.scanning_sources = vec![PathBuf::from("D:\\Music")];
+
+    // A partial fills the (empty) library...
+    apply_partial(&mut s, vec![album_track(0, "A1"), album_track(1, "A2")]);
+    assert_eq!(s.library.len(), 2, "the partial fills the library");
+    assert!(
+        s.scan_progress.is_some() && !s.scanning_sources.is_empty(),
+        "the scan UI stays while the scan is still running"
+    );
+
+    // ...a smaller partial is ignored (never shrinks)...
+    apply_partial(&mut s, vec![album_track(0, "A1")]);
+    assert_eq!(
+        s.library.len(),
+        2,
+        "a smaller partial never shrinks the view"
+    );
+
+    // ...a larger partial grows it.
+    apply_partial(
+        &mut s,
+        vec![
+            album_track(0, "A1"),
+            album_track(1, "A2"),
+            album_track(2, "B1"),
+        ],
+    );
+    assert_eq!(s.library.len(), 3, "a larger partial grows the view");
+}
+
+/// CROSS-REPO e2e through the APP primitive: `scan_in_background_streaming` (synchronous
+/// in tests) drives the real host streaming scan, applies each partial, then the final.
+/// The library ends complete, proving the whole app -> host -> core chain.
+#[test]
+fn scan_in_background_streaming_applies_partials_then_the_final_e2e() {
+    let a = e2e_lib_dir("appstream_a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("appstream_b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a, true), (b, true)])
+        .expect("configure");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.library.len(),
+        2,
+        "both tracks present after the initial scan"
+    );
+
+    // Drive a streaming rescan through the app primitive (synchronous: applies partials
+    // in order, then the final).
+    crate::scan_in_background_streaming(
+        &mut s,
+        |host, on_partial| host.rescan_sources_streaming(on_partial),
+        crate::apply_partial,
+        apply_watch,
+        crate::log_scan_error,
+    );
+    assert_eq!(
+        s.library.len(),
+        2,
+        "the streaming rescan lands the full library through the app chain"
+    );
+}
+
+/// CROSS-REPO e2e (Phase B): a fresh scan of a SINGLE folder streams WITHIN the folder -
+/// the host publishes partials with intermediate track counts below the full total as
+/// files are indexed, not just one publish at the end. Exercises the core cold
+/// within-folder preview path through the host against real files.
+#[test]
+fn a_cold_single_folder_scan_streams_within_the_folder_e2e() {
+    let root = e2e_lib_dir("within_folder_e2e");
+    let host = PlayerHandle::offline();
+    // Configure the (empty) folder first, so its prior cache has zero tracks: a later scan
+    // of it is COLD (nothing to reconcile), which is when within-folder previews run.
+    host.set_sources(&[(root.clone(), true)])
+        .expect("configure the empty folder");
+    // Drop 16 tracks in, then stream-scan.
+    for n in 0..16 {
+        test_fixtures::put(
+            &root,
+            &format!("Al/{n:02}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Al",
+                "ARTIST=Ar",
+                "TRACKNUMBER=1",
+                "TITLE=T",
+            ]),
+        );
+    }
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .rescan_sources_streaming(&mut |views| partial_counts.push(views.len()))
+        .expect("streaming cold scan");
+
+    assert_eq!(
+        final_up.views.len(),
+        16,
+        "all 16 tracks in the final library"
+    );
+    assert!(
+        partial_counts.iter().any(|&n| n > 0 && n < 16),
+        "the folder fills WITHIN itself (intermediate counts below 16): {partial_counts:?}"
+    );
+    assert!(
+        partial_counts.windows(2).all(|w| w[0] <= w[1]),
+        "within-folder previews grow monotonically: {partial_counts:?}"
+    );
+}
+
+/// e2e (the real wired-warmer scenario): WHILE a scan is live, the album/artist grouping
+/// must be available IMMEDIATELY so the grid fills in with each partial, instead of the
+/// async warmer flashing a skeleton it can't rebuild fast enough. When NOT scanning, the
+/// same wired warmer stays async (skeleton-first, no first-paint stall).
+#[test]
+fn groupings_build_synchronously_during_a_scan_e2e() {
+    let root = e2e_lib_dir("grouping_during_scan");
+    test_fixtures::put(
+        &root,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &root,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    let up = host.set_sources(&[(root, true)]).expect("scan");
+    let mut s = State::new(host);
+    s.warmer.wire(); // async off-thread warmer, exactly as the running app uses
+    s.library = up.views;
+
+    // MID-SCAN (a scan is live): the grouping is available at once, NO settle_warm.
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 2,
+    });
+    assert_eq!(
+        s.grouped_albums_ready().map(|g| g.len()),
+        Some(2),
+        "during a scan the album grouping builds synchronously (no skeleton)"
+    );
+    assert_eq!(
+        s.grouped_artists_ready().map(|g| g.len()),
+        Some(2),
+        "and the artist grouping too"
+    );
+
+    // NOT scanning: the SAME wired warmer is async (skeleton until the build lands).
+    s.scan_progress = None;
+    s.scanning_sources.clear();
+    *s.albums_cache.borrow_mut() = None;
+    assert!(
+        s.grouped_albums_ready().is_none(),
+        "without a scan the grouping is async (skeleton first)"
+    );
+    s.settle_warm();
+    assert_eq!(
+        s.grouped_albums_ready().map(|g| g.len()),
+        Some(2),
+        "and fills in once the async build lands"
+    );
+}
+
+/// e2e: the full Albums PAGE renders its grid (not a skeleton) during a scan - the search
+/// box renders only on the ready-grouping path, so its presence proves the grid shows.
+#[test]
+fn the_albums_page_renders_the_grid_during_a_scan_e2e() {
+    let root = e2e_lib_dir("albums_page_during_scan");
+    test_fixtures::put(
+        &root,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &root,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::offline();
+    let up = host.set_sources(&[(root, true)]).expect("scan");
+    let mut s = State::new(host);
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.library = up.views;
+    s.route = Route::Albums;
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 2,
+    });
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("albums-search").is_some(),
+        "the Albums grid (not a skeleton) renders during a scan"
+    );
+}
+
+/// e2e (covers): while a streaming scan is running, `host.art` for a PREVIEW track resolves
+/// against the preview library (so its cover loads), instead of the stale published library
+/// (which would give the wrong path or none). Regression guard for the "art doesn't load on
+/// streamed albums" bug.
+#[test]
+fn preview_cover_art_resolves_during_a_scan_e2e() {
+    let root = e2e_lib_dir("preview_covers");
+    let host = PlayerHandle::offline();
+    // Configure the empty folder first, so the later scan is COLD (streams previews).
+    host.set_sources(&[(root.clone(), true)])
+        .expect("configure the empty folder");
+    // Add tracks WITH embedded cover art.
+    for n in 0..4 {
+        test_fixtures::put(
+            &root,
+            &format!("Al/{n:02}.flac"),
+            &test_fixtures::flac_with_comments_and_art(&[
+                "ALBUM=Al",
+                "ARTIST=Ar",
+                "TRACKNUMBER=1",
+                "TITLE=T",
+            ]),
+        );
+    }
+    let mut saw_partial = false;
+    let mut art_ok_during_scan = false;
+    host.rescan_sources_streaming(&mut |views| {
+        saw_partial = true;
+        if let Some(v) = views.first()
+            && host.art(v.id).is_some()
+        {
+            art_ok_during_scan = true;
+        }
+    })
+    .expect("streaming cold scan");
+    assert!(saw_partial, "at least one preview landed");
+    assert!(
+        art_ok_during_scan,
+        "cover art resolves for a preview track during the scan (via the preview library)"
+    );
+}
+
+/// Stopping a scan cancels it (a safe no-op host-side when nothing is in flight) and clears
+/// the scanning UI at once, so the Stop control responds immediately.
+#[test]
+fn stop_scan_cancels_the_scan_and_clears_the_scanning_ui() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 3,
+        total: 10,
+    });
+    s.scanning_sources.push(std::path::PathBuf::from("/music"));
+
+    crate::stop_scan(&mut s);
+
+    assert!(
+        s.scan_progress.is_none(),
+        "the progress indicator is cleared"
+    );
+    assert!(
+        s.scanning_sources.is_empty(),
+        "the scanning rows are cleared"
+    );
+}
+
+/// BENCHMARK: the UI-side cost of a streaming scan - the album grouping that is rebuilt
+/// SYNCHRONOUSLY per partial while scanning (see `grouped_albums_ready`). `SOUL_BENCH_N`
+/// sets the track count (default 5000). Prints the per-build time (one build per partial).
+#[test]
+#[ignore = "benchmark: per-partial grouping cost during a scan; run with --ignored --nocapture"]
+fn bench_grouping_during_scan() {
+    let n: usize = std::env::var("SOUL_BENCH_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5000);
+    let albums = (n / 10).max(1); // ~10 tracks per album
+    let artists = (albums / 4).max(1);
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..n as u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i as usize % artists),
+                &format!("Album {}", i as usize % albums),
+            )
+        })
+        .collect();
+
+    // The sync grouping is what runs per partial during a scan: force a cold rebuild each
+    // iteration (as a changing library does) and time it.
+    let iters = 20u32;
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        *s.albums_cache.borrow_mut() = None;
+        let g = s.grouped_albums();
+        std::hint::black_box(&g);
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "\ngrouping during scan (n={n} tracks, {albums} albums):\n  \
+         grouped_albums: {:.2} ms/build  (one sync build per partial, {iters} iters)\n",
+        ms / iters as f64
+    );
+}
+
 /// A FLAC carrying a leading ID3v2 tag is either imported (and then keeps its uid
 /// across a rescan) or reported as skipped: never silently lost.
 #[test]
@@ -4772,107 +4910,6 @@ fn e2e_an_id3_prefixed_flac_is_imported_or_skipped_with_a_stable_uid() {
     }
 }
 
-/// A pre-identity, title-keyed custom album cover adopts to the album's
-/// `(source_uid, album_uid)` on the first scan, then is retired.
-#[test]
-fn e2e_a_legacy_title_cover_adopts_to_the_album_uid_on_first_scan() {
-    let root = e2e_lib_dir("cover_adopt");
-    test_fixtures::put(
-        &root,
-        "Al/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=Adoptable",
-            "ARTIST=Painter",
-            "TRACKNUMBER=1",
-            "TITLE=Art",
-        ]),
-    );
-    // A pre-identity, title-keyed custom cover on disk.
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join("album-adoptable.png");
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.set_sources(&[(root, true)]).expect("scan");
-    apply_watch(&mut s, up);
-
-    let album = album_identity_named(&s, "Adoptable");
-    assert!(
-        matches!(album, covers::AlbumIdentity::Uid { .. }),
-        "the album keys on its (source_uid, album_uid)"
-    );
-    assert!(
-        s.covers.album_cover_path(&album).is_some(),
-        "the legacy title cover adopted to the album uid"
-    );
-    assert!(
-        !legacy.exists(),
-        "the legacy title cover is retired once every source has landed"
-    );
-}
-
-/// A pre-v9 PATH-IDENTITY custom album cover (the `albumid-<fnv>` stem the brief
-/// names, distinct from the title-keyed `album-<slug>` form above) adopts to the
-/// album's `(source_uid, album_uid)` on launch, then is retired. The stem is the
-/// FNV-1a of the album's stable path-identity key, so the fixture is written
-/// exactly as the pre-v9 app wrote it.
-#[test]
-fn e2e_a_legacy_albumid_path_cover_adopts_to_the_album_uid() {
-    let root = e2e_lib_dir("albumid_adopt");
-    test_fixtures::put(
-        &root,
-        "Adoptable/01.flac",
-        &test_fixtures::flac_with_comments(&[
-            "ALBUM=PathAdopt",
-            "ARTIST=Painter",
-            "TRACKNUMBER=1",
-            "TITLE=Art",
-        ]),
-    );
-    // Phase 1: one launch to learn the album's stable path-identity key.
-    let key = {
-        let mut s = State::new(PlayerHandle::offline());
-        let up = s.host.set_sources(&[(root.clone(), true)]).expect("scan");
-        apply_watch(&mut s, up);
-        s.grouped_albums()
-            .iter()
-            .find(|a| a.name == "PathAdopt")
-            .expect("the album is present")
-            .identity_key
-            .clone()
-    };
-    assert!(!key.is_empty(), "the album has a path-identity key");
-    // Write a pre-v9 path-identity cover under the `albumid-<fnv1a64(key)>` stem (the
-    // exact name the pre-v9 app used) BEFORE the store that will adopt it loads.
-    let fnv = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let covers_dir = config::soul_player_dir().unwrap().join("covers");
-    std::fs::create_dir_all(&covers_dir).unwrap();
-    let legacy = covers_dir.join(format!("albumid-{fnv:016x}.png"));
-    std::fs::copy(write_temp_real_png(), &legacy).unwrap();
-
-    // Phase 2: a fresh launch (the cover store reloads, seeing the legacy file)
-    // scans and adopts the albumid- cover to the album's uid.
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.set_sources(&[(root, true)]).expect("scan");
-    apply_watch(&mut s, up);
-    let album = album_identity_named(&s, "PathAdopt");
-    assert!(
-        matches!(album, covers::AlbumIdentity::Uid { .. }),
-        "the album keys on its (source_uid, album_uid)"
-    );
-    assert!(
-        s.covers.album_cover_path(&album).is_some(),
-        "the albumid-<fnv> path-identity cover adopted to the album uid"
-    );
-    assert!(
-        !legacy.exists(),
-        "the pre-v9 albumid- cover is retired (moved aside) once adopted"
-    );
-}
-
 /// The organizer's in-root move records the journal so the scan keeps the track's
 /// uid (not a ghost + fresh uid); the album cover and the playlist entry follow,
 /// and the journal is truncated once the identity is persisted.
@@ -4898,7 +4935,10 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     views::add_to_playlist::add_track_to_playlist(&mut s, id, pl);
     let album = album_identity_named(&s, "Moved");
     assert!(
-        s.covers.set_album_cover(&album, &write_temp_real_png()),
+        s.media.set_custom(
+            views::detail_page::entity_of_album(&album),
+            &write_temp_real_png()
+        ),
         "set a custom album cover"
     );
 
@@ -4932,7 +4972,8 @@ fn e2e_an_in_root_move_keeps_uid_cover_and_playlist_via_the_journal() {
     // The album cover follows (an in-root move keeps the album uid).
     let album_now = album_identity_named(&s, "Moved");
     assert!(
-        s.covers.album_cover_path(&album_now).is_some(),
+        s.media
+            .has_custom(&views::detail_page::entity_of_album(&album_now)),
         "the custom album cover follows the in-root move"
     );
     // The playlist entry still plays.
@@ -4994,23 +5035,6 @@ fn e2e_a_raw_cross_root_move_is_missing_in_a_and_added_in_b_no_auto_rekey() {
         s.missing.total(),
         1,
         "exactly the one cross-root-moved file is listed as missing"
-    );
-}
-
-/// A deferred legacy-cover retirement is logged once per distinct set of
-/// incomplete sources, not on every library change while it waits.
-#[test]
-fn the_retirement_deferral_is_logged_only_when_the_waiting_set_changes() {
-    let mut last = Vec::new();
-    let a = vec!["http://a.test (reconnecting)".to_string()];
-    assert!(deferral_changed(&mut last, &a), "first deferral");
-    assert!(!deferral_changed(&mut last, &a), "same set again");
-    let b = vec!["http://b.test (unreachable)".to_string()];
-    assert!(deferral_changed(&mut last, &b), "another set");
-    assert!(!deferral_changed(&mut last, &[]), "nothing waiting");
-    assert!(
-        deferral_changed(&mut last, &b),
-        "waiting again after a clear"
     );
 }
 
@@ -5837,6 +5861,47 @@ fn playback_failed_event_raises_the_matching_notice() {
         Some(PlaybackNotice::Failed),
         "another failure gets the generic couldn't-play notice"
     );
+}
+
+/// The full render path (not just the pure `active_toasts` derivation): a real re-exported
+/// `Event::PlaybackFailed`, applied through the same `State::apply` the event pump drives at
+/// runtime, must MOUNT the universal toast card in the overlay, and the card's dismiss must
+/// remove it. The backend's `actor_emits_playback_failed_when_the_current_track_cannot_open`
+/// proves a real broken open emits this event; the app depends on the host only, so the two
+/// halves of the chain live in separate crates.
+#[test]
+fn a_playback_failed_event_mounts_the_toast_and_dismiss_clears_it() {
+    let s = State::new(PlayerHandle::offline());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    let mut t = 0.0;
+    rt.frame(t);
+    assert!(
+        rt.presented("toast-playback").is_none(),
+        "no playback toast at rest"
+    );
+    // Both variants mount the card; dismissing clears the notice so it does not linger.
+    for unsupported in [true, false] {
+        rt.update(move |s: &mut State, _tx: &mut Tx| {
+            s.apply(&Event::PlaybackFailed { unsupported });
+        });
+        t += 1.0;
+        rt.frame(t);
+        assert!(
+            rt.presented("toast-playback").is_some(),
+            "a PlaybackFailed event (unsupported={unsupported}) must mount the toast card"
+        );
+        click_key(&mut rt, "toast-playback-dismiss");
+        t += 1.0;
+        rt.frame(t);
+        assert!(
+            rt.presented("toast-playback").is_none(),
+            "dismissing must remove the toast (unsupported={unsupported})"
+        );
+    }
 }
 
 #[test]
@@ -9335,7 +9400,9 @@ fn selecting_a_template_preset_persists() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Tall enough that the managed-library card (below the Listening History and
+    // Radio cards) is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     // Open the template dropdown, then settle its enter transition (it fades in
     // from opacity 0, so the option isn't hit-testable until it finishes).
@@ -9368,7 +9435,9 @@ fn multi_disc_choice_composes_and_persists_the_template() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    // Tall enough that the managed-library card (below the Listening History and
+    // Radio cards) is inside the viewport, a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-template");
     rt.settle_all();
@@ -9443,9 +9512,10 @@ fn toggling_strategy_persists() {
     };
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
-    // Tall enough that the Copy/Move row (below the Multi-disc albums picker)
-    // is inside the viewport, a click only lands on a visible control.
-    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    // Tall enough that the Copy/Move row (below the Multi-disc albums picker,
+    // itself below the new Listening History card) is inside the viewport, a
+    // click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1300.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-move");
     assert_eq!(
@@ -9945,7 +10015,8 @@ fn dropdowns_only_use_the_shared_component() {
     }
     assert!(
         offenders.is_empty(),
-        "dropdowns must use views::dropdown, not rune's native PopupMenu::picker:\n{}",
+        "[ADR 0007: docs/adr/0007-overlays-use-shared-themed-components.md] dropdowns must use \
+         views::dropdown, not rune's native PopupMenu::picker:\n{}",
         offenders.join("\n")
     );
 }
@@ -10001,7 +10072,8 @@ fn track_rows_only_use_the_shared_component() {
     }
     assert!(
         offenders.is_empty(),
-        "every track list must build rows with views::track_row (one shared component):\n{}",
+        "[ADR 0008: docs/adr/0008-one-unified-track-row.md] every track list must build rows with \
+         views::track_row (one shared component):\n{}",
         offenders.join("\n")
     );
 }
@@ -10067,8 +10139,9 @@ fn views_use_design_tokens_for_spacing_radius_and_type() {
     }
     assert!(
         offenders.is_empty(),
-        "views must use ui::{{space, radius, type_}} design tokens, not pixel/TextStyle \
-             literals (keeps the 4pt grid + type scale consistent):\n{}",
+        "[ADR 0009: docs/adr/0009-views-use-design-tokens.md] views must use \
+             ui::{{space, radius, type_}} design tokens, not pixel/TextStyle literals (keeps the \
+             4pt grid + type scale consistent):\n{}",
         offenders.join("\n")
     );
 }
@@ -12996,10 +13069,15 @@ fn toggling_navigation_in_settings_hides_the_item_and_persists() {
     s.route = Route::Settings;
     // Start from a known nav state (we assert the default, then the toggle).
     s.nav_hidden.clear();
+    // A tall window so the whole Settings column (Appearance, Behavior, Navigation,
+    // Language) fits above the fold: `click` presses at the element's position, so the
+    // Navigation card's toggle must not be scrolled off-screen. The Appearance card has
+    // grown over time (album-year, loudness, artist-grouping toggles), which at the old
+    // 720 px height pushed the Navigation card below the clickable area.
     let mut rt = Runtime::new(
         s,
         view,
-        (1100.0, 720.0),
+        (1100.0, 2000.0),
         Env {
             system_dark: true,
             scale: 2.0,
@@ -13160,8 +13238,12 @@ fn hiding_a_nav_item_fades_then_collapses_then_leaves() {
     );
 }
 
+/// Home composes the hero's Play-all over the Recently-Played, genre-discovery, and
+/// crate-digging shelves. The album-preview grid this test used to exercise is gone:
+/// Bento Home (SP3) replaces it with those sections (and the "For you" band was later
+/// dropped in favour of the Recently-Played shelf at the top).
 #[test]
-fn the_home_page_previews_albums_plays_all_and_opens_one() {
+fn the_home_page_offers_play_all_and_the_bento_sections() {
     let mut s = State::new(PlayerHandle::recording());
     s.sidebar_collapsed = false;
     s.library = vec![album_track(1, "T1"), album_track(2, "T2")];
@@ -13178,8 +13260,12 @@ fn the_home_page_previews_albums_plays_all_and_opens_one() {
     rt.frame(0.0);
     assert!(rt.find("home-play-all").is_some(), "Home offers Play all");
     assert!(
-        rt.find("home-album-0").is_some(),
-        "Home previews the library's albums"
+        rt.find("home-genre-disc").is_some(),
+        "Home composes the genre-discovery section"
+    );
+    assert!(
+        rt.find("home-crate").is_some(),
+        "Home composes the crate-digging section"
     );
     click(&mut rt, "home-play-all");
     assert_eq!(
@@ -13190,14 +13276,54 @@ fn the_home_page_previews_albums_plays_all_and_opens_one() {
         }],
         "Play all plays the whole library from the top"
     );
-    click(&mut rt, "home-album-0");
-    assert!(
-        matches!(rt.state.route, Route::Album),
-        "an album tile opens its detail page"
+}
+
+/// Home's genre-discovery and crate-digging sections are Spotify-style horizontal
+/// filmstrips: each lays its album cards out in a single row that scrolls
+/// horizontally (`El::scroll_x`) when they overflow the pane, instead of wrapping
+/// to the responsive column count the featured band uses. Asserted on the
+/// viewport's scroll axes so a regression back to a wrapping grid is caught, and so
+/// the `horizontal_overflows` net's horizontal-scroll exemption stays earned.
+#[test]
+fn home_genre_and_crate_sections_are_horizontal_shelves() {
+    let mut s = State::new(PlayerHandle::offline());
+    seed_demo_library(&mut s);
+    s.route = Route::Home;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1200.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
     );
-    assert_eq!(
-        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
-        Some("Alb")
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let els = rt.elements();
+    let shelf = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key));
+
+    let crate_shelf = shelf("home-crate-shelf").expect("crate-digging renders a shelf");
+    assert!(
+        crate_shelf.scroll_axes[0] && !crate_shelf.scroll_axes[1],
+        "the crate-digging shelf must scroll horizontally only (axes {:?})",
+        crate_shelf.scroll_axes
+    );
+    // The genre shelf is present whenever the rolled genre has albums (it does for the
+    // seeded demo library); guard anyway so a future pick change can't flake this.
+    if let Some(genre_shelf) = shelf("home-genre-shelf") {
+        assert!(
+            genre_shelf.scroll_axes[0] && !genre_shelf.scroll_axes[1],
+            "the genre-discovery shelf must scroll horizontally only (axes {:?})",
+            genre_shelf.scroll_axes
+        );
+    }
+    // The Recently-Played shelf is history-driven: with no recorded plays (this
+    // offline harness records none) it stays hidden, so the band's history nudge is
+    // the single prompt rather than an empty shelf.
+    assert!(
+        shelf("home-recents-shelf").is_none(),
+        "the recents shelf must be hidden when there is no listening history"
     );
 }
 
@@ -14598,11 +14724,11 @@ fn loudness_analysis_refreshes_the_library_on_the_next_tick() {
     assert!(!s.loudness_dirty, "the next tick consumes the refresh flag");
 }
 
-/// The grouping / `library_rc` caches are keyed solely by [`library_fingerprint`],
+/// The grouping / `library_arc` caches are keyed solely by [`library_fingerprint`],
 /// so the fingerprint MUST move when a track's loudness lands. The sweep's refetch
 /// (`loudness_dirty` tick) replaces the library with same-id, same-order tracks that
 /// now carry loudness; if the fingerprint ignored it, `grouped_albums()` (album DR
-/// badges) and `library_rc()` (Tracks DR/LUFS cells) would keep serving the stale,
+/// badges) and `library_arc()` (Tracks DR/LUFS cells) would keep serving the stale,
 /// pre-analysis (blank) values until an unrelated structural change.
 #[test]
 fn library_fingerprint_moves_when_loudness_lands() {
@@ -14956,7 +15082,11 @@ fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
         "Album/booklet (2).png",
         &scan_fixture_raster(42, 58, [60, 200, 120], image::ImageFormat::Png),
     );
-    test_fixtures::put(&root, "Album/obi.jxl", include_bytes!("testdata/tiny.jxl"));
+    test_fixtures::put(
+        &root,
+        "Album/obi.jxl",
+        include_bytes!("perf/testdata/tiny.jxl"),
+    );
     host.set_sources(&[(root, true)]).expect("scan");
 
     let mut s = State::new(host);
@@ -14986,17 +15116,17 @@ fn scans_grid_renders_role_ordered_cells_and_a_counted_header() {
     // them, then re-request (a mem hit) and block on `Image::wait()` so the render sees real
     // textures (the media cache replaces scan_art's former inline decode).
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(
                 img.error().is_none(),
@@ -15117,20 +15247,35 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     // Pre-warm the full-size textures through the media pool (schedule, `settle`, then block on
     // `wait`), so the viewer renders a real image, not the decoding placeholder.
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 2048.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
             assert!(img.error().is_none(), "the {:?} scan decoded", it.role);
         }
+    }
+
+    // `views::scans::overlay` actually renders through `media` (the wrapper), not the old
+    // `s.media`: wire + rebind it the same way `scenes::scene_album_scans` does (a `--scene` runs
+    // before `setup_art` wires/rebinds it too), then warm every scan's full-size texture through
+    // `warm_scan_for_scene` so the viewer's `scan_image` call resolves to a decoded frame instead
+    // of the placeholder.
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let want_v2 = media::DisplaySize {
+        px: 2048.0,
+        scale: 2.0,
+    };
+    for it in &model.items {
+        warm_scan_for_scene(&s, album, it, want_v2);
     }
 
     s.open_album = Some(AlbumRef {
@@ -15405,7 +15550,9 @@ fn scan_album_state(tag: &str) -> (State, soul_player_host::AlbumUidRef) {
         .expect("the staged album has a durable ref");
     // Wire the media cache so a headless request schedules on the pool and `finish` can
     // upload; without a wired `ImageCache`, `finish` drops every decode and nothing warms. A
-    // test that needs the decode to have LANDED calls `s.media.settle()` after scheduling.
+    // test that needs the decode to have LANDED calls `s.media.settle()` (or, for a
+    // specific request, `settle_until_warmed`) after scheduling, and also binds the store via
+    // `s.media.rebind_library(&s.host)` (this helper only wires the GPU upload side).
     s.media.wire(std::sync::Arc::new(|| {}));
     (s, album)
 }
@@ -15532,17 +15679,23 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     let model = s.scan_model(&album).expect("image scans");
     let len = model.items.len();
     assert!(len >= 3, "need at least three scans to have two neighbours");
-    // The full-size media key for item `i` (the same stamp scheme the cache keys on).
-    let full_key = |i: usize| {
-        let it = &model.items[i];
-        media::MediaKey::Scan {
-            source_uid: album.source_uid,
-            album_uid: album.album_uid,
-            index: it.index,
-            stamp: media::key::mix_stamp(it.content_key, it.size, it.mtime_s),
-        }
+    // `prefetch_viewer` now warms through `media` (the wrapper), not the old `s.media`: wire +
+    // rebind it the same way `scenes::warm_scan_for_scene` does, so its `scan_image` calls
+    // actually schedule a decode instead of hitting the unwired/store-less no-op path.
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    // The faithful, non-scheduling warmth probe (the old `s.media.cached(key, Full)`): has the
+    // prefetch's decode for item `i` LANDED via `settle`? `warmed_for_test` reads only what the
+    // pool actually completed (recorded in `MediaCache::land`), so the probe never itself warms a
+    // neighbour. Going through `scan_image` instead would `store.get` a cold entry, schedule a
+    // fresh decode, and race `settle` under full-suite parallel load - masking a broken prefetch
+    // and flaking intermittently.
+    let scan_req = |i: usize| media::MediaRequest::Scan {
+        source_uid: album.source_uid,
+        album_uid: album.album_uid,
+        index: model.items[i].index,
     };
-    let keys: Vec<media::MediaKey> = (0..len).map(full_key).collect();
+    let is_warm = |st: &State, i: usize| st.media.warmed_for_test(&scan_req(i));
 
     open_scans_viewer(&mut s, album, 0);
     // Step to the middle: the current page and both neighbours (0, 1, 2) warm. The prefetch
@@ -15550,29 +15703,27 @@ fn a_viewer_move_prefetches_in_range_neighbours() {
     // cache assertions.
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(s.scans_viewer.unwrap().cur, 1);
-    s.media.settle();
-    for (i, key) in keys.iter().take(3).enumerate() {
-        assert!(
-            s.media.cached(key.clone(), media::Tier::Full).is_some(),
-            "a step warms neighbour {i}"
-        );
+    // Pump until the three scheduled decodes LAND (not a single `settle`, whose quiet-pump
+    // early-exit can return before a load-starved pool starts them - the residual flake source).
+    s.media.settle_until_warmed(
+        &[scan_req(0), scan_req(1), scan_req(2)],
+        std::time::Duration::from_secs(10),
+    );
+    for i in 0..3 {
+        assert!(is_warm(&s, i), "a step warms neighbour {i}");
     }
 
     // Jump to the last page: it clamps (never requests index `len`) and still warms the last
     // page and its left neighbour.
     assert!(viewer_key(&mut s, &Key::End, false));
     assert_eq!(s.scans_viewer.unwrap().cur, len - 1);
-    s.media.settle();
-    assert!(
-        s.media
-            .cached(keys[len - 1].clone(), media::Tier::Full)
-            .is_some(),
-        "the last page is warm"
+    s.media.settle_until_warmed(
+        &[scan_req(len - 2), scan_req(len - 1)],
+        std::time::Duration::from_secs(10),
     );
+    assert!(is_warm(&s, len - 1), "the last page is warm");
     assert!(
-        s.media
-            .cached(keys[len - 2].clone(), media::Tier::Full)
-            .is_some(),
+        is_warm(&s, len - 2),
         "the last page's left neighbour is warm"
     );
 }
@@ -15649,6 +15800,279 @@ fn the_open_viewer_navigates_and_closes_from_the_keyboard_via_the_runtime() {
     assert!(
         rt.state.scans_viewer.is_none(),
         "a closed viewer does not swallow or reopen on Right"
+    );
+}
+
+/// DIAGNOSTIC (not an assertion): probe a named album's scan SIDES and scan MODEL against the
+/// real library, to tell whether "no scans in Now Playing" is a genuinely scan-less album or a
+/// resolution bug. Point it with `SOUL_PLAYER_FOLDER` (default `E:/audio-library`) and
+/// `SOUL_PROBE_ALBUM` (default `"ants from up there"`):
+///   cargo test --manifest-path app/Cargo.toml probe_album_scans -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_album_scans() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_album_scans: {} absent", src.display());
+        return;
+    }
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .unwrap_or_else(|_| "ants from up there".to_string())
+        .to_lowercase();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let s = State::new(host);
+    let Some(track) = s.library.iter().find(|t| {
+        t.album
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(&needle))
+    }) else {
+        eprintln!(
+            "probe: no track whose album contains {needle:?} (library has {} tracks)",
+            s.library.len()
+        );
+        return;
+    };
+    eprintln!(
+        "probe: title={:?} album={:?} artist={:?} album_key={} album_ref={:?}",
+        track.title, track.album, track.artist, track.album_key, track.album_ref
+    );
+    let Some(aref) = track.album_ref else {
+        eprintln!("probe: track has NO album_ref -> Now Playing scans_strip returns None");
+        return;
+    };
+    let sides = s.host.album_side_views(aref);
+    let images = sides
+        .iter()
+        .filter(|v| v.kind == soul_player_host::SideKind::Image)
+        .count();
+    eprintln!(
+        "probe: album_side_views total={} image_sides={}",
+        sides.len(),
+        images
+    );
+    match s.scan_model(&aref) {
+        Some(m) => eprintln!(
+            "probe: scan_model = Some (items={}, multi_disc={}) -> Now Playing SHOULD show scans",
+            m.items.len(),
+            m.multi_disc
+        ),
+        None => eprintln!(
+            "probe: scan_model = None (only the cover / no extra scans) -> nothing to show"
+        ),
+    }
+    // What sits ABOVE the scans in the context column: the "More from {artist}" grid.
+    let artist_name = track
+        .album_artist
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .or(track.artist.as_deref())
+        .map(str::to_string);
+    if let Some(name) = artist_name {
+        let artists = s.grouped_artists();
+        if let Some(a) = artists.iter().find(|a| a.name == name) {
+            let disco = s.artist_discography(&a.name, a.ids(), s.album_year);
+            let others = disco
+                .iter()
+                .filter(|alb| alb.key != track.album_key)
+                .count();
+            eprintln!(
+                "probe: artist {:?} discography={} other_albums(more-from)={}",
+                a.name,
+                disco.len(),
+                others
+            );
+        } else {
+            eprintln!("probe: artist {name:?} not found in grouped_artists");
+        }
+    }
+}
+
+/// DIAGNOSTIC: run a named album's scans through the media store exactly as the Now Playing
+/// cell does (wire + rebind + `scan_image` at the strip's cell size + settle + wait), and
+/// report whether each decodes. Tells apart "scan never decodes" (a decode/format/path bug)
+/// from a layout issue. `SOUL_PLAYER_FOLDER` default `E:/audio-library`, `SOUL_PROBE_ALBUM`
+/// default `"ants from up there"`:
+///   cargo test --manifest-path app/Cargo.toml probe_scan_decode -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_scan_decode() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_scan_decode: {} absent", src.display());
+        return;
+    }
+    let needle = std::env::var("SOUL_PROBE_ALBUM")
+        .unwrap_or_else(|_| "ants from up there".to_string())
+        .to_lowercase();
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let mut s = State::new(host);
+    let aref = s
+        .library
+        .iter()
+        .find(|t| {
+            t.album
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle))
+        })
+        .and_then(|t| t.album_ref);
+    let Some(aref) = aref else {
+        eprintln!("probe_scan_decode: no album matches {needle:?}");
+        return;
+    };
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let Some(model) = s.scan_model(&aref) else {
+        eprintln!("probe_scan_decode: scan_model = None for {aref:?}");
+        return;
+    };
+    for it in &model.items {
+        let aspect = it
+            .dims
+            .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+            .clamp(0.3, 3.0);
+        let want = crate::media::DisplaySize {
+            px: (122.0_f32).max(122.0 * aspect),
+            scale: 2.0,
+        };
+        let req = crate::media::MediaRequest::Scan {
+            source_uid: aref.source_uid,
+            album_uid: aref.album_uid,
+            index: it.index,
+        };
+        let _ = s.media.scan_image(it, aref, want);
+        s.media
+            .settle_until_warmed(&[req], std::time::Duration::from_secs(30));
+        let frame = s.media.scan_image(it, aref, want);
+        let (full, err) = match &frame.full {
+            Some(img) => {
+                let _ = img.wait();
+                (true, img.error().is_some())
+            }
+            None => (false, false),
+        };
+        eprintln!(
+            "scan[{}] role={:?} dims={:?} fmt={:?} size={} name={:?} -> full={full} err={err} placeholder={}",
+            it.index,
+            it.role,
+            it.dims,
+            it.format,
+            it.size,
+            it.name,
+            frame.placeholder.is_some()
+        );
+    }
+}
+
+/// DIAGNOSTIC: enumerate EVERY album in the real library and report its scan model, so the
+/// Now Playing scans strip can be judged across the whole library at once (does every
+/// scan-bearing album resolve, and what is the max scan count, to size the strip cap).
+/// `SOUL_PLAYER_FOLDER` default `E:/audio-library`:
+///   cargo test --manifest-path app/Cargo.toml probe_all_scans -- --ignored --nocapture
+#[test]
+#[ignore]
+fn probe_all_scans() {
+    let _g = config::use_test_config_dir();
+    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+        .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
+    if !src.is_dir() {
+        eprintln!("SKIP probe_all_scans: {} absent", src.display());
+        return;
+    }
+    let host = PlayerHandle::offline();
+    host.set_sources(&[(src, true)]).expect("scan the library");
+    let mut s = State::new(host);
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+    let mut refs: Vec<soul_player_host::AlbumUidRef> =
+        s.library.iter().filter_map(|t| t.album_ref).collect();
+    refs.sort_by_key(|a| (a.source_uid, a.album_uid));
+    refs.dedup();
+    let name_of = |a: &soul_player_host::AlbumUidRef| {
+        s.library
+            .iter()
+            .find(|t| t.album_ref == Some(*a))
+            .and_then(|t| t.album.clone())
+            .map_or_else(|| "<unknown>".to_string(), |n| n.to_string())
+    };
+    let (mut with_scans, mut max_items, mut anomalies) = (0usize, 0usize, 0usize);
+    let (mut total_scans, mut decoded_ok, mut albums_with_fail) = (0usize, 0usize, 0usize);
+    for a in &refs {
+        let images = s
+            .host
+            .album_side_views(*a)
+            .iter()
+            .filter(|v| v.kind == soul_player_host::SideKind::Image)
+            .count();
+        match s.scan_model(a) {
+            Some(m) => {
+                with_scans += 1;
+                max_items = max_items.max(m.items.len());
+                // DECODE every scan, not merely resolve the model: confirms the image-ordinal
+                // index actually resolves to real pixels through core, library-wide (the
+                // regression that hid BCNR's lone `Images/cover.png` behind an absolute side
+                // index would surface here as a per-album decode failure).
+                let mut failed = 0usize;
+                for it in &m.items {
+                    let aspect = it
+                        .dims
+                        .map_or(1.0, |(w, h)| f32::from(h) / f32::from(w))
+                        .clamp(0.3, 3.0);
+                    let want = crate::media::DisplaySize {
+                        px: (122.0_f32).max(122.0 * aspect),
+                        scale: 2.0,
+                    };
+                    let req = crate::media::MediaRequest::Scan {
+                        source_uid: a.source_uid,
+                        album_uid: a.album_uid,
+                        index: it.index,
+                    };
+                    let _ = s.media.scan_image(it, *a, want);
+                    s.media
+                        .settle_until_warmed(&[req], std::time::Duration::from_secs(8));
+                    if s.media.scan_image(it, *a, want).full.is_some() {
+                        decoded_ok += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    total_scans += 1;
+                }
+                if failed > 0 {
+                    albums_with_fail += 1;
+                }
+                eprintln!(
+                    "{} items={:>3} images={:>3} decoded={:>3}/{:<3}  {}",
+                    if failed == 0 { "OK  " } else { "FAIL" },
+                    m.items.len(),
+                    images,
+                    m.items.len() - failed,
+                    m.items.len(),
+                    name_of(a)
+                );
+            }
+            // An album with extra image sides (beyond the cover) that resolves NO model is a
+            // red flag worth eyeballing (the gallery would show nothing for it).
+            None if images > 1 => {
+                anomalies += 1;
+                eprintln!("??   model=None images={:>3}  {}", images, name_of(a));
+            }
+            None => {}
+        }
+    }
+    eprintln!(
+        "=== {} albums | {} with scans | max {} scans/album | {} anomalies | decoded {}/{} scans | {} albums with a decode failure",
+        refs.len(),
+        with_scans,
+        max_items,
+        anomalies,
+        decoded_ok,
+        total_scans,
+        albums_with_fail
     );
 }
 
@@ -15803,19 +16227,19 @@ fn real_library_scans_v1() {
     // lands them, then re-request (a mem hit) and block on `Image::wait()`. A `Decode::Broken`
     // or decode-failed side yields `None` (the broken placeholder).
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     let t = Instant::now();
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     let (mut decoded, mut placeholder, mut errored) = (0usize, 0usize, 0usize);
     for it in &model.items {
-        match s.media.scan_image(it, album, &host, None, want).full {
+        match s.media.scan_image(it, album, want).full {
             Some(img) => {
                 let _ = img.wait();
                 if img.error().is_some() {
@@ -16013,17 +16437,17 @@ fn scans_grid_groups_a_multi_disc_album_into_ordered_disc_captions() {
 
     // Pre-warm the thumbs through the media pool (schedule, `settle`, then block on `wait`).
     s.media.wire(std::sync::Arc::new(|| {}));
-    let host = s.host.clone();
+    s.media.rebind_library(&s.host);
     let want = media::DisplaySize {
         px: 176.0,
         scale: 2.0,
     };
     for it in &model.items {
-        let _ = s.media.scan_image(it, album, &host, None, want);
+        let _ = s.media.scan_image(it, album, want);
     }
     s.media.settle();
     for it in &model.items {
-        if let Some(img) = s.media.scan_image(it, album, &host, None, want).full {
+        if let Some(img) = s.media.scan_image(it, album, want).full {
             let _ = img.wait();
         }
     }
@@ -16692,13 +17116,15 @@ fn track_menu_open(remote: bool) -> Runtime<State> {
     views::track_menu::open_track_menu(
         &mut s,
         views::track_menu::TrackMenu {
-            id: 7,
-            ids: std::rc::Rc::from([7u32]),
-            start: 0,
             anchor: views::track_menu::MenuAnchor::At(100.0, 100.0),
-            remote,
-            artist: Some("Composer".into()),
-            album: Some(AlbumRef::by_name("Amp")),
+            target: views::track_menu::MenuTarget::Track {
+                id: 7,
+                ids: std::rc::Rc::from([7u32]),
+                start: 0,
+                remote,
+                artist: Some("Composer".into()),
+                album: Some(AlbumRef::by_name("Amp")),
+            },
         },
     );
     let mut rt = Runtime::new(
@@ -16872,13 +17298,15 @@ fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
         views::track_menu::open_track_menu(
             st,
             views::track_menu::TrackMenu {
-                id: id1,
-                ids,
-                start: 0,
                 anchor: views::track_menu::MenuAnchor::At(1200.0, 500.0),
-                remote: false,
-                artist: None,
-                album: None,
+                target: views::track_menu::MenuTarget::Track {
+                    id: id1,
+                    ids,
+                    start: 0,
+                    remote: false,
+                    artist: None,
+                    album: None,
+                },
             },
         );
     });
@@ -16908,16 +17336,125 @@ fn left_click_a_track_plays_and_closes_the_open_menu() {
 #[test]
 fn right_click_another_track_switches_the_menu() {
     let (mut rt, id1, id2) = tracks_with_menu_on_first_row();
-    assert_eq!(rt.state.track_menu.as_ref().map(|m| m.id), Some(id1));
+    assert_eq!(
+        rt.state
+            .track_menu
+            .as_ref()
+            .and_then(|m| m.target.track_id()),
+        Some(id1)
+    );
     let (x, y) = rt.find(&format!("track-{id2}")).expect("row 2 renders");
     rt.pointer_move(x, y);
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.0);
     assert_eq!(
-        rt.state.track_menu.as_ref().map(|m| m.id),
+        rt.state
+            .track_menu
+            .as_ref()
+            .and_then(|m| m.target.track_id()),
         Some(id2),
         "the menu moves to the right-clicked track"
+    );
+}
+
+/// The context menu is the SAME size whichever way it is opened. The ⋯ button lives inside
+/// the content pane (drawn at `ui_zoom`), while a right-click anchors to a window-root point
+/// (window scale): without `anchored_unscaled` the ⋯-opened menu inflated by the zoom, so the
+/// two triggers produced two different sizes. Reproduce a zoomed pane, open both ways, and
+/// assert the panel rect matches.
+#[test]
+fn the_context_menu_is_window_scaled_from_either_trigger() {
+    let (mut rt, id1, _id2) = tracks_with_menu_on_first_row();
+    rt.state.ui_zoom = 1.6;
+    rt.frame(0.0);
+    let menu_size = |rt: &Runtime<State>| {
+        // `presented` returns `[x, y, w, h]`.
+        let r = rt.presented("track-menu").expect("menu panel renders").0;
+        (r[2], r[3])
+    };
+
+    // The helper opened it by right-click (the `At` window-root anchor).
+    let right_click = menu_size(&rt);
+
+    // Switch the SAME open menu to the ⋯ button's `Below` anchor (inside the zoomed pane).
+    rt.state.track_menu.as_mut().expect("menu open").anchor =
+        views::track_menu::MenuAnchor::Below(format!("track-more-{id1}"));
+    rt.frame(0.0);
+    let from_dots = menu_size(&rt);
+
+    assert!(
+        (right_click.0 - from_dots.0).abs() < 1.0 && (right_click.1 - from_dots.1).abs() < 1.0,
+        "the ⋯ menu {from_dots:?} must be the same size as the right-click menu {right_click:?} \
+         (both window-scaled, not inflated by ui_zoom)"
+    );
+}
+
+/// An album menu's Play / Play next / Add to queue act on EVERY album track: Play starts the
+/// whole context, Play next queues them in order (so `PlayNext` is sent in reverse, since it
+/// inserts at the front), and Add to queue appends them in order.
+#[test]
+fn album_menu_playback_acts_on_every_album_track() {
+    use crate::views::track_menu::{MenuAnchor, MenuTarget, TrackMenu, open_track_menu};
+    let open = || {
+        let mut s = State::new(PlayerHandle::recording());
+        open_track_menu(
+            &mut s,
+            TrackMenu {
+                anchor: MenuAnchor::At(100.0, 100.0),
+                target: MenuTarget::Album {
+                    ids: std::rc::Rc::from([10u32, 20, 30]),
+                    artist: Some("Composer".into()),
+                    remote: false,
+                    identity: crate::covers::AlbumIdentity::new("Amp".into()),
+                },
+            },
+        );
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1100.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt
+    };
+
+    let mut rt = open();
+    click_key(&mut rt, "track-menu-play");
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().as_slice(),
+            [Command::PlayContext { ids, start: 0 }] if ids.as_slice() == [10, 20, 30]
+        ),
+        "Play starts the whole album from the top"
+    );
+
+    let mut rt = open();
+    click_key(&mut rt, "track-menu-play-next");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![
+            Command::PlayNext(30),
+            Command::PlayNext(20),
+            Command::PlayNext(10),
+        ],
+        "Play next queues every track, reversed so they land in album order"
+    );
+
+    let mut rt = open();
+    click_key(&mut rt, "track-menu-enqueue");
+    assert_eq!(
+        rt.state.host.recorded_commands(),
+        vec![
+            Command::Enqueue(10),
+            Command::Enqueue(20),
+            Command::Enqueue(30),
+        ],
+        "Add to queue appends every track in order"
     );
 }
 
@@ -17352,7 +17889,8 @@ fn mobile_is_only_decided_through_the_viewport() {
     }
     assert!(
         offenders.is_empty(),
-        "responsive checks must go through ui::Viewport, not a bespoke breakpoint:\n{}",
+        "[ADR 0010: docs/adr/0010-responsive-only-through-viewport.md] responsive checks must go \
+         through ui::Viewport, not a bespoke breakpoint:\n{}",
         offenders.join("\n")
     );
 }
@@ -18686,7 +19224,8 @@ fn all_actionable_controls_are_labelled() {
     }
     assert!(
         violations.is_empty(),
-        "a11y sweep found {} unlabelled/mis-roled controls:\n{}",
+        "[ADR 0012: docs/adr/0012-controls-are-labelled.md] a11y sweep found {} \
+         unlabelled/mis-roled controls:\n{}",
         violations.len(),
         violations.join("\n")
     );
@@ -19288,4 +19827,1355 @@ fn building_the_state_leaves_the_global_locale_alone() {
     config::save_locale("de");
     let _s = State::new(PlayerHandle::offline());
     assert_eq!(&*rust_i18n::locale(), "cs");
+}
+
+/// Manual empirical diagnostic (not run in CI): point `SOUL_SCAN_PROBE_DIR` at a real music library
+/// and this scans it, then for every album with side-image SCANS reports whether each loads, how
+/// long the batch takes to decode, and the decoded resolution at the grid-THUMB tier vs the
+/// full-screen VIEWER tier, then a WARM re-request (should be a pure cache hit, ~0). A viewer stuck
+/// on the thumbnail (the bucket-collision bug) shows up as `thumb == full` dims for a large scan.
+/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --bin soul-player scan_library_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "manual: set SOUL_SCAN_PROBE_DIR to a real library path"]
+fn scan_library_probe() {
+    use crate::media::DisplaySize;
+    use std::time::{Duration, Instant};
+
+    let Ok(dir) = std::env::var("SOUL_SCAN_PROBE_DIR") else {
+        eprintln!("SKIP: set SOUL_SCAN_PROBE_DIR to a library path");
+        return;
+    };
+    let host = PlayerHandle::offline();
+    let t0 = Instant::now();
+    host.set_sources(&[(std::path::PathBuf::from(&dir), true)])
+        .expect("scan the probe library");
+    let mut s = State::new(host);
+    eprintln!(
+        "\nscanned {} tracks from {dir} in {:?}",
+        s.library.len(),
+        t0.elapsed()
+    );
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.media.rebind_library(&s.host);
+
+    // Distinct albums, first-seen order, with a readable name from a member track.
+    let mut albums: Vec<(soul_player_host::AlbumUidRef, String)> = Vec::new();
+    for t in &s.library {
+        if let Some(a) = t.album_ref
+            && !albums.iter().any(|(x, _)| *x == a)
+        {
+            let name = t.album.as_deref().unwrap_or("?").to_string();
+            albums.push((a, name));
+        }
+    }
+
+    let thumb = DisplaySize {
+        px: 176.0,
+        scale: 2.0,
+    }; // a grid cell -> Thumb -> bucket 512
+    let viewer = DisplaySize {
+        px: 2048.0,
+        scale: 1.0,
+    }; // the full-screen viewer -> Full tier (own bucket after the fix)
+
+    // Drain the EXACT requested tier (`image_pair`'s `sharp`, NOT `image().full`, which stands in
+    // with the lower-tier thumb blur-up while the real tier is still decoding), timing request ->
+    // full-res-landed. Returns ([w,h], ms), or None on timeout/error.
+    // Decode the exact requested tier. Ok(([w,h], ms)) decoded; Err distinguishes a real decode
+    // ERROR (core produced a tier but it failed to decode) from a TIMEOUT (never produced a tier).
+    let drain_sharp = |s: &State,
+                       a: soul_player_host::AlbumUidRef,
+                       idx: u32,
+                       want: DisplaySize|
+     -> Result<([u32; 2], u128), String> {
+        let req = crate::media::MediaRequest::Scan {
+            source_uid: a.source_uid,
+            album_uid: a.album_uid,
+            index: idx,
+        };
+        let t = Instant::now();
+        let deadline = t + Duration::from_secs(120);
+        loop {
+            let (sharp, _) = s.media.image_pair(req.clone(), want);
+            if let Some(img) = sharp {
+                return match img.wait() {
+                    Ok(d) => Ok((d, t.elapsed().as_millis())),
+                    Err(e) => Err(format!("DECODE-ERR {e:?}")),
+                };
+            }
+            if Instant::now() > deadline {
+                return Err(format!("TIMEOUT {}s", t.elapsed().as_secs()));
+            }
+            s.media.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // Only measure the real galleries (>1 scan), capped so the run stays quick on a huge library.
+    let mut rich = 0u32;
+    let (mut thumb_ms, mut thumb_px, mut view_ms, mut view_px) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (a, name) in &albums {
+        let Some(model) = s.scan_model(a) else {
+            continue;
+        };
+        if model.items.len() < 2 {
+            continue;
+        }
+        rich += 1;
+        if rich > 10 {
+            break;
+        }
+        let mut per: Vec<String> = Vec::new();
+        for it in &model.items {
+            // THUMB (grid cell) then VIEWER (full-screen), each the real tier.
+            let th = drain_sharp(&s, *a, it.index, thumb);
+            let vw = drain_sharp(&s, *a, it.index, viewer);
+            if let Ok(([tw, th_], tms)) = th {
+                thumb_px.push(tw.max(th_));
+                thumb_ms.push(tms);
+            }
+            match vw {
+                Ok(([w, h], ms)) => {
+                    view_px.push(w.max(h));
+                    view_ms.push(ms);
+                    per.push(format!("#{} {:?} {w}x{h}/{ms}ms", it.index, it.role));
+                }
+                Err(e) => per.push(format!("#{} {:?} {e}", it.index, it.role)),
+            }
+        }
+        // Warm re-request of every viewer tier -> pure cache hit.
+        let wt = Instant::now();
+        for it in &model.items {
+            let _ = s.media.image_pair(
+                crate::media::MediaRequest::Scan {
+                    source_uid: a.source_uid,
+                    album_uid: a.album_uid,
+                    index: it.index,
+                },
+                viewer,
+            );
+        }
+        eprintln!(
+            "[{name}] {} scans | warm {:?} | viewer tiers: {}",
+            model.items.len(),
+            wt.elapsed(),
+            per.join(", ")
+        );
+    }
+    let stat = |mut v: Vec<u128>| -> (u128, u128) {
+        v.sort_unstable();
+        (
+            v.get(v.len() / 2).copied().unwrap_or(0),
+            v.last().copied().unwrap_or(0),
+        )
+    };
+    let statp = |mut v: Vec<u32>| -> (u32, u32) {
+        v.sort_unstable();
+        (
+            v.get(v.len() / 2).copied().unwrap_or(0),
+            v.last().copied().unwrap_or(0),
+        )
+    };
+    let (tm_med, tm_max) = stat(thumb_ms);
+    let (tp_med, tp_max) = statp(thumb_px);
+    let (vm_med, vm_max) = stat(view_ms);
+    let (vp_med, vp_max) = statp(view_px);
+    eprintln!("\n=== SUMMARY (first {rich} galleries with >1 scan) ===");
+    eprintln!(
+        "THUMB tier: decode median {tm_med}ms / max {tm_max}ms; resolution median {tp_med}px / max {tp_max}px"
+    );
+    eprintln!(
+        "VIEWER tier: decode median {vm_med}ms / max {vm_max}ms; resolution median {vp_med}px / max {vp_max}px"
+    );
+}
+
+/// Manual: decode specific image files DIRECTLY through core's `decode_local_image` (no library,
+/// no pool, no scan indexing), to isolate whether a huge source image decodes, fails, or is just
+/// slow. `None` means core rejected or failed it (size limit / decode error).
+/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --bin soul-player decode_image_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "manual: set SOUL_DECODE_PROBE to ;-separated image paths"]
+fn decode_image_probe() {
+    use std::time::Instant;
+    let Ok(paths) = std::env::var("SOUL_DECODE_PROBE") else {
+        eprintln!("SKIP: set SOUL_DECODE_PROBE to ;-separated image paths");
+        return;
+    };
+    for p in paths.split(';').filter(|p| !p.is_empty()) {
+        let kb = std::fs::metadata(p).map_or(0, |m| m.len() / 1024);
+        let t = Instant::now();
+        match soul_player_host::media::decode_local_image(std::path::Path::new(p), 2048) {
+            Some(img) => eprintln!(
+                "OK {}x{} in {:?}  ({kb} KB)  {p}",
+                img.w,
+                img.h,
+                t.elapsed()
+            ),
+            None => eprintln!("FAIL->None in {:?}  ({kb} KB)  {p}", t.elapsed()),
+        }
+    }
+}
+
+// --- Listening history: State wiring (Task 6) ---------------------------
+
+fn history_track_ref(uid: u32) -> soul_player_host::TrackRef {
+    soul_player_host::TrackRef {
+        source_uid: 0x00A1_1CE5_0000_0001,
+        uid,
+    }
+}
+
+fn history_track(id: u32, uid: u32, duration_secs: f64) -> TrackView {
+    TrackView {
+        id,
+        uid: Some(history_track_ref(uid)),
+        duration_secs,
+        ..Default::default()
+    }
+}
+
+/// `record_tick` folds the tick stream into the history recorder, finalizing
+/// the outgoing track on a track change. Two tracks, A played in full then
+/// B starts, must record exactly one qualified (completed) play for A.
+#[test]
+fn record_tick_logs_a_qualified_play_on_track_change() {
+    let _g = crate::config::use_test_config_dir();
+    crate::config::save_history_enabled(true);
+    let mut s = State::new(PlayerHandle::recording());
+    let a_id = 1u32;
+    let b_id = 2u32;
+    let a_ref = history_track_ref(a_id);
+    s.library = vec![
+        history_track(a_id, a_id, 200.0),
+        history_track(b_id, b_id, 180.0),
+    ];
+    // Track A playing, sampled to its end.
+    s.now_playing_id = Some(a_id);
+    s.position_secs = 0.0;
+    s.duration_secs = 200.0;
+    s.record_tick(Some(a_id), 0.0, 200.0);
+    s.record_tick(Some(a_id), 200.0, 200.0);
+    // Advance to track B -> finalizes A as a completed play.
+    s.record_tick(Some(b_id), 0.0, 180.0);
+    assert_eq!(s.history.history().len(), 1);
+    assert_eq!(s.history.history().play_count(&a_ref), 1);
+}
+
+/// A disabled store ignores ticks entirely: no in-progress entry starts, so
+/// even a later track change records nothing.
+#[test]
+fn record_tick_is_inert_when_history_is_disabled() {
+    let _g = crate::config::use_test_config_dir();
+    // Default config has history recording off; do not enable it.
+    let mut s = State::new(PlayerHandle::recording());
+    let a_id = 1u32;
+    let b_id = 2u32;
+    s.library = vec![
+        history_track(a_id, a_id, 200.0),
+        history_track(b_id, b_id, 180.0),
+    ];
+    s.now_playing_id = Some(a_id);
+    s.record_tick(Some(a_id), 0.0, 200.0);
+    s.record_tick(Some(a_id), 200.0, 200.0);
+    s.record_tick(Some(b_id), 0.0, 180.0);
+    assert_eq!(s.history.history().len(), 0);
+}
+
+#[test]
+fn retention_cutoff_maps_tokens() {
+    assert_eq!(State::history_retention_cutoff("off", 1_000_000), None);
+    assert_eq!(State::history_retention_cutoff("unknown", 1_000_000), None);
+    assert_eq!(
+        State::history_retention_cutoff("6m", 1_000_000_000),
+        Some(1_000_000_000 - 182 * 86_400)
+    );
+    // 1y ~= 365 days of seconds before now.
+    assert_eq!(
+        State::history_retention_cutoff("1y", 1_000_000_000),
+        Some(1_000_000_000 - 365 * 86_400)
+    );
+    assert_eq!(
+        State::history_retention_cutoff("2y", 1_000_000_000),
+        Some(1_000_000_000 - 730 * 86_400)
+    );
+    // Saturates instead of underflowing when the cutoff would go negative.
+    assert_eq!(State::history_retention_cutoff("2y", 10), Some(0));
+}
+
+// --- Listening history: State query accessors (Task 7) ------------------
+
+/// Two real, uid-minting fixture tracks scanned via `set_folders` (not the
+/// ephemeral single-folder `open_folder`), so each carries a genuine stable
+/// `TrackRef` that `host.resolve_persistent` can round-trip. Returns the
+/// ready `State` with its scanned `s.library` already populated (`State::new`
+/// seeds `library` from `host.views()`).
+fn history_query_state(tag: &str) -> State {
+    let _g = crate::config::use_test_config_dir();
+    crate::config::save_history_enabled(true);
+    let dir = e2e_lib_dir(tag);
+    test_fixtures::put(
+        &dir,
+        "A1.flac",
+        &test_fixtures::flac_with_comments(&["ARTIST=Aa", "TITLE=A1"]),
+    );
+    test_fixtures::put(
+        &dir,
+        "B1.flac",
+        &test_fixtures::flac_with_comments(&["ARTIST=Bb", "TITLE=B1"]),
+    );
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir]).expect("scan the temp library");
+    let s = State::new(host);
+    assert_eq!(s.library.len(), 2, "both fixtures must scan");
+    s
+}
+
+fn unresolvable_track_ref() -> soul_audio_history::TrackRef {
+    // No scan ever mints this (source_uid, uid) pair, so it never resolves.
+    soul_audio_history::TrackRef {
+        source_uid: 0xDEAD_BEEF_0000_0000,
+        uid: 999_999,
+    }
+}
+
+fn qualified_play(
+    track: soul_audio_history::TrackRef,
+    started_at: u64,
+    ms_played: u32,
+) -> soul_audio_history::PlayEvent {
+    soul_audio_history::PlayEvent {
+        track,
+        started_at,
+        ms_played,
+        flags: soul_audio_history::PlayFlags(0),
+        audio_key: None,
+    }
+}
+
+/// `recently_played` resolves stored refs to the CURRENT library tracks,
+/// newest-first, and silently skips a ref that no longer resolves (not
+/// rendered, no panic), as the brief requires.
+#[test]
+fn recently_played_resolves_refs_to_current_tracks_newest_first() {
+    let mut s = history_query_state("history_recent");
+    let a = s.library[0].clone();
+    let b = s.library[1].clone();
+    let a_ref = a.uid.expect("the minted scan gives A a stable ref");
+    let b_ref = b.uid.expect("the minted scan gives B a stable ref");
+
+    s.history.record(qualified_play(a_ref, 1_000, 200_000));
+    s.history.record(qualified_play(b_ref, 2_000, 180_000));
+    // A ref that no longer resolves to any current track: skipped, not rendered.
+    s.history
+        .record(qualified_play(unresolvable_track_ref(), 3_000, 200_000));
+
+    let recent = s.recently_played(10);
+    assert_eq!(
+        recent.len(),
+        2,
+        "the unresolvable ref is skipped, not rendered"
+    );
+    assert_eq!(recent[0].id, b.id, "newest (B) first");
+    assert_eq!(recent[1].id, a.id);
+}
+
+/// `top_tracks_recent` ranks by lifetime (`TimeWindow::ALL`) play count and
+/// resolves the winning refs to current tracks; an unresolvable top ref is
+/// skipped rather than panicking or leaving a hole.
+#[test]
+fn top_tracks_recent_ranks_by_play_count_and_resolves_refs() {
+    let mut s = history_query_state("history_top");
+    let a = s.library[0].clone();
+    let b = s.library[1].clone();
+    let a_ref = a.uid.expect("the minted scan gives A a stable ref");
+    let b_ref = b.uid.expect("the minted scan gives B a stable ref");
+
+    // A is played twice, B once, and an unresolvable ref is played three
+    // times (would outrank everything if it survived resolution).
+    s.history.record(qualified_play(a_ref, 1_000, 100_000));
+    s.history.record(qualified_play(a_ref, 2_000, 100_000));
+    s.history.record(qualified_play(b_ref, 3_000, 100_000));
+    for t in 0..3 {
+        s.history
+            .record(qualified_play(unresolvable_track_ref(), 4_000 + t, 100_000));
+    }
+
+    let top = s.top_tracks_recent(10);
+    let ids: Vec<u32> = top.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ids,
+        vec![a.id, b.id],
+        "ranked by play count, unresolvable ref excluded"
+    );
+}
+
+/// `time_capsule` matches plays within `span` days of the given (month, day)
+/// across years and resolves them to current tracks; `listening_totals` is a
+/// raw aggregate over the whole log (plays, listened ms, distinct tracks),
+/// independent of whether a ref still resolves.
+#[test]
+fn time_capsule_matches_the_date_window_and_totals_aggregate_raw_events() {
+    let mut s = history_query_state("history_capsule");
+    let a = s.library[0].clone();
+    let b = s.library[1].clone();
+    let a_ref = a.uid.expect("the minted scan gives A a stable ref");
+    let b_ref = b.uid.expect("the minted scan gives B a stable ref");
+
+    // 2021-06-15 12:00:00 UTC.
+    const JUN15_2021: u64 = 1_623_758_400;
+    const DAY: u64 = 86_400;
+    // A: on the day. B: 10 days later, outside a 3-day window. Plus one
+    // unresolvable play, also on the day, which must not surface.
+    s.history.record(qualified_play(a_ref, JUN15_2021, 200_000));
+    s.history
+        .record(qualified_play(b_ref, JUN15_2021 + 10 * DAY, 180_000));
+    s.history.record(qualified_play(
+        unresolvable_track_ref(),
+        JUN15_2021 + DAY,
+        50_000,
+    ));
+
+    let capsule = s.time_capsule(6, 15, 3, 10);
+    assert_eq!(
+        capsule.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![a.id],
+        "only A falls in the date window and resolves"
+    );
+
+    // Totals count every qualified event in the raw log, including the one
+    // whose ref no longer resolves to a library track.
+    let totals = s.listening_totals();
+    assert_eq!(totals.plays, 3);
+    assert_eq!(totals.listened_ms, 200_000 + 180_000 + 50_000);
+    assert_eq!(totals.distinct_tracks, 3);
+}
+
+// --- Radio continuation: the context-end trigger (Task 3) ----------------
+
+/// A headless `Stopped` tick (nothing playing), the shape the backend sends on
+/// both a user Stop and a natural queue-end (it collapses the two).
+fn stopped_tick() -> soul_player_host::Tick {
+    soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }
+}
+
+/// A `Runtime` mid-playback of a two-track context, built from a real scan.
+/// Four same-artist library tracks are scanned; the first two are the just-
+/// finished context (the radio SEED, fed through the live queue's played-tracks
+/// band by `drive_to_context_end`, and so excluded from the batch), leaving the
+/// other two as eligible radio candidates. Returns the runtime and the two
+/// context ids. Listening history is DELIBERATELY left disabled (the default):
+/// the radio seeds from the finished context, not the opt-in history log, so a
+/// radio must still start here. The caller already holds `use_test_config_dir`.
+fn runtime_playing_a_two_track_context() -> (Runtime<State>, Vec<u32>) {
+    let dir = e2e_lib_dir("radio");
+    for (i, title) in ["T1", "T2", "T3", "T4"].iter().enumerate() {
+        test_fixtures::put(
+            &dir,
+            &format!("{title}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ARTIST=Radiohead",
+                "ALBUM=OK Computer",
+                "GENRE=Alt Rock",
+                &format!("TITLE={title}"),
+                &format!("TRACKNUMBER={}", i + 1),
+            ]),
+        );
+    }
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir])
+        .expect("scan the temp radio library");
+    let mut s = State::new(host);
+    assert!(
+        !s.history.enabled(),
+        "history stays off by default: the radio must not depend on it"
+    );
+    assert_eq!(s.library.len(), 4, "all four fixtures must scan");
+    // The first two tracks are the just-played context (the radio seed).
+    let ids = vec![s.library[0].id, s.library[1].id];
+    // Playback is live on that context, so a later Stopped tick is the
+    // Playing -> Stopped transition the trigger keys on.
+    s.playing = true;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    (rt, ids)
+}
+
+/// Drive the context to its natural end: the last Queue snapshot shows the
+/// final track playing with nothing queued after it and the EARLIER tracks in
+/// the played-tracks band (`history`, the seed the radio reads), then playback
+/// stops. Mirrors the host-event closure (capture `prev_playing` and the
+/// now-playing id BEFORE `apply` clears them, then run the trigger), and finally
+/// replays the backend's Queue echo of the started radio context so the radio
+/// session reflects the now-live batch.
+fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
+    let len = ids.len() as u32;
+    let last = *ids.last().expect("a context has at least one track");
+    // The final track is the one playing; everything before it is the played
+    // band the backend sends in `QueueState::history` (oldest-first). Nothing is
+    // queued ahead of the last track, so the upcoming context is empty.
+    rt.state.now_playing_id = Some(last);
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: len - 1,
+        context_len: len,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    let prev_playing = rt.state.playing;
+    let prev_now_playing = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing, prev_now_playing);
+    // The backend answers a started context with its Queue snapshot. Its
+    // `context_ids` is the UPCOMING context: it EXCLUDES the now-playing first
+    // track (so it is `batch[1..]`, the realistic projection), may be reordered
+    // under shuffle, and is capped at 64. Replay that realistic echo so the
+    // `Event::Queue` arm recognises the live context as our radio by MEMBERSHIP.
+    if let Some(Command::PlayContext { ids: batch, .. }) =
+        rt.state.host.recorded_commands().last().cloned()
+    {
+        let blen = batch.len() as u32;
+        let projected: Vec<u32> = batch.iter().skip(1).copied().collect();
+        rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+            up_next_ids: Vec::new(),
+            context_ids: projected,
+            context_pos: 0,
+            context_len: blen,
+            history: Vec::new(),
+        }));
+    }
+}
+
+/// A user Stop MID-context: the last Queue snapshot shows an early position
+/// (the context is NOT exhausted), then a Stopped tick. The trigger must not
+/// fire.
+fn stop_on_first_track(rt: &mut Runtime<State>, ids: &[u32]) {
+    rt.state.now_playing_id = ids.first().copied();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: ids.to_vec(),
+        context_pos: 0,
+        context_len: ids.len() as u32,
+        history: Vec::new(),
+    }));
+    let prev_playing = rt.state.playing;
+    let prev_now_playing = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing, prev_now_playing);
+}
+
+#[test]
+fn a_context_ending_naturally_starts_a_radio_when_enabled() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Advance to the last track, then let playback stop with the queue exhausted.
+    drive_to_context_end(&mut rt, &ids);
+    let cmds = rt.state.host.recorded_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PlayContext { .. })),
+        "a radio context is started after the queue ends"
+    );
+    assert!(
+        rt.state.radio_session,
+        "the radio session is live after it starts"
+    );
+}
+
+/// Regression for the two production-only bugs the whole-branch review caught:
+///
+/// (1) The radio must NOT depend on the opt-in listening history (off by
+/// default). `runtime_playing_a_two_track_context` leaves history disabled, so a
+/// radio starting here proves the seed is drawn from the just-finished context
+/// (the queue's played-tracks band + the last now-playing track), not the empty
+/// history log.
+///
+/// (2) The session must stay live on the backend's REALISTIC echo, whose
+/// `context_ids` is the batch MINUS the now-playing first track (`batch[1..]`),
+/// not an ordered copy of the full batch. `drive_to_context_end` replays exactly
+/// that projection, so the assertion only holds under the membership derivation.
+#[test]
+fn a_radio_starts_with_history_disabled_from_the_finished_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    assert!(
+        !rt.state.history.enabled(),
+        "this regression runs with history OFF (the default)"
+    );
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    // A batch was generated purely from the finished context.
+    let batch: Vec<u32> = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("a radio context must start with history disabled");
+    assert!(
+        batch.len() >= 2,
+        "the finished-context seed yields a multi-track batch"
+    );
+    // The seed tracks (the just-finished context) are excluded from the batch.
+    for id in &ids {
+        assert!(
+            !batch.contains(id),
+            "a seed track must not reappear in its own radio batch"
+        );
+    }
+    // The realistic `batch[1..]` echo keeps the session live by membership.
+    assert!(
+        rt.state.radio_session,
+        "the session stays live on the batch-minus-now-playing echo"
+    );
+}
+
+#[test]
+fn a_user_stop_mid_context_starts_no_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    let before = rt.state.host.recorded_commands().len();
+    stop_on_first_track(&mut rt, &ids); // queue NOT exhausted
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "stopping mid-context issues no radio"
+    );
+}
+
+#[test]
+fn no_radio_when_the_toggle_is_off() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = false;
+    let before = rt.state.host.recorded_commands().len();
+    drive_to_context_end(&mut rt, &ids);
+    assert_eq!(rt.state.host.recorded_commands().len(), before);
+}
+
+/// Once a radio is live, playing a DIFFERENT context (a foreign album, a
+/// playlist) must end the radio session: the session tracks whether the live
+/// queue still contains any of the generated tracks, not whether a radio was
+/// ever started.
+#[test]
+fn playing_another_context_clears_the_radio_session() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "the started radio session must be live first"
+    );
+    // A foreign album's ids, disjoint from the live radio batch, and nothing
+    // playing from the radio: the generated set no longer intersects the queue.
+    rt.state.now_playing_id = Some(9_000);
+    let foreign_ids = vec![9_001u32, 9_002u32];
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: foreign_ids,
+        context_pos: 0,
+        context_len: 2,
+        history: Vec::new(),
+    }));
+    assert!(
+        !rt.state.radio_session,
+        "playing another context ends the radio session"
+    );
+}
+
+/// A live radio keeps the manual Up-Next band topped up with its own tracks.
+/// When the user then plays a DIFFERENT (non-radio) context, those leftover
+/// radio tracks must be REMOVED from the queue, not merely un-badged: the user
+/// asked for an album, so they should get the album plus only what THEY queued.
+/// ADR 0001: only the radio's own topped-up tracks are pulled, never a track the
+/// user explicitly enqueued, and never the user's context.
+#[test]
+fn starting_a_new_context_removes_the_radios_leftover_tracks() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    // A live radio session whose generated set is a known handful of ids.
+    let radio_set = [101u32, 102, 103, 104, 105];
+    s.radio_session = true;
+    s.radio_context = Some(radio_set.iter().copied().collect());
+    s.radio_reasons
+        .insert(102, "similar to Radiohead".to_string());
+    s.now_playing_id = Some(101);
+    // The realistic live echo: the radio is playing (its context band is its own
+    // batch) and has topped up the MANUAL band with several of its tracks. A
+    // track the USER explicitly enqueued (7_777, not a radio track) sits in the
+    // middle, and a radio track is duplicated (103 twice) to prove per-occurrence
+    // removal.
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![102, 103, 7_777, 104, 103],
+        context_ids: vec![101],
+        context_pos: 0,
+        context_len: 1,
+        history: Vec::new(),
+    }));
+    assert!(
+        s.radio_session,
+        "the radio's own echo keeps the session live (its context is in-set)"
+    );
+    let before = s.host.recorded_commands().len();
+
+    // The user plays a different album: `PlayContext` replaces only the context
+    // band, so the radio's leftover tracks still sit in the manual band in the
+    // echo the backend emits right after.
+    s.now_playing_id = Some(9_001);
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![102, 103, 7_777, 104, 103],
+        context_ids: vec![9_002, 9_003],
+        context_pos: 0,
+        context_len: 3,
+        history: Vec::new(),
+    }));
+
+    // (a) Exactly the radio-owned rows were removed, HIGH index first so each
+    // index stays valid as the band shrinks; the user's 7_777 row (index 2) is
+    // never removed. RemoveFromQueue carries a manual-band INDEX, not an id.
+    let removed: Vec<u32> = s
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .filter_map(|c| match c {
+            Command::RemoveFromQueue(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        vec![4, 3, 1, 0],
+        "the radio-owned rows are removed high-index-first; the user's row (2) survives"
+    );
+    // (b) The session is over and no radio track is considered live anymore.
+    assert!(
+        !s.radio_session,
+        "the session ends when a foreign context starts"
+    );
+    assert!(
+        !s.radio_set_intersects_live(),
+        "no radio track is considered live after cleanup"
+    );
+    assert!(
+        s.radio_reasons.is_empty(),
+        "the per-track reasons are cleared with the session"
+    );
+
+    // (c) No loop: the follow-up echo (as the backend re-emits the queue after
+    // the removals) issues no further removals.
+    let after_cleanup = s.host.recorded_commands().len();
+    s.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![7_777],
+        context_ids: vec![9_002, 9_003],
+        context_pos: 0,
+        context_len: 3,
+        history: Vec::new(),
+    }));
+    assert_eq!(
+        s.host.recorded_commands().len(),
+        after_cleanup,
+        "once the session is cleared, later echoes never remove again"
+    );
+}
+
+/// A `Runtime` with a LIVE radio session over a large same-artist library, so a
+/// top-up has plenty of similar candidates to draw on. Returns the runtime and
+/// the scanned library ids. The caller stages the live queue via an
+/// `Event::Queue` and inspects the `Command::Enqueue`s the top-up issues.
+/// `radio_autoplay` is irrelevant here (it gates only the queue-end START); the
+/// durable session flag is what gates the refills.
+fn runtime_with_live_radio_session(track_count: usize) -> (Runtime<State>, Vec<u32>) {
+    let dir = e2e_lib_dir("radio_topup");
+    for i in 0..track_count {
+        test_fixtures::put(
+            &dir,
+            &format!("T{i:02}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ARTIST=Radiohead",
+                "ALBUM=OK Computer",
+                "GENRE=Alt Rock",
+                &format!("TITLE=T{i:02}"),
+                &format!("TRACKNUMBER={}", i + 1),
+            ]),
+        );
+    }
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir])
+        .expect("scan the temp radio library");
+    let mut s = State::new(host);
+    let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
+    assert_eq!(ids.len(), track_count, "all fixtures scan");
+    // A live session: the generated set is the whole library and a radio track
+    // is playing.
+    s.radio_session = true;
+    s.radio_context = Some(ids.iter().copied().collect());
+    s.now_playing_id = Some(ids[0]);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    (rt, ids)
+}
+
+/// A live radio whose upcoming buffer has run low refills itself by appending
+/// more similar tracks to the MANUAL band with `Command::Enqueue` (ADR 0001:
+/// the sanctioned append, never an interrupt), toward a full batch, capped per
+/// event, and never re-appending a track that is already live or behind us.
+#[test]
+fn a_low_radio_buffer_tops_up_toward_the_target_via_enqueue() {
+    let _g = config::use_test_config_dir();
+    let _locale = config::use_test_locale("en");
+    let (mut rt, ids) = runtime_with_live_radio_session(50);
+    // A low upcoming buffer: one manual + one context track ahead (ahead = 2),
+    // an earlier track in the played band as the seed. Realistic bands.
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![ids[1]],
+        context_ids: vec![ids[2]],
+        context_pos: 1,
+        context_len: 4,
+        history: vec![(ids[3], 0)],
+    }));
+    let enqueued: Vec<u32> = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .filter_map(|c| match c {
+            Command::Enqueue(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !enqueued.is_empty(),
+        "a low radio buffer appends more similar tracks"
+    );
+    assert!(
+        enqueued.len() <= RADIO_BATCH,
+        "a single queue event is capped, it never enqueues thousands"
+    );
+    // The current track is never interrupted: no PlayContext / Play / Next.
+    assert!(
+        rt.state
+            .host
+            .recorded_commands()
+            .iter()
+            .skip(before)
+            .all(|c| matches!(c, Command::Enqueue(_))),
+        "a top-up only ever enqueues; it never interrupts the current track"
+    );
+    // It refills PAST the min-ahead threshold toward a full batch.
+    assert!(
+        2 + enqueued.len() >= RADIO_MIN_AHEAD,
+        "the buffer refills toward the target"
+    );
+    // No duplicates: nothing already live or behind us is re-appended.
+    let live: std::collections::HashSet<u32> =
+        [ids[0], ids[1], ids[2], ids[3]].into_iter().collect();
+    assert!(
+        enqueued.iter().all(|id| !live.contains(id)),
+        "a top-up never re-appends a track already in the queue/history"
+    );
+    assert_eq!(
+        enqueued
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        enqueued.len(),
+        "a top-up appends distinct tracks"
+    );
+}
+
+/// A live radio whose buffer is already full tops up nothing.
+#[test]
+fn a_full_radio_buffer_tops_up_nothing() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_with_live_radio_session(50);
+    // At the min-ahead threshold already: RADIO_MIN_AHEAD tracks queued.
+    let full: Vec<u32> = ids[1..=RADIO_MIN_AHEAD].to_vec();
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: full,
+        context_ids: Vec::new(),
+        context_pos: 0,
+        context_len: RADIO_MIN_AHEAD as u32 + 1,
+        history: Vec::new(),
+    }));
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "a full buffer issues no top-up"
+    );
+}
+
+/// A NON-radio low queue is never topped up: the top-up only extends the
+/// radio's own live session, never a user-curated queue (ADR 0001).
+#[test]
+fn a_low_non_radio_queue_tops_up_nothing() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_with_live_radio_session(50);
+    rt.state.radio_session = false;
+    rt.state.radio_context = None;
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: vec![ids[1]],
+        context_ids: vec![ids[2]],
+        context_pos: 1,
+        context_len: 4,
+        history: vec![(ids[3], 0)],
+    }));
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "a non-radio low queue is never topped up"
+    );
+}
+
+/// The initial batch records a short, non-empty "why" reason for its picks, and
+/// a same-artist batch names that artist (so the badge tooltip can say it).
+#[test]
+fn a_radio_batch_records_a_why_reason_for_each_pick() {
+    let _g = config::use_test_config_dir();
+    let _locale = config::use_test_locale("en");
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        !rt.state.radio_reasons.is_empty(),
+        "the batch records why each picked track was chosen"
+    );
+    assert!(
+        rt.state.radio_reasons.values().all(|r| !r.is_empty()),
+        "every reason is a non-empty phrase"
+    );
+    // The seed and batch are all the same artist, so the reason names it.
+    assert!(
+        rt.state
+            .radio_reasons
+            .values()
+            .any(|r| r.contains("Radiohead")),
+        "a same-artist batch is explained by the artist"
+    );
+}
+
+// --- Listening history: Settings UI handlers (Task 8) --------------------
+
+/// `set_history_enabled` flips the store's live flag and persists it, in both
+/// directions, and is idempotent (setting the same value twice is a no-op,
+/// not an error).
+#[test]
+fn set_history_enabled_toggles_state_store_and_config() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    assert!(!s.history.enabled(), "off by default");
+
+    set_history_enabled(&mut s, true);
+    assert!(s.history.enabled() && config::load_history_enabled());
+    set_history_enabled(&mut s, true);
+    assert!(
+        s.history.enabled() && config::load_history_enabled(),
+        "idempotent when already on"
+    );
+
+    set_history_enabled(&mut s, false);
+    assert!(!s.history.enabled() && !config::load_history_enabled());
+    set_history_enabled(&mut s, false);
+    assert!(
+        !s.history.enabled() && !config::load_history_enabled(),
+        "idempotent when already off"
+    );
+}
+
+/// `request_clear_history` only arms the confirm flag, it does not touch the
+/// log; `confirm_clear_history` then empties the log and clears the flag.
+#[test]
+fn confirm_clear_history_empties_the_store() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    set_history_enabled(&mut s, true);
+    s.history
+        .record(qualified_play(history_track_ref(1), 1_000, 200_000));
+    assert_eq!(s.history.history().len(), 1);
+
+    request_clear_history(&mut s);
+    assert!(s.history_clear_confirm);
+    assert_eq!(
+        s.history.history().len(),
+        1,
+        "requesting the confirm does not clear anything yet"
+    );
+
+    confirm_clear_history(&mut s);
+    assert_eq!(s.history.history().len(), 0);
+    assert!(!s.history_clear_confirm);
+}
+
+/// `cancel_clear_history` only drops the confirm flag; it never touches the
+/// log.
+#[test]
+fn cancel_clear_history_only_clears_the_flag() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    set_history_enabled(&mut s, true);
+    s.history
+        .record(qualified_play(history_track_ref(1), 1_000, 200_000));
+
+    request_clear_history(&mut s);
+    assert!(s.history_clear_confirm);
+    cancel_clear_history(&mut s);
+    assert!(!s.history_clear_confirm);
+    assert_eq!(
+        s.history.history().len(),
+        1,
+        "cancelling never clears the log"
+    );
+}
+
+// --- Home: re-roll seed (Task 3) -----------------------------------------
+
+/// `refresh_home` advances the seed on every call, so the refresh control never
+/// repeats the same picks twice in a row.
+#[test]
+fn refresh_home_advances_the_seed() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    let before = s.home_seed();
+    refresh_home(&mut s);
+    assert_ne!(s.home_seed(), before);
+    let once = s.home_seed();
+    refresh_home(&mut s);
+    assert_ne!(s.home_seed(), once); // advances each press
+}
+
+/// `reapply_sort` is the single choke point every library refresh (a rescan, a
+/// Sources edit, a remote connect/disconnect/reconnect) funnels through before
+/// returning to the view. A SETTLED change (`settled: true`, every caller except
+/// `apply_partial`) must re-roll the Home seed so those changes show a fresh pick
+/// instead of the same one forever.
+#[test]
+fn reapply_sort_rerolls_the_home_seed_on_a_settled_change() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::recording());
+    let before = s.home_seed();
+    reapply_sort(&mut s, false, true);
+    assert_ne!(s.home_seed(), before);
+}
+
+/// A streaming scan partial (`apply_partial`) must NOT re-roll the Home seed:
+/// the library is still growing folder-by-folder while a scan runs, re-rolling
+/// on every partial would reshuffle the Home picks repeatedly mid-scan. Only the
+/// terminal, SETTLED update (`apply_watch`) re-rolls, and it does so exactly once.
+#[test]
+fn apply_partial_does_not_reroll_the_home_seed_but_a_settled_change_does() {
+    let _g = crate::config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    let before = s.home_seed();
+
+    apply_partial(&mut s, vec![album_track(0, "A1"), album_track(1, "A2")]);
+    assert_eq!(
+        s.home_seed(),
+        before,
+        "a streaming partial must not reshuffle the Home picks mid-scan"
+    );
+
+    apply_watch(&mut s, WatchUpdate::default());
+    assert_eq!(
+        s.home_seed(),
+        before.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "the terminal, settled update re-rolls the Home picks exactly once"
+    );
+}
+
+// --- Home: memoized pick layer ------------------------------------------
+
+/// `State::home_picks` recomputes the three bento sections' album picks only on
+/// a `(library_fingerprint, home_seed)` change (previously `band::featured_band`
+/// and `sections::crate_digging` each resampled their own picks EVERY render, an
+/// O(albums) cost per frame); a repeat read over an unchanged library/seed must
+/// be a cache hit, and the three sections' picks must never overlap.
+#[test]
+fn home_picks_are_disjoint_and_cached() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    reset_home_pick_builds();
+    let a = s.home_picks();
+    let b = s.home_picks(); // same (fingerprint, seed) -> cache hit, no recompute
+    assert_eq!(
+        home_pick_builds(),
+        1,
+        "home_picks must recompute only once per (fingerprint, seed)"
+    );
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+    // Distinct: the crate-digging strip never shows the same album twice.
+    let mut seen = std::collections::HashSet::new();
+    for i in &a.crate_albums {
+        assert!(
+            seen.insert(*i),
+            "album index {i} appears twice in the crate-digging strip"
+        );
+    }
+    // a refresh re-rolls -> one more recompute
+    refresh_home(&mut s);
+    let _c = s.home_picks();
+    assert_eq!(home_pick_builds(), 2);
+}
+
+// --- Home: genre-discovery pick (Task 2) --------------------------------
+
+/// `State::home_genre_pick` recomputes only on a `(library_fingerprint,
+/// home_genre_seed)` change, mirroring `home_picks`: a repeat read over an
+/// unchanged library/seed must be a cache hit, and a seed change must be a miss.
+#[test]
+fn home_genre_pick_is_memoized_by_fingerprint_and_seed() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    reset_home_genre_builds();
+    let a = s.home_genre_pick();
+    let b = s.home_genre_pick(); // same (fingerprint, seed) -> cache hit, no recompute
+    assert_eq!(
+        home_genre_builds(),
+        1,
+        "home_genre_pick must recompute only once per (fingerprint, seed)"
+    );
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+
+    s.home_genre_seed = s
+        .home_genre_seed
+        .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    let _c = s.home_genre_pick();
+    assert_eq!(
+        home_genre_builds(),
+        2,
+        "a home_genre_seed change is a cache miss"
+    );
+}
+
+/// A `home_genre_seed` bump (the auto-rotate's actual effect) reshuffles which
+/// genre and/or albums the discovery pick shows.
+#[test]
+fn a_genre_seed_bump_changes_the_pick() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    let a = s.home_genre_pick();
+    s.home_genre_seed = s
+        .home_genre_seed
+        .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    let b = s.home_genre_pick();
+    assert!(
+        a.genre != b.genre || a.albums != b.albums,
+        "a home_genre_seed bump must reshuffle the genre-discovery pick \
+         (got the same genre {:?} and albums {:?} twice)",
+        a.genre,
+        a.albums
+    );
+}
+
+/// Every album `home_genre_pick` returns actually carries the chosen genre: the
+/// discovery section must never show an album that doesn't match its own
+/// "More from {genre}" header.
+#[test]
+fn home_genre_pick_only_returns_albums_carrying_the_chosen_genre() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    let disc = s.home_genre_pick();
+    let albums = s.grouped_albums();
+    assert!(
+        !disc.albums.is_empty(),
+        "a populated, genre-tagged library yields a non-empty discovery pick"
+    );
+    for &i in &disc.albums {
+        assert!(
+            albums[i].genres.iter().any(|g| g == &disc.genre),
+            "album {i} ({:?}) does not carry the picked genre {:?}",
+            albums[i].genres,
+            disc.genre
+        );
+    }
+}
+
+/// An empty library (no genres at all) yields an empty discovery pick, so the
+/// section hides instead of crashing or picking a nonexistent genre.
+#[test]
+fn home_genre_pick_is_empty_when_the_library_has_no_genres() {
+    let s = State::new(PlayerHandle::offline());
+    let disc = s.home_genre_pick();
+    assert!(disc.albums.is_empty());
+    assert!(disc.genre.is_empty());
+}
+
+/// The genre-discovery pick never surfaces the importer's "Unknown Genre"
+/// sentinel bucket: a library with one real, album-bearing genre alongside an
+/// Unknown-Genre album must always land on the real genre, across many seeds,
+/// and every returned album must carry the chosen genre.
+#[test]
+fn home_genre_pick_never_picks_unknown_genre() {
+    let mut s = State::new(PlayerHandle::offline());
+    let track = |id: u32, genre: &str, album: &str| soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some("A".into()),
+        album: Some(album.into()),
+        genre: Some(genre.into()),
+        duration_secs: 1.0,
+        remote_source: None,
+        original_date: 0,
+        release_date: 0,
+        loudness: None,
+        format: None,
+        album_key: crate::views::albums::test_album_key(Some(album)),
+        ..Default::default()
+    };
+    s.library = vec![
+        track(1, "Rock", "Rock Album"),
+        track(2, "Unknown Genre", "Unknown Album"),
+    ];
+    for bump in 0..8u64 {
+        s.home_genre_seed = crate::views::home::HOME_SEED_STEP.wrapping_mul(bump.wrapping_add(1));
+        let disc = s.home_genre_pick();
+        assert_ne!(
+            disc.genre, "Unknown Genre",
+            "home_genre_pick must never pick the Unknown Genre sentinel"
+        );
+        assert_eq!(disc.genre, "Rock", "the only eligible candidate is Rock");
+        let albums = s.grouped_albums();
+        for &i in &disc.albums {
+            assert!(
+                albums[i].genres.iter().any(|g| g == &disc.genre),
+                "album {i} ({:?}) does not carry the picked genre {:?}",
+                albums[i].genres,
+                disc.genre
+            );
+        }
+    }
+}
+
+// --- Home: genre-discovery auto-rotate timer (Task 2) --------------------
+
+/// The genre-discovery section's ~3-minute rotation: the very FIRST tick only
+/// stamps the clock, it must not rotate the seed (there is nothing to compare
+/// against yet).
+#[test]
+fn the_first_tick_stamps_the_genre_clock_without_rotating() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(s.home_genre_last_refresh.is_none());
+    let before = s.home_genre_seed;
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.home_genre_seed, before,
+        "the first tick stamps the clock, it must not rotate"
+    );
+    assert!(s.home_genre_last_refresh.is_some());
+}
+
+/// Once the ~3-minute interval has elapsed since the last stamp, the NEXT tick
+/// rotates the genre-discovery seed exactly once (the auto-rotate this task adds).
+#[test]
+fn a_tick_past_the_interval_rotates_the_genre_seed() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.home_genre_last_refresh =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(181));
+    let before = s.home_genre_seed;
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.home_genre_seed,
+        before.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "a tick past the 3-minute interval rotates the genre-discovery seed exactly once"
+    );
+}
+
+/// A tick BEFORE the interval elapses must not rotate (no premature reshuffle).
+#[test]
+fn a_tick_before_the_interval_does_not_rotate_the_genre_seed() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.home_genre_last_refresh = Some(std::time::Instant::now());
+    let before = s.home_genre_seed;
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: None,
+        position_secs: 0.0,
+        duration_secs: None,
+        state: PlayState::Stopped,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.home_genre_seed, before,
+        "not due yet, the tick must not rotate"
+    );
+}
+
+/// The Home page's single global refresh control advances BOTH `home_seed`
+/// and `home_genre_seed` (a fresh pick for every rotating section at once)
+/// and re-stamps `home_genre_last_refresh`, restarting the genre-discovery
+/// auto-rotate clock from the moment of this manual refresh.
+#[test]
+fn refresh_home_all_advances_both_seeds_and_stamps_the_clock() {
+    let mut s = State::new(PlayerHandle::offline());
+    let before_home_seed = s.home_seed;
+    let before_genre_seed = s.home_genre_seed;
+    assert!(s.home_genre_last_refresh.is_none());
+    refresh_home_all(&mut s);
+    assert_eq!(
+        s.home_seed,
+        before_home_seed.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "a global refresh must advance the random/crate-digging seed"
+    );
+    assert_eq!(
+        s.home_genre_seed,
+        before_genre_seed.wrapping_add(crate::views::home::HOME_SEED_STEP),
+        "a global refresh must advance the genre-discovery seed"
+    );
+    assert!(
+        s.home_genre_last_refresh.is_some(),
+        "a global refresh must stamp the genre auto-rotate clock"
+    );
 }

@@ -211,12 +211,16 @@ impl Warmer {
     pub(crate) fn ensure_artists(
         &self,
         fp: u64,
+        view: crate::config::ArtistCreditView,
         lib: Arc<[TrackView]>,
         ah: Option<AppHandle<State>>,
     ) {
         let done = self.done.clone();
+        // `fp` is the caller's `artists_fingerprint` (library fingerprint salted by the
+        // credit view), so each view gets a distinct `WarmKey` and cache slot; the worker
+        // still needs the view itself to pick the grouping.
         self.spawn(WarmKey::Artists(fp), ah, move || {
-            let artists = crate::build_grouped_artists(&lib);
+            let artists = crate::build_grouped_artists(&lib, view);
             lock(&done).push_back(WarmResult::Artists { fp, artists });
         });
     }

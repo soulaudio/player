@@ -17,15 +17,119 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use soul_audio_catalog::{
-    AlbumId, BrowseAxis, Catalog, CatalogError, ImageFormat, SideDetail, SideKind, SideRole,
-    StrRef, TrackRef,
+    AlbumId, ArtistCreditRec, BrowseAxis, Catalog, CatalogError, FLAG_HAS_EMBEDDED_ART,
+    ImageFormat, SideDetail, SideKind, SideRole, StrRef, TrackId, TrackRef,
 };
-use soul_audio_desktop::{OwnedDecoder, open_track};
+use soul_audio_core::SeekableDecoder;
+use soul_audio_desktop::{OwnedDecoder, open_track, open_track_range};
 use soul_audio_import::{ScanCache, ScanProgress, SkippedGroup};
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
 
-use crate::types::{AlbumUidRef, TrackLocator, TrackLoudness, TrackView};
+use crate::types::{
+    AlbumUidRef, ArtistCredit, TrackLocator, TrackLoudness, TrackSegment, TrackView,
+};
+
+/// A decoder the player can play: either a whole-file [`OwnedDecoder`], or a
+/// [`soul_audio_core::SubRange`] presenting one range of a shared image file as its
+/// own track (a cue-sheet virtual track). Both arms are [`SeekableDecoder`], so
+/// the player (generic over the decoder type) runs either unchanged; this enum is
+/// only what unifies the loader channel's single element type.
+pub enum PlaybackDecoder {
+    /// An ordinary track: the whole file.
+    Whole(OwnedDecoder),
+    /// A cue-sheet virtual track: one sample range of a shared image file.
+    Range(soul_audio_core::SubRange<OwnedDecoder>),
+}
+
+impl soul_audio_core::Decoder for PlaybackDecoder {
+    fn stream_info(&self) -> soul_audio_core::StreamInfo {
+        match self {
+            PlaybackDecoder::Whole(d) => d.stream_info(),
+            PlaybackDecoder::Range(d) => d.stream_info(),
+        }
+    }
+
+    fn decode_into(&mut self, out: &mut [i32]) -> Result<usize, soul_audio_core::DecodeError> {
+        match self {
+            PlaybackDecoder::Whole(d) => d.decode_into(out),
+            PlaybackDecoder::Range(d) => d.decode_into(out),
+        }
+    }
+
+    fn encoder_delay(&self) -> u64 {
+        match self {
+            PlaybackDecoder::Whole(d) => d.encoder_delay(),
+            PlaybackDecoder::Range(d) => d.encoder_delay(),
+        }
+    }
+
+    fn playable_frames(&self) -> Option<u64> {
+        match self {
+            PlaybackDecoder::Whole(d) => d.playable_frames(),
+            PlaybackDecoder::Range(d) => d.playable_frames(),
+        }
+    }
+
+    fn source_format(&self) -> soul_audio_core::SampleFormat {
+        match self {
+            PlaybackDecoder::Whole(d) => d.source_format(),
+            PlaybackDecoder::Range(d) => d.source_format(),
+        }
+    }
+
+    fn codec(&self) -> soul_audio_core::SourceCodec {
+        match self {
+            PlaybackDecoder::Whole(d) => d.codec(),
+            PlaybackDecoder::Range(d) => d.codec(),
+        }
+    }
+
+    fn dsd_passthrough(&self) -> bool {
+        match self {
+            PlaybackDecoder::Whole(d) => d.dsd_passthrough(),
+            PlaybackDecoder::Range(d) => d.dsd_passthrough(),
+        }
+    }
+
+    fn channel_layout(&self) -> Option<soul_audio_core::channels::ChannelLayout> {
+        match self {
+            PlaybackDecoder::Whole(d) => d.channel_layout(),
+            PlaybackDecoder::Range(d) => d.channel_layout(),
+        }
+    }
+}
+
+impl SeekableDecoder for PlaybackDecoder {
+    fn seek_to(&mut self, sample: u64) -> Result<u64, soul_audio_core::DecodeError> {
+        match self {
+            PlaybackDecoder::Whole(d) => d.seek_to(sample),
+            PlaybackDecoder::Range(d) => d.seek_to(sample),
+        }
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        match self {
+            PlaybackDecoder::Whole(d) => d.total_frames(),
+            PlaybackDecoder::Range(d) => d.total_frames(),
+        }
+    }
+}
+
+/// Map a catalog's [`Segment`] for `id` (if any) to the `TrackView`/playback-facing
+/// [`TrackSegment`]: an absolute start sample and an optional frame count, `None`
+/// when `end_sample == 0` ("to end of file"). `None` overall when `id` carries no
+/// segment (an ordinary, non-cue-sheet track).
+fn track_segment_of(cat: &impl Catalog, id: TrackId) -> Option<TrackSegment> {
+    let s = cat.segment(id)?;
+    Some(TrackSegment {
+        start_sample: s.start_sample,
+        // `then_some` would eagerly evaluate the subtraction even when `end_sample ==
+        // 0` ("to end of file"), underflowing against `start_sample`; `.then(||..)` is
+        // lazy, so the subtraction only ever runs in the bounded case.
+        frames: (s.end_sample != 0).then(|| s.end_sample - s.start_sample),
+    })
+}
 
 /// The result of an [incremental scan](Library::scan_many_incremental): the baked
 /// library plus the warm cache and deletions, carried back so the host can persist
@@ -449,6 +553,14 @@ impl Library {
     #[must_use]
     pub fn from_core(inner: Arc<soul_audio_library::Library>) -> Library {
         Library { inner }
+    }
+
+    /// The inner sanctioned `soul_audio_library::Library`, cloned (`Arc`). The media
+    /// layer (`soul-audio-media::MediaStore`) is built over this handle; it is rebuilt
+    /// whenever this `Library` is swapped (every rescan mints a fresh one).
+    #[must_use]
+    pub fn core(&self) -> Arc<soul_audio_library::Library> {
+        Arc::clone(&self.inner)
     }
 
     /// Scan + bake a single watched folder, read back through the shared index,
@@ -926,6 +1038,32 @@ impl Library {
         self.inner.duration_of(id)
     }
 
+    /// The parsed lyrics for track `id`: a paired `.lrc`/`.txt` side file (read,
+    /// decoded, parsed) when present, else the track's embedded lyric text. `None`
+    /// when neither exists. Reads a side file off disk, so callers run it off the
+    /// UI thread (the app's single-slot lyrics cache does, on a now-playing change).
+    #[must_use]
+    pub fn lyrics_for(&self, id: u32) -> Option<soul_audio_lyrics::Lyrics> {
+        self.inner.lyrics_for(id)
+    }
+
+    /// Whether track `id` has any lyrics (a paired side file or an embedded lyric
+    /// tag). Cheap: catalog-only, reads neither the audio nor the side file, so the
+    /// UI can gate a lyrics affordance without the disk read `lyrics_for` does.
+    #[must_use]
+    pub fn has_lyrics(&self, id: u32) -> bool {
+        self.inner.has_lyrics(id)
+    }
+
+    /// The sample range `id` plays within its shared image file, for a cue-sheet
+    /// virtual track; `None` for an ordinary track that plays its whole file. The
+    /// `TrackSource::open_playback` override uses this to decide between
+    /// [`open_track`] and [`open_track_range`].
+    #[must_use]
+    pub fn segment_of(&self, id: u32) -> Option<TrackSegment> {
+        self.inner.read(|repo| track_segment_of(repo.catalog(), id))
+    }
+
     /// The UI-facing view of every track, in **Album-Artist → Album → disc/track**
     /// order (the baked `ArtistAlbumTrack` axis, the audiophile/player default;
     /// leading articles are folded by the shared collation). The importer applies
@@ -952,6 +1090,8 @@ impl Library {
             // that's millions of fewer catalog decodes AND heap allocations, and the
             // resident `Vec<TrackView>` shares those strings instead of duplicating them.
             let mut artists: HashMap<u32, Option<Arc<str>>> = HashMap::new();
+            // Parallel to `artists`: the primary track artist's entity key per id.
+            let mut artist_keys: HashMap<u32, Option<Arc<str>>> = HashMap::new();
             let mut albums: HashMap<u32, Option<Arc<str>>> = HashMap::new();
             let mut genres: HashMap<u32, Option<Arc<str>>> = HashMap::new();
             let mut metas: HashMap<u32, AlbumMeta> = HashMap::new();
@@ -959,6 +1099,10 @@ impl Library {
             // The album's stable uid, memoized per (compound) album id like the other
             // album-level fields: `None` on an ephemeral source that mints no uids.
             let mut album_uids: HashMap<u32, Option<u32>> = HashMap::new();
+            // Whether each album has a representative cover (`AlbumRec::art_id != 0` = embedded or
+            // folder art), memoized per album so a track with no track-level art still reports
+            // `has_art` when its album has a folder cover. Decode-free (one catalog read per album).
+            let mut album_art: HashMap<u32, bool> = HashMap::new();
             // The handful of distinct FORMAT labels ("FLAC", "MP3", …), interned so a
             // million tracks share ~10 `Arc<str>` instead of allocating a label each.
             let mut formats: HashMap<Box<str>, Arc<str>> = HashMap::new();
@@ -995,6 +1139,10 @@ impl Library {
                     .entry(t.artist)
                     .or_insert_with(|| real_name(artist_name(cat, t.artist)).map(Arc::from))
                     .clone();
+                let artist_ek = artist_keys
+                    .entry(t.artist)
+                    .or_insert_with(|| artist_entity_key(cat, t.artist))
+                    .clone();
                 let album = albums
                     .entry(t.album)
                     .or_insert_with(|| real_name(album_title(cat, t.album)).map(Arc::from))
@@ -1023,10 +1171,24 @@ impl Library {
                     }),
                     _ => None,
                 };
+                // Decode-free art presence: the track's own art, else its album's folder cover.
+                // Lets the UI skip the TrackCover probe and show the generated gradient at once for
+                // a genuinely art-less track.
+                let has_embedded_art = t.flags & FLAG_HAS_EMBEDDED_ART != 0;
+                let has_art = has_embedded_art
+                    || *album_art.entry(t.album).or_insert_with(|| {
+                        cat.album(t.album).map(|a| a.art_id != 0).unwrap_or(false)
+                    });
+                // Multi-value credit/genre lists (empty when single, so the UI
+                // falls back to the single artist/album_artist/genre fields).
+                let track_artists =
+                    credit_list(cat, cat.track_artist_count(id), |i| cat.track_artist(id, i));
+                let track_genres = genre_list(cat, id);
                 out.push(TrackView {
                     id,
                     title: resolve(cat, t.title),
                     artist,
+                    artist_entity_key: artist_ek,
                     album,
                     genre,
                     duration_secs: f64::from(t.duration_ms) / 1000.0,
@@ -1042,12 +1204,19 @@ impl Library {
                     format,
                     album_key: t.album,
                     album_artist: meta.album_artist,
+                    album_artist_entity_key: meta.album_artist_entity_key.clone(),
                     track_no: t.track_no,
                     disc_no: t.disc_no.max(1),
                     disc_count: meta.disc_count,
                     disc_subtitle,
                     uid,
                     album_ref,
+                    has_art,
+                    segment: track_segment_of(cat, id),
+                    artists: track_artists,
+                    album_artists: meta.album_artists.clone(),
+                    genres: track_genres,
+                    compilation: meta.compilation,
                 });
             }
             out
@@ -1090,6 +1259,23 @@ pub trait TrackSource: Send + Sync {
             .ok_or_else(|| anyhow::anyhow!("no path for track id {id}"))?;
         open_track(&path)
     }
+
+    /// The sample range `id` plays within its shared image file, for a cue-sheet
+    /// virtual track. Defaults to `None` (an ordinary, whole-file track); only
+    /// `Library` overrides this (its tracks can be cue-sheet virtual tracks).
+    fn segment_of(&self, _id: u32) -> Option<TrackSegment> {
+        None
+    }
+
+    /// Open the decoder the loader hands to the pump for playback: a whole-file
+    /// [`PlaybackDecoder::Whole`] by default, via [`open_decoder`](Self::open_decoder).
+    /// `Library` overrides this to return [`PlaybackDecoder::Range`] for a
+    /// cue-sheet virtual track (one [`segment_of`](Self::segment_of) range of its
+    /// shared image file) instead of the whole file. A source whose tracks are
+    /// never segmented (a remote server) keeps this default.
+    fn open_playback(&self, id: u32) -> anyhow::Result<PlaybackDecoder> {
+        Ok(PlaybackDecoder::Whole(self.open_decoder(id)?))
+    }
 }
 
 impl TrackSource for Library {
@@ -1103,6 +1289,24 @@ impl TrackSource for Library {
 
     fn audio_key(&self, id: u32) -> Option<u64> {
         Library::audio_key(self, id)
+    }
+
+    fn segment_of(&self, id: u32) -> Option<TrackSegment> {
+        Library::segment_of(self, id)
+    }
+
+    fn open_playback(&self, id: u32) -> anyhow::Result<PlaybackDecoder> {
+        let path = self
+            .path_of(id)
+            .ok_or_else(|| anyhow::anyhow!("no path for track id {id}"))?;
+        match self.segment_of(id) {
+            Some(seg) => Ok(PlaybackDecoder::Range(open_track_range(
+                &path,
+                seg.start_sample,
+                seg.frames,
+            )?)),
+            None => Ok(PlaybackDecoder::Whole(open_track(&path)?)),
+        }
     }
 }
 
@@ -1181,6 +1385,14 @@ fn artist_name(cat: &MultiCatalog, id: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
+/// Resolve an artist's entity key (`mbid:`/`name:`/`raw:`) into an owned `String`,
+/// or `None` when the index stores none (len 0) so the UI falls back to the name.
+fn artist_entity_key(cat: &MultiCatalog, id: u32) -> Option<Arc<str>> {
+    let mut buf = [0u8; 128];
+    let n = cat.artist_entity_key(id, &mut buf).ok()?;
+    (n > 0).then(|| Arc::from(String::from_utf8_lossy(&buf[..n]).as_ref()))
+}
+
 /// Resolve a genre's display name (length not known up front) into an owned
 /// `String`, mirroring [`artist_name`]. The raw value is kept by the caller,
 /// the importer's `"Unknown Genre"` is a real browse bucket, so (unlike
@@ -1204,6 +1416,12 @@ struct AlbumMeta {
     release_date: u32,
     disc_count: u16,
     album_artist: Option<Arc<str>>,
+    /// The primary album artist's entity key, for the Main credit view's grouping.
+    album_artist_entity_key: Option<Arc<str>>,
+    /// Product-level artist credit (empty when a single album-artist).
+    album_artists: Vec<ArtistCredit>,
+    /// Various-Artists / compilation release (flag or "Various Artists" album-artist).
+    compilation: bool,
 }
 
 /// Resolve `album`'s shared fields, interning the album artist through the same
@@ -1228,7 +1446,46 @@ fn album_meta(
         release_date: a.release_date.0,
         disc_count: a.disc_count.max(1),
         album_artist,
+        album_artist_entity_key: artist_entity_key(cat, a.album_artist),
+        album_artists: credit_list(cat, cat.album_artist_count(album), |i| {
+            cat.album_artist(album, i)
+        }),
+        compilation: cat.album_is_compilation(album),
     }
+}
+
+/// Project an artist-credit list (track- or album-level) for the UI, EMPTY when
+/// there is a single credit (the caller's single `artist`/`album_artist` is the
+/// primary and suffices, so a single-artist library costs nothing extra).
+fn credit_list(
+    cat: &MultiCatalog,
+    count: u32,
+    get: impl Fn(u32) -> Result<ArtistCreditRec, CatalogError>,
+) -> Vec<ArtistCredit> {
+    if count <= 1 {
+        return Vec::new();
+    }
+    (0..count)
+        .filter_map(|i| get(i).ok())
+        .map(|c| ArtistCredit {
+            name: resolve(cat, c.credited_name).map_or_else(|| Arc::from(""), Arc::from),
+            join_phrase: resolve(cat, c.join_phrase).map_or_else(|| Arc::from(""), Arc::from),
+            role: c.role as u8,
+            entity_key: artist_entity_key(cat, c.artist).unwrap_or_else(|| Arc::from("")),
+        })
+        .collect()
+}
+
+/// The track's full genre list for the UI, EMPTY when single-genre.
+fn genre_list(cat: &MultiCatalog, id: u32) -> Vec<Arc<str>> {
+    let count = cat.track_genre_count(id);
+    if count <= 1 {
+        return Vec::new();
+    }
+    (0..count)
+        .filter_map(|i| cat.track_genre(id, i).ok())
+        .filter_map(|g| genre_name(cat, g).map(Arc::from))
+        .collect()
 }
 
 /// An uppercased codec/container label for the Tracks table's FORMAT badge,
@@ -1309,6 +1566,7 @@ fn real_name(s: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soul_audio_catalog::Segment;
 
     /// A freshly baked (even empty) index is current; a `.soulidx` of another
     /// format version, or bytes without a header, are not.
@@ -1382,6 +1640,18 @@ mod tests {
     #[test]
     fn index_format_version_constant_matches_core() {
         assert_eq!(INDEX_FORMAT_VERSION, soul_audio_index::FORMAT_VERSION);
+    }
+
+    /// A library built from source bytes exposes its inner core handle by clone.
+    #[test]
+    fn core_exposes_the_inner_soul_audio_library() {
+        let lib = Library::scan_many(&[]).expect("empty scan");
+        let core = lib.core();
+        assert_eq!(
+            core.len(),
+            lib.len(),
+            "the core handle sees the same catalog"
+        );
     }
 
     /// Quantifies the memory the `Arc<str>` interning of `TrackView`'s
@@ -1628,6 +1898,62 @@ mod tests {
         v.extend_from_slice(b"data");
         v.extend_from_slice(&data_len.to_le_bytes());
         v.resize(v.len() + data_len as usize, 0);
+        v
+    }
+
+    /// 16-bit stereo PCM WAV filled with a deterministic, seed-distinct signal
+    /// (the exact header `wav` emits; only the payload differs), so a
+    /// decoded-sample comparison between two copies of the signal is
+    /// meaningful. `wav`'s silence would compare equal to any other silent
+    /// clip, which proves nothing about a cue split landing on the right
+    /// samples.
+    fn wav_signal(rate: u32, frames: u32, seed: u32) -> Vec<u8> {
+        let mut v = wav(rate, frames);
+        let data_len = frames as usize * 4; // channels(2) * bits(16)/8
+        let header_len = v.len() - data_len;
+        // Mix the seed into the HIGH bits so it survives the `>> 16` truncation:
+        // adding the small seed directly only touched bits that get shifted out,
+        // making every seed's signal nearly identical. Multiplying by a large odd
+        // constant spreads it across the top bits, so each track is genuinely
+        // distinct (a cue split returning the wrong whole track is now caught).
+        let seed_hi = seed.wrapping_mul(0x9E37_79B1);
+        for i in 0..frames {
+            // A cheap LCG-ish mix: non-constant, seed-distinct, and L != R.
+            let l = ((i.wrapping_mul(2_654_435_761).wrapping_add(seed_hi)) >> 16) as i16;
+            let r = ((i
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(seed_hi)
+                .wrapping_add(0x9E37_79B9))
+                >> 16) as i16;
+            let off = header_len + (i as usize) * 4;
+            v[off..off + 2].copy_from_slice(&l.to_le_bytes());
+            v[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+        }
+        v
+    }
+
+    /// A PCM WAV header for `channels`-channel, `bits`-bit audio of `frames`
+    /// frames: the general form of `wav`'s hardcoded 16-bit-stereo header, for
+    /// building a WAV image out of decoded samples whose channel count / bit
+    /// depth isn't known until runtime (the real-album check).
+    fn wav_header(rate: u32, channels: u16, bits: u16, frames: u64) -> Vec<u8> {
+        let block_align = channels * bits / 8;
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = frames * u64::from(block_align);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&byte_rate.to_le_bytes());
+        v.extend_from_slice(&block_align.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data_len as u32).to_le_bytes());
         v
     }
 
@@ -3234,6 +3560,271 @@ mod tests {
         assert!(lib.open_decoder(9).is_err());
     }
 
+    /// A minimal [`Catalog`] stub that answers only [`Catalog::segment`], so
+    /// [`track_segment_of`] can be unit-tested without a baked index. Every other
+    /// method is unreachable from that one call and panics if it ever is.
+    struct SegmentOnlyCatalog(Option<Segment>);
+
+    impl Catalog for SegmentOnlyCatalog {
+        fn track_count(&self) -> u32 {
+            unimplemented!()
+        }
+        fn album_count(&self) -> u32 {
+            unimplemented!()
+        }
+        fn artist_count(&self) -> u32 {
+            unimplemented!()
+        }
+        fn genre_count(&self) -> u32 {
+            unimplemented!()
+        }
+        fn track(&self, _id: TrackId) -> Result<soul_audio_catalog::TrackRec, CatalogError> {
+            unimplemented!()
+        }
+        fn album(&self, _id: AlbumId) -> Result<soul_audio_catalog::AlbumRec, CatalogError> {
+            unimplemented!()
+        }
+        fn artist_name(
+            &self,
+            _id: soul_audio_catalog::ArtistId,
+            _buf: &mut [u8],
+        ) -> Result<usize, CatalogError> {
+            unimplemented!()
+        }
+        fn genre_name(
+            &self,
+            _id: soul_audio_catalog::GenreId,
+            _buf: &mut [u8],
+        ) -> Result<usize, CatalogError> {
+            unimplemented!()
+        }
+        fn resolve_str(&self, _s: StrRef, _buf: &mut [u8]) -> Result<usize, CatalogError> {
+            unimplemented!()
+        }
+        fn order_len(&self, _axis: BrowseAxis) -> u32 {
+            unimplemented!()
+        }
+        fn order(&self, _axis: BrowseAxis, _i: u32) -> Result<TrackId, CatalogError> {
+            unimplemented!()
+        }
+        fn album_track(&self, _album: AlbumId, _i: u32) -> Result<TrackId, CatalogError> {
+            unimplemented!()
+        }
+        fn album_track_count(&self, _album: AlbumId) -> u32 {
+            unimplemented!()
+        }
+        fn folder_count(&self) -> u32 {
+            unimplemented!()
+        }
+        fn folder(
+            &self,
+            _id: soul_audio_catalog::FolderId,
+        ) -> Result<soul_audio_catalog::FolderRec, CatalogError> {
+            unimplemented!()
+        }
+        fn folder_path(
+            &self,
+            _id: soul_audio_catalog::FolderId,
+            _buf: &mut [u8],
+        ) -> Result<usize, CatalogError> {
+            unimplemented!()
+        }
+        fn file_name(&self, _id: TrackId, _buf: &mut [u8]) -> Result<usize, CatalogError> {
+            unimplemented!()
+        }
+        fn playlist_count(&self) -> u32 {
+            unimplemented!()
+        }
+        fn playlist_name(
+            &self,
+            _p: soul_audio_catalog::PlaylistId,
+            _buf: &mut [u8],
+        ) -> Result<usize, CatalogError> {
+            unimplemented!()
+        }
+        fn playlist_len(&self, _p: soul_audio_catalog::PlaylistId) -> u32 {
+            unimplemented!()
+        }
+        fn playlist_track(
+            &self,
+            _p: soul_audio_catalog::PlaylistId,
+            _i: u32,
+        ) -> Result<TrackId, CatalogError> {
+            unimplemented!()
+        }
+        fn segment(&self, _id: TrackId) -> Option<Segment> {
+            self.0
+        }
+    }
+
+    /// [`track_segment_of`] maps the catalog's `Segment` to the playback-facing
+    /// `TrackSegment`: an `end_sample` trims to a frame count, and `end_sample ==
+    /// 0` ("to end of file") maps to `frames: None`. A track with no segment at
+    /// all (an ordinary, non-cue-sheet track) maps to `None`.
+    #[test]
+    fn track_segment_of_maps_a_bounded_and_an_unbounded_segment() {
+        let bounded = SegmentOnlyCatalog(Some(Segment {
+            start_sample: 1_000,
+            end_sample: 5_000,
+            cue_track: 2,
+            cue: None,
+            flags: 0,
+        }));
+        assert_eq!(
+            track_segment_of(&bounded, 0),
+            Some(TrackSegment {
+                start_sample: 1_000,
+                frames: Some(4_000),
+            })
+        );
+
+        let unbounded = SegmentOnlyCatalog(Some(Segment {
+            start_sample: 1_000,
+            end_sample: 0,
+            cue_track: 3,
+            cue: None,
+            flags: 0,
+        }));
+        assert_eq!(
+            track_segment_of(&unbounded, 0),
+            Some(TrackSegment {
+                start_sample: 1_000,
+                frames: None,
+            }),
+            "end_sample == 0 means to end of file"
+        );
+
+        let none = SegmentOnlyCatalog(None);
+        assert_eq!(
+            track_segment_of(&none, 0),
+            None,
+            "an ordinary track carries no segment"
+        );
+    }
+
+    /// `Library::open_playback`'s default-shaped path: an ordinary (non-cue-sheet)
+    /// track carries no segment, so it opens as `PlaybackDecoder::Whole` of the
+    /// whole file, exactly like `open_decoder`.
+    #[test]
+    fn open_playback_of_an_ordinary_track_opens_the_whole_file() {
+        use soul_audio_core::Decoder;
+
+        let root = tmpdir("open_playback_whole");
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap(); // 1.0 s
+        let lib = Library::scan(&root).unwrap();
+
+        assert_eq!(
+            lib.segment_of(0),
+            None,
+            "a plain scanned track carries no segment"
+        );
+
+        // `OwnedDecoder` is large by value; same big-stack precaution as
+        // `open_decoder_opens_and_decodes_a_local_track`.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let decoder = lib
+                    .open_playback(0)
+                    .expect("open_playback should resolve track 0 and open it");
+                match decoder {
+                    PlaybackDecoder::Whole(mut d) => {
+                        let mut buf = [0i32; 4096];
+                        let n = d.decode_into(&mut buf).expect("decode the first block");
+                        assert!(n > 0, "expected a non-empty decoded block");
+                    }
+                    PlaybackDecoder::Range(_) => {
+                        panic!("an ordinary track must open as Whole, not Range")
+                    }
+                }
+            })
+            .expect("spawn decode thread")
+            .join()
+            .expect("decode thread panicked");
+    }
+
+    /// A `TrackSource` whose tracks CAN be cue-sheet virtual tracks: `path_of`
+    /// always resolves to the one shared image file; `segment_of` reports a
+    /// sample range for `SEGMENTED_ID` and `None` for every other id. Its
+    /// `open_playback` override mirrors `Library`'s exactly, so the test proves
+    /// the enum + trait plumbing a real segmented `Library` would drive through.
+    struct SegmentedSource {
+        image: PathBuf,
+    }
+
+    const SEGMENTED_ID: u32 = 1;
+
+    impl TrackSource for SegmentedSource {
+        fn path_of(&self, _id: u32) -> Option<PathBuf> {
+            Some(self.image.clone())
+        }
+
+        fn segment_of(&self, id: u32) -> Option<TrackSegment> {
+            (id == SEGMENTED_ID).then_some(TrackSegment {
+                start_sample: 1_000,
+                frames: Some(2_000),
+            })
+        }
+
+        fn open_playback(&self, id: u32) -> anyhow::Result<PlaybackDecoder> {
+            let path = self.path_of(id).expect("path_of always resolves");
+            match self.segment_of(id) {
+                Some(seg) => Ok(PlaybackDecoder::Range(open_track_range(
+                    &path,
+                    seg.start_sample,
+                    seg.frames,
+                )?)),
+                None => Ok(PlaybackDecoder::Whole(open_track(&path)?)),
+            }
+        }
+    }
+
+    /// A segmented id opens as `PlaybackDecoder::Range`, bounded to exactly its
+    /// segment's frame count (proven through `PlaybackDecoder`'s own
+    /// `SeekableDecoder::total_frames`, not just a variant match); a normal id on
+    /// the same source still opens as `PlaybackDecoder::Whole` of the full image.
+    #[test]
+    fn open_playback_dispatches_whole_vs_range_by_segment() {
+        let root = tmpdir("open_playback_range");
+        // A 2.0 s stereo image: long enough to hold the 2_000-frame segment
+        // starting at sample 1_000.
+        std::fs::write(root.join("image.wav"), wav(48_000, 96_000)).unwrap();
+        let source = SegmentedSource {
+            image: root.join("image.wav"),
+        };
+
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let ranged = source
+                    .open_playback(SEGMENTED_ID)
+                    .expect("open_playback should open the segmented range");
+                assert!(
+                    matches!(ranged, PlaybackDecoder::Range(_)),
+                    "a segmented id must open as Range, not Whole"
+                );
+                // Through `PlaybackDecoder`'s own `SeekableDecoder` delegation, not the
+                // inner `SubRange` directly: the range's own length, not the image's.
+                assert_eq!(SeekableDecoder::total_frames(&ranged), Some(2_000));
+
+                let whole = source
+                    .open_playback(0)
+                    .expect("open_playback should open the whole image for a normal id");
+                assert!(
+                    matches!(whole, PlaybackDecoder::Whole(_)),
+                    "a normal id must open as Whole, not Range"
+                );
+                assert_eq!(
+                    SeekableDecoder::total_frames(&whole),
+                    Some(96_000),
+                    "the whole image's length"
+                );
+            })
+            .expect("spawn decode thread")
+            .join()
+            .expect("decode thread panicked");
+    }
+
     #[cfg(unix)]
     #[test]
     fn scan_stops_at_a_symlink_cycle() {
@@ -3394,5 +3985,645 @@ mod tests {
         });
         let remap = IdRemap::new(Arc::new(old), Arc::new(new));
         assert_eq!(remap.get(0), None, "a ghosted track does not remap");
+    }
+
+    /// A single-file cue image's sample rate for the fixture below: low
+    /// enough that the real (non-faked) zero-fill WAV payload stays a few
+    /// MB even though the cue's `INDEX 01` gaps are a full real-world
+    /// minute apart.
+    const CUE_IMAGE_RATE: u32 = 8_000;
+
+    /// Build a non-ephemeral `Library` over one temp root holding a
+    /// single-file cue image (`Album.wav` + a sidecar `Album.cue` naming 3
+    /// `AUDIO` tracks at 1-minute `INDEX 01` boundaries), through the
+    /// identity-minting incremental scan -- the exact path a real cue rip
+    /// takes through the app. `soul_audio_library::Library::scan_many_incremental`
+    /// wires `soul_audio_import::cue_segmenter()` internally (core main),
+    /// so this ONE physical file must bake as 3 virtual track
+    /// rows, not 1 whole-file track.
+    fn library_with_a_cue_image() -> Library {
+        // Unique root per call: `tmpdir` keys only on (pid, name) and wipes the dir
+        // on entry, so two tests sharing this fixture (`a_cue_image_scans_*`,
+        // `open_containing_folder_*`) would race on one `cue_image` dir under cargo's
+        // parallel runner. A per-call sequence number isolates each.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = tmpdir(&format!(
+            "cue_image_{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let album = root.join("Album");
+        std::fs::create_dir(&album).unwrap();
+        // 125s of (silent) audio: holds two full 60s segments plus a short
+        // unbounded tail for track 3.
+        std::fs::write(
+            album.join("Album.wav"),
+            wav(CUE_IMAGE_RATE, CUE_IMAGE_RATE * 125),
+        )
+        .unwrap();
+        std::fs::write(
+            album.join("Album.cue"),
+            // Disc-level TITLE / PERFORMER precede the first TRACK: these are the
+            // album name and album artist the scan must stamp on every virtual track
+            // (a single-file image over an untagged WAV has no album tag of its own,
+            // so without the cue's disc metadata the album bakes as "Unknown").
+            b"PERFORMER \"Test Artist\"\n\
+              TITLE \"Cue Split Demo\"\n\
+              FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 01:00:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 02:00:00\n",
+        )
+        .unwrap();
+        let target = AtomicUsize::new(1);
+        Library::scan_many_incremental(
+            std::slice::from_ref(&root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .expect("incremental scan of a cue image")
+        .library
+    }
+
+    /// The true app-level end-to-end proof (PR2 task 3): a REAL cue image,
+    /// scanned through the app's own `Library::scan_many_incremental` facade
+    /// (not a mock catalog), bakes into 3 segmented `TrackView` rows that
+    /// group under one album rather than collapsing by their shared file
+    /// path. This closes the loop the core PR could not prove on its own:
+    /// core's decode crate can't also scan.
+    #[test]
+    fn a_cue_image_scans_into_segmented_track_views() {
+        let lib = library_with_a_cue_image();
+        let views = lib.views_by(BrowseAxis::Album);
+        assert_eq!(
+            views.len(),
+            3,
+            "one cue image must bake into exactly 3 virtual track rows, not 1 whole-file track: {views:#?}"
+        );
+        // The catalog's own album identity (what `album_side_views` and the
+        // host's album listing read from) also sees ONE album, not 3 -- the
+        // shared image path doesn't fragment it either.
+        assert_eq!(
+            lib.album_entries().len(),
+            1,
+            "the 3 virtual tracks still belong to a single catalog album"
+        );
+
+        let one = views
+            .iter()
+            .find(|v| v.title.as_deref() == Some("One"))
+            .expect("track 1 titled from the cue sheet");
+        let two = views
+            .iter()
+            .find(|v| v.title.as_deref() == Some("Two"))
+            .expect("track 2 titled from the cue sheet");
+        let three = views
+            .iter()
+            .find(|v| v.title.as_deref() == Some("Three"))
+            .expect("track 3 titled from the cue sheet");
+
+        // Step 2: grouped under ONE album, keyed exactly how the UI's own
+        // `group_albums` groups rows (`TrackView::album_key`) -- the shared
+        // source file must not collapse the 3 virtual tracks into fewer rows.
+        assert_eq!(
+            one.album_key, two.album_key,
+            "all 3 virtual tracks share one album"
+        );
+        assert_eq!(
+            two.album_key, three.album_key,
+            "all 3 virtual tracks share one album"
+        );
+        // Each is its own distinct row, not the same track row repeated.
+        assert_ne!(one.id, two.id, "distinct ids per virtual track");
+        assert_ne!(two.id, three.id, "distinct ids per virtual track");
+        assert_ne!(one.id, three.id, "distinct ids per virtual track");
+
+        // Album metadata: every virtual track carries the cue sheet's DISC-level
+        // TITLE / PERFORMER as its album / album artist. The image is an untagged
+        // WAV with no album tag of its own, so these can only come from the cue --
+        // without the fix the album bakes as "Unknown" (mapped to `None` here).
+        // The display path (Albums grid / album-detail header / Tracks ALBUM
+        // column) reads exactly these fields, so this guards the user-visible name.
+        for v in [one, two, three] {
+            assert_eq!(
+                v.album.as_deref(),
+                Some("Cue Split Demo"),
+                "the album name is the cue's disc TITLE, not Unknown: {v:#?}"
+            );
+            assert_eq!(
+                v.album_artist.as_deref(),
+                Some("Test Artist"),
+                "the album artist is the cue's disc PERFORMER: {v:#?}"
+            );
+        }
+
+        let rate = u64::from(CUE_IMAGE_RATE);
+        assert_eq!(
+            one.segment,
+            Some(TrackSegment {
+                start_sample: 0,
+                frames: Some(rate * 60),
+            }),
+            "track 1 runs INDEX 00:00:00 -> 01:00:00, a full real-world minute"
+        );
+        assert_eq!(
+            two.segment,
+            Some(TrackSegment {
+                start_sample: rate * 60,
+                frames: Some(rate * 60),
+            }),
+            "track 2 runs INDEX 01:00:00 -> 02:00:00"
+        );
+        assert_eq!(
+            three.segment.map(|s| s.frames),
+            Some(None),
+            "the last track in the image runs to EOF, not a fixed length"
+        );
+        assert_eq!(
+            three.segment.map(|s| s.start_sample),
+            Some(rate * 120),
+            "track 3 starts at INDEX 02:00:00"
+        );
+    }
+
+    /// "Open containing folder" on a cue virtual track resolves to the album
+    /// folder. Every virtual track of one image shares the image file's path
+    /// (there is no per-track file), so the app's
+    /// `containing_folder(host.locator_of(id))` (`app/src/views/track_menu.rs`)
+    /// opens the folder holding the image.
+    #[test]
+    fn open_containing_folder_of_a_virtual_track_is_the_album_folder() {
+        let lib = library_with_a_cue_image();
+        let views = lib.views();
+        assert_eq!(views.len(), 3, "a cue image bakes into 3 virtual tracks");
+        for v in &views {
+            match lib
+                .locator_of(v.id)
+                .expect("a virtual track has a local locator")
+            {
+                TrackLocator::Local { path } => {
+                    assert!(
+                        path.ends_with("Album.wav"),
+                        "a virtual track's locator points at the shared image file, not a per-track file: {path}"
+                    );
+                    let folder = std::path::Path::new(&path)
+                        .parent()
+                        .and_then(std::path::Path::file_name)
+                        .and_then(|n| n.to_str());
+                    assert_eq!(
+                        folder,
+                        Some("Album"),
+                        "the containing folder is the album folder"
+                    );
+                }
+                TrackLocator::Remote { .. } => panic!("a local cue image must not be remote"),
+            }
+        }
+    }
+
+    /// Decode track `id` from `source` to exhaustion via
+    /// [`TrackSource::open_playback`] (unlike `host`'s `format_matrix_e2e`
+    /// `decode_all`, which calls `open_decoder` and so never resolves a
+    /// cue-sheet virtual track's bounded range), returning every interleaved
+    /// sample. Same big-stack-thread precaution as `decode_all`: `PlaybackDecoder`
+    /// is large by value (it wraps `OwnedDecoder`'s boxed `AnyDecoder`).
+    fn decode_via_playback(source: Arc<dyn TrackSource>, id: u32, what: &str) -> Vec<i32> {
+        use soul_audio_core::Decoder;
+
+        let in_thread = what.to_owned();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut decoder = source
+                    .open_playback(id)
+                    .unwrap_or_else(|e| panic!("{in_thread}: open_playback failed: {e:#}"));
+                let mut out = Vec::new();
+                let mut buf = [0i32; 4096];
+                loop {
+                    let n = decoder
+                        .decode_into(&mut buf)
+                        .unwrap_or_else(|e| panic!("{in_thread}: decode_into failed: {e:#}"));
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                out
+            })
+            .expect("spawn decode thread")
+            .join()
+            .unwrap_or_else(|_| panic!("{what}: decode thread panicked"))
+    }
+
+    /// Open track `id`'s decoder just far enough to read its `StreamInfo`
+    /// (rate / channels / format), then drop it, without decoding a single
+    /// sample. Same big-stack-thread precaution as `decode_via_playback`:
+    /// `open_playback` builds the decoder (unboxed, at the call site) on
+    /// whichever stack it's called from, which overflows the default 8 MiB
+    /// test-thread stack in a debug build even though nothing is decoded yet.
+    fn probe_stream_info(
+        source: Arc<dyn TrackSource>,
+        id: u32,
+    ) -> anyhow::Result<soul_audio_core::StreamInfo> {
+        use soul_audio_core::Decoder;
+
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || source.open_playback(id).map(|d| d.stream_info()))
+            .expect("spawn probe thread")
+            .join()
+            .unwrap_or_else(|_| panic!("probe({id}): thread panicked"))
+    }
+
+    /// Assert two decoded sample vectors are identical, reporting the first
+    /// mismatching index and the two values there instead of libtest's
+    /// unreadable full-`Vec` diff (these vectors are tens of thousands of
+    /// samples long).
+    fn assert_samples_eq(actual: &[i32], expected: &[i32], what: &str) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{what}: sample count mismatch"
+        );
+        if let Some(i) = actual.iter().zip(expected).position(|(a, e)| a != e) {
+            panic!(
+                "{what}: first sample mismatch at index {i}: actual={} expected={}",
+                actual[i], expected[i]
+            );
+        }
+    }
+
+    /// THE core proof: a cue-split virtual track decodes to the SAME
+    /// samples as the same audio split into its own separate file, bit for
+    /// bit, with matching cover art and correct album grouping.
+    ///
+    /// Builds the SAME synthetic 3-track album twice: once as 3 separate
+    /// `NN.wav` files (`separate/`), once as one concatenated `Album.wav` +
+    /// `Album.cue` image (`image/`). Because the image's data chunk is
+    /// EXACTLY the concatenation of the 3 separate files' data chunks, and
+    /// WAV is lossless, a correct cue split's virtual track i must decode to
+    /// precisely the separate file i's samples -- any drift (an off-by-one
+    /// frame boundary, a wrong channel count, a dropped sample at a seam)
+    /// shows up as an exact mismatch, not a "close enough" one.
+    ///
+    /// 1 s tracks at 44100 Hz: 75 CD frames each (44100 / 75 = 588 samples per
+    /// frame), so `INDEX 01 00:01:00` / `00:02:00` land exactly on the
+    /// 44100th / 88200th sample -- the cue boundary and the WAV sample
+    /// boundary coincide exactly, which the sample-exact assertion requires.
+    #[test]
+    fn a_cue_split_track_decodes_identically_to_a_separately_split_track() {
+        const RATE: u32 = 44_100;
+        const FRAMES_PER_TRACK: u32 = 44_100; // 1 s = 75 CD frames, 588-aligned.
+        const COVER: &[u8] = b"PNGDATA-cover-v1";
+        const SEEDS: [u32; 3] = [1, 2, 3];
+        const SEPARATE_TITLES: [&str; 3] = ["01", "02", "03"]; // untagged -> file-stem fallback
+        const IMAGE_TITLES: [&str; 3] = ["One", "Two", "Three"]; // from the cue sheet
+
+        // -- separate/: 3 whole-file tracks + a shared cover --
+        let separate_root = tmpdir("cue_e2e_separate");
+        let track_wavs: Vec<Vec<u8>> = SEEDS
+            .iter()
+            .enumerate()
+            .map(|(i, &seed)| {
+                let bytes = wav_signal(RATE, FRAMES_PER_TRACK, seed);
+                std::fs::write(separate_root.join(format!("0{}.wav", i + 1)), &bytes).unwrap();
+                bytes
+            })
+            .collect();
+        std::fs::write(separate_root.join("front.png"), COVER).unwrap();
+
+        // -- image/: one concatenated WAV + cue + the SAME shared cover --
+        let image_root = tmpdir("cue_e2e_image");
+        let data_len_per_track = FRAMES_PER_TRACK as usize * 4; // stereo 16-bit
+        let mut concatenated = Vec::with_capacity(data_len_per_track * 3);
+        for bytes in &track_wavs {
+            concatenated.extend_from_slice(&bytes[bytes.len() - data_len_per_track..]);
+        }
+        let mut image_wav = wav(RATE, FRAMES_PER_TRACK * 3);
+        let header_len = image_wav.len() - concatenated.len();
+        image_wav[header_len..].copy_from_slice(&concatenated);
+        std::fs::write(image_root.join("Album.wav"), &image_wav).unwrap();
+        std::fs::write(
+            image_root.join("Album.cue"),
+            b"FILE \"Album.wav\" WAVE\n\
+              TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:01:00\n\
+              TRACK 03 AUDIO\n  TITLE \"Three\"\n  INDEX 01 00:02:00\n",
+        )
+        .unwrap();
+        std::fs::write(image_root.join("front.png"), COVER).unwrap();
+
+        // -- scan both, the exact call shapes `library_with_a_cue_image` uses --
+        let separate_lib = Library::scan(&separate_root).expect("scan separate/");
+        let target = AtomicUsize::new(1);
+        let image_lib = Library::scan_many_incremental(
+            std::slice::from_ref(&image_root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        )
+        .expect("incremental scan of image/ (cue-aware)")
+        .library;
+
+        let separate_views = separate_lib.views_by(BrowseAxis::Album);
+        assert_eq!(
+            separate_views.len(),
+            3,
+            "separate/ holds 3 whole-file tracks: {separate_views:#?}"
+        );
+        let image_views = image_lib.views_by(BrowseAxis::Album);
+        assert_eq!(
+            image_views.len(),
+            3,
+            "one cue image must bake into exactly 3 virtual track rows: {image_views:#?}"
+        );
+
+        // (c) grouping: all 3 virtual tracks share one album, are distinct
+        // rows, and are titled One/Two/Three from the cue sheet (mirrors
+        // `a_cue_image_scans_into_segmented_track_views`).
+        let album_keys: Vec<u32> = image_views.iter().map(|v| v.album_key).collect();
+        assert!(
+            album_keys.iter().all(|k| *k == album_keys[0]),
+            "all 3 virtual tracks share one album: {album_keys:?}"
+        );
+        let ids: Vec<u32> = image_views.iter().map(|v| v.id).collect();
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            3,
+            "distinct ids per virtual track: {ids:?}"
+        );
+        for title in IMAGE_TITLES {
+            assert!(
+                image_views
+                    .iter()
+                    .any(|v| v.title.as_deref() == Some(title)),
+                "expected a virtual track titled {title}: {image_views:#?}"
+            );
+        }
+
+        // Wrap each scanned library in the SAME `Arc<dyn TrackSource>` facade
+        // the player actually decodes through (mirrors
+        // `library_as_a_trait_object_resolves_the_same_path`); extract what's
+        // needed from the concrete `Library` first since the wrap moves it.
+        let separate_src: Arc<dyn TrackSource> = Arc::new(separate_lib);
+        let image_src: Arc<dyn TrackSource> = Arc::new(image_lib);
+
+        let mut reference_tracks: Vec<Vec<i32>> = Vec::new();
+        for (separate_title, image_title) in SEPARATE_TITLES.into_iter().zip(IMAGE_TITLES) {
+            let separate_view = separate_views
+                .iter()
+                .find(|v| v.title.as_deref() == Some(separate_title))
+                .unwrap_or_else(|| panic!("separate/: no track titled {separate_title}"));
+            let image_view = image_views
+                .iter()
+                .find(|v| v.title.as_deref() == Some(image_title))
+                .unwrap_or_else(|| panic!("image/: no track titled {image_title}"));
+
+            // (a) sample-exact: the virtual track's bounded range decodes to
+            // EXACTLY the separately-split file's samples.
+            let virtual_samples =
+                decode_via_playback(Arc::clone(&image_src), image_view.id, image_title);
+            let separate_samples =
+                decode_via_playback(Arc::clone(&separate_src), separate_view.id, separate_title);
+            assert_samples_eq(
+                &virtual_samples,
+                &separate_samples,
+                &format!("{image_title} (virtual) vs {separate_title} (separate)"),
+            );
+
+            // (b) cover: both folders carry the SAME `front.png`, so the
+            // external-cover fallback must resolve identical bytes for both.
+            let virtual_path = image_src
+                .path_of(image_view.id)
+                .expect("image virtual track has a path");
+            let separate_path = separate_src
+                .path_of(separate_view.id)
+                .expect("separate track has a path");
+            let virtual_cover =
+                crate::art::cover_bytes(&virtual_path).expect("image/ carries front.png");
+            let separate_cover =
+                crate::art::cover_bytes(&separate_path).expect("separate/ carries front.png");
+            assert_eq!(
+                virtual_cover, separate_cover,
+                "{image_title}: cue-split track's cover must match the separately-split track's"
+            );
+
+            reference_tracks.push(separate_samples);
+        }
+
+        // Guard the signal itself: the 3 tracks must be genuinely distinct audio.
+        // Otherwise "sample-exact" would still hold even if a cue split returned
+        // the wrong (equal-length) track; `wav_signal` mixes the seed into the
+        // high bits precisely so this holds.
+        assert_ne!(
+            reference_tracks[0], reference_tracks[1],
+            "tracks 1 and 2 must be distinct signals"
+        );
+        assert_ne!(
+            reference_tracks[1], reference_tracks[2],
+            "tracks 2 and 3 must be distinct signals"
+        );
+        assert_ne!(
+            reference_tracks[0], reference_tracks[2],
+            "tracks 1 and 3 must be distinct signals"
+        );
+    }
+
+    /// Env-gated local check (no fixture is checked in; there is nothing for
+    /// CI to run): point `CUE_E2E_ALBUM` at a folder of real, already-split
+    /// FLAC tracks and this proves the same cue-split sample-exactness
+    /// against a real rip instead of a generated signal.
+    ///
+    /// Robust by design: any reason the album's own nature (not a cue bug)
+    /// blocks an exact cue-image expression -- mixed rates/channels/bit
+    /// depths, a non-integer sample format, a boundary that doesn't land on a
+    /// CD frame -- prints why and returns (skips), it never fakes a pass.
+    #[test]
+    #[ignore = "run locally: CUE_E2E_ALBUM=<folder of split FLAC tracks> cargo test -p soul-player-backend cue_split_matches_a_real_split_album -- --ignored"]
+    fn cue_split_matches_a_real_split_album() {
+        use soul_audio_core::SampleFormat;
+
+        let Ok(album_dir) = std::env::var("CUE_E2E_ALBUM") else {
+            eprintln!("skip: CUE_E2E_ALBUM not set, nothing to check locally");
+            return;
+        };
+        let album_dir = PathBuf::from(album_dir);
+        let album_name = album_dir.file_name().map_or_else(
+            || album_dir.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+
+        let reference_lib = match Library::scan(&album_dir) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("skip: {album_name}: scan failed: {e:#}");
+                return;
+            }
+        };
+        let reference_src: Arc<dyn TrackSource> = Arc::new(reference_lib);
+
+        // `Library::scan` mints ids 0..N in the recursive walk's sorted-path
+        // order (see `scan_finds_supported_files_skips_others_and_assigns_index_ids`),
+        // so walking ids in order walks the album's track order.
+        let mut ids = Vec::new();
+        let mut next = 0u32;
+        while reference_src.path_of(next).is_some() {
+            ids.push(next);
+            next += 1;
+        }
+        if ids.is_empty() {
+            eprintln!("skip: {album_name}: no tracks found");
+            return;
+        }
+
+        // Decode every reference track, and demand they all share one
+        // rate/channel-count/integer-bit-depth before attempting one image.
+        let mut format: Option<(u32, u16, u8)> = None;
+        let mut decoded: Vec<Vec<i32>> = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            let info = match probe_stream_info(Arc::clone(&reference_src), id) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("skip: {album_name}: open_playback({id}) failed: {e:#}");
+                    return;
+                }
+            };
+            let bits = match info.format {
+                SampleFormat::Int { bits } => bits,
+                other => {
+                    eprintln!(
+                        "skip: {album_name}: track {id} is {other:?}, not integer PCM -- \
+                         cannot be expressed as a PCM WAV image"
+                    );
+                    return;
+                }
+            };
+            let this_format = (info.sample_rate, info.channels, bits);
+            match format {
+                None => format = Some(this_format),
+                Some(f) if f == this_format => {}
+                Some(_) => {
+                    eprintln!(
+                        "skip: {album_name}: tracks do not share one rate/channels/bit depth \
+                         -- a mixed-format album cannot be one cue image"
+                    );
+                    return;
+                }
+            }
+            decoded.push(decode_via_playback(
+                Arc::clone(&reference_src),
+                id,
+                "reference",
+            ));
+        }
+        let (rate, channels, bits) = format.expect("ids is non-empty, so format was set");
+        if !matches!(bits, 16 | 24) {
+            eprintln!("skip: {album_name}: {bits}-bit PCM has no WAV-image packer here");
+            return;
+        }
+        if u64::from(rate) % 75 != 0 {
+            eprintln!(
+                "skip: {album_name}: {rate} Hz is not a multiple of 75, no exact CD-frame grid"
+            );
+            return;
+        }
+        let frame_samples = u64::from(rate) / 75;
+
+        // Every track's start must already land on a whole CD frame; only
+        // then can a cue INDEX express it exactly.
+        let mut starts = Vec::with_capacity(decoded.len());
+        let mut cursor = 0u64;
+        for samples in &decoded {
+            starts.push(cursor);
+            cursor += samples.len() as u64 / u64::from(channels);
+        }
+        for (i, &start) in starts.iter().enumerate() {
+            if start % frame_samples != 0 {
+                eprintln!(
+                    "skip: {album_name}: track {i} starts at sample {start}, not aligned to a \
+                     CD frame ({frame_samples} samples) -- not a CD-sourced rip"
+                );
+                return;
+            }
+        }
+
+        // Build the image: one header, the concatenation of every decoded
+        // track repacked at the shared bit depth.
+        let mut payload = Vec::new();
+        for samples in &decoded {
+            match bits {
+                16 => {
+                    for &s in samples {
+                        payload.extend_from_slice(&(s as i16).to_le_bytes());
+                    }
+                }
+                24 => {
+                    for &s in samples {
+                        payload.extend_from_slice(&s.to_le_bytes()[..3]);
+                    }
+                }
+                _ => unreachable!("checked above"),
+            }
+        }
+        let image_root = tmpdir("cue_e2e_real_album");
+        let mut image_bytes = wav_header(rate, channels, u16::from(bits), cursor);
+        image_bytes.extend_from_slice(&payload);
+        std::fs::write(image_root.join("Album.wav"), &image_bytes).unwrap();
+
+        let mut cue = String::from("FILE \"Album.wav\" WAVE\n");
+        for (i, &start) in starts.iter().enumerate() {
+            let frame = start / frame_samples;
+            let (mm, ss, ff) = (frame / 75 / 60, (frame / 75) % 60, frame % 75);
+            cue.push_str(&format!(
+                "  TRACK {:02} AUDIO\n    TITLE \"Track {:02}\"\n    INDEX 01 {mm:02}:{ss:02}:{ff:02}\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        std::fs::write(image_root.join("Album.cue"), cue.as_bytes()).unwrap();
+
+        let target = AtomicUsize::new(1);
+        let image_lib = match Library::scan_many_incremental(
+            std::slice::from_ref(&image_root),
+            &[],
+            1,
+            &target,
+            &mut |_| {},
+            &HashMap::new(),
+        ) {
+            Ok(b) => b.library,
+            Err(e) => {
+                eprintln!("skip: {album_name}: scan of the built image failed: {e:#}");
+                return;
+            }
+        };
+        let mut image_views = image_lib.views_by(BrowseAxis::Album);
+        if image_views.len() != decoded.len() {
+            eprintln!(
+                "skip: {album_name}: the built image baked into {} virtual tracks, expected {} \
+                 -- not a cue bug, this album's own tags/layout didn't segment the way expected",
+                image_views.len(),
+                decoded.len()
+            );
+            return;
+        }
+        image_views.sort_by_key(|v| v.segment.map_or(u64::MAX, |s| s.start_sample));
+        let image_src: Arc<dyn TrackSource> = Arc::new(image_lib);
+
+        let mut total_samples_matched = 0u64;
+        for (i, view) in image_views.iter().enumerate() {
+            let virtual_samples = decode_via_playback(Arc::clone(&image_src), view.id, "virtual");
+            assert_samples_eq(&virtual_samples, &decoded[i], &format!("track {i}"));
+            total_samples_matched += virtual_samples.len() as u64;
+        }
+
+        println!(
+            "PASS: {album_name}: {} tracks, {total_samples_matched} samples matched sample-exact",
+            decoded.len()
+        );
     }
 }

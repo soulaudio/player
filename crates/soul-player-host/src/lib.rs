@@ -21,6 +21,7 @@ pub mod analyzer;
 pub mod device_transport;
 pub mod eq;
 pub mod generated_cover;
+mod media_remote; // Task 2 fills this in; declare it now so the crate layout is set.
 // Public (not just `mod`) so the crate's own integration tests
 // (`tests/remote_e2e.rs`, a separate crate) can drive the exact same
 // login/fetch_index/RemoteLibrary/DownloadCache path
@@ -78,14 +79,37 @@ pub use soul_audio_playlist::{
 };
 use soul_player_backend::RelinkError;
 pub use soul_player_backend::{
-    AlbumUidRef, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason, IDENTITY_VERSION,
-    IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata, NoopPersister, PlayState,
-    QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress,
-    ScanStatePersister, SideKind, SideRole, SideView, SignalPath, SkipReason, SkippedGroup,
-    SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef, TrackView, album_identity_key,
-    album_tracklist, disc_track_key, is_unlocated_album_identity_key, journal,
-    unlocated_album_identity_key,
+    AlbumUidRef, ArtistCredit, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason,
+    IDENTITY_VERSION, IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata,
+    NoopPersister, PlayState, QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION,
+    ScanCache, ScanPhase, ScanProgress, ScanStatePersister, SideKind, SideRole, SideView,
+    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef,
+    TrackView, album_identity_key, album_tracklist, disc_track_key,
+    is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
 };
+
+/// The sanctioned media layer, re-exported so the app can reach it without a direct
+/// `soul-audio-*` dependency (the app depends only on this crate).
+pub mod media {
+    /// The host's `RemoteMediaSource` impl (bridges to `PlayerHandle`'s remote
+    /// cover/side plumbing); see `crate::media_remote`.
+    pub use crate::media_remote::HostRemote;
+    pub use soul_audio_media::{
+        AlbumKey, ArtSource, DisplaySize, EncodedImage, Image, MediaConfig, MediaEntity,
+        MediaFrame, MediaRequest, MediaStore, RemoteMediaSource, Tier, album_seed, artist_seed,
+        decode_local_image,
+    };
+}
+
+/// The core library type, re-exported so the app can name the `Arc<_>` it passes to
+/// `MediaStore::new` without depending on `soul-audio-library` directly.
+pub use soul_audio_library::Library as CoreLibrary;
+
+/// The lyric model + parsers, re-exported so the app names `Lyrics` / `LyricLine` /
+/// `LyricWord` / `LyricsKind` (and the parse entry points) through the host, without a
+/// direct `soul-audio-lyrics` dependency. The lyrics UI reads these off
+/// [`PlayerHandle::lyrics_for`].
+pub use soul_audio_lyrics as lyrics;
 
 type Subscriber = Box<dyn Fn(Event) + Send>;
 /// A handler for a background (watcher-triggered) library refresh (see
@@ -844,6 +868,17 @@ fn cpu_idle_fraction() -> Option<f32> {
         .then(|| (1.0 - usage / 100.0).clamp(0.0, 1.0))
 }
 
+/// Physical RAM the OS reports as available for new allocations right now, in bytes,
+/// or `None` if it can't be read. One cheap `refresh_memory` (no sampling interval,
+/// unlike [`cpu_idle_fraction`]); the app reads it to size its image caches to the host.
+#[must_use]
+pub fn available_memory_bytes() -> Option<u64> {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let avail = sys.available_memory();
+    (avail > 0).then_some(avail)
+}
+
 /// One configured source: a root path plus whether the user has it enabled.
 /// Stored (deduped, in order) so an enabled flag, like an unavailable root,
 /// survives re-scans and reconciliation.
@@ -857,6 +892,13 @@ struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
     library: Mutex<Option<Arc<Library>>>,
+    /// A transient PREVIEW library published during a streaming scan (each folder preview),
+    /// checked FIRST by id-resolving reads like [`art`](PlayerHandle::art) so a preview
+    /// album's cover resolves against the same library its views came from, not the stale
+    /// published one. The published `library` above is left untouched (so the commit's
+    /// remap stays correct); this is set per preview and cleared when the final library is
+    /// published. `None` outside a streaming scan.
+    preview_library: Mutex<Option<Arc<Library>>>,
     /// The [`IdRemap`] from the most recent library swap (old generation -> new),
     /// or `None` when no swap has renumbered ids yet. Built in
     /// [`set_library`](PlayerHandle::set_library) and read by
@@ -872,6 +914,11 @@ struct Inner {
     /// including any that are currently disabled or unavailable, so a source is
     /// never lost to a transient outage or a toggle.
     folders: Mutex<Vec<FolderConfig>>,
+    /// The cancel flag of the scan currently running (or last run). A new rescan installs a
+    /// fresh flag and sets the old one, so an in-flight scan aborts and releases the store
+    /// lock promptly instead of blocking the config change that superseded it; an explicit
+    /// [`cancel_scan`](PlayerHandle::cancel_scan) sets it too. `None` before the first scan.
+    scan_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The most recent [`SourceStatus`] set (with real per-source track counts)
     /// produced by [`rescan`](PlayerHandle::rescan). Cached so
     /// [`sources`](PlayerHandle::sources), which seeds UI state at startup,
@@ -962,10 +1009,13 @@ struct Inner {
     /// shared with the running pump so a change made while playing applies to the
     /// CURRENT track (live), not just the next session. Written by
     /// [`set_output_device`](PlayerHandle::set_output_device),
-    /// [`set_exclusive`](PlayerHandle::set_exclusive), and
-    /// [`set_exclusive_strict`](PlayerHandle::set_exclusive_strict); the pump reads it
-    /// each block and rebuilds the sink in place when the device or exclusive mode
-    /// differs. Persists across respawns (it lives here, not in the actor).
+    /// [`set_exclusive`](PlayerHandle::set_exclusive),
+    /// [`set_exclusive_strict`](PlayerHandle::set_exclusive_strict), and
+    /// [`set_follow_default`](PlayerHandle::set_follow_default) (also written by the
+    /// background follow-default watcher, `spawn_follow_default_watcher`, when that
+    /// toggle is on); the pump reads it each block and rebuilds the sink in place
+    /// when the device or exclusive mode differs. Persists across respawns (it
+    /// lives here, not in the actor).
     output_config: Arc<Mutex<OutputConfig>>,
     /// What the last exclusive-output request resolved to (active / fell back to
     /// shared with a reason / unavailable under strict / shared by choice). Written by
@@ -1010,6 +1060,12 @@ struct Inner {
     /// here instead of driving the actor, so a head's command wiring can be
     /// asserted headlessly. `None` (the default) in every real handle.
     recorder: Mutex<Option<Vec<Command>>>,
+    /// One-shot "the user actively chose the next thing to play" signal, set by
+    /// [`send`](PlayerHandle::send) for a start-playback command and cleared by
+    /// [`take_user_start`](PlayerHandle::take_user_start). A gapless auto-advance
+    /// sends no command, so this stays false across it; the rune history recorder
+    /// reads it on a track change to mark a play as user-chosen vs auto-advanced.
+    user_start: std::sync::atomic::AtomicBool,
     /// The live DSP chain. Shared with the device sink's [`eq::DspSink`] (created
     /// per spawn) so a change applies to the LIVE stream at its next block, like
     /// ReplayGain, not the output device. Persists across actor respawns (device
@@ -1108,6 +1164,96 @@ fn mime_from_bytes(bytes: &[u8]) -> Option<String> {
     Some(mime.to_string())
 }
 
+/// How often [`run_follow_default_watcher`] polls `current_default` when no
+/// [`DeviceEvent`](soul_audio_desktop::device_watch::DeviceEvent) arrives meanwhile.
+/// Windows pushes a real `DefaultOutputChanged` event, but macOS and Linux do not
+/// (see `soul_audio_desktop::device_watch`'s module docs), so this cross-platform
+/// poll is their fallback, and doubles as Windows' belt-and-suspenders.
+const FOLLOW_DEFAULT_POLL: Duration = Duration::from_secs(1);
+
+/// Spawn the host's background "follow the default output device" watcher: owns a
+/// real [`DeviceWatcher`](soul_audio_desktop::device_watch::DeviceWatcher) and runs
+/// [`run_follow_default_watcher`] against the real
+/// [`soul_audio_desktop::default_output_device_name`]. Detached (not joined); it
+/// runs for the life of the process, same as the real device listener it owns.
+/// Never spawned for [`SinkMode::Offline`](crate::SinkMode::Offline) (no real
+/// device to follow, matching `sink::build_actor`'s own "never follow default"
+/// headless branch).
+fn spawn_follow_default_watcher(output_config: Arc<Mutex<OutputConfig>>) {
+    let (watcher, events) = soul_audio_desktop::device_watch::DeviceWatcher::spawn();
+    let build = std::thread::Builder::new()
+        .name("soul-player-follow-default".to_string())
+        .spawn(move || {
+            // Keep the real listener alive for as long as this thread polls its events;
+            // it is never explicitly stopped, so this runs until the process exits.
+            let _watcher = watcher;
+            run_follow_default_watcher(
+                &output_config,
+                soul_audio_desktop::default_output_device_name,
+                &events,
+            );
+        });
+    if let Err(e) = build {
+        tracing::warn!(error = %e, "failed to spawn the follow-default watcher thread");
+    }
+}
+
+/// The "follow the default output device" loop body, generic over the default-name
+/// source so a test can inject a fake in place of
+/// [`soul_audio_desktop::default_output_device_name`] (device-free, no real
+/// listener). Blocks on `events` for up to [`FOLLOW_DEFAULT_POLL`]; on a
+/// `DeviceEvent::DefaultOutputChanged`, or simply the polled name differing from
+/// the last one seen, re-points `output_config` via
+/// [`apply_default_change`](soul_player_backend::apply_default_change) when the
+/// result actually differs (so a disabled or exclusive config is never dirtied).
+/// `DeviceEvent::CurrentDeviceInvalidated` is a debounced hint only, the deck
+/// already self-heals a same-device loss
+/// (`soul_audio_core::Deck::recover_output`), nothing to do here. Returns once
+/// `events` disconnects (the owning `DeviceWatcher` dropped).
+fn run_follow_default_watcher(
+    output_config: &Arc<Mutex<OutputConfig>>,
+    current_default: impl Fn() -> Option<String>,
+    events: &std::sync::mpsc::Receiver<soul_audio_desktop::device_watch::DeviceEvent>,
+) {
+    use soul_audio_desktop::device_watch::DeviceEvent;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut last_seen = current_default();
+    loop {
+        match events.recv_timeout(FOLLOW_DEFAULT_POLL) {
+            Ok(DeviceEvent::DefaultOutputChanged) => {
+                last_seen = current_default();
+                repoint_output_to_default(output_config, last_seen.as_deref());
+            }
+            // A debounced hint only: the deck already self-heals a same-device loss
+            // (`Deck::recover_output`), so there is nothing for this watcher to do.
+            Ok(DeviceEvent::CurrentDeviceInvalidated) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                let now = current_default();
+                if now != last_seen {
+                    repoint_output_to_default(output_config, now.as_deref());
+                    last_seen = now;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Re-point `output_config` to `new_default` via `apply_default_change`, writing
+/// back only when the result actually differs (a no-op when `follow_default` is
+/// off or the config is exclusive, and a no-op when the name is unknown).
+fn repoint_output_to_default(output_config: &Arc<Mutex<OutputConfig>>, new_default: Option<&str>) {
+    let Some(new_default) = new_default else {
+        return;
+    };
+    let mut guard = output_config.lock().expect("output config mutex");
+    let next = soul_player_backend::apply_default_change(&guard, new_default);
+    if next != *guard {
+        *guard = next;
+    }
+}
+
 impl Default for PlayerHandle {
     fn default() -> Self {
         Self::new()
@@ -1150,14 +1296,23 @@ impl PlayerHandle {
 
     /// Build with an explicit sink mode.
     pub fn with_sink_mode(mode: SinkMode) -> Self {
+        let output_config = Arc::new(Mutex::new(OutputConfig::default()));
+        // The follow-default watcher needs a real device to poll/listen on, so it
+        // never runs headless (`SinkMode::Offline`), matching `sink::build_actor`'s
+        // own "never follow default" headless branch.
+        if matches!(mode, SinkMode::Device) {
+            spawn_follow_default_watcher(Arc::clone(&output_config));
+        }
         Self {
             inner: Arc::new(Inner {
                 mode,
                 player: Mutex::new(None),
                 library: Mutex::new(None),
+                preview_library: Mutex::new(None),
                 last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
+                scan_cancel: Mutex::new(None),
                 last_sources: Mutex::new(Vec::new()),
                 store: Mutex::new(LibraryStore::new()),
                 remotes: Mutex::new(Vec::new()),
@@ -1169,13 +1324,14 @@ impl PlayerHandle {
                 watcher: Mutex::new(None),
                 rescan_hold: Mutex::new(None),
                 indexing_mode: Mutex::new(IndexingMode::Maximum),
-                output_config: Arc::new(Mutex::new(OutputConfig::default())),
+                output_config,
                 exclusive_status: Arc::new(Mutex::new(ExclusiveStatus::Shared)),
                 replay_gain: Mutex::new((ReplayGainMode::Off, 0.0)),
                 loudness_mode: Mutex::new(LoudnessAnalysisMode::default()),
                 loudness_seed: Mutex::new(HashMap::new()),
                 loudness_map: Mutex::new(Arc::new(HashMap::new())),
                 recorder: Mutex::new(None),
+                user_start: std::sync::atomic::AtomicBool::new(false),
                 dsp: Arc::new(Mutex::new(DspChain::default())),
                 spectrum: Arc::new(Mutex::new(SpectrumFrame::default())),
                 live_loudness: Arc::new(Mutex::new(LiveLoudnessFrame::default())),
@@ -1302,7 +1458,42 @@ impl PlayerHandle {
     /// [`rescan_build`](Self::rescan_build).
     fn rescan_compute(&self) -> anyhow::Result<ScanReport> {
         let cfg = self.inner.folders.lock().expect("folders mutex").clone();
-        self.rescan_build(cfg, None)
+        self.rescan_build(cfg, None, None)
+    }
+
+    /// Like [`rescan_sources`](Self::rescan_sources) (a full rescan of every enabled +
+    /// reachable root), but STREAMING: `on_partial` is called with the growing
+    /// [`TrackView`] list as each source folder finishes baking, so a UI can fill in
+    /// folder-by-folder during the scan, and the progress ticks report one grand total
+    /// across all folders. The returned [`WatchUpdate`] is the final, authoritative
+    /// result (identical to a plain rescan); the partials are a view-only preview.
+    pub fn rescan_sources_streaming(
+        &self,
+        on_partial: &mut dyn FnMut(Vec<TrackView>),
+    ) -> anyhow::Result<WatchUpdate> {
+        let cfg = self.inner.folders.lock().expect("folders mutex").clone();
+        let report = self.rescan_build(cfg, None, Some(on_partial))?;
+        let up = report.update;
+        self.emit_scan_events(report.scan_events);
+        self.emit_skips(report.skipped);
+        self.rearm_watcher();
+        Ok(up)
+    }
+
+    /// Cancel the scan currently running, if any: set its cancel flag so the scan aborts
+    /// cooperatively (within a file), releasing the store lock and committing nothing - the
+    /// current library is kept. A no-op when no scan is in flight. Backs a "Stop" control; a
+    /// superseding config change cancels the in-flight scan the same way (see `rescan_build`).
+    pub fn cancel_scan(&self) {
+        if let Some(cancel) = self
+            .inner
+            .scan_cancel
+            .lock()
+            .expect("scan_cancel mutex")
+            .as_ref()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// A **scoped** rescan: re-read only the roots in `affected` (that are enabled +
@@ -1315,7 +1506,7 @@ impl PlayerHandle {
         affected: &std::collections::HashSet<PathBuf>,
     ) -> anyhow::Result<ScanReport> {
         let cfg = self.inner.folders.lock().expect("folders mutex").clone();
-        self.rescan_build(cfg, Some(affected))
+        self.rescan_build(cfg, Some(affected), None)
     }
 
     /// The scan itself, **without emitting any event**: (incrementally) re-read the
@@ -1329,8 +1520,16 @@ impl PlayerHandle {
         &self,
         cfg: Vec<FolderConfig>,
         affected: Option<&std::collections::HashSet<PathBuf>>,
+        on_partial: Option<&mut dyn FnMut(Vec<TrackView>)>,
     ) -> anyhow::Result<ScanReport> {
         use std::collections::HashSet;
+        // Start clean: retire any streaming preview left over from a prior scan (e.g. one
+        // that errored mid-stream), so id-resolving reads never keep using a dead preview.
+        *self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex") = None;
         // The enabled + reachable subset of the configured set, in configured order:
         // what the store actually re-reads (it decides scoped-vs-full reuse itself).
         let to_scan: Vec<PathBuf> = cfg
@@ -1381,30 +1580,108 @@ impl PlayerHandle {
         // the store checks this right before it mutates and discards the scan if so (a
         // source was added / removed / toggled since, triggering its OWN authoritative
         // rescan; committing this one could resurrect a just-removed source).
-        let still_current = || *self.inner.folders.lock().expect("folders mutex") == cfg;
+        // Install this scan's cancel flag, FIRST signalling any in-flight scan to abort so it
+        // releases the store lock below promptly instead of blocking the config change (or the
+        // Stop) that superseded it. Cooperative cancellation (best practice): the scan polls
+        // the flag and winds down within a file.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(prev) = self
+            .inner
+            .scan_cancel
+            .lock()
+            .expect("scan_cancel mutex")
+            .replace(Arc::clone(&cancel))
+        {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The scan is stale if the configured set changed since `cfg` was snapshotted OR this
+        // scan was cancelled: the store checks this right before it mutates and discards the
+        // scan if so (a source was added / removed / toggled since, triggering its OWN
+        // authoritative rescan; or a cancel/Stop asked to drop this one).
+        let still_current = || {
+            *self.inner.folders.lock().expect("folders mutex") == cfg
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        };
         // Delegate the whole unit of work to the store: the scoped-vs-full reuse
         // decision, scan + bake, persist-identity-before-publish (holding a
         // persist-failed root to its prior bytes), retire de-configured roots, and the
         // one snapshot rebuild. The progress ticks fan out live on the scanning thread.
         let outcome = {
             let mut store = self.inner.store.lock().expect("store mutex");
-            store.rescan(
-                &to_scan,
-                &configured,
-                affected,
-                &loud,
-                ceiling,
-                &target,
-                &mut |p| self.broadcast_scan_progress(Some(p)),
-                &still_current,
-                &*persister,
-            )
+            match on_partial {
+                // Streaming: forward each growing library snapshot the scan publishes as
+                // TrackViews, so the UI fills in folder-by-folder. The core partial
+                // `Library` is wrapped in a backend projection to build views the same
+                // way the final `views()` does (remote + loudness marks included).
+                Some(cb) => {
+                    let mut emit_partial = |core_lib: soul_audio_library::Library| {
+                        let backend = Arc::new(soul_player_backend::library::Library::from_core(
+                            Arc::new(core_lib),
+                        ));
+                        let mut views = backend.views();
+                        self.mark_remote(&mut views);
+                        self.mark_loudness(&mut views);
+                        // Publish the preview so cover-art lookups (`art` -> `path_of`)
+                        // resolve against it, not the stale published library.
+                        *self
+                            .inner
+                            .preview_library
+                            .lock()
+                            .expect("preview_library mutex") = Some(backend);
+                        cb(views);
+                    };
+                    store.rescan_streaming(
+                        &to_scan,
+                        &configured,
+                        affected,
+                        &loud,
+                        ceiling,
+                        &target,
+                        &cancel,
+                        &mut |p| self.broadcast_scan_progress(Some(p)),
+                        &mut emit_partial,
+                        &still_current,
+                        &*persister,
+                    )
+                }
+                None => store.rescan(
+                    &to_scan,
+                    &configured,
+                    affected,
+                    &loud,
+                    ceiling,
+                    &target,
+                    &cancel,
+                    &mut |p| self.broadcast_scan_progress(Some(p)),
+                    &still_current,
+                    &*persister,
+                ),
+            }
         };
         // Terminal tick: the scan is over (whether it succeeded or errored), so retire
         // any progress indicator. Emitted on this same ordered stream *after* every
         // `Some` tick, so the UI's show→hide can't be left stuck.
         self.broadcast_scan_progress(None);
         drop(sampler); // stop the sampler as soon as the scan is done
+        // A cancelled scan returns Err (it bailed before baking): treat it like a stale
+        // result - keep the prior library, drop any preview, surface NO error - classified by
+        // our own cancel flag, so a genuine scan failure still propagates below.
+        if outcome.is_err() && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            *self
+                .inner
+                .preview_library
+                .lock()
+                .expect("preview_library mutex") = None;
+            return Ok(ScanReport {
+                update: WatchUpdate {
+                    views: self.views(),
+                    sources: self.sources(),
+                    remap: None,
+                },
+                scan_events: Vec::new(),
+                skipped: Vec::new(),
+            });
+        }
         let RescanOutcome {
             snapshot,
             committed,
@@ -1421,6 +1698,13 @@ impl PlayerHandle {
         // (the authoritative rescan owns the publish), so discard this result. It
         // neither renumbered the published library nor has committed deltas to report.
         if stale {
+            // Discarded scan: drop any preview it published so reads fall back to the
+            // still-current library.
+            *self
+                .inner
+                .preview_library
+                .lock()
+                .expect("preview_library mutex") = None;
             return Ok(ScanReport {
                 update: WatchUpdate {
                     views: self.views(),
@@ -1475,6 +1759,13 @@ impl PlayerHandle {
         let lib = Arc::new(Library::from_core(snapshot));
         let counts = lib.source_counts(); // (root, n) for the published roots only
         self.set_library(lib);
+        // The authoritative library is now published; retire any streaming preview so
+        // id-resolving reads fall back to it.
+        *self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex") = None;
         // This committed rescan already reconciled every root it covered, so a
         // `hold_rescans` guard need not re-scan them on drop: clear its dirty set
         // (the organizer's own `add_folder` reconcile runs through here, making the
@@ -2090,6 +2381,17 @@ impl PlayerHandle {
             .device = name;
     }
 
+    /// The output device currently in effect (what the pump is using), which reflects
+    /// both a user pick and a follow-default auto-switch. None = system default.
+    pub fn output_device(&self) -> Option<String> {
+        self.inner
+            .output_config
+            .lock()
+            .expect("output config mutex")
+            .device
+            .clone()
+    }
+
     /// The available output device names on this host, for a device picker. Empty
     /// if the host exposes none (e.g. a headless CI machine). Delegates to
     /// [`soul_audio_desktop::output_device_names`].
@@ -2157,6 +2459,32 @@ impl PlayerHandle {
             .strict
     }
 
+    /// Opt in to following the system default output device even when
+    /// [`set_output_device`](Self::set_output_device) names an explicit choice: a
+    /// background watcher (started for [`SinkMode::Device`](crate::SinkMode::Device))
+    /// re-points the selected device to the new default whenever it changes (shared
+    /// mode only; [`set_exclusive`](Self::set_exclusive) owns its device and is never
+    /// retargeted). Off by default, matching the pre-existing "system default" MODE,
+    /// which only engages when no device is pinned at all.
+    pub fn set_follow_default(&self, on: bool) {
+        self.inner
+            .output_config
+            .lock()
+            .expect("output config mutex")
+            .follow_default = on;
+    }
+
+    /// Whether following the system default output device is requested (for
+    /// seeding the Settings toggle).
+    #[must_use]
+    pub fn follow_default(&self) -> bool {
+        self.inner
+            .output_config
+            .lock()
+            .expect("output config mutex")
+            .follow_default
+    }
+
     /// What the most recent device spawn's exclusive request resolved to (active at
     /// a negotiated device format / fell back to shared with a reason / shared by
     /// choice). The sink factory writes this when it opens the device; before the
@@ -2205,14 +2533,14 @@ impl PlayerHandle {
     /// [`set_replay_gain`](Self::set_replay_gain), it applies to the LIVE stream at
     /// its next block, the device sink reads the shared chain each block, and is
     /// remembered for the next spawn, without ever spawning an actor just to set it.
-    /// An empty / disabled / all-flat chain is a bit-exact passthrough. Each EQ
-    /// unit's bands are truncated to [`MAX_BANDS`](eq::MAX_BANDS).
+    /// An empty / disabled / all-flat chain is a bit-exact passthrough. Each EQ unit's
+    /// bands are truncated to [`MAX_BANDS`](eq::MAX_BANDS), and every band and preamp is
+    /// clamped into the legal gain/freq/Q envelope with non-finite values stripped (see
+    /// [`eq::sanitize_chain`]): a chain loaded from a hand-edited or corrupt config reaches
+    /// this live-stream setter unvalidated, and an out-of-range or NaN/inf value would
+    /// otherwise drive the real-time biquad to a full-scale blast or poison its state.
     pub fn set_dsp_chain(&self, mut units: Vec<eq::DspUnit>) {
-        for unit in &mut units {
-            if let Some(eq) = unit.as_eq_mut() {
-                eq.bands.truncate(eq::MAX_BANDS);
-            }
-        }
+        eq::sanitize_chain(&mut units);
         let mut chain = self.inner.dsp.lock().expect("dsp chain mutex");
         chain.units = units;
         chain.generation = chain.generation.wrapping_add(1);
@@ -2588,9 +2916,79 @@ impl PlayerHandle {
 
     /// Raw cover art for a track id (bytes + mime), or `None`.
     pub fn art(&self, id: u32) -> Option<Cover> {
-        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        // A streaming preview, if one is live, resolves ids first (its cover art belongs to
+        // the preview's own tracks); otherwise the published library.
+        let lib = self
+            .inner
+            .preview_library
+            .lock()
+            .expect("preview_library mutex")
+            .clone()
+            .or_else(|| self.inner.library.lock().expect("library mutex").clone())?;
         let path = lib.path_of(id)?;
         cover_bytes(&path)
+    }
+
+    /// The current sanctioned core library handle, if one is loaded. Cloned, so the
+    /// caller holds a stable snapshot; it goes stale when the library is swapped
+    /// (every rescan), which is why `MediaCache::rebind_library` re-fetches it.
+    pub fn core_library(&self) -> Option<Arc<CoreLibrary>> {
+        self.inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .map(|l| l.core())
+    }
+
+    /// The LOCAL-only core library, for the media store (`MediaCache::rebind_library`). When a
+    /// remote is connected, [`core_library`](Self::core_library) returns the local+remote AGGREGATE,
+    /// in which a remote album resolves `album_id_for = Some`; core's cover `retrieve` then takes the
+    /// LOCAL branch for it (`track_cover` on a `remote:{url}#i` sentinel path that fs-fails -> a
+    /// blank cover) instead of the remote `fetch_cover` branch. Building the media store over a
+    /// local-only library makes a remote album resolve to `None` -> the server fetch, while a local
+    /// album still resolves locally. When no remote is connected the live library IS local-only, so
+    /// this is just `core_library`.
+    pub fn core_library_local(&self) -> Option<Arc<CoreLibrary>> {
+        if self
+            .inner
+            .remote_library
+            .lock()
+            .expect("remote_library mutex")
+            .is_none()
+        {
+            return self.core_library();
+        }
+        let local = self.local_source_blobs();
+        let fetch: Arc<dyn MediaFetch> = Arc::new(DownloadCache {
+            dir: remote_cache_dir(),
+        });
+        Some(
+            RemoteLibrary::build(local, Vec::new(), fetch)
+                .library()
+                .core(),
+        )
+    }
+
+    /// The parsed lyrics for track `id` (paired `.lrc`/`.txt` side file first, else the
+    /// embedded lyric tag), or `None` when the track has none or no library is open.
+    /// Reads a side file off disk, so the app fetches this off the UI thread (its
+    /// single-slot lyrics cache, on a now-playing change), never inline in a view.
+    pub fn lyrics_for(&self, id: u32) -> Option<lyrics::Lyrics> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.lyrics_for(id)
+    }
+
+    /// Whether track `id` has any lyrics (a paired side file or an embedded lyric tag),
+    /// `false` when it has none or no library is open. Cheap and catalog-only (no disk
+    /// read), so a view can gate a lyrics affordance synchronously.
+    pub fn has_lyrics(&self, id: u32) -> bool {
+        self.inner
+            .library
+            .lock()
+            .expect("library mutex")
+            .clone()
+            .is_some_and(|lib| lib.has_lyrics(id))
     }
 
     /// The album's side-file listing (roles, dims, names), resolved under the library
@@ -2857,6 +3255,16 @@ impl PlayerHandle {
     pub fn persistent_ref(&self, id: u32) -> Option<TrackRef> {
         let lib = self.inner.library.lock().expect("library mutex").clone()?;
         lib.persistent_ref(id)
+    }
+
+    /// The current (volatile) track id for a stable [`TrackRef`], or `None` (no
+    /// library open, or a ref that no longer resolves, e.g. the track was removed
+    /// or now sits on a different source). The inverse of
+    /// [`persistent_ref`](Self::persistent_ref); listening history stores refs and
+    /// resolves them back to current ids through this at read time.
+    pub fn resolve_persistent(&self, r: TrackRef) -> Option<u32> {
+        let lib = self.inner.library.lock().expect("library mutex").clone()?;
+        lib.resolve_persistent(r)
     }
 
     /// The stable [`TrackRef`] for the local file at `path`, or `None` (no library
@@ -3147,6 +3555,25 @@ impl PlayerHandle {
     /// Fire one transport/queue command (fire-and-forget). No-op until a folder
     /// has been opened (the actor needs a library to start).
     pub fn send(&self, cmd: Command) {
+        // Mark a user-initiated start-playback command before any dispatch below, so
+        // the signal is set the same way whether this handle is recording (tests) or
+        // driving a live actor. See `user_start` on `Inner` and `take_user_start`.
+        if matches!(
+            cmd,
+            Command::Play
+                | Command::TogglePlay
+                | Command::PlayContext { .. }
+                | Command::PlayShuffled { .. }
+                | Command::Next
+                | Command::Prev
+                | Command::PlayNext(_)
+                | Command::PlayUpcoming(_)
+                | Command::Goto(_)
+        ) {
+            self.inner
+                .user_start
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Test-support: a recording handle captures the command instead of driving
         // a live actor, so a head's command wiring can be asserted without a
         // backend. A no-op for every real handle (recorder is `None`).
@@ -3158,6 +3585,16 @@ impl PlayerHandle {
         if let Some(actor) = self.inner.player.lock().expect("player mutex").as_ref() {
             actor.send(cmd);
         }
+    }
+
+    /// Whether a user-initiated start-playback command has been sent since the last
+    /// call (then clears the flag). The rune history recorder reads this on a track
+    /// change to mark a play as user-chosen vs a gapless auto-advance (which sends
+    /// no command, so the flag stays false).
+    pub fn take_user_start(&self) -> bool {
+        self.inner
+            .user_start
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Translate a set of `TrackId`s the UI still holds (now-playing, selection,
@@ -3442,9 +3879,12 @@ impl PlayerHandle {
     /// [`remove_remote_source`](Self::remove_remote_source),
     /// [`set_remote_enabled`](Self::set_remote_enabled), and
     /// [`reconnect_remote_source`](Self::reconnect_remote_source).
-    fn rebuild_remote_library(&self) {
+    /// The current ENABLED, reachable local roots paired with their baked bytes, in configured
+    /// order (so the aggregate's local source indices are stable and match a plain rescan). Shared
+    /// by [`rebuild_remote_library`](Self::rebuild_remote_library) (local + remotes) and
+    /// [`core_library_local`](Self::core_library_local) (local only, for the media store).
+    fn local_source_blobs(&self) -> Vec<(PathBuf, IndexBlob)> {
         let folders = self.inner.folders.lock().expect("folders mutex").clone();
-        // The store's current per-root baked bytes, keyed for a configured-order lookup.
         let have: HashMap<PathBuf, IndexBlob> = self
             .inner
             .store
@@ -3453,18 +3893,16 @@ impl PlayerHandle {
             .source_bytes()
             .into_iter()
             .collect();
-        // Configured-source order (not the map's arbitrary one) so the aggregate's
-        // local source indices are stable and match what a plain rescan would have
-        // produced.
-        let local: Vec<(PathBuf, IndexBlob)> = folders
+        folders
             .iter()
-            // Same gate as a plain rescan (enabled + reachable), so the aggregate's
-            // local sources match what a rescan would produce, a disabled/offline
-            // folder with stale cached bytes must not leak back in.
+            // A disabled/offline folder with stale cached bytes must not leak back in.
             .filter(|f| f.enabled && f.path.is_dir())
             .filter_map(|f| have.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
-            .collect();
+            .collect()
+    }
 
+    fn rebuild_remote_library(&self) {
+        let local = self.local_source_blobs();
         let remotes = self.inner.remotes.lock().expect("remotes mutex").clone();
         // A disabled remote stays retained (so it keeps listing in `sources()`,
         // and reconnects on restart) but is excluded here, the same way a
@@ -4027,6 +4465,20 @@ mod tests {
     }
 
     #[test]
+    fn user_start_signal_is_one_shot() {
+        let h = PlayerHandle::recording();
+        assert!(!h.take_user_start(), "nothing sent yet");
+        h.send(Command::Next);
+        assert!(h.take_user_start(), "Next is a start-playback command");
+        assert!(!h.take_user_start(), "cleared by the take");
+        h.send(Command::Seek { secs: 5.0 });
+        assert!(
+            !h.take_user_start(),
+            "a non-start command does not set the signal"
+        );
+    }
+
+    #[test]
     fn send_before_open_is_a_noop() {
         let h = PlayerHandle::offline();
         h.send(Command::TogglePlay); // no library yet → no actor → no panic
@@ -4077,6 +4529,132 @@ mod tests {
             h.inner.player.lock().unwrap().is_none(),
             "no actor is spawned just to set the toggles"
         );
+    }
+
+    #[test]
+    fn follow_default_toggle_is_remembered_without_spawning() {
+        let h = PlayerHandle::offline();
+        assert!(!h.follow_default(), "off by default");
+        h.set_follow_default(true);
+        assert!(h.follow_default(), "the request is remembered");
+        h.set_follow_default(false);
+        assert!(!h.follow_default(), "and can be turned back off");
+        assert!(
+            h.inner.player.lock().unwrap().is_none(),
+            "no actor is spawned just to set the toggle, and Offline never starts \
+             the real device-watch thread either"
+        );
+    }
+
+    /// Spawn [`run_follow_default_watcher`] against `output_config`, fed by a fake
+    /// name source (starting at `"Old"`) and a `test_emitter`'d `DeviceEvent`
+    /// channel, entirely device-free: it never touches
+    /// `soul_audio_desktop::default_output_device_name` or a real listener. Returns
+    /// the watcher's join handle, the fake name (flip it, then emit/poll to drive a
+    /// change) and the emitter (drop it to disconnect the channel, letting the
+    /// watcher thread exit).
+    fn spawn_fake_follow_default_watcher(
+        output_config: Arc<Mutex<OutputConfig>>,
+    ) -> (
+        JoinHandle<()>,
+        Arc<Mutex<Option<String>>>,
+        soul_audio_desktop::device_watch::FakeEmitter,
+    ) {
+        use soul_audio_desktop::device_watch::test_emitter;
+        use std::sync::mpsc;
+
+        let current_name = Arc::new(Mutex::new(Some("Old".to_string())));
+        let (tx, rx) = mpsc::channel();
+        let emitter = test_emitter(tx);
+        let name_for_thread = Arc::clone(&current_name);
+        let handle = std::thread::spawn(move || {
+            let name_source = move || name_for_thread.lock().expect("name mutex").clone();
+            run_follow_default_watcher(&output_config, name_source, &rx);
+        });
+        (handle, current_name, emitter)
+    }
+
+    /// With `follow_default` on and shared mode, the watcher re-points the shared
+    /// `output_config`'s selected device to the new default once it changes
+    /// (driven here by an emitted `DeviceEvent::DefaultOutputChanged`; a polled
+    /// name flip with no event would also work, same `apply_default_change` path).
+    #[test]
+    fn follow_default_watcher_repoints_output_config_to_the_new_default() {
+        let output_config = Arc::new(Mutex::new(OutputConfig {
+            device: Some("Old".to_string()),
+            exclusive: false,
+            strict: false,
+            follow_default: true,
+        }));
+        let (handle, fake_name, emitter) =
+            spawn_fake_follow_default_watcher(Arc::clone(&output_config));
+
+        *fake_name.lock().expect("name mutex") = Some("New".to_string());
+        emitter.emit(soul_audio_desktop::device_watch::DeviceEvent::DefaultOutputChanged);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if output_config
+                .lock()
+                .expect("output config mutex")
+                .device
+                .as_deref()
+                == Some("New")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the watcher to follow the new default"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        drop(emitter); // disconnects the channel, letting the watcher thread exit
+        handle.join().expect("watcher thread panicked");
+    }
+
+    /// With `follow_default` off, or under exclusive (which owns its device), the
+    /// watcher must leave the selected device untouched even when the default
+    /// changes.
+    #[test]
+    fn follow_default_watcher_ignores_changes_when_off_or_exclusive() {
+        for cfg in [
+            OutputConfig {
+                device: Some("Old".to_string()),
+                exclusive: false,
+                strict: false,
+                follow_default: false,
+            },
+            OutputConfig {
+                device: Some("Old".to_string()),
+                exclusive: true,
+                strict: false,
+                follow_default: true,
+            },
+        ] {
+            let output_config = Arc::new(Mutex::new(cfg));
+            let (handle, fake_name, emitter) =
+                spawn_fake_follow_default_watcher(Arc::clone(&output_config));
+
+            *fake_name.lock().expect("name mutex") = Some("New".to_string());
+            emitter.emit(soul_audio_desktop::device_watch::DeviceEvent::DefaultOutputChanged);
+            // No success condition to wait for here; give the watcher a short,
+            // bounded window to (not) act, then confirm it left the device alone.
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                output_config
+                    .lock()
+                    .expect("output config mutex")
+                    .device
+                    .as_deref(),
+                Some("Old"),
+                "off or exclusive must never retarget the selected device"
+            );
+
+            drop(emitter);
+            handle.join().expect("watcher thread panicked");
+        }
     }
 
     #[test]
@@ -4800,7 +5378,7 @@ mod tests {
                 enabled: true,
             },
         ];
-        let report = h.rescan_build(stale_cfg, None).unwrap();
+        let report = h.rescan_build(stale_cfg, None, None).unwrap();
 
         assert_eq!(
             h.views().len(),
@@ -5506,7 +6084,8 @@ mod tests {
         assert_eq!(
             remap.get(old_id),
             Some(new_id),
-            "the remap follows the song, not the stale id"
+            "[ADR 0013: docs/adr/0013-soulidx-durable-identity-and-remap.md] the remap follows \
+             the song, not the stale id"
         );
     }
 
@@ -5525,6 +6104,90 @@ mod tests {
             Some(&new_id),
             "remap_ids translates a held id to the new one for the same song"
         );
+    }
+
+    #[test]
+    fn adding_a_source_while_playing_preserves_the_playing_tracks_id() {
+        let dir_a = tempfile::Builder::new().prefix("scan_a").tempdir().unwrap();
+        let dir_b = tempfile::Builder::new().prefix("scan_b").tempdir().unwrap();
+        let a = dir_a.path().to_path_buf();
+        let b = dir_b.path().to_path_buf();
+        std::fs::write(a.join("song.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(b.join("other.wav"), wav(48_000, 24_000)).unwrap();
+
+        let h = PlayerHandle::recording();
+        h.set_sources(&[(a, true)]).unwrap();
+        let id = h.views()[0].id;
+        // Mark the song current (a real actor would be mid-stream on this id).
+        h.send(Command::PlayContext {
+            ids: vec![id],
+            start: 0,
+        });
+
+        // Add a SECOND source while that song plays.
+        h.add_folder(&b).unwrap();
+
+        // The add's library swap sent a RemapIds; adding a source at a new source
+        // index must NOT move the playing track's id -> it maps to itself.
+        let remap = h
+            .recorded_commands()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::RemapIds(r) => Some(r),
+                _ => None,
+            })
+            .expect("the add-source swap sent a RemapIds");
+        assert_eq!(
+            remap.get(id),
+            Some(id),
+            "adding a source leaves the playing track's id untouched (same song)"
+        );
+        assert_eq!(
+            h.views().len(),
+            2,
+            "both sources' tracks are present after the add"
+        );
+    }
+
+    #[test]
+    fn a_rescan_that_appends_after_the_playing_track_preserves_its_id() {
+        let dir = tempfile::Builder::new()
+            .prefix("scan_append")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        // "a.wav" sorts first; it is the playing track.
+        std::fs::write(root.join("a.wav"), wav(48_000, 48_000)).unwrap();
+
+        let h = PlayerHandle::recording();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+        let id = h.views()[0].id;
+        h.send(Command::PlayContext {
+            ids: vec![id],
+            start: 0,
+        });
+
+        // A rescan that adds a file sorting AFTER the playing track: the playing
+        // track keeps its position (and id), the new file lands after it.
+        std::fs::write(root.join("z.wav"), wav(48_000, 24_000)).unwrap();
+        h.set_sources(&[(root, true)]).unwrap();
+
+        let remap = h
+            .recorded_commands()
+            .into_iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::RemapIds(r) => Some(r),
+                _ => None,
+            })
+            .expect("the rescan swap sent a RemapIds");
+        assert_eq!(
+            remap.get(id),
+            Some(id),
+            "appending a track after the playing one preserves its id (same song)"
+        );
+        assert_eq!(h.views().len(), 2, "the appended track is present");
     }
 
     /// A [`ScanStatePersister`] whose identity write ALWAYS fails, to exercise
@@ -5749,7 +6412,8 @@ mod tests {
         assert_eq!(
             library_track_count(&h),
             before,
-            "a bake carrying unpersisted uids is NOT published"
+            "[ADR 0014: docs/adr/0014-persist-identity-before-publishing-a-bake.md] a bake \
+             carrying unpersisted uids is NOT published"
         );
         assert!(
             events
@@ -6626,7 +7290,11 @@ mod tests {
         assert_eq!(h.ghosts().len(), 2, "both deleted tracks are ghosts");
 
         let purged = h.purge_ghosts(&root, &[g1]).expect("purge persists");
-        assert_eq!(purged, 1, "exactly the selected ghost is forgotten");
+        assert_eq!(
+            purged, 1,
+            "[ADR 0015: docs/adr/0015-ghost-lifecycle-and-content-reattach.md] exactly the \
+             selected ghost is forgotten"
+        );
         let remaining: Vec<u32> = h.ghosts().iter().map(|g| g.uid).collect();
         assert_eq!(remaining, vec![g2], "only the unselected ghost remains");
     }
@@ -6849,6 +7517,7 @@ mod tests {
             &warm_prior,
             4,
             &target,
+            &std::sync::atomic::AtomicBool::new(false),
             &mut noprog,
         )
         .expect("warm rescan of the real library");

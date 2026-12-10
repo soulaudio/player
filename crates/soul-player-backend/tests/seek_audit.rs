@@ -484,7 +484,7 @@ fn audit_one(fix: &Fixture, clips_dir: Option<&Path>) -> Result<(), String> {
     // via the backend's own command driver, the full app path.
     let deck = Deck::new(CaptureSink::new(rate, channels), Quality::Hq);
     let engine = Engine::new(deck, queue_for(vec![0]));
-    let mut player: HarnessPlayer = Player::new(engine, u64::from(rate));
+    let mut player: HarnessPlayer = Player::new(engine, 3000);
     apply_command(
         &mut player,
         Command::PlayContext {

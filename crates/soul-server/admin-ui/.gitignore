@@ -1,0 +1,6 @@
+node_modules/
+dist/
+
+# tsconfig.node.json sets composite: true, which can drop a stray build-info
+# cache file next to vite.config.ts.
+*.tsbuildinfo

@@ -85,6 +85,13 @@ pub enum Command {
         /// Starting index into `ids`; u32 since track counts fit comfortably.
         start: u32,
     },
+    /// Play `ids` SHUFFLED: install them as the context from the TOP and turn shuffle on, so the
+    /// current track is the first id and every other track is shuffled into the upcoming, with
+    /// nothing dropped into history. The "Shuffle" action on an album / artist / playlist menu.
+    PlayShuffled {
+        /// The track ids forming the context, played in shuffled order.
+        ids: Vec<u32>,
+    },
     /// Toggle between play and pause.
     TogglePlay,
     /// Begin or resume playback.
@@ -457,6 +464,12 @@ pub struct QueueState {
     pub context_pos: u32,
     /// The total number of tracks in the context.
     pub context_len: u32,
+    /// "Previously played": the context tracks BEHIND the current play position, OLDEST-played
+    /// first, each `(track_id, natural context position)`. Projected from POSITION (not a log), so
+    /// it un-greys on rewind and includes tracks skipped past within the context; shuffle-correct.
+    /// The position feeds [`Command::Goto`] so clicking a row rewinds straight to it. Bounded to the
+    /// most-recent `HISTORY_CAP`.
+    pub history: Vec<(u32, u32)>,
 }
 
 /// A durable reference to an album: the owning source's random `source_uid`
@@ -473,6 +486,28 @@ pub struct AlbumUidRef {
     pub album_uid: u32,
 }
 
+/// One entry in a track's or album's artist credit, projected for the UI: the
+/// name as credited (used for display and, per the v1 name-string identity, as
+/// the navigation target), the join phrase that follows it when reassembling the
+/// credit string (`" feat. "`, `" & "`, `", "`, `""`), and the role
+/// (`soul_audio_catalog::ArtistRole` as `u8`: 1=Main, 2=Featured, 3=Performer,
+/// 4=Remixer, 5=Composer, 6=Producer).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtistCredit {
+    /// The artist name as credited here (display + navigation target).
+    pub name: Arc<str>,
+    /// Text that follows this name when reassembling the credit string.
+    pub join_phrase: Arc<str>,
+    /// Role code (`soul_audio_catalog::ArtistRole` as `u8`).
+    pub role: u8,
+    /// The artist's stable entity key (`mbid:`/`name:`/`raw:`), or empty when the
+    /// index carries none (older bake / untagged). The UI groups the Artists view by
+    /// this rather than the credited `name`, so spelling variants of one artist (and,
+    /// via a shared MBID, different names like romaji/kanji) fold into one entity.
+    #[serde(default)]
+    pub entity_key: Arc<str>,
+}
+
 /// A library track as sent to the UI (no path, no cover bytes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
@@ -486,6 +521,12 @@ pub struct TrackView {
     /// tracks sharing one artist share one allocation, `Library::views_by`
     /// materializes the distinct-artist count of strings, not one-per-track.
     pub artist: Option<Arc<str>>,
+    /// The primary track artist's stable entity key (`mbid:`/`name:`/`raw:`), or
+    /// `None` when the index stores none. The UI groups the Artists view by this
+    /// (falling back to [`artist`](Self::artist)) so spelling / cross-script variants
+    /// of one artist fold into a single card. Interned like `artist`.
+    #[serde(default)]
+    pub artist_entity_key: Option<Arc<str>>,
     /// Album title, or `None` when untagged. Interned as `Arc<str>` (see `artist`).
     pub album: Option<Arc<str>>,
     /// The track's genre bucket, interned from file tags. Unlike `artist` /
@@ -533,6 +574,10 @@ pub struct TrackView {
     /// which falls back to the track artist), `None` when it is the importer's
     /// "Unknown Artist" sentinel. Interned like `artist`.
     pub album_artist: Option<Arc<str>>,
+    /// The primary album artist's entity key (see [`artist_entity_key`](Self::artist_entity_key)),
+    /// used to group the Main (album-artists) credit view by entity. `None` when none.
+    #[serde(default)]
+    pub album_artist_entity_key: Option<Arc<str>>,
     /// Tagged track number, `0` when untagged.
     pub track_no: u16,
     /// Disc number (tag, else the `CD2/`-style folder's number, else 1).
@@ -553,6 +598,54 @@ pub struct TrackView {
     /// `Library::views_by`.
     #[serde(default)]
     pub album_ref: Option<AlbumUidRef>,
+    /// Whether this track resolves to a REAL cover (its own embedded/track art, or the album's
+    /// folder cover), as opposed to falling back to our generated gradient. A DECODE-FREE signal
+    /// read straight from the baked catalog (`FLAG_HAS_EMBEDDED_ART`, else `AlbumRec::art_id != 0`),
+    /// so the UI can request the generated cover IMMEDIATELY for a known-art-less LOCAL track instead
+    /// of paying a `TrackCover` probe decode first. The host has no separate remote projection: it
+    /// runs this same local projection over the aggregate catalog, so `has_art` may be `true` for a
+    /// remote track too. The app deliberately ignores it for remote tracks (the `remote_source
+    /// .is_none()` gate in `cover_request`) and routes their covers through `AlbumCover` instead.
+    /// Defaults `false`.
+    #[serde(default)]
+    pub has_art: bool,
+    /// The track's sample range within a shared image file, for a cue-sheet virtual
+    /// track (a single-file rip cut by a cue sheet). `None` for an ordinary track
+    /// that plays its whole file. Filled by `Library::views_by` from the catalog's
+    /// `Catalog::segment`.
+    #[serde(default)]
+    pub segment: Option<TrackSegment>,
+    /// This track's full artist credit, in order (primary first, `Featured` after
+    /// a feat. marker). EMPTY for a single-artist track: use
+    /// [`artist`](Self::artist) then. `Library::views_by` fills it only when there
+    /// is more than one credit, so a single-artist library pays nothing.
+    #[serde(default)]
+    pub artists: Vec<ArtistCredit>,
+    /// The album's product-level (album-artist) credit, in order. EMPTY when the
+    /// album has a single album-artist: use [`album_artist`](Self::album_artist).
+    /// First-track-wins per album, like `album_artist`.
+    #[serde(default)]
+    pub album_artists: Vec<ArtistCredit>,
+    /// This track's full genre membership, in order (the first equals
+    /// [`genre`](Self::genre), the primary). EMPTY for a single-genre track: use
+    /// `genre` then.
+    #[serde(default)]
+    pub genres: Vec<Arc<str>>,
+    /// Whether this track's album is a Various-Artists / compilation release
+    /// (the compilation flag, or album-artist "Various Artists").
+    #[serde(default)]
+    pub compilation: bool,
+}
+
+/// The sample range a cue-sheet virtual track plays within its shared image file.
+/// Mirrors `soul_audio_catalog::Segment`, trimmed to what playback needs: an
+/// absolute start sample and an optional frame count (`None` = to end of file).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackSegment {
+    /// First sample (per channel) of the track within the image file.
+    pub start_sample: u64,
+    /// Length of the range in frames. `None` = to end of file.
+    pub frames: Option<u64>,
 }
 
 impl TrackView {

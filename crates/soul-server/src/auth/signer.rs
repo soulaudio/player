@@ -11,8 +11,6 @@ use crate::domain::UserId;
 
 /// The single audience every access token issued by this server is scoped to.
 const AUDIENCE: &str = "soul-player";
-/// The default scope minted into every access token (library browsing/streaming).
-const SCOPE: &str = "library";
 /// File name of the persisted Ed25519 keypair (PKCS#8 DER), relative to the
 /// signer's data dir.
 const KEY_FILE_NAME: &str = "jwt_key.der";
@@ -69,21 +67,26 @@ impl Signer {
         })
     }
 
-    /// Mints an EdDSA JWT access token for `user`, valid for `ttl_secs`
-    /// seconds starting at `now_unix`.
-    pub fn mint(&self, user: UserId, ttl_secs: u64, now_unix: u64) -> anyhow::Result<String> {
+    /// Mints an EdDSA JWT access token for `user` carrying `scope` (a
+    /// space-delimited OAuth scope string), valid for `ttl_secs` seconds from
+    /// `now_unix`.
+    pub fn mint(
+        &self,
+        user: UserId,
+        scope: &str,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> anyhow::Result<String> {
         let claims = AccessClaims {
             iss: self.issuer.clone(),
             sub: user.to_string(),
             aud: AUDIENCE.to_string(),
             exp: usize::try_from(now_unix.saturating_add(ttl_secs))?,
             iat: usize::try_from(now_unix)?,
-            scope: SCOPE.to_string(),
+            scope: scope.to_string(),
         };
-
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some(self.kid.clone());
-
         Ok(encode(&header, &claims, &self.encoding_key)?)
     }
 
@@ -191,7 +194,7 @@ mod tests {
 
         let signer =
             Signer::load_or_create(dir.path(), "http://h".to_string()).expect("load_or_create");
-        let token = signer.mint(7, 3600, now).expect("mint");
+        let token = signer.mint(7, "stream", 3600, now).expect("mint");
 
         let claims = signer
             .verify(&token, now)
@@ -199,7 +202,7 @@ mod tests {
         assert_eq!(claims.sub, "7");
         assert_eq!(claims.aud, "soul-player");
         assert_eq!(claims.iss, "http://h");
-        assert_eq!(claims.scope, "library");
+        assert_eq!(claims.scope, "stream");
 
         assert!(
             signer.verify(&token, now + 4000).is_none(),
@@ -249,7 +252,9 @@ mod tests {
         let signer2 =
             Signer::load_or_create(dir2.path(), "http://h".to_string()).expect("signer 2");
 
-        let forged = signer2.mint(7, 3600, now).expect("mint with wrong key");
+        let forged = signer2
+            .mint(7, "stream", 3600, now)
+            .expect("mint with wrong key");
 
         assert!(
             signer1.verify(&forged, now).is_none(),

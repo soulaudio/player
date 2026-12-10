@@ -214,6 +214,8 @@ pub(crate) fn build_actor(
             output_config,
             lib,
             on_event,
+            // Headless/offline has no real device, so never follow the system default.
+            || None,
         ),
         SinkMode::Device => AudioPlayer::spawn(
             device_sink_factory(status, dsp.clone(), spectrum.clone(), live.clone()),
@@ -221,6 +223,8 @@ pub(crate) fn build_actor(
             output_config,
             lib,
             on_event,
+            // Follow the OS default output device (e.g. headphones) when it changes.
+            soul_audio_desktop::default_output_device_name,
         ),
     }
 }

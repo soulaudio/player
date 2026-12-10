@@ -1,4 +1,4 @@
-name: PR title
+name: PR - Title
 
 # The repo squash-merges, so the PR title becomes the commit subject. Enforce
 # the same policy the local `commit-msg` hook does: Conventional Commits + a

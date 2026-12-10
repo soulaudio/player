@@ -18,7 +18,8 @@ use rune::{
 use soul_player_host::TrackLocator;
 
 use crate::State;
-use crate::playlists::{Playlist, PlaylistEntry, PlaylistId};
+use crate::media::DisplaySize;
+use crate::playlists::{Playlist, PlaylistCover, PlaylistEntry, PlaylistId};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::albums::fmt_total_dur;
@@ -466,12 +467,12 @@ fn entry_row(
     let track_el = resolved.and_then(|tid| s.track(tid)).map_or_else(
         || unavailable_row(p, i, entry),
         |t| {
-            // The shared track row, re-keyed to `playlist-row-{i}`: its own `track-{id}`
-            // key would collide for a track added to the playlist twice, so the entry's
-            // position owns the key (the inner cells sit under this unique parent, so
-            // their id-based keys never collide as siblings). Lean config: no cover (the
-            // playlist hero carries art), no artist/album columns (the reorder controls
-            // would overflow them at narrow widths), numbered by position.
+            // The shared track row, keyed `playlist-row-{i}` (passed as `row_key`, which the
+            // row's `memo` applies): its own `track-{id}` key would collide for a track added
+            // to the playlist twice, so the entry's position owns the key (the inner cells sit
+            // under this unique parent, so their id-based keys never collide as siblings). Lean
+            // config: no cover (the playlist hero carries art), no artist/album columns (the
+            // reorder controls would overflow them at narrow widths), numbered by position.
             track_row(
                 s,
                 p,
@@ -481,13 +482,14 @@ fn entry_row(
                 &TrackRow {
                     show_cover: false,
                     number: TrackNumber::RowIndex,
-                    show_artist: false,
+                    // A playlist spans artists, so show (and link) each track's artist.
+                    show_artist: true,
                     show_album: false,
                     width: RowWidth::Standard,
                 },
                 scale,
+                &format!("playlist-row-{i}"),
             )
-            .key(format!("playlist-row-{i}"))
             .grow(1.0)
         },
     );
@@ -668,31 +670,40 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         None => crate::views::library::tracks_label(playlist.entries.len()),
     };
 
-    // A user-set custom cover always wins over the cover-track/icon fallback,
-    // matching the Playlists list page's own precedence (`playlists::playlist_cover`).
-    let art = match s.playlists.custom_cover_path(id) {
-        Some(path) => HeroArt::Image {
-            path,
+    // Pick the hero cover through the SAME selector the list card uses
+    // (`playlists::playlist_cover_by_id`), so a playlist shows one consistent cover across its card,
+    // its hero and its edit dialogue: a custom image wins, else the first distinct-album member
+    // tracks WITH confirmed art (shown here as a single tile -- the card draws the 2x2 mosaic), else
+    // the name-seeded placeholder gradient (NOT the first-playable track's album gradient, which
+    // used to make an art-less playlist's hero differ from its card).
+    let custom = s
+        .playlists
+        .custom_cover_path(id)
+        .map(|p| p.to_string_lossy().into_owned());
+    let want = DisplaySize {
+        px: crate::views::detail_page::DETAIL_COVER,
+        scale,
+    };
+    let art = match crate::views::playlists::playlist_cover_by_id(s, id, custom, want) {
+        PlaylistCover::Custom(path) => HeroArt::Image {
+            path: std::path::PathBuf::from(path),
             circular: false,
         },
-        // The first playable track's cover (its embedded art, else a generated fallback, resolved
-        // off the UI thread by the shared `cover` path): no synchronous `has_art` probe gates the
-        // hero (F1, nav-instant). An empty (or not-yet-resolved) playlist gets its OWN generated
-        // gradient, seeded by its name (the art-less album / artist fallback, now shared by
-        // playlists), not a blank glyph.
-        None => match resolved_opt
-            .as_ref()
-            .and_then(|r| r.play_ids.first().copied())
-        {
-            Some(cid) => HeroArt::Cover {
-                id: cid,
-                circular: false,
-            },
-            None => match soul_player_host::generated_cover::playlist_seed(&playlist.name) {
+        PlaylistCover::Single(cid) => HeroArt::Cover {
+            id: cid,
+            circular: false,
+        },
+        // The hero is a single tile, so a mosaic's primary (first) cover stands in for it.
+        PlaylistCover::Mosaic(ids) => HeroArt::Cover {
+            id: ids[0],
+            circular: false,
+        },
+        PlaylistCover::Placeholder => {
+            match soul_player_host::generated_cover::playlist_seed(&playlist.name) {
                 Some(seed) => HeroArt::Generated { seed },
                 None => HeroArt::Icon(&icons::MUSIC),
-            },
-        },
+            }
+        }
     };
 
     // Play/enqueue act on the resolved context; empty until it lands (the hero's actions
@@ -792,7 +803,12 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .px(space::PANE)
-                .child(body),
+                .child(body)
+                // A bottom gutter so the last entry clears the window edge instead of sitting
+                // flush against it (matches album/artist detail). A fixed sibling, not a
+                // virtual row, so it always mounts below the virtualized list; `virtual_rows`
+                // explicitly supports sitting among other content in its scroll viewport.
+                .child(el().key("playlist-tracks-bottom-pad").h(space::XXL)),
         )
 }
 
@@ -1211,8 +1227,8 @@ mod tests {
         assert_eq!(
             rt.state.host.recorded_commands().len(),
             after_play,
-            "ADR 0001: editing a playing playlist must issue NO queue/playback command \
-             (snapshot, not live-context)"
+            "ADR 0001 (docs/adr/0001-play-queue-is-a-snapshot.md): editing a playing playlist \
+             must issue NO queue/playback command (snapshot, not live-context)"
         );
     }
 
@@ -1239,7 +1255,8 @@ mod tests {
         assert_eq!(
             rt.state.host.recorded_commands().len(),
             after_play,
-            "ADR 0001: removing from a playing playlist must issue NO queue/playback command"
+            "ADR 0001 (docs/adr/0001-play-queue-is-a-snapshot.md): removing from a playing \
+             playlist must issue NO queue/playback command"
         );
     }
 
@@ -1561,6 +1578,51 @@ mod tests {
         assert!(
             built < 400,
             "virtualized: only a window of 400 entries mounts, got {built}"
+        );
+    }
+
+    /// The detail list ends with a fixed bottom gutter so the last entry clears the
+    /// window edge instead of sitting flush against it. The gutter is a plain sibling
+    /// below the virtualized rows (which `virtual_rows` supports), so it always mounts.
+    /// Genre detail uses the identical mechanism.
+    #[test]
+    fn playlist_detail_has_a_bottom_gutter_below_the_last_row() {
+        let _g = config::use_test_config_dir();
+        let host = PlayerHandle::recording();
+        let views = host.open_folder(&testdata_dir()).expect("scan testdata/");
+        let loc_a = host.locator_of(views[0].id).expect("a resolves");
+        let mut store = PlaylistStore::load();
+        let id = store.create("Short");
+        // A few entries: the list does not overflow, so every row and the gutter mount
+        // on-screen and their rects are directly comparable.
+        for _ in 0..3 {
+            store.add_entry(id, entry_from(&views[0], loc_a.clone()));
+        }
+        let mut s = State::new(host);
+        s.route = Route::Playlist;
+        s.open_playlist = Some(id);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let els = rt.elements();
+        let rect_of = |key: &str| {
+            els.iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+        };
+        let last_row = rect_of("playlist-entry-2").expect("last entry row mounts");
+        let pad = rect_of("playlist-tracks-bottom-pad").expect("bottom gutter mounts");
+        let last_bottom = last_row[1] + last_row[3];
+        assert!(
+            pad[1] + 1.0 >= last_bottom,
+            "gutter sits below the last row: pad.top {} vs last-row bottom {last_bottom}",
+            pad[1]
+        );
+        assert!(
+            pad[3] >= space::XXL - 1.0,
+            "gutter is about space::XXL tall, got {}",
+            pad[3]
         );
     }
 

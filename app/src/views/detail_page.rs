@@ -11,6 +11,8 @@ use rune::{Color, Cursor, El, Icon, col, el, icon, row, text};
 use soul_player_host::Command;
 
 use crate::State;
+use crate::covers;
+use crate::media::MediaEntity;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
@@ -29,6 +31,11 @@ const ICON_TILE: f32 = 120.0;
 pub(crate) enum HeroArt {
     /// A cover drawn from a member track id; `circular` clips it to a circle.
     Cover { id: u32, circular: bool },
+    /// A circular ARTIST avatar: the cover track's real art if any, else a gradient seeded by the
+    /// ARTIST name (`seed`), rendered through the same `ArtistAvatar` request the grid card uses so
+    /// an art-less artist shows ONE look on both. Not pressable (no full-screen viewer for an
+    /// avatar), but still carries the Edit-Artwork overlay.
+    Avatar { cover_id: u32, seed: Option<u64> },
     /// A cover drawn from an image file on disk (a custom artist/album/playlist
     /// cover), rendered via the same path-keyed cache the Playlists list page
     /// uses. `circular` clips it to a circle (a custom artist avatar) so an
@@ -81,6 +88,31 @@ fn hero_artwork(
                 artwork,
             )
         }
+        HeroArt::Avatar { cover_id, seed } => {
+            // Circular; rendered through the shared `ArtistAvatar` path so it matches the grid card
+            // (real art else artist-seeded gradient). No `on_press`/viewer (an avatar gradient has
+            // nothing to show full-screen), but it keeps the Edit-Artwork hover overlay.
+            let corner = DETAIL_COVER * 0.5;
+            with_artwork_overlay(
+                el().key(format!("{prefix}-cover"))
+                    .size(DETAIL_COVER, DETAIL_COVER)
+                    .radius(corner)
+                    .clip_rounded(corner)
+                    .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
+                    .child(crate::views::player::artist_avatar(
+                        s,
+                        cover_id,
+                        seed,
+                        DETAIL_COVER,
+                        corner,
+                        p,
+                        scale,
+                    )),
+                p,
+                corner,
+                artwork,
+            )
+        }
         HeroArt::Image { path, circular } => {
             let corner = if circular {
                 DETAIL_COVER * 0.5
@@ -119,20 +151,13 @@ fn hero_artwork(
                 .radius(radius::MD)
                 .clip_rounded(radius::MD)
                 .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
-                .child(crate::views::player::image_el(
-                    s.media.image(
-                        crate::media::MediaKey::Generated(seed),
-                        &s.host,
-                        s.app_handle.clone(),
-                        crate::media::DisplaySize {
-                            px: DETAIL_COVER,
-                            scale,
-                        },
-                    ),
+                .child(crate::views::player::generated(
+                    s,
+                    seed,
                     DETAIL_COVER,
                     radius::MD,
                     p,
-                    rune::SurfaceFit::Fill,
+                    scale,
                 )),
             p,
             radius::MD,
@@ -397,8 +422,8 @@ impl ArtworkTarget {
     /// old/new paths this control does.
     pub(crate) fn cover_path(&self, s: &State) -> Option<PathBuf> {
         match self {
-            ArtworkTarget::Album(id) => s.covers.album_cover_path(id),
-            ArtworkTarget::Artist(name) => s.covers.artist_cover_path(name),
+            ArtworkTarget::Album(id) => s.media.custom_path(&entity_of_album(id)),
+            ArtworkTarget::Artist(name) => s.media.custom_path(&MediaEntity::Artist(name.clone())),
             ArtworkTarget::Playlist(id) => s.playlists.custom_cover_path(*id),
         }
     }
@@ -408,8 +433,10 @@ impl ArtworkTarget {
     /// (`views::artwork_crop`) can store the CROPPED temp PNG the same way.
     pub(crate) fn set_cover(&self, s: &mut State, src: &Path) -> bool {
         match self {
-            ArtworkTarget::Album(id) => s.covers.set_album_cover(id, src),
-            ArtworkTarget::Artist(name) => s.covers.set_artist_cover(name, src),
+            ArtworkTarget::Album(id) => s.media.set_custom(entity_of_album(id), src),
+            ArtworkTarget::Artist(name) => {
+                s.media.set_custom(MediaEntity::Artist(name.clone()), src)
+            }
             ArtworkTarget::Playlist(id) => s.playlists.set_custom_cover(*id, src),
         }
     }
@@ -417,8 +444,10 @@ impl ArtworkTarget {
     /// Clear this target's custom cover.
     pub(crate) fn clear_cover(&self, s: &mut State) {
         match self {
-            ArtworkTarget::Album(id) => s.covers.clear_album_cover(id),
-            ArtworkTarget::Artist(name) => s.covers.clear_artist_cover(name),
+            ArtworkTarget::Album(id) => s.media.clear_custom(entity_of_album(id)),
+            ArtworkTarget::Artist(name) => {
+                s.media.clear_custom(MediaEntity::Artist(name.clone()));
+            }
             ArtworkTarget::Playlist(id) => s.playlists.clear_custom_cover(*id),
         }
     }
@@ -440,6 +469,22 @@ impl ArtworkTarget {
     pub(crate) fn is_circular(&self) -> bool {
         matches!(self, ArtworkTarget::Artist(_))
     }
+}
+
+/// Map the app's album identity (durable uid, or an ephemeral path key) to core's `AlbumKey`.
+pub(crate) fn entity_of_album(id: &covers::AlbumIdentity) -> soul_player_host::media::MediaEntity {
+    use soul_player_host::media::{AlbumKey, MediaEntity};
+    let key = match id {
+        covers::AlbumIdentity::Uid {
+            source_uid,
+            album_uid,
+        } => AlbumKey::Uid {
+            source_uid: *source_uid,
+            album_uid: *album_uid,
+        },
+        covers::AlbumIdentity::Path(k) => AlbumKey::Path(k.clone()),
+    };
+    MediaEntity::Album(key)
 }
 
 /// An in-progress "Edit Artwork" crop (the old Soul Player's cover-crop step):
@@ -502,4 +547,30 @@ fn edit_artwork_control(p: &Palette, target: ArtworkTarget) -> El {
     .on_press(move |s: &mut State| {
         s.artwork_edit = Some(target.clone());
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_identity_maps_to_core_album_key() {
+        use soul_player_host::media::{AlbumKey, MediaEntity};
+        let uid = covers::AlbumIdentity::Uid {
+            source_uid: 0xABCD,
+            album_uid: 7,
+        };
+        assert_eq!(
+            entity_of_album(&uid),
+            MediaEntity::Album(AlbumKey::Uid {
+                source_uid: 0xABCD,
+                album_uid: 7
+            })
+        );
+        let path = covers::AlbumIdentity::new("Artist/Album".into());
+        match entity_of_album(&path) {
+            MediaEntity::Album(AlbumKey::Path(k)) => assert_eq!(k, "Artist/Album"),
+            _ => panic!("ephemeral identity must map to AlbumKey::Path"),
+        }
+    }
 }

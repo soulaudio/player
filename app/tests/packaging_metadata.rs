@@ -301,7 +301,7 @@ fn the_nsis_hook_deletes_the_pre_rename_executable() {
 /// keys and the NSIS template are all version-dependent.
 #[test]
 fn the_pinned_packager_version_matches_what_the_tests_assume() {
-    let src = read(&repo_root().join(".github/workflows/release.yml"));
+    let src = read(&repo_root().join(".github/workflows/cd-release.yml"));
 
     let pins: Vec<&str> = src
         .lines()
@@ -309,13 +309,13 @@ fn the_pinned_packager_version_matches_what_the_tests_assume() {
         .collect();
     assert!(
         !pins.is_empty(),
-        "release.yml no longer installs cargo-packager, has packaging moved?"
+        "cd-release.yml no longer installs cargo-packager, has packaging moved?"
     );
 
     for line in &pins {
         assert!(
             line.contains(&format!("--version {PACKAGER_VERSION}")),
-            "release.yml installs cargo-packager without pinning {PACKAGER_VERSION}: \
+            "cd-release.yml installs cargo-packager without pinning {PACKAGER_VERSION}: \
              `{}`. Unpinned, a release builds with whatever version is newest, \
              while this file's assertions describe {PACKAGER_VERSION}, the .deb \
              filename and Package: derivation, the accepted config keys, and the \
@@ -581,13 +581,13 @@ fn the_deb_extra_files_exist() {
 /// which would block the release at the very last gate.
 #[test]
 fn the_release_platform_count_matches_the_build_matrix() {
-    let src = read(&repo_root().join(".github/workflows/release.yml"));
+    let src = read(&repo_root().join(".github/workflows/cd-release.yml"));
 
     let declared: usize = src
         .lines()
         .find_map(|l| l.trim().strip_prefix("PLATFORMS:"))
         .map(|v| v.trim().trim_matches('"').to_string())
-        .expect("release.yml declares PLATFORMS")
+        .expect("cd-release.yml declares PLATFORMS")
         .parse()
         .expect("PLATFORMS is a number");
 
@@ -596,7 +596,7 @@ fn the_release_platform_count_matches_the_build_matrix() {
     // matrix (which mirrors it) is not counted twice.
     let build = src
         .split_once("\n  build:")
-        .expect("release.yml has a build job")
+        .expect("cd-release.yml has a build job")
         .1;
     let build = build.split_once("\n  e2e:").map_or(build, |(b, _)| b);
     let legs = build
@@ -606,7 +606,7 @@ fn the_release_platform_count_matches_the_build_matrix() {
 
     assert_eq!(
         declared, legs,
-        "release.yml declares PLATFORMS={declared} but the build matrix has \
+        "cd-release.yml declares PLATFORMS={declared} but the build matrix has \
          {legs} legs; `latest.json` is verified against PLATFORMS before a \
          release publishes, so these must agree"
     );

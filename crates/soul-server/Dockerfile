@@ -56,7 +56,7 @@ EXPOSE 8080
 # thumbnail cache; /music is where a library is mounted.
 VOLUME ["/data", "/music"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -q --spider http://127.0.0.1:8080/v0/ping || exit 1
+  CMD wget -q --spider http://127.0.0.1:8080/healthz || exit 1
 # --config is global, so `docker run <image> admin user-list` still works: the
 # subcommand (default "serve") replaces only the CMD.
 ENTRYPOINT ["/usr/local/bin/soul-server", "--config", "/etc/soul-server/config.toml"]

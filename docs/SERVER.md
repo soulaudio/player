@@ -134,6 +134,55 @@ sudo systemctl enable --now soul-server
 Run `admin user-add` as the same user that owns the state directory, or the server won't
 be able to read what you wrote.
 
+## Observability
+
+### Health checks
+
+Two unauthenticated endpoints for orchestrators and uptime monitors:
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /healthz` | Liveness: `200` whenever the process is up and serving. |
+| `GET /readyz` | Readiness: `200` once the server is ready for traffic. |
+
+`/v0/ping` also exists and additionally reports the server and index version, but it is part of the client API; use `/healthz` for probes. The container's `HEALTHCHECK` uses `/healthz`. A Kubernetes example:
+
+```yaml
+livenessProbe:
+  httpGet: { path: /healthz, port: 8080 }
+readinessProbe:
+  httpGet: { path: /readyz, port: 8080 }
+```
+
+### Metrics (Prometheus)
+
+`GET /metrics` serves Prometheus text, but **only when you set a token**, so metrics are never exposed to the open internet unasked. Set `metrics_token` in the config (or `SOUL_METRICS_TOKEN` in the environment), then scrape with that bearer token:
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: soul-server
+    authorization:
+      type: Bearer
+      credentials: your-metrics-token
+    static_configs:
+      - targets: ["soul-server:8080"]
+```
+
+Series (prefix `soul_server_`): `build_info{version}`, `uptime_seconds`, `index_version`, `v0_requests_total`, `bytes_served_total`, `http_responses_total{status}` (bucketed `2xx`/`3xx`/`4xx`/`5xx`), and `http_requests_in_flight`. The token guards the endpoint, but keep it on your private network or behind the proxy regardless.
+
+### Logs
+
+Logs go to stdout (so `docker logs` and journald capture them), filtered by `RUST_LOG` (default `info`). Per-request access logs come from the HTTP trace layer: `RUST_LOG=tower_http=debug,soul_server=info` turns them on, and server-error (`5xx`) responses are logged regardless.
+
+### Shutdown
+
+The server drains in-flight requests on `SIGTERM` (how `docker stop`, systemd and Kubernetes ask it to stop) and `Ctrl-C`, so streams and writes finish instead of being cut off.
+
+## Backups
+
+Back up the `db` directory (`/data` in the container). It holds the user database, the EdDSA signing key (`jwt_key.der`), the managed-roots list and the durable scan identity. Losing the signing key invalidates every issued token (all clients must log in again); losing the database loses accounts. Your music folders are never written to, so they are not part of the server's state.
+
 ## Putting it on the network
 
 **`soul-server` speaks plain HTTP and does not terminate TLS.** Exposing it directly to

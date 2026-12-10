@@ -65,6 +65,13 @@ serde_json = "1"
 # production reads route through `soul-audio-library` / `soul-audio-repository`
 # and never construct a raw `IndexReader`, so this is dev-only here.
 soul-audio-index = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["build"] }
+# Unifies in the `test-util` feature (the scriptable fake HAL + `ExclusiveEngine`) for the
+# device-recovery e2e (`tests/device_recovery_e2e.rs`): a real exclusive engine over a
+# fake, device-free world, so the test fires real device events (unplug/replug, an
+# external rate change) through the real write path, no device and no real audio driver.
+# Same git dependency as the `[dependencies]` entry; Cargo unifies features across both
+# for test/bench builds only, so production builds never pull this in.
+soul-audio-desktop = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["test-util"] }
 # The counting pass-through allocator, for the `#[ignore]`d data-pipeline profiling run
 # (bench_data_pipeline_at_scale): measures allocations during bake / load / views. A
 # SAFE `#[global_allocator]` declaration, so the crate stays `forbid(unsafe_code)`.

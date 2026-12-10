@@ -358,9 +358,15 @@ fn side_etag(loc: &SideFileLocation) -> String {
 /// root, an empty [`ScanCache`] for a cold root). The server has no playback
 /// actor, so it bakes without loudness.
 fn run_scan(roots: &[PathBuf], priors: &[ScanCache]) -> anyhow::Result<IncrementalBuild> {
-    let threads = std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4);
+    // Scan with at most three quarters of the cores (and always leave at least
+    // one free) so the HTTP runtime stays responsive while a scan runs: the
+    // initial scan is in the background and an admin rescan runs on a live server,
+    // and a scan that pins every core starves request serving (health, ping,
+    // streaming) until it finishes, which defeats binding before the scan.
+    let threads = (cores * 3 / 4).max(1);
     let target = AtomicUsize::new(threads);
     let no_loudness = HashMap::new();
     Library::scan_many_incremental(roots, priors, threads, &target, &mut |_| {}, &no_loudness)

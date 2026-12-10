@@ -88,6 +88,11 @@ pub struct AppState {
     /// default from `new`) disables the endpoint entirely; the binary sets it
     /// from config / `SOUL_METRICS_TOKEN` after construction.
     pub metrics_token: Option<Arc<str>>,
+    /// Whether the initial library scan has finished. `/readyz` reports `503`
+    /// until it flips true. Defaults to `true` from `new` (an already-scanned
+    /// index); the binary, which binds before its background scan completes,
+    /// shares a `false` flag it sets when that scan finishes.
+    pub scan_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -112,6 +117,7 @@ impl AppState {
             roots,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             metrics_token: None,
+            scan_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 }
@@ -196,14 +202,22 @@ async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
 }
 
-/// `GET /readyz`: readiness. Unauthenticated; `200` once the server is serving
-/// (today the catalog is already indexed before the listener binds, so a server
-/// that answers at all is ready; kept distinct for orchestrators).
-async fn readyz() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "status": "ready" })),
-    )
+/// `GET /readyz`: readiness. Unauthenticated. `200` once the initial library
+/// scan has finished; `503` with `status: "scanning"` while it is still running
+/// in the background, so an orchestrator holds traffic until the catalog is
+/// populated (liveness, `/healthz`, is already `200` the moment the server binds).
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.scan_ready.load(std::sync::atomic::Ordering::Acquire) {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "scanning" })),
+        )
+    }
 }
 
 /// `GET /metrics`: Prometheus text exposition. Disabled (`404`) unless a

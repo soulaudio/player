@@ -97,7 +97,11 @@ For an unattended container, seed the first admin from the environment instead (
 soul-server --config soul-server.toml serve
 ```
 
-The library is indexed at startup, so first boot over a large collection takes a while.
+The server binds and answers immediately; the library is scanned in the background and
+swapped in when it finishes. On a cold first run over a large collection the admin UI is
+reachable right away but shows an empty library until the scan completes (`/readyz` returns
+`503` with `status: "scanning"` until then, `200` after). A warm restart reuses the
+persisted scan state, so the full library is back within seconds.
 
 ### As a systemd service
 
@@ -143,7 +147,7 @@ Two unauthenticated endpoints for orchestrators and uptime monitors:
 | Endpoint | Meaning |
 |---|---|
 | `GET /healthz` | Liveness: `200` whenever the process is up and serving. |
-| `GET /readyz` | Readiness: `200` once the server is ready for traffic. |
+| `GET /readyz` | Readiness: `200` once the initial library scan has finished, `503` (`status: "scanning"`) while it is still running in the background. |
 
 `/v0/ping` also exists and additionally reports the server and index version, but it is part of the client API; use `/healthz` for probes. The container's `HEALTHCHECK` uses `/healthz`. A Kubernetes example:
 

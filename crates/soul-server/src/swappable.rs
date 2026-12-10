@@ -46,6 +46,16 @@ impl SwappableIndex {
         Ok(Self::from_core(core, Some(state_dir.to_path_buf())))
     }
 
+    /// An empty index that is ready to serve immediately (no tracks yet), to be
+    /// filled by a background [`rescan`](Self::rescan). `state_dir` is retained so
+    /// that the background rescan stays durable. This lets the server bind and
+    /// answer health/ping/admin without blocking on a cold library scan, which on
+    /// a large collection can take minutes.
+    pub fn empty_with_state(state_dir: &Path) -> anyhow::Result<Self> {
+        let core = CoreIndex::scan(Vec::new())?;
+        Ok(Self::from_core(core, Some(state_dir.to_path_buf())))
+    }
+
     fn from_core(core: CoreIndex, state_dir: Option<PathBuf>) -> Self {
         Self {
             current: ArcSwap::from_pointee(core),

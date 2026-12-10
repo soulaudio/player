@@ -74,7 +74,7 @@ jobs:
       # pinned Action); the vuln DB is fetched fresh at scan time.
       - name: Install Trivy
         run: |
-          curl -sSL "https://github.com/aquasecurity/trivy/releases/download/v0.58.1/trivy_0.58.1_Linux-64bit.tar.gz" | tar -xz trivy
+          curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
           sudo mv trivy /usr/local/bin/
 
       # Dry run: build only amd64, load it, and prove it actually runs.

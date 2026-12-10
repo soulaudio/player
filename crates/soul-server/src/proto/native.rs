@@ -166,11 +166,16 @@ pub fn router(state: AppState) -> Router {
                 crate::command::MAX_UPLOAD_BYTES.saturating_add(1 << 20) as usize,
             )),
         )
+        .route("/admin/api/library/stats", get(library_stats))
         .route("/admin/api/library/search", get(library_search))
         .route("/admin/api/library/albums", get(library_albums))
         .route("/admin/api/library/albums/:id", get(library_album))
         .route("/admin/api/library/tracks/:id", get(library_track))
         .route("/admin/api/library/folders", get(library_folders))
+        .route(
+            "/admin/api/library/cover/:source_uid/:album_uid",
+            get(library_cover),
+        )
         .fallback(crate::admin_ui::fallback)
         .layer(metrics_layer)
         .layer(TraceLayer::new_for_http())
@@ -775,6 +780,46 @@ async fn thumb(
     headers: HeaderMap,
     Query(params): Query<ThumbParams>,
 ) -> Response {
+    serve_thumb(state, source_uid, album_uid, slot, headers, params).await
+}
+
+/// `GET /admin/api/library/cover/:source_uid/:album_uid`: the album's cover
+/// thumbnail for the admin browser, gated on `library:manage` (the admin UI's
+/// own capability) rather than `stream`, so a manager who cannot stream still
+/// sees cover art. Reuses the same pipeline as `/v0/thumb`'s cover slot.
+async fn library_cover(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path((source_uid, album_uid)): Path<(String, u32)>,
+    headers: HeaderMap,
+    Query(params): Query<ThumbParams>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    serve_thumb(
+        state,
+        source_uid,
+        album_uid,
+        "cover".to_string(),
+        headers,
+        params,
+    )
+    .await
+}
+
+/// The shared thumbnail body behind [`thumb`] (`/v0/thumb`, `stream`-gated) and
+/// [`library_cover`] (admin cover, `library:manage`-gated), run after each
+/// handler's own auth check: resolve the source, honor If-None-Match and the
+/// disk cache, then decode/resize/encode a bounded JPEG.
+async fn serve_thumb(
+    state: AppState,
+    source_uid: String,
+    album_uid: u32,
+    slot: String,
+    headers: HeaderMap,
+    params: ThumbParams,
+) -> Response {
     let version = state.services.index.version().0;
     if client_index_version(&headers).is_some_and(|client| client != version) {
         return version_conflict(version);
@@ -808,7 +853,12 @@ async fn thumb(
         .and_then(|v| v.to_str().ok())
         == Some(etag.as_str())
     {
-        return with_index_version(not_modified(&etag), version);
+        let mut resp = with_index_version(not_modified(&etag), version);
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(THUMB_CACHE_CONTROL),
+        );
+        return resp;
     }
 
     let cache_file = state
@@ -892,8 +942,20 @@ async fn jpeg_response(jpeg: Vec<u8>, etag: &str, headers: &HeaderMap) -> Respon
     if let Ok(value) = HeaderValue::from_str(etag) {
         resp.headers_mut().insert(header::ETAG, value);
     }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(THUMB_CACHE_CONTROL),
+    );
     resp
 }
+
+/// Browser cache policy for thumbnails. A cover is content-addressed by its
+/// `ETag`, so it is safe to cache; `must-revalidate` is also what lets a browser
+/// store a response to an `Authorization`-bearing request at all (RFC 7234), and
+/// `private` keeps it out of shared caches. The short `max-age` lets a scrolling
+/// grid re-show already-seen covers from the browser cache without re-fetching,
+/// while still re-validating often enough that art changed by a rescan heals.
+const THUMB_CACHE_CONTROL: &str = "private, max-age=300, must-revalidate";
 
 /// The biggest the thumbnail disk cache may grow before an LRU prune.
 const THUMB_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -2106,6 +2168,28 @@ struct LibraryPageParams {
 }
 
 /// `GET /admin/api/library/albums?limit=&offset=`: paged album summaries.
+/// `GET /admin/api/library/stats`: aggregate library-content counts (tracks,
+/// albums, artists, genres, total duration) plus the current index version, for
+/// the dashboard's "usage" panel. `library:manage`-gated like the rest of the
+/// browser's read endpoints.
+async fn library_stats(State(state): State<AppState>, auth: Authed) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let version = state.services.index.version().0;
+    let snapshot = state.index.snapshot();
+    match tokio::task::spawn_blocking(move || {
+        crate::query::LibraryQuery::new(&snapshot).stats(version)
+    })
+    .await
+    {
+        Ok(stats) => Json(stats).into_response(),
+        Err(_) => {
+            command_error_response(&CommandError::Other(anyhow::anyhow!("stats task failed")))
+        }
+    }
+}
+
 async fn library_albums(
     State(state): State<AppState>,
     auth: Authed,
@@ -2115,7 +2199,7 @@ async fn library_albums(
         return reject;
     }
     let snapshot = state.index.snapshot();
-    let limit = crate::query::clamp_limit(params.limit);
+    let limit = crate::query::clamp_album_limit(params.limit);
     let offset = params.offset.unwrap_or(0);
     match tokio::task::spawn_blocking(move || {
         crate::query::LibraryQuery::new(&snapshot).albums(limit, offset)

@@ -26,6 +26,17 @@ pub fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
+/// Upper bound on an album-list page. Albums are far fewer than tracks and each
+/// summary is tiny, and the admin grid virtualizes, so the whole album list can
+/// be returned in one request; this just caps a pathological ask.
+pub const MAX_ALBUMS: usize = 100_000;
+
+/// Clamp an album-list `limit`, defaulting to "all albums" ([`MAX_ALBUMS`]).
+#[must_use]
+pub fn clamp_album_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(MAX_ALBUMS).clamp(1, MAX_ALBUMS)
+}
+
 /// Unpack the year from a `soul_audio_catalog::PackedDate` (`year << 9 | ...`);
 /// `0` (unknown) becomes `None`.
 fn year_of(packed: u32) -> Option<u16> {
@@ -92,6 +103,8 @@ pub struct TrackDetailDto {
     format: Option<String>,
     path: Option<String>,
     file_size: Option<u64>,
+    source_uid: Option<String>,
+    album_uid: Option<u32>,
 }
 
 /// One album as a browse/search result: its volatile catalog key, title,
@@ -104,6 +117,10 @@ pub struct AlbumSummaryDto {
     year: Option<u16>,
     track_count: usize,
     has_art: bool,
+    /// The album's durable `(source_uid, album_uid)` address, for the cover
+    /// endpoint. `None` on an ephemeral source (a stateless scan).
+    source_uid: Option<String>,
+    album_uid: Option<u32>,
 }
 
 /// Full album detail: the summary plus its tracks in disc/track order.
@@ -115,6 +132,8 @@ pub struct AlbumDetailDto {
     year: Option<u16>,
     track_count: usize,
     has_art: bool,
+    source_uid: Option<String>,
+    album_uid: Option<u32>,
     tracks: Vec<TrackSummaryDto>,
 }
 
@@ -134,6 +153,25 @@ pub struct SearchResults {
     tracks: Vec<TrackSummaryDto>,
     albums: Vec<AlbumSummaryDto>,
     artists: Vec<ArtistSummaryDto>,
+}
+
+/// Aggregate library-content counts for the dashboard: the "what is in this
+/// server" numbers, computed in one pass over the catalog snapshot.
+#[derive(Serialize)]
+pub struct LibraryStatsDto {
+    /// Total indexed tracks.
+    track_count: usize,
+    /// Distinct albums (by catalog album key).
+    album_count: usize,
+    /// Distinct album artists (credited names; tracks with no album artist are
+    /// not counted).
+    artist_count: usize,
+    /// Distinct genres present on at least one track.
+    genre_count: usize,
+    /// Summed playing time of every indexed track, in seconds.
+    total_duration_secs: f64,
+    /// The catalog version these counts were taken from.
+    index_version: u64,
 }
 
 /// A read-only query facade over a [`CoreIndex`] snapshot.
@@ -217,6 +255,36 @@ impl<'a> LibraryQuery<'a> {
         }
     }
 
+    /// Aggregate library-content counts, computed in a single pass over the
+    /// catalog. `index_version` is the version the caller read the snapshot at,
+    /// carried through so the dashboard can show which catalog it is counting.
+    #[must_use]
+    pub fn stats(&self, index_version: u64) -> LibraryStatsDto {
+        let views = self.index.track_views();
+        let mut albums: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut artists: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut genres: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut total_duration_secs = 0.0_f64;
+        for t in views {
+            albums.insert(t.album_key);
+            if let Some(a) = t.album_artist.as_deref() {
+                artists.insert(a);
+            }
+            if let Some(g) = t.genre.as_deref() {
+                genres.insert(g);
+            }
+            total_duration_secs += t.duration_secs;
+        }
+        LibraryStatsDto {
+            track_count: views.len(),
+            album_count: albums.len(),
+            artist_count: artists.len(),
+            genre_count: genres.len(),
+            total_duration_secs,
+            index_version,
+        }
+    }
+
     /// All albums, title-sorted, paged by `offset`/`limit`.
     #[must_use]
     pub fn albums(&self, limit: usize, offset: usize) -> Vec<AlbumSummaryDto> {
@@ -265,6 +333,8 @@ impl<'a> LibraryQuery<'a> {
             year: track_year(first),
             track_count: members.len(),
             has_art: first.has_art,
+            source_uid: first.album_ref.map(|r| format!("{:x}", r.source_uid)),
+            album_uid: first.album_ref.map(|r| r.album_uid),
             tracks: sorted.into_iter().map(TrackSummaryDto::from_view).collect(),
         })
     }
@@ -295,6 +365,8 @@ impl<'a> LibraryQuery<'a> {
             format: arc_opt(&t.format),
             path: path.map(|p| p.display().to_string()),
             file_size,
+            source_uid: t.album_ref.map(|r| format!("{:x}", r.source_uid)),
+            album_uid: t.album_ref.map(|r| r.album_uid),
         })
     }
 }
@@ -330,6 +402,8 @@ fn album_summary(album_key: u32, first: &TrackView, track_count: usize) -> Album
         year: track_year(first),
         track_count,
         has_art: first.has_art,
+        source_uid: first.album_ref.map(|r| format!("{:x}", r.source_uid)),
+        album_uid: first.album_ref.map(|r| r.album_uid),
     }
 }
 
@@ -546,6 +620,26 @@ mod tests {
         assert!(detail.path.is_some(), "a local track resolves to a path");
         assert!(detail.file_size.is_some(), "a resolved path has a size");
         assert!(q.track(u32::MAX).is_none(), "an unknown id has no detail");
+    }
+
+    #[test]
+    fn stats_count_the_catalog_in_one_pass() {
+        let idx = index();
+        let q = LibraryQuery::new(&idx);
+        let views = idx.track_views();
+        let stats = q.stats(7);
+        assert_eq!(stats.track_count, views.len(), "track count is every view");
+        assert!(stats.track_count > 0, "testdata has tracks");
+        assert!(
+            stats.album_count >= 1 && stats.album_count <= stats.track_count,
+            "albums are between 1 and track_count"
+        );
+        assert!(
+            stats.artist_count <= stats.track_count,
+            "distinct artists cannot exceed track count"
+        );
+        assert!(stats.total_duration_secs > 0.0, "real tracks have duration");
+        assert_eq!(stats.index_version, 7, "the version is carried through");
     }
 
     #[test]

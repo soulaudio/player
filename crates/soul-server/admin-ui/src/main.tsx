@@ -10,6 +10,8 @@ import RequireAuth from "./components/RequireAuth";
 import { firstPermittedPath } from "./nav";
 import Dashboard from "./pages/Dashboard";
 import Library from "./pages/Library";
+import LibraryAlbum from "./pages/LibraryAlbum";
+import LibraryTrack from "./pages/LibraryTrack";
 import Login from "./pages/Login";
 import Users from "./pages/Users";
 
@@ -49,6 +51,8 @@ const router = createBrowserRouter(
             { index: true, element: <IndexRedirect /> },
             { path: "users", element: <Users /> },
             { path: "library", element: <Library /> },
+            { path: "library/albums/:key", element: <LibraryAlbum /> },
+            { path: "library/tracks/:id", element: <LibraryTrack /> },
           ],
         },
       ],

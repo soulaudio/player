@@ -507,12 +507,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
 name = "embedded-io-adapters"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90ccf22c3feffc79593914c0b4be9a2ed6b11e44cf1f84fd6b77d2ee92de0077"
 dependencies = [
  "embedded-io 0.6.1",
+]
+
+[[package]]
+name = "embedded-io-adapters"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c900a1c087f1f7d17cdc84a1290df91521cd90933efa76d68e568385d889f2f4"
+dependencies = [
+ "embedded-io 0.7.1",
 ]
 
 [[package]]
@@ -1673,7 +1688,7 @@ source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#6204b9d02
 dependencies = [
  "anyhow",
  "embedded-io 0.6.1",
- "embedded-io-adapters",
+ "embedded-io-adapters 0.6.2",
  "soul-audio-core",
 ]
 
@@ -1692,7 +1707,7 @@ source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#6204b9d02
 dependencies = [
  "chardetng",
  "embedded-io 0.6.1",
- "embedded-io-adapters",
+ "embedded-io-adapters 0.6.2",
  "encoding_rs",
  "serde",
  "soul-audio-catalog",
@@ -1721,7 +1736,7 @@ version = "0.1.0"
 source = "git+https://github.com/soulaudio/soul-audio-core?branch=main#6204b9d0267914bcc198e86c3ca2320f0a769cc1"
 dependencies = [
  "anyhow",
- "embedded-io-adapters",
+ "embedded-io-adapters 0.6.2",
  "soul-audio-catalog",
  "soul-audio-import",
  "soul-audio-lyrics",
@@ -1801,7 +1816,7 @@ dependencies = [
  "alloc-probe",
  "anyhow",
  "base64",
- "embedded-io-adapters",
+ "embedded-io-adapters 0.7.0",
  "rusty-chromaprint",
  "serde",
  "serde_json",

@@ -8,37 +8,49 @@
 
 use rune::{Cursor, El, col, el, icon, row, text};
 
+use soul_player_host::SourceKind;
+
 use crate::theme::Palette;
 use crate::ui::{Viewport, fx, radius, space, type_};
 use crate::updater::UpdateStatus;
 use crate::views::icons;
+use crate::views::settings::display_host;
 use crate::{PlaybackNotice, State};
 
 /// A stable identity per toast kind, for keying, dismissal routing, and dedup.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ToastId {
     /// "Soul Player is still running in the tray" after a first hide-to-tray.
     TrayMinimized,
     /// An update is downloaded/available and can be installed.
     Update,
+    /// A source (keyed by its `path`/url string) that can't be loaded right now: a
+    /// local root gone, or a remote that is probed-and-offline.
+    SourceUnavailable(String),
+    /// A local root (keyed by its path string) whose newest scan could not be saved.
+    SourceSaveFailed(String),
     /// The last track-start failed (unreadable/corrupt file, or a format this build
     /// can't decode); raised from [`crate::State::playback_notice`].
     PlaybackFailed,
 }
 
 impl ToastId {
-    fn card_key(self) -> &'static str {
+    fn card_key(&self) -> String {
         match self {
-            ToastId::TrayMinimized => "toast-tray",
-            ToastId::Update => "toast-update",
-            ToastId::PlaybackFailed => "toast-playback",
+            ToastId::TrayMinimized => "toast-tray".to_string(),
+            ToastId::Update => "toast-update".to_string(),
+            ToastId::SourceUnavailable(k) => format!("toast-source-unavailable-{k}"),
+            ToastId::SourceSaveFailed(k) => format!("toast-source-save-failed-{k}"),
+            ToastId::PlaybackFailed => "toast-playback".to_string(),
         }
     }
-    fn dismiss_key(self) -> &'static str {
+    fn dismiss_key(&self) -> String {
         match self {
-            ToastId::TrayMinimized => "toast-tray-dismiss",
-            ToastId::Update => "toast-update-dismiss",
-            ToastId::PlaybackFailed => "toast-playback-dismiss",
+            ToastId::TrayMinimized => "toast-tray-dismiss".to_string(),
+            ToastId::Update => "toast-update-dismiss".to_string(),
+            ToastId::SourceUnavailable(k) => format!("toast-source-unavailable-dismiss-{k}"),
+            ToastId::SourceSaveFailed(k) => format!("toast-source-save-failed-dismiss-{k}"),
+            ToastId::PlaybackFailed => "toast-playback-dismiss".to_string(),
         }
     }
 }
@@ -132,7 +144,62 @@ fn active_toasts(s: &State) -> Vec<Toast> {
         });
     }
 
+    // Sources that can't be loaded right now: a local root gone (unplugged / deleted) or a
+    // remote that was probed and is offline. One card each, with a cloud (remote) or folder
+    // (local) icon, unless the user has silenced it. A disabled source is intentionally off,
+    // not a failure, so it is skipped; a remote not yet probed (no `last_checked`) is still
+    // connecting, not failed, so it is skipped too.
+    for st in &s.sources {
+        if !st.enabled || st.available {
+            continue;
+        }
+        let connecting = matches!(&st.kind, SourceKind::Remote { .. })
+            && st
+                .remote
+                .as_ref()
+                .is_none_or(|h| h.last_checked_unix.is_none());
+        if connecting {
+            continue;
+        }
+        let key = st.path.to_string_lossy().into_owned();
+        if s.source_toast_dismissed.contains(&key) {
+            continue;
+        }
+        let (ic, name): (&'static rune::Icon, String) = match &st.kind {
+            SourceKind::Remote { url } => (&icons::CLOUD, display_host(url)),
+            SourceKind::Local { path } => (&icons::FOLDER, source_basename(path)),
+        };
+        out.push(Toast {
+            id: ToastId::SourceUnavailable(key),
+            icon: ic,
+            title: t!("toast.sourceUnavailableTitle", name => name).to_string(),
+            body: Some(t!("toast.sourceUnavailableBody").to_string()),
+            actions: Vec::new(),
+        });
+    }
+
+    // A local root whose newest scan could not be saved to disk: it kept its last saved
+    // library, but the user should know the latest changes are not durable yet.
+    if let Some(root) = &s.save_failed_notice {
+        out.push(Toast {
+            id: ToastId::SourceSaveFailed(root.to_string_lossy().into_owned()),
+            icon: &icons::FOLDER,
+            title: t!("toast.saveFailedTitle").to_string(),
+            body: Some(t!("toast.saveFailedBody", name => source_basename(root)).to_string()),
+            actions: Vec::new(),
+        });
+    }
+
     out
+}
+
+/// The last path component of a local root, for a source's display name in a toast
+/// (falls back to the whole path when there is no final component).
+fn source_basename(p: &std::path::Path) -> String {
+    p.file_name().map_or_else(
+        || p.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// Disable the minimize-to-tray preference, the "Turn off" action on its toast.
@@ -149,6 +216,15 @@ pub(crate) fn dismiss(s: &mut State, id: ToastId) {
         // Suppress THIS version's toast; a newer version (different string) raises it again.
         ToastId::Update => {
             s.update_toast_dismissed = s.update.status.found().map(|f| f.version.clone());
+        }
+        // Silence this source until it is available again: `apply_watch` prunes the set to
+        // still-unavailable sources, so a recovered-then-failed source re-alerts.
+        ToastId::SourceUnavailable(key) => {
+            s.source_toast_dismissed.insert(key);
+        }
+        // Clear the one-shot save-failed notice (the next scan re-raises it if it recurs).
+        ToastId::SourceSaveFailed(_) => {
+            s.save_failed_notice = None;
         }
         // Clear the notice so the failed-playback toast does not return until the next
         // failed track-start (a successful play also clears it, in the Tick handler).
@@ -181,6 +257,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, vp: Viewport) -> Option<El> {
 /// One card: an icon + title + ✕ on the first row, an optional body, then any action buttons.
 fn card(t: Toast, width: f32, p: &Palette) -> El {
     let id = t.id;
+    let dismiss_id = id.clone();
     let dismiss_btn = el()
         .key(id.dismiss_key())
         .role("button")
@@ -190,7 +267,7 @@ fn card(t: Toast, width: f32, p: &Palette) -> El {
         .radius(radius::SM)
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
-        .on_press(move |s: &mut State| dismiss(s, id))
+        .on_press(move |s: &mut State| dismiss(s, dismiss_id.clone()))
         .child(text("\u{2715}".to_string()).color(p.text_secondary));
 
     let header = row()
@@ -230,6 +307,7 @@ fn card(t: Toast, width: f32, p: &Palette) -> El {
         let mut actions = row().gap(space::SM).flex_wrap().justify_end();
         for a in t.actions {
             let run = a.run;
+            let action_id = id.clone();
             let (fill, fg, border) = if a.primary {
                 (p.primary, p.bg, 0.0)
             } else {
@@ -250,7 +328,7 @@ fn card(t: Toast, width: f32, p: &Palette) -> El {
                     .child(text(a.label).color(fg))
                     .on_press(move |s: &mut State| {
                         run(s);
-                        dismiss(s, id);
+                        dismiss(s, action_id.clone());
                     }),
             );
         }
@@ -306,6 +384,144 @@ mod tests {
             switch_to_native: false,
         });
         assert!(ids(&s).contains(&ToastId::Update));
+    }
+
+    fn local_status(path: &str, available: bool) -> soul_player_host::SourceStatus {
+        soul_player_host::SourceStatus {
+            path: std::path::PathBuf::from(path),
+            enabled: true,
+            available,
+            track_count: 0,
+            kind: soul_player_host::SourceKind::Local {
+                path: std::path::PathBuf::from(path),
+            },
+            remote: None,
+            index_skew: None,
+        }
+    }
+
+    fn remote_status(url: &str, available: bool, checked: bool) -> soul_player_host::SourceStatus {
+        soul_player_host::SourceStatus {
+            path: std::path::PathBuf::from(url),
+            enabled: true,
+            available,
+            track_count: 0,
+            kind: soul_player_host::SourceKind::Remote {
+                url: url.to_string(),
+            },
+            remote: Some(soul_player_host::RemoteHealth {
+                online: available,
+                latency_ms: None,
+                server_version: None,
+                index_version: None,
+                last_checked_unix: if checked { Some(1) } else { None },
+            }),
+            index_skew: None,
+        }
+    }
+
+    fn has_unavailable(s: &State) -> bool {
+        active_toasts(s)
+            .iter()
+            .any(|t| matches!(&t.id, ToastId::SourceUnavailable(_)))
+    }
+
+    #[test]
+    fn an_unavailable_local_source_raises_a_folder_toast() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        assert!(!has_unavailable(&s), "nothing while all sources load");
+        s.sources = vec![local_status("/media/usb/Music", false)];
+        let toasts = active_toasts(&s);
+        let t = toasts
+            .iter()
+            .find(|t| matches!(&t.id, ToastId::SourceUnavailable(_)))
+            .expect("an unavailable local source raises a toast");
+        assert!(
+            std::ptr::eq(t.icon, &icons::FOLDER),
+            "a local source shows the folder icon"
+        );
+        assert!(
+            t.title.contains("Music"),
+            "the toast names the source: {:?}",
+            t.title
+        );
+        let id = t.id.clone();
+        dismiss(&mut s, id);
+        assert!(
+            !has_unavailable(&s),
+            "dismissing silences the unavailable-source toast"
+        );
+    }
+
+    #[test]
+    fn an_offline_remote_source_raises_a_cloud_toast() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        s.sources = vec![remote_status("http://nas.local:8080", false, true)];
+        let toasts = active_toasts(&s);
+        let t = toasts
+            .iter()
+            .find(|t| matches!(&t.id, ToastId::SourceUnavailable(_)))
+            .expect("an offline (probed) remote raises a toast");
+        assert!(
+            std::ptr::eq(t.icon, &icons::CLOUD),
+            "a remote source shows the cloud icon"
+        );
+    }
+
+    #[test]
+    fn a_still_connecting_remote_is_not_toasted() {
+        // Unavailable but never probed (no `last_checked`): still connecting, not a failure.
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        s.sources = vec![remote_status("http://nas.local:8080", false, false)];
+        assert!(
+            !has_unavailable(&s),
+            "a still-connecting remote is not flagged unavailable"
+        );
+    }
+
+    #[test]
+    fn a_disabled_unavailable_source_is_not_toasted() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        let mut st = local_status("/media/usb/Music", false);
+        st.enabled = false;
+        s.sources = vec![st];
+        assert!(
+            !has_unavailable(&s),
+            "a disabled source is intentionally off, not a load failure"
+        );
+    }
+
+    #[test]
+    fn a_save_failure_raises_a_toast_cleared_by_dismiss() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        assert!(
+            !ids(&s)
+                .iter()
+                .any(|id| matches!(id, ToastId::SourceSaveFailed(_))),
+            "nothing by default"
+        );
+        s.save_failed_notice = Some(std::path::PathBuf::from("/media/usb/Music"));
+        let toasts = active_toasts(&s);
+        let t = toasts
+            .iter()
+            .find(|t| matches!(&t.id, ToastId::SourceSaveFailed(_)))
+            .expect("a save failure raises a toast");
+        assert!(
+            std::ptr::eq(t.icon, &icons::FOLDER),
+            "the save-failed toast uses the folder icon"
+        );
+        let id = t.id.clone();
+        dismiss(&mut s, id);
+        assert!(
+            s.save_failed_notice.is_none(),
+            "dismissing clears the save-failed notice"
+        );
+        assert!(
+            !active_toasts(&s)
+                .iter()
+                .any(|t| matches!(&t.id, ToastId::SourceSaveFailed(_))),
+            "so the toast is gone"
+        );
     }
 
     #[test]

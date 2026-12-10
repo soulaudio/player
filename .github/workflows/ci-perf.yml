@@ -1,4 +1,4 @@
-name: Performance suite (nightly)
+name: CI - Performance suite (nightly)
 
 # The PR-tier gate lives in ci.yml's `rune` job (one `cargo xtask perf --tier pr` step,
 # reusing that job's existing checkout + toolchain + cache). This workflow is ONLY the

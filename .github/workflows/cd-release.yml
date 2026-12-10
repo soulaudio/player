@@ -1,4 +1,4 @@
-name: Release
+name: CD - Release
 
 # Cut a release by bumping app/Cargo.toml on main and pushing a matching `vX.Y.Z` tag
 # (or run it manually with the tag). `dry_run: true` runs build + e2e on every platform
@@ -1059,7 +1059,7 @@ jobs:
           set -euo pipefail
           for f in dist/*; do
             gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" >/dev/null \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/cd-release.yml" >/dev/null \
               || { echo "::error::no valid provenance for $f"; exit 1; }
             echo "ok: provenance for ${f#dist/}"
           done
@@ -1146,7 +1146,7 @@ jobs:
   install-candidate:
     needs: [guard, draft]
     if: github.event.inputs.dry_run != 'true'
-    uses: ./.github/workflows/installer.yml
+    uses: ./.github/workflows/cd-installer.yml
     with:
       version: ${{ needs.guard.outputs.version }}
       previous: ${{ needs.guard.outputs.update_from }}
@@ -1206,7 +1206,7 @@ jobs:
             curl -fsSL "$url" -o "$name"
             grep -F "  $name" SHA256SUMS | sha256sum -c - || { echo "::error::$key: $name differs from the tested build"; exit 1; }
             gh attestation verify "$name" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" >/dev/null \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/cd-release.yml" >/dev/null \
               || { echo "::error::$key: $name has no valid build provenance"; exit 1; }
             echo "ok: $key → $name"
           done
@@ -1248,7 +1248,7 @@ jobs:
   site:
     needs: [guard, verify]
     if: github.event.inputs.dry_run != 'true' && github.event.inputs.rehearsal != 'true'
-    uses: ./.github/workflows/site.yml
+    uses: ./.github/workflows/cd-site.yml
     secrets: inherit
 
   # The same lifecycle as install-candidate, now through what users actually
@@ -1258,7 +1258,7 @@ jobs:
   install-script:
     needs: [guard, site]
     if: github.event.inputs.dry_run != 'true' && github.event.inputs.rehearsal != 'true'
-    uses: ./.github/workflows/installer.yml
+    uses: ./.github/workflows/cd-installer.yml
     with:
       version: ${{ needs.guard.outputs.version }}
       previous: ${{ needs.guard.outputs.update_from }}
@@ -1271,7 +1271,7 @@ jobs:
   homebrew:
     needs: [guard, verify, install-script]
     if: github.event.inputs.dry_run != 'true' && github.event.inputs.rehearsal != 'true'
-    uses: ./.github/workflows/homebrew.yml
+    uses: ./.github/workflows/cd-homebrew.yml
     with:
       mode: publish
       version: ${{ needs.guard.outputs.version }}
@@ -1283,7 +1283,7 @@ jobs:
   homebrew-drill:
     needs: [guard, draft]
     if: github.event.inputs.rehearsal == 'true'
-    uses: ./.github/workflows/homebrew.yml
+    uses: ./.github/workflows/cd-homebrew.yml
     with:
       mode: drill
     secrets: inherit
@@ -1297,7 +1297,7 @@ jobs:
     # Not for a rehearsal's rollback drill: that withdraws a draft, and the page
     # never showed it. (rollback-drill.yml exercises this path on its own.)
     if: always() && needs.rollback.result != 'skipped' && github.event.inputs.rehearsal != 'true'
-    uses: ./.github/workflows/site.yml
+    uses: ./.github/workflows/cd-site.yml
     secrets: inherit
 
   # Withdraws the release when any gate fails: the draft, publishing, the

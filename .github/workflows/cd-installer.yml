@@ -1,4 +1,4 @@
-name: Installer
+name: CD - Installer
 
 # Tests the installer (packaging/install.sh) the way a user runs it, through
 # its whole life on every system it supports: install the previous release,

@@ -1,4 +1,4 @@
-name: Flathub (from-source build)
+name: CD - Flathub
 
 # Proves the Flathub manifest builds, offline, from source, the way Flathub's
 # builders will.
@@ -20,7 +20,7 @@ on:
       - "app/Cargo.lock"
       - "app/rust-toolchain.toml"
       - "packaging/flathub/**"
-      - ".github/workflows/flathub.yml"
+      - ".github/workflows/cd-flathub.yml"
   schedule:
     # Mondays 04:17 UTC. Off the hour because scheduled runs cluster there.
     - cron: "17 4 * * 1"

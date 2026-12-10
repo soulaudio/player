@@ -1,4 +1,4 @@
-name: Rollback drill
+name: CD - Rollback drill
 
 # Proves the release rollback on the real thing: the CURRENT release is rolled
 # back exactly as release.yml's `rollback` job would (same script), the site is
@@ -82,7 +82,7 @@ jobs:
   # What release.yml's site-after-rollback does.
   site-after-rollback:
     needs: [roll-back]
-    uses: ./.github/workflows/site.yml
+    uses: ./.github/workflows/cd-site.yml
     secrets: inherit
 
   site-follows:
@@ -129,7 +129,7 @@ jobs:
   site-restore:
     needs: [restore]
     if: always() && needs.restore.result == 'success'
-    uses: ./.github/workflows/site.yml
+    uses: ./.github/workflows/cd-site.yml
     secrets: inherit
 
   verdict:

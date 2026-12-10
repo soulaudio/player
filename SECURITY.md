@@ -13,7 +13,7 @@ acknowledge within a few days.
 ## Supply chain
 
 - Rust dependencies are scanned by `cargo audit` (RustSec) and gated by
-  `cargo deny` (licenses, bans, sources) in CI; see `.github/workflows/security.yml`.
+  `cargo deny` (licenses, bans, sources) in CI; see `.github/workflows/ci-security.yml`.
 - A CycloneDX SBOM is generated per CI run.
 - The app itself has no JavaScript dependencies: it is all-Rust, with no webview
   and no bundled frontend. The npm dependencies in `website/` build the download

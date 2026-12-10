@@ -176,20 +176,27 @@ impl<'a> LibraryQuery<'a> {
             .collect();
 
         // Albums: dedupe by album_key, keep those whose title/album-artist match.
+        let counts = album_track_counts(views);
         let mut seen_albums: BTreeMap<u32, &TrackView> = BTreeMap::new();
-        for t in &views {
+        for t in views {
             seen_albums.entry(t.album_key).or_insert(t);
         }
         let albums: Vec<AlbumSummaryDto> = seen_albums
             .values()
             .filter(|t| contains_arc(&t.album, &needle) || contains_arc(&t.album_artist, &needle))
             .take(limit)
-            .map(|t| album_summary(&views, t.album_key, t))
+            .map(|t| {
+                album_summary(
+                    t.album_key,
+                    t,
+                    counts.get(&t.album_key).copied().unwrap_or(0),
+                )
+            })
             .collect();
 
         // Artists: distinct credited names that match.
         let mut artist_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for t in &views {
+        for t in views {
             if let Some(name) = &t.artist
                 && name.to_lowercase().contains(&needle)
             {
@@ -214,13 +221,20 @@ impl<'a> LibraryQuery<'a> {
     #[must_use]
     pub fn albums(&self, limit: usize, offset: usize) -> Vec<AlbumSummaryDto> {
         let views = self.index.track_views();
+        let counts = album_track_counts(views);
         let mut first: BTreeMap<u32, &TrackView> = BTreeMap::new();
-        for t in &views {
+        for t in views {
             first.entry(t.album_key).or_insert(t);
         }
         let mut summaries: Vec<AlbumSummaryDto> = first
             .values()
-            .map(|t| album_summary(&views, t.album_key, t))
+            .map(|t| {
+                album_summary(
+                    t.album_key,
+                    t,
+                    counts.get(&t.album_key).copied().unwrap_or(0),
+                )
+            })
             .collect();
         summaries.sort_by(|a, b| a.title.cmp(&b.title).then(a.album_key.cmp(&b.album_key)));
         summaries.into_iter().skip(offset).take(limit).collect()
@@ -297,13 +311,24 @@ fn contains_arc(field: &Option<std::sync::Arc<str>>, needle: &str) -> bool {
         .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
-fn album_summary(views: &[TrackView], album_key: u32, first: &TrackView) -> AlbumSummaryDto {
+/// Track count per `album_key` in a single pass over `views`, so building album
+/// summaries is O(n) total instead of O(albums x n): the previous per-summary
+/// `views.iter().filter().count()` rescanned the whole catalog once per album.
+fn album_track_counts(views: &[TrackView]) -> HashMap<u32, usize> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for t in views {
+        *counts.entry(t.album_key).or_default() += 1;
+    }
+    counts
+}
+
+fn album_summary(album_key: u32, first: &TrackView, track_count: usize) -> AlbumSummaryDto {
     AlbumSummaryDto {
         album_key,
         title: arc_opt(&first.album),
         album_artist: arc_opt(&first.album_artist),
         year: track_year(first),
-        track_count: views.iter().filter(|t| t.album_key == album_key).count(),
+        track_count,
         has_art: first.has_art,
     }
 }
@@ -382,13 +407,9 @@ pub fn list_folder(
 
     // Reverse map (scanner's track path -> id) for the file cross-link. Keyed by
     // the stored path and matched against the ORIGINAL (root-derived) listing
-    // path, so the frontend's root-rooted navigation lines up without a
-    // per-file canonicalize.
-    let path_ids: HashMap<PathBuf, u32> = index
-        .track_views()
-        .iter()
-        .filter_map(|t| index.locate(t.id).map(|p| (p, t.id)))
-        .collect();
+    // path, so the frontend's root-rooted navigation lines up without a per-file
+    // canonicalize. Memoized on the index (built once, not per folder listing).
+    let path_ids = index.path_ids();
 
     let mut entries: Vec<FolderEntryDto> = Vec::new();
     for entry in std::fs::read_dir(path).map_err(FolderError::Io)? {
@@ -501,6 +522,14 @@ mod tests {
         assert_eq!(detail.album_key, key);
         assert!(!detail.tracks.is_empty(), "an album must have tracks");
         assert_eq!(detail.track_count, detail.tracks.len());
+        // The album-list summary count (single-pass `album_track_counts`) must
+        // agree with the detail count (`members.len()`), which is computed by a
+        // wholly independent path: the regression guard for the O(albums x n) ->
+        // O(n) counting change.
+        assert_eq!(
+            albums[0].track_count, detail.track_count,
+            "album-list summary track_count must match the album detail's count"
+        );
         assert!(
             q.album(u32::MAX).is_none(),
             "an unknown album key has no detail"

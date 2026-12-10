@@ -766,6 +766,14 @@ fn output_card(s: &State, p: &Palette) -> El {
             p,
         ))
         .child(choices)
+        .child(switch_row(
+            "output-follow-default",
+            t!("settings.followDefault").to_string(),
+            t!("settings.followDefaultDesc").to_string(),
+            s.follow_default,
+            |s: &mut State| crate::set_follow_default(s, !s.follow_default),
+            p,
+        ))
 }
 
 /// Exclusive (bit-perfect) output: a toggle plus the live truth. When on and the
@@ -3001,6 +3009,39 @@ mod tests {
             airplay.label.as_deref(),
             Some("Living Room, AirPlay · not bit-perfect"),
             "screen readers hear the warning too"
+        );
+    }
+
+    /// The "Follow the default output device" toggle renders inside the Output
+    /// card, key-addressable like the Exclusive card's toggles, so headless UI
+    /// tests (and screen readers) can find it without a live device.
+    #[test]
+    fn output_card_renders_the_follow_default_toggle() {
+        use super::output_card;
+        use crate::State;
+        use rune::{Cx, El, Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            output_card(s, &p)
+        }
+        let s = State::new(soul_player_host::PlayerHandle::offline());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (900.0, 720.0), env);
+        rt.frame(0.0);
+        let toggle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("output-follow-default-toggle"))
+            .expect("the follow-default toggle is present in the Output card");
+        assert_eq!(
+            toggle.label.as_deref(),
+            Some("Follow the default output device"),
+            "the toggle's accessible label should match settings.followDefault"
         );
     }
 

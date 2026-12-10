@@ -1234,6 +1234,11 @@ struct State {
     /// `exclusive`, the next session won't fall back to shared if exclusive can't open,
     /// playback stops instead (the purist stance). Only meaningful when `exclusive`.
     exclusive_strict: bool,
+    /// Whether playback follows the OS default output device when it changes
+    /// (persisted), rendered as a toggle in Settings -> Output. Off by default;
+    /// applies to shared output only, a pinned exclusive device is never
+    /// retargeted (see `soul_player_host::PlayerHandle::set_follow_default`).
+    follow_default: bool,
     /// ReplayGain normalization mode (persisted), rendered by Settings →
     /// ReplayGain; `Off` = no normalization.
     replaygain_mode: ReplayGainMode,
@@ -1759,6 +1764,7 @@ impl State {
             startup_scan_pending: false,
             exclusive: config::load_output_exclusive(),
             exclusive_strict: config::load_output_exclusive_strict(),
+            follow_default: config::load_output_follow_default(),
             replaygain_mode,
             replaygain_preamp,
             rg_mode_last_on: if replaygain_mode == ReplayGainMode::Off {
@@ -5213,6 +5219,17 @@ pub(crate) fn set_exclusive_strict(s: &mut State, on: bool) {
     s.host.set_exclusive_strict(on);
 }
 
+/// Toggle + persist follow-default output (used by the Output settings toggle).
+/// Updates the UI, writes the config, and tells the host, which re-points a
+/// shared, unpinned stream to the new OS default from then on; exclusive owns
+/// its device and is never retargeted.
+pub(crate) fn set_follow_default(s: &mut State, on: bool) {
+    tracing::info!(follow_default = on, "follow-default output toggled");
+    s.follow_default = on;
+    config::save_output_follow_default(on);
+    s.host.set_follow_default(on);
+}
+
 /// Choose + persist the ReplayGain mode (used by the ReplayGain settings buttons).
 /// Updates the UI selection, writes the config, and tells the host, which applies
 /// it to the live actor immediately (and remembers it for the next session).
@@ -6502,6 +6519,10 @@ fn main() -> anyhow::Result<()> {
     // to shared if the device refuses, which the signal path then shows.
     host.set_exclusive(config::load_output_exclusive());
     host.set_exclusive_strict(config::load_output_exclusive_strict());
+    // Restore the persisted follow-default choice too, so a shared, unpinned
+    // stream already tracks OS default-device changes from the first session if
+    // the user asked for it.
+    host.set_follow_default(config::load_output_follow_default());
     // Restore the persisted ReplayGain choice before any spawn, so the first
     // playback session is already normalized (the host banks it and tells the
     // actor on spawn).

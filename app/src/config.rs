@@ -1376,6 +1376,31 @@ pub fn save_output_exclusive_strict(on: bool) {
     }
 }
 
+// --- follow-default output preference ---
+// Whether playback moves to the OS default output device when it changes (shared
+// mode only; a pinned exclusive device is never retargeted). See
+// `soul_player_host::PlayerHandle::set_follow_default`.
+
+/// `<config>/soul-player/output_follow_default.txt`: the persisted follow-default
+/// choice. `"1"` = follow; blank / missing / anything else = off (the default).
+pub fn output_follow_default_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("output_follow_default.txt"))
+}
+
+/// Whether follow-default is requested (default `false` if missing / unreadable).
+/// Reuses the same `"1"` semantics as [`load_output_exclusive`].
+pub fn load_output_follow_default() -> bool {
+    output_follow_default_path().is_some_and(|p| load_exclusive_from(&p))
+}
+
+/// Persist the follow-default choice (best-effort, a failed write never breaks
+/// the UI).
+pub fn save_output_follow_default(on: bool) {
+    if let Some(p) = output_follow_default_path() {
+        let _ = save_exclusive_to(&p, on);
+    }
+}
+
 // --- ReplayGain preference ---
 
 /// `<config>/soul-player/replaygain.txt`: the persisted ReplayGain choice, two
@@ -3271,6 +3296,16 @@ mod tests {
             !load_exclusive_from(Path::new("/no/such/soul-player/output_exclusive.txt")),
             "a missing file defaults to shared (off)"
         );
+    }
+
+    #[test]
+    fn output_follow_default_round_trips_and_defaults_to_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_output_follow_default(), "off by default");
+        save_output_follow_default(true);
+        assert!(load_output_follow_default(), "follow=on reloads as on");
+        save_output_follow_default(false);
+        assert!(!load_output_follow_default(), "follow=off reloads as off");
     }
 
     #[test]

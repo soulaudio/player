@@ -45,6 +45,18 @@ pub fn apply_command<K: Sink, D: SeekableDecoder>(
             player.set_source(SliceContext::new(ids), start as usize);
             Ok(())
         }
+        Command::PlayShuffled { ids } => {
+            // Turn shuffle ON first, THEN install the context at play-order position 0. `set_source`
+            // treats `start` as a position in PLAY order, so under shuffle, position 0 is the first
+            // track of the shuffled sequence (a random track) with every OTHER track upcoming after
+            // it and nothing in history. The opposite order (set_source then set_shuffle) re-shuffles
+            // the already-installed context and drops the current track to a random play-order
+            // position, leaving most of the context "already played" (the up-next shrinks to almost
+            // nothing). Turning shuffle back off restores the natural order.
+            player.set_shuffle(true, seed);
+            player.set_source(SliceContext::new(ids), 0);
+            Ok(())
+        }
         Command::TogglePlay => {
             player.toggle_play();
             Ok(())
@@ -1292,6 +1304,120 @@ mod tests {
         );
         assert_eq!(ctx.len(), 4, "one pass over the other four source tracks");
         assert!(!ctx.contains(&10), "current excluded under shuffle too");
+    }
+
+    #[test]
+    fn play_shuffled_installs_the_whole_context_shuffled_with_nothing_dropped() {
+        let ids: Vec<u32> = (1..=8).collect();
+        let mut p = band_player();
+        apply_command(&mut p, Command::PlayShuffled { ids: ids.clone() }, 12345).unwrap();
+        let tick = project_tick(&p, 1.0, false);
+        assert!(tick.shuffle, "PlayShuffled turns shuffle on");
+        let q = project_queue(&p);
+        // REGRESSION GUARD: playback starts at the TOP, so nothing is dropped into history. Opening
+        // on a random start index used to leave every earlier track "already played", removing them
+        // from the up-next ("clicking shuffle removes a lot of about-to-play music").
+        assert_eq!(
+            q.context_pos, 0,
+            "playback starts at the top, nothing behind"
+        );
+        assert_eq!(
+            q.context_ids.len(),
+            ids.len() - 1,
+            "every other track is upcoming, none dropped into history"
+        );
+        // Current + the whole upcoming band is the entire set, each id exactly once.
+        let current = tick.now_playing_id.expect("a current track");
+        let mut all = q.context_ids.clone();
+        all.push(current);
+        all.sort_unstable();
+        assert_eq!(all, ids, "the whole set is present: current + all upcoming");
+        // The upcoming is shuffled, not the natural order (for a seed that permutes it).
+        assert_ne!(
+            q.context_ids,
+            (2..=8).collect::<Vec<u32>>(),
+            "the upcoming is shuffled, not natural order"
+        );
+    }
+
+    #[test]
+    fn play_shuffled_of_an_empty_set_does_not_panic() {
+        let mut p = band_player();
+        apply_command(&mut p, Command::PlayShuffled { ids: vec![] }, 7).unwrap();
+    }
+
+    #[test]
+    fn toggling_shuffle_on_and_off_repeatedly_keeps_the_full_upcoming() {
+        // User repro: play an album, toggle shuffle on/off repeatedly -> the up-next must not keep
+        // shrinking. Each toggle gets a FRESH seed (the actor advances it per command), so this
+        // guards against the current track drifting to a later play position (accumulating history)
+        // across toggles.
+        let ids: Vec<u32> = (1..=20).collect();
+        let mut p = player();
+        // Start part-way through the album (track 8 of 20), the realistic case: the user has been
+        // listening, not sitting on track 1.
+        apply_command(&mut p, Command::PlayContext { ids, start: 7 }, 0).unwrap();
+        drive(&mut p, 5);
+        let before = project_queue(&p);
+        let (full_pos, full_len) = (before.context_pos, before.context_ids.len());
+        let before_cur = project_tick(&p, 1.0, false).now_playing_id;
+        let mut seed = 100;
+        for i in 0..12 {
+            apply_command(&mut p, Command::SetShuffle(i % 2 == 0), seed).unwrap();
+            seed += 1;
+        }
+        let after_cur = project_tick(&p, 1.0, false).now_playing_id;
+        assert_eq!(
+            before_cur, after_cur,
+            "the current track must not change just from toggling shuffle"
+        );
+        let q = project_queue(&p);
+        assert_eq!(
+            q.context_pos, full_pos,
+            "the play position must not drift forward across toggles"
+        );
+        assert_eq!(
+            q.context_ids.len(),
+            full_len,
+            "toggling shuffle on/off repeatedly must not shrink the up-next"
+        );
+    }
+
+    #[test]
+    fn play_shuffled_upcoming_is_not_fewer_than_playing_the_same_context() {
+        let ids: Vec<u32> = (1..=20).collect();
+        // Fresh player: shuffle a 20-track context -> 19 upcoming, nothing behind.
+        let mut fresh = player();
+        apply_command(&mut fresh, Command::PlayShuffled { ids: ids.clone() }, 42).unwrap();
+        drive(&mut fresh, 5);
+        let fq = project_queue(&fresh);
+        assert_eq!(fq.context_pos, 0, "fresh shuffle starts at the top");
+        assert_eq!(fq.context_ids.len(), 19, "fresh shuffle: 19 upcoming of 20");
+        // While already playing the SAME context in order: shuffling must not REDUCE the up-next
+        // ("i click on shuffle and next tracks are less than they were before").
+        let mut playing = player();
+        apply_command(
+            &mut playing,
+            Command::PlayContext {
+                ids: ids.clone(),
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut playing, 5);
+        let before = project_queue(&playing).context_ids.len();
+        apply_command(&mut playing, Command::PlayShuffled { ids }, 42).unwrap();
+        drive(&mut playing, 5);
+        let after = project_queue(&playing).context_ids.len();
+        assert_eq!(
+            before, 19,
+            "playing [1..=20] from the top leaves 19 upcoming"
+        );
+        assert_eq!(
+            after, before,
+            "shuffling the same context keeps the full up-next, not fewer"
+        );
     }
 
     #[test]

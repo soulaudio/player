@@ -3426,6 +3426,7 @@ impl PlayerHandle {
             Command::Play
                 | Command::TogglePlay
                 | Command::PlayContext { .. }
+                | Command::PlayShuffled { .. }
                 | Command::Next
                 | Command::Prev
                 | Command::PlayNext(_)

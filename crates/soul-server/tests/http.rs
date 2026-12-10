@@ -1605,9 +1605,11 @@ async fn change_password_with_correct_old_succeeds_and_rotates() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await; // seed user `u` / `p`
 
+    // The new password must clear the length floor (the old one is whatever the
+    // store was seeded with and is only matched, not validated).
     let resp = router
         .clone()
-        .oneshot(change_password_req(&token, "p", "p2"))
+        .oneshot(change_password_req(&token, "p", "new-password"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1626,7 +1628,7 @@ async fn change_password_with_correct_old_succeeds_and_rotates() {
         .clone()
         .oneshot(post_json(
             "/admin/api/login",
-            &serde_json::json!({ "username": "u", "password": "p2" }),
+            &serde_json::json!({ "username": "u", "password": "new-password" }),
         ))
         .await
         .unwrap();
@@ -1637,8 +1639,10 @@ async fn change_password_with_correct_old_succeeds_and_rotates() {
 async fn change_password_with_wrong_old_is_403() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await;
+    // A valid-length new password so the request reaches the old-password check
+    // (which is what fails here) rather than tripping the length floor first.
     let resp = router
-        .oneshot(change_password_req(&token, "WRONG", "p2"))
+        .oneshot(change_password_req(&token, "WRONG", "new-password"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);

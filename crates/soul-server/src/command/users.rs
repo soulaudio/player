@@ -38,11 +38,7 @@ pub(super) fn add(
             "user name must not be empty".into(),
         ));
     }
-    if password.is_empty() {
-        return Err(CommandError::BadRequest(
-            "password must not be empty".into(),
-        ));
-    }
+    crate::command::validate_password(password)?;
     let name = name.trim();
     if !ctx.actor.holds_all_of(caps) {
         return Err(CommandError::Forbidden(
@@ -105,11 +101,7 @@ pub(super) fn passwd(
     id: UserId,
     new_password: &str,
 ) -> Result<CommandOutput, CommandError> {
-    if new_password.is_empty() {
-        return Err(CommandError::BadRequest(
-            "password must not be empty".into(),
-        ));
-    }
+    crate::command::validate_password(new_password)?;
     let Some(current) = target_caps(ctx, id) else {
         return Err(CommandError::NotFound);
     };

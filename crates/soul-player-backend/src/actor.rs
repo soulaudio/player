@@ -15,14 +15,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use soul_audio_control::Player;
-use soul_audio_core::{Deck, DeckError, DecodeError, Progress, Quality, Sink, SinkError};
+use soul_audio_core::{
+    BACKOFF_START, Deck, DeckError, DecodeError, Progress, Quality, Sink, SinkError,
+};
 use soul_audio_engine::{Engine, Provided};
 
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
-    apply_replay_gain, classify_pump_error, follow_default_if_changed, handle_device_lost,
-    maybe_apply_output_change, maybe_switch_native_rate, project_queue, project_signal_path,
-    project_tick, queue_for, rebuild_output_sink,
+    apply_replay_gain, classify_pump_error, drive_output_recovery, follow_default_if_changed,
+    handle_device_lost, maybe_apply_output_change, maybe_switch_native_rate, project_queue,
+    project_signal_path, project_tick, queue_for, rebuild_output_sink,
 };
 use crate::library::{PlaybackDecoder, TrackSource};
 use crate::loudness::LoudnessCache;
@@ -444,6 +446,21 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
     const OUTPUT_RETRY_EVERY: Duration = Duration::from_millis(1000);
     let mut last_output_retry = Instant::now();
 
+    // --- Output self-heal (device-recovery) state ---
+    // Distinct from `output_apply_failed`/`last_output_retry` above (those recover from
+    // a CONFIG change or a sink build that failed outright by asking the host to build a
+    // brand-new sink via `make_sink`). This instead drives the deck's own SAME-device
+    // self-heal (`Deck::recover_output`, which asks the CURRENT sink to reclaim its own
+    // device via `Sink::reopen`) on the `next_backoff` cadence once the deck flips to
+    // `is_recovering()` (a live sink write reported the device gone). The deck owns no
+    // clock (core is `no_std`), so the pump owns it here.
+    let mut recover_delay = BACKOFF_START;
+    let mut last_recover_attempt = Instant::now();
+    // Whether the deck was presented as recovering on the PREVIOUS cycle, so a
+    // transition either way emits a Tick immediately rather than waiting out the
+    // ~8 Hz throttle.
+    let mut was_recovering = false;
+
     // A run of consecutive decode failures on the CURRENT track (corrupt data, or a
     // remote read error): `None` between runs. The deck re-attempts each pump, so a
     // transient blip inside the grace window still recovers; a failure persisting past
@@ -807,6 +824,17 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
         } else {
             Progress::Idle
         };
+        // Drive the deck's own device-recovery cadence (same-device self-heal via
+        // `Sink::reopen`; distinct from the output-apply-failed park/rebuild path above,
+        // which handles a device SWITCH or a sink build that failed outright). A no-op
+        // whenever the deck isn't recovering (the common case, and always true while
+        // parked on the silent placeholder, which never reports the device gone).
+        let recovering =
+            drive_output_recovery(&mut player, &mut last_recover_attempt, &mut recover_delay);
+        if recovering != was_recovering {
+            changed = true;
+            was_recovering = recovering;
+        }
         if matches!(progress, Progress::TrackChanged | Progress::Ended) {
             changed = true;
         }
@@ -878,11 +906,13 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
                 tick.duration_secs = Some(d);
             }
             // Parked on the SILENT placeholder (output stopped: strict exclusive could not
-            // open, or the device vanished): the deck HOLDS its position but no audio
-            // flows, so present it as PAUSED rather than a frozen "Playing", the Settings
-            // exclusive card carries the reason. Only an actually-playing deck is overridden
-            // (a stopped/idle one stays as is), and the real state returns on recovery.
-            if !output_live && tick.state == PlayState::Playing {
+            // open, or the device vanished entirely) OR the deck is self-healing a live
+            // sink that lost its device (`recovering`, driven above): either way the deck
+            // HOLDS its position but no audio flows, so present it as PAUSED rather than a
+            // frozen "Playing", the Settings exclusive card carries the reason. Only an
+            // actually-playing deck is overridden (a stopped/idle one stays as is), and the
+            // real state returns on recovery.
+            if (!output_live || recovering) && tick.state == PlayState::Playing {
                 tick.state = PlayState::Paused;
             }
             // Playback-yield (#1 forum lesson): pause the background loudness sweep while a
@@ -1548,6 +1578,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         }));
 
         let make_sink = {
@@ -1919,6 +1950,7 @@ mod tests {
                 device: None,
                 exclusive: true,
                 strict: true,
+                follow_default: false,
             })),
             {
                 let c = Arc::clone(&lib);

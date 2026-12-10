@@ -3730,6 +3730,20 @@ settings.outputDesc:
   zh: '用于播放音频的设备。将在下次播放时生效。'
   cs: 'Které zařízení přehrává zvuk. Projeví se při příštím přehrávání.'
   ja: '音声を再生するデバイス。次の再生から適用されます。'
+settings.followDefault:
+  en: 'Follow the default output device'
+  de: 'Dem Standard-Ausgabegerät folgen'
+  es: 'Seguir el dispositivo de salida predeterminado'
+  zh: '跟随系统默认输出设备'
+  cs: 'Sledovat výchozí výstupní zařízení'
+  ja: '既定の出力デバイスに追従'
+settings.followDefaultDesc:
+  en: 'When the system default output changes, move playback to it. Off while using an exclusive device.'
+  de: 'Wenn sich das Standard-Ausgabegerät des Systems ändert, wird die Wiedergabe dorthin verschoben. Bei exklusiver Ausgabe deaktiviert.'
+  es: 'Cuando cambia la salida predeterminada del sistema, traslada la reproducción a ella. Desactivado mientras se usa un dispositivo exclusivo.'
+  zh: '当系统默认输出设备发生变化时，将播放切换到该设备。使用独占模式输出时不生效。'
+  cs: 'Když se změní výchozí výstupní zařízení systému, přehrávání se na něj přesune. Při exkluzivním výstupu se nepoužije.'
+  ja: 'システムの既定出力が変わったら、再生先をそちらへ移します。排他出力の使用中は無効です。'
 settings.systemDefault:
   en: 'System default'
   de: 'Systemstandard'

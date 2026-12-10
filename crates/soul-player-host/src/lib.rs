@@ -1009,10 +1009,13 @@ struct Inner {
     /// shared with the running pump so a change made while playing applies to the
     /// CURRENT track (live), not just the next session. Written by
     /// [`set_output_device`](PlayerHandle::set_output_device),
-    /// [`set_exclusive`](PlayerHandle::set_exclusive), and
-    /// [`set_exclusive_strict`](PlayerHandle::set_exclusive_strict); the pump reads it
-    /// each block and rebuilds the sink in place when the device or exclusive mode
-    /// differs. Persists across respawns (it lives here, not in the actor).
+    /// [`set_exclusive`](PlayerHandle::set_exclusive),
+    /// [`set_exclusive_strict`](PlayerHandle::set_exclusive_strict), and
+    /// [`set_follow_default`](PlayerHandle::set_follow_default) (also written by the
+    /// background follow-default watcher, `spawn_follow_default_watcher`, when that
+    /// toggle is on); the pump reads it each block and rebuilds the sink in place
+    /// when the device or exclusive mode differs. Persists across respawns (it
+    /// lives here, not in the actor).
     output_config: Arc<Mutex<OutputConfig>>,
     /// What the last exclusive-output request resolved to (active / fell back to
     /// shared with a reason / unavailable under strict / shared by choice). Written by
@@ -1161,6 +1164,96 @@ fn mime_from_bytes(bytes: &[u8]) -> Option<String> {
     Some(mime.to_string())
 }
 
+/// How often [`run_follow_default_watcher`] polls `current_default` when no
+/// [`DeviceEvent`](soul_audio_desktop::device_watch::DeviceEvent) arrives meanwhile.
+/// Windows pushes a real `DefaultOutputChanged` event, but macOS and Linux do not
+/// (see `soul_audio_desktop::device_watch`'s module docs), so this cross-platform
+/// poll is their fallback, and doubles as Windows' belt-and-suspenders.
+const FOLLOW_DEFAULT_POLL: Duration = Duration::from_secs(1);
+
+/// Spawn the host's background "follow the default output device" watcher: owns a
+/// real [`DeviceWatcher`](soul_audio_desktop::device_watch::DeviceWatcher) and runs
+/// [`run_follow_default_watcher`] against the real
+/// [`soul_audio_desktop::default_output_device_name`]. Detached (not joined); it
+/// runs for the life of the process, same as the real device listener it owns.
+/// Never spawned for [`SinkMode::Offline`](crate::SinkMode::Offline) (no real
+/// device to follow, matching `sink::build_actor`'s own "never follow default"
+/// headless branch).
+fn spawn_follow_default_watcher(output_config: Arc<Mutex<OutputConfig>>) {
+    let (watcher, events) = soul_audio_desktop::device_watch::DeviceWatcher::spawn();
+    let build = std::thread::Builder::new()
+        .name("soul-player-follow-default".to_string())
+        .spawn(move || {
+            // Keep the real listener alive for as long as this thread polls its events;
+            // it is never explicitly stopped, so this runs until the process exits.
+            let _watcher = watcher;
+            run_follow_default_watcher(
+                &output_config,
+                soul_audio_desktop::default_output_device_name,
+                &events,
+            );
+        });
+    if let Err(e) = build {
+        tracing::warn!(error = %e, "failed to spawn the follow-default watcher thread");
+    }
+}
+
+/// The "follow the default output device" loop body, generic over the default-name
+/// source so a test can inject a fake in place of
+/// [`soul_audio_desktop::default_output_device_name`] (device-free, no real
+/// listener). Blocks on `events` for up to [`FOLLOW_DEFAULT_POLL`]; on a
+/// `DeviceEvent::DefaultOutputChanged`, or simply the polled name differing from
+/// the last one seen, re-points `output_config` via
+/// [`apply_default_change`](soul_player_backend::apply_default_change) when the
+/// result actually differs (so a disabled or exclusive config is never dirtied).
+/// `DeviceEvent::CurrentDeviceInvalidated` is a debounced hint only, the deck
+/// already self-heals a same-device loss
+/// (`soul_audio_core::Deck::recover_output`), nothing to do here. Returns once
+/// `events` disconnects (the owning `DeviceWatcher` dropped).
+fn run_follow_default_watcher(
+    output_config: &Arc<Mutex<OutputConfig>>,
+    current_default: impl Fn() -> Option<String>,
+    events: &std::sync::mpsc::Receiver<soul_audio_desktop::device_watch::DeviceEvent>,
+) {
+    use soul_audio_desktop::device_watch::DeviceEvent;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut last_seen = current_default();
+    loop {
+        match events.recv_timeout(FOLLOW_DEFAULT_POLL) {
+            Ok(DeviceEvent::DefaultOutputChanged) => {
+                last_seen = current_default();
+                repoint_output_to_default(output_config, last_seen.as_deref());
+            }
+            // A debounced hint only: the deck already self-heals a same-device loss
+            // (`Deck::recover_output`), so there is nothing for this watcher to do.
+            Ok(DeviceEvent::CurrentDeviceInvalidated) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                let now = current_default();
+                if now != last_seen {
+                    repoint_output_to_default(output_config, now.as_deref());
+                    last_seen = now;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Re-point `output_config` to `new_default` via `apply_default_change`, writing
+/// back only when the result actually differs (a no-op when `follow_default` is
+/// off or the config is exclusive, and a no-op when the name is unknown).
+fn repoint_output_to_default(output_config: &Arc<Mutex<OutputConfig>>, new_default: Option<&str>) {
+    let Some(new_default) = new_default else {
+        return;
+    };
+    let mut guard = output_config.lock().expect("output config mutex");
+    let next = soul_player_backend::apply_default_change(&guard, new_default);
+    if next != *guard {
+        *guard = next;
+    }
+}
+
 impl Default for PlayerHandle {
     fn default() -> Self {
         Self::new()
@@ -1203,6 +1296,13 @@ impl PlayerHandle {
 
     /// Build with an explicit sink mode.
     pub fn with_sink_mode(mode: SinkMode) -> Self {
+        let output_config = Arc::new(Mutex::new(OutputConfig::default()));
+        // The follow-default watcher needs a real device to poll/listen on, so it
+        // never runs headless (`SinkMode::Offline`), matching `sink::build_actor`'s
+        // own "never follow default" headless branch.
+        if matches!(mode, SinkMode::Device) {
+            spawn_follow_default_watcher(Arc::clone(&output_config));
+        }
         Self {
             inner: Arc::new(Inner {
                 mode,
@@ -1224,7 +1324,7 @@ impl PlayerHandle {
                 watcher: Mutex::new(None),
                 rescan_hold: Mutex::new(None),
                 indexing_mode: Mutex::new(IndexingMode::Maximum),
-                output_config: Arc::new(Mutex::new(OutputConfig::default())),
+                output_config,
                 exclusive_status: Arc::new(Mutex::new(ExclusiveStatus::Shared)),
                 replay_gain: Mutex::new((ReplayGainMode::Off, 0.0)),
                 loudness_mode: Mutex::new(LoudnessAnalysisMode::default()),
@@ -2346,6 +2446,32 @@ impl PlayerHandle {
             .lock()
             .expect("output config mutex")
             .strict
+    }
+
+    /// Opt in to following the system default output device even when
+    /// [`set_output_device`](Self::set_output_device) names an explicit choice: a
+    /// background watcher (started for [`SinkMode::Device`](crate::SinkMode::Device))
+    /// re-points the selected device to the new default whenever it changes (shared
+    /// mode only; [`set_exclusive`](Self::set_exclusive) owns its device and is never
+    /// retargeted). Off by default, matching the pre-existing "system default" MODE,
+    /// which only engages when no device is pinned at all.
+    pub fn set_follow_default(&self, on: bool) {
+        self.inner
+            .output_config
+            .lock()
+            .expect("output config mutex")
+            .follow_default = on;
+    }
+
+    /// Whether following the system default output device is requested (for
+    /// seeding the Settings toggle).
+    #[must_use]
+    pub fn follow_default(&self) -> bool {
+        self.inner
+            .output_config
+            .lock()
+            .expect("output config mutex")
+            .follow_default
     }
 
     /// What the most recent device spawn's exclusive request resolved to (active at
@@ -4392,6 +4518,132 @@ mod tests {
             h.inner.player.lock().unwrap().is_none(),
             "no actor is spawned just to set the toggles"
         );
+    }
+
+    #[test]
+    fn follow_default_toggle_is_remembered_without_spawning() {
+        let h = PlayerHandle::offline();
+        assert!(!h.follow_default(), "off by default");
+        h.set_follow_default(true);
+        assert!(h.follow_default(), "the request is remembered");
+        h.set_follow_default(false);
+        assert!(!h.follow_default(), "and can be turned back off");
+        assert!(
+            h.inner.player.lock().unwrap().is_none(),
+            "no actor is spawned just to set the toggle, and Offline never starts \
+             the real device-watch thread either"
+        );
+    }
+
+    /// Spawn [`run_follow_default_watcher`] against `output_config`, fed by a fake
+    /// name source (starting at `"Old"`) and a `test_emitter`'d `DeviceEvent`
+    /// channel, entirely device-free: it never touches
+    /// `soul_audio_desktop::default_output_device_name` or a real listener. Returns
+    /// the watcher's join handle, the fake name (flip it, then emit/poll to drive a
+    /// change) and the emitter (drop it to disconnect the channel, letting the
+    /// watcher thread exit).
+    fn spawn_fake_follow_default_watcher(
+        output_config: Arc<Mutex<OutputConfig>>,
+    ) -> (
+        JoinHandle<()>,
+        Arc<Mutex<Option<String>>>,
+        soul_audio_desktop::device_watch::FakeEmitter,
+    ) {
+        use soul_audio_desktop::device_watch::test_emitter;
+        use std::sync::mpsc;
+
+        let current_name = Arc::new(Mutex::new(Some("Old".to_string())));
+        let (tx, rx) = mpsc::channel();
+        let emitter = test_emitter(tx);
+        let name_for_thread = Arc::clone(&current_name);
+        let handle = std::thread::spawn(move || {
+            let name_source = move || name_for_thread.lock().expect("name mutex").clone();
+            run_follow_default_watcher(&output_config, name_source, &rx);
+        });
+        (handle, current_name, emitter)
+    }
+
+    /// With `follow_default` on and shared mode, the watcher re-points the shared
+    /// `output_config`'s selected device to the new default once it changes
+    /// (driven here by an emitted `DeviceEvent::DefaultOutputChanged`; a polled
+    /// name flip with no event would also work, same `apply_default_change` path).
+    #[test]
+    fn follow_default_watcher_repoints_output_config_to_the_new_default() {
+        let output_config = Arc::new(Mutex::new(OutputConfig {
+            device: Some("Old".to_string()),
+            exclusive: false,
+            strict: false,
+            follow_default: true,
+        }));
+        let (handle, fake_name, emitter) =
+            spawn_fake_follow_default_watcher(Arc::clone(&output_config));
+
+        *fake_name.lock().expect("name mutex") = Some("New".to_string());
+        emitter.emit(soul_audio_desktop::device_watch::DeviceEvent::DefaultOutputChanged);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if output_config
+                .lock()
+                .expect("output config mutex")
+                .device
+                .as_deref()
+                == Some("New")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the watcher to follow the new default"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        drop(emitter); // disconnects the channel, letting the watcher thread exit
+        handle.join().expect("watcher thread panicked");
+    }
+
+    /// With `follow_default` off, or under exclusive (which owns its device), the
+    /// watcher must leave the selected device untouched even when the default
+    /// changes.
+    #[test]
+    fn follow_default_watcher_ignores_changes_when_off_or_exclusive() {
+        for cfg in [
+            OutputConfig {
+                device: Some("Old".to_string()),
+                exclusive: false,
+                strict: false,
+                follow_default: false,
+            },
+            OutputConfig {
+                device: Some("Old".to_string()),
+                exclusive: true,
+                strict: false,
+                follow_default: true,
+            },
+        ] {
+            let output_config = Arc::new(Mutex::new(cfg));
+            let (handle, fake_name, emitter) =
+                spawn_fake_follow_default_watcher(Arc::clone(&output_config));
+
+            *fake_name.lock().expect("name mutex") = Some("New".to_string());
+            emitter.emit(soul_audio_desktop::device_watch::DeviceEvent::DefaultOutputChanged);
+            // No success condition to wait for here; give the watcher a short,
+            // bounded window to (not) act, then confirm it left the device alone.
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                output_config
+                    .lock()
+                    .expect("output config mutex")
+                    .device
+                    .as_deref(),
+                Some("Old"),
+                "off or exclusive must never retarget the selected device"
+            );
+
+            drop(emitter);
+            handle.join().expect("watcher thread panicked");
+        }
     }
 
     #[test]

@@ -850,7 +850,15 @@ async fn thumb(
     };
 
     if let Some(file) = cache_file {
-        write_thumb_cache(&file, &jpeg);
+        // Writing the JPEG and (especially) pruning the cache walks the whole
+        // cache tree, so run it on the blocking pool rather than the async
+        // worker. Await it (the worker is free while the blocking thread runs)
+        // so the cache is populated before we respond: a fire-and-forget task
+        // would race the response, leaving a just-served thumbnail uncached
+        // until the write happened to land.
+        let jpeg_for_cache = jpeg.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || write_thumb_cache(&file, &jpeg_for_cache)).await;
     }
     with_index_version(jpeg_response(jpeg, &etag, &headers).await, version)
 }
@@ -899,6 +907,17 @@ const THUMB_MAX_PIXELS: u64 = 100_000_000;
 /// memory-heavy, so a burst of thumbnail requests can't exhaust the box.
 static THUMB_DECODE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// At most this many Argon2id credential verifications run at once. Argon2id is
+/// deliberately memory-hard (~19 MiB each), so without a bound a burst of
+/// unauthenticated `POST /admin/api/login` or `/authorize` requests would spawn
+/// one blocking verify per request (capped only by tokio's 512-thread blocking
+/// pool) and spike resident memory into the gigabytes, an OOM on the modest
+/// hardware a self-hosted server runs on. The login throttle's `try_begin` caps
+/// the attempt COUNT per IP; this caps the concurrent memory/CPU of the verifies
+/// that do run.
+static CREDENTIAL_VERIFY: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
 /// A failure to turn a thumbnail source into a JPEG.
 #[derive(Debug, PartialEq, Eq)]
@@ -1400,7 +1419,7 @@ async fn authorize_post(
     // campaign can't keep the server checking. Keyed per IP (not per user) so one
     // source can't lock out a victim.
     if let Some(ip) = peer_ip
-        && !state.throttle.allowed(ip, now)
+        && !state.throttle.try_begin(ip, now)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1415,7 +1434,13 @@ async fn authorize_post(
     // Argon2id verification is CPU-heavy (tens of ms, ~19 MB) and the store
     // takes a lock across a file read: running it inline would block a Tokio
     // worker (a burst of login attempts could starve every other request).
-    // Hand it to the blocking pool so the async workers stay free.
+    // Hand it to the blocking pool so the async workers stay free, bounded by
+    // CREDENTIAL_VERIFY so a burst can't spike memory. `try_begin` already
+    // reserved the throttle slot.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let verified =
         tokio::task::spawn_blocking(move || verify_state.verify_credentials(&username, &password))
@@ -1458,9 +1483,7 @@ async fn authorize_post(
             }
         }
         None => {
-            if let Some(ip) = peer_ip {
-                state.throttle.record_failure(ip, now);
-            }
+            // `try_begin` already recorded this attempt against the window.
             render_login_form(&valid, Some("Incorrect username or password."))
         }
     }
@@ -1609,7 +1632,7 @@ async fn login(
     let peer_ip = connect.map(|ConnectInfo(addr)| addr.ip());
 
     if let Some(ip) = peer_ip
-        && !state.throttle.allowed(ip, now)
+        && !state.throttle.try_begin(ip, now)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1618,6 +1641,12 @@ async fn login(
             .into_response();
     }
 
+    // Bound concurrent Argon2 work; `try_begin` above already reserved the
+    // throttle slot, so a failed verify needs no further `record_failure`.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let username = params.username.clone();
     let password = params.password.clone();
@@ -1628,9 +1657,6 @@ async fn login(
             .flatten();
 
     let Some(user) = verified else {
-        if let Some(ip) = peer_ip {
-            state.throttle.record_failure(ip, now);
-        }
         return command_error_response(&CommandError::Unauthorized);
     };
 
@@ -1668,10 +1694,8 @@ async fn change_password(
     auth: Authed,
     Json(params): Json<ChangePasswordParams>,
 ) -> Response {
-    if params.new_password.is_empty() {
-        return command_error_response(&CommandError::BadRequest(
-            "new password must not be empty".to_string(),
-        ));
+    if let Err(e) = crate::command::validate_password(&params.new_password) {
+        return command_error_response(&e);
     }
 
     let user = auth.user;
@@ -1680,7 +1704,12 @@ async fn change_password(
     };
 
     // Verify the current password (blocking argon2) off the async worker,
-    // mirroring the login handler.
+    // mirroring the login handler and bounded by the same semaphore so this
+    // authenticated path can't be used to spike Argon2 memory either.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let old = params.old_password.clone();
     let verified =

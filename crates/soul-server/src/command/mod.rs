@@ -353,6 +353,25 @@ pub fn bootstrap_admin_if_empty(
     Ok(true)
 }
 
+/// Minimum password length. A floor (not a complexity policy) so a
+/// network-exposed admin can't be seeded with a one-character password; the
+/// Argon2id hash and the per-IP login throttle do the rest.
+pub(crate) const MIN_PASSWORD_LEN: usize = 8;
+
+/// Reject a password shorter than [`MIN_PASSWORD_LEN`]. Shared by `user-add`,
+/// `user-passwd`, the self-service change-password endpoint, and (via
+/// `user-add`) the env admin bootstrap, so every path that sets a password
+/// enforces the same floor. Length is counted in bytes, which only ever
+/// over-counts multibyte input, so it never admits a shorter password.
+pub(crate) fn validate_password(password: &str) -> Result<(), CommandError> {
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(CommandError::BadRequest(format!(
+            "password must be at least {MIN_PASSWORD_LEN} characters"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,7 +447,7 @@ mod tests {
         };
         let out = AdminCommand::UserAdd {
             name: "bob".into(),
-            password: "pw".into(),
+            password: "password".into(),
             caps: vec![Capability::Stream],
         }
         .run(&ctx)
@@ -445,7 +464,7 @@ mod tests {
     #[test]
     fn bootstrap_seeds_a_full_admin_into_an_empty_store() {
         let users = MemUsers::default();
-        let created = bootstrap_admin_if_empty(&users, "root", "pw").unwrap();
+        let created = bootstrap_admin_if_empty(&users, "root", "password").unwrap();
         assert!(created, "an empty store is seeded");
         let rows = users.list();
         assert_eq!(rows.len(), 1);
@@ -463,7 +482,7 @@ mod tests {
         users
             .add_user("existing", "pw", &[Capability::Stream])
             .unwrap();
-        let created = bootstrap_admin_if_empty(&users, "root", "pw").unwrap();
+        let created = bootstrap_admin_if_empty(&users, "root", "password").unwrap();
         assert!(!created, "a non-empty store is left untouched");
         assert_eq!(users.list().len(), 1, "no second user was added");
         assert!(
@@ -498,14 +517,14 @@ mod tests {
         };
         AdminCommand::UserAdd {
             name: "a".into(),
-            password: "pw".into(),
+            password: "password".into(),
             caps: vec![],
         }
         .run(&ctx)
         .unwrap();
         let err = AdminCommand::UserAdd {
             name: "a".into(),
-            password: "pw".into(),
+            password: "password".into(),
             caps: vec![],
         }
         .run(&ctx)
@@ -581,7 +600,7 @@ mod tests {
         // Try to create a user holding `*` while only holding users:manage.
         let err = AdminCommand::UserAdd {
             name: "x".into(),
-            password: "pw".into(),
+            password: "password".into(),
             caps: vec![Capability::All],
         }
         .run(&ctx)
@@ -629,7 +648,7 @@ mod tests {
         // Operator creates an all-capped user: allowed.
         AdminCommand::UserAdd {
             name: "x".into(),
-            password: "pw".into(),
+            password: "password".into(),
             caps: vec![Capability::All],
         }
         .run(&ctx)
@@ -657,7 +676,7 @@ mod tests {
         assert!(matches!(
             AdminCommand::UserPasswd {
                 id: admin,
-                new_password: "x".into()
+                new_password: "password".into()
             }
             .run(&ctx)
             .unwrap_err(),

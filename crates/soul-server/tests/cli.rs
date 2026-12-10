@@ -46,10 +46,10 @@ fn admin_user_add_creates_a_verifiable_admin() {
     let db = dir.path().join("u.json");
     let config = write_config(dir.path(), &db);
 
-    run_stdin(&config, &["admin", "user-add", "bob"], "pw\n").success();
+    run_stdin(&config, &["admin", "user-add", "bob"], "password\n").success();
 
     let store = FileUsers::open(&db).unwrap();
-    let id = store.verify("bob", "pw").expect("bob should verify");
+    let id = store.verify("bob", "password").expect("bob should verify");
     // First user is forced to the admin capability.
     let caps = store.list().into_iter().find(|u| u.id == id).unwrap().caps;
     assert_eq!(caps, vec![soul_server::capability::Capability::All]);
@@ -61,11 +61,11 @@ fn admin_user_list_shows_added_users() {
     let db = dir.path().join("u.json");
     let config = write_config(dir.path(), &db);
 
-    run_stdin(&config, &["admin", "user-add", "bob"], "pw\n").success();
+    run_stdin(&config, &["admin", "user-add", "bob"], "password\n").success();
     run_stdin(
         &config,
         &["admin", "user-add", "carol", "--cap", "stream"],
-        "pw\n",
+        "password\n",
     )
     .success();
 
@@ -87,11 +87,11 @@ fn admin_user_set_caps_and_remove() {
     let db = dir.path().join("u.json");
     let config = write_config(dir.path(), &db);
 
-    run_stdin(&config, &["admin", "user-add", "admin"], "pw\n").success();
+    run_stdin(&config, &["admin", "user-add", "admin"], "password\n").success();
     run_stdin(
         &config,
         &["admin", "user-add", "dave", "--cap", "stream"],
-        "pw\n",
+        "password\n",
     )
     .success();
 

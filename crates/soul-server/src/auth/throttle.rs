@@ -99,6 +99,38 @@ impl LoginThrottle {
         }
     }
 
+    /// Atomically check-and-reserve an attempt slot for `ip`: if fewer than
+    /// [`MAX_FAILURES`] attempts are recorded in the window, record THIS attempt
+    /// now (before the slow Argon2 verify runs) and return `true`; otherwise
+    /// return `false` without recording. The caller MUST [`clear`](Self::clear)
+    /// on success so a legitimate login does not count against the window.
+    ///
+    /// Recording up front, under the same lock as the check, is what makes a
+    /// concurrent burst safe: with the old check-then-act pattern (`allowed`
+    /// before the verify, `record_failure` after), hundreds of simultaneous
+    /// requests all read the same pre-attempt count, all sail past the gate, and
+    /// all spawn an Argon2 verify before any of them records a failure, so the
+    /// per-IP cap was defeated and the box could be driven to OOM. Here the
+    /// (N+1)th in-flight attempt past the cap is rejected immediately.
+    pub fn try_begin(&self, ip: IpAddr, now: u64) -> bool {
+        let mut map = self.lock();
+        let times = map.entry(ip).or_default();
+        times.retain(|&t| now.saturating_sub(t) < WINDOW_SECS);
+        if times.len() >= MAX_FAILURES {
+            return false;
+        }
+        times.push(now);
+        // Same memory bound as `record_failure`: an attacker spraying one-shot
+        // attempts from many addresses can't accumulate stale entries past the cap.
+        if map.len() > MAX_TRACKED_IPS {
+            map.retain(|_, times| {
+                times.retain(|&t| now.saturating_sub(t) < WINDOW_SECS);
+                !times.is_empty()
+            });
+        }
+        true
+    }
+
     /// Forget an IP's failures (called on a successful login).
     pub fn clear(&self, ip: IpAddr) {
         self.lock().remove(&ip);
@@ -135,6 +167,30 @@ mod tests {
             !t.allowed(addr, now),
             "an IP over the failure cap is throttled"
         );
+    }
+
+    #[test]
+    fn try_begin_reserves_up_front_so_a_concurrent_burst_cannot_exceed_the_cap() {
+        let t = LoginThrottle::new();
+        let now = 1_000;
+        let addr = ip(1);
+
+        // Simulate a burst that all arrives before any verify finishes: with the
+        // old allowed()-then-record pattern every one of these would pass, because
+        // none records until it completes. try_begin records up front, so exactly
+        // MAX_FAILURES are admitted and the rest are rejected immediately.
+        let admitted = (0..MAX_FAILURES * 5)
+            .filter(|_| t.try_begin(addr, now))
+            .count();
+        assert_eq!(
+            admitted, MAX_FAILURES,
+            "a concurrent burst is capped at MAX_FAILURES, not the burst size"
+        );
+        assert!(!t.try_begin(addr, now), "further attempts stay rejected");
+
+        // A success clears the pessimistic record, so the IP recovers.
+        t.clear(addr);
+        assert!(t.try_begin(addr, now), "a cleared IP can begin again");
     }
 
     #[test]

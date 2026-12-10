@@ -195,7 +195,7 @@ display-info = "0.5"
 # Per-device listening history engine: the in-memory play-event log this app
 # persists to history.bin. Recording is opt-in (Config::history_enabled); see
 # app/src/history/mod.rs for the store that wraps it.
-soul-audio-history = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
+soul-audio-history = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
 
 [dev-dependencies]
 # The counting pass-through allocator, for the `#[ignore]`d 1M-track profiling run

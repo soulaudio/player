@@ -36,7 +36,7 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
-  "https://github.com/soulaudio/soul-audio-core",
+  "https://github.com/soulaudio/core",
   # The Rune UI framework is consumed as a pinned git rev: it is pre-release and
   # not published to crates.io, so there is no registry version to depend on.
   "https://github.com/anomalyco/rune",

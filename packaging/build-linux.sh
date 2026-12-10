@@ -65,7 +65,7 @@ mkdir -p "$root/packaging/deb/generated"
   echo "soul-player ($version) stable; urgency=medium"
   echo
   echo "  * Soul Player $version."
-  echo "    Release notes: https://github.com/soulaudio/soul-player-ng/releases/tag/v$version"
+  echo "    Release notes: https://github.com/soulaudio/player/releases/tag/v$version"
   echo
   echo " -- datadir s. r. o. <hello@datadir.co>  $(date -R)"
 } | gzip -9n > "$root/packaging/deb/generated/changelog.gz"

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 /// The GitHub repository (owner/name) that bug reports are filed against.
-pub(crate) const ISSUE_REPO: &str = "soulaudio/soul-player-ng";
+pub(crate) const ISSUE_REPO: &str = "soulaudio/player";
 
 /// GitHub's practical ~8192-byte request-URI cap. We budget the issue URL by its
 /// LOGGED-OUT, login-redirect-wrapped length (see [`login_wrapped_len`]) against

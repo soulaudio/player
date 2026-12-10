@@ -23,7 +23,7 @@ out=${2:?usage: stage-linux.sh <deb> <out-dir>}
 [ -f "$deb" ] || { echo "no such .deb: $deb" >&2; exit 1; }
 
 bin_name=soul-player
-app_id=co.soulaudio.soulplayer
+app_id=co.soulaudio.player
 
 rm -rf "$out"
 mkdir -p "$out"

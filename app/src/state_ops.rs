@@ -1570,7 +1570,7 @@ pub(crate) fn set_loudness_sort(s: &mut State, key: LoudnessKey) {
 ///
 /// `streaming` marks a streaming-scan partial (append-only): it keeps the durable
 /// cover textures rather than clearing them all, so on-screen covers don't flicker on
-/// every partial (soul-player-ng#534); the terminal `apply_watch` at scan end passes
+/// every partial (player#534); the terminal `apply_watch` at scan end passes
 /// `streaming = false` for the authoritative clear.
 ///
 /// `settled` marks whether this call is the library's final, settled state for this
@@ -1589,7 +1589,7 @@ pub(crate) fn reapply_sort(s: &mut State, streaming: bool, settled: bool) {
         sort_by_loudness(&mut s.library, key);
     }
     // A streaming-scan partial (append-only) keeps the durable cover textures rather than
-    // clearing them all, so on-screen covers don't flicker on every partial (soul-player-ng#534);
+    // clearing them all, so on-screen covers don't flicker on every partial (player#534);
     // the final `apply_watch` at scan end passes `streaming = false` for the authoritative clear.
     if streaming {
         s.media.rebind_library_streaming(&s.host);

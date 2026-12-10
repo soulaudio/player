@@ -1,7 +1,7 @@
 # soul-server
 
 A self-hostable remote source server for
-[Soul Audio](https://github.com/soulaudio/soul-player-ng): point it at your music and it
+[Soul Audio](https://github.com/soulaudio/player): point it at your music and it
 serves that library (bit-perfect HTTP Range streaming plus cover thumbnails) to Soul Audio
 clients over an OAuth-authenticated API, with a built-in web admin UI at `/admin`. One
 binary with the UI embedded.
@@ -31,7 +31,7 @@ Then open `http://localhost:8080/admin`.
 
 ## Full guide
 
-[docs/SERVER.md](https://github.com/soulaudio/soul-player-ng/blob/main/docs/SERVER.md) is
+[docs/SERVER.md](https://github.com/soulaudio/player/blob/main/docs/SERVER.md) is
 the complete, drift-checked reference: configuration, user management, Docker, systemd,
 running behind a TLS reverse proxy, and the `/v0` wire protocol.
 

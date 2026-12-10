@@ -73,7 +73,7 @@ pub fn data_paths() -> Vec<PathBuf> {
     if cfg!(target_os = "macos")
         && let Some(lib) = dirs::home_dir().map(|h| h.join("Library"))
     {
-        let id = "co.soulaudio.soulplayer";
+        let id = "co.soulaudio.player";
         v.push(
             lib.join("Saved Application State")
                 .join(format!("{id}.savedState")),
@@ -98,7 +98,7 @@ pub fn ours(p: &Path) -> bool {
         && (name == "soul-player"
             || name == "soul player"
             || name == "soul player.app"
-            || name.starts_with("co.soulaudio.soulplayer")
+            || name.starts_with("co.soulaudio.player")
             || (name.starts_with("soul-player") && name.ends_with(".appimage"))
             || name == "soul-player.appimage")
 }
@@ -109,7 +109,7 @@ pub fn app_removal() -> AppRemoval {
         return AppRemoval::Nothing;
     }
     if crate::in_flatpak() {
-        return AppRemoval::PackageManager("flatpak uninstall co.soulaudio.soulplayer".into());
+        return AppRemoval::PackageManager("flatpak uninstall co.soulaudio.player".into());
     }
     if let Some(img) = std::env::var_os("APPIMAGE") {
         return AppRemoval::AppImage(img.into());
@@ -333,8 +333,8 @@ mod tests {
         for p in [
             "/Users/me/Library/Application Support/soul-player",
             "/Users/me/Library/Logs/Soul Player",
-            "/Users/me/Library/Caches/co.soulaudio.soulplayer",
-            "/Users/me/Library/Preferences/co.soulaudio.soulplayer.plist",
+            "/Users/me/Library/Caches/co.soulaudio.player",
+            "/Users/me/Library/Preferences/co.soulaudio.player.plist",
             "/Applications/Soul Player.app",
             "/home/me/Applications/Soul-Player.AppImage",
             "/home/me/Downloads/soul-player-rune_0.4.3_x86_64.AppImage",

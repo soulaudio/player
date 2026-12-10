@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-METAINFO = HERE / "co.soulaudio.soulplayer.metainfo.xml"
+METAINFO = HERE / "co.soulaudio.player.metainfo.xml"
 NOTES_SCRIPT = HERE / "../../.github/scripts/release-notes.py"
 
 

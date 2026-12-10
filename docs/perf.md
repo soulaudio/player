@@ -1,6 +1,6 @@
 # Performance suite
 
-soul-player-ng's performance suite lives under `app/src/perf/` (`nav.rs`, `queue.rs`,
+player's performance suite lives under `app/src/perf/` (`nav.rs`, `queue.rs`,
 `scans.rs`, `load.rs`). Every bench is a normal `#[cfg(test)] #[ignore]`
 test in the `soul-player-rune` binary, so it never runs as part of a plain `cargo test`
 and only runs on demand, in release mode, via `cargo xtask perf`.

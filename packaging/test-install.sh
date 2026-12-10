@@ -59,7 +59,7 @@ installer() {
 
 MAC_APP="/Applications/Soul Player.app"
 APPIMAGE_BIN="$HOME/.local/bin/soul-player"
-DESKTOP_FILE="$HOME/.local/share/applications/co.soulaudio.soulplayer.desktop"
+DESKTOP_FILE="$HOME/.local/share/applications/co.soulaudio.player.desktop"
 
 if [ "$MODE" = macos ]; then
 	DATA="$HOME/Library/Application Support/soul-player"

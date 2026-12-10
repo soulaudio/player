@@ -49,7 +49,7 @@ def asset_url(repo: str, tag: str, artifact: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate the updater latest.json.")
     ap.add_argument("--meta-dir", required=True, help="dir of <key>.meta.json sidecars")
-    ap.add_argument("--repo", required=True, help="owner/name, e.g. soulaudio/soul-player-ng")
+    ap.add_argument("--repo", required=True, help="owner/name, e.g. soulaudio/player")
     ap.add_argument("--tag", required=True, help="release tag, e.g. v0.2.0")
     ap.add_argument("--version", required=True, help="semver, e.g. 0.2.0")
     ap.add_argument("--pub-date", required=True, help="RFC 3339, e.g. 2026-11-10T12:00:00Z")

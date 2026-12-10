@@ -1,6 +1,6 @@
 # Install
 
-Downloads are on the [releases page](https://github.com/soulaudio/soul-player-ng/releases/latest).
+Downloads are on the [releases page](https://github.com/soulaudio/player/releases/latest).
 
 On Linux and macOS, one command picks the right package for your system,
 verifies its checksum and installs it; run it again to update:

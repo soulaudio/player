@@ -1,4 +1,4 @@
-//! Change-scoped quality gate for soul-player-ng.
+//! Change-scoped quality gate for player.
 //!
 //! -ng is six independent cargo workspaces (each with its own Cargo.lock). We
 //! route the changed files to the affected workspaces and run fmt/clippy/test

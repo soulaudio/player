@@ -48,7 +48,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-APP_REPO = "soulaudio/soul-player-ng"
+APP_REPO = "soulaudio/player"
 TAP = "soulaudio/homebrew-tap"
 # Local brew tests on this machine (macOS), or rely on the tap's cask-ci for the
 # Mac part, including after each merge (--no-brew, what the release uses).

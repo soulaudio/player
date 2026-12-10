@@ -506,7 +506,7 @@ fn remote_track_composes_with_a_playlist_locator_and_greys_when_disabled() {
     );
 }
 
-/// Regression (soul-player-ng#533): a connected remote album's cover must FETCH from the server.
+/// Regression (player#533): a connected remote album's cover must FETCH from the server.
 /// Builds the `MediaStore` exactly as the app's `store_wrapper::rebind_library` does and requests
 /// the remote album's `AlbumCover`. The bug: the store is built over the local+remote AGGREGATE
 /// core library, so core's `retrieve` resolves `album_id_for(remote) = Some` and takes the LOCAL

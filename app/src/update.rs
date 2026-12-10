@@ -48,8 +48,7 @@ const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMwNE
 /// always resolves to the newest published release, so this URL never changes
 /// across versions. The release CI publishes `latest.json` (the update manifest)
 /// as a release asset.
-const ENDPOINT: &str =
-    "https://github.com/soulaudio/soul-player-ng/releases/latest/download/latest.json";
+const ENDPOINT: &str = "https://github.com/soulaudio/player/releases/latest/download/latest.json";
 
 /// How often a running app re-checks. Sparkle's default is a day; a music player
 /// is often left open for days, so twice a day, which is still one small static

@@ -31,7 +31,7 @@ Windows, macOS, and Linux. Phones are out of scope.
 
 ## Install
 
-From the [releases page](https://github.com/soulaudio/soul-player-ng/releases/latest):
+From the [releases page](https://github.com/soulaudio/player/releases/latest):
 a `-setup.exe` for Windows, a universal `.dmg` for macOS, and `.deb`, `.rpm`,
 `.AppImage` or Flatpak for Linux (x86_64 and aarch64, glibc 2.35+).
 

@@ -28,14 +28,14 @@
 #
 # Regenerate the crate sources with packaging/flathub/generate-sources.sh
 # whenever app/Cargo.lock changes; CI fails if they disagree.
-app-id: co.soulaudio.soulplayer
+app-id: co.soulaudio.player
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 command: soul-player
 
 finish-args:
-  # Kept identical to packaging/flatpak/co.soulaudio.soulplayer.yml, see there
+  # Kept identical to packaging/flatpak/co.soulaudio.player.yml, see there
   # for why each one is needed. A test fails if the two lists diverge.
   - --socket=wayland
   - --socket=fallback-x11
@@ -82,21 +82,21 @@ modules:
       # and fail to find a single crate.
       - cargo build --release --offline --manifest-path app/Cargo.toml
       - install -Dm755 app/target/release/soul-player /app/bin/soul-player
-      - install -Dm644 packaging/flathub/co.soulaudio.soulplayer.desktop
-        /app/share/applications/co.soulaudio.soulplayer.desktop
+      - install -Dm644 packaging/flathub/co.soulaudio.player.desktop
+        /app/share/applications/co.soulaudio.player.desktop
       # The 512x512 icon: Flathub requires SVG or at least 256x256, and this is
       # the same artwork cargo-packager uses for every other package.
       - install -Dm644 app/icons/icon.png
-        /app/share/icons/hicolor/512x512/apps/co.soulaudio.soulplayer.png
+        /app/share/icons/hicolor/512x512/apps/co.soulaudio.player.png
       - install -Dm644 app/icons/128x128.png
-        /app/share/icons/hicolor/128x128/apps/co.soulaudio.soulplayer.png
+        /app/share/icons/hicolor/128x128/apps/co.soulaudio.player.png
       # Installed from the repo rather than copied in here, so the store listing
       # and the bundle cannot describe different releases.
-      - install -Dm644 packaging/flatpak/co.soulaudio.soulplayer.metainfo.xml
-        /app/share/metainfo/co.soulaudio.soulplayer.metainfo.xml
+      - install -Dm644 packaging/flatpak/co.soulaudio.player.metainfo.xml
+        /app/share/metainfo/co.soulaudio.player.metainfo.xml
     sources:
       - type: git
-        url: https://github.com/soulaudio/soul-player-ng.git
+        url: https://github.com/soulaudio/player.git
         tag: v0.4.6
         commit: 0000000000000000000000000000000000000000
 

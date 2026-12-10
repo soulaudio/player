@@ -1,7 +1,7 @@
 # soul-server admin: command layer + capabilities + web UI (design)
 
 **Status:** approved in conversation 2026-12-06 (decisions below).
-**Repo:** `soul-player-ng` only (`crates/soul-server` + new `crates/soul-server/admin-ui`). No core change.
+**Repo:** `player` only (`crates/soul-server` + new `crates/soul-server/admin-ui`). No core change.
 **Branch:** `feat/soul-server-admin` (suggested; this doc is written on `feat/remote-track-source-tooltip` and should move to its own branch before implementation).
 **Motivation:** today `soul-server` is a read-only streaming backend whose only admin surface is a
 `soul-server user add` CLI subcommand, whose library is scanned once at startup (no upload, no rescan),

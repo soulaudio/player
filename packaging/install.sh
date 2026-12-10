@@ -35,7 +35,7 @@ set -eu
 # Colour variables, empty until detect_term (below) resolves them.
 ACCENT='' BOLD='' GREEN='' RED='' RESET=''
 
-REPO="${SOUL_PLAYER_REPO:-soulaudio/soul-player-ng}"
+REPO="${SOUL_PLAYER_REPO:-soulaudio/player}"
 # SOUL_PLAYER_RELEASES_URL points the script at a mirror laid out like a GitHub
 # releases page (latest/download/..., download/<tag>/...). The release workflow
 # uses it to run this exact script against a release before it is published.
@@ -314,7 +314,7 @@ sudo_if_needed() {
 
 MAC_APP="/Applications/Soul Player.app"
 APPIMAGE_BIN="${HOME}/.local/bin/soul-player"
-DESKTOP_FILE="${HOME}/.local/share/applications/co.soulaudio.soulplayer.desktop"
+DESKTOP_FILE="${HOME}/.local/share/applications/co.soulaudio.player.desktop"
 
 # ---------------------------------------------------------------- uninstall ---
 
@@ -342,7 +342,7 @@ uninstall() {
 		# Kept in step with data_paths() in app/src/uninstall.rs.
 		if [ "$os" = Darwin ]; then
 			lib="${HOME}/Library"
-			id=co.soulaudio.soulplayer
+			id=co.soulaudio.player
 			set -- "${lib}/Application Support/soul-player" "${lib}/Caches/soul-player" \
 				"${lib}/Logs/Soul Player" "${lib}/Saved Application State/${id}.savedState" \
 				"${lib}/Preferences/${id}.plist" "${lib}/Caches/${id}" "${lib}/HTTPStorages/${id}"
@@ -543,13 +543,13 @@ case "$kind" in
 		# and an update that fails leaves the old one working.
 		install -m 0755 "${tmp}/${asset}" "${bindir}/.soul-player.new"
 		mv -f "${bindir}/.soul-player.new" "${bindir}/soul-player"
-		cat >"${appdir}/co.soulaudio.soulplayer.desktop" <<-DESKTOP
+		cat >"${appdir}/co.soulaudio.player.desktop" <<-DESKTOP
 			[Desktop Entry]
 			Type=Application
 			Name=Soul Player
 			Comment=Play your music library, gapless and bit-perfect
 			Exec=${bindir}/soul-player %U
-			Icon=co.soulaudio.soulplayer
+			Icon=co.soulaudio.player
 			Categories=AudioVideo;Audio;Player;
 			Terminal=false
 		DESKTOP

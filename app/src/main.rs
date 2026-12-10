@@ -1204,6 +1204,11 @@ struct State {
     /// The chosen output device (persisted), rendered by Settings → Output;
     /// `None` = follow the system default. Applies to the next playback session.
     output_device: Option<String>,
+    /// The live active device from the backend, distinct from the user's pinned
+    /// `output_device`: reflects both a manual pick AND a follow-default auto-switch,
+    /// refreshed every tick from [`soul_player_host::PlayerHandle::output_device`].
+    /// `None` = the system default is in effect.
+    output_device_active: Option<String>,
     /// The output devices enumerated from the host, the picker's choices. Enumerated
     /// OFF the UI thread (cpal's WASAPI enumeration can take seconds on a Bluetooth-heavy
     /// system) and refreshed on a loop, so this starts seeded with just the selected device
@@ -1588,6 +1593,10 @@ impl State {
         // device is plugged/unplugged. Seed with the currently-selected device so the picker
         // shows that one immediately; the refresh fills in the rest a moment later.
         let output_devices: Vec<String> = config::load_output_device().into_iter().collect();
+        // Seed the live active device from the host's config, read back before `host`
+        // moves into the struct literal below; the per-tick refresh in `apply` keeps
+        // this current as the pump switches (manual pick or follow-default).
+        let output_device_active = host.output_device();
         // Restore the persisted ReplayGain choice (defaults: Off, 0 dB); main()
         // has already pushed the same value to the host before the first spawn.
         let (replaygain_mode, replaygain_preamp) = config::load_replaygain();
@@ -1755,6 +1764,7 @@ impl State {
             // Restore the persisted device choice (None = system default); the
             // enumerated list came from `host` just above.
             output_device: config::load_output_device(),
+            output_device_active,
             output_devices,
             // Cleared when the first off-thread enumeration lands (see the device-refresh
             // loop in `main`); until then the picker shows a "scanning" row.
@@ -2996,6 +3006,11 @@ impl State {
                 }
                 // Mute lives in the backend (#105): reflect its `Tick.muted`.
                 self.muted = t.muted;
+                // The device actually in effect: a user pick or a follow-default
+                // auto-switch, both live in the host's `output_config`. Read back every
+                // tick so Settings' picker highlight and the signal-path popover show
+                // the device that is really playing, not just the pinned choice.
+                self.output_device_active = self.host.output_device();
                 self.shuffle = t.shuffle;
                 self.repeat = t.repeat;
                 // The menu bar's Shuffle / Repeat / Mute checkmarks follow.

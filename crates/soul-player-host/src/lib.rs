@@ -2381,6 +2381,17 @@ impl PlayerHandle {
             .device = name;
     }
 
+    /// The output device currently in effect (what the pump is using), which reflects
+    /// both a user pick and a follow-default auto-switch. None = system default.
+    pub fn output_device(&self) -> Option<String> {
+        self.inner
+            .output_config
+            .lock()
+            .expect("output config mutex")
+            .device
+            .clone()
+    }
+
     /// The available output device names on this host, for a device picker. Empty
     /// if the host exposes none (e.g. a headless CI machine). Delegates to
     /// [`soul_audio_desktop::output_device_names`].

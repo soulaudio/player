@@ -26,6 +26,11 @@ pre-commit:
     # Prose style: no em dashes. A cheap grep, kept separate from the Rust gate.
     em-dashes:
       run: sh scripts/check-em-dashes.sh
+    # Secret scan over the staged diff, so a leaked credential is stopped before
+    # the commit instead of after. Best-effort: skips (with a hint) if gitleaks
+    # is not installed. The authoritative gate is the CI - Security gitleaks job.
+    secrets:
+      run: sh scripts/gitleaks-precommit.sh
 
 # Thorough gate before pushing: fmt + offline cargo-deny (bans/licenses/sources,
 # no network), then clippy + tests for the changed workspaces, plus the always-on

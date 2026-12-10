@@ -84,6 +84,31 @@ jobs:
       - name: Scan for committed secrets
         run: gitleaks dir . --redact --no-banner --verbose
 
+  npm-audit:
+    name: npm deps (Trivy, soul-server admin UI)
+    runs-on: ubuntu-latest
+    # cargo-audit/OSV cover the Rust lockfiles; the admin UI is an npm/Vite app
+    # embedded into the server binary, so its package-lock.json needs its own
+    # vuln gate. Trivy reads the lockfile directly (no install). `--ignore-unfixed`
+    # so an advisory with no fix yet cannot wedge merges; it still surfaces in the
+    # OSV job below. Trivy fetches a fresh vuln DB at run time.
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Trivy
+        run: |
+          curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
+          sudo mv trivy /usr/local/bin/
+      - name: Scan the admin-ui lockfile (fixable HIGH/CRITICAL)
+        run: |
+          trivy fs \
+            --scanners vuln \
+            --ignore-unfixed \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --no-progress \
+            --format table \
+            crates/soul-server/admin-ui
+
   # ---- Informational (surface, never block on transitive/dev noise) --------
 
   osv-scanner:
@@ -108,7 +133,8 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           osv-scanner scan source \
             -L Cargo.lock \
-            -L app/Cargo.lock 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+            -L app/Cargo.lock \
+            -L crates/soul-server/admin-ui/package-lock.json 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   sbom:
@@ -122,3 +148,28 @@ jobs:
           format: cyclonedx-json
           output-file: sbom.cdx.json
           artifact-name: sbom.cdx.json
+
+  published-image:
+    name: published server image (Trivy, weekly)
+    # The build-time gate (CD - Server image / CD - Server release) scans the
+    # image as it is built, but a PUBLISHED image accumulates base-image CVEs
+    # disclosed after release, which no PR can catch. The weekly schedule scans
+    # the live :latest so a maintainer is alerted by a red run to cut a patch.
+    # Scheduled only: on a push/PR there is nothing newly published to scan.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Trivy
+        run: |
+          curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
+          sudo mv trivy /usr/local/bin/
+      - name: Scan ghcr.io/soulaudio/soul-server:latest (fixable HIGH/CRITICAL)
+        run: |
+          trivy image \
+            --scanners vuln \
+            --ignore-unfixed \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --no-progress \
+            --format table \
+            ghcr.io/soulaudio/soul-server:latest

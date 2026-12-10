@@ -69,6 +69,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Trivy for the image vuln scan: both the dry-run and the real path scan
+      # the amd64 image before anything is published. Pinned binary (no new
+      # pinned Action); the vuln DB is fetched fresh at scan time.
+      - name: Install Trivy
+        run: |
+          curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
+          sudo mv trivy /usr/local/bin/
+
       # Dry run: build only amd64, load it, and prove it actually runs.
       - name: Build amd64 image (dry run)
         if: needs.guard.outputs.dry_run == 'true'
@@ -80,6 +88,11 @@ jobs:
           load: true
           tags: soul-server:ci
           build-args: VERSION=${{ needs.guard.outputs.version }}
+      - name: Scan the image (dry run; Trivy, fixable HIGH/CRITICAL)
+        if: needs.guard.outputs.dry_run == 'true'
+        run: |
+          trivy image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
+            --exit-code 1 --no-progress --format table soul-server:ci
       - name: Smoke-test the image (dry run)
         if: needs.guard.outputs.dry_run == 'true'
         run: |
@@ -98,6 +111,27 @@ jobs:
           docker logs soul | grep -q "seeded admin" && echo "env admin bootstrap ran"
           docker rm -f soul
 
+      # Real release: scan before publishing. Build amd64 with load (cached via
+      # the GHA buildx cache so the multi-arch push below reuses these layers
+      # instead of recompiling amd64), scan it, and only then build + push.
+      - name: Build amd64 image for scanning (real)
+        if: needs.guard.outputs.dry_run == 'false'
+        uses: docker/build-push-action@v6.18.0
+        with:
+          context: .
+          file: crates/soul-server/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: soul-server:scan
+          build-args: VERSION=${{ needs.guard.outputs.version }}
+          cache-to: type=gha,mode=max
+          cache-from: type=gha
+      - name: Scan the image (real; Trivy, fixable HIGH/CRITICAL)
+        if: needs.guard.outputs.dry_run == 'false'
+        run: |
+          trivy image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
+            --exit-code 1 --no-progress --format table soul-server:scan
+
       # Real release: build + push both arches as one multi-arch manifest.
       - name: Build and push multi-arch image
         id: push
@@ -114,6 +148,8 @@ jobs:
           build-args: VERSION=${{ needs.guard.outputs.version }}
           provenance: true
           sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Attest image provenance
         if: needs.guard.outputs.dry_run == 'false'
         uses: actions/attest-build-provenance@v4.2.2

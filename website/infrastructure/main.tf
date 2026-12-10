@@ -10,7 +10,7 @@
 # apex and www records stay in the DNS slice, pointing at a different pull
 # zone (the marketing site).
 #
-# .github/workflows/site.yml uploads the build into the storage zone and
+# .github/workflows/cd-site.yml uploads the build into the storage zone and
 # purges this pull zone. The secrets it needs come out of outputs.tf.
 
 resource "bunnynet_storage_zone" "player" {

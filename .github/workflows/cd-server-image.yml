@@ -1,4 +1,4 @@
-name: Server image
+name: CD - Server image
 
 # Keeps the soul-server container build honest: builds the image and proves it
 # runs (admin bootstrap + /v0/ping + /admin). Scoped to the inputs that can break
@@ -15,7 +15,7 @@ on:
       - 'crates/soul-server/src/bin/**'
       - 'crates/soul-server/src/admin_ui.rs'
       - 'Cargo.lock'
-      - '.github/workflows/server-image.yml'
+      - '.github/workflows/cd-server-image.yml'
   pull_request:
     paths:
       - 'crates/soul-server/Dockerfile'
@@ -24,7 +24,7 @@ on:
       - 'crates/soul-server/src/bin/**'
       - 'crates/soul-server/src/admin_ui.rs'
       - 'Cargo.lock'
-      - '.github/workflows/server-image.yml'
+      - '.github/workflows/cd-server-image.yml'
 
 permissions:
   contents: read

@@ -3,44 +3,26 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/ci.yml':
+    '.github/workflows/cd-flathub.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/setup-node@v5.0.0'
-        - 'swatinem/rust-cache@v2.9.3'
-    '.github/workflows/flathub.yml':
-        - 'actions/checkout@v7.0.1'
-    '.github/workflows/homebrew.yml':
+    '.github/workflows/cd-homebrew.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/create-github-app-token@v3.3.0'
-    '.github/workflows/infrastructure.yml':
-        - 'actions/checkout@v7.0.1'
-        - 'hashicorp/setup-terraform@v3.1.2'
-    '.github/workflows/installer.yml':
+    '.github/workflows/cd-installer.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v4.3.0'
-    '.github/workflows/perf.yml':
-        - 'actions/checkout@v7.0.1'
-        - 'actions/upload-artifact@v4.6.2'
-        - 'swatinem/rust-cache@v2.9.3'
-    '.github/workflows/pr-title.yml': []
-    '.github/workflows/quality.yml':
-        - 'actions/checkout@v7.0.1'
-    '.github/workflows/release.yml':
+    '.github/workflows/cd-release.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v4.3.0'
         - 'actions/upload-artifact@v4.6.2'
-    '.github/workflows/rollback-drill.yml':
+    '.github/workflows/cd-rollback-drill.yml':
         - 'actions/checkout@v7.0.1'
-    '.github/workflows/security.yml':
-        - 'actions/checkout@v7.0.1'
-        - 'anchore/sbom-action@v0.24.3'
-        - 'taiki-e/install-action@v2.90.1'
-    '.github/workflows/server-image.yml':
+    '.github/workflows/cd-server-image.yml':
         - 'actions/checkout@v7.0.1'
         - 'docker/build-push-action@v6.18.0'
         - 'docker/setup-buildx-action@v3.11.1'
-    '.github/workflows/server-release.yml':
+    '.github/workflows/cd-server-release.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v4.3.0'
@@ -51,12 +33,30 @@ workflows:
         - 'docker/setup-buildx-action@v3.11.1'
         - 'docker/setup-qemu-action@v3.6.0'
         - 'swatinem/rust-cache@v2.9.3'
-    '.github/workflows/site.yml':
+    '.github/workflows/cd-site.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v5.0.0'
         - 'hashicorp/setup-terraform@v3.1.2'
-    '.github/workflows/verify-lockfile.yml':
+    '.github/workflows/ci-infrastructure.yml':
         - 'actions/checkout@v7.0.1'
+        - 'hashicorp/setup-terraform@v3.1.2'
+    '.github/workflows/ci-main.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v5.0.0'
+        - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/ci-perf.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v4.6.2'
+        - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/ci-quality.yml':
+        - 'actions/checkout@v7.0.1'
+    '.github/workflows/ci-security.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'anchore/sbom-action@v0.24.3'
+        - 'taiki-e/install-action@v2.90.1'
+    '.github/workflows/ci-verify-lockfile.yml':
+        - 'actions/checkout@v7.0.1'
+    '.github/workflows/pr-title.yml': []
 dependencies:
     'actions/attest-build-provenance@v4.2.2':
         ref: 'v4.2.2'

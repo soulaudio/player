@@ -1,4 +1,4 @@
-name: Server release
+name: CD - Server release
 
 # Releases the self-hostable `soul-server`: a multi-arch container image on GHCR
 # plus standalone Linux binaries on a GitHub Release. Independent of the desktop

@@ -23,7 +23,7 @@ which is the failure `dns/datadir-sites` was split out to avoid.
 
 ## Applying
 
-In CI, not from a laptop. `.github/workflows/infrastructure.yml` plans on a
+In CI, not from a laptop. `.github/workflows/ci-infrastructure.yml` plans on a
 pull request that touches this directory and applies when it lands on main, so
 the state in the shared bucket always matches what the repo says, and the
 credentials live in one place instead of in whoever applied last.
@@ -78,7 +78,7 @@ the next pipeline run will plan against whatever you left behind.
 
 ## What the deploy does with the outputs
 
-`.github/workflows/site.yml` reads `storage_zone`, `storage_password`,
+`.github/workflows/cd-site.yml` reads `storage_zone`, `storage_password`,
 `storage_endpoint` and `pullzone_id` from this state at deploy time (masking
 the password before it can reach a log line). That is why there are no
 `BUNNY_STORAGE_*` repository secrets: a zone recreated under a new name needs

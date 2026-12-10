@@ -1,5 +1,5 @@
 # These five values are exactly the repository secrets
-# .github/workflows/site.yml needs. After an apply:
+# .github/workflows/cd-site.yml needs. After an apply:
 #
 #   terraform output -raw storage_zone        -> BUNNY_STORAGE_ZONE
 #   terraform output -raw storage_password    -> BUNNY_STORAGE_PASSWORD

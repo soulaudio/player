@@ -98,13 +98,13 @@ artifact) decides whether a trend is worth acting on.
 
 ## Where CI runs it
 
-- `.github/workflows/ci.yml`, the `rune (native UI head)` job: one consolidated
+- `.github/workflows/ci-main.yml`, the `rune (native UI head)` job: one consolidated
   "Performance suite (PR tier, release)" step runs `cargo xtask perf --tier pr` under
   Xvfb on every PR and push to main. This is the hard gate: a failed invariant assert
   fails the job. A follow-up "Performance suite summary" step (runs even if the gate
   failed) scrapes the `PERF ` lines into a markdown table in the job's step summary, so
   the numbers are visible without digging through the raw log.
-- `.github/workflows/perf.yml`: a separate nightly-only workflow (cron + manual
+- `.github/workflows/ci-perf.yml`: a separate nightly-only workflow (cron + manual
   `workflow_dispatch`) that runs `cargo xtask perf --tier all`, which is still a hard
   gate on the same invariants, plus the slower `bench_nightly_*` scale reports the PR
   tier skips. Its summary step writes the same kind of markdown table to the step

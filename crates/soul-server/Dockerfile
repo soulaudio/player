@@ -40,7 +40,14 @@ LABEL org.opencontainers.image.title="soul-server" \
       org.opencontainers.image.source="https://github.com/soulaudio/soul-player-ng" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
+# Apply the base image's available security updates before installing the few
+# runtime extras. `apt-get upgrade` is deliberate (hadolint DL3005): a published
+# server image must ship the latest patched base packages, not whatever versions
+# the bookworm-slim tag was last rebuilt with. Without this the image carries the
+# fixable HIGH CVEs (libc, zlib, util-linux, pam, zstd) that the Trivy gate flags.
+# hadolint ignore=DL3005
 RUN apt-get update \
+ && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends ca-certificates wget \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --create-home --home-dir /home/soul soul \

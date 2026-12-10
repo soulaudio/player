@@ -1,4 +1,4 @@
-name: Infrastructure
+name: CI - Infrastructure
 
 # Terraform for player.soulaudio.co's Bunny CDN (website/infrastructure).
 #
@@ -14,11 +14,11 @@ on:
     branches: [main]
     paths:
       - "website/infrastructure/**"
-      - ".github/workflows/infrastructure.yml"
+      - ".github/workflows/ci-infrastructure.yml"
   pull_request:
     paths:
       - "website/infrastructure/**"
-      - ".github/workflows/infrastructure.yml"
+      - ".github/workflows/ci-infrastructure.yml"
   workflow_dispatch:
     inputs:
       destroy:

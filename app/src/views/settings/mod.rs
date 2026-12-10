@@ -265,6 +265,7 @@ pub(crate) use appearance::*;
 mod audio;
 pub(crate) use audio::*;
 mod history;
+mod radio;
 
 /// Music Data: the watched-folder set (+ Add Source / Rescan, one row per
 /// folder). Named like the original soul-player so the heading doesn't clash
@@ -719,8 +720,11 @@ fn managed_library_card(s: &State, p: &Palette) -> El {
 
 /// Output: a "System default" choice plus one button per enumerated output
 /// device, stacked vertically (device names can be long, and a host may expose
-/// many). The active choice (matching `State.output_device`, `None` = system
-/// default) is filled. Selecting a device applies to the NEXT playback session.
+/// many). The "System default" row is keyed off the pinned `State.output_device`
+/// (`None` = system default); each device row is highlighted against the LIVE
+/// active device, `State.output_device_active`, so a follow-default auto-switch
+/// shows up here too, not just a manual pick. Selecting a device applies to the
+/// NEXT playback session.
 fn output_card(s: &State, p: &Palette) -> El {
     let mut choices = col()
         .key("output-devices")
@@ -734,7 +738,7 @@ fn output_card(s: &State, p: &Palette) -> El {
             p,
         ));
     for (i, name) in s.output_devices.iter().enumerate() {
-        let active = s.output_device.as_deref() == Some(name.as_str());
+        let active = s.output_device_active.as_deref() == Some(name.as_str());
         choices = choices.child(device_button(
             name.clone(),
             s.output_transports.get(name).map(transport_caption),
@@ -765,6 +769,14 @@ fn output_card(s: &State, p: &Palette) -> El {
             p,
         ))
         .child(choices)
+        .child(switch_row(
+            "output-follow-default",
+            t!("settings.followDefault").to_string(),
+            t!("settings.followDefaultDesc").to_string(),
+            s.follow_default,
+            |s: &mut State| crate::set_follow_default(s, !s.follow_default),
+            p,
+        ))
 }
 
 /// Exclusive (bit-perfect) output: a toggle plus the live truth. When on and the
@@ -1691,7 +1703,8 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>, vp: crate::ui::View
                 .key("settings-content")
                 .gap(space::LG)
                 .child(music_data_card(s, p))
-                .child(history::listening_history_card(s, p));
+                .child(history::listening_history_card(s, p))
+                .child(radio::radio_card(s, p));
             // The Missing files card only shows when something is actually missing,
             // so the Sources page stays uncluttered on a healthy library.
             if !s.missing.is_empty() {
@@ -2999,6 +3012,87 @@ mod tests {
             airplay.label.as_deref(),
             Some("Living Room, AirPlay · not bit-perfect"),
             "screen readers hear the warning too"
+        );
+    }
+
+    /// The picker highlight follows the LIVE active device
+    /// (`State.output_device_active`, refreshed from the host every tick), not just
+    /// the pinned `State.output_device`: a follow-default auto-switch must show up
+    /// here too, not only a manual pick.
+    #[test]
+    fn output_picker_highlights_the_live_active_device_not_the_pin() {
+        use super::output_card;
+        use crate::State;
+        use rune::{Cx, El, Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            output_card(s, &p)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.output_devices = vec!["Speakers".into(), "Living Room".into()];
+        // The user pinned "Speakers", but a follow-default auto-switch moved
+        // playback onto "Living Room": the picker must show the LIVE device,
+        // not the stale pin.
+        s.output_device = Some("Speakers".to_string());
+        s.output_device_active = Some("Living Room".to_string());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (900.0, 720.0), env);
+        rt.frame(0.0);
+        let p = crate::theme::night();
+        let elements = rt.elements();
+        let speakers = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("output-0"))
+            .expect("the Speakers button");
+        let living_room = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("output-1"))
+            .expect("the Living Room button");
+        assert_eq!(
+            living_room.fill, p.primary,
+            "the live active device is highlighted, even though it isn't the pin"
+        );
+        assert_eq!(
+            speakers.fill, p.muted,
+            "the pinned-but-not-live device is NOT highlighted"
+        );
+    }
+
+    /// The "Follow the default output device" toggle renders inside the Output
+    /// card, key-addressable like the Exclusive card's toggles, so headless UI
+    /// tests (and screen readers) can find it without a live device.
+    #[test]
+    fn output_card_renders_the_follow_default_toggle() {
+        use super::output_card;
+        use crate::State;
+        use rune::{Cx, El, Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            output_card(s, &p)
+        }
+        let s = State::new(soul_player_host::PlayerHandle::offline());
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (900.0, 720.0), env);
+        rt.frame(0.0);
+        let toggle = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("output-follow-default-toggle"))
+            .expect("the follow-default toggle is present in the Output card");
+        assert_eq!(
+            toggle.label.as_deref(),
+            Some("Follow the default output device"),
+            "the toggle's accessible label should match settings.followDefault"
         );
     }
 

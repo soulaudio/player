@@ -51,12 +51,16 @@ pub struct CoreIndex {
     /// legacy [`scan`](Self::scan), kept for tests).
     state_dir: Option<PathBuf>,
     version: AtomicU64,
-    /// The full `TrackView` list, materialized at most once per snapshot and
-    /// reused by every admin library query (search/browse/inspect). Building it
-    /// walks the whole catalog (~1-2us/track), so without this cache each
-    /// request would re-pay that over the entire library; a rescan mints a fresh
-    /// `CoreIndex`, so the cache is naturally keyed to the index version.
-    track_views: OnceLock<Vec<TrackView>>,
+    /// Memoized materialized [`TrackView`]s. This index is immutable once
+    /// assembled (a rescan builds a brand-new `CoreIndex` and swaps it in), so
+    /// the full track list is built at most once and every query endpoint then
+    /// borrows it instead of rebuilding (and re-interning) the whole catalog
+    /// per request. Runtime-only; not part of the serialized index.
+    views_cache: OnceLock<Vec<TrackView>>,
+    /// Memoized reverse map (indexed track path -> id) for the folder browser's
+    /// file cross-link. Same immutability argument as `views_cache`: built once
+    /// (one `locate` per track) instead of per folder listing.
+    path_ids_cache: OnceLock<HashMap<PathBuf, u32>>,
 }
 
 impl CoreIndex {
@@ -141,7 +145,8 @@ impl CoreIndex {
             albums,
             state_dir,
             version: AtomicU64::new(1),
-            track_views: OnceLock::new(),
+            views_cache: OnceLock::new(),
+            path_ids_cache: OnceLock::new(),
         }
     }
 
@@ -165,13 +170,28 @@ impl CoreIndex {
     }
 
     /// Every track in the current catalog as a [`TrackView`], for the admin
-    /// library browser's search/inspect/browse endpoints. Materialized at most
-    /// once per snapshot and cached (see [`track_views`](Self::track_views)
-    /// field); subsequent calls return the same slice. Read-only; does not touch
-    /// the filesystem.
+    /// library browser's search/inspect/browse endpoints. Memoized: the full
+    /// list is materialized once (one allocation per distinct interned string,
+    /// not one per track) and every later call borrows the cached slice, since
+    /// this index never changes after assembly. Read-only; no filesystem access.
     #[must_use]
     pub fn track_views(&self) -> &[TrackView] {
-        self.track_views.get_or_init(|| self.library.views())
+        self.views_cache.get_or_init(|| self.library.views())
+    }
+
+    /// Reverse map from each indexed track's on-disk path to its id, for the
+    /// folder browser's file cross-link. Memoized (one `locate` per track, built
+    /// once) rather than rebuilt on every folder listing; the map is keyed by the
+    /// scanner's stored path so a root-derived listing path lines up without a
+    /// per-file canonicalize. Read-only.
+    #[must_use]
+    pub fn path_ids(&self) -> &HashMap<PathBuf, u32> {
+        self.path_ids_cache.get_or_init(|| {
+            self.track_views()
+                .iter()
+                .filter_map(|t| self.locate(t.id).map(|p| (p, t.id)))
+                .collect()
+        })
     }
 
     /// Resolve side file `n` of album `(source_uid, album_uid)` for serving.
@@ -367,9 +387,15 @@ fn side_etag(loc: &SideFileLocation) -> String {
 /// root, an empty [`ScanCache`] for a cold root). The server has no playback
 /// actor, so it bakes without loudness.
 fn run_scan(roots: &[PathBuf], priors: &[ScanCache]) -> anyhow::Result<IncrementalBuild> {
-    let threads = std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4);
+    // Scan with at most three quarters of the cores (and always leave at least
+    // one free) so the HTTP runtime stays responsive while a scan runs: the
+    // initial scan is in the background and an admin rescan runs on a live server,
+    // and a scan that pins every core starves request serving (health, ping,
+    // streaming) until it finishes, which defeats binding before the scan.
+    let threads = (cores * 3 / 4).max(1);
     let target = AtomicUsize::new(threads);
     let no_loudness = HashMap::new();
     Library::scan_many_incremental(roots, priors, threads, &target, &mut |_| {}, &no_loudness)

@@ -60,8 +60,57 @@ fn roots_store_path(cfg: &config::Config) -> PathBuf {
         .join("roots.json")
 }
 
+/// Install a stdout log subscriber for the running server so `docker logs`
+/// (and journald/systemd) see request/startup lines. Honors `RUST_LOG`
+/// (e.g. `RUST_LOG=soul_server=debug`), defaulting to `info`. Only the `serve`
+/// path installs it; the `admin` CLI keeps clean stdout for its rendered output.
+fn init_tracing() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).init();
+}
+
+/// Container first-run convenience: when the user store is still empty, seed an
+/// admin from `SOUL_ADMIN_USER` + `SOUL_ADMIN_PASSWORD` (both must be set and
+/// non-empty) so a fresh `docker run` is immediately usable. Once any user
+/// exists the variables are ignored, so this never overrides a configured
+/// store. The password reaches this process via the environment by deliberate
+/// choice for unattended deploys; rotate it in the UI after first login.
+fn bootstrap_admin_from_env(users: &FileUsers) -> anyhow::Result<()> {
+    let (Ok(name), Ok(password)) = (
+        std::env::var("SOUL_ADMIN_USER"),
+        std::env::var("SOUL_ADMIN_PASSWORD"),
+    ) else {
+        return Ok(());
+    };
+    if name.is_empty() || password.is_empty() {
+        return Ok(());
+    }
+    if soul_server::command::bootstrap_admin_if_empty(users, &name, &password)? {
+        tracing::info!(user = %name, "seeded admin from SOUL_ADMIN_USER/SOUL_ADMIN_PASSWORD");
+    }
+    Ok(())
+}
+
 async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
-    let cfg = config::load(config_path)?;
+    init_tracing();
+    let mut cfg = config::load(config_path)?;
+    // Behind a reverse proxy the public origin differs from `bind`, and the
+    // OAuth discovery document must advertise it. Let a container set it from the
+    // environment instead of having to mount a custom config just for this one
+    // field; a value in the config file is the fallback.
+    if let Ok(url) = std::env::var("SOUL_PUBLIC_URL")
+        && !url.is_empty()
+    {
+        cfg.public_url = Some(url);
+    }
+    // Enabling + guarding the Prometheus /metrics endpoint from the environment,
+    // so a container can turn it on without a custom config. Env wins over file.
+    if let Ok(token) = std::env::var("SOUL_METRICS_TOKEN")
+        && !token.is_empty()
+    {
+        cfg.metrics_token = Some(token);
+    }
     // The managed roots store is authoritative: seeded from `cfg.roots` only
     // when the store file is absent, so an unmodified deployment scans
     // exactly the configured roots, but a store that already exists (prior
@@ -81,17 +130,44 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         root_count = roots.list().len(),
         "loaded library roots"
     );
-    // Persist the library identity durably under `state_dir` so each root's
-    // `source_uid` + uids survive a restart (a remote client's playlist refs stay
-    // valid), instead of minting a fresh namespace every launch.
-    let index = SwappableIndex::scan_with_state(roots.list(), &cfg.state_dir())?;
+    // Start with an EMPTY index so the server binds and answers immediately, then
+    // scan the library in the background and swap the full catalog in when done.
+    // On a cold first run over a large collection this is the difference between
+    // "up in a moment (`/readyz` 503 until the scan finishes)" and "unreachable
+    // for minutes". `state_dir` keeps each root's `source_uid` stable across
+    // restarts (a remote client's playlist refs stay valid).
+    let index = SwappableIndex::empty_with_state(&cfg.state_dir())?;
     let media = FsMedia;
     let users = FileUsers::open(&cfg.db)?;
+    bootstrap_admin_from_env(&users)?;
     let services = Arc::new(Services {
         index,
         media,
         users,
     });
+
+    // Background initial scan: rescans from the authoritative roots store and
+    // atomically swaps the result in, then flips `scan_ready` so `/readyz` returns
+    // 200. Runs on the blocking pool (scanning is CPU/IO-heavy). A warm restart
+    // reuses the persisted scan state, so the full library is back within seconds.
+    let scan_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let services = services.clone();
+        let roots = roots.clone();
+        let ready = scan_ready.clone();
+        tokio::spawn(async move {
+            let outcome =
+                tokio::task::spawn_blocking(move || services.index.rescan(roots.as_ref())).await;
+            match outcome {
+                Ok(Ok(version)) => {
+                    tracing::info!(version = version.0, "initial library scan complete");
+                }
+                Ok(Err(e)) => tracing::error!(error = %e, "initial library scan failed"),
+                Err(e) => tracing::error!(error = %e, "initial library scan task panicked"),
+            }
+            ready.store(true, std::sync::atomic::Ordering::Release);
+        });
+    }
 
     let issuer = cfg.issuer();
     // The signing key lives next to the user db: both are the server's
@@ -102,7 +178,12 @@ async fn run_serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     );
     let signer = Arc::new(Signer::load_or_create(&signer_dir, issuer.clone())?);
 
-    let state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS, roots);
+    let mut state = AppState::new(services, signer, issuer, ACCESS_TTL_SECS, roots);
+    state.metrics_token = cfg.metrics_token.as_deref().map(Arc::from);
+    if state.metrics_token.is_some() {
+        tracing::info!("Prometheus /metrics endpoint enabled (bearer-guarded)");
+    }
+    state.scan_ready = scan_ready;
     native::serve(&cfg.bind, state).await
 }
 

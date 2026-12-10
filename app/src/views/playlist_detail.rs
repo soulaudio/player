@@ -803,7 +803,12 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .px(space::PANE)
-                .child(body),
+                .child(body)
+                // A bottom gutter so the last entry clears the window edge instead of sitting
+                // flush against it (matches album/artist detail). A fixed sibling, not a
+                // virtual row, so it always mounts below the virtualized list; `virtual_rows`
+                // explicitly supports sitting among other content in its scroll viewport.
+                .child(el().key("playlist-tracks-bottom-pad").h(space::XXL)),
         )
 }
 
@@ -1573,6 +1578,51 @@ mod tests {
         assert!(
             built < 400,
             "virtualized: only a window of 400 entries mounts, got {built}"
+        );
+    }
+
+    /// The detail list ends with a fixed bottom gutter so the last entry clears the
+    /// window edge instead of sitting flush against it. The gutter is a plain sibling
+    /// below the virtualized rows (which `virtual_rows` supports), so it always mounts.
+    /// Genre detail uses the identical mechanism.
+    #[test]
+    fn playlist_detail_has_a_bottom_gutter_below_the_last_row() {
+        let _g = config::use_test_config_dir();
+        let host = PlayerHandle::recording();
+        let views = host.open_folder(&testdata_dir()).expect("scan testdata/");
+        let loc_a = host.locator_of(views[0].id).expect("a resolves");
+        let mut store = PlaylistStore::load();
+        let id = store.create("Short");
+        // A few entries: the list does not overflow, so every row and the gutter mount
+        // on-screen and their rects are directly comparable.
+        for _ in 0..3 {
+            store.add_entry(id, entry_from(&views[0], loc_a.clone()));
+        }
+        let mut s = State::new(host);
+        s.route = Route::Playlist;
+        s.open_playlist = Some(id);
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let els = rt.elements();
+        let rect_of = |key: &str| {
+            els.iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+        };
+        let last_row = rect_of("playlist-entry-2").expect("last entry row mounts");
+        let pad = rect_of("playlist-tracks-bottom-pad").expect("bottom gutter mounts");
+        let last_bottom = last_row[1] + last_row[3];
+        assert!(
+            pad[1] + 1.0 >= last_bottom,
+            "gutter sits below the last row: pad.top {} vs last-row bottom {last_bottom}",
+            pad[1]
+        );
+        assert!(
+            pad[3] >= space::XXL - 1.0,
+            "gutter is about space::XXL tall, got {}",
+            pad[3]
         );
     }
 

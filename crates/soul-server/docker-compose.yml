@@ -1,0 +1,42 @@
+# Run soul-server with Docker Compose. Edit the music path and the admin
+# password, then: docker compose up -d
+#
+# First start seeds an admin from SOUL_ADMIN_USER / SOUL_ADMIN_PASSWORD because
+# the database is empty; after you log in, change the password in the UI (the
+# env vars are ignored once a user exists). The admin UI is at http://localhost:8080/admin.
+
+services:
+  soul-server:
+    image: ghcr.io/soulaudio/soul-server:latest
+    # To build the image from this checkout instead of pulling it, comment out
+    # `image:` above and uncomment this (context is the repository root):
+    # build:
+    #   context: ../..
+    #   dockerfile: crates/soul-server/Dockerfile
+    ports:
+      - "8080:8080"
+    volumes:
+      - soul-data:/data
+      - /path/to/your/music:/music:ro
+    environment:
+      SOUL_ADMIN_USER: admin
+      SOUL_ADMIN_PASSWORD: change-me-now
+      # Behind a reverse proxy terminating TLS, advertise your public origin:
+      # SOUL_PUBLIC_URL: https://music.example.com
+      # Enable the Prometheus /metrics endpoint (scrape it with this bearer token):
+      # SOUL_METRICS_TOKEN: a-long-random-token
+      RUST_LOG: info
+    restart: unless-stopped
+    # Hardening: the server only writes under /data, so the rest of the root
+    # filesystem can be read-only, all Linux capabilities dropped, and privilege
+    # escalation blocked. Adjust the limits to your host.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  soul-data:

@@ -1,4 +1,4 @@
-name: Site
+name: CD - Site
 
 # player.soulaudio.co. Built from website/ and published to the Bunny storage
 # zone that website/infrastructure manages.
@@ -28,7 +28,7 @@ on:
       - "!website/infrastructure/**"
       - "packaging/install.sh"
       - "docs/screenshots/albums-dark.png"
-      - ".github/workflows/site.yml"
+      - ".github/workflows/cd-site.yml"
   workflow_call:
   workflow_dispatch:
 

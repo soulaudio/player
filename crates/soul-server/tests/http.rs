@@ -76,6 +76,66 @@ fn test_router() -> (Router, tempfile::TempDir, Arc<AppServices>, Arc<Signer>) {
     (router, dir, services, signer)
 }
 
+/// Like [`test_router`] but with the Prometheus `/metrics` endpoint enabled,
+/// guarded by `token`.
+fn test_router_with_metrics(token: &str) -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &dir.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
+    let mut state = AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    state.metrics_token = Some(std::sync::Arc::from(token));
+    (native::router(state), dir)
+}
+
+/// Like [`test_router`] but with the initial scan marked NOT yet complete, so
+/// `/readyz` reports `503`.
+fn test_router_scan_pending() -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SwappableIndex::scan(vec![testdata_dir()]).expect("scan testdata/");
+    let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &dir.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(dir.path(), vec![testdata_dir()]);
+    let mut state = AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    state.scan_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (native::router(state), dir)
+}
+
 /// `base64url_no_pad(sha256(verifier))`: the PKCE `S256` code-challenge
 /// derivation (RFC 7636 §4.2), computed inline for tests rather than
 /// depending on a `pub` helper in `soul_server::auth::oauth` (that module
@@ -1552,9 +1612,11 @@ async fn change_password_with_correct_old_succeeds_and_rotates() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await; // seed user `u` / `p`
 
+    // The new password must clear the length floor (the old one is whatever the
+    // store was seeded with and is only matched, not validated).
     let resp = router
         .clone()
-        .oneshot(change_password_req(&token, "p", "p2"))
+        .oneshot(change_password_req(&token, "p", "new-password"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1573,7 +1635,7 @@ async fn change_password_with_correct_old_succeeds_and_rotates() {
         .clone()
         .oneshot(post_json(
             "/admin/api/login",
-            &serde_json::json!({ "username": "u", "password": "p2" }),
+            &serde_json::json!({ "username": "u", "password": "new-password" }),
         ))
         .await
         .unwrap();
@@ -1584,8 +1646,10 @@ async fn change_password_with_correct_old_succeeds_and_rotates() {
 async fn change_password_with_wrong_old_is_403() {
     let (router, _dir, _services, _signer) = test_router();
     let token = login(&router).await;
+    // A valid-length new password so the request reaches the old-password check
+    // (which is what fails here) rather than tripping the length floor first.
     let resp = router
-        .oneshot(change_password_req(&token, "WRONG", "p2"))
+        .oneshot(change_password_req(&token, "WRONG", "new-password"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -2674,4 +2738,83 @@ async fn library_stats_reports_the_catalog_counts() {
         "duration present"
     );
     assert!(body["index_version"].is_number(), "index_version present");
+}
+
+// --- Observability (health + metrics) --------------------------------------
+
+#[tokio::test]
+async fn healthz_and_readyz_are_unauthenticated_and_ok() {
+    for path in ["/healthz", "/readyz"] {
+        let (router, _dir, _s, _signer) = test_router();
+        let resp = router.oneshot(get_with(path, None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path} should be 200");
+    }
+}
+
+#[tokio::test]
+async fn readyz_is_503_while_scanning_but_healthz_stays_200() {
+    let (router, _dir) = test_router_scan_pending();
+    let ready = router
+        .clone()
+        .oneshot(get_with("/readyz", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        ready.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "/readyz is 503 until the initial scan finishes"
+    );
+    let live = router.oneshot(get_with("/healthz", None)).await.unwrap();
+    assert_eq!(
+        live.status(),
+        StatusCode::OK,
+        "/healthz is 200 the moment the server binds, even mid-scan"
+    );
+}
+
+#[tokio::test]
+async fn metrics_is_404_when_no_token_is_configured() {
+    let (router, _dir, _s, _signer) = test_router();
+    let resp = router.oneshot(get_with("/metrics", None)).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "/metrics is disabled without a token"
+    );
+}
+
+#[tokio::test]
+async fn metrics_requires_the_configured_bearer_token() {
+    // No header, and a wrong token, are both rejected.
+    for auth in [None, Some("Bearer wrong-token")] {
+        let (router, _dir) = test_router_with_metrics("right-token");
+        let resp = router.oneshot(get_with("/metrics", auth)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "auth={auth:?}");
+    }
+}
+
+#[tokio::test]
+async fn metrics_served_as_prometheus_text_with_the_token() {
+    let (router, _dir) = test_router_with_metrics("right-token");
+    let resp = router
+        .oneshot(get_with("/metrics", Some("Bearer right-token")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/plain")),
+        "metrics are text/plain"
+    );
+    let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+    assert!(
+        body.contains("soul_server_build_info"),
+        "exposition includes build_info"
+    );
+    assert!(
+        body.contains("soul_server_http_responses_total"),
+        "exposition includes the response counter"
+    );
 }

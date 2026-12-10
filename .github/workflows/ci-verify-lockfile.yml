@@ -1,4 +1,4 @@
-name: Actions lockfile
+name: CI - Actions lockfile
 
 # Supply-chain guard: every action ref in the workflows is pinned to an exact commit
 # in `.github/workflows/actions.lock` (readable version tags stay in the workflows; the

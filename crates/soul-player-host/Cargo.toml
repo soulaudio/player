@@ -35,38 +35,38 @@ soul-player-backend = { path = "../soul-player-backend" }
 # duplicate rescan / purge / relink lifecycle to it, so the host no longer keeps its
 # own `caches` / `source_bytes` maps. A direct path dep (matching the backend's) rather
 # than git+patch because this crate is not published to the git source yet.
-soul-audio-library = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-library = { git = "https://github.com/soulaudio/core", branch = "main" }
 # The pure lyric model + parsers, re-exported as `soul_player_host::lyrics` so the app
 # names `Lyrics`/`LyricLine`/... through the host without a direct core dep.
-soul-audio-lyrics = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-lyrics = { git = "https://github.com/soulaudio/core", branch = "main" }
 # The catalog's on-disk `LoudnessRec` the store stamps a bake with: a rescan converts
 # the host's live `TrackLoudness` map into it before handing the scan to the store.
-soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-core = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-catalog = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-core = { git = "https://github.com/soulaudio/core", branch = "main" }
 # Shared no_std streaming loudness analyzer: the DspSink runs its LiveLoudnessMeter on the
 # pre-chain signal for the UI's real-time loudness/peak meter.
-soul-audio-loudness = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-loudness = { git = "https://github.com/soulaudio/core", branch = "main" }
 # Shared no_std DSP-chain + audio-profile model (DspChain/DspUnit/EqUnit/ProfileSet),
 # reused by the DAP firmware. The `serde` feature carries the portable profile format
 # the desktop persists/exports and the DAP reads.
-soul-audio-dsp = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
-soul-audio-desktop = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["playback"] }
+soul-audio-dsp = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
+soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main", features = ["playback"] }
 # Write-path "managed library" organizer (copy/move into a path-template tree),
 # re-exported so a UI head can plan/apply without a direct core git dep.
-soul-audio-organize = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-organize = { git = "https://github.com/soulaudio/core", branch = "main" }
 # The `pack`/`unpack` compound-id helpers the remote-source client needs to
 # recover a server's OWN track id from an aggregate (local+remote) id, see
 # `remote::RemoteLibrary::path_of`. `soul-player-backend` already depends on
 # this crate for the same `Library`/`MultiCatalog` plumbing; declaring it here
 # too just names the dependency the host code itself calls directly.
-soul-audio-multicatalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-multicatalog = { git = "https://github.com/soulaudio/core", branch = "main" }
 # Portable no_std playlist model, re-exported so the UI head can import
 # `Playlist`/`PlaylistEntry`/`PlaylistCover`/etc. from the host without a
 # direct core git dep of its own.
-soul-audio-playlist = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
+soul-audio-playlist = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
 # The sanctioned media layer (MediaStore/MediaConfig/decode/art pipeline), re-exported
 # from `media` so the app reaches it without a direct soul-audio-* dependency.
-soul-audio-media = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-media = { git = "https://github.com/soulaudio/core", branch = "main" }
 anyhow = "1"
 # Real-input FFT for the EQ spectrum analyzer (std host only, the no_std core
 # never sees it). Wraps rustfft with an r2c API and reused buffers.
@@ -118,7 +118,7 @@ keyring = { version = "3", features = [
 # token opaquely as a `Bearer` header, so it needs zero JWT-validation
 # machinery (and the transitive `rsa` crate, RUSTSEC-2023-0071, that pulls
 # in), just the PKCE verifier/challenge hash and four plain HTTP calls.
-sha2 = "0.10"
+sha2 = "0.11"
 base64 = "0.22"
 # CSPRNG for the PKCE code verifier and the `/authorize` CSRF `state`.
 getrandom = "0.2"
@@ -130,7 +130,7 @@ open = "5"
 # shared-mode `CpalSink` everywhere plus the exclusive sink on Windows. Non-Windows
 # targets never see the `wasapi` dependency.
 [target.'cfg(windows)'.dependencies.soul-audio-desktop]
-git = "https://github.com/soulaudio/soul-audio-core"
+git = "https://github.com/soulaudio/core"
 branch = "main"
 features = ["wasapi-exclusive"]
 
@@ -139,7 +139,7 @@ features = ["wasapi-exclusive"]
 # protocol first. Same feature-union trick as the Windows block above; `alsa` is
 # already linked via cpal, so this adds no new system dependency.
 [target.'cfg(target_os = "linux")'.dependencies.soul-audio-desktop]
-git = "https://github.com/soulaudio/soul-audio-core"
+git = "https://github.com/soulaudio/core"
 branch = "main"
 features = ["alsa-exclusive"]
 
@@ -147,7 +147,7 @@ features = ["alsa-exclusive"]
 # nominal-rate switching + widest physical format). Same feature-union trick as the
 # Windows block above; it adds only `coreaudio-rs`, the same 0.11 cpal already links.
 [target.'cfg(target_os = "macos")'.dependencies.soul-audio-desktop]
-git = "https://github.com/soulaudio/soul-audio-core"
+git = "https://github.com/soulaudio/core"
 branch = "main"
 features = ["coreaudio-exclusive"]
 
@@ -157,7 +157,7 @@ tempfile = "3"
 # drives the backend scan engine and reads core `ScanStats::files_opened` to assert a
 # warm rescan opens zero files, a stat the host boundary does not surface. Dev-only;
 # the shipped host reaches core's scan through `soul-player-backend`, not directly.
-soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
+soul-audio-import = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
 # Test-only counting global allocator for constraint-driven memory tests (assert a
 # hot path allocates nothing). Kept in its own crate so this one stays
 # `#![forbid(unsafe_code)]` while still installing the allocator in the test build.
@@ -168,4 +168,10 @@ alloc-probe = { path = "../alloc-probe" }
 soul-server = { path = "../soul-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 axum = "0.7"
+# Cargo unions features for a dependency across normal + dev-dependencies when
+# building tests, so this turns on `device_watch::test_emitter` (the fake
+# DeviceEvent source) for this crate's own `follow_default` watcher tests,
+# device-free; the shipped host never enables it. Same self-dependency trick
+# `soul-audio-desktop`'s own Cargo.toml uses to reach its fake HAL in its tests.
+soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main", features = ["test-util"] }
 

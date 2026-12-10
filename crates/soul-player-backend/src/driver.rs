@@ -5,9 +5,12 @@
 //! decoder) exactly as it runs with a real device.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use soul_audio_control::Player;
-use soul_audio_core::{DeckError, SampleFormat, SeekableDecoder, Sink};
+use soul_audio_core::{
+    BACKOFF_START, DeckError, SampleFormat, SeekableDecoder, Sink, SinkError, next_backoff,
+};
 use soul_audio_queue::{Context, Repeat, SliceContext, TwoLevelQueue, shuffle_index};
 
 use crate::types::{
@@ -43,6 +46,18 @@ pub fn apply_command<K: Sink, D: SeekableDecoder>(
     match cmd {
         Command::PlayContext { ids, start } => {
             player.set_source(SliceContext::new(ids), start as usize);
+            Ok(())
+        }
+        Command::PlayShuffled { ids } => {
+            // Turn shuffle ON first, THEN install the context at play-order position 0. `set_source`
+            // treats `start` as a position in PLAY order, so under shuffle, position 0 is the first
+            // track of the shuffled sequence (a random track) with every OTHER track upcoming after
+            // it and nothing in history. The opposite order (set_source then set_shuffle) re-shuffles
+            // the already-installed context and drops the current track to a random play-order
+            // position, leaving most of the context "already played" (the up-next shrinks to almost
+            // nothing). Turning shuffle back off restores the natural order.
+            player.set_shuffle(true, seed);
+            player.set_source(SliceContext::new(ids), 0);
             Ok(())
         }
         Command::TogglePlay => {
@@ -593,6 +608,15 @@ pub struct OutputConfig {
     pub exclusive: bool,
     /// Exclusive-or-stop: don't fall back to shared on an exclusive failure.
     pub strict: bool,
+    /// Opt in to tracking the system default output device even when `device` names
+    /// an explicit choice. When the OS default changes, [`apply_default_change`]
+    /// re-points `device` to the new default's name (shared mode only; `exclusive`
+    /// owns its device and is never retargeted by a default change). Distinct from
+    /// the "system default" MODE (`device == None`) that [`follow_default_if_changed`]
+    /// already tracks unconditionally; this lets a user who explicitly picked a
+    /// device still follow the default, e.g. headphones that should take over even
+    /// over a pinned DAC.
+    pub follow_default: bool,
 }
 
 /// Whether a desired output change needs the sink **rebuilt**. A **device** or
@@ -836,6 +860,28 @@ where
     Ok(Some(new.to_owned()))
 }
 
+/// New desired output config after the system DEFAULT device changed to
+/// `new_default`, for a user who explicitly picked a device but opted into
+/// [`OutputConfig::follow_default`] (device SELECTION tracking the OS default).
+/// Distinct from [`follow_default_if_changed`]'s existing "system default" MODE
+/// tracking, which only engages when no device is pinned at all (`device == None`);
+/// this is the opt-in counterpart for a user who DID pin one. Shared mode with
+/// `follow_default` on re-points `device` to the new default's name; exclusive mode
+/// owns its device and is never retargeted, and with `follow_default` off the
+/// config is returned unchanged. Pure: the caller (the host's device-watch thread)
+/// decides whether the result differs and, if so, writes it back.
+#[must_use]
+pub fn apply_default_change(cur: &OutputConfig, new_default: &str) -> OutputConfig {
+    if cur.follow_default && !cur.exclusive {
+        OutputConfig {
+            device: Some(new_default.to_string()),
+            ..cur.clone()
+        }
+    } else {
+        cur.clone()
+    }
+}
+
 /// What a failed `pump()` means for the actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PumpFailure {
@@ -882,6 +928,74 @@ where
         .deck_mut()
         .swap_sink(park())
         .map_err(|e| anyhow::anyhow!("park after device loss: {e:?}"))
+}
+
+/// Whether the deck is recovering a lost output device: see
+/// [`soul_audio_core::Deck::is_recovering`]. The deck flips this when a live sink
+/// **write** reports the device gone (`SinkError::Closed`) and absorbs it
+/// internally rather than erroring `pump`, so the pump must poll this directly
+/// (there is no error to react to) to notice the loss.
+#[must_use]
+pub fn is_recovering<K: Sink, D: SeekableDecoder>(player: &ServicePlayer<K, D>) -> bool {
+    player.deck().is_recovering()
+}
+
+/// Re-attempt to reacquire the lost output device **in place**: see
+/// [`soul_audio_core::Deck::recover_output`]. Thin pass-through so the pump's
+/// cadence loop never needs to name `Deck` directly. This is the deck's
+/// **same-device self-heal** mechanism (the current sink reclaims its own
+/// device via [`Sink::reopen`]), distinct from [`maybe_apply_output_change`] (a
+/// device **switch**) and [`rebuild_output_sink`] (recovering from a sink build
+/// that failed outright): both of those ask the host to build a brand-new sink
+/// via `make_sink`, this one asks the CURRENT sink to reclaim its own device.
+///
+/// # Errors
+/// The deck's [`SinkError`] when the device still cannot be reacquired (keep
+/// retrying) or reopened at an unsupported rate.
+pub fn recover_output<K: Sink, D: SeekableDecoder>(
+    player: &mut ServicePlayer<K, D>,
+) -> Result<(), SinkError> {
+    player.deck_mut().recover_output()
+}
+
+/// Drive the deck's output-recovery cadence for one pump cycle. While the deck
+/// [`is_recovering`] a lost output device, re-attempt [`recover_output`] on the
+/// [`next_backoff`] schedule starting from [`BACKOFF_START`]; the deck owns no
+/// clock (core is `no_std`), so the caller (the pump) owns `last_attempt`/`delay`,
+/// persisting them across cycles.
+///
+/// `delay` is reset to [`BACKOFF_START`] both on a successful recovery AND
+/// whenever the deck is not (or no longer) recovering at all, so a recovery
+/// episode that ends some OTHER way (e.g. the user hits Stop, which clears the
+/// deck's flag directly) still leaves the cadence primed fresh for the next loss,
+/// rather than carrying a stale backed-off delay into an unrelated one.
+///
+/// Returns whether the deck is STILL recovering after this call, so the caller
+/// can present a recovering deck's loaded track as `Paused`, like the existing
+/// parked (sink build failed outright) path, rather than a frozen `Playing`.
+pub fn drive_output_recovery<K: Sink, D: SeekableDecoder>(
+    player: &mut ServicePlayer<K, D>,
+    last_attempt: &mut Instant,
+    delay: &mut Duration,
+) -> bool {
+    if !is_recovering(player) {
+        *delay = BACKOFF_START;
+        return false;
+    }
+    if last_attempt.elapsed() >= *delay {
+        *last_attempt = Instant::now();
+        match recover_output(player) {
+            Ok(()) => {
+                tracing::info!("output recovered; playback resumes on the device");
+                *delay = BACKOFF_START;
+            }
+            Err(e) => {
+                tracing::debug!(error = ?e, "output recovery attempt failed; backing off");
+                *delay = next_backoff(*delay);
+            }
+        }
+    }
+    is_recovering(player)
 }
 
 #[cfg(test)]
@@ -1295,6 +1409,120 @@ mod tests {
     }
 
     #[test]
+    fn play_shuffled_installs_the_whole_context_shuffled_with_nothing_dropped() {
+        let ids: Vec<u32> = (1..=8).collect();
+        let mut p = band_player();
+        apply_command(&mut p, Command::PlayShuffled { ids: ids.clone() }, 12345).unwrap();
+        let tick = project_tick(&p, 1.0, false);
+        assert!(tick.shuffle, "PlayShuffled turns shuffle on");
+        let q = project_queue(&p);
+        // REGRESSION GUARD: playback starts at the TOP, so nothing is dropped into history. Opening
+        // on a random start index used to leave every earlier track "already played", removing them
+        // from the up-next ("clicking shuffle removes a lot of about-to-play music").
+        assert_eq!(
+            q.context_pos, 0,
+            "playback starts at the top, nothing behind"
+        );
+        assert_eq!(
+            q.context_ids.len(),
+            ids.len() - 1,
+            "every other track is upcoming, none dropped into history"
+        );
+        // Current + the whole upcoming band is the entire set, each id exactly once.
+        let current = tick.now_playing_id.expect("a current track");
+        let mut all = q.context_ids.clone();
+        all.push(current);
+        all.sort_unstable();
+        assert_eq!(all, ids, "the whole set is present: current + all upcoming");
+        // The upcoming is shuffled, not the natural order (for a seed that permutes it).
+        assert_ne!(
+            q.context_ids,
+            (2..=8).collect::<Vec<u32>>(),
+            "the upcoming is shuffled, not natural order"
+        );
+    }
+
+    #[test]
+    fn play_shuffled_of_an_empty_set_does_not_panic() {
+        let mut p = band_player();
+        apply_command(&mut p, Command::PlayShuffled { ids: vec![] }, 7).unwrap();
+    }
+
+    #[test]
+    fn toggling_shuffle_on_and_off_repeatedly_keeps_the_full_upcoming() {
+        // User repro: play an album, toggle shuffle on/off repeatedly -> the up-next must not keep
+        // shrinking. Each toggle gets a FRESH seed (the actor advances it per command), so this
+        // guards against the current track drifting to a later play position (accumulating history)
+        // across toggles.
+        let ids: Vec<u32> = (1..=20).collect();
+        let mut p = player();
+        // Start part-way through the album (track 8 of 20), the realistic case: the user has been
+        // listening, not sitting on track 1.
+        apply_command(&mut p, Command::PlayContext { ids, start: 7 }, 0).unwrap();
+        drive(&mut p, 5);
+        let before = project_queue(&p);
+        let (full_pos, full_len) = (before.context_pos, before.context_ids.len());
+        let before_cur = project_tick(&p, 1.0, false).now_playing_id;
+        let mut seed = 100;
+        for i in 0..12 {
+            apply_command(&mut p, Command::SetShuffle(i % 2 == 0), seed).unwrap();
+            seed += 1;
+        }
+        let after_cur = project_tick(&p, 1.0, false).now_playing_id;
+        assert_eq!(
+            before_cur, after_cur,
+            "the current track must not change just from toggling shuffle"
+        );
+        let q = project_queue(&p);
+        assert_eq!(
+            q.context_pos, full_pos,
+            "the play position must not drift forward across toggles"
+        );
+        assert_eq!(
+            q.context_ids.len(),
+            full_len,
+            "toggling shuffle on/off repeatedly must not shrink the up-next"
+        );
+    }
+
+    #[test]
+    fn play_shuffled_upcoming_is_not_fewer_than_playing_the_same_context() {
+        let ids: Vec<u32> = (1..=20).collect();
+        // Fresh player: shuffle a 20-track context -> 19 upcoming, nothing behind.
+        let mut fresh = player();
+        apply_command(&mut fresh, Command::PlayShuffled { ids: ids.clone() }, 42).unwrap();
+        drive(&mut fresh, 5);
+        let fq = project_queue(&fresh);
+        assert_eq!(fq.context_pos, 0, "fresh shuffle starts at the top");
+        assert_eq!(fq.context_ids.len(), 19, "fresh shuffle: 19 upcoming of 20");
+        // While already playing the SAME context in order: shuffling must not REDUCE the up-next
+        // ("i click on shuffle and next tracks are less than they were before").
+        let mut playing = player();
+        apply_command(
+            &mut playing,
+            Command::PlayContext {
+                ids: ids.clone(),
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut playing, 5);
+        let before = project_queue(&playing).context_ids.len();
+        apply_command(&mut playing, Command::PlayShuffled { ids }, 42).unwrap();
+        drive(&mut playing, 5);
+        let after = project_queue(&playing).context_ids.len();
+        assert_eq!(
+            before, 19,
+            "playing [1..=20] from the top leaves 19 upcoming"
+        );
+        assert_eq!(
+            after, before,
+            "shuffling the same context keeps the full up-next, not fewer"
+        );
+    }
+
+    #[test]
     fn context_band_repeat_one_is_empty() {
         // Repeat::One freezes the source on the current track (upcoming_iter yields
         // the current forever), so there is NO upcoming context to list.
@@ -1510,6 +1738,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         assert!(!output_change_needs_rebuild(&shared, &shared));
         assert!(output_change_needs_rebuild(
@@ -1576,6 +1805,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         let park = || ConfigSink::new(None, false, 48_000, 2, Arc::clone(&frames));
         assert!(matches!(
@@ -1604,6 +1834,49 @@ mod tests {
         assert!(
             frames.load(Ordering::Relaxed) > written_before,
             "playback keeps flowing through the rebuilt sink"
+        );
+    }
+
+    /// With `follow_default` on and shared mode, a system default-device change
+    /// re-points the SELECTED device, even though the user had explicitly picked
+    /// a different one.
+    #[test]
+    fn follow_default_repoints_shared_output_to_the_new_default() {
+        let cfg = OutputConfig {
+            device: Some("Old".into()),
+            exclusive: false,
+            strict: false,
+            follow_default: true,
+        };
+        assert_eq!(
+            apply_default_change(&cfg, "New").device.as_deref(),
+            Some("New")
+        );
+    }
+
+    /// Without `follow_default`, or under exclusive (which owns its device), a
+    /// default-device change leaves the selected device untouched.
+    #[test]
+    fn follow_default_off_or_exclusive_ignores_default_changes() {
+        let off = OutputConfig {
+            device: Some("Old".into()),
+            exclusive: false,
+            strict: false,
+            follow_default: false,
+        };
+        assert_eq!(
+            apply_default_change(&off, "New").device.as_deref(),
+            Some("Old")
+        );
+        let excl = OutputConfig {
+            device: Some("Old".into()),
+            exclusive: true,
+            strict: false,
+            follow_default: true,
+        };
+        assert_eq!(
+            apply_default_change(&excl, "New").device.as_deref(),
+            Some("Old")
         );
     }
 
@@ -1653,6 +1926,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -1685,6 +1959,7 @@ mod tests {
             device: Some("DAC".into()),
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -1751,6 +2026,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -1783,6 +2059,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -1846,6 +2123,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -1873,6 +2151,7 @@ mod tests {
             device: Some("DAC".into()),
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -1942,6 +2221,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -1969,6 +2249,7 @@ mod tests {
             device: Some("Speakers".into()),
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -2028,6 +2309,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let mut applied = shared.clone();
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq);
@@ -2056,6 +2338,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         let res = maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park);
         assert!(
@@ -2127,6 +2410,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // starts shared
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -2153,6 +2437,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: true,
+            follow_default: false,
         };
         let res = maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park);
         assert!(
@@ -2199,11 +2484,15 @@ mod tests {
         );
     }
 
+    /// Since the device-recovery engine (the `soul-audio-core` pin bump this crate's
+    /// recovery cadence is built on), a write to a LOST device is absorbed by the deck
+    /// itself: `pump` no longer errors, it flips `is_recovering()` and yields idle
+    /// silence, holding position. This replaces the OLD assumption that an unplugged
+    /// DAC surfaced as a hard `PumpFailure::DeviceLost` pump error (see
+    /// `handle_device_lost_pauses_and_parks_holding_the_position` below for that
+    /// still-wired, but no-longer-reached-this-way, fallback path).
     #[test]
-    fn a_lost_device_pauses_and_parks_the_deck_holding_the_position() {
-        // The DAC is unplugged mid-play (an exclusive sink reports `Closed`). Apple Music
-        // behaviour: PAUSE (never auto-resume onto the speakers at full volume), park on
-        // the device-free placeholder, keep the position so Play resumes where it was.
+    fn a_lost_device_flips_the_deck_to_recovering_and_holds_position() {
         use crate::testutil::ConfigSink;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2234,10 +2523,73 @@ mod tests {
             p.pump().unwrap();
         }
         let pos = project_tick(&p, 1.0, false).position_secs;
+        assert!(!is_recovering(&p));
 
         unplugged.store(true, Ordering::Relaxed);
-        let err = p.pump().expect_err("a write to an unplugged DAC fails");
-        assert_eq!(classify_pump_error(&err), PumpFailure::DeviceLost);
+        p.pump()
+            .expect("a recoverable device loss is absorbed, not a hard pump error");
+        assert!(
+            is_recovering(&p),
+            "a write to an unplugged DAC flips the deck to recovering"
+        );
+
+        // Pumping while recovering writes nothing and holds the position (the deck's
+        // own short-circuit; driving the recovery cadence is the actor's job, covered
+        // by the `drive_output_recovery` tests below).
+        let before = frames.load(Ordering::Relaxed);
+        p.pump()
+            .expect("recovering yields idle silence, not an error");
+        assert_eq!(
+            frames.load(Ordering::Relaxed),
+            before,
+            "no frames written while recovering"
+        );
+        let t = project_tick(&p, 1.0, false);
+        assert!(
+            (t.position_secs - pos).abs() < 0.5,
+            "position held ({pos} → {})",
+            t.position_secs
+        );
+    }
+
+    /// `handle_device_lost`'s own pause + park mechanics (Apple Music behaviour: PAUSE,
+    /// never auto-resume onto another device, park on a device-free placeholder, keep
+    /// position). Exercised directly: since the device-recovery engine, a write to a lost
+    /// device is absorbed by the deck itself (see the test above) rather than surfacing as
+    /// a `PumpFailure::DeviceLost` pump error, so production no longer REACHES this path
+    /// for an unplug; it stays wired in `classify_pump_error`'s match (and this function
+    /// kept) for defense-in-depth against any other cause a sink might report
+    /// `SinkError::Closed` for.
+    #[test]
+    fn handle_device_lost_pauses_and_parks_holding_the_position() {
+        use crate::testutil::ConfigSink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let frames = Arc::new(AtomicUsize::new(0));
+        let deck = Deck::new(
+            ConfigSink::new(Some("USB DAC".into()), true, 48_000, 2, Arc::clone(&frames)),
+            Quality::Hq,
+        );
+        let engine = Engine::new(deck, queue_for(Vec::new()));
+        let mut p: ServicePlayer<ConfigSink, ConstDecoder> = Player::new(engine, 3000);
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        while let Some(id) = p.poll_open() {
+            p.provide(id, ConstDecoder::new(48_000, 2, FRAMES, 7))
+                .unwrap();
+        }
+        for _ in 0..3 {
+            p.pump().unwrap();
+        }
+        let pos = project_tick(&p, 1.0, false).position_secs;
 
         let park = || {
             ConfigSink::new(
@@ -2330,6 +2682,7 @@ mod tests {
             device: Some("Speakers".into()),
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let mut applied = OutputConfig::default();
         rebuild_output_sink(&mut p, &desired, &mut applied, &build).unwrap();
@@ -2389,6 +2742,7 @@ mod tests {
             device: Some("DAC".into()),
             exclusive: true,
             strict: true,
+            follow_default: false,
         };
         let mut applied = OutputConfig::default();
 
@@ -3312,5 +3666,169 @@ mod tests {
         let off = apply_replay_gain(&mut p, ReplayGainMode::Off, 3.0, Some(&info));
         assert_eq!(off, 0.0);
         assert_eq!(p.deck().replay_gain_db(), 0.0, "Off restores unity gain");
+    }
+
+    /// A [`Sink`] whose `write` can be made to report the device gone exactly once
+    /// (flipping the deck's `is_recovering()`), and whose `reopen` succeeds or fails
+    /// on demand, so [`drive_output_recovery`]'s cadence/backoff logic is
+    /// unit-tested against a REAL `Deck` without a device.
+    struct FlakySink {
+        rate: u32,
+        channels: u16,
+        fail_next_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        refuse_reopen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Sink for FlakySink {
+        fn stream_info(&self) -> soul_audio_core::StreamInfo {
+            soul_audio_core::StreamInfo {
+                sample_rate: self.rate,
+                channels: self.channels,
+                format: SampleFormat::Int { bits: 24 },
+            }
+        }
+        fn write(&mut self, _frames: &[i32]) -> Result<(), SinkError> {
+            if self
+                .fail_next_write
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(SinkError::Closed)
+            } else {
+                Ok(())
+            }
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn reopen(&mut self, rate: u32) -> Result<(), SinkError> {
+            if self
+                .refuse_reopen
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(SinkError::Closed)
+            } else {
+                self.rate = rate;
+                Ok(())
+            }
+        }
+    }
+
+    /// Play a track on a [`FlakySink`]-backed player, then force one failed write so
+    /// the deck flips to `is_recovering()`. Returns the player plus the two flags the
+    /// test flips to script further write/reopen outcomes.
+    fn recovering_player() -> (
+        ServicePlayer<FlakySink, ConstDecoder>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let fail_next_write = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refuse_reopen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = FlakySink {
+            rate: RATE,
+            channels: 2,
+            fail_next_write: std::sync::Arc::clone(&fail_next_write),
+            refuse_reopen: std::sync::Arc::clone(&refuse_reopen),
+        };
+        let deck = Deck::new(sink, Quality::Hq);
+        let engine = Engine::new(deck, queue_for(Vec::new()));
+        let mut p: ServicePlayer<FlakySink, ConstDecoder> = Player::new(engine, 3000);
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        while let Some(id) = p.poll_open() {
+            p.provide(id, ConstDecoder::new(RATE, 2, FRAMES, 1))
+                .unwrap();
+        }
+        p.pump().unwrap();
+        assert!(!is_recovering(&p), "a healthy write never recovers");
+
+        fail_next_write.store(true, std::sync::atomic::Ordering::Relaxed);
+        p.pump().unwrap();
+        assert!(
+            is_recovering(&p),
+            "a Closed write must flip the deck to recovering"
+        );
+        (p, fail_next_write, refuse_reopen)
+    }
+
+    #[test]
+    fn is_recovering_and_recover_output_delegate_to_the_deck() {
+        let (mut p, _fail_next_write, refuse_reopen) = recovering_player();
+
+        // A refused reopen propagates the deck's error and stays recovering.
+        refuse_reopen.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(recover_output(&mut p), Err(SinkError::Closed));
+        assert!(is_recovering(&p), "still recovering after a failed retry");
+
+        // The device frees up: the next attempt reopens it and clears the flag.
+        refuse_reopen.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(recover_output(&mut p), Ok(()));
+        assert!(!is_recovering(&p), "recovered");
+    }
+
+    #[test]
+    fn drive_output_recovery_is_a_noop_when_not_recovering() {
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![0],
+                start: 0,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 2);
+        assert!(!is_recovering(&p));
+
+        let mut last_attempt = Instant::now();
+        let mut delay = Duration::from_secs(4); // a stale backed-off value
+        let still = drive_output_recovery(&mut p, &mut last_attempt, &mut delay);
+        assert!(!still, "a healthy deck is never presented as recovering");
+        assert_eq!(
+            delay, BACKOFF_START,
+            "the cadence is kept primed fresh whenever the deck isn't recovering"
+        );
+    }
+
+    #[test]
+    fn drive_output_recovery_backs_off_on_a_due_failed_attempt_but_waits_otherwise() {
+        let (mut p, _fail_next_write, refuse_reopen) = recovering_player();
+        refuse_reopen.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // Already due (far in the past): the attempt runs, fails, and the delay doubles.
+        let mut last_attempt = Instant::now() - Duration::from_secs(10);
+        let mut delay = BACKOFF_START;
+        assert!(drive_output_recovery(&mut p, &mut last_attempt, &mut delay));
+        assert_eq!(delay, next_backoff(BACKOFF_START));
+
+        // Not due yet (just attempted): no new attempt, delay unchanged.
+        let before = delay;
+        assert!(drive_output_recovery(&mut p, &mut last_attempt, &mut delay));
+        assert_eq!(before, delay, "not due yet, no new attempt");
+    }
+
+    #[test]
+    fn drive_output_recovery_resets_the_backoff_once_the_device_returns() {
+        let (mut p, _fail_next_write, refuse_reopen) = recovering_player();
+        refuse_reopen.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut last_attempt = Instant::now() - Duration::from_secs(10);
+        let mut delay = BACKOFF_START;
+        assert!(drive_output_recovery(&mut p, &mut last_attempt, &mut delay));
+        assert!(delay > BACKOFF_START, "backed off after the failed attempt");
+
+        // The device is back: the next DUE attempt succeeds and resets the cadence.
+        refuse_reopen.store(false, std::sync::atomic::Ordering::Relaxed);
+        last_attempt = Instant::now() - Duration::from_secs(10);
+        let still = drive_output_recovery(&mut p, &mut last_attempt, &mut delay);
+        assert!(!still, "recovered: no longer presented as recovering");
+        assert_eq!(delay, BACKOFF_START, "the backoff resets on success");
+        assert!(!is_recovering(&p));
     }
 }

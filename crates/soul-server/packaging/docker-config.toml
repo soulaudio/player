@@ -1,0 +1,27 @@
+# Default configuration baked into the soul-server container image, used unless
+# you mount your own file over /etc/soul-server/config.toml.
+#
+# A few fields can also be set from the environment (handy in compose/k8s without
+# a custom config): SOUL_PUBLIC_URL overrides `public_url`, and
+# SOUL_ADMIN_USER / SOUL_ADMIN_PASSWORD seed the first admin on an empty database.
+
+# Listen on all interfaces inside the container; publish the port with `-p`.
+bind = "0.0.0.0:8080"
+
+# Your music lives here. Mount a library read-only at /music, or mount several
+# directories and add them from the admin UI (the managed-roots list is then
+# persisted under /data and takes over from this seed on later starts).
+roots = ["/music"]
+
+# The user database. Its parent directory (/data) also holds the signing key,
+# the managed-roots list, durable scan state and the thumbnail cache, so mount a
+# named volume at /data to persist everything across container restarts.
+db = "/data/users.json"
+
+# Behind a reverse proxy terminating TLS, set the public origin so the OAuth
+# discovery document advertises a reachable address (or use SOUL_PUBLIC_URL):
+# public_url = "https://music.example.com"
+
+# Prometheus /metrics is disabled until you set a token (here or via
+# SOUL_METRICS_TOKEN). Once set, /metrics requires Authorization: Bearer <token>.
+# metrics_token = "a-long-random-token"

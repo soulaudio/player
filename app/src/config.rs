@@ -272,6 +272,10 @@ struct Config {
     /// (default off), so a config from before this setting keeps tracking off.
     #[serde(default)]
     history_enabled: bool,
+    /// Settings -> Music Data: after the queue ends, autoplay a radio of similar
+    /// tracks. Opt-in (default off), so an older config keeps it off.
+    #[serde(default)]
+    radio_autoplay: bool,
     /// Settings -> Music Data: also report plays of a remote source's tracks to
     /// that server (per-user history). Requires `history_enabled`. Opt-in.
     #[serde(default)]
@@ -487,6 +491,7 @@ impl Default for Config {
             minimize_to_tray: false,
             tray_hint_seen: false,
             history_enabled: false,
+            radio_autoplay: false,
             history_share_with_servers: false,
             history_retention: "off".into(),
             album_artists_only: false,
@@ -1001,6 +1006,19 @@ pub fn save_history_enabled(on: bool) {
     save(&c);
 }
 
+/// Settings -> Music Data: after the queue ends, autoplay a radio of similar
+/// tracks. Default `false`.
+pub fn load_radio_autoplay() -> bool {
+    load().radio_autoplay
+}
+
+/// Persist the radio-autoplay preference.
+pub fn save_radio_autoplay(on: bool) {
+    let mut c = load();
+    c.radio_autoplay = on;
+    save(&c);
+}
+
 /// Settings -> Music Data: report remote-source plays to their server. Default `false`.
 // wired in Task 6/8
 #[allow(dead_code)]
@@ -1354,6 +1372,31 @@ pub fn load_output_exclusive_strict() -> bool {
 /// Persist the strict-exclusive choice (best-effort).
 pub fn save_output_exclusive_strict(on: bool) {
     if let Some(p) = output_exclusive_strict_path() {
+        let _ = save_exclusive_to(&p, on);
+    }
+}
+
+// --- follow-default output preference ---
+// Whether playback moves to the OS default output device when it changes (shared
+// mode only; a pinned exclusive device is never retargeted). See
+// `soul_player_host::PlayerHandle::set_follow_default`.
+
+/// `<config>/soul-player/output_follow_default.txt`: the persisted follow-default
+/// choice. `"1"` = follow; blank / missing / anything else = off (the default).
+pub fn output_follow_default_path() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("output_follow_default.txt"))
+}
+
+/// Whether follow-default is requested (default `false` if missing / unreadable).
+/// Reuses the same `"1"` semantics as [`load_output_exclusive`].
+pub fn load_output_follow_default() -> bool {
+    output_follow_default_path().is_some_and(|p| load_exclusive_from(&p))
+}
+
+/// Persist the follow-default choice (best-effort, a failed write never breaks
+/// the UI).
+pub fn save_output_follow_default(on: bool) {
+    if let Some(p) = output_follow_default_path() {
         let _ = save_exclusive_to(&p, on);
     }
 }
@@ -2469,6 +2512,7 @@ mod tests {
             minimize_to_tray: true,
             tray_hint_seen: true,
             history_enabled: true,
+            radio_autoplay: true,
             history_share_with_servers: true,
             history_retention: "1y".into(),
             album_artists_only: true,
@@ -2508,6 +2552,7 @@ mod tests {
             "history prefs round-trip"
         );
         assert_eq!(back.history_retention, "1y");
+        assert!(back.radio_autoplay, "radio-autoplay round-trips");
         assert_eq!(
             back.artist_credit_view,
             Some(ArtistCreditView::Performers),
@@ -2588,6 +2633,16 @@ mod tests {
         assert!(load_history_enabled());
         assert!(load_history_share_servers());
         assert_eq!(load_history_retention(), "1y");
+    }
+
+    #[test]
+    fn radio_autoplay_defaults_off_and_round_trips() {
+        let _g = use_test_config_dir();
+        assert!(!load_radio_autoplay(), "radio autoplay is off by default");
+        save_radio_autoplay(true);
+        assert!(load_radio_autoplay(), "the saved value loads back");
+        save_radio_autoplay(false);
+        assert!(!load_radio_autoplay());
     }
 
     #[test]
@@ -3241,6 +3296,16 @@ mod tests {
             !load_exclusive_from(Path::new("/no/such/soul-player/output_exclusive.txt")),
             "a missing file defaults to shared (off)"
         );
+    }
+
+    #[test]
+    fn output_follow_default_round_trips_and_defaults_to_off() {
+        let _g = use_test_config_dir();
+        assert!(!load_output_follow_default(), "off by default");
+        save_output_follow_default(true);
+        assert!(load_output_follow_default(), "follow=on reloads as on");
+        save_output_follow_default(false);
+        assert!(!load_output_follow_default(), "follow=off reloads as off");
     }
 
     #[test]

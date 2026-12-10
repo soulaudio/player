@@ -228,7 +228,7 @@ NSIS template our preinstall hook depends on. Change `PACKAGER_VERSION` in
 `app/tests/packaging_metadata.rs` and re-read those assumptions against the
 new source.
 
-The `.github/workflows/flathub.yml` job builds it offline with
+The `.github/workflows/cd-flathub.yml` job builds it offline with
 `org.flatpak.Builder` (the same tool Flathub uses, carrying the matching
 linter), runs `flatpak-builder-lint builddir` and `repo`, then starts the app and
 requires it to own its MPRIS name. It runs on PRs that touch the lockfile, the
@@ -336,7 +336,7 @@ on Windows and nobody would learn it from a green dry run, which is exactly
 what happened while preparing the `soul-player` rename, three times, before the
 version was bumped.
 
-`.github/workflows/release.yml` then runs, stage by stage, nothing reaches users
+`.github/workflows/cd-release.yml` then runs, stage by stage, nothing reaches users
 until every earlier stage is green:
 
 | Stage | What it does |

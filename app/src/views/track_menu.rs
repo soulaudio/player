@@ -36,21 +36,29 @@ fn item(id: &'static str, label: String, icon: &'static Icon) -> Entry {
     Entry::Item(MenuItem { id, label, icon })
 }
 
-/// The Play / Play next / Add to queue group every target leads with.
-fn playback_group() -> Vec<Entry> {
-    vec![
-        item("play", t!("player.play").to_string(), &icons::PLAY),
-        item(
-            "play-next",
-            t!("library.playNext").to_string(),
-            &icons::LIST_START,
-        ),
-        item(
-            "enqueue",
-            t!("library.addToQueue").to_string(),
-            &icons::LIST_END,
-        ),
-    ]
+/// The Play / (Shuffle) / Play next / Add to queue group every target leads with. `shuffle` adds
+/// the Shuffle item, for targets with a multi-track context to shuffle (album / artist / playlist);
+/// a single track has nothing to shuffle, so its menu omits it.
+fn playback_group(shuffle: bool) -> Vec<Entry> {
+    let mut group = vec![item("play", t!("player.play").to_string(), &icons::PLAY)];
+    if shuffle {
+        group.push(item(
+            "shuffle",
+            t!("player.shuffle").to_string(),
+            &icons::SHUFFLE,
+        ));
+    }
+    group.push(item(
+        "play-next",
+        t!("library.playNext").to_string(),
+        &icons::LIST_START,
+    ));
+    group.push(item(
+        "enqueue",
+        t!("library.addToQueue").to_string(),
+        &icons::LIST_END,
+    ));
+    group
 }
 
 fn add_to_playlist_item() -> Entry {
@@ -115,7 +123,7 @@ fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entr
         vec![open_folder_item()]
     };
     flatten(vec![
-        playback_group(),
+        playback_group(false),
         vec![add_to_playlist_item()],
         nav,
         folder,
@@ -144,7 +152,7 @@ fn album_menu_items(remote: bool, has_artist: bool, can_edit_artwork: bool) -> V
         Vec::new()
     };
     flatten(vec![
-        playback_group(),
+        playback_group(true),
         vec![add_to_playlist_item()],
         nav,
         folder,
@@ -156,7 +164,7 @@ fn album_menu_items(remote: bool, has_artist: bool, can_edit_artwork: bool) -> V
 /// many folders) and no Go to artist (clicking the card already opens the artist).
 fn artist_menu_items() -> Vec<Entry> {
     flatten(vec![
-        playback_group(),
+        playback_group(true),
         vec![add_to_playlist_item()],
         vec![edit_artwork_item()],
     ])
@@ -165,7 +173,7 @@ fn artist_menu_items() -> Vec<Entry> {
 /// A playlist's menu: playback plus Add to playlist (copy its tracks into another playlist).
 /// Shuffle, Rename, and Delete are follow-ups that need their own labels and flows.
 fn playlist_menu_items() -> Vec<Entry> {
-    flatten(vec![playback_group(), vec![add_to_playlist_item()]])
+    flatten(vec![playback_group(true), vec![add_to_playlist_item()]])
 }
 
 /// The menu entries for `target`, in canonical order.
@@ -429,6 +437,9 @@ fn run_item(st: &mut State, id: &str) {
                 start,
             });
         }
+        "shuffle" => {
+            st.host.send(Command::PlayShuffled { ids: ids.to_vec() });
+        }
         "play-next" => match &target {
             MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
             _ => play_next_all(st, &ids),
@@ -549,6 +560,7 @@ mod tests {
             items,
             vec![
                 "play",
+                "shuffle",
                 "play-next",
                 "enqueue",
                 "add-to-playlist",
@@ -572,6 +584,7 @@ mod tests {
             items,
             vec![
                 "play",
+                "shuffle",
                 "play-next",
                 "enqueue",
                 "add-to-playlist",
@@ -586,7 +599,41 @@ mod tests {
     fn playlist_menu_has_playback_and_add_to_playlist() {
         assert_eq!(
             item_ids(&playlist_menu_items()),
-            vec!["play", "play-next", "enqueue", "add-to-playlist"],
+            vec!["play", "shuffle", "play-next", "enqueue", "add-to-playlist"],
+        );
+    }
+
+    /// Shuffle leads the menu (right after Play) for every multi-track target, and never appears
+    /// on a single track (which has nothing to shuffle).
+    #[test]
+    fn shuffle_is_on_entity_menus_after_play_and_not_on_tracks() {
+        assert_eq!(
+            &item_ids(&album_menu_items(false, true, true))[..2],
+            ["play", "shuffle"]
+        );
+        assert_eq!(&item_ids(&artist_menu_items())[..2], ["play", "shuffle"]);
+        assert_eq!(&item_ids(&playlist_menu_items())[..2], ["play", "shuffle"]);
+        assert!(!item_ids(&track_menu_items(false, true, true)).contains(&"shuffle"));
+    }
+
+    /// Picking Shuffle on an entity menu sends `PlayShuffled` with that entity's context ids (the
+    /// backend turns shuffle on and opens on a seed-chosen track).
+    #[test]
+    fn shuffle_item_sends_play_shuffled_with_the_context_ids() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        open_track_menu(
+            &mut s,
+            TrackMenu {
+                anchor: MenuAnchor::At(0.0, 0.0),
+                target: MenuTarget::Playlist {
+                    ids: vec![5, 9, 7].into(),
+                },
+            },
+        );
+        run_item(&mut s, "shuffle");
+        assert_eq!(
+            s.host.recorded_commands(),
+            vec![Command::PlayShuffled { ids: vec![5, 9, 7] }],
         );
     }
 

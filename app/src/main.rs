@@ -66,6 +66,7 @@ mod open_files;
 mod organize_job;
 mod playlists;
 mod plural;
+mod radio;
 mod report;
 mod scans;
 mod shortcuts;
@@ -1028,6 +1029,9 @@ struct State {
     /// Settings -> Behavior: when the window is closed, keep running in the system tray
     /// (still playing) instead of quitting. Persisted; drives [`close_action`] in `on_close`.
     minimize_to_tray: bool,
+    /// Settings -> Music Data: after the queue ends, autoplay a radio of similar tracks.
+    /// Persisted; opt-in (default off), see ADR 0001.
+    radio_autoplay: bool,
     /// Whether the one-time "still running in the tray" hint has been shown (persisted),
     /// so it never repeats across sessions.
     tray_hint_seen: bool,
@@ -1200,6 +1204,11 @@ struct State {
     /// The chosen output device (persisted), rendered by Settings → Output;
     /// `None` = follow the system default. Applies to the next playback session.
     output_device: Option<String>,
+    /// The live active device from the backend, distinct from the user's pinned
+    /// `output_device`: reflects both a manual pick AND a follow-default auto-switch,
+    /// refreshed every tick from [`soul_player_host::PlayerHandle::output_device`].
+    /// `None` = the system default is in effect.
+    output_device_active: Option<String>,
     /// The output devices enumerated from the host, the picker's choices. Enumerated
     /// OFF the UI thread (cpal's WASAPI enumeration can take seconds on a Bluetooth-heavy
     /// system) and refreshed on a loop, so this starts seeded with just the selected device
@@ -1230,6 +1239,11 @@ struct State {
     /// `exclusive`, the next session won't fall back to shared if exclusive can't open,
     /// playback stops instead (the purist stance). Only meaningful when `exclusive`.
     exclusive_strict: bool,
+    /// Whether playback follows the OS default output device when it changes
+    /// (persisted), rendered as a toggle in Settings -> Output. Off by default;
+    /// applies to shared output only, a pinned exclusive device is never
+    /// retargeted (see `soul_player_host::PlayerHandle::set_follow_default`).
+    follow_default: bool,
     /// ReplayGain normalization mode (persisted), rendered by Settings →
     /// ReplayGain; `Off` = no normalization.
     replaygain_mode: ReplayGainMode,
@@ -1516,6 +1530,34 @@ struct State {
     /// home_genre_seed)`, mirroring [`home_picks_cache`](Self::home_picks_cache). See
     /// [`State::home_genre_pick`] / [`GenreDiscovery`].
     home_genre_cache: std::cell::RefCell<Option<(u64, u64, std::rc::Rc<GenreDiscovery>)>>,
+    /// The radio-continuation re-roll seed (ADR 0001): the splitmix seed
+    /// [`radio_batch`](Self::radio_batch) samples a batch with. Advanced each time a
+    /// batch starts so the next reseed differs. Seeded per launch from boot entropy
+    /// like [`home_seed`](Self::home_seed); the fixed `State::new` default keeps
+    /// tests deterministic.
+    radio_seed: u64,
+    /// The track ids of the radio batch we most recently generated, as a SET, so
+    /// the [`Event::Queue`] echo that follows a `PlayContext` can recognise the
+    /// live context as our radio by MEMBERSHIP. The backend's `context_ids` is the
+    /// upcoming context EXCLUDING the now-playing track, shuffle-reordered and
+    /// capped, so it is never an ordered copy of the batch; it is always a subset
+    /// of it. `None` until a radio starts.
+    radio_context: Option<std::collections::HashSet<u32>>,
+    /// Whether a radio session is LIVE: set when a radio starts (see
+    /// [`maybe_start_radio`](Self::maybe_start_radio)) and cleared in the
+    /// `Event::Queue` arm once the generated set no longer intersects the live
+    /// queue (the user played a different album/playlist, or stopped the radio).
+    /// A durable session signal, NOT a context-band membership check: once the
+    /// top-up fills the manual band with appended radio tracks the context band
+    /// alone no longer identifies the radio, but this still does. It gates the
+    /// infinite top-up so refills only ever extend the radio's own session,
+    /// never a user-curated queue (ADR 0001).
+    radio_session: bool,
+    /// Per-track "why this is in the radio" reason (id -> a short, already
+    /// localized phrase like "similar to Radiohead"), populated on the initial
+    /// batch and every top-up. The queue radio badge reads it by resolved id for
+    /// its hover tooltip. Only ever holds entries for the radio's own tracks.
+    radio_reasons: std::collections::HashMap<u32, String>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1551,6 +1593,10 @@ impl State {
         // device is plugged/unplugged. Seed with the currently-selected device so the picker
         // shows that one immediately; the refresh fills in the rest a moment later.
         let output_devices: Vec<String> = config::load_output_device().into_iter().collect();
+        // Seed the live active device from the host's config, read back before `host`
+        // moves into the struct literal below; the per-tick refresh in `apply` keeps
+        // this current as the pump switches (manual pick or follow-default).
+        let output_device_active = host.output_device();
         // Restore the persisted ReplayGain choice (defaults: Off, 0 dB); main()
         // has already pushed the same value to the host before the first spawn.
         let (replaygain_mode, replaygain_preamp) = config::load_replaygain();
@@ -1677,6 +1723,7 @@ impl State {
             show_loudness_columns: config::load_show_loudness_columns(),
             artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
+            radio_autoplay: config::load_radio_autoplay(),
             tray_hint_seen: config::load_tray_hint_seen(),
             tray_hint_pending: false,
             update_toast_dismissed: None,
@@ -1717,6 +1764,7 @@ impl State {
             // Restore the persisted device choice (None = system default); the
             // enumerated list came from `host` just above.
             output_device: config::load_output_device(),
+            output_device_active,
             output_devices,
             // Cleared when the first off-thread enumeration lands (see the device-refresh
             // loop in `main`); until then the picker shows a "scanning" row.
@@ -1726,6 +1774,7 @@ impl State {
             startup_scan_pending: false,
             exclusive: config::load_output_exclusive(),
             exclusive_strict: config::load_output_exclusive_strict(),
+            follow_default: config::load_output_follow_default(),
             replaygain_mode,
             replaygain_preamp,
             rg_mode_last_on: if replaygain_mode == ReplayGainMode::Off {
@@ -1811,6 +1860,10 @@ impl State {
             home_genre_seed: crate::views::home::HOME_SEED_STEP,
             home_genre_last_refresh: None,
             home_genre_cache: std::cell::RefCell::new(None),
+            radio_seed: crate::views::home::HOME_SEED_STEP,
+            radio_context: None,
+            radio_session: false,
+            radio_reasons: std::collections::HashMap::new(),
         }
     }
 
@@ -2953,6 +3006,11 @@ impl State {
                 }
                 // Mute lives in the backend (#105): reflect its `Tick.muted`.
                 self.muted = t.muted;
+                // The device actually in effect: a user pick or a follow-default
+                // auto-switch, both live in the host's `output_config`. Read back every
+                // tick so Settings' picker highlight and the signal-path popover show
+                // the device that is really playing, not just the pinned choice.
+                self.output_device_active = self.host.output_device();
                 self.shuffle = t.shuffle;
                 self.repeat = t.repeat;
                 // The menu bar's Shuffle / Repeat / Mute checkmarks follow.
@@ -3002,6 +3060,61 @@ impl State {
                 self.context_ids = q.context_ids.clone();
                 self.context_pos = q.context_pos;
                 self.context_len = q.context_len;
+                // A genuine non-radio context just went live: the user played an
+                // album or playlist (its context band is non-empty and not one of
+                // the radio's own generated tracks). `PlayContext` replaces only the
+                // context band, so the radio's topped-up tracks can still linger in
+                // the MANUAL band; remove them so the user gets just their album,
+                // then end the session. ADR 0001: only the radio's OWN tracks are
+                // pulled, never a track the user explicitly enqueued, never their
+                // context.
+                let started_foreign_context = self.radio_session
+                    && !q.context_ids.is_empty()
+                    && !q.context_ids.iter().all(|id| {
+                        self.radio_context
+                            .as_ref()
+                            .is_some_and(|set| set.contains(id))
+                    });
+                if started_foreign_context {
+                    // `RemoveFromQueue` takes a manual-band INDEX and removes a
+                    // single occurrence, so collect the radio-owned rows and issue
+                    // them HIGHEST index first: removing a low index would shift
+                    // every later row down one (dropping a user-queued track
+                    // instead), while descending order keeps each index valid as the
+                    // band shrinks and clears duplicates per occurrence.
+                    let radio_rows: Vec<usize> = match self.radio_context.as_ref() {
+                        Some(set) => self
+                            .up_next
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, id)| set.contains(id))
+                            .map(|(i, _)| i)
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    for i in radio_rows.into_iter().rev() {
+                        self.host.send(Command::RemoveFromQueue(i as u32));
+                    }
+                    self.radio_session = false;
+                    self.radio_context = None;
+                    self.radio_reasons.clear();
+                }
+                // A live radio session also ends once none of the tracks it
+                // generated remain anywhere in the live queue: the user stopped the
+                // radio outright, or played a context that also displaced the manual
+                // band. Membership, not context-band equality, so a session survives
+                // the top-up filling the manual band with radio tracks. Guarding on
+                // the session being live keeps our own RemoveFromQueue echoes (which
+                // land after it is cleared) from re-entering either arm.
+                else if self.radio_session && !self.radio_set_intersects_live() {
+                    self.radio_session = false;
+                    self.radio_context = None;
+                    self.radio_reasons.clear();
+                }
+                // While the session is live, keep the upcoming buffer topped up so
+                // the radio never hits a wall (ADR 0001: append via Enqueue, which
+                // never interrupts the current track nor touches a user context).
+                self.maybe_top_up_radio();
             }
             Event::SignalPath(sp) => {
                 self.signal_path = *sp;
@@ -3065,6 +3178,238 @@ impl State {
                 self.identity_rebuilt_notice = Some(root.clone());
                 self.identity_reset_pending = true;
             }
+        }
+    }
+}
+
+/// How many tracks a radio batch targets.
+const RADIO_BATCH: usize = 30;
+/// How many recent tracks seed the similarity.
+const RADIO_SEED_WINDOW: usize = 8;
+/// While a radio session is live, keep at least this many upcoming tracks ahead
+/// of the listener; below it the buffer tops itself up toward `RADIO_BATCH`.
+const RADIO_MIN_AHEAD: usize = 10;
+
+/// Resolve a [`radio::RadioReason`] into the short, localized phrase the queue
+/// badge shows as its "why" tooltip, named from the PICKED track's own tags (the
+/// value the user actually sees). `None` when the dominant component has no
+/// display value to name.
+fn radio_reason_text(reason: radio::RadioReason, track: &TrackView) -> Option<String> {
+    match reason {
+        radio::RadioReason::Artist => track
+            .artist
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| t!("queue.radioReasonArtist", artist => a).to_string()),
+        radio::RadioReason::Genre => track
+            .genre
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .map(|g| t!("queue.radioReasonGenre", genre => g).to_string()),
+        radio::RadioReason::Decade => Some(t!("queue.radioReasonEra").to_string()),
+    }
+}
+
+impl State {
+    /// Build a radio batch similar to what was just played: the track ids plus a
+    /// per-id "why it was picked" reason map, or empty when there is no usable
+    /// seed / library. Pure-ranked via `radio::rank_and_sample_with_reasons`.
+    pub(crate) fn radio_batch(
+        &self,
+        last_now_playing: Option<u32>,
+    ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
+        // Seed from the JUST-FINISHED CONTEXT, which is always available whether
+        // or not the opt-in listening history is enabled: its played-tracks band
+        // (`previously_played`, oldest-first) plus the track that was playing when
+        // it ended. Newest-first, deduped, capped at the seed window. The history
+        // log is no longer the seed source (it was empty unless `history_enabled`,
+        // which left the feature inert for default users); it still shapes scoring
+        // via `History::stat` and the recently-played exclusion below, both simply
+        // neutral when history is off.
+        let mut seed_ids_ordered: Vec<u32> = Vec::new();
+        if let Some(id) = last_now_playing {
+            seed_ids_ordered.push(id);
+        }
+        seed_ids_ordered.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        let mut seen = std::collections::HashSet::new();
+        let seed_tracks: Vec<&TrackView> = seed_ids_ordered
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .filter_map(|id| self.track(id))
+            .take(RADIO_SEED_WINDOW)
+            .collect();
+        if seed_tracks.is_empty() {
+            return (Vec::new(), std::collections::HashMap::new());
+        }
+        let hash = |s: &str| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let mut seed_artists = std::collections::HashSet::new();
+        let mut seed_genres = std::collections::HashSet::new();
+        let mut seed_decades = std::collections::HashSet::new();
+        let mut seed_ids = std::collections::HashSet::new();
+        for t in &seed_tracks {
+            seed_ids.insert(t.id);
+            if let Some(a) = t.artist_entity_key.as_deref().or(t.artist.as_deref()) {
+                seed_artists.insert(hash(a));
+            }
+            if let Some(g) = t.genre.as_deref() {
+                seed_genres.insert(hash(g));
+            }
+            seed_decades.insert(((t.original_date >> 9) / 10) as u16);
+        }
+        let recent_ids: std::collections::HashSet<u32> =
+            self.recently_played(40).iter().map(|t| t.id).collect();
+        let candidates: Vec<radio::RadioCandidate> = self
+            .library
+            .iter()
+            .map(|t| {
+                let stat = t.uid.as_ref().and_then(|r| self.history.history().stat(r));
+                radio::RadioCandidate {
+                    artist_key: t
+                        .artist_entity_key
+                        .as_deref()
+                        .or(t.artist.as_deref())
+                        .map(hash),
+                    genre_key: t.genre.as_deref().map(hash),
+                    decade: Some(((t.original_date >> 9) / 10) as u16),
+                    play_count: stat.map_or(0, |s| s.play_count),
+                    skip_count: stat.map_or(0, |s| s.skip_count),
+                    is_seed: seed_ids.contains(&t.id),
+                    recently_played: recent_ids.contains(&t.id),
+                }
+            })
+            .collect();
+        let picks = radio::rank_and_sample_with_reasons(
+            &seed_artists,
+            &seed_genres,
+            &seed_decades,
+            &candidates,
+            self.radio_seed,
+            RADIO_BATCH,
+        );
+        let mut ids = Vec::with_capacity(picks.len());
+        let mut reasons = std::collections::HashMap::new();
+        for (i, reason) in picks {
+            let track = &self.library[i];
+            ids.push(track.id);
+            if let Some(text) = reason.and_then(|r| radio_reason_text(r, track)) {
+                reasons.insert(track.id, text);
+            }
+        }
+        (ids, reasons)
+    }
+
+    /// After a `Playing -> Stopped` transition, start a radio if the queue ended
+    /// naturally (exhausted, not a user stop, not repeat-all) and the toggle is on.
+    /// This is a UI-level heuristic: the backend collapses Stopped and Ended, so
+    /// the queue-position math is what distinguishes a natural end from a stop.
+    ///
+    /// `prev_now_playing` is the track that was playing BEFORE this Stopped tick
+    /// cleared `now_playing_id`; it seeds the batch together with the finished
+    /// context's played-tracks band (see [`radio_batch`](Self::radio_batch)).
+    fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {
+        // Must be a genuine Playing -> Stopped transition. `self.playing` is false
+        // for both Paused and Stopped, so checking `!self.playing` would spuriously
+        // fire on a pause of the context's last track. This heuristic relies on the
+        // last Queue snapshot (context_len/context_pos/up_next) still being valid by
+        // the time the Stopped Tick lands; a backend `Ended` event would be the
+        // clean long-term fix.
+        let just_stopped = prev_playing && self.play_state == PlayState::Stopped;
+        let queue_ended = self.up_next.is_empty()
+            && self.context_len > 0
+            && self.context_pos + 1 >= self.context_len
+            && self.repeat != RepeatMode::All;
+        if !(self.radio_autoplay && just_stopped && queue_ended) {
+            return;
+        }
+        let (ids, reasons) = self.radio_batch(prev_now_playing);
+        if ids.is_empty() {
+            return;
+        }
+        self.radio_context = Some(ids.iter().copied().collect());
+        self.radio_reasons = reasons;
+        self.radio_session = true;
+        self.host.send(Command::PlayContext { ids, start: 0 });
+        // Advance the seed so the next batch (reseed) differs.
+        self.radio_seed = self
+            .radio_seed
+            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
+
+    /// Whether the generated radio set still overlaps the live queue (the
+    /// now-playing track, the manual band, or the upcoming context). While it
+    /// does, the radio is still the thing playing; once it is false the user has
+    /// moved on and the `Event::Queue` arm ends the session.
+    fn radio_set_intersects_live(&self) -> bool {
+        let Some(set) = self.radio_context.as_ref() else {
+            return false;
+        };
+        self.now_playing_id.is_some_and(|id| set.contains(&id))
+            || self.up_next.iter().any(|id| set.contains(id))
+            || self.context_ids.iter().any(|id| set.contains(id))
+    }
+
+    /// Keep the live radio's upcoming buffer topped up so it never hits a wall.
+    /// While a radio SESSION is live and the upcoming buffer (manual band +
+    /// context band) has fallen below `RADIO_MIN_AHEAD`, generate more similar
+    /// tracks and append them to the MANUAL band one id at a time via
+    /// `Command::Enqueue`. ADR 0001: Enqueue is the sanctioned append (it never
+    /// interrupts the current track and never edits a user-curated context), and
+    /// we only ever top up the radio's own session. Each Enqueue echoes an
+    /// `Event::Queue`, so a buffer that is still low re-triggers this until it
+    /// reaches `RADIO_BATCH`; a per-call cap bounds a single event so it can
+    /// never enqueue thousands.
+    fn maybe_top_up_radio(&mut self) {
+        if !self.radio_session {
+            return;
+        }
+        let ahead = self.up_next.len() + self.context_ids.len();
+        if ahead >= RADIO_MIN_AHEAD {
+            return;
+        }
+        // Reseed from the just-/recently-played context (as the initial batch
+        // does); `radio_batch` advances `radio_seed` nowhere, so we rotate it
+        // below once we actually append, making successive top-ups differ.
+        let (batch, reasons) = self.radio_batch(self.now_playing_id);
+        if batch.is_empty() {
+            return;
+        }
+        // Never re-append a track that is already live or already behind us.
+        let mut live: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        live.extend(self.up_next.iter().copied());
+        live.extend(self.context_ids.iter().copied());
+        live.extend(self.now_playing_id);
+        live.extend(self.previously_played.iter().map(|(id, _)| *id));
+        // Bring the buffer up toward a full batch, capped per event so a single
+        // queue echo can never enqueue thousands.
+        let want = RADIO_BATCH.saturating_sub(ahead);
+        let mut appended = 0usize;
+        for id in batch {
+            if appended >= want {
+                break;
+            }
+            if live.contains(&id) {
+                continue;
+            }
+            // ADR 0001: Enqueue appends to the manual band without interrupting
+            // the current track or touching a user-curated context.
+            self.host.send(Command::Enqueue(id));
+            if let Some(set) = self.radio_context.as_mut() {
+                set.insert(id);
+            }
+            if let Some(text) = reasons.get(&id) {
+                self.radio_reasons.insert(id, text.clone());
+            }
+            appended += 1;
+        }
+        if appended > 0 {
+            self.radio_seed = self
+                .radio_seed
+                .wrapping_add(crate::views::home::HOME_SEED_STEP);
         }
     }
 }
@@ -4114,6 +4459,14 @@ pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     config::save_minimize_to_tray(on);
 }
 
+/// Set + persist whether a radio autoplays when the queue ends (the Music Data
+/// settings toggle). See ADR 0001: this opt-in is the explicit action that lets
+/// playback continue past the user's queue.
+pub(crate) fn set_radio_autoplay(s: &mut State, on: bool) {
+    s.radio_autoplay = on;
+    config::save_radio_autoplay(on);
+}
+
 /// Set + persist whether listening history is recorded at all (Settings -> Music
 /// Data -> Listening History "Record listening history" toggle). Turning it off
 /// stops new recording; it does not erase what is already stored, only "Clear
@@ -4879,6 +5232,17 @@ pub(crate) fn set_exclusive_strict(s: &mut State, on: bool) {
     s.exclusive_strict = on;
     config::save_output_exclusive_strict(on);
     s.host.set_exclusive_strict(on);
+}
+
+/// Toggle + persist follow-default output (used by the Output settings toggle).
+/// Updates the UI, writes the config, and tells the host, which re-points a
+/// shared, unpinned stream to the new OS default from then on; exclusive owns
+/// its device and is never retargeted.
+pub(crate) fn set_follow_default(s: &mut State, on: bool) {
+    tracing::info!(follow_default = on, "follow-default output toggled");
+    s.follow_default = on;
+    config::save_output_follow_default(on);
+    s.host.set_follow_default(on);
 }
 
 /// Choose + persist the ReplayGain mode (used by the ReplayGain settings buttons).
@@ -6170,6 +6534,10 @@ fn main() -> anyhow::Result<()> {
     // to shared if the device refuses, which the signal path then shows.
     host.set_exclusive(config::load_output_exclusive());
     host.set_exclusive_strict(config::load_output_exclusive_strict());
+    // Restore the persisted follow-default choice too, so a shared, unpinned
+    // stream already tracks OS default-device changes from the first session if
+    // the user asked for it.
+    host.set_follow_default(config::load_output_follow_default());
     // Restore the persisted ReplayGain choice before any spawn, so the first
     // playback session is already normalized (the host banks it and tells the
     // actor on spawn).
@@ -6435,6 +6803,9 @@ fn main() -> anyhow::Result<()> {
                 .map_or(0u64, |d| d.as_nanos() as u64);
             s.home_seed = boot | 1;
             s.home_genre_seed = boot.rotate_left(32) | 1;
+            // The radio batch sampler gets its own per-launch seed too, so a
+            // queue-end radio differs run-to-run (reseed advances it from here).
+            s.radio_seed = boot.rotate_left(16) | 1;
             apply_locale(&s.locale_pref);
             s.crashed_last_session = crashed_last_session;
             s.move_offer = move_offer.clone();
@@ -6712,7 +7083,14 @@ fn main() -> anyhow::Result<()> {
         }
         ah.update(move |s: &mut State, tx: &mut Tx| {
             let prev_track = s.now_playing_id;
+            // Capture BEFORE `apply` overwrites it: the queue-end radio trigger
+            // keys on the Playing -> Stopped transition (the backend has no
+            // distinct queue-ended event), so it needs the outgoing state.
+            let prev_playing = s.playing;
             s.apply(&ev);
+            // `prev_track` is the now-playing id captured BEFORE `apply` cleared
+            // it on a Stopped tick; it seeds the finished-context radio batch.
+            s.maybe_start_radio(prev_playing, prev_track);
             feed_media_session(s); // publish now-playing changes to the OS session
             // Fast-moving numeric fields (progress, spectrum) must not animate, so each frequent
             // tick lands instantly. BUT a TRACK CHANGE must be allowed to animate: the Now Playing

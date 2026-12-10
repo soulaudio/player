@@ -459,7 +459,7 @@ mod tests {
             "Cargo.lock",
             "rust-toolchain.toml",
             "lefthook.yml",
-            ".github/workflows/ci.yml",
+            ".github/workflows/ci-main.yml",
             "xtask/src/gate.rs",
             ".cargo/config.toml",
             "deny.toml",

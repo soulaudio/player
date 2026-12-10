@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, async_trait};
 use serde::{Deserialize, Serialize};
+use tower_http::trace::TraceLayer;
 
 use crate::auth::oauth::{CodeStore, is_loopback_redirect};
 use crate::auth::signer::Signer;
@@ -82,6 +84,15 @@ pub struct AppState {
     /// `status` admin command. Created fresh here, like `code_store`/
     /// `throttle`, so no caller of `new` changes.
     pub metrics: Arc<crate::metrics::Metrics>,
+    /// Bearer token guarding the Prometheus `/metrics` endpoint. `None` (the
+    /// default from `new`) disables the endpoint entirely; the binary sets it
+    /// from config / `SOUL_METRICS_TOKEN` after construction.
+    pub metrics_token: Option<Arc<str>>,
+    /// Whether the initial library scan has finished. `/readyz` reports `503`
+    /// until it flips true. Defaults to `true` from `new` (an already-scanned
+    /// index); the binary, which binds before its background scan completes,
+    /// shares a `false` flag it sets when that scan finishes.
+    pub scan_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -105,6 +116,8 @@ impl AppState {
             throttle: Arc::new(LoginThrottle::new()),
             roots,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            metrics_token: None,
+            scan_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 }
@@ -120,8 +133,17 @@ impl std::ops::Deref for AppState {
 /// Build the `/v0` router, plus the unauthenticated OIDC discovery and JWKS
 /// endpoints, over `state`.
 pub fn router(state: AppState) -> Router {
+    // Per-request metrics (in-flight gauge + status-class counters), wrapping
+    // every route. Access logging (`TraceLayer`) sits outside it.
+    let metrics_layer = from_fn_with_state(state.clone(), metrics_middleware);
     Router::new()
         .route("/v0/ping", get(ping))
+        // Orchestrator-standard health probes, unauthenticated and unversioned.
+        // `/v0/ping` stays for the desktop client (it carries the index version).
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        // Opt-in Prometheus metrics, guarded by `metrics_token` (404 when unset).
+        .route("/metrics", get(metrics_endpoint))
         .route("/v0/index", get(index))
         .route("/v0/track/:id", get(track))
         .route("/v0/side/:source_uid/:album_uid/:n", get(side))
@@ -155,10 +177,88 @@ pub fn router(state: AppState) -> Router {
             get(library_cover),
         )
         .fallback(crate::admin_ui::fallback)
+        .layer(metrics_layer)
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-/// Bind `bind` and serve the router until the process stops.
+/// Constant-time byte-slice equality for the metrics bearer check: content
+/// comparison does not short-circuit on the first differing byte, so it does not
+/// leak how much of the token a guess got right. A length mismatch returns early
+/// (acceptable for a fixed operator-set token).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Count every finished response by status class and keep an in-flight gauge
+/// (balanced on panic via the guard's `Drop`). Feeds the `/metrics` endpoint.
+async fn metrics_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let _in_flight = state.metrics.enter();
+    let response = next.run(req).await;
+    state.metrics.record_response(response.status().as_u16());
+    response
+}
+
+/// `GET /healthz`: liveness. Unauthenticated; `200` whenever the server is up.
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// `GET /readyz`: readiness. Unauthenticated. `200` once the initial library
+/// scan has finished; `503` with `status: "scanning"` while it is still running
+/// in the background, so an orchestrator holds traffic until the catalog is
+/// populated (liveness, `/healthz`, is already `200` the moment the server binds).
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.scan_ready.load(std::sync::atomic::Ordering::Acquire) {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "scanning" })),
+        )
+    }
+}
+
+/// `GET /metrics`: Prometheus text exposition. Disabled (`404`) unless a
+/// `metrics_token` is configured; when it is, a scraper must present it as
+/// `Authorization: Bearer <token>` (constant-time compared). Kept off by default
+/// so metrics are never exposed to the open internet unasked.
+async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = state.metrics_token.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !ct_eq(presented.as_bytes(), token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    let body = state
+        .metrics
+        .render_prometheus(crate::version(), state.services.index.version().0);
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Bind `bind` and serve the router until a shutdown signal arrives.
 pub async fn serve(bind: &str, state: AppState) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     // `into_make_service_with_connect_info` surfaces each connection's peer
@@ -168,8 +268,36 @@ pub async fn serve(bind: &str, state: AppState) -> anyhow::Result<()> {
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: `SIGTERM` (how `docker stop`,
+/// systemd and Kubernetes ask) or `Ctrl-C`. Lets `axum` drain in-flight requests
+/// instead of being hard-killed, so streams and writes finish cleanly.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown signal received, draining in-flight requests");
 }
 
 /// Map a [`DomainError`] to its HTTP status. `v0` doesn't leak `Other`'s
@@ -772,7 +900,15 @@ async fn serve_thumb(
     };
 
     if let Some(file) = cache_file {
-        write_thumb_cache(&file, &jpeg);
+        // Writing the JPEG and (especially) pruning the cache walks the whole
+        // cache tree, so run it on the blocking pool rather than the async
+        // worker. Await it (the worker is free while the blocking thread runs)
+        // so the cache is populated before we respond: a fire-and-forget task
+        // would race the response, leaving a just-served thumbnail uncached
+        // until the write happened to land.
+        let jpeg_for_cache = jpeg.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || write_thumb_cache(&file, &jpeg_for_cache)).await;
     }
     with_index_version(jpeg_response(jpeg, &etag, &headers).await, version)
 }
@@ -833,6 +969,17 @@ const THUMB_MAX_PIXELS: u64 = 100_000_000;
 /// memory-heavy, so a burst of thumbnail requests can't exhaust the box.
 static THUMB_DECODE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// At most this many Argon2id credential verifications run at once. Argon2id is
+/// deliberately memory-hard (~19 MiB each), so without a bound a burst of
+/// unauthenticated `POST /admin/api/login` or `/authorize` requests would spawn
+/// one blocking verify per request (capped only by tokio's 512-thread blocking
+/// pool) and spike resident memory into the gigabytes, an OOM on the modest
+/// hardware a self-hosted server runs on. The login throttle's `try_begin` caps
+/// the attempt COUNT per IP; this caps the concurrent memory/CPU of the verifies
+/// that do run.
+static CREDENTIAL_VERIFY: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
 /// A failure to turn a thumbnail source into a JPEG.
 #[derive(Debug, PartialEq, Eq)]
@@ -1334,7 +1481,7 @@ async fn authorize_post(
     // campaign can't keep the server checking. Keyed per IP (not per user) so one
     // source can't lock out a victim.
     if let Some(ip) = peer_ip
-        && !state.throttle.allowed(ip, now)
+        && !state.throttle.try_begin(ip, now)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1349,7 +1496,13 @@ async fn authorize_post(
     // Argon2id verification is CPU-heavy (tens of ms, ~19 MB) and the store
     // takes a lock across a file read: running it inline would block a Tokio
     // worker (a burst of login attempts could starve every other request).
-    // Hand it to the blocking pool so the async workers stay free.
+    // Hand it to the blocking pool so the async workers stay free, bounded by
+    // CREDENTIAL_VERIFY so a burst can't spike memory. `try_begin` already
+    // reserved the throttle slot.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let verified =
         tokio::task::spawn_blocking(move || verify_state.verify_credentials(&username, &password))
@@ -1392,9 +1545,7 @@ async fn authorize_post(
             }
         }
         None => {
-            if let Some(ip) = peer_ip {
-                state.throttle.record_failure(ip, now);
-            }
+            // `try_begin` already recorded this attempt against the window.
             render_login_form(&valid, Some("Incorrect username or password."))
         }
     }
@@ -1543,7 +1694,7 @@ async fn login(
     let peer_ip = connect.map(|ConnectInfo(addr)| addr.ip());
 
     if let Some(ip) = peer_ip
-        && !state.throttle.allowed(ip, now)
+        && !state.throttle.try_begin(ip, now)
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1552,6 +1703,12 @@ async fn login(
             .into_response();
     }
 
+    // Bound concurrent Argon2 work; `try_begin` above already reserved the
+    // throttle slot, so a failed verify needs no further `record_failure`.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let username = params.username.clone();
     let password = params.password.clone();
@@ -1562,9 +1719,6 @@ async fn login(
             .flatten();
 
     let Some(user) = verified else {
-        if let Some(ip) = peer_ip {
-            state.throttle.record_failure(ip, now);
-        }
         return command_error_response(&CommandError::Unauthorized);
     };
 
@@ -1602,10 +1756,8 @@ async fn change_password(
     auth: Authed,
     Json(params): Json<ChangePasswordParams>,
 ) -> Response {
-    if params.new_password.is_empty() {
-        return command_error_response(&CommandError::BadRequest(
-            "new password must not be empty".to_string(),
-        ));
+    if let Err(e) = crate::command::validate_password(&params.new_password) {
+        return command_error_response(&e);
     }
 
     let user = auth.user;
@@ -1614,7 +1766,12 @@ async fn change_password(
     };
 
     // Verify the current password (blocking argon2) off the async worker,
-    // mirroring the login handler.
+    // mirroring the login handler and bounded by the same semaphore so this
+    // authenticated path can't be used to spike Argon2 memory either.
+    let _permit = CREDENTIAL_VERIFY
+        .acquire()
+        .await
+        .expect("the credential-verify semaphore is never closed");
     let verify_state = state.clone();
     let old = params.old_password.clone();
     let verified =

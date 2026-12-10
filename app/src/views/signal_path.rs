@@ -104,14 +104,26 @@ pub(crate) const fn output_api() -> &'static str {
     }
 }
 
-/// Output stage: the backend API plus the device rate and bit depth it receives.
-fn output_value(sp: &SignalPath) -> String {
-    format!(
-        "{} · {} kHz · {}-bit",
-        output_api(),
-        khz(sp.device_rate),
-        sp.output_bits
-    )
+/// Output stage: the device actually in effect (if known), plus the backend API
+/// and the device rate and bit depth it receives. `device` is the LIVE active
+/// device from `State.output_device_active` (a manual pick or a follow-default
+/// auto-switch), not just the user's pinned choice, so this reads the device
+/// that is really playing. `None` falls back to the existing API-only string.
+fn output_value(sp: &SignalPath, device: Option<&str>) -> String {
+    match device {
+        Some(name) => format!(
+            "{name} · {} · {} kHz · {}-bit",
+            output_api(),
+            khz(sp.device_rate),
+            sp.output_bits
+        ),
+        None => format!(
+            "{} · {} kHz · {}-bit",
+            output_api(),
+            khz(sp.device_rate),
+            sp.output_bits
+        ),
+    }
 }
 
 /// Exclusive stage: name the backend API and the mode. When exclusive, the bit-perfect
@@ -347,7 +359,7 @@ pub(crate) fn pipeline_rows(s: &State, p: &Palette) -> El {
                 "sp-row-output",
                 &icons::VOLUME,
                 t!("player.signalPath.output").to_string(),
-                output_value(&sp),
+                output_value(&sp, s.output_device_active.as_deref()),
                 None,
                 p.primary,
                 false,
@@ -723,8 +735,12 @@ mod tests {
         assert_eq!(decode_value(&dsd), "44.1 kHz · 24-bit · 2 ch");
         assert_eq!(resample_value(&dsd), "44.1 → 48 kHz");
         assert_eq!(
-            output_value(&dsd),
+            output_value(&dsd, None),
             format!("{} · 48 kHz · 24-bit", output_api())
+        );
+        assert_eq!(
+            output_value(&dsd, Some("Speakers")),
+            format!("Speakers · {} · 48 kHz · 24-bit", output_api())
         );
 
         let flac = sp(

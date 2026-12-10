@@ -168,4 +168,10 @@ alloc-probe = { path = "../alloc-probe" }
 soul-server = { path = "../soul-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 axum = "0.7"
+# Cargo unions features for a dependency across normal + dev-dependencies when
+# building tests, so this turns on `device_watch::test_emitter` (the fake
+# DeviceEvent source) for this crate's own `follow_default` watcher tests,
+# device-free; the shipped host never enables it. Same self-dependency trick
+# `soul-audio-desktop`'s own Cargo.toml uses to reach its fake HAL in its tests.
+soul-audio-desktop = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["test-util"] }
 

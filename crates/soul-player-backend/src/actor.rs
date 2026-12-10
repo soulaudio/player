@@ -1578,6 +1578,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         }));
 
         let make_sink = {
@@ -1949,6 +1950,7 @@ mod tests {
                 device: None,
                 exclusive: true,
                 strict: true,
+                follow_default: false,
             })),
             {
                 let c = Arc::clone(&lib);

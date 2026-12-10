@@ -608,6 +608,15 @@ pub struct OutputConfig {
     pub exclusive: bool,
     /// Exclusive-or-stop: don't fall back to shared on an exclusive failure.
     pub strict: bool,
+    /// Opt in to tracking the system default output device even when `device` names
+    /// an explicit choice. When the OS default changes, [`apply_default_change`]
+    /// re-points `device` to the new default's name (shared mode only; `exclusive`
+    /// owns its device and is never retargeted by a default change). Distinct from
+    /// the "system default" MODE (`device == None`) that [`follow_default_if_changed`]
+    /// already tracks unconditionally; this lets a user who explicitly picked a
+    /// device still follow the default, e.g. headphones that should take over even
+    /// over a pinned DAC.
+    pub follow_default: bool,
 }
 
 /// Whether a desired output change needs the sink **rebuilt**. A **device** or
@@ -849,6 +858,28 @@ where
         "output followed the system default device"
     );
     Ok(Some(new.to_owned()))
+}
+
+/// New desired output config after the system DEFAULT device changed to
+/// `new_default`, for a user who explicitly picked a device but opted into
+/// [`OutputConfig::follow_default`] (device SELECTION tracking the OS default).
+/// Distinct from [`follow_default_if_changed`]'s existing "system default" MODE
+/// tracking, which only engages when no device is pinned at all (`device == None`);
+/// this is the opt-in counterpart for a user who DID pin one. Shared mode with
+/// `follow_default` on re-points `device` to the new default's name; exclusive mode
+/// owns its device and is never retargeted, and with `follow_default` off the
+/// config is returned unchanged. Pure: the caller (the host's device-watch thread)
+/// decides whether the result differs and, if so, writes it back.
+#[must_use]
+pub fn apply_default_change(cur: &OutputConfig, new_default: &str) -> OutputConfig {
+    if cur.follow_default && !cur.exclusive {
+        OutputConfig {
+            device: Some(new_default.to_string()),
+            ..cur.clone()
+        }
+    } else {
+        cur.clone()
+    }
 }
 
 /// What a failed `pump()` means for the actor.
@@ -1707,6 +1738,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         assert!(!output_change_needs_rebuild(&shared, &shared));
         assert!(output_change_needs_rebuild(
@@ -1773,6 +1805,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         let park = || ConfigSink::new(None, false, 48_000, 2, Arc::clone(&frames));
         assert!(matches!(
@@ -1801,6 +1834,49 @@ mod tests {
         assert!(
             frames.load(Ordering::Relaxed) > written_before,
             "playback keeps flowing through the rebuilt sink"
+        );
+    }
+
+    /// With `follow_default` on and shared mode, a system default-device change
+    /// re-points the SELECTED device, even though the user had explicitly picked
+    /// a different one.
+    #[test]
+    fn follow_default_repoints_shared_output_to_the_new_default() {
+        let cfg = OutputConfig {
+            device: Some("Old".into()),
+            exclusive: false,
+            strict: false,
+            follow_default: true,
+        };
+        assert_eq!(
+            apply_default_change(&cfg, "New").device.as_deref(),
+            Some("New")
+        );
+    }
+
+    /// Without `follow_default`, or under exclusive (which owns its device), a
+    /// default-device change leaves the selected device untouched.
+    #[test]
+    fn follow_default_off_or_exclusive_ignores_default_changes() {
+        let off = OutputConfig {
+            device: Some("Old".into()),
+            exclusive: false,
+            strict: false,
+            follow_default: false,
+        };
+        assert_eq!(
+            apply_default_change(&off, "New").device.as_deref(),
+            Some("Old")
+        );
+        let excl = OutputConfig {
+            device: Some("Old".into()),
+            exclusive: true,
+            strict: false,
+            follow_default: true,
+        };
+        assert_eq!(
+            apply_default_change(&excl, "New").device.as_deref(),
+            Some("Old")
         );
     }
 
@@ -1850,6 +1926,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -1882,6 +1959,7 @@ mod tests {
             device: Some("DAC".into()),
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -1948,6 +2026,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -1980,6 +2059,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -2043,6 +2123,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -2070,6 +2151,7 @@ mod tests {
             device: Some("DAC".into()),
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -2139,6 +2221,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // device_live -> 1
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -2166,6 +2249,7 @@ mod tests {
             device: Some("Speakers".into()),
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         assert!(matches!(
             maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park),
@@ -2225,6 +2309,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let mut applied = shared.clone();
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq);
@@ -2253,6 +2338,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: false,
+            follow_default: false,
         };
         let res = maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park);
         assert!(
@@ -2324,6 +2410,7 @@ mod tests {
             device: None,
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let deck = Deck::new(build(&applied).unwrap(), Quality::Hq); // starts shared
         let engine = Engine::new(deck, queue_for(Vec::new()));
@@ -2350,6 +2437,7 @@ mod tests {
             device: None,
             exclusive: true,
             strict: true,
+            follow_default: false,
         };
         let res = maybe_apply_output_change(&mut p, &desired, &mut applied, &build, park);
         assert!(
@@ -2594,6 +2682,7 @@ mod tests {
             device: Some("Speakers".into()),
             exclusive: false,
             strict: false,
+            follow_default: false,
         };
         let mut applied = OutputConfig::default();
         rebuild_output_sink(&mut p, &desired, &mut applied, &build).unwrap();
@@ -2653,6 +2742,7 @@ mod tests {
             device: Some("DAC".into()),
             exclusive: true,
             strict: true,
+            follow_default: false,
         };
         let mut applied = OutputConfig::default();
 

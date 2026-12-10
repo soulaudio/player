@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, row, text};
+use rune::{Cursor, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 use soul_player_host::{TrackView, generated_cover};
 
 use crate::State;
@@ -456,7 +456,12 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .px(space::PANE)
-                .child(body),
+                .child(body)
+                // A bottom gutter so the last track clears the window edge instead of sitting
+                // flush against it (matches album/artist detail). A fixed sibling, not a
+                // virtual row, so it always mounts below the virtualized list; `virtual_rows`
+                // explicitly supports sitting among other content in its scroll viewport.
+                .child(el().key("genre-tracks-bottom-pad").h(space::XXL)),
         )
 }
 

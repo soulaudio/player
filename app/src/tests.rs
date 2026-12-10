@@ -4287,6 +4287,195 @@ fn e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them() {
     );
 }
 
+/// The Albums page retrieves FRESH data after a scan: a rescan that adds an album is
+/// reflected in the memoized grouping (`visible_albums` / `grouped_albums`), not served
+/// stale from the fingerprint-keyed `visible_albums_cache`. This is the UI-projection
+/// guarantee layered on `e2e_held_ids_survive_a_rescan_that_inserts_an_album_before_them`
+/// (which covers the flat `s.library`): it exercises the whole-`Library` swap into a fresh
+/// `Repository<MultiCatalog>` plus the memo invalidation, so opening Albums right after a
+/// scan shows exactly what was just indexed. `apply_watch` does not clear the memo, so a
+/// stale page would mean the library fingerprint failed to change across the swap.
+#[test]
+fn the_albums_page_reflects_a_scan_that_adds_an_album() {
+    let root = e2e_lib_dir("albums-refresh");
+    test_fixtures::put(
+        &root,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s, up);
+    // Prime the memo: the Albums page shows exactly the one scanned album.
+    assert_eq!(
+        s.visible_albums("").len(),
+        1,
+        "one album after the first scan"
+    );
+    assert_eq!(s.grouped_albums().len(), 1);
+
+    // A second album lands on disk; rescan.
+    test_fixtures::put(
+        &root,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let up = s.host.rescan_sources().expect("rescan with the new album");
+    apply_watch(&mut s, up);
+
+    // The fingerprint-keyed memo must refresh: the Albums page now shows BOTH albums,
+    // not the single one cached from the first scan.
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "the Albums page reflects the newly scanned album (memo refreshed, not stale)"
+    );
+    let names: Vec<String> = s.grouped_albums().iter().map(|a| a.name.clone()).collect();
+    assert!(
+        names.iter().any(|n| n == "Aa") && names.iter().any(|n| n == "Bb"),
+        "both album names present after the rescan: {names:?}"
+    );
+}
+
+/// Removing a local source drops BOTH its tracks from the library (so the Albums page
+/// stops listing them) AND its row from the Sources list, leaving the other source
+/// untouched. The read side goes through the same whole-`Library` swap as a rescan, so
+/// this is the removal mirror of `the_albums_page_reflects_a_scan_that_adds_an_album`.
+#[test]
+fn removing_a_local_source_drops_its_tracks_and_its_row() {
+    let a = e2e_lib_dir("rm-a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("rm-b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a.clone(), true), (b, true)])
+        .expect("scan both sources");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "both albums before the remove"
+    );
+    assert_eq!(s.sources.len(), 2, "both source rows before the remove");
+
+    // Remove source A.
+    let up = s.host.remove_folder(&a).expect("remove source A");
+    apply_watch(&mut s, up);
+
+    // A's album leaves the Albums page; only B remains.
+    let names: Vec<String> = s.grouped_albums().iter().map(|x| x.name.clone()).collect();
+    assert_eq!(
+        names,
+        vec!["Bb".to_string()],
+        "only B's album remains after removing A: {names:?}"
+    );
+    assert_eq!(
+        s.visible_albums("").len(),
+        1,
+        "the Albums page drops the removed source's album"
+    );
+    // A's row is gone; B's stays (matched loosely so path normalisation can't flake it).
+    let roots: Vec<String> = s
+        .sources
+        .iter()
+        .map(|x| x.path.to_string_lossy().to_lowercase())
+        .collect();
+    assert_eq!(
+        s.sources.len(),
+        1,
+        "exactly one source row after the remove"
+    );
+    assert!(
+        roots.iter().all(|p| !p.contains("rm-a")),
+        "the removed source row is gone: {roots:?}"
+    );
+    assert!(
+        roots.iter().any(|p| p.contains("rm-b")),
+        "the kept source row remains: {roots:?}"
+    );
+}
+
+/// Disabling one of two local sources removes ITS tracks from the library (Albums page
+/// stops listing them) while the other source stays, and the disabled source KEEPS its
+/// row (marked not-enabled) rather than being removed; re-enabling brings its tracks
+/// back. Complements `toggling_a_source_disables_it` (basic single-source disable to an
+/// empty library) with the selective + restore path through the Albums projection.
+#[test]
+fn disabling_one_local_source_leaves_the_other_then_re_enabling_restores_it() {
+    let a = e2e_lib_dir("dis-a");
+    test_fixtures::put(
+        &a,
+        "Aa/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
+    );
+    let b = e2e_lib_dir("dis-b");
+    test_fixtures::put(
+        &b,
+        "Bb/01.flac",
+        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
+    );
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s
+        .host
+        .set_sources(&[(a.clone(), true), (b, true)])
+        .expect("scan both sources");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "both albums while both sources are enabled"
+    );
+
+    // Disable A.
+    let up = s
+        .host
+        .set_folder_enabled(&a, false)
+        .expect("disable source A");
+    apply_watch(&mut s, up);
+    let names: Vec<String> = s.grouped_albums().iter().map(|x| x.name.clone()).collect();
+    assert_eq!(
+        names,
+        vec!["Bb".to_string()],
+        "disabling A leaves only B's album on the page: {names:?}"
+    );
+    assert_eq!(
+        s.sources.len(),
+        2,
+        "a disabled source keeps its row (disable is not remove)"
+    );
+    assert!(
+        s.sources
+            .iter()
+            .any(|x| { x.path.to_string_lossy().to_lowercase().contains("dis-a") && !x.enabled }),
+        "A's row remains but is marked disabled"
+    );
+
+    // Re-enable A: its album returns.
+    let up = s
+        .host
+        .set_folder_enabled(&a, true)
+        .expect("re-enable source A");
+    apply_watch(&mut s, up);
+    assert_eq!(
+        s.visible_albums("").len(),
+        2,
+        "re-enabling A restores its album to the Albums page"
+    );
+}
+
 /// CROSS-REPO e2e: a streaming rescan (app -> host -> core `scan_many_incremental_streaming`)
 /// publishes the library growing FOLDER-BY-FOLDER (`on_partial` fires once per source folder
 /// with the cumulative views), and the final `WatchUpdate` carries the whole library. This
@@ -5836,6 +6025,133 @@ fn missing_notice_renders_in_the_sources_page() {
     assert!(
         rt2.find("missing-notice").is_none(),
         "no notice when nothing is missing"
+    );
+}
+
+/// The one-time "library identity rebuilt" reassurance notice (host
+/// `Event::LibraryIdentityRebuilt`) renders on Settings -> Music Data when set, naming the
+/// affected root, and is absent otherwise. The event->state apply is covered elsewhere;
+/// this pins the RENDER.
+#[test]
+fn the_identity_rebuilt_notice_renders_in_the_sources_page() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.identity_rebuilt_notice = Some(PathBuf::from("/music/Live Sets"));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // The interpolated basename is locale-independent, so assert on it (parallel tests
+    // mutate the global i18n locale).
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("identity-rebuilt-notice"))
+        .and_then(|e| e.text)
+        .expect("the identity-rebuilt notice renders when set");
+    assert!(
+        notice.contains("Live Sets"),
+        "the notice names the affected root: {notice:?}"
+    );
+
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.identity_rebuilt_notice = None;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("identity-rebuilt-notice").is_none(),
+        "absent when identity was not rebuilt"
+    );
+}
+
+/// The "source limit reached" notice (set when the user tries to add past `MAX_SOURCES`)
+/// renders on Settings -> Music Data when the flag is set, stating the cap, and is absent
+/// otherwise. The clear-on-rescan is covered by `apply_watch_clears_the_source_limit_notice`;
+/// this pins the RENDER.
+#[test]
+fn the_source_limit_notice_renders_in_the_sources_page() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.source_limit_notice = true;
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("source-limit-notice"))
+        .and_then(|e| e.text)
+        .expect("the source-limit notice renders when the cap is hit");
+    assert!(
+        notice.contains(&soul_player_host::MAX_SOURCES.to_string()),
+        "the notice states the cap (locale-independent number): {notice:?}"
+    );
+
+    let mut s2 = populated_state();
+    s2.route = Route::Settings;
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.source_limit_notice = false;
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.set_live_waker(std::sync::Arc::new(|| {}));
+    rt2.frame(0.0);
+    rt2.settle_all();
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("source-limit-notice").is_none(),
+        "absent when under the cap"
+    );
+}
+
+/// A connected remote whose live index version is ahead of the one last synced shows an
+/// "update available" cue with a Sync-now button on its row (`remote_update_available`),
+/// and a remote synced up to date shows none.
+#[test]
+fn a_remote_with_a_newer_index_shows_a_sync_now_cue() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let url = "http://up.test:8080";
+    let mut s = settings_state(&[], &[]);
+    s.settings_tab = SettingsTab::MusicData;
+    // Live index version is 3 (from online_remote_status); we last synced at 2.
+    s.remote_synced_index.insert(url.to_string(), 2);
+    s.sources = vec![online_remote_status(url)];
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        rt.find("remote-update-0").is_some(),
+        "a remote whose index advanced shows the Sync-now cue"
+    );
+
+    // Synced up to date (2 -> 3 would be stale; here synced == live): no cue.
+    let mut s2 = settings_state(&[], &[]);
+    s2.settings_tab = SettingsTab::MusicData;
+    s2.remote_synced_index.insert(url.to_string(), 3);
+    s2.sources = vec![online_remote_status(url)];
+    let mut rt2 = Runtime::new(s2, view, (1100.0, 720.0), env);
+    rt2.frame(0.0);
+    assert!(
+        rt2.find("remote-update-0").is_none(),
+        "a remote synced up to date shows no cue"
     );
 }
 
@@ -10549,6 +10865,86 @@ fn a_completing_scan_clears_the_scanning_markers() {
         "the completing scan clears the Scanning markers"
     );
     assert!(s.scan_progress.is_none(), "and retires the global widget");
+}
+
+/// A scan that FAILS (never producing a `WatchUpdate`) must also clear every per-source
+/// Scanning marker and the title-bar widget, and reconcile `s.sources` back to the host's
+/// truth, so an optimistic row for an add that never took is dropped and no row spins
+/// forever. The success path is `a_completing_scan_clears_the_scanning_markers`; this is
+/// the error mirror through `log_scan_error`.
+#[test]
+fn a_failed_scan_clears_scanning_markers_and_drops_the_optimistic_row() {
+    let _g = config::use_test_config_dir();
+    let mut s = settings_state(&[], &[]);
+    assert!(s.sources.is_empty(), "no sources before the add");
+    // Optimistically add a source: a provisional row appears, marked scanning, and a
+    // first progress tick lands before the scan ultimately fails.
+    let root = PathBuf::from("D:\\Doomed Add");
+    crate::add_local_source_optimistic(&mut s, &root);
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Discovering,
+        done: 0,
+        total: 1,
+    });
+    assert_eq!(
+        s.sources.len(),
+        1,
+        "the provisional row shows while scanning"
+    );
+    assert!(
+        s.scanning_sources.contains(&root),
+        "and the added root is marked scanning"
+    );
+
+    // The background scan errors out.
+    crate::log_scan_error(&mut s, anyhow::anyhow!("scan boom"));
+
+    assert!(
+        s.scanning_sources.is_empty(),
+        "a failed scan stops every Scanning line so no row spins forever"
+    );
+    assert!(
+        s.scan_progress.is_none(),
+        "and retires the title-bar activity widget"
+    );
+    assert!(
+        s.sources.is_empty(),
+        "the optimistic row for an add that never took is reconciled away (the host has no such source)"
+    );
+}
+
+/// The title-bar activity pulse must keep breathing while a local source is mid-scan even
+/// before any `ScanProgress` has landed (the window right after an optimistic add, when
+/// `scan_progress` is still `None`): the `scanning_sources` gate in `spectrum_poll` keeps
+/// the frame clock ticking and advances `scan_anim`. Without it the pulse would freeze
+/// until the first progress tick.
+#[test]
+fn a_scanning_source_keeps_the_activity_pulse_alive() {
+    let mut s = State::new(PlayerHandle::offline());
+    // Mid-scan, but no progress yet and nothing playing or loading remotely.
+    s.scanning_sources = vec![PathBuf::from("D:\\Music")];
+    assert!(
+        s.scan_progress.is_none(),
+        "no determinate progress has landed yet"
+    );
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.poll = Some(spectrum_poll);
+    // The poll only touches `scan_anim` inside its `scanning` branch, so a changed value
+    // at frame time `2.5` proves the `scanning_sources` gate fired.
+    rt.frame(2.5);
+    assert!(
+        (rt.state.scan_anim - 2.5).abs() < 1e-3,
+        "a scanning source advances the activity pulse (scan_anim) even before progress lands, got {}",
+        rt.state.scan_anim
+    );
 }
 
 /// Unix seconds right now, for building a fresh [`RemoteHealth`] probe

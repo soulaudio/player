@@ -14,36 +14,36 @@ workspace = true
 tracing = "0.1"
 # NO `aac` feature: AAC is a Via LA patent; core's policy is that shipped soul products
 # (desktop player, DAP) must not enable it. A compile-time guard in lib.rs enforces it.
-soul-audio-core = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-engine = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-queue = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["alloc"] }
-soul-audio-control = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-desktop = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-tags = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["std"] }
+soul-audio-core = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-engine = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-queue = { git = "https://github.com/soulaudio/core", branch = "main", features = ["alloc"] }
+soul-audio-control = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-tags = { git = "https://github.com/soulaudio/core", branch = "main", features = ["std"] }
 # Streaming ITU-R BS.1770 / EBU R128 integrated-loudness analyzer (ReplayGain 2.0
 # target −18 LUFS). Drives the hybrid path: tracks with NO ReplayGain tags are
 # background-analyzed here so a computed gain can stand in for the missing tag.
-soul-audio-loudness = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-loudness = { git = "https://github.com/soulaudio/core", branch = "main" }
 # The shared data layer (new): the scan/model/index the de-fork consumes, now
 # that the desktop and the DAP read the one catalog/index built in core.
-soul-audio-catalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-catalog = { git = "https://github.com/soulaudio/core", branch = "main" }
 # The sanctioned std library data-access layer (v2): owns Repository<MultiCatalog>
 # + the scan/rescan unit-of-work + id/locator plumbing. `Library` delegates to it
 # so the backend never constructs a raw reader or bakes directly. Path dep: not
 # yet on the core crate's git main.
-soul-audio-library = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-library = { git = "https://github.com/soulaudio/core", branch = "main" }
 # The pure lyric model + parsers. Named here so the `Library::lyrics_for` delegate can
 # return `soul_audio_lyrics::Lyrics` (the actual read/parse lives in soul-audio-library).
-soul-audio-lyrics = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
-soul-audio-import = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
+soul-audio-lyrics = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-import = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
 # Portable no_std playlist model (durable locators + snapshots, editable
 # playlists, cover selection), shared with the DAP firmware; `types.rs`
 # re-exports its locator/snapshot types so backend/host/app all agree on one
 # identity.
-soul-audio-playlist = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["serde"] }
+soul-audio-playlist = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
 # Aggregate N watched folders into one browse (the desktop's "library = union of
 # sources"); the DAP is the N=1 case and never links this.
-soul-audio-multicatalog = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main" }
+soul-audio-multicatalog = { git = "https://github.com/soulaudio/core", branch = "main" }
 anyhow = "1"
 # "rc" lets the derive serialize the `Arc<str>` interned fields on TrackView
 # (artist/album/genre/format). Note: deserialization does NOT re-share Arcs
@@ -64,14 +64,14 @@ serde_json = "1"
 # the `#[ignore]`d data-pipeline bench) bake raw `.soulidx` bytes directly;
 # production reads route through `soul-audio-library` / `soul-audio-repository`
 # and never construct a raw `IndexReader`, so this is dev-only here.
-soul-audio-index = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["build"] }
+soul-audio-index = { git = "https://github.com/soulaudio/core", branch = "main", features = ["build"] }
 # Unifies in the `test-util` feature (the scriptable fake HAL + `ExclusiveEngine`) for the
 # device-recovery e2e (`tests/device_recovery_e2e.rs`): a real exclusive engine over a
 # fake, device-free world, so the test fires real device events (unplug/replug, an
 # external rate change) through the real write path, no device and no real audio driver.
 # Same git dependency as the `[dependencies]` entry; Cargo unifies features across both
 # for test/bench builds only, so production builds never pull this in.
-soul-audio-desktop = { git = "https://github.com/soulaudio/soul-audio-core", branch = "main", features = ["test-util"] }
+soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main", features = ["test-util"] }
 # The counting pass-through allocator, for the `#[ignore]`d data-pipeline profiling run
 # (bench_data_pipeline_at_scale): measures allocations during bake / load / views. A
 # SAFE `#[global_allocator]` declaration, so the crate stays `forbid(unsafe_code)`.

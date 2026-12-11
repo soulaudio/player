@@ -75,6 +75,7 @@ mod plural;
 mod radio;
 mod report;
 mod scans;
+mod scroll;
 mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;

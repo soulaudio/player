@@ -1100,6 +1100,18 @@ jobs:
       # exact bytes. Anyone can check a download with
       # `gh attestation verify <file> --repo soulaudio/player`.
       - name: Build provenance attestations
+        id: attest
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: dist/*
+      # Sigstore's public-good transparency log intermittently 500s ("error
+      # creating tlog entry"); a second attempt a moment later clears the
+      # transient instead of failing the whole release and needing a manual
+      # re-run. Attestation stays mandatory: if the retry also fails, so does the
+      # job.
+      - name: Build provenance attestations (retry)
+        if: steps.attest.outcome == 'failure'
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: dist/*

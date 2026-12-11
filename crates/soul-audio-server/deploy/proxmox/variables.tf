@@ -109,3 +109,29 @@ variable "registry_auth" {
   default   = null
   sensitive = true
 }
+
+# --- Public TLS (optional) ---
+# When tls_domain is set, a Caddy sidecar obtains a real Let's Encrypt cert for it
+# via a Bunny DNS-01 challenge (no inbound port) and reverse-proxies to the server;
+# public_url is then advertised as https://<tls_domain> automatically. Certs are
+# persisted on the NFS export so they survive VM rebuilds and avoid re-issuance.
+# Leave tls_domain empty for plain HTTP on :8080.
+
+variable "tls_domain" {
+  description = "Public domain to serve HTTPS for via the Caddy + Bunny DNS-01 sidecar (e.g. sas.soulaudio.co). Empty leaves the server on plain HTTP :8080."
+  type        = string
+  default     = ""
+}
+
+variable "bunny_api_key" {
+  description = "Bunny API key for the DNS-01 challenge (the key that manages tls_domain's zone). Required when tls_domain is set."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "tls_email" {
+  description = "ACME contact email for the certificate (optional; used for expiry notices)."
+  type        = string
+  default     = ""
+}

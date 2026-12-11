@@ -4,8 +4,10 @@ services:
     image: ghcr.io/soulaudio/soul-audio-server:${image_tag}
     container_name: soul-audio-server
     restart: always
+%{ if tls_domain == "" ~}
     ports:
       - "8080:8080"
+%{ endif ~}
     environment:
       SOUL_ADMIN_USER: "${admin_user}"
       SOUL_ADMIN_PASSWORD: "${admin_password}"
@@ -21,6 +23,33 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+%{ if tls_domain != "" ~}
+
+  # Public TLS front: a Caddy build that includes the caddy-dns/bunny plugin gets a
+  # real Let's Encrypt cert for ${tls_domain} via a Bunny DNS-01 challenge (no inbound
+  # port) and reverse-proxies to the server. Certs persist on NFS (/mnt/storage/caddy).
+  caddy:
+    build:
+      context: /opt/soul-audio-server/caddy
+    container_name: caddy
+    restart: always
+    depends_on:
+      - soul-audio-server
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      BUNNY_API_KEY: "${bunny_api_key}"
+    volumes:
+      - /opt/soul-audio-server/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - /mnt/storage/caddy:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+%{ endif ~}
 
   autoheal:
     image: willfarrell/autoheal:latest

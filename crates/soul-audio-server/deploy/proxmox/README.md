@@ -51,17 +51,36 @@ The provider block (endpoint, API token) lives in the consuming root, not here.
 | `memory` | no | `1024` | RAM in MiB. |
 | `disk_size` | no | `12` | Disk size in GiB. |
 | `image_tag` | no | `latest` | Container image tag. |
-| `public_url` | no | `""` | Public origin to advertise behind a reverse proxy. |
+| `public_url` | no | `""` | Public origin to advertise behind your own reverse proxy (ignored when `tls_domain` is set). |
 | `metrics_token` | no | `""` | Enables the Prometheus `/metrics` endpoint when set. |
 | `registry_auth` | no | `null` | `{host, user, token}` for a private image registry. |
+| `tls_domain` | no | `""` | Serve HTTPS for this domain via a built-in Caddy + Bunny DNS-01 sidecar. |
+| `bunny_api_key` | no | `""` | Bunny API key for the DNS-01 challenge (required with `tls_domain`). |
+| `tls_email` | no | `""` | ACME contact email (optional). |
 
 Outputs: `ip_address`, `vm_id`, `url`.
 
 ## TLS
 
-The server listens on plain HTTP `:8080`, which is all the desktop player needs
-for a LAN remote source. For a public origin, terminate TLS at a reverse proxy
-and set `public_url` to the public URL.
+By default the server listens on plain HTTP `:8080`, which is all the desktop
+player needs for a LAN remote source.
+
+Set `tls_domain` (plus `bunny_api_key`) to serve HTTPS under your own domain. A
+Caddy sidecar, built with the `caddy-dns/bunny` plugin, obtains a real Let's
+Encrypt certificate via a Bunny DNS-01 challenge (no inbound port), binds `:80`
+(redirect) and `:443`, and reverse-proxies to the server; `public_url` is then
+advertised as `https://<tls_domain>` automatically. Certificates persist on the
+NFS export (`/mnt/storage/caddy`), so they survive VM rebuilds and avoid
+re-issuance. Point a DNS A record for `tls_domain` at the VM's IP.
+
+```hcl
+  tls_domain    = "music.example.com"
+  bunny_api_key = var.bunny_api_key
+  tls_email     = "you@example.com"
+```
+
+For a different DNS provider or an existing reverse proxy, leave `tls_domain`
+empty and front the plain `:8080` yourself (set `public_url`).
 
 ## Validate a deploy
 

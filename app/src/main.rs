@@ -6506,6 +6506,15 @@ fn main() -> anyhow::Result<()> {
     // any panic are recorded. The guard must outlive the process, binding it to
     // a named local keeps the non-blocking writer thread alive until `main` ends.
     let _log_guard = logging::init();
+    // Catch termination signals before anything else, and crucially before the
+    // "... starting" log below that the release e2e waits on before it sends
+    // SIGTERM: registering here means the handler is always in place first, so a
+    // SIGTERM/SIGINT/SIGHUP during startup exits cleanly (status 0) instead of the
+    // process's default kill (-15, which the next launch would report as an
+    // unclean exit). Once the app exists, `signal_quit::set_quit` below makes the
+    // first signal quit it like Cmd-Q (the quit hooks run).
+    #[cfg(unix)]
+    signal_quit::spawn();
     let os = os_info::get();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -6523,14 +6532,6 @@ fn main() -> anyhow::Result<()> {
     if crashed_last_session {
         tracing::warn!("previous session did not exit cleanly");
     }
-    // Catch termination signals as early as possible, BEFORE the heavy app
-    // construction below. A SIGTERM/SIGINT/SIGHUP during startup then exits
-    // cleanly (status 0) instead of the process's default kill (-15, which the
-    // next launch would report as an unclean exit); once the app exists,
-    // `signal_quit::set_quit` below makes the first signal quit it like Cmd-Q
-    // (the quit hooks run).
-    #[cfg(unix)]
-    signal_quit::spawn();
     // Register our AppUserModelID so Windows will render/attribute our toasts
     // (unpackaged apps need a known AUMID). No-op off Windows.
     notify::register_identity();

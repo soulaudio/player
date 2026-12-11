@@ -31,7 +31,7 @@ resource "proxmox_virtual_environment_file" "cloud_init" {
   }
 }
 
-resource "proxmox_virtual_environment_vm" "soul_server" {
+resource "proxmox_virtual_environment_vm" "soul_audio_server" {
   name      = local.hostname
   node_name = var.proxmox_node
   vm_id     = var.vm_id

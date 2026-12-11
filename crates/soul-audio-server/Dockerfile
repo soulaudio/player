@@ -22,11 +22,34 @@ COPY crates/soul-audio-server/admin-ui/ ./
 RUN npm run build
 
 # 2. Build the server binary with the UI embedded.
-FROM rust:1.93.1-slim-bookworm AS build
+#
+# cargo-chef splits the build into a dependency-only layer and the source build,
+# so a source-only change (the common case) reuses the cached dependency compile
+# instead of recompiling the whole graph. Paired with the workflow's buildx
+# type=gha cache, server-source edits stop paying for a cold dep rebuild.
+#
+# cargo-chef is pinned and `cargo install`ed on the existing pinned rust base
+# (rather than pulling a separate cargo-chef base image) to keep the image's
+# provenance to one trusted base; the install layer itself is cached.
+FROM rust:1.93.1-slim-bookworm AS chef
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential pkg-config git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --locked --version 0.1.78
 WORKDIR /build
+
+# Capture the dependency recipe from the manifests + Cargo.lock only.
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Cook (compile) ONLY the dependencies from the recipe. This layer is keyed on
+# the recipe, so it is reused until Cargo.lock / a manifest changes. rust-embed
+# bakes crates/soul-audio-server/admin-ui/dist when the SERVER crate compiles in
+# the final build below, so the UI is not needed here.
+FROM chef AS build
+COPY --from=planner /build/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json -p soul-audio-server
 COPY . .
 COPY --from=ui /ui/dist crates/soul-audio-server/admin-ui/dist
 # --locked: build exactly the committed Cargo.lock (fails if it is stale).

@@ -143,6 +143,27 @@ fn health_and_metrics_endpoints_match_the_routes_and_docs() {
     );
 }
 
+/// The guide must document the Proxmox deployment paths (VM + LXC) and point at
+/// the Terraform module, so the self-host story and the shipped module cannot
+/// drift apart. Image name and volume mounts are covered by
+/// `packaging_files_agree_on_port_image_and_volumes`.
+#[test]
+fn server_md_documents_proxmox_deployment() {
+    let guide = read("../../docs/SERVER.md");
+    assert!(
+        guide.contains("## Proxmox"),
+        "docs/SERVER.md must document a Proxmox deployment"
+    );
+    assert!(
+        guide.contains("LXC"),
+        "the Proxmox docs must cover the LXC option"
+    );
+    assert!(
+        guide.contains("crates/soul-audio-server/deploy/proxmox"),
+        "the Proxmox docs must point at the Terraform module"
+    );
+}
+
 /// The `SOUL_*` names inside `env::var("...")` calls in `src`.
 fn env_vars_read(src: &str) -> BTreeSet<String> {
     let mut set = BTreeSet::new();

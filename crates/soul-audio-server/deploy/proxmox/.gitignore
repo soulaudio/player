@@ -1,0 +1,8 @@
+# Local Terraform working state. The provider lock is governed by the consuming
+# root module (e.g. the hades infrastructure root), not by this child module.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example

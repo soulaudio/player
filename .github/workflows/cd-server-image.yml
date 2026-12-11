@@ -77,22 +77,42 @@ jobs:
             --no-progress \
             --format table \
             soul-audio-server:ci
-      - name: Smoke-test
+      - name: End-to-end (serve + sync + stream a mounted library)
         run: |
           set -euo pipefail
+          # Mount the committed test corpus read-only as /music; persist /data in a volume.
           docker run -d --name soul \
             -e SOUL_ADMIN_USER=admin -e SOUL_ADMIN_PASSWORD=smoke-pw \
+            -v "$PWD/testdata:/music:ro" \
             -p 8080:8080 soul-audio-server:ci
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/v0/ping >/dev/null; then ok=1; break; fi
+          base=http://127.0.0.1:8080
+          # 1. /healthz is up at bind (before the scan finishes).
+          for _ in $(seq 1 30); do
+            if curl -fsS "$base/healthz" >/dev/null; then up=1; break; fi
             sleep 1
           done
-          [ "${ok:-}" = 1 ] || { echo "server never answered /v0/ping"; docker logs soul; exit 1; }
-          code=$(curl -fsS -o /dev/null -w '%{http_code}' -L http://127.0.0.1:8080/admin/)
-          [ "$code" = 200 ] || { echo "admin UI not served (HTTP $code)"; docker logs soul; exit 1; }
-          token=$(curl -fsS -X POST http://127.0.0.1:8080/admin/api/login \
-            -H 'Content-Type: application/json' \
-            -d '{"username":"admin","password":"smoke-pw"}' | grep -o '"access_token":"[^"]*"')
-          [ -n "$token" ] || { echo "env-seeded admin could not log in"; docker logs soul; exit 1; }
-          echo "ok: ping 200, admin UI 200, env-seeded admin logged in"
+          [ "${up:-}" = 1 ] || { echo "no /healthz"; docker logs soul; exit 1; }
+          # 2. /readyz flips from 503 (scanning) to 200 (scan done).
+          for _ in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$base/readyz")
+            [ "$code" = 200 ] && { ready=1; break; }
+            sleep 1
+          done
+          [ "${ready:-}" = 1 ] || { echo "/readyz never became 200"; docker logs soul; exit 1; }
+          # 3. Env-admin login (first user is capability `*`, which includes stream).
+          tok=$(curl -fsS -X POST "$base/admin/api/login" -H 'content-type: application/json' \
+                 -d '{"username":"admin","password":"smoke-pw"}' | jq -r .access_token)
+          [ -n "$tok" ] && [ "$tok" != null ] || { echo "login failed"; docker logs soul; exit 1; }
+          auth="authorization: Bearer $tok"
+          # 4. Index sync surfaces the scanned corpus: at least one album.
+          album=$(curl -fsS "$base/admin/api/library/albums?limit=1" -H "$auth" | jq -r '.[0].album_key')
+          [ -n "$album" ] && [ "$album" != null ] || { echo "no albums after scan"; docker logs soul; exit 1; }
+          # 5. Resolve a track id from that album.
+          track=$(curl -fsS "$base/admin/api/library/albums/$album" -H "$auth" | jq -r '.tracks[0].id')
+          [ -n "$track" ] && [ "$track" != null ] || { echo "album has no tracks"; exit 1; }
+          # 6. Stream the first bytes over HTTP Range (206 Partial Content, non-empty body).
+          code=$(curl -s -o /tmp/chunk -w '%{http_code}' -r 0-4095 "$base/v0/track/$track" -H "$auth")
+          [ "$code" = 206 ] || { echo "range stream returned $code, not 206"; docker logs soul; exit 1; }
+          [ -s /tmp/chunk ] || { echo "streamed chunk is empty"; exit 1; }
+          echo "ok: healthz up, readyz ready, admin login, index album $album, streamed track $track ($code)"
           docker rm -f soul

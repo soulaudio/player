@@ -90,13 +90,13 @@ jobs:
           cp packaging/flathub/cargo-sources.json "$RUNNER_TEMP/fh/"
           python3 - <<'PY'
           import os, re, pathlib
-          src = pathlib.Path("packaging/flathub/co.soulaudio.soulplayer.yml").read_text()
+          src = pathlib.Path("packaging/flathub/co.soulaudio.player.yml").read_text()
           sha = os.environ["GITHUB_SHA"]
           # Drop the tag: flatpak-builder requires tag and commit to agree, and
           # this commit is not the tagged one.
           src = re.sub(r"\n\s*tag: v[0-9.]+", "", src, count=1)
           src = re.sub(r"commit: [0-9a-f]{40}", f"commit: {sha}", src, count=1)
-          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fh" / "co.soulaudio.soulplayer.yml"
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fh" / "co.soulaudio.player.yml"
           out.write_text(src)
           print(f"building from commit {sha}")
           PY
@@ -122,7 +122,7 @@ jobs:
             --disable-rofiles-fuse \
             --compose-url-policy=full \
             --mirror-screenshots-url=https://dl.flathub.org/media \
-            --repo=repo builddir co.soulaudio.soulplayer.yml
+            --repo=repo builddir co.soulaudio.player.yml
 
       - name: flatpak-builder-lint (builddir + repo)
         working-directory: ${{ runner.temp }}/fh
@@ -145,7 +145,7 @@ jobs:
               flatpak run --user --socket=x11 \
                 --env=SOUL_PLAYER_FOLDER="$HOME/Music" \
                 --env=SOUL_PLAYER_NO_UPDATE=1 \
-                co.soulaudio.soulplayer >"$RUNNER_TEMP/run.log" 2>&1 &
+                co.soulaudio.player >"$RUNNER_TEMP/run.log" 2>&1 &
             for i in $(seq 1 60); do
               n=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply / \
                     org.freedesktop.DBus.ListNames 2>/dev/null \
@@ -153,18 +153,18 @@ jobs:
               [ -n "$n" ] && break
               sleep 1
             done
-            if [ "$n" != "org.mpris.MediaPlayer2.co.soulaudio.soulplayer" ]; then
+            if [ "$n" != "org.mpris.MediaPlayer2.co.soulaudio.player" ]; then
               echo "::error::the from-source build did not own its MPRIS name (saw ${n:-nothing})"
               tail -40 "$RUNNER_TEMP/run.log" || true
               exit 1
             fi
             echo "the from-source build runs and owns $n"
-            flatpak kill co.soulaudio.soulplayer || true
+            flatpak kill co.soulaudio.player || true
           '
 
       - name: Report what was built
         if: always()
         run: |
-          flatpak info --user co.soulaudio.soulplayer 2>/dev/null | sed 's/^/  /' || true
+          flatpak info --user co.soulaudio.player 2>/dev/null | sed 's/^/  /' || true
           echo "toolchain the build used:"
-          grep -m1 -A1 "static.rust-lang.org" packaging/flathub/co.soulaudio.soulplayer.yml | sed 's/^/  /'
+          grep -m1 -A1 "static.rust-lang.org" packaging/flathub/co.soulaudio.player.yml | sed 's/^/  /'

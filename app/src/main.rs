@@ -6532,7 +6532,7 @@ fn main() -> anyhow::Result<()> {
     // `on_open_url`) instead of opening a duplicate that would fight over the
     // audio device. Returns false when another instance handled this launch →
     // exit without opening a window. macOS/other platforms: always true.
-    if !cfg!(debug_assertions) && !rune::single_instance("co.soulaudio.soulplayer") {
+    if !cfg!(debug_assertions) && !rune::single_instance("co.soulaudio.player") {
         return Ok(());
     }
 

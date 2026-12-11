@@ -8,8 +8,8 @@
   the same reason those two must match each other, see the manifest.
 -->
 <component type="desktop-application">
-  <id>co.soulaudio.soulplayer</id>
-  <launchable type="desktop-id">co.soulaudio.soulplayer.desktop</launchable>
+  <id>co.soulaudio.player</id>
+  <launchable type="desktop-id">co.soulaudio.player.desktop</launchable>
 
   <name>Soul Player</name>
   <summary>Play your music library with gapless, bit-perfect output</summary>
@@ -57,9 +57,9 @@
     <keyword>bit-perfect</keyword>
   </keywords>
 
-  <url type="homepage">https://github.com/soulaudio/soul-player-ng</url>
-  <url type="bugtracker">https://github.com/soulaudio/soul-player-ng/issues</url>
-  <url type="vcs-browser">https://github.com/soulaudio/soul-player-ng</url>
+  <url type="homepage">https://github.com/soulaudio/player</url>
+  <url type="bugtracker">https://github.com/soulaudio/player/issues</url>
+  <url type="vcs-browser">https://github.com/soulaudio/player</url>
 
   <content_rating type="oars-1.1" />
 
@@ -81,15 +81,15 @@
   -->
   <screenshots>
     <screenshot type="default">
-      <image>https://github.com/soulaudio/soul-player-ng/releases/latest/download/screenshot-library.png</image>
+      <image>https://github.com/soulaudio/player/releases/latest/download/screenshot-library.png</image>
       <caption>The library, sorted and searchable</caption>
     </screenshot>
     <screenshot>
-      <image>https://github.com/soulaudio/soul-player-ng/releases/latest/download/screenshot-albums.png</image>
+      <image>https://github.com/soulaudio/player/releases/latest/download/screenshot-albums.png</image>
       <caption>Albums</caption>
     </screenshot>
     <screenshot>
-      <image>https://github.com/soulaudio/soul-player-ng/releases/latest/download/screenshot-settings.png</image>
+      <image>https://github.com/soulaudio/player/releases/latest/download/screenshot-settings.png</image>
       <caption>Audio settings, including bit-perfect exclusive output</caption>
     </screenshot>
   </screenshots>

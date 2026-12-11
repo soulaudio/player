@@ -464,7 +464,7 @@ impl MediaCache {
         if streaming {
             // A streaming-scan partial APPENDS tracks: existing albums keep their identity, so the
             // DURABLE cover keys (`AlbumCover`/`Generated`/`Scan`/`Custom`) stay valid and are KEPT
-            // (re-uploading them on every partial is the visible scan flicker, soul-player-ng#534).
+            // (re-uploading them on every partial is the visible scan flicker, player#534).
             // Only the volatile-id keys (`TrackCover`/`ArtistAvatar`, which v9 renumbers) are
             // dropped. The authoritative end-of-scan `apply_watch` passes `streaming = false`, doing
             // the full clear below for any genuine cover re-bake.
@@ -492,7 +492,7 @@ impl MediaCache {
         // album resolves `album_id_for = Some` and core's cover `retrieve` takes the local
         // (sentinel-path) branch for it instead of fetching from the server, so remote covers come
         // up blank. Over a local-only library a remote album resolves to `None` -> the server fetch
-        // (via `HostRemote` below), while local covers still resolve locally. See soul-player-ng#533.
+        // (via `HostRemote` below), while local covers still resolve locally. See player#533.
         let Some(lib) = host.core_library_local() else {
             self.store = None;
             return;

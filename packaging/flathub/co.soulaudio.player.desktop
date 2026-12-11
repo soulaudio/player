@@ -16,6 +16,6 @@ Type=Application
 Name=Soul Player
 Comment=Play your music library, gapless, bit-perfect playback
 Exec=soul-player
-Icon=co.soulaudio.soulplayer
+Icon=co.soulaudio.player
 Categories=AudioVideo;Audio;Music;
 Terminal=false

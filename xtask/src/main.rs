@@ -1,4 +1,4 @@
-//! Repo automation for soul-player-ng. Run via `cargo xtask <command>`.
+//! Repo automation for player. Run via `cargo xtask <command>`.
 //!
 //! Pure Rust (no external task runner) so it behaves identically on Windows,
 //! macOS, Linux, and CI. Git hooks are managed by lefthook (`lefthook.yml`):

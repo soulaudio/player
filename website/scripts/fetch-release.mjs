@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(HERE, '../src/data/release.json');
-const REPO = process.env.SOUL_PLAYER_REPO ?? 'soulaudio/soul-player-ng';
+const REPO = process.env.SOUL_PLAYER_REPO ?? 'soulaudio/player';
 
 /** Each download the page offers, and how to recognise its asset. */
 const WANTED = [

@@ -61,7 +61,7 @@ resource "bunnynet_pullzone_edgerule" "release_downloads" {
       # appended under the repo so the origin URL is the real release asset. The
       # %% is HCL escaping for a literal %{ so Bunny, not Terraform, expands it.
       type       = "OriginUrl"
-      parameter1 = "https://github.com/soulaudio/soul-player-ng/%%{Path.0-}"
+      parameter1 = "https://github.com/soulaudio/player/%%{Path.0-}"
       parameter2 = null
       parameter3 = null
     },

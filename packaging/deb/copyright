@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Soul Player
 Upstream-Contact: datadir s. r. o. <hello@datadir.co>
-Source: https://github.com/soulaudio/soul-player-ng
+Source: https://github.com/soulaudio/player
 
 Files: *
 Copyright: 2026 datadir s. r. o. (Sebastián Stupák)

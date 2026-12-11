@@ -37,7 +37,7 @@ FROM debian:bookworm-slim AS runtime
 ARG VERSION=0.0.0
 LABEL org.opencontainers.image.title="soul-server" \
       org.opencontainers.image.description="Self-hostable Soul Audio remote source server with an embedded admin UI." \
-      org.opencontainers.image.source="https://github.com/soulaudio/soul-player-ng" \
+      org.opencontainers.image.source="https://github.com/soulaudio/player" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
 # Apply the base image's available security updates before installing the few

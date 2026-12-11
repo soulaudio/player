@@ -20,8 +20,8 @@ import re
 import sys
 from pathlib import Path
 
-REPO = "soulaudio/soul-player-ng"
-BUNDLE_ID = "co.soulaudio.soulplayer"
+REPO = "soulaudio/player"
+BUNDLE_ID = "co.soulaudio.player"
 
 # Mirrors `uninstall::data_paths` on macOS. The release e2e checks a real
 # session's files are all gone after `brew uninstall --zap`.

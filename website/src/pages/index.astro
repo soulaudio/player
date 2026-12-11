@@ -9,7 +9,7 @@ const { downloads } = release;
 const find = (id: string) => downloads.find((d) => d.id === id);
 
 const INSTALL = 'curl -fsSL https://player.soulaudio.co/install.sh | sh';
-const REPO = 'https://github.com/soulaudio/soul-player-ng';
+const REPO = 'https://github.com/soulaudio/player';
 
 // Serve installers from our own domain. An edge rule points /releases/download/*
 // back at GitHub and Bunny follows the redirect to the asset (see

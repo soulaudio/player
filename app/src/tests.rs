@@ -6409,8 +6409,8 @@ fn a_skip_event_after_the_refresh_survives() {
 #[test]
 fn desktop_identity_follows_the_flatpak_id_when_sandboxed() {
     assert_eq!(
-        resolve_desktop_id(Some("co.soulaudio.soulplayer")),
-        "co.soulaudio.soulplayer",
+        resolve_desktop_id(Some("co.soulaudio.player")),
+        "co.soulaudio.player",
         "inside a Flatpak the id IS the desktop entry's basename"
     );
     assert_eq!(

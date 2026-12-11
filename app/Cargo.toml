@@ -252,7 +252,7 @@ windows-registry = "0.6"
 # (from app). name/version/authors come from [package] above.
 [package.metadata.packager]
 product-name = "Soul Player"
-identifier = "co.soulaudio.soulplayer"
+identifier = "co.soulaudio.player"
 # What a USER is shown, so it must not be the `[package] description`, that one
 # names the crate's role in this workspace ("Rune (native GPU) UI head for Soul
 # Player, over soul-player-host"), which is the right text for developers and
@@ -416,7 +416,7 @@ depends = [
 name = "soul-player"
 summary = "Play your music library, gapless, bit-perfect playback"
 license = "Apache-2.0"
-url = "https://github.com/soulaudio/soul-player-ng"
+url = "https://github.com/soulaudio/player"
 # `assets` paths are relative to app. The binary is the stripped one the
 # build script already produced; the desktop entry and icon come out of the
 # .deb so the two packages cannot disagree about the app's identity.

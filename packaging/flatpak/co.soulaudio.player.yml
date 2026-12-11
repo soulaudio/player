@@ -12,7 +12,7 @@
 # Building Rust inside flatpak-builder would mean vendoring the whole crate
 # graph into a sources list, and would compile the app a second time in CI for
 # no benefit, the bytes we want to ship are the ones already built and tested.
-app-id: co.soulaudio.soulplayer
+app-id: co.soulaudio.player
 # 26.08 is the current Freedesktop runtime (a new major lands each August with a
 # two-year support window).
 runtime: org.freedesktop.Platform
@@ -60,12 +60,12 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 soul-player /app/bin/soul-player
-      - install -Dm644 co.soulaudio.soulplayer.desktop
-        /app/share/applications/co.soulaudio.soulplayer.desktop
-      - install -Dm644 co.soulaudio.soulplayer.png
-        /app/share/icons/hicolor/128x128/apps/co.soulaudio.soulplayer.png
-      - install -Dm644 co.soulaudio.soulplayer.metainfo.xml
-        /app/share/metainfo/co.soulaudio.soulplayer.metainfo.xml
+      - install -Dm644 co.soulaudio.player.desktop
+        /app/share/applications/co.soulaudio.player.desktop
+      - install -Dm644 co.soulaudio.player.png
+        /app/share/icons/hicolor/128x128/apps/co.soulaudio.player.png
+      - install -Dm644 co.soulaudio.player.metainfo.xml
+        /app/share/metainfo/co.soulaudio.player.metainfo.xml
     sources:
       # Staged by `packaging/stage-linux.sh`, which takes the binary and the
       # desktop entry/icon out of the built .deb so the Flatpak cannot drift
@@ -80,8 +80,8 @@ modules:
       - type: file
         path: soul-player
       - type: file
-        path: co.soulaudio.soulplayer.desktop
+        path: co.soulaudio.player.desktop
       - type: file
-        path: co.soulaudio.soulplayer.png
+        path: co.soulaudio.player.png
       - type: file
-        path: co.soulaudio.soulplayer.metainfo.xml
+        path: co.soulaudio.player.metainfo.xml

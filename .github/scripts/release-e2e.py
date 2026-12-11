@@ -82,7 +82,7 @@ for _stream in (sys.stdout, sys.stderr):
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 APP_NAME = "Soul Player"
-BUNDLE_ID = "co.soulaudio.soulplayer"
+BUNDLE_ID = "co.soulaudio.player"
 APPS_DIR = Path(os.environ.get("SOUL_E2E_APPS_DIR", "/Applications"))
 
 
@@ -347,7 +347,7 @@ def install(installer: Path, work: Path, current_build: bool = True) -> Install:
         # and it legitimately carries whatever id it shipped with, asserting
         # today's id against yesterday's artifact fails every time the
         # identifier changes, which is exactly what happened when it became
-        # co.soulaudio.soulplayer.
+        # co.soulaudio.player.
         if current_build:
             check(
                 pb("CFBundleIdentifier") == BUNDLE_ID,

@@ -116,7 +116,7 @@ fn the_app_id_is_the_same_string_everywhere_it_is_written() {
 #[test]
 fn the_appstream_metadata_has_no_illegal_double_hyphens() {
     let root = repo_root();
-    let path = root.join("packaging/flatpak/co.soulaudio.soulplayer.metainfo.xml");
+    let path = root.join("packaging/flatpak/co.soulaudio.player.metainfo.xml");
     let src = read(&path);
 
     let mut rest = src.as_str();
@@ -337,7 +337,7 @@ fn the_pinned_packager_version_matches_what_the_tests_assume() {
 fn the_flathub_toolchain_matches_the_pinned_nightly() {
     let root = repo_root();
     let toolchain = read(&root.join("app/rust-toolchain.toml"));
-    let manifest = read(&root.join("packaging/flathub/co.soulaudio.soulplayer.yml"));
+    let manifest = read(&root.join("packaging/flathub/co.soulaudio.player.yml"));
 
     let channel = toolchain
         .lines()
@@ -394,7 +394,7 @@ fn the_metainfo_lists_the_version_being_shipped() {
         .and_then(|v| v.split('"').next())
         .expect("app/Cargo.toml has a version");
 
-    let metainfo = read(&root.join("packaging/flatpak/co.soulaudio.soulplayer.metainfo.xml"));
+    let metainfo = read(&root.join("packaging/flatpak/co.soulaudio.player.metainfo.xml"));
     let needle = format!("<release version=\"{version}\"");
 
     // What it currently claims is the newest, for a message that says what to fix.
@@ -451,8 +451,8 @@ fn finish_args(src: &str) -> Vec<String> {
 #[test]
 fn the_two_flatpak_manifests_agree() {
     let root = repo_root();
-    let bundle = read(&root.join("packaging/flatpak/co.soulaudio.soulplayer.yml"));
-    let flathub = read(&root.join("packaging/flathub/co.soulaudio.soulplayer.yml"));
+    let bundle = read(&root.join("packaging/flatpak/co.soulaudio.player.yml"));
+    let flathub = read(&root.join("packaging/flathub/co.soulaudio.player.yml"));
 
     for key in [
         "app-id:",
@@ -501,7 +501,7 @@ fn the_two_flatpak_manifests_agree() {
 fn the_flathub_desktop_entry_matches_the_packaged_one() {
     let root = repo_root();
     let cargo = read(&root.join("app/Cargo.toml"));
-    let desktop = read(&root.join("packaging/flathub/co.soulaudio.soulplayer.desktop"));
+    let desktop = read(&root.join("packaging/flathub/co.soulaudio.player.desktop"));
 
     let field = |src: &str, k: &str| {
         src.lines()

@@ -5,5 +5,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/soulaudio/soul-player-ng/blob/main/SECURITY.md
+    url: https://github.com/soulaudio/player/blob/main/SECURITY.md
     about: Please report security issues privately, following SECURITY.md, not as a public issue.

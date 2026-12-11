@@ -514,7 +514,7 @@ jobs:
           echo "::endgroup::"
 
       # The screenshots the AppStream metadata points at. Flathub requires them
-      # to be reachable over HTTPS, and `co.soulaudio.soulplayer.metainfo.xml`
+      # to be reachable over HTTPS, and `co.soulaudio.player.metainfo.xml`
       # names them under `releases/latest/download/`, so they have to ship as
       # release assets or software centres show an app with no pictures.
       #
@@ -603,10 +603,10 @@ jobs:
             org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
 
           stage=app/target/release/linux-stage
-          cp packaging/flatpak/co.soulaudio.soulplayer.yml "$stage/"
+          cp packaging/flatpak/co.soulaudio.player.yml "$stage/"
           flatpak install --user -y --noninteractive flathub org.flatpak.Builder
           flatpak run --command=appstreamcli org.flatpak.Builder \
-            validate --no-net "$stage/co.soulaudio.soulplayer.metainfo.xml"
+            validate --no-net "$stage/co.soulaudio.player.metainfo.xml"
 
           # Flathub's OWN linter, which `appstreamcli validate` does not replace:
           # they run different checks. appstreamcli asks "is this valid
@@ -622,10 +622,10 @@ jobs:
           # requirements, and a warning nobody reads would not provide that.
           lint() { flatpak run --command=flatpak-builder-lint org.flatpak.Builder "$@"; }
           echo "::group::flatpak-builder-lint appstream"
-          lint appstream "$stage/co.soulaudio.soulplayer.metainfo.xml"
+          lint appstream "$stage/co.soulaudio.player.metainfo.xml"
           echo "::endgroup::"
           echo "::group::flatpak-builder-lint manifest"
-          lint manifest packaging/flatpak/co.soulaudio.soulplayer.yml
+          lint manifest packaging/flatpak/co.soulaudio.player.yml
           echo "::endgroup::"
 
           # `--state-dir` is explicit and next to the target: flatpak-builder
@@ -637,7 +637,7 @@ jobs:
           ( cd "$stage" && flatpak-builder --user --force-clean --install \
               --state-dir="$RUNNER_TEMP/fp-state" \
               --repo="$RUNNER_TEMP/fp-repo" "$RUNNER_TEMP/fp-build" \
-              co.soulaudio.soulplayer.yml )
+              co.soulaudio.player.yml )
 
           # Prove it actually runs sandboxed, and owns the one MPRIS name
           # Flatpak's D-Bus policy allows it.
@@ -647,7 +647,7 @@ jobs:
               flatpak run --user --socket=x11 \
                 --env=SOUL_PLAYER_FOLDER="$HOME/Music" \
                 --env=SOUL_PLAYER_NO_UPDATE=1 \
-                co.soulaudio.soulplayer >"$RUNNER_TEMP/fp-run.log" 2>&1 &
+                co.soulaudio.player >"$RUNNER_TEMP/fp-run.log" 2>&1 &
             for i in $(seq 1 60); do
               n=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply / \
                     org.freedesktop.DBus.ListNames 2>/dev/null \
@@ -655,7 +655,7 @@ jobs:
               [ -n "$n" ] && { echo "MPRIS: $n"; break; }
               sleep 1
             done
-            if [ "$n" != "org.mpris.MediaPlayer2.co.soulaudio.soulplayer" ]; then
+            if [ "$n" != "org.mpris.MediaPlayer2.co.soulaudio.player" ]; then
               echo "::error::the Flatpak did not own its MPRIS name (saw ${n:-nothing}); the sandbox refused it or the app failed to start"
               # Say WHY, rather than leaving the next person to re-run CI to
               # learn nothing: the app logs to its sandboxed state dir, and a
@@ -663,7 +663,7 @@ jobs:
               # process wrote to the console.
               echo "--- console ---"; tail -40 "$RUNNER_TEMP/fp-run.log" 2>/dev/null || echo "(none)"
               echo "--- app log ---"
-              find "$HOME/.var/app/co.soulaudio.soulplayer" -name "*.log*" -type f 2>/dev/null \
+              find "$HOME/.var/app/co.soulaudio.player" -name "*.log*" -type f 2>/dev/null \
                 | head -1 | xargs -r tail -40 || echo "(no log written, died before logging started)"
               echo "--- names on the bus ---"
               dbus-send --session --dest=org.freedesktop.DBus --print-reply / \
@@ -676,24 +676,24 @@ jobs:
             # fails with 143 having already passed every assertion. That is
             # exactly how the first run of this gate "failed", after printing
             # the MPRIS name it was checking for.
-            flatpak kill co.soulaudio.soulplayer || true
+            flatpak kill co.soulaudio.player || true
           '''
 
           # Uninstall: the sandboxed app removes its own data (under
           # ~/.var/app/<id>) and names the flatpak command; flatpak removes the rest.
-          data="$HOME/.var/app/co.soulaudio.soulplayer"
+          data="$HOME/.var/app/co.soulaudio.player"
           find "$data" -maxdepth 2 -type d
           [ -d "$data/config/soul-player" ] || { echo "::error::the sandboxed run wrote no settings"; exit 1; }
-          out=$(flatpak run --user --env=SOUL_PLAYER_NO_UPDATE=1 co.soulaudio.soulplayer --uninstall)
+          out=$(flatpak run --user --env=SOUL_PLAYER_NO_UPDATE=1 co.soulaudio.player --uninstall)
           echo "$out"
           for d in config/soul-player cache/soul-player .local/state/soul-player; do
             [ ! -e "$data/$d" ] || { echo "::error::--uninstall left $data/$d"; exit 1; }
           done
-          grep -q "flatpak uninstall co.soulaudio.soulplayer" <<<"$out" \
+          grep -q "flatpak uninstall co.soulaudio.player" <<<"$out" \
             || { echo "::error::--uninstall didn't name the flatpak command"; exit 1; }
 
           bundle="dist/Soul-Player_${VERSION}_${{ matrix.rpm_arch }}.flatpak"
-          flatpak build-bundle "$RUNNER_TEMP/fp-repo" "$bundle" co.soulaudio.soulplayer
+          flatpak build-bundle "$RUNNER_TEMP/fp-repo" "$bundle" co.soulaudio.player
           ls -la dist/
 
           # Install the SHIPPED BUNDLE and run it.
@@ -704,9 +704,9 @@ jobs:
           # uploaded to the release without ever being installed, the only
           # Linux format whose shipped bytes were not install-tested.
           echo "::group::the shipped .flatpak installs and runs"
-          flatpak uninstall --user -y co.soulaudio.soulplayer >/dev/null 2>&1 || true
+          flatpak uninstall --user -y co.soulaudio.player >/dev/null 2>&1 || true
           flatpak install --user -y --noninteractive --bundle "$bundle"
-          flatpak info co.soulaudio.soulplayer | sed 's/^/  /'
+          flatpak info co.soulaudio.player | sed 's/^/  /'
 
           # What a user's `flatpak update` can actually do with this app. A
           # bundle is a single file with no repository behind it, so the origin
@@ -715,7 +715,7 @@ jobs:
           # (update.rs: `manager_owned`). If this prints no usable remote then
           # the README's "updates via flatpak update" is wrong for the bundle
           # and the honest instruction is to install the next one.
-          origin=$(flatpak info --show-origin co.soulaudio.soulplayer 2>/dev/null || echo "<none>")
+          origin=$(flatpak info --show-origin co.soulaudio.player 2>/dev/null || echo "<none>")
           echo "  bundle origin: $origin"
           flatpak remotes --user --columns=name,url | sed 's/^/  remote: /'
 
@@ -726,7 +726,7 @@ jobs:
               flatpak run --user --socket=x11 \
                 --env=SOUL_PLAYER_FOLDER="$HOME/Music" \
                 --env=SOUL_PLAYER_NO_UPDATE=1 \
-                co.soulaudio.soulplayer >"$RUNNER_TEMP/fp-bundle-run.log" 2>&1 &
+                co.soulaudio.player >"$RUNNER_TEMP/fp-bundle-run.log" 2>&1 &
             for i in $(seq 1 60); do
               n=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply / \
                     org.freedesktop.DBus.ListNames 2>/dev/null \
@@ -734,22 +734,22 @@ jobs:
               [ -n "$n" ] && break
               sleep 1
             done
-            if [ "$n" != "org.mpris.MediaPlayer2.co.soulaudio.soulplayer" ]; then
+            if [ "$n" != "org.mpris.MediaPlayer2.co.soulaudio.player" ]; then
               echo "::error::the installed bundle did not own its MPRIS name (saw ${n:-nothing})"
               tail -40 "$RUNNER_TEMP/fp-bundle-run.log" || true
               exit 1
             fi
             echo "  the bundle runs and owns $n"
-            flatpak kill co.soulaudio.soulplayer || true
+            flatpak kill co.soulaudio.player || true
           '
           echo "::endgroup::"
 
           # …and flatpak removes the rest: nothing installed, no data dir.
-          flatpak uninstall --user -y --noninteractive --delete-data co.soulaudio.soulplayer
-          ! flatpak info --user co.soulaudio.soulplayer >/dev/null 2>&1 \
-            || { echo "::error::flatpak still lists co.soulaudio.soulplayer"; exit 1; }
-          [ ! -d "$HOME/.var/app/co.soulaudio.soulplayer" ] \
-            || { echo "::error::~/.var/app/co.soulaudio.soulplayer left behind"; exit 1; }
+          flatpak uninstall --user -y --noninteractive --delete-data co.soulaudio.player
+          ! flatpak info --user co.soulaudio.player >/dev/null 2>&1 \
+            || { echo "::error::flatpak still lists co.soulaudio.player"; exit 1; }
+          [ ! -d "$HOME/.var/app/co.soulaudio.player" ] \
+            || { echo "::error::~/.var/app/co.soulaudio.player left behind"; exit 1; }
           echo "ok: Flatpak uninstall: --uninstall removed the data, flatpak removed the rest"
 
 
@@ -1047,7 +1047,7 @@ jobs:
       # SLSA build provenance for every file the release ships: a Sigstore-signed
       # statement that this repo's release workflow, at this commit, built these
       # exact bytes. Anyone can check a download with
-      # `gh attestation verify <file> --repo soulaudio/soul-player-ng`.
+      # `gh attestation verify <file> --repo soulaudio/player`.
       - name: Build provenance attestations
         uses: actions/attest-build-provenance@v4.2.2
         with:
@@ -1078,7 +1078,7 @@ jobs:
           - **Windows**: run the setup `.exe`. SmartScreen may say *unknown publisher*: **More info → Run anyway**.
           - **Linux**: `chmod +x` the AppImage and run it.
 
-          Verify a download with `sha256sum -c SHA256SUMS --ignore-missing`, and that this repository's release workflow built it with `gh attestation verify <file> --repo soulaudio/soul-player-ng`.
+          Verify a download with `sha256sum -c SHA256SUMS --ignore-missing`, and that this repository's release workflow built it with `gh attestation verify <file> --repo soulaudio/player`.
           EOF
           if [ "$REHEARSAL" = "true" ]; then
             # A draft creates no git tag until it is published, so nothing leaks.

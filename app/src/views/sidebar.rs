@@ -250,7 +250,7 @@ pub fn sidebar(
     // `top_inset` reserves the title-bar band at the very top on macOS, where the
     // traffic lights sit over the sidebar's leading edge; it is 0 on Windows/Linux.
     // The `p.card` fill still reaches the top, the padding only pushes content down.
-    let shell = col().key("sidebar").h_full().fill(p.card).pt(top_inset);
+    let shell = col().key("sidebar").h_full().fill(p.card);
     let shell = if mode.full_width() {
         shell.w_full()
     } else {
@@ -259,6 +259,15 @@ pub fn sidebar(
             .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
     };
     shell
+        // The title-bar-height band at the very top: the empty card strip that lines
+        // the first nav item up with the content pane below the title bar. It is a
+        // window-drag region, exactly like `titlebar::bar`'s strip over the content,
+        // so the window can be dragged by the sidebar's top strip too (it was
+        // previously dead `pt(top_inset)` padding, the one part of the top band that
+        // did NOT move the window). On macOS the traffic lights sit in it and still
+        // take their own clicks (OS non-client), as over the title bar. Zero-height
+        // and inert on the mobile menu, which passes `top_inset = 0`.
+        .child(el().key("sidebar-drag").w_full().h(top_inset).window_drag())
         // Nav (old app's `p-4 pt-6`): just the page link, Settings lives in the
         // footer gear below, as the original.
         .child({

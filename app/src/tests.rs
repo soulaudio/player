@@ -17875,9 +17875,12 @@ fn a_deep_context_virtualizes_to_a_window_with_a_more_row_at_the_top() {
     );
 }
 
-/// Nothing queued and nothing upcoming shows the empty state, not stale rows.
+/// An empty queue in the sidebar rail shows NO "your queue is empty" copy: the
+/// line was just noise pinned above the now-playing panel. The queue container
+/// stays (reserving the flex space between the nav and the panel), it simply has
+/// no empty-state text child.
 #[test]
-fn empty_queue_shows_the_empty_state() {
+fn empty_queue_sidebar_shows_no_empty_text() {
     let mut s = State::new(PlayerHandle::offline());
     s.sidebar_collapsed = false;
     let env = Env {
@@ -17887,8 +17890,42 @@ fn empty_queue_shows_the_empty_state() {
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
     assert!(
-        rt.find("queue-empty").is_some(),
-        "an empty queue shows the empty state"
+        rt.find("queue").is_some(),
+        "the sidebar rail still reserves the queue's flex space"
+    );
+    assert!(
+        rt.find("queue-empty").is_none(),
+        "an empty queue shows no empty-state text in the sidebar"
+    );
+}
+
+/// The sidebar's top strip is a window-drag band of the SAME height as the title
+/// bar, so the window can be dragged from the sidebar's top too, not just from the
+/// title-bar band over the content (it was previously dead padding, the one part
+/// of the top band that did not move the window). Comparing the two presented
+/// heights keeps the assertion unit-agnostic.
+#[test]
+fn sidebar_top_strip_is_a_drag_band_matching_the_titlebar() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (strip, _) = rt
+        .presented("sidebar-drag")
+        .expect("the sidebar's top drag strip renders");
+    let (band, _) = rt
+        .presented("titlebar")
+        .expect("the title bar band renders");
+    // Rects are [x, y, w, h]: the sidebar strip's height matches the title bar's.
+    assert!(
+        (strip[3] - band[3]).abs() < 0.5,
+        "the sidebar drag strip height ({}) must match the title-bar band ({})",
+        strip[3],
+        band[3]
     );
 }
 

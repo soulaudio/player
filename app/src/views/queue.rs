@@ -876,15 +876,23 @@ pub fn queue_section(s: &State, p: &Palette, scale: f32, top_inset: Option<f32>)
         && s.context_ids.is_empty()
         && (!top_anchored || (s.previously_played.is_empty() && s.now_playing_id.is_none()));
     if empty {
-        return col()
+        let queue_box = col()
             .key(if top_anchored {
                 "np-queue-box"
             } else {
                 "queue"
             })
             .grow(1.0)
-            .min_h(0.0)
-            .child(empty_state(p));
+            .min_h(0.0);
+        // The Now Playing PAGE shows the "nothing queued" copy; the sidebar rail
+        // stays blank. Pinned just above the now-playing panel, the "your queue is
+        // empty" line was only noise, so the rail now simply reserves the flex space
+        // between the nav and the panel below it (no text).
+        return if top_anchored {
+            queue_box.child(empty_state(p))
+        } else {
+            queue_box
+        };
     }
 
     // The rail reads BOTTOM-UP into the now-playing panel below it: the very next track sits at

@@ -45,6 +45,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v5.0.0'
         - 'swatinem/rust-cache@v2.9.3'
+        - 'taiki-e/install-action@v2.90.1'
     '.github/workflows/ci-perf.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v4.6.2'

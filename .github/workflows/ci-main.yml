@@ -89,10 +89,21 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo clippy --manifest-path crates/soul-player-host/Cargo.toml --all-targets -- -D warnings
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2.90.1
+        with:
+          tool: cargo-nextest
+
       - name: Test (service + host)
+        # nextest runs the unit/integration suites with better parallelism and a
+        # process per test (which also isolates the crates' process-global state).
+        # It does NOT run doctests, so `cargo test --doc` runs those separately for
+        # these library crates.
         run: |
-          cargo test
-          cargo test --manifest-path crates/soul-player-host/Cargo.toml
+          cargo nextest run
+          cargo test --doc
+          cargo nextest run --manifest-path crates/soul-player-host/Cargo.toml
+          cargo test --doc --manifest-path crates/soul-player-host/Cargo.toml
 
       # macOS real-device e2e for CoreAudio exclusive output, against a BlackHole
       # virtual device (hosted runners have no audio hardware): every track at its native
@@ -191,12 +202,19 @@ jobs:
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --all-targets -- -D warnings
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2.90.1
+        with:
+          tool: cargo-nextest
+
       - name: Test (headless)
+        # nextest for the app suite (~1000 tests; better parallelism + process-per-
+        # test isolation). The app is a bin-only crate, so there are no doctests.
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a cargo test
+            xvfb-run -a cargo nextest run
           else
-            cargo test
+            cargo nextest run
           fi
 
       # Performance suite, PR tier (nav-latency-report B1 / responsiveness-audit F-Q1 /

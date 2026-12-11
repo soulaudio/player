@@ -234,6 +234,60 @@ Changing `public_url` later invalidates tokens already issued (the issuer is sta
 into each one and checked on every request), so every client logs in again. Pick the
 hostname before you hand the server to anyone.
 
+## Proxmox
+
+Proxmox runs the server exactly like any Linux host: either a VM (recommended,
+and what the Terraform module below automates) or an LXC container.
+
+### VM with Docker Compose (recommended)
+
+Create an Ubuntu 24.04 VM, install Docker, then drop in the compose file from
+"Run with Docker" above. Mount your music read-only and keep `/data` on a
+persistent volume. This is the exact shape the Terraform module provisions.
+
+### LXC container
+
+A lightweight alternative. Two ways to run inside the LXC:
+
+- **Docker inside the LXC**: run the compose file as above. Unprivileged LXCs
+  have keyctl/overlayfs quirks with Docker; use a privileged LXC or a small
+  Docker VM if you hit them.
+- **Native binary + systemd**: install the `soul-audio-server` binary and use the
+  systemd unit from "As a systemd service" above, no Docker.
+
+Mount your library read-only into the container:
+
+```sh
+# On the Proxmox host, for container <id>:
+pct set <id> -mp0 /pool/music,mp=/music,ro=1
+```
+
+In an **unprivileged** LXC the service user (uid `10001`) is remapped to host uid
+`110001`, which must be able to read the mounted library. Either run a privileged
+LXC, or grant the mapped uid read access to the music tree.
+
+### Deploy with Terraform
+
+A reusable Terraform module provisions the VM path on any Proxmox host that uses
+the `bpg/proxmox` provider. See `crates/soul-audio-server/deploy/proxmox/` for the
+module and its README. Minimal usage:
+
+```hcl
+module "soul_server" {
+  source         = "git::https://github.com/soulaudio/player.git//crates/soul-audio-server/deploy/proxmox?ref=soul-audio-server-v0.1.0"
+  proxmox_node   = "pve"
+  storage_name   = "local-lvm"
+  image_file_id  = "local:iso/ubuntu-24.04-cloud.img"
+  vm_id          = 180
+  vm_ip          = "192.168.1.180"
+  gateway        = "192.168.1.1"
+  ssh_public_key = file("~/.ssh/id_ed25519.pub")
+  nfs_export     = "192.168.1.100:/mnt/storage/soul-server"
+  admin_user     = "admin"
+  admin_password = var.soul_admin_password
+}
+```
+
 ## Connect from the player
 
 In Soul Audio Player: **Settings → Sources → Add → Remote**, enter the server URL

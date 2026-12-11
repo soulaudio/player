@@ -6523,6 +6523,14 @@ fn main() -> anyhow::Result<()> {
     if crashed_last_session {
         tracing::warn!("previous session did not exit cleanly");
     }
+    // Catch termination signals as early as possible, BEFORE the heavy app
+    // construction below. A SIGTERM/SIGINT/SIGHUP during startup then exits
+    // cleanly (status 0) instead of the process's default kill (-15, which the
+    // next launch would report as an unclean exit); once the app exists,
+    // `signal_quit::set_quit` below makes the first signal quit it like Cmd-Q
+    // (the quit hooks run).
+    #[cfg(unix)]
+    signal_quit::spawn();
     // Register our AppUserModelID so Windows will render/attribute our toasts
     // (unpackaged apps need a known AUMID). No-op off Windows.
     notify::register_identity();
@@ -6968,10 +6976,12 @@ fn main() -> anyhow::Result<()> {
     let ah = app.handle();
     let _ = media_ah_cell.set(app.handle());
     // kill / Ctrl-C / a closed terminal quit like ⌘Q (quit hooks run, no crash report).
+    // The signal thread was spawned early (before app construction); wire the app
+    // quit action now that the handle exists.
     #[cfg(unix)]
     {
         let qh = ah.clone();
-        signal_quit::spawn(move |_| qh.quit());
+        signal_quit::set_quit(move |_| qh.quit());
     }
     // Output devices + their transports, enumerated OFF the UI thread and refreshed on a gentle
     // self-paced loop. cpal's WASAPI enumeration can block for several seconds (a Bluetooth

@@ -6941,12 +6941,15 @@ fn main() -> anyhow::Result<()> {
             flush_on_exit(s);
             // A confirmed uninstall goes once nothing will write again.
             uninstall::finish();
-            // macOS Quit (⌘Q, the Dock, logout, an Apple Event) ends the process
-            // from `applicationWillTerminate:` right after these hooks: `app.run()`
-            // never returns, so an install-on-quit update has to go in here or it
-            // never does. Elsewhere the run loop returns and the call after it does
-            // the install (an update is applied once; the later call is a no-op).
-            #[cfg(target_os = "macos")]
+            // rune fast-exits from inside the event loop on quit (libc::_exit /
+            // TerminateProcess), on EVERY platform, so `app.run()` never returns on
+            // a normal quit. An install-on-quit update therefore has to run in this
+            // hook, which rune always runs before the exit, or it never happens: a
+            // staged "Install & Restart" / auto-update would otherwise be dropped
+            // (the user quits to install and comes back to the same version). The
+            // post-run call below is an idempotent backstop for the rare path where
+            // the loop does return (an update is applied once; the later call is a
+            // no-op).
             update::apply_pending();
             // "Move to Applications": start the moved copy now that this one
             // has let go of its session (no-op without a move).
@@ -7207,8 +7210,10 @@ fn main() -> anyhow::Result<()> {
     // clean exit first; this covers the rare path where the run loop returns
     // without either firing. `end_session` is idempotent.
     logging::end_session();
-    // "Install & Restart" quit us to get here: now that every quit hook has run,
-    // put the verified update in place and start it (no-op without one).
+    // Backstop only: the on_quit hook already installed any staged update before
+    // rune's fast exit, on every platform. This covers the rare path where the
+    // run loop returns without a fast exit (apply_pending is idempotent: the
+    // staged update is taken once, so this is a no-op after on_quit ran).
     uninstall::finish();
     update::apply_pending();
     app_location::finish_move();

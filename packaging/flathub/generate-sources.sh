@@ -22,7 +22,7 @@
 set -euo pipefail
 
 # flatpak-builder-tools has no releases, so this is a commit. Bump deliberately.
-GENERATOR_REF=${GENERATOR_REF:-master}
+GENERATOR_REF=${GENERATOR_REF:-9d86d336a39b9af38b86f114b6ce5820fe260f91}
 GENERATOR_URL="https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/${GENERATOR_REF}/cargo/flatpak-cargo-generator.py"
 
 here=$(cd "$(dirname "$0")" && pwd)

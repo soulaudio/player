@@ -16,6 +16,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v4.3.0'
         - 'actions/upload-artifact@v4.6.2'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/cd-rollback-drill.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/cd-server-image.yml':

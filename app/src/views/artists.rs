@@ -406,13 +406,69 @@ pub fn artists_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         ))
 }
 
+/// The artist detail page's cold-first-visit SKELETON (F-P1): a circular hero avatar
+/// placeholder + two muted title lines over a few placeholder rows, shown until the artist
+/// grouping lands off the UI thread. The circular analogue of `albums::album_detail_skeleton`
+/// (reusing the muted fill only, so no new copy). Replaced by the real page the frame the
+/// grouping lands.
+fn artist_detail_skeleton(p: &Palette) -> El {
+    let bar = |w: f32, h: f32| {
+        el().key("skeleton-line")
+            .h(h)
+            .w(w)
+            .radius(radius::SM)
+            .fill(p.muted)
+    };
+    let mut rows = col()
+        .key("artist-skeleton-rows")
+        .gap(space::SM)
+        .pt(space::MD);
+    for i in 0..5 {
+        rows = rows.child(bar(if i % 2 == 0 { 420.0 } else { 360.0 }, 14.0));
+    }
+    col().key("artist-detail").grow(1.0).min_h(0.0).child(
+        col()
+            .key("artist-detail-content")
+            .padding(space::PANE)
+            .child(
+                row()
+                    .key("artist-skeleton-hero")
+                    .gap(space::LG)
+                    .child(
+                        // Circular, matching the real artist hero avatar: radius::FULL rounds
+                        // the 176 px tile to a full circle (a token, per ADR 0009, not a pixel
+                        // literal).
+                        el().key("artist-skeleton-avatar")
+                            .size(176.0, 176.0)
+                            .radius(radius::FULL)
+                            .fill(p.muted),
+                    )
+                    .child(
+                        col()
+                            .key("artist-skeleton-meta")
+                            .gap(space::SM)
+                            .center_y()
+                            .child(bar(260.0, 22.0))
+                            .child(bar(180.0, 16.0)),
+                    ),
+            )
+            .child(rows),
+    )
+}
+
 /// An artist's detail page (the original's ArtistPage): a back link, a circular
 /// hero ("ARTIST" eyebrow, name, "{n} albums · {n} tracks", Play All), then Top
 /// Songs (first five, expandable) and a Discography grid of the artist's albums.
 pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
-    // Reuse the memoized artist grouping (keyed by the library fingerprint) instead
-    // of re-grouping the whole library every frame to locate one artist.
-    let artists = s.grouped_artists();
+    // The artist grouping builds OFF the UI thread on a cold first visit (F-P1); until it
+    // lands, paint a neutral hero skeleton rather than stall on the O(library) group just
+    // to locate one artist. Mirrors `album_detail`'s gate (and warms the cache, so the
+    // `artist_discography` read below is a cache hit). It is usually already warm (the user
+    // arrived from the Artists grid), but reaching an artist via a "Go to artist" link from
+    // an album could previously hit a cold grouping and freeze the click.
+    let Some(artists) = s.grouped_artists_ready() else {
+        return artist_detail_skeleton(p);
+    };
     let Some(artist) = s
         .open_artist
         .as_deref()
@@ -1567,6 +1623,59 @@ mod tests {
                 .count(),
             0,
             "the skeleton tiles are gone once the real grid paints"
+        );
+    }
+
+    /// Skeleton-first for the artist DETAIL page (F-P1): the cold first frame paints the
+    /// artist-detail skeleton hero (and NO real content) while the O(library) grouping builds
+    /// off the UI thread; once the warmer settles, the real page appears. The artist-detail
+    /// analogue of `albums`'s `album_detail_shows_a_page_skeleton_until_the_off_thread_grouping_lands`,
+    /// closing the gap where `artist_detail` used to build the grouping SYNCHRONOUSLY (which
+    /// froze a "Go to artist" click into a cold grouping on a large library).
+    #[test]
+    fn artist_detail_shows_a_page_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            artist_detail(s, &p, cx, cx.env().scale)
+        }
+        let has = |rt: &Runtime<State>, key: &str| {
+            rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![tv(1, "Bach"), tv(2, "Satie"), tv(3, "Ravel")]; // 3 artists
+        s.warmer.wire(); // the grouping now builds off the UI thread -> page skeleton first
+        s.open_artist = Some("Bach".into());
+        s.route = crate::Route::Artist;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0); // cold: grouping not landed -> the artist-detail skeleton hero
+        assert!(
+            has(&rt, "artist-skeleton-hero"),
+            "the cold first frame paints the artist-detail skeleton hero"
+        );
+        assert!(
+            !has(&rt, "artist-top-songs"),
+            "no real artist content before the off-thread grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped into the cache) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.grouped_artists().len(),
+            3,
+            "the grouping resolves to the real 3 artists"
+        );
+        assert!(
+            has(&rt, "artist-top-songs"),
+            "the real artist page appears after the grouping lands"
+        );
+        assert!(
+            !has(&rt, "artist-skeleton-hero"),
+            "the skeleton hero is gone once the real page paints"
         );
     }
 }

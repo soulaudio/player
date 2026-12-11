@@ -4695,12 +4695,13 @@ fn a_cold_single_folder_scan_streams_within_the_folder_e2e() {
     );
 }
 
-/// e2e (the real wired-warmer scenario): WHILE a scan is live, the album/artist grouping
-/// must be available IMMEDIATELY so the grid fills in with each partial, instead of the
-/// async warmer flashing a skeleton it can't rebuild fast enough. When NOT scanning, the
-/// same wired warmer stays async (skeleton-first, no first-paint stall).
+/// e2e (the real wired-warmer scenario): navigation stays async (skeleton-first) EVEN while
+/// a scan is live, so a first browse during a big library's scan never stalls on the UI
+/// thread building the O(library) grouping (the nav-freeze fix). A cold first browse paints
+/// a skeleton (`None`); the off-thread build then lands and `settle_warm` fills the grid, so
+/// a scan's progress still shows up progressively, just off the UI thread.
 #[test]
-fn groupings_build_synchronously_during_a_scan_e2e() {
+fn groupings_stay_async_even_during_a_scan_e2e() {
     let root = e2e_lib_dir("grouping_during_scan");
     test_fixtures::put(
         &root,
@@ -4718,16 +4719,27 @@ fn groupings_build_synchronously_during_a_scan_e2e() {
     s.warmer.wire(); // async off-thread warmer, exactly as the running app uses
     s.library = up.views;
 
-    // MID-SCAN (a scan is live): the grouping is available at once, NO settle_warm.
+    // MID-SCAN (a scan is live): a COLD first browse is async (skeleton, `None`), NOT a
+    // synchronous O(library) build on the UI thread. This is the nav-freeze fix.
     s.scan_progress = Some(ScanProgress {
         phase: soul_player_host::ScanPhase::Extracting,
         done: 1,
         total: 2,
     });
+    assert!(
+        s.grouped_albums_ready().is_none(),
+        "during a scan a cold first browse is async (skeleton first), never a UI-thread build"
+    );
+    assert!(
+        s.grouped_artists_ready().is_none(),
+        "and the artist grouping too"
+    );
+    // The off-thread builds land and fill the grid progressively, still mid-scan.
+    s.settle_warm();
     assert_eq!(
         s.grouped_albums_ready().map(|g| g.len()),
         Some(2),
-        "during a scan the album grouping builds synchronously (no skeleton)"
+        "the album grouping fills in once the async build lands, still mid-scan"
     );
     assert_eq!(
         s.grouped_artists_ready().map(|g| g.len()),
@@ -4735,7 +4747,7 @@ fn groupings_build_synchronously_during_a_scan_e2e() {
         "and the artist grouping too"
     );
 
-    // NOT scanning: the SAME wired warmer is async (skeleton until the build lands).
+    // NOT scanning: still async (unchanged).
     s.scan_progress = None;
     s.scanning_sources.clear();
     *s.albums_cache.borrow_mut() = None;
@@ -4751,27 +4763,34 @@ fn groupings_build_synchronously_during_a_scan_e2e() {
     );
 }
 
-/// e2e: the full Albums PAGE renders its grid (not a skeleton) during a scan - the search
-/// box renders only on the ready-grouping path, so its presence proves the grid shows.
+/// During a scan the Albums PAGE stays skeleton-first: the cold first frame paints placeholder
+/// tiles (the grouping builds OFF the UI thread even while scanning), and once the off-thread
+/// build lands the real grid replaces them. This is the scan-specific regression tripwire: the
+/// ONLY difference from `albums::tests::albums_shows_a_skeleton_until_the_off_thread_grouping_lands`
+/// is `scan_progress` being set, which before the nav-freeze fix forced a SYNCHRONOUS grid
+/// (count == 0 cold) and now stays async (count > 0 cold).
+///
+/// Renders `albums_page` directly, like that sibling test: through the full `view` the albums
+/// skeleton nests in the shell's scroll viewport, where rune's dup-key rename + growth-stack
+/// layout make `skeleton-card` unqueryable (a rendering quirk, not the behaviour under test).
 #[test]
-fn the_albums_page_renders_the_grid_during_a_scan_e2e() {
-    let root = e2e_lib_dir("albums_page_during_scan");
-    test_fixtures::put(
-        &root,
-        "Aa/01.flac",
-        &test_fixtures::flac_with_comments(&["ALBUM=Aa", "ARTIST=Aa", "TRACKNUMBER=1", "TITLE=A1"]),
-    );
-    test_fixtures::put(
-        &root,
-        "Bb/01.flac",
-        &test_fixtures::flac_with_comments(&["ALBUM=Bb", "ARTIST=Bb", "TRACKNUMBER=1", "TITLE=B1"]),
-    );
-    let host = PlayerHandle::offline();
-    let up = host.set_sources(&[(root, true)]).expect("scan");
-    let mut s = State::new(host);
+fn the_albums_page_is_skeleton_first_during_a_scan() {
+    fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+        let p = crate::current_palette(s, cx.system_dark());
+        crate::views::albums::albums_page(s, &p, cx, cx.env().scale)
+    }
+    let skeleton_cards = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+            .count()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..12u32)
+        .map(|i| artist_album_track(i, &format!("Artist {}", i % 3), &format!("Album {}", i % 4)))
+        .collect();
     s.warmer.wire();
     s.media.wire(std::sync::Arc::new(|| {}));
-    s.library = up.views;
     s.route = Route::Albums;
     s.scan_progress = Some(ScanProgress {
         phase: soul_player_host::ScanPhase::Extracting,
@@ -4780,17 +4799,27 @@ fn the_albums_page_renders_the_grid_during_a_scan_e2e() {
     });
     let mut rt = Runtime::new(
         s,
-        view,
-        (1100.0, 720.0),
+        test_view,
+        (1100.0, 900.0),
         Env {
             system_dark: true,
             scale: 2.0,
         },
     );
+    // Cold first paint, mid-scan: the grouping is scheduled off the UI thread and not yet
+    // pumped (no `settle_warm` yet), so the page paints skeleton tiles, never a sync-built grid.
     rt.frame(0.0);
     assert!(
-        rt.find("albums-search").is_some(),
-        "the Albums grid (not a skeleton) renders during a scan"
+        skeleton_cards(&rt) > 0,
+        "during a scan the cold Albums page paints skeleton tiles, not a UI-thread-built grid"
+    );
+    // The off-thread grouping lands and the real grid replaces the skeleton, still mid-scan.
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(1.0);
+    assert_eq!(
+        skeleton_cards(&rt),
+        0,
+        "the real Albums grid replaces the skeleton once the off-thread grouping lands, mid-scan"
     );
 }
 

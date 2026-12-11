@@ -6,6 +6,12 @@
 //! `views::player` panel) on the left, and the routed main area, the
 //! `views::library` track list or `views::settings`, filling the rest.
 #![forbid(unsafe_code)]
+// Release builds are a Windows GUI-subsystem binary: double-clicking the exe (or
+// launching it from a Start-menu / taskbar shortcut) must not flash a console window.
+// Debug builds keep the default console subsystem so a dev run still prints to the
+// terminal with no ceremony. A terminal invocation of the release exe still gets its
+// output via `soul_window_icon::attach_parent_console()` at the top of `main`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[macro_use]
 extern crate rust_i18n;
@@ -2128,22 +2134,20 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_albums());
         }
-        // During a scan the library changes faster than the async warmer can rebuild the
-        // O(library) grouping, so the async path would just flash a skeleton on every
-        // partial. Build SYNCHRONOUSLY while a scan is live so the grid fills in with each
-        // partial (memoized per fingerprint, so one build per partial, not per frame);
-        // normal navigation keeps the async, skeleton-first path (no first-paint stall).
-        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
-            return Some(self.grouped_albums());
-        }
+        // ALWAYS async, even while a scan is live: building the O(library) grouping on the
+        // UI thread froze the first browse of a large library, and a live scan is exactly
+        // when that first browse happens. The stale-while-revalidate below keeps a scan's
+        // progress visible without that freeze. (This used to return a synchronous build
+        // during a scan, which is the nav-freeze this removes.)
         self.warmer
             .ensure_albums(fp, &self.host, self.library_arc(), self.app_handle.clone());
         // Stale-while-revalidate: while the off-thread rebuild runs, show the LAST-built
         // grouping (if any) rather than a skeleton, so a CHANGING library (a streaming
         // scan that lands a new partial every tick) fills in progressively instead of
         // flashing a skeleton on every partial - a completed build would otherwise be
-        // discarded the instant the next partial moves the fingerprint. Only a cold first
-        // load (no grouping built yet) paints the skeleton.
+        // discarded the instant the next partial moves the fingerprint (`pump_warm` accepts
+        // the latest completed build, so progress is kept). Only a cold first load (nothing
+        // built yet) paints the skeleton.
         self.albums_cache
             .borrow()
             .as_ref()
@@ -2162,11 +2166,9 @@ impl State {
         if !self.warmer.is_wired() {
             return Some(self.grouped_artists());
         }
-        // Build synchronously while a scan is live so the Artists grid fills in with each
-        // partial (see `grouped_albums_ready`); normal navigation keeps the async path.
-        if self.scan_progress.is_some() || !self.scanning_sources.is_empty() {
-            return Some(self.grouped_artists());
-        }
+        // ALWAYS async, even while a scan is live (see `grouped_albums_ready`): never build
+        // the O(library) artist grouping on the UI thread, so a first browse during a scan
+        // never freezes. The stale-while-revalidate below keeps scan progress visible.
         self.warmer.ensure_artists(
             fp,
             self.artist_credit_view,
@@ -6485,6 +6487,12 @@ mod scenes;
 pub(crate) use scenes::*;
 
 fn main() -> anyhow::Result<()> {
+    // Reattach to the launching terminal's console (Windows GUI subsystem has none of
+    // its own), so `--version` / `--help` and any error printed below reach the
+    // terminal the user ran us from. No-op off Windows and when launched from Explorer
+    // (no parent console), so a normal double-click stays windowless. Must run before
+    // the first println! below.
+    soul_window_icon::attach_parent_console();
     // `--uninstall`: remove the app and everything it stored, then exit,
     // before logging starts, so it doesn't recreate what it removes.
     if std::env::args().skip(1).any(|a| a == "--uninstall") {

@@ -95,6 +95,16 @@
   </screenshots>
 
   <releases>
+    <release version="0.1.1" date="2026-12-11">
+      <description>
+        <p>Windows polish and instant browsing on large libraries.</p>
+        <ul>
+          <li>Windows: no stray console window at launch, and the app icon now shows in Explorer, Start search and the taskbar</li>
+          <li>The Albums and Artists pages open instantly on large libraries, showing a placeholder that fills in off the UI thread (even while a scan is running) instead of freezing the first click</li>
+          <li>Opening an artist no longer stalls while its grouping is still being built</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-11">
       <description>
         <p>First public release of Soul Audio Player under its own name (co.soulaudio.player).</p>

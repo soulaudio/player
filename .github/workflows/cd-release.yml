@@ -639,7 +639,31 @@ jobs:
           # requirements, and a warning nobody reads would not provide that.
           lint() { flatpak run --command=flatpak-builder-lint org.flatpak.Builder "$@"; }
           echo "::group::flatpak-builder-lint appstream"
-          lint appstream "$stage/co.soulaudio.player.metainfo.xml"
+          # The metainfo serves its screenshots from this repo's
+          # `releases/latest/download/`, so flatpak-builder-lint's REMOTE
+          # reachability check can only pass once a release carrying them exists.
+          # A first release (or the first after deleting every prior release, as
+          # the 0.1.0 relaunch did) has no `latest` to resolve, so
+          # `screenshot-image-not-found` is expected here and is NOT a packaging
+          # defect: this very run renders those screenshots and uploads them as
+          # release assets. Tolerate ONLY that finding; every other lint result
+          # (missing release info, absent OARS rating, no developer, etc.) stays
+          # fatal exactly as before.
+          set +e
+          appstream_out=$(lint appstream "$stage/co.soulaudio.player.metainfo.xml" 2>&1)
+          appstream_rc=$?
+          set -e
+          printf '%s\n' "$appstream_out"
+          if [ "$appstream_rc" -ne 0 ]; then
+            other=$(printf '%s\n' "$appstream_out" | grep -E '^[WE]: ' \
+                      | grep -v 'screenshot-image-not-found' || true)
+            if [ -n "$other" ]; then
+              echo "::error::flatpak-builder-lint appstream found issues beyond the bootstrap screenshot check:"
+              printf '%s\n' "$other"
+              exit 1
+            fi
+            echo "::warning::flatpak-builder-lint appstream flagged only screenshot-image-not-found (expected until this release's screenshots are published); continuing"
+          fi
           echo "::endgroup::"
           echo "::group::flatpak-builder-lint manifest"
           lint manifest packaging/flatpak/co.soulaudio.player.yml

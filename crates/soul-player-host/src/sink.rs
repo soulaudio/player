@@ -388,11 +388,44 @@ fn open_device_sink(
 
     // Shared fallback: named device, else the system default (and if the named
     // device is gone since enumeration, the system default).
+    //
+    // macOS: cpal's shared open BLOCKS on a device another process holds in
+    // exclusive (hog) mode (cpal 0.18 + CoreAudio) instead of failing, which would
+    // wedge the pump thread before the playback loop starts, so no SignalPath is
+    // ever emitted and playback silently hangs. Never open a foreign-hogged device:
+    // drop a hogged named device so the system default takes over (macOS moves the
+    // default off a hogged device when another output exists), and if the device we
+    // would actually open is still hogged (e.g. it is the only output), return Err
+    // so the actor parks on the silent placeholder, which stays responsive and
+    // keeps the FellBack status recorded above.
+    #[cfg(target_os = "macos")]
+    let output_device = output_device.filter(|name| !foreign_hogged(name));
+    #[cfg(target_os = "macos")]
+    if output_device.is_none() {
+        if let Some(default) = soul_audio_desktop::default_output_device_name() {
+            if foreign_hogged(&default) {
+                anyhow::bail!("the system output device is held exclusively by another app");
+            }
+        }
+    }
     let shared = match output_device {
         Some(name) => CpalSink::new_on_device(&name).or_else(|_| CpalSink::new()),
         None => CpalSink::new(),
     }?;
     Ok(DeviceSink::Shared(shared))
+}
+
+/// Whether the named output device is held in exclusive (hog) mode by ANOTHER
+/// process. macOS only: this is the condition under which cpal's shared open
+/// blocks rather than failing, which [`open_device_sink`]'s shared fallback must
+/// avoid (opening it would wedge the pump thread with no SignalPath emitted).
+#[cfg(target_os = "macos")]
+fn foreign_hogged(name: &str) -> bool {
+    // hog_owner: Some(-1) free, Some(pid) held by pid, None device absent.
+    matches!(
+        soul_audio_desktop::hog_owner(Some(name)),
+        Some(pid) if pid != -1 && pid != std::process::id() as i32
+    )
 }
 
 /// Open the platform exclusive sink at the device's native (shared mix-format) rate,

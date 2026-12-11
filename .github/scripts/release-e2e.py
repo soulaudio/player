@@ -1247,9 +1247,26 @@ def homebrew_cask(dmg: Path, work: Path, library: Path, version: str) -> None:
     gen = Path(__file__).with_name("gen-cask.py")
 
     def brew(*args: str, timeout: int = 600) -> str:
-        r = subprocess.run(["brew", *args], env=benv, capture_output=True, text=True, timeout=timeout)
-        check(r.returncode == 0, f"brew {' '.join(args)} failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
-        return r.stdout
+        # Homebrew does network I/O (tap, style, `audit --strict`) that
+        # occasionally stalls or times out on CI; retry a few times so a
+        # transient Homebrew/network blip self-heals instead of failing the
+        # whole release and needing a manual job re-run.
+        last = f"brew {' '.join(args)} never ran"
+        for attempt in range(1, 4):
+            try:
+                r = subprocess.run(["brew", *args], env=benv, capture_output=True,
+                                   text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                last = f"brew {' '.join(args)} timed out after {timeout}s"
+            else:
+                if r.returncode == 0:
+                    return r.stdout
+                last = f"brew {' '.join(args)} failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
+            if attempt < 3:
+                log(f"::warning::{last} (attempt {attempt}/3, retrying)")
+                time.sleep(attempt * 5)
+        check(False, last)
+        return ""
 
     tap = "soulaudio/e2e"
     brew("tap-new", "--no-git", tap)

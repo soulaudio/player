@@ -15,6 +15,10 @@ RUST_MIN_STACK = "16777216"
 # CLI so it honours the ambient git config: proxies, mirrors, and SSH rewrites
 # that cargo's built-in fetcher doesn't see.
 git-fetch-with-cli = true
+# Retry transient fetch failures (a git-dep clone or a crates.io download
+# occasionally drops on CI). Without this a single network blip fails the whole
+# build/release and needs a manual re-run; 10 attempts self-heal it.
+retry = 10
 
 [alias]
 # Repo automation lives in the `xtask` crate (root workspace). Git hooks call

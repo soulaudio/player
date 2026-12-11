@@ -151,7 +151,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Attest image provenance
+        id: attest_image
+        continue-on-error: true
         if: needs.guard.outputs.dry_run == 'false'
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      # Sigstore's transparency log intermittently 500s; retry once so a
+      # transient does not fail the release (attestation stays mandatory).
+      - name: Attest image provenance (retry)
+        if: needs.guard.outputs.dry_run == 'false' && steps.attest_image.outcome == 'failure'
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
@@ -219,6 +230,14 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Attest binary provenance
+        id: attest_bin
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: artifacts/*.tar.gz
+      # Sigstore tlog 500s are transient; retry once rather than fail the release.
+      - name: Attest binary provenance (retry)
+        if: steps.attest_bin.outcome == 'failure'
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: artifacts/*.tar.gz

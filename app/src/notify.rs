@@ -1,6 +1,8 @@
-//! Native OS toast notifications: an "update available" toast, and a
-//! "now playing" toast when a new track starts while the app is backgrounded
-//! (foreground users already see the now-playing UI, so those are suppressed).
+//! Native OS toast notifications: an "update available" toast. Now-playing is
+//! deliberately NOT toasted: the OS media session already surfaces the current
+//! track on every platform (SMTC on Windows, Now Playing on macOS, MPRIS on
+//! Linux), so a per-track banner would only duplicate it and spam the person
+//! while they listen in the background.
 //!
 //! On Windows we build a `ToastGeneric` payload and show it through the WinRT
 //! `ToastNotificationManager` on the `windows` crate souvlaki already compiled
@@ -11,9 +13,9 @@
 //! On macOS we post through `rune-notify` (`UNUserNotificationCenter`), which reads the
 //! app identity from the `.app` bundle (`co.soulaudio.player`) and asks the person for
 //! permission on first post. An unbundled dev binary can't post (`available()` is false),
-//! so it stays silent. Each kind reuses one notification id, so a new now-playing banner
-//! replaces the previous one instead of piling up in Notification Center.
-//! Linux is a no-op (now-playing is covered by the MPRIS media session).
+//! so it stays silent. The toast reuses one notification id per kind, so a repost
+//! replaces the previous banner instead of piling up in Notification Center.
+//! Linux is a no-op.
 #![forbid(unsafe_code)]
 
 /// Our stable reverse-DNS AppUserModelID (matches the packager identifier).
@@ -45,12 +47,6 @@ fn toast_xml(title: &str, body: &str) -> String {
     )
 }
 
-/// Whether to raise a now-playing toast: only when the app is backgrounded
-/// (foreground users see the UI) and we actually have a track title.
-fn should_notify(focused: bool, title: &str) -> bool {
-    !focused && !title.trim().is_empty()
-}
-
 /// Register our AppUserModelID under `HKCU` so Windows attributes and renders
 /// toasts for this unpackaged app. Call once at startup. No-op off Windows.
 #[cfg(windows)]
@@ -80,17 +76,8 @@ pub(crate) fn update_available(version: &str) {
     show(ID_UPDATE, &title, &body);
 }
 
-/// Toast the now-playing track, only when backgrounded and we have a title.
-pub(crate) fn now_playing(focused: bool, title: &str, artist: &str) {
-    if cfg!(test) || !should_notify(focused, title) {
-        return;
-    }
-    show(ID_NOW_PLAYING, title, artist);
-}
-
-/// Stable per-kind notification ids (a repost replaces the previous one).
+/// Stable per-kind notification id (a repost replaces the previous one).
 const ID_UPDATE: &str = "update-available";
-const ID_NOW_PLAYING: &str = "now-playing";
 
 /// Show a notification. Failures are logged, never propagated, a missing notifier must
 /// not disturb playback.
@@ -153,13 +140,5 @@ mod tests {
         assert!(xml.contains("template=\"ToastGeneric\""));
         assert!(xml.contains("<text>Title</text>"));
         assert!(xml.contains("<text>Body</text>"));
-    }
-
-    #[test]
-    fn now_playing_is_suppressed_when_focused_or_empty() {
-        assert!(!should_notify(true, "Song"), "focused → no toast");
-        assert!(!should_notify(false, ""), "empty title → no toast");
-        assert!(!should_notify(false, "   "), "blank title → no toast");
-        assert!(should_notify(false, "Song"), "backgrounded + title → toast");
     }
 }

@@ -56,6 +56,9 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'anchore/sbom-action@v0.24.3'
         - 'taiki-e/install-action@v2.90.1'
+    '.github/workflows/ci-server-infra.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'hashicorp/setup-terraform@v3.1.2'
     '.github/workflows/ci-verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/pr-title.yml': []

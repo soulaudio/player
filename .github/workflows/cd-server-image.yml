@@ -55,6 +55,11 @@ jobs:
           load: true
           tags: soul-audio-server:ci
           build-args: VERSION=ci
+          # Reuse Docker layers across PR runs (the release workflow already does
+          # this). Without it every Cargo.lock- or Dockerfile-touching PR - this
+          # workflow's own triggers - recompiles all server deps from a cold layer.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       # Scan the built image for KNOWN, FIXABLE HIGH/CRITICAL CVEs (OS packages
       # and the Rust binary's statically-linked deps). `--ignore-unfixed` so a
       # base-image CVE with no upstream fix yet cannot wedge merges; it still

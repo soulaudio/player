@@ -206,6 +206,16 @@ jobs:
         working-directory: app # rust-toolchain.toml resolves from CWD
         run: rustup show
 
+      # Cache the cargo registry, the git deps and dependency build artifacts for
+      # the app workspace. The release legs otherwise compile all ~787 crates from
+      # a cold target on every platform; the final app crate + thin-LTO relink are
+      # not cacheable, but the dependency graph (the bulk) is. The key auto-hashes
+      # app/Cargo.lock + app/rust-toolchain.toml, so the nightly pin and the two
+      # git-dep revisions are already part of it.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: app
+
       - name: Install cargo-packager
         # PINNED, deliberately. `--locked` only respects cargo-packager's own
         # lockfile; it does NOT fix the version, so without `--version` every

@@ -435,11 +435,12 @@ fn artist_detail_skeleton(p: &Palette) -> El {
                     .key("artist-skeleton-hero")
                     .gap(space::LG)
                     .child(
-                        // Circular, matching the real artist hero avatar (176 px, so a 88
-                        // px radius rounds it to a full circle).
+                        // Circular, matching the real artist hero avatar: radius::FULL rounds
+                        // the 176 px tile to a full circle (a token, per ADR 0009, not a pixel
+                        // literal).
                         el().key("artist-skeleton-avatar")
                             .size(176.0, 176.0)
-                            .radius(88.0)
+                            .radius(radius::FULL)
                             .fill(p.muted),
                     )
                     .child(

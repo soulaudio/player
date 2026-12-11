@@ -1,4 +1,4 @@
-# Flatpak manifest for Soul Player.
+# Flatpak manifest for Soul Audio Player.
 #
 # The app id is the packager `identifier` from app/Cargo.toml, and it is
 # load-bearing in three places at once: Flatpak installs the desktop entry as
@@ -18,7 +18,7 @@ app-id: co.soulaudio.player
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
-command: soul-player
+command: soul-audio-player
 
 finish-args:
   # Wayland first, with X11 only as a fallback: `fallback-x11` grants the X
@@ -32,7 +32,7 @@ finish-args:
   # Sound. `--socket=pulseaudio` also covers PipeWire's Pulse server, which is
   # what a current desktop actually runs.
   - --socket=pulseaudio
-  # Remote sources (the soul-server client), and nothing else, the in-app
+  # Remote sources (the soul-audio-server client), and nothing else, the in-app
   # updater is disabled under Flatpak, where `flatpak update` owns updates.
   - --share=network
   # The OS keychain, for remote-source OAuth refresh tokens. A `--talk-name` and
@@ -56,10 +56,10 @@ finish-args:
   - --device=all
 
 modules:
-  - name: soul-player
+  - name: soul-audio-player
     buildsystem: simple
     build-commands:
-      - install -Dm755 soul-player /app/bin/soul-player
+      - install -Dm755 soul-audio-player /app/bin/soul-audio-player
       - install -Dm644 co.soulaudio.player.desktop
         /app/share/applications/co.soulaudio.player.desktop
       - install -Dm644 co.soulaudio.player.png
@@ -78,7 +78,7 @@ modules:
       # these files do not exist, so it needs either URL+sha256 sources or a
       # from-source build. See PACKAGING.md.
       - type: file
-        path: soul-player
+        path: soul-audio-player
       - type: file
         path: co.soulaudio.player.desktop
       - type: file

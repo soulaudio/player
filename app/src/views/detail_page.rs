@@ -1,4 +1,4 @@
-//! The shared detail-page hero + Play-All pill, the original soul-player's
+//! The shared detail-page hero + Play-All pill, the original Soul Audio Player's
 //! `DetailPageLayout` header. Album/artist/genre detail pages all build their
 //! header from `detail_hero` (artwork left, eyebrow/title/subtitle/meta/actions
 //! right, reflowing to stacked on a narrow pane) and their primary action from
@@ -175,7 +175,7 @@ fn hero_artwork(
 
 /// Add the Edit/Remove-Artwork hover overlay to a hero cover when the page has an
 /// artwork `target` (album + artist pages); a no-op otherwise (genre/playlist). The
-/// old Soul Player reveals its "Edit Artwork" affordance ON HOVER over the cover art
+/// old Soul Audio Player reveals its "Edit Artwork" affordance ON HOVER over the cover art
 /// rather than parking a button in the actions row, so the controls ride a scrim that
 /// fades in on hover ([`El::group_opacity`]) while staying keyboard-reachable.
 fn with_artwork_overlay(
@@ -487,7 +487,7 @@ pub(crate) fn entity_of_album(id: &covers::AlbumIdentity) -> soul_player_host::m
     MediaEntity::Album(key)
 }
 
-/// An in-progress "Edit Artwork" crop (the old Soul Player's cover-crop step):
+/// An in-progress "Edit Artwork" crop (the old Soul Audio Player's cover-crop step):
 /// the picked source image plus the live pan/zoom the user is applying to it
 /// behind the fixed frame. `Some` in [`crate::State::artwork_crop`] opens the
 /// crop dialogue ([`crate::views::artwork_crop::overlay`]); confirming crops the

@@ -99,17 +99,17 @@ fn layers_depend_downward_only() {
     };
 
     // Downward-only: a lower layer must not take a normal dependency on a layer above it.
-    // `soul-player-backend` sits below host and server; `soul-server` skips the host (a server
+    // `soul-player-backend` sits below host and server; `soul-audio-server` skips the host (a server
     // owns no audio sink). The `app -> host` edge lives in a separate workspace and is enforced
     // by compilation there.
     let mut offenders: Vec<String> = Vec::new();
-    for upper in ["soul-player-host", "soul-server"] {
+    for upper in ["soul-player-host", "soul-audio-server"] {
         if normal_deps(&meta, "soul-player-backend").contains(&upper) {
             offenders.push(format!("soul-player-backend -> {upper}"));
         }
     }
-    if normal_deps(&meta, "soul-server").contains(&"soul-player-host") {
-        offenders.push("soul-server -> soul-player-host".to_owned());
+    if normal_deps(&meta, "soul-audio-server").contains(&"soul-player-host") {
+        offenders.push("soul-audio-server -> soul-player-host".to_owned());
     }
 
     assert!(

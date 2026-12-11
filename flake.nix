@@ -1,5 +1,5 @@
 {
-  description = "Soul Player: native all-Rust desktop music player";
+  description = "Soul Audio Player: native all-Rust desktop music player";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -86,7 +86,7 @@
         {
           # Stable workspaces: the root (backend + server) and the host.
           default = mkShell {
-            name = "soul-player";
+            name = "soul-audio-player";
             toolchain = stableToolchain;
           };
 
@@ -94,7 +94,7 @@
           # headless-test tooling.
           rune = mkShell {
             # Developer-facing: this name is what the shell prompt shows, and it
-            # has to tell the two shells apart (the stable one is "soul-player"),
+            # has to tell the two shells apart (the stable one is "soul-audio-player"),
             # so it keeps the head's internal name. Only PACKAGES drop "rune".
             name = "soul-player-rune";
             toolchain = nightlyToolchain;

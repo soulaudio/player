@@ -1,4 +1,4 @@
-//! Lucide icons (the set the original soul-player uses) as Rune [`Icon`]s, so the
+//! Lucide icons (the set the original Soul Audio Player uses) as Rune [`Icon`]s, so the
 //! sidebar/player render the *same* glyphs at the *same* scale instead of text
 //! stand-ins. Each body is the lucide element set on a 24-unit viewBox; stroke
 //! icons wrap the elements in a `<g>` carrying lucide's defaults (`stroke-width:2`,

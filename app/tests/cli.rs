@@ -11,7 +11,7 @@ use std::process::Command;
 
 /// Run the real binary with no display of any kind in the environment.
 fn headless(args: &[&str]) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_soul-player"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_soul-audio-player"));
     cmd.args(args);
     // Strip every way a display could be found, so this test means the same
     // thing on a developer's desktop as it does on a headless runner.
@@ -42,7 +42,7 @@ fn version_prints_and_exits_without_a_display() {
         "--version panicked:\n{stderr}"
     );
     // The exact string packaging and support requests quote back.
-    let expected = format!("soul-player {}\n", env!("CARGO_PKG_VERSION"));
+    let expected = format!("soul-audio-player {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(stdout, expected, "stderr was: {stderr}");
 }
 

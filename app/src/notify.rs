@@ -58,7 +58,7 @@ pub(crate) fn register_identity() {
     use windows_registry::CURRENT_USER;
     let res: windows_registry::Result<()> = (|| {
         let key = CURRENT_USER.create(format!(r"Software\Classes\AppUserModelId\{AUMID}"))?;
-        key.set_string("DisplayName", "Soul Player")?;
+        key.set_string("DisplayName", "Soul Audio Player")?;
         key.set_u32("ShowInSettings", 1)?;
         Ok(())
     })();

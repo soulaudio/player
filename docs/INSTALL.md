@@ -19,15 +19,15 @@ before it is published, and again through the live site after.
 Or download a package yourself:
 
 ```sh
-sudo apt install ./soul-player_*_amd64.deb              # Debian / Ubuntu (arm64 for ARM)
-sudo dnf install ./soul-player-*.x86_64.rpm             # Fedora (aarch64 for ARM)
-chmod +x soul-player_*.AppImage && ./soul-player_*.AppImage
-flatpak install --bundle ./Soul-Player_*.flatpak        # any distro with Flatpak
+sudo apt install ./soul-audio-player_*_amd64.deb              # Debian / Ubuntu (arm64 for ARM)
+sudo dnf install ./soul-audio-player-*.x86_64.rpm             # Fedora (aarch64 for ARM)
+chmod +x soul-audio-player_*.AppImage && ./soul-audio-player_*.AppImage
+flatpak install --bundle ./Soul-Audio-Player_*.flatpak        # any distro with Flatpak
 ```
 
 **Windows**: the `-setup.exe` installer.
 
-**macOS**: `Soul-Player_<version>_universal.dmg`, one download that runs natively on
+**macOS**: `Soul-Audio-Player_<version>_universal.dmg`, one download that runs natively on
 every Mac (Apple silicon and Intel). Drag it to Applications; opened straight from the
 disk image it offers to move itself.
 
@@ -35,8 +35,8 @@ Or with Homebrew, from the [soulaudio/tap](https://github.com/soulaudio/homebrew
 
 ```sh
 brew tap soulaudio/tap && brew trust soulaudio/tap
-brew install --cask soul-player
-brew uninstall --zap --cask soul-player   # removes the app and its settings, library index, logs
+brew install --cask soul-audio-player
+brew uninstall --zap --cask soul-audio-player   # removes the app and its settings, library index, logs
 ```
 
 The cask is published by the release itself, through a PR the tap's CI has to pass

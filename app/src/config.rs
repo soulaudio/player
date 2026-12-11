@@ -110,7 +110,7 @@ thread_local! {
     static THREAD_CONFIG_DIR: ThreadConfigDir = {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "soul-player-test-{}-t{}",
+            "soul-audio-player-test-{}-t{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -119,7 +119,7 @@ thread_local! {
     };
 }
 
-/// The app's config directory. In production it is `<os-config>/soul-player`.
+/// The app's config directory. In production it is `<os-config>/soul-audio-player`.
 ///
 /// In a **test build it is a throwaway temp dir of the calling THREAD** (never
 /// the user's real config): libtest runs each test on its own thread, so every
@@ -137,15 +137,15 @@ pub(crate) fn soul_player_dir() -> Option<PathBuf> {
 
 #[cfg(not(test))]
 pub(crate) fn soul_player_dir() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("soul-player"))
+    Some(dirs::config_dir()?.join("soul-audio-player"))
 }
 
-/// `<config>/soul-player/config.toml`: the one settings file.
+/// `<config>/soul-audio-player/config.toml`: the one settings file.
 fn config_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("config.toml"))
 }
 
-/// `<config>/soul-player/history.bin`: the listening-history log.
+/// `<config>/soul-audio-player/history.bin`: the listening-history log.
 pub(crate) fn history_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("history.bin"))
 }
@@ -259,7 +259,7 @@ struct Config {
     /// defaults still take effect; a config from before rebinding loads this as empty.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     keybinds: HashMap<String, String>,
-    /// Settings → Behavior: when the window is closed, keep Soul Player running in
+    /// Settings → Behavior: when the window is closed, keep Soul Audio Player running in
     /// the system tray (still playing) instead of quitting. Opt-in (default off), so a
     /// config from before this setting keeps the long-standing "close quits" behaviour.
     #[serde(default)]
@@ -873,7 +873,7 @@ pub fn save_active_theme(id: &str) {
     save(&cfg);
 }
 
-/// `<config>/soul-player/themes`: one JSON file per custom theme.
+/// `<config>/soul-audio-player/themes`: one JSON file per custom theme.
 pub fn themes_dir() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("themes"))
 }
@@ -1274,7 +1274,7 @@ pub fn save_managed_library(dest: Option<&Path>, template_id: &str, strategy: &s
 // (Kept as its own `output_device.txt` rather than folded into `config.toml`;
 // a follow-up can migrate it, but the behaviour is unchanged.)
 
-/// `<config>/soul-player/output_device.txt`: the persisted output-device choice.
+/// `<config>/soul-audio-player/output_device.txt`: the persisted output-device choice.
 /// A blank / missing file means "system default".
 pub fn output_device_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("output_device.txt"))
@@ -1321,7 +1321,7 @@ fn save_device_to(path: &Path, name: Option<&str>) -> std::io::Result<()> {
 // --- exclusive (bit-perfect) output preference ---
 // A sibling of `output_device.txt`: both describe how the output device is opened.
 
-/// `<config>/soul-player/output_exclusive.txt`: the persisted exclusive-output
+/// `<config>/soul-audio-player/output_exclusive.txt`: the persisted exclusive-output
 /// (bit-perfect) choice. `"1"` = exclusive requested; blank / missing / anything
 /// else = shared (the default).
 pub fn output_exclusive_path() -> Option<PathBuf> {
@@ -1356,7 +1356,7 @@ fn save_exclusive_to(path: &Path, on: bool) -> std::io::Result<()> {
     atomic_write(path, if on { "1" } else { "" })
 }
 
-/// `<config>/soul-player/output_exclusive_strict.txt`: the persisted **strict**
+/// `<config>/soul-audio-player/output_exclusive_strict.txt`: the persisted **strict**
 /// (exclusive-or-stop) choice. `"1"` = strict; blank / missing = off (fall back to
 /// shared). Only meaningful together with `output_exclusive`.
 pub fn output_exclusive_strict_path() -> Option<PathBuf> {
@@ -1381,7 +1381,7 @@ pub fn save_output_exclusive_strict(on: bool) {
 // mode only; a pinned exclusive device is never retargeted). See
 // `soul_player_host::PlayerHandle::set_follow_default`.
 
-/// `<config>/soul-player/output_follow_default.txt`: the persisted follow-default
+/// `<config>/soul-audio-player/output_follow_default.txt`: the persisted follow-default
 /// choice. `"1"` = follow; blank / missing / anything else = off (the default).
 pub fn output_follow_default_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("output_follow_default.txt"))
@@ -1403,7 +1403,7 @@ pub fn save_output_follow_default(on: bool) {
 
 // --- ReplayGain preference ---
 
-/// `<config>/soul-player/replaygain.txt`: the persisted ReplayGain choice, two
+/// `<config>/soul-audio-player/replaygain.txt`: the persisted ReplayGain choice, two
 /// lines: the mode (`off`/`track`/`album`) then the preamp in dB (e.g.
 /// `"track\n3"`). A missing / unreadable / partial file falls back to the
 /// defaults (`Off`, `0.0`).
@@ -1562,7 +1562,7 @@ fn save_rg_to(path: &Path, mode: ReplayGainMode, preamp_db: f32) -> std::io::Res
 
 // --- hybrid-ReplayGain loudness cache ---
 
-/// `<config>/soul-player/loudness_cache.txt`: the persisted loudness & dynamic-
+/// `<config>/soul-audio-player/loudness_cache.txt`: the persisted loudness & dynamic-
 /// range metrics for tracks the backend background-analyzed. One line per entry:
 /// `"<integrated>\t<lra>\t<true_peak>\t<plr>\t<dr>\t<mtime_secs>\t<size>\t<path>"`.
 /// The mtime+size are a cheap freshness stamp: an entry whose file no longer
@@ -1718,7 +1718,7 @@ fn record_loudness_to(
 // path-keyed side cache. The legacy cache is migrated in losslessly after a scan
 // (see [`migrate_legacy_loudness`]).
 
-/// `<config>/soul-player/loudness.v2.tsv`. One line per entry:
+/// `<config>/soul-audio-player/loudness.v2.tsv`. One line per entry:
 /// `"<audio key:016x>\t<integrated>\t<lra>\t<true_peak>\t<plr>\t<dr>"`.
 pub fn loudness_v2_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("loudness.v2.tsv"))
@@ -1915,7 +1915,7 @@ fn migrate_legacy_loudness_between(
 
 // --- per-root durable scan state (v9: identity + metadata side files) ---
 //
-// Layout under `<config>/soul-player/scan/`:
+// Layout under `<config>/soul-audio-player/scan/`:
 //   roots.toml                      { "<root path>" = { key, source_uid } }
 //   <key>.identity                  `Identity::encode()` bytes (durable: fsync'd)
 //   <key>.metadata                  postcard `{ version, Metadata }` (best-effort)
@@ -1983,10 +1983,10 @@ struct PersistedMetadata {
 }
 
 /// The app's filesystem-backed [`ScanStatePersister`]: writes each library root's
-/// durable [`Identity`] and disposable [`Metadata`] under `<config>/soul-player/scan/`.
+/// durable [`Identity`] and disposable [`Metadata`] under `<config>/soul-audio-player/scan/`.
 /// Injected into the host so the host itself stays free of config-path knowledge.
 pub struct FileScanState {
-    /// The `<config>/soul-player` dir (contains `scan/`). In production this is
+    /// The `<config>/soul-audio-player` dir (contains `scan/`). In production this is
     /// [`soul_player_dir`]; [`at`](Self::at) roots it under a test config dir.
     base: PathBuf,
     /// The FNV-1a of the last identity bytes persisted per root, so an unchanged
@@ -2001,19 +2001,19 @@ pub struct FileScanState {
 }
 
 impl FileScanState {
-    /// Production: rooted at the real `<config>/soul-player` dir (`None` if the OS
+    /// Production: rooted at the real `<config>/soul-audio-player` dir (`None` if the OS
     /// config dir cannot be resolved).
     #[must_use]
     pub fn new() -> Option<Self> {
         Some(Self::in_dir(soul_player_dir()?))
     }
 
-    /// Test / explicit root: `config_root` is the parent of `soul-player/` (the OS
+    /// Test / explicit root: `config_root` is the parent of `soul-audio-player/` (the OS
     /// config dir), mirroring [`load_scan_state_at`].
     #[cfg(test)]
     #[must_use]
     pub fn at(config_root: &Path) -> Self {
-        Self::in_dir(config_root.join("soul-player"))
+        Self::in_dir(config_root.join("soul-audio-player"))
     }
 
     fn in_dir(base: PathBuf) -> Self {
@@ -2135,14 +2135,14 @@ pub fn load_scan_state() -> HashMap<PathBuf, ScanCache> {
 }
 
 /// [`load_scan_state`] rooted under an explicit `config_root` (the parent of
-/// `soul-player/`), for tests.
+/// `soul-audio-player/`), for tests.
 #[cfg(test)]
 #[must_use]
 pub fn load_scan_state_at(config_root: &Path) -> HashMap<PathBuf, ScanCache> {
-    load_scan_state_in(&config_root.join("soul-player"))
+    load_scan_state_in(&config_root.join("soul-audio-player"))
 }
 
-/// The scan-state loader over the `<config>/soul-player` dir `sp`.
+/// The scan-state loader over the `<config>/soul-audio-player` dir `sp`.
 fn load_scan_state_in(sp: &Path) -> HashMap<PathBuf, ScanCache> {
     // First v9 launch: a pre-v9 single-blob `scan_caches.bin` (any version) carried
     // no durable identity, so it cannot be migrated, read it as a cold start. Rename
@@ -2408,7 +2408,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "soul-player-atomic-save-{}-{}",
+            "soul-audio-player-atomic-save-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -2507,7 +2507,7 @@ mod tests {
             show_loudness_columns: false,
             update_auto_check: false,
             update_auto_install: true,
-            move_prompt_kept: Some("/Users/me/Downloads/Soul Player.app".into()),
+            move_prompt_kept: Some("/Users/me/Downloads/Soul Audio Player.app".into()),
             keybinds: HashMap::from([("play-pause".to_string(), "space".to_string())]),
             minimize_to_tray: true,
             tray_hint_seen: true,
@@ -3272,7 +3272,9 @@ mod tests {
 
     #[test]
     fn load_missing_output_device_is_none() {
-        assert!(load_device_from(Path::new("/no/such/soul-player/output_device.txt")).is_none());
+        assert!(
+            load_device_from(Path::new("/no/such/soul-audio-player/output_device.txt")).is_none()
+        );
     }
 
     #[test]
@@ -3293,7 +3295,7 @@ mod tests {
     #[test]
     fn load_missing_output_exclusive_is_off() {
         assert!(
-            !load_exclusive_from(Path::new("/no/such/soul-player/output_exclusive.txt")),
+            !load_exclusive_from(Path::new("/no/such/soul-audio-player/output_exclusive.txt")),
             "a missing file defaults to shared (off)"
         );
     }
@@ -3328,7 +3330,7 @@ mod tests {
 
     #[test]
     fn load_missing_replaygain_is_default() {
-        let (mode, preamp) = load_rg_from(Path::new("/no/such/soul-player/replaygain.txt"));
+        let (mode, preamp) = load_rg_from(Path::new("/no/such/soul-audio-player/replaygain.txt"));
         assert_eq!(mode, ReplayGainMode::Off);
         assert_eq!(preamp, 0.0);
     }
@@ -3407,7 +3409,8 @@ mod tests {
     #[test]
     fn load_missing_loudness_cache_is_empty() {
         assert!(
-            load_loudness_from(Path::new("/no/such/soul-player/loudness_cache.txt")).is_empty()
+            load_loudness_from(Path::new("/no/such/soul-audio-player/loudness_cache.txt"))
+                .is_empty()
         );
     }
 
@@ -3706,7 +3709,7 @@ mod tests {
 
     /// The single `*.identity` file under a test config root's `scan/` dir.
     fn only_identity_file(config_root: &Path) -> PathBuf {
-        let scan = config_root.join("soul-player/scan");
+        let scan = config_root.join("soul-audio-player/scan");
         std::fs::read_dir(&scan)
             .unwrap()
             .filter_map(Result::ok)
@@ -3800,7 +3803,9 @@ mod tests {
         st.persist_identity(root, &identity).unwrap();
         // Overwrite the metadata side file with a mismatched version.
         let key = root_key(root);
-        let meta_file = cfg.path().join(format!("soul-player/scan/{key}.metadata"));
+        let meta_file = cfg
+            .path()
+            .join(format!("soul-audio-player/scan/{key}.metadata"));
         let stale = PersistedMetadata {
             version: SCAN_CACHE_VERSION.wrapping_add(1),
             metadata: Metadata::default(),
@@ -3830,7 +3835,7 @@ mod tests {
             "a corrupt identity is treated as gone, never patched from other state"
         );
         assert!(!id_file.exists(), "the corrupt file was renamed aside");
-        let scan = cfg.path().join("soul-player/scan");
+        let scan = cfg.path().join("soul-audio-player/scan");
         let has_quarantine = std::fs::read_dir(&scan)
             .unwrap()
             .filter_map(Result::ok)
@@ -3842,9 +3847,9 @@ mod tests {
     fn a_pre_v9_single_blob_scan_cache_is_backed_up_and_discarded() {
         assert_eq!(SCAN_CACHE_VERSION, 10, "core scan-cache metadata version");
         let cfg = TmpDir::new();
-        std::fs::create_dir_all(cfg.path().join("soul-player")).unwrap();
+        std::fs::create_dir_all(cfg.path().join("soul-audio-player")).unwrap();
         std::fs::write(
-            cfg.path().join("soul-player/scan_caches.bin"),
+            cfg.path().join("soul-audio-player/scan_caches.bin"),
             b"any-old-blob",
         )
         .unwrap();
@@ -3854,11 +3859,15 @@ mod tests {
             "no identity-bearing data pre-v9, so cold scan"
         );
         assert!(
-            cfg.path().join("soul-player/scan_caches.v4.bak").exists(),
+            cfg.path()
+                .join("soul-audio-player/scan_caches.v4.bak")
+                .exists(),
             "blob renamed, not decoded"
         );
         assert!(
-            !cfg.path().join("soul-player/scan_caches.bin").exists(),
+            !cfg.path()
+                .join("soul-audio-player/scan_caches.bin")
+                .exists(),
             "the original blob is gone (renamed aside)"
         );
     }

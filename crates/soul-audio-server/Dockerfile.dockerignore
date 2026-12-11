@@ -1,0 +1,36 @@
+# Build context for crates/soul-audio-server/Dockerfile (context = repo root).
+# BuildKit uses this file in preference to a root .dockerignore, so it scopes
+# the ignore to the server image build only. Keep only what the cargo workspace
+# and the admin-ui build actually need.
+
+# Build outputs and dependencies (rebuilt inside the image).
+**/target/
+**/node_modules/
+**/dist/
+
+# VCS, CI and editor cruft.
+.git/
+.github/
+.claude/
+**/.DS_Store
+**/.vscode/
+**/.idea/
+
+# Other deployables and large trees not needed to build soul-audio-server.
+app/
+website/
+docs/
+scripts/
+
+# Test fixtures and any stray media that would bloat the context.
+testdata/
+testing-audio-library/
+**/*.flac
+**/*.dsf
+**/*.wav
+**/*.mp3
+
+# Local scratch.
+*.log
+err.txt
+soul-audio-server-demo*.toml

@@ -85,7 +85,7 @@ jobs:
         run: gitleaks dir . --redact --no-banner --verbose
 
   npm-audit:
-    name: npm deps (Trivy, soul-server admin UI)
+    name: npm deps (Trivy, soul-audio-server admin UI)
     runs-on: ubuntu-latest
     # cargo-audit/OSV cover the Rust lockfiles; the admin UI is an npm/Vite app
     # embedded into the server binary, so its package-lock.json needs its own
@@ -107,7 +107,7 @@ jobs:
             --exit-code 1 \
             --no-progress \
             --format table \
-            crates/soul-server/admin-ui
+            crates/soul-audio-server/admin-ui
 
   # ---- Informational (surface, never block on transitive/dev noise) --------
 
@@ -117,7 +117,7 @@ jobs:
     # The Rune head drags in a large transitive wgpu/winit/GPU tree whose
     # unmaintained / unsoundness notices can't be fixed here; OSV surfaces the
     # broader OSV.dev DB into the run summary without failing CI. The blocking
-    # Rust gate is `cargo audit` above. (Lesson from the soul-player monorepo:
+    # Rust gate is `cargo audit` above. (Lesson from the soul-audio-player monorepo:
     # don't hard-fail scheduled scans on un-actionable transitive noise, report
     # it.)
     continue-on-error: true
@@ -134,7 +134,7 @@ jobs:
           osv-scanner scan source \
             -L Cargo.lock \
             -L app/Cargo.lock \
-            -L crates/soul-server/admin-ui/package-lock.json 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+            -L crates/soul-audio-server/admin-ui/package-lock.json 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   sbom:
@@ -163,7 +163,7 @@ jobs:
         run: |
           curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
           sudo mv trivy /usr/local/bin/
-      - name: Scan ghcr.io/soulaudio/soul-server:latest (fixable HIGH/CRITICAL)
+      - name: Scan ghcr.io/soulaudio/soul-audio-server:latest (fixable HIGH/CRITICAL)
         run: |
           trivy image \
             --scanners vuln \
@@ -172,4 +172,4 @@ jobs:
             --exit-code 1 \
             --no-progress \
             --format table \
-            ghcr.io/soulaudio/soul-server:latest
+            ghcr.io/soulaudio/soul-audio-server:latest

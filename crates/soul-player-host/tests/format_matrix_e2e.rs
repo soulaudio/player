@@ -2,7 +2,7 @@
 //!
 //! Every container the decoders claim to support is driven twice over the same
 //! bytes, once as a **local watched folder** and once as a **remote
-//! `soul-server` source**, and the two are then required to agree sample for
+//! `soul-audio-server` source**, and the two are then required to agree sample for
 //! sample. That cross-check is the point of the file: a per-format local test
 //! can only prove "the decoder decodes it", and a remote test over one or two
 //! formats can only prove "the wire protocol works for those". Together, per
@@ -270,7 +270,7 @@ fn run_case(case: &Case) {
     );
 
     // --- Remote source ------------------------------------------------
-    // A real soul-server over the SAME directory, a real OAuth 2.1
+    // A real soul-audio-server over the SAME directory, a real OAuth 2.1
     // Authorization-Code+PKCE login, and the real `.soulidx` sync.
     let server = start_server_serving(dir.path());
     let tokens = oauth_login(&server.url, "e2e", "pw");

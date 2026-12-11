@@ -257,10 +257,27 @@ jobs:
       - name: Strip the Linux binary
         if: runner.os == 'Linux'
         run: |
-          before=$(stat -c%s app/target/release/soul-player)
-          strip app/target/release/soul-player
-          after=$(stat -c%s app/target/release/soul-player)
+          before=$(stat -c%s app/target/release/soul-audio-player)
+          strip app/target/release/soul-audio-player
+          after=$(stat -c%s app/target/release/soul-audio-player)
           echo "stripped: $before -> $after bytes"
+
+      # cargo-packager downloads AppRun into its cache and sets it 0764; its own
+      # `cp` into the AppDir (umask 022) then drops it to 0744, which the current
+      # appimagetool rejects ("AppRun has mode 0744, needs 0755"). cargo-packager
+      # skips the download when the cache file already exists, so pre-seed AppRun
+      # at 0755 (the cp preserves it) from the same pinned release it would fetch.
+      - name: Pre-seed appimagetool AppRun with 0755 (Linux AppImage)
+        if: runner.os == 'Linux' && matrix.format == 'appimage'
+        run: |
+          set -euo pipefail
+          arch=$(uname -m) # x86_64 / aarch64, matching cargo-packager's AppRun-<arch>
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          mkdir -p "$cache"
+          curl -fsSL --retry 3 -o "$cache/AppRun-$arch" \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+          chmod 0755 "$cache/AppRun-$arch"
+          ls -l "$cache/AppRun-$arch"
 
       - name: Package + updater-sign
         working-directory: app
@@ -299,7 +316,7 @@ jobs:
               worst=$need
             fi
           done < <(find "$x/squashfs-root" -type f)
-          echo "binary: $(objdump -T app/target/release/soul-player | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+          echo "binary: $(objdump -T app/target/release/soul-audio-player | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
           [ "$worst" = "$floor" ] || exit 1
           echo "ok: nothing in the AppImage needs more than $floor"
 
@@ -313,7 +330,7 @@ jobs:
             --format ${{ matrix.format }} \
             --stage-dir dist \
             --meta-out dist/${{ matrix.target_key }}.meta.json \
-            ${{ runner.os == 'macOS' && format('--asset-name Soul-Player_{0}_{1}.app.tar.gz', needs.guard.outputs.version, matrix.asset_arch) || '' }}
+            ${{ runner.os == 'macOS' && format('--asset-name Soul-Audio-Player_{0}_{1}.app.tar.gz', needs.guard.outputs.version, matrix.asset_arch) || '' }}
           # Without the updater key the sidecar has no signature and the update can never
           # install, fail here, not after publishing.
           python -c "import json,sys; m=json.load(open('dist/${{ matrix.target_key }}.meta.json')); sys.exit(0 if m['signature'] else 'empty updater signature, is UPDATER_PRIVATE_KEY set?')"
@@ -367,8 +384,8 @@ jobs:
         run: |
           echo "::group::.deb installs and runs"
           sudo apt-get install -y -o Acquire::Retries=3 ./dist/*.deb
-          command -v soul-player >/dev/null \
-            || { echo "::error::soul-player is not on PATH after installing the .deb"; exit 1; }
+          command -v soul-audio-player >/dev/null \
+            || { echo "::error::soul-audio-player is not on PATH after installing the .deb"; exit 1; }
           # `ldd` naming an unresolved library is the failure a dependency list
           # exists to prevent, and it is silent until the app is launched.
           #
@@ -381,11 +398,11 @@ jobs:
           # older, so the loose pattern passes here while being wrong: on
           # Debian 12 the published package reports it and still runs. Verified
           # by installing v0.4.4 there, 0 missing libraries, 1 weak notice.
-          missing=$(ldd "$(command -v soul-player)" | grep -c "=> not found" || true)
+          missing=$(ldd "$(command -v soul-audio-player)" | grep -c "=> not found" || true)
           [ "$missing" = "0" ] \
             || { echo "::error::$missing libraries unresolved after install"; \
-                 ldd "$(command -v soul-player)" | grep "=> not found"; exit 1; }
-          soul-player --help >/dev/null 2>&1 \
+                 ldd "$(command -v soul-audio-player)" | grep "=> not found"; exit 1; }
+          soul-audio-player --help >/dev/null 2>&1 \
             || { echo "::error::the installed binary does not run"; exit 1; }
           echo "ok: .deb installs, resolves every library, and runs"
           echo "::endgroup::"
@@ -395,24 +412,24 @@ jobs:
           # command removes the package; apt then leaves nothing behind.
           echo "::group::.deb uninstall leaves nothing"
           seed() {
-            mkdir -p ~/.config/soul-player ~/.cache/soul-player/now-playing ~/.local/state/soul-player/logs
-            echo 'update_auto_check = false' > ~/.config/soul-player/config.toml
-            echo log > ~/.local/state/soul-player/logs/Soul.log
-            echo art > ~/.cache/soul-player/now-playing/1.png
+            mkdir -p ~/.config/soul-audio-player ~/.cache/soul-audio-player/now-playing ~/.local/state/soul-audio-player/logs
+            echo 'update_auto_check = false' > ~/.config/soul-audio-player/config.toml
+            echo log > ~/.local/state/soul-audio-player/logs/Soul.log
+            echo art > ~/.cache/soul-audio-player/now-playing/1.png
           }
           seed
-          out=$(soul-player --uninstall)
+          out=$(soul-audio-player --uninstall)
           echo "$out"
-          for d in ~/.config/soul-player ~/.cache/soul-player ~/.local/state/soul-player; do
+          for d in ~/.config/soul-audio-player ~/.cache/soul-audio-player ~/.local/state/soul-audio-player; do
             [ ! -e "$d" ] || { echo "::error::--uninstall left $d"; exit 1; }
           done
-          grep -q "sudo apt remove soul-player" <<<"$out" \
+          grep -q "sudo apt remove soul-audio-player" <<<"$out" \
             || { echo "::error::--uninstall didn't name the apt command"; exit 1; }
-          sudo apt-get remove -y -qq soul-player
+          sudo apt-get remove -y -qq soul-audio-player
           hash -r # bash remembers where it last found a command
-          [ ! -e /usr/bin/soul-player ] && ! command -v soul-player >/dev/null \
+          [ ! -e /usr/bin/soul-audio-player ] && ! command -v soul-audio-player >/dev/null \
             || { echo "::error::binary still installed"; exit 1; }
-          ! dpkg -s soul-player >/dev/null 2>&1 || { echo "::error::dpkg still lists soul-player"; exit 1; }
+          ! dpkg -s soul-audio-player >/dev/null 2>&1 || { echo "::error::dpkg still lists soul-audio-player"; exit 1; }
           left=$(ls /usr/share/applications/ | grep -i soul || true)
           [ -z "$left" ] || { echo "::error::desktop entry left: $left"; exit 1; }
           echo "ok: --uninstall removed the data, apt removed the rest"
@@ -422,10 +439,10 @@ jobs:
           #
           # The rename changed the .deb's FILENAME but not its identity:
           # `Package:` is the kebab-cased product name, so it has been
-          # `soul-player` all along (the published 0.4.2 asset is named
+          # `soul-audio-player` all along (the published 0.4.2 asset is named
           # soul-player-rune_0.4.2_amd64.deb and carries `Package:
-          # soul-player`). So this is a same-package upgrade in which
-          # /usr/bin/soul-player-rune becomes /usr/bin/soul-player, and what
+          # soul-audio-player`). So this is a same-package upgrade in which
+          # /usr/bin/soul-player-rune becomes /usr/bin/soul-audio-player, and what
           # needs proving is that dpkg drops the path the new version no longer
           # ships rather than leaving two binaries and two desktop entries.
           #
@@ -441,7 +458,7 @@ jobs:
             sudo apt-get install -y -o Acquire::Retries=3 "$old"/*.deb
             # Identify by the path it installs, not by a package name: the point
             # is which binary is on disk before and after.
-            old_bin=$(dpkg -L soul-player | grep -E "^/usr/bin/" | head -1)
+            old_bin=$(dpkg -L soul-audio-player | grep -E "^/usr/bin/" | head -1)
             echo "  $prev installs $old_bin"
 
             # `dpkg -i`, not `apt-get install`: whenever the built version
@@ -458,28 +475,28 @@ jobs:
             # after the "upgrade"), which is exactly what it is for.
             sudo dpkg -i ./dist/*.deb
 
-            new_bin=$(dpkg -L soul-player | grep -E "^/usr/bin/" | head -1)
+            new_bin=$(dpkg -L soul-audio-player | grep -E "^/usr/bin/" | head -1)
             echo "  this build installs $new_bin"
-            [ "$new_bin" = "/usr/bin/soul-player" ] \
-              || { echo "::error::expected /usr/bin/soul-player, got $new_bin"; exit 1; }
+            [ "$new_bin" = "/usr/bin/soul-audio-player" ] \
+              || { echo "::error::expected /usr/bin/soul-audio-player, got $new_bin"; exit 1; }
 
             # The actual risk: the previous version's binary left behind.
             if [ "$old_bin" != "$new_bin" ] && [ -e "$old_bin" ]; then
               echo "::error::$old_bin survived the upgrade, two binaries installed"
-              ls -la /usr/bin/soul-player* || true
+              ls -la /usr/bin/soul-audio-player* || true
               exit 1
             fi
-            bins=$(ls /usr/bin/soul-player* 2>/dev/null | wc -l)
+            bins=$(ls /usr/bin/soul-audio-player* 2>/dev/null | wc -l)
             [ "$bins" = "1" ] \
               || { echo "::error::expected 1 binary in /usr/bin, found $bins"; \
-                   ls -la /usr/bin/soul-player*; exit 1; }
-            entries=$(ls /usr/share/applications/ | grep -c "soul-player" || true)
+                   ls -la /usr/bin/soul-audio-player*; exit 1; }
+            entries=$(ls /usr/share/applications/ | grep -c "soul-audio-player" || true)
             [ "$entries" = "1" ] \
               || { echo "::error::expected 1 desktop entry, found $entries"; \
-                   ls /usr/share/applications/ | grep soul-player; exit 1; }
-            soul-player --help >/dev/null 2>&1 \
+                   ls /usr/share/applications/ | grep soul-audio-player; exit 1; }
+            soul-audio-player --help >/dev/null 2>&1 \
               || { echo "::error::the upgraded binary does not run"; exit 1; }
-            sudo apt-get remove -y -qq soul-player
+            sudo apt-get remove -y -qq soul-audio-player
             echo "ok: $prev -> this build upgrades cleanly across the rename"
           else
             echo "::warning::no previous release .deb for ${{ matrix.deb_arch }}; upgrade path unverified"
@@ -491,23 +508,23 @@ jobs:
             dnf install -y -q /w/*.rpm
             # `=> not found` only, see the .deb check above for why a bare
             # "not found" also catches the harmless weak-symbol notice.
-            m=$(ldd /usr/bin/soul-player | grep -c "=> not found" || true)
-            [ "$m" = "0" ] || { ldd /usr/bin/soul-player | grep "=> not found"; exit 1; }
+            m=$(ldd /usr/bin/soul-audio-player | grep -c "=> not found" || true)
+            [ "$m" = "0" ] || { ldd /usr/bin/soul-audio-player | grep "=> not found"; exit 1; }
             # `--help` writes to stderr, so both streams go to /dev/null;
             # the exit status is what is being checked.
-            /usr/bin/soul-player --help >/dev/null 2>&1
+            /usr/bin/soul-audio-player --help >/dev/null 2>&1
             echo "ok: .rpm installs, resolves every library, and runs"
-            mkdir -p ~/.config/soul-player ~/.cache/soul-player ~/.local/state/soul-player/logs
-            echo x > ~/.config/soul-player/config.toml
-            out=$(/usr/bin/soul-player --uninstall)
+            mkdir -p ~/.config/soul-audio-player ~/.cache/soul-audio-player ~/.local/state/soul-audio-player/logs
+            echo x > ~/.config/soul-audio-player/config.toml
+            out=$(/usr/bin/soul-audio-player --uninstall)
             echo "$out"
-            for d in ~/.config/soul-player ~/.cache/soul-player ~/.local/state/soul-player; do
+            for d in ~/.config/soul-audio-player ~/.cache/soul-audio-player ~/.local/state/soul-audio-player; do
               [ ! -e "$d" ] || { echo "--uninstall left $d"; exit 1; }
             done
-            grep -q "sudo dnf remove soul-player" <<<"$out"
-            dnf remove -y -q soul-player
-            ! rpm -q soul-player >/dev/null 2>&1
-            [ ! -e /usr/bin/soul-player ]
+            grep -q "sudo dnf remove soul-audio-player" <<<"$out"
+            dnf remove -y -q soul-audio-player
+            ! rpm -q soul-audio-player >/dev/null 2>&1
+            [ ! -e /usr/bin/soul-audio-player ]
             ! ls /usr/share/applications/ | grep -qi soul
             echo "ok: .rpm uninstall: --uninstall removed the data, dnf removed the rest"
           '
@@ -538,7 +555,7 @@ jobs:
             # file, which says nothing about why.
             xvfb-run -a -s "-screen 0 1600x1000x24" \
               env SOUL_PLAYER_FOLDER=testdata SOUL_PLAYER_NO_UPDATE=1 \
-              app/target/release/soul-player \
+              app/target/release/soul-audio-player \
                 --snap "dist/screenshot-$1.png" --size 1400x900 ${2:+--scene "$2"} \
               >"$RUNNER_TEMP/shot-$1.log" 2>&1 || true
           }
@@ -670,7 +687,7 @@ jobs:
                 org.freedesktop.DBus.ListNames 2>/dev/null | grep -oE "[a-z][A-Za-z0-9_.-]+" | tail -20
               exit 1
             fi
-            # `flatpak kill`, NOT `pkill -f soul-player`: the shell running
+            # `flatpak kill`, NOT `pkill -f soul-audio-player`: the shell running
             # this very script has that string in its own command line (right
             # here), so pkill matches its parent, SIGTERMs it, and the step
             # fails with 143 having already passed every assertion. That is
@@ -683,16 +700,16 @@ jobs:
           # ~/.var/app/<id>) and names the flatpak command; flatpak removes the rest.
           data="$HOME/.var/app/co.soulaudio.player"
           find "$data" -maxdepth 2 -type d
-          [ -d "$data/config/soul-player" ] || { echo "::error::the sandboxed run wrote no settings"; exit 1; }
+          [ -d "$data/config/soul-audio-player" ] || { echo "::error::the sandboxed run wrote no settings"; exit 1; }
           out=$(flatpak run --user --env=SOUL_PLAYER_NO_UPDATE=1 co.soulaudio.player --uninstall)
           echo "$out"
-          for d in config/soul-player cache/soul-player .local/state/soul-player; do
+          for d in config/soul-audio-player cache/soul-audio-player .local/state/soul-audio-player; do
             [ ! -e "$data/$d" ] || { echo "::error::--uninstall left $data/$d"; exit 1; }
           done
           grep -q "flatpak uninstall co.soulaudio.player" <<<"$out" \
             || { echo "::error::--uninstall didn't name the flatpak command"; exit 1; }
 
-          bundle="dist/Soul-Player_${VERSION}_${{ matrix.rpm_arch }}.flatpak"
+          bundle="dist/Soul-Audio-Player_${VERSION}_${{ matrix.rpm_arch }}.flatpak"
           flatpak build-bundle "$RUNNER_TEMP/fp-repo" "$bundle" co.soulaudio.player
           ls -la dist/
 
@@ -769,14 +786,14 @@ jobs:
             rm -f target/release/*.dmg target/release/rw.*.dmg
             sleep 10
           done
-          cp target/release/*.dmg "../dist/Soul-Player_${VERSION}_${{ matrix.asset_arch }}.dmg"
+          cp target/release/*.dmg "../dist/Soul-Audio-Player_${VERSION}_${{ matrix.asset_arch }}.dmg"
 
       - name: Static bundle checks (macOS)
         if: runner.os == 'macOS'
         run: |
           .github/scripts/verify-macos-bundle.sh "$VERSION" "${{ matrix.arch }}" \
-            "dist/Soul-Player_${VERSION}_${{ matrix.asset_arch }}.dmg" \
-            "dist/Soul-Player_${VERSION}_${{ matrix.asset_arch }}.app.tar.gz"
+            "dist/Soul-Audio-Player_${VERSION}_${{ matrix.asset_arch }}.dmg" \
+            "dist/Soul-Audio-Player_${VERSION}_${{ matrix.asset_arch }}.app.tar.gz"
 
       - name: Checksums
         working-directory: dist
@@ -845,13 +862,13 @@ jobs:
           mkdir -p "$out"
           for a in arm64 x86_64; do
             mkdir -p "ex/$a"
-            tar -xzf in/$a/Soul-Player_${VERSION}_*.app.tar.gz -C "ex/$a"
+            tar -xzf in/$a/Soul-Audio-Player_${VERSION}_*.app.tar.gz -C "ex/$a"
           done
           lipo -create \
-            "ex/arm64/Soul Player.app/Contents/MacOS/soul-player" \
-            "ex/x86_64/Soul Player.app/Contents/MacOS/soul-player" \
-            -output "$out/soul-player"
-          archs=$(lipo -archs "$out/soul-player")
+            "ex/arm64/Soul Audio Player.app/Contents/MacOS/soul-audio-player" \
+            "ex/x86_64/Soul Audio Player.app/Contents/MacOS/soul-audio-player" \
+            -output "$out/soul-audio-player"
+          archs=$(lipo -archs "$out/soul-audio-player")
           echo "universal binary: $archs"
           [ "$archs" = "x86_64 arm64" ] || { echo "::error::lipo produced '$archs'"; exit 1; }
 
@@ -870,10 +887,10 @@ jobs:
             sleep 10
           done
           mkdir -p ../dist
-          cp target/universal-apple-darwin/release/*.dmg "../dist/Soul-Player_${VERSION}_universal.dmg"
+          cp target/universal-apple-darwin/release/*.dmg "../dist/Soul-Audio-Player_${VERSION}_universal.dmg"
 
       - name: Static bundle checks
-        run: .github/scripts/verify-macos-bundle.sh "$VERSION" universal "dist/Soul-Player_${VERSION}_universal.dmg"
+        run: .github/scripts/verify-macos-bundle.sh "$VERSION" universal "dist/Soul-Audio-Player_${VERSION}_universal.dmg"
 
       - name: Checksums
         working-directory: dist
@@ -1073,8 +1090,8 @@ jobs:
           cat > notes.md <<'EOF'
           ## Install
 
-          - **macOS**: download **`Soul-Player_<version>_universal.dmg`**: it runs natively on every Mac, Apple silicon and Intel. Open it and drag Soul Player to Applications (if you open it straight from the disk image, it offers to move itself). The smaller `aarch64` (Apple silicon) and `x86_64` (Intel) DMGs hold one build each; on Apple silicon the Intel one offers to switch itself over. The app isn't notarized by Apple yet, so the first launch is blocked: open **System Settings → Privacy & Security** and click **Open Anyway** (or run `xattr -dr com.apple.quarantine "/Applications/Soul Player.app"`). Later updates install in-app.
-          - **Homebrew**: `brew tap soulaudio/tap && brew trust soulaudio/tap && brew install --cask soul-player`. Updates arrive in-app (or with `brew upgrade`).
+          - **macOS**: download **`Soul-Audio-Player_<version>_universal.dmg`**: it runs natively on every Mac, Apple silicon and Intel. Open it and drag Soul Audio Player to Applications (if you open it straight from the disk image, it offers to move itself). The smaller `aarch64` (Apple silicon) and `x86_64` (Intel) DMGs hold one build each; on Apple silicon the Intel one offers to switch itself over. The app isn't notarized by Apple yet, so the first launch is blocked: open **System Settings → Privacy & Security** and click **Open Anyway** (or run `xattr -dr com.apple.quarantine "/Applications/Soul Audio Player.app"`). Later updates install in-app.
+          - **Homebrew**: `brew tap soulaudio/tap && brew trust soulaudio/tap && brew install --cask soul-audio-player`. Updates arrive in-app (or with `brew upgrade`).
           - **Windows**: run the setup `.exe`. SmartScreen may say *unknown publisher*: **More info → Run anyway**.
           - **Linux**: `chmod +x` the AppImage and run it.
 
@@ -1086,7 +1103,7 @@ jobs:
           else
             where=(--verify-tag)
           fi
-          gh release create "$TAG" --draft "${where[@]}" --title "Soul Player $TAG" \
+          gh release create "$TAG" --draft "${where[@]}" --title "Soul Audio Player $TAG" \
             --notes-file notes.md --generate-notes dist/*
 
       # The draft must hold exactly the bytes the e2e job tested.

@@ -231,9 +231,9 @@ pub(crate) fn scene_track_menu(s: &mut State) {
 /// The "Move to Applications" prompt for an app run from its disk image.
 pub(crate) fn scene_move_dialog(s: &mut State) {
     s.move_offer = Some(MoveOffer {
-        bundle: PathBuf::from("/Volumes/Soul Player/Soul Player.app"),
+        bundle: PathBuf::from("/Volumes/Soul Audio Player/Soul Audio Player.app"),
         place: app_location::Place::DiskImage {
-            mount: PathBuf::from("/Volumes/Soul Player"),
+            mount: PathBuf::from("/Volumes/Soul Audio Player"),
         },
         error: None,
     });

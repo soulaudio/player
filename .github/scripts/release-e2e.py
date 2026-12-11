@@ -81,7 +81,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
-APP_NAME = "Soul Player"
+APP_NAME = "Soul Audio Player"
 BUNDLE_ID = "co.soulaudio.player"
 APPS_DIR = Path(os.environ.get("SOUL_E2E_APPS_DIR", "/Applications"))
 
@@ -212,8 +212,8 @@ class AppEnv:
         if IS_MAC:
             return self.home / "Library" / "Logs" / APP_NAME
         if IS_WIN:
-            return Path(os.environ["LOCALAPPDATA"]) / "soul-player" / "logs"
-        return self.home / ".local" / "state" / "soul-player" / "logs"
+            return Path(os.environ["LOCALAPPDATA"]) / "soul-audio-player" / "logs"
+        return self.home / ".local" / "state" / "soul-audio-player" / "logs"
 
     def log_mark(self) -> dict[Path, int]:
         if not self.log_dir.is_dir():
@@ -360,7 +360,7 @@ def install(installer: Path, work: Path, current_build: bool = True) -> Install:
     else:
         dest_dir = Path.home() / "Applications"
         dest_dir.mkdir(exist_ok=True)
-        dest = dest_dir / "Soul-Player.AppImage"
+        dest = dest_dir / "soul-audio-player.AppImage"
         # Write beside the target and rename into place, rather than copying
         # over it. Overwriting a file the kernel still holds as a running
         # executable fails with ETXTBSY ("Text file busy"), and a previous
@@ -467,12 +467,12 @@ def live_run(
         check(p.returncode in allowed, f"app quit with status {p.returncode} after SIGTERM")
         ok(f"quit on SIGTERM (status {p.returncode})")
     text = env.log_since(mark)
-    if not require_log and "Soul Player starting" not in text:
+    if not require_log and "Soul Audio Player starting" not in text:
         log(f"  note: {version} writes no log file; checked that it runs only")
         return text
-    check("Soul Player starting" in text, f"no startup line in the log ({env.log_dir})")
-    m = re.search(r'Soul Player starting.*?version="?([0-9][^\s",]*)', text) or re.search(
-        r'version="?([0-9][^\s",]*)"?.*Soul Player starting', text
+    check("Soul Audio Player starting" in text, f"no startup line in the log ({env.log_dir})")
+    m = re.search(r'Soul Audio Player starting.*?version="?([0-9][^\s",]*)', text) or re.search(
+        r'version="?([0-9][^\s",]*)"?.*Soul Audio Player starting', text
     )
     check(m is not None and m.group(1) == version, f"log reports version {m and m.group(1)}, expected {version}")
     check("panicked" not in text, f"panic in the log:\n{text[-4000:]}")
@@ -721,7 +721,7 @@ class UpdateServer:
         self.srv.shutdown()
 
 
-STARTING = re.compile(r"Soul Player starting(?P<rest>.*)")
+STARTING = re.compile(r"Soul Audio Player starting(?P<rest>.*)")
 
 
 def startups(text: str) -> list[dict[str, str]]:
@@ -849,7 +849,7 @@ def auto_update(
         time.sleep(10)
         check(pid_alive(pid), f"relaunched app exited early\n{detail()}")
         text = env.log_since(mark)
-        after = text[text.rfind("Soul Player starting"):]
+        after = text[text.rfind("Soul Audio Player starting"):]
         check("did not exit cleanly" not in after, "the update's quit was reported as a crash")
         check("panicked" not in text, f"panic during the update:\n{text[-4000:]}")
         ok(f"running {expect_version} after the update; no crash reported, no panic")
@@ -863,12 +863,12 @@ def auto_update(
 
 
 def config_file(env: AppEnv) -> Path:
-    """The app's settings file (`config.rs`: `<config dir>/soul-player/config.toml`)."""
+    """The app's settings file (`config.rs`: `<config dir>/soul-audio-player/config.toml`)."""
     if IS_WIN:
-        return Path(os.environ["APPDATA"]) / "soul-player" / "config.toml"
+        return Path(os.environ["APPDATA"]) / "soul-audio-player" / "config.toml"
     if IS_MAC:
-        return env.home / "Library" / "Application Support" / "soul-player" / "config.toml"
-    return env.home / ".config" / "soul-player" / "config.toml"
+        return env.home / "Library" / "Application Support" / "soul-audio-player" / "config.toml"
+    return env.home / ".config" / "soul-audio-player" / "config.toml"
 
 
 def set_config(env: AppEnv, **values: bool) -> None:
@@ -1061,7 +1061,7 @@ def move_from_dmg(installer: Path, work: Path, library: Path, version: str) -> N
             r = subprocess.run([str(exe)], env=e, stdout=out, stderr=subprocess.STDOUT,
                                stdin=subprocess.DEVNULL, timeout=120)
         check(r.returncode == 0, f"the copy on the disk image exited with {r.returncode}")
-        relaunched = re.compile(r"Soul Player starting.*pid=(\d+).*exe=" + re.escape(str(moved)))
+        relaunched = re.compile(r"Soul Audio Player starting.*pid=(\d+).*exe=" + re.escape(str(moved)))
         check(wait_until(lambda: relaunched.search(env.log_since(mark)) is not None, 60),
               f"the moved copy never started\n{env.log_since(mark)[-3000:]}")
         text = env.log_since(mark)
@@ -1189,15 +1189,15 @@ def rosetta_migration(installer: Path, work: Path, library: Path, update: tuple,
 
 
 def data_dirs(env: AppEnv) -> list[Path]:
-    """Every folder Soul Player writes for this profile (`uninstall::data_paths`)."""
+    """Every folder Soul Audio Player writes for this profile (`uninstall::data_paths`)."""
     if IS_MAC:
         lib = env.home / "Library"
-        return [lib / "Application Support" / "soul-player", lib / "Logs" / APP_NAME,
-                lib / "Caches" / "soul-player"]
+        return [lib / "Application Support" / "soul-audio-player", lib / "Logs" / APP_NAME,
+                lib / "Caches" / "soul-audio-player"]
     if IS_WIN:
-        return [Path(os.environ["APPDATA"]) / "soul-player", Path(os.environ["LOCALAPPDATA"]) / "soul-player"]
-    return [env.home / ".config" / "soul-player", env.home / ".local" / "state" / "soul-player",
-            env.home / ".cache" / "soul-player"]
+        return [Path(os.environ["APPDATA"]) / "soul-audio-player", Path(os.environ["LOCALAPPDATA"]) / "soul-audio-player"]
+    return [env.home / ".config" / "soul-audio-player", env.home / ".local" / "state" / "soul-audio-player",
+            env.home / ".cache" / "soul-audio-player"]
 
 
 def full_uninstall(installer: Path, work: Path, library: Path, version: str) -> None:
@@ -1236,7 +1236,7 @@ def full_uninstall(installer: Path, work: Path, library: Path, version: str) -> 
 
 
 def homebrew_cask(dmg: Path, work: Path, library: Path, version: str) -> None:
-    """`brew install --cask soul-player` and `brew uninstall --zap`, with the
+    """`brew install --cask soul-audio-player` and `brew uninstall --zap`, with the
     cask the release publishes (`gen-cask.py`) pointed at the DMG under test.
     Brew installs it to /Applications quarantined, the app runs, and zap leaves
     nothing: the cask's zap list matches what the app actually writes."""
@@ -1263,17 +1263,17 @@ def homebrew_cask(dmg: Path, work: Path, library: Path, version: str) -> None:
         casks.mkdir(parents=True, exist_ok=True)
         # The cask as published (GitHub URL): lint it.
         run([sys.executable, str(gen), "--version", version, "--dmg", str(dmg),
-             "--out", str(casks / "soul-player.rb")])
-        brew("style", "--cask", f"{tap}/soul-player")
-        brew("audit", "--cask", "--strict", f"{tap}/soul-player")
+             "--out", str(casks / "soul-audio-player.rb")])
+        brew("style", "--cask", f"{tap}/soul-audio-player")
+        brew("audit", "--cask", "--strict", f"{tap}/soul-audio-player")
         ok("published cask passes brew style + audit")
         # The same cask pointed at the DMG under test.
         url = "file://" + urllib.request.pathname2url(str(dmg.resolve()))
         run([sys.executable, str(gen), "--version", version, "--dmg", str(dmg), "--url", url,
-             "--out", str(casks / "soul-player.rb")])
-        brew("install", "--cask", f"{tap}/soul-player")
+             "--out", str(casks / "soul-audio-player.rb")])
+        brew("install", "--cask", f"{tap}/soul-audio-player")
         app = Path("/Applications") / f"{APP_NAME}.app"
-        check(app.is_dir(), "brew didn't install /Applications/Soul Player.app")
+        check(app.is_dir(), "brew didn't install /Applications/Soul Audio Player.app")
         inst = Install()
         inst.app = app
         inst.exe = app / "Contents" / "MacOS" / subprocess.check_output(
@@ -1289,7 +1289,7 @@ def homebrew_cask(dmg: Path, work: Path, library: Path, version: str) -> None:
         live_run(inst, env, version, library, secs=8)
         wrote = [d for d in data_dirs(env) if d.exists()]
         check(wrote, "the session wrote nothing for zap to remove")
-        brew("uninstall", "--cask", "--zap", f"{tap}/soul-player")
+        brew("uninstall", "--cask", "--zap", f"{tap}/soul-audio-player")
         check(not app.exists(), "brew uninstall left the app")
         left = [d for d in data_dirs(env) if d.exists()]
         check(not left, f"brew --zap left behind: {left}")

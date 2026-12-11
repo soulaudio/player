@@ -1,4 +1,4 @@
-# Flathub manifest: builds Soul Player FROM SOURCE, offline.
+# Flathub manifest: builds Soul Audio Player FROM SOURCE, offline.
 #
 # This is a second manifest on purpose, and `packaging/flatpak/` is not it.
 # That one installs the already-built, already-tested binary and produces the
@@ -32,7 +32,7 @@ app-id: co.soulaudio.player
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
-command: soul-player
+command: soul-audio-player
 
 finish-args:
   # Kept identical to packaging/flatpak/co.soulaudio.player.yml, see there
@@ -53,16 +53,16 @@ finish-args:
   - --device=all
 
 modules:
-  - name: soul-player
+  - name: soul-audio-player
     buildsystem: simple
     build-options:
       # The toolchain is installed into the build dir, not /app: it is a build
       # dependency and must not end up in the finished runtime.
-      append-path: /run/build/soul-player/rust/bin
+      append-path: /run/build/soul-audio-player/rust/bin
       env:
         # Must be `<build dir>/cargo`, because that is where
         # cargo-sources.json writes the vendor config it generates.
-        CARGO_HOME: /run/build/soul-player/cargo
+        CARGO_HOME: /run/build/soul-audio-player/cargo
         CARGO_NET_OFFLINE: 'true'
         # Rune's build pulls in no proc-macro cross-compilation tricks, but the
         # release profile is heavy; keep debuginfo out of the Flathub build.
@@ -74,14 +74,14 @@ modules:
       # Extracted to `toolchain-dist`, installed into `rust`: Rust's install.sh
       # refuses when the prefix is the directory it is running from ("cannot
       # install to same directory as installer").
-      - ./toolchain-dist/install.sh --prefix=/run/build/soul-player/rust
+      - ./toolchain-dist/install.sh --prefix=/run/build/soul-audio-player/rust
         --without=rust-docs --disable-ldconfig
       # Run from the BUILD ROOT, not app: the generated vendor config says
       # `directory = "cargo/vendor"`, a path relative to the working directory.
       # `cd app && cargo build` would resolve it to app/cargo/vendor
       # and fail to find a single crate.
       - cargo build --release --offline --manifest-path app/Cargo.toml
-      - install -Dm755 app/target/release/soul-player /app/bin/soul-player
+      - install -Dm755 app/target/release/soul-audio-player /app/bin/soul-audio-player
       - install -Dm644 packaging/flathub/co.soulaudio.player.desktop
         /app/share/applications/co.soulaudio.player.desktop
       # The 512x512 icon: Flathub requires SVG or at least 256x256, and this is

@@ -37,8 +37,8 @@ else
   hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
 fi
 trap 'diskutil eject "$mnt" >/dev/null || true' EXIT
-app="$mnt/Soul Player.app"
-[ -d "$app" ] || fail "DMG has no Soul Player.app"
+app="$mnt/Soul Audio Player.app"
+[ -d "$app" ] || fail "DMG has no Soul Audio Player.app"
 [ "$(readlink "$mnt/Applications")" = "/Applications" ] || fail "DMG has no /Applications link"
 ok "DMG layout"
 
@@ -63,7 +63,7 @@ ok "identity co.soulaudio.player $version, icon $icon"
 if [ -n "$tarball" ]; then
   x="$(mktemp -d)"
   tar -xzf "$tarball" -C "$x"
-  verify_sig "$x/Soul Player.app"
+  verify_sig "$x/Soul Audio Player.app"
   ok "updater tarball signature"
 fi
 

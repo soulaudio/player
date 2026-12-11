@@ -4,7 +4,7 @@ Three workspaces, two toolchains:
 
 | Workspace | Toolchain | Build |
 |---|---|---|
-| root (`crates/soul-player-backend`, `crates/soul-server`) | stable | `cargo build` |
+| root (`crates/soul-player-backend`, `crates/soul-audio-server`) | stable | `cargo build` |
 | `crates/soul-player-host` | stable | `cargo build --manifest-path crates/soul-player-host/Cargo.toml` |
 | `app` | **nightly**, pinned in `app/rust-toolchain.toml` | `cd app && cargo build --release` |
 
@@ -93,7 +93,7 @@ the UI reference shots are produced:
 ```sh
 cd app
 cargo build --release
-./target/release/soul-player --snap out.png --size 1440x900 --scene grid-playing --theme dark
+./target/release/soul-audio-player --snap out.png --size 1440x900 --scene grid-playing --theme dark
 ```
 
 `grid-playing` is the one the README uses: a synthetic 20-album library (no files

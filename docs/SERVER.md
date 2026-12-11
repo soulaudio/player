@@ -1,6 +1,6 @@
-# Soul Server
+# Soul Audio Server
 
-`soul-server` serves a music library to Soul Player over the network. It indexes your
+`soul-audio-server` serves a music library to Soul Audio Player over the network. It indexes your
 folders, hands the client the same `.soulidx` the desktop app builds locally, and streams
 **the original file bytes**: no transcoding, no re-encoding, so a remote track is as
 bit-perfect as a local one. The client decodes it with exactly the same pipeline.
@@ -13,17 +13,17 @@ The quickest path. The image bundles the admin UI and seeds its first admin from
 environment, so one command gives you a working server:
 
 ```sh
-docker run -d --name soul-server \
+docker run -d --name soul-audio-server \
   -p 8080:8080 \
   -v soul-data:/data \
   -v /path/to/your/music:/music:ro \
   -e SOUL_ADMIN_USER=admin \
   -e SOUL_ADMIN_PASSWORD='change-me-now' \
-  ghcr.io/soulaudio/soul-server:latest
+  ghcr.io/soulaudio/soul-audio-server:latest
 ```
 
 Open `http://localhost:8080/admin`, sign in, and change that password. A ready-to-edit
-`docker-compose.yml` lives in `crates/soul-server/`. Images are published for
+`docker-compose.yml` lives in `crates/soul-audio-server/`. Images are published for
 `linux/amd64` and `linux/arm64`, tagged `:latest` and `:X.Y.Z`.
 
 | Env var | Effect |
@@ -32,7 +32,7 @@ Open `http://localhost:8080/admin`, sign in, and change that password. A ready-t
 | `SOUL_PUBLIC_URL` | The public origin behind a reverse proxy (see [Behind a reverse proxy](#behind-a-reverse-proxy)); overrides `public_url`. |
 | `RUST_LOG` | Log filter (default `info`); logs go to stdout, so `docker logs` shows them. |
 
-The container reads `/etc/soul-server/config.toml` (bind `0.0.0.0:8080`, roots `/music`,
+The container reads `/etc/soul-audio-server/config.toml` (bind `0.0.0.0:8080`, roots `/music`,
 db `/data/users.json`). Mount a volume at `/data` to persist users, the signing key, the
 managed-roots list, scan state and the thumbnail cache; mount your library at `/music`.
 Override any field by mounting your own file over that config path. The container runs as
@@ -43,8 +43,8 @@ a non-root user (uid 10001), so a bind-mounted `/data` must be writable by it.
 The server is in the root workspace, on **stable** Rust, so no nightly is needed:
 
 ```sh
-cargo build --release -p soul-server
-# → target/release/soul-server
+cargo build --release -p soul-audio-server
+# → target/release/soul-audio-server
 ```
 
 On Linux the build needs `pkg-config`, `libasound2-dev`, `libdbus-1-dev`, and
@@ -53,12 +53,12 @@ device, but it shares a workspace with crates that do).
 
 ## Configure
 
-Copy [`soul-server.example.toml`](../soul-server.example.toml) and edit it:
+Copy [`soul-audio-server.example.toml`](../soul-audio-server.example.toml) and edit it:
 
 ```toml
 bind = "127.0.0.1:8080"
 roots = ["/srv/music"]
-db = "/var/lib/soul-server/users.json"
+db = "/var/lib/soul-audio-server/users.json"
 # public_url = "https://music.example.com"
 ```
 
@@ -76,7 +76,7 @@ There is no self-registration and no default account: an empty `db` means nobody
 in. Create accounts from the CLI (the first user created is always a full admin):
 
 ```sh
-soul-server --config soul-server.toml admin user-add alice --cap stream
+soul-audio-server --config soul-audio-server.toml admin user-add alice --cap stream
 # Password for alice: ‹prompted, not echoed›
 ```
 
@@ -94,7 +94,7 @@ For an unattended container, seed the first admin from the environment instead (
 ## Run
 
 ```sh
-soul-server --config soul-server.toml serve
+soul-audio-server --config soul-audio-server.toml serve
 ```
 
 The server binds and answers immediately; the library is scanned in the background and
@@ -106,16 +106,16 @@ persisted scan state, so the full library is back within seconds.
 ### As a systemd service
 
 ```ini
-# /etc/systemd/system/soul-server.service
+# /etc/systemd/system/soul-audio-server.service
 [Unit]
-Description=Soul Audio remote source server
+Description=Soul Audio Server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/soul-server --config /etc/soul-server.toml serve
+ExecStart=/usr/local/bin/soul-audio-server --config /etc/soul-audio-server.toml serve
 DynamicUser=yes
-StateDirectory=soul-server
+StateDirectory=soul-audio-server
 # Needs read access to your library; everything else stays locked down.
 ReadOnlyPaths=/srv/music
 ProtectSystem=strict
@@ -128,11 +128,11 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-With `DynamicUser=yes` and `StateDirectory=soul-server`, point `db` at
-`/var/lib/soul-server/users.json`, which systemd creates and owns for you.
+With `DynamicUser=yes` and `StateDirectory=soul-audio-server`, point `db` at
+`/var/lib/soul-audio-server/users.json`, which systemd creates and owns for you.
 
 ```sh
-sudo systemctl enable --now soul-server
+sudo systemctl enable --now soul-audio-server
 ```
 
 Run `admin user-add` as the same user that owns the state directory, or the server won't
@@ -165,19 +165,19 @@ readinessProbe:
 ```yaml
 # prometheus.yml
 scrape_configs:
-  - job_name: soul-server
+  - job_name: soul-audio-server
     authorization:
       type: Bearer
       credentials: your-metrics-token
     static_configs:
-      - targets: ["soul-server:8080"]
+      - targets: ["soul-audio-server:8080"]
 ```
 
-Series (prefix `soul_server_`): `build_info{version}`, `uptime_seconds`, `index_version`, `v0_requests_total`, `bytes_served_total`, `http_responses_total{status}` (bucketed `2xx`/`3xx`/`4xx`/`5xx`), and `http_requests_in_flight`. The token guards the endpoint, but keep it on your private network or behind the proxy regardless.
+Series (prefix `soul_audio_server_`): `build_info{version}`, `uptime_seconds`, `index_version`, `v0_requests_total`, `bytes_served_total`, `http_responses_total{status}` (bucketed `2xx`/`3xx`/`4xx`/`5xx`), and `http_requests_in_flight`. The token guards the endpoint, but keep it on your private network or behind the proxy regardless.
 
 ### Logs
 
-Logs go to stdout (so `docker logs` and journald capture them), filtered by `RUST_LOG` (default `info`). Per-request access logs come from the HTTP trace layer: `RUST_LOG=tower_http=debug,soul_server=info` turns them on, and server-error (`5xx`) responses are logged regardless.
+Logs go to stdout (so `docker logs` and journald capture them), filtered by `RUST_LOG` (default `info`). Per-request access logs come from the HTTP trace layer: `RUST_LOG=tower_http=debug,soul_audio_server=info` turns them on, and server-error (`5xx`) responses are logged regardless.
 
 ### Shutdown
 
@@ -189,7 +189,7 @@ Back up the `db` directory (`/data` in the container). It holds the user databas
 
 ## Putting it on the network
 
-**`soul-server` speaks plain HTTP and does not terminate TLS.** Exposing it directly to
+**`soul-audio-server` speaks plain HTTP and does not terminate TLS.** Exposing it directly to
 the internet would put passwords and media in the clear. Three sane deployments:
 
 - **LAN only.** `bind = "0.0.0.0:8080"`, no proxy. Fine inside a trusted network.
@@ -236,7 +236,7 @@ hostname before you hand the server to anyone.
 
 ## Connect from the player
 
-In Soul Player: **Settings → Sources → Add → Remote**, enter the server URL
+In Soul Audio Player: **Settings → Sources → Add → Remote**, enter the server URL
 (`https://music.example.com`), and log in. The login opens your **system browser**:
 the app never sees your password. The refresh token is kept in the OS keychain.
 
@@ -289,11 +289,11 @@ concurrent decodes) and disk-caches the JPEG under the server's `state_dir`. The
 identity (and so each `source_uid`) is itself persisted durably under `state_dir`, so it is stable
 across restarts and a client's remote references keep resolving.
 
-Access tokens are EdDSA (Ed25519) JWTs, audience `soul-player`, scope `library`, valid
+Access tokens are EdDSA (Ed25519) JWTs, audience `soul-audio-player`, scope `library`, valid
 one hour. Refresh tokens rotate on every use: redeeming one invalidates it, so a leaked
 token is good for at most a single use before the legitimate client's next refresh kills
 it.
 
 The server is hexagonal: the domain speaks only its own types, and the HTTP protocol is
-one adapter in `crates/soul-server/src/proto/`. A second protocol (OpenSubsonic, say)
+one adapter in `crates/soul-audio-server/src/proto/`. A second protocol (OpenSubsonic, say)
 would slot in beside it without touching the domain.

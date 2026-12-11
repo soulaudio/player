@@ -121,7 +121,7 @@ fn export_button(p: &Palette) -> El {
             tx.save_file(
                 FileDialogOptions {
                     title: t!("settings.history.export").to_string(),
-                    file_name: Some("soul-player-history.json".to_string()),
+                    file_name: Some("soul-audio-player-history.json".to_string()),
                     ..Default::default()
                 }
                 .filter("JSON", &["json"]),

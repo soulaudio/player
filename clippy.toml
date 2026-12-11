@@ -9,7 +9,7 @@
 # is a dev-dependency, so production code can't name it at all; the test-only baking
 # helpers are the sanctioned exception.
 #
-# `soul-server` + `soul-player-backend` (this root workspace) read this file. The separate
+# `soul-audio-server` + `soul-player-backend` (this root workspace) read this file. The separate
 # `crates/soul-player-host/` and `app/` workspaces keep in-sync copies.
 disallowed-types = [
   { path = "soul_audio_index::IndexReader", reason = "read .soulidx only through soul-audio-library, never a raw IndexReader" },

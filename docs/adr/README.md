@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-This directory records the architecture decisions that shape Soul Player: the rules
+This directory records the architecture decisions that shape Soul Audio Player: the rules
 that keep the codebase coherent as it grows, and *why* they hold. Each ADR is one
 decision, numbered and dated.
 

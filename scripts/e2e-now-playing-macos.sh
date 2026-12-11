@@ -52,15 +52,15 @@ EOF
 cp "$root/app/icons/128x128.png" "$music/cover.png"
 
 home="$work/home"
-mkdir -p "$home/Library/Application Support/soul-player"
+mkdir -p "$home/Library/Application Support/soul-audio-player"
 if [ "${EXCLUSIVE:-0}" = "1" ]; then
-  printf 1 > "$home/Library/Application Support/soul-player/output_exclusive.txt"
+  printf 1 > "$home/Library/Application Support/soul-audio-player/output_exclusive.txt"
 fi
 
 ( cd "$root/app" && cargo build --release ${CARGO_EXTRA_ARGS:-} )
 HOME="$home" SOUL_PLAYER_FOLDER="$music" SOUL_PLAYER_AUTOPLAY=1 \
   RUST_LOG="${RUST_LOG:-info,soul_player_rune=debug}" \
-  "$root/app/target/release/soul-player" >"$work/app.log" 2>&1 &
+  "$root/app/target/release/soul-audio-player" >"$work/app.log" 2>&1 &
 app_pid=$!
 
 # ---- helpers ------------------------------------------------------------------------
@@ -70,8 +70,8 @@ fail() {
   echo "FAIL: $*"
   echo "--- now playing:"; np | python3 -c 'import json,sys; d=json.load(sys.stdin) or {}; d.pop("artworkData",None); print(d)'
   echo "--- app stdout/stderr:"; tail -20 "$work/app.log"
-  echo "--- app log file:"; tail -40 "$home/Library/Logs/Soul Player/"*.log 2>/dev/null || echo "(none)"
-  echo "--- now-playing cover cache:"; ls -la "$home/Library/Caches/Soul Player/now-playing" 2>/dev/null || echo "(none)"
+  echo "--- app log file:"; tail -40 "$home/Library/Logs/Soul Audio Player/"*.log 2>/dev/null || echo "(none)"
+  echo "--- now-playing cover cache:"; ls -la "$home/Library/Caches/Soul Audio Player/now-playing" 2>/dev/null || echo "(none)"
   exit 1
 }
 # wait_for FIELD EXPECTED [TIMEOUT_S]
@@ -109,7 +109,7 @@ media-control toggle-play-pause; wait_for playing "False"; ok "remote toggle (pa
 media-control toggle-play-pause; wait_for playing "True";  ok "remote toggle (play)"
 
 if [ "${EXCLUSIVE:-0}" = "1" ]; then
-  grep -q 'got_exclusive=true' "$home/Library/Logs/Soul Player/"*.log \
+  grep -q 'got_exclusive=true' "$home/Library/Logs/Soul Audio Player/"*.log \
     || fail "exclusive output did not engage"
   ok "hog-mode exclusive was active throughout"
 fi

@@ -22,7 +22,7 @@ deb=$(readlink -f "${1:?usage: stage-linux.sh <deb> <out-dir>}")
 out=${2:?usage: stage-linux.sh <deb> <out-dir>}
 [ -f "$deb" ] || { echo "no such .deb: $deb" >&2; exit 1; }
 
-bin_name=soul-player
+bin_name=soul-audio-player
 app_id=co.soulaudio.player
 
 rm -rf "$out"

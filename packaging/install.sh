@@ -1,5 +1,5 @@
 #!/bin/sh
-# Soul Player installer for Linux and macOS.
+# Soul Audio Player installer for Linux and macOS.
 #
 #   curl -fsSL https://player.soulaudio.co/install.sh | sh
 #
@@ -12,9 +12,9 @@
 # Options (after `sh -s --` when piping):
 #
 #   --version 0.4.7   install that release instead of the latest
-#   --uninstall       remove Soul Player (settings and library index are kept)
+#   --uninstall       remove Soul Audio Player (settings and library index are kept)
 #   --uninstall --purge
-#                     remove Soul Player and everything it stored
+#                     remove Soul Audio Player and everything it stored
 #
 # Running it again updates an existing install in place.
 #
@@ -312,8 +312,8 @@ sudo_if_needed() {
 	fi
 }
 
-MAC_APP="/Applications/Soul Player.app"
-APPIMAGE_BIN="${HOME}/.local/bin/soul-player"
+MAC_APP="/Applications/Soul Audio Player.app"
+APPIMAGE_BIN="${HOME}/.local/bin/soul-audio-player"
 DESKTOP_FILE="${HOME}/.local/share/applications/co.soulaudio.player.desktop"
 
 # ---------------------------------------------------------------- uninstall ---
@@ -327,13 +327,13 @@ uninstall() {
 	# desktop libraries it links) or is already gone.
 	if [ -n "$purge" ]; then
 		if [ "$os" = Darwin ]; then
-			exe="${MAC_APP}/Contents/MacOS/soul-player"
+			exe="${MAC_APP}/Contents/MacOS/soul-audio-player"
 		elif [ -x "$APPIMAGE_BIN" ]; then
 			exe=$APPIMAGE_BIN
 		else
-			exe=$(command -v soul-player 2>/dev/null || true)
+			exe=$(command -v soul-audio-player 2>/dev/null || true)
 		fi
-		say "Removing Soul Player's settings and data..."
+		say "Removing Soul Audio Player's settings and data..."
 		if [ -n "$exe" ] && [ -x "$exe" ]; then
 			# Extract-and-run: an AppImage then needs no FUSE.
 			APPIMAGE_EXTRACT_AND_RUN=1 "$exe" --uninstall >/dev/null 2>&1 ||
@@ -343,14 +343,14 @@ uninstall() {
 		if [ "$os" = Darwin ]; then
 			lib="${HOME}/Library"
 			id=co.soulaudio.player
-			set -- "${lib}/Application Support/soul-player" "${lib}/Caches/soul-player" \
-				"${lib}/Logs/Soul Player" "${lib}/Saved Application State/${id}.savedState" \
+			set -- "${lib}/Application Support/soul-audio-player" "${lib}/Caches/soul-audio-player" \
+				"${lib}/Logs/Soul Audio Player" "${lib}/Saved Application State/${id}.savedState" \
 				"${lib}/Preferences/${id}.plist" "${lib}/Caches/${id}" "${lib}/HTTPStorages/${id}"
 		else
-			set -- "${XDG_CONFIG_HOME:-${HOME}/.config}/soul-player" \
-				"${XDG_CACHE_HOME:-${HOME}/.cache}/soul-player" \
-				"${XDG_DATA_HOME:-${HOME}/.local/share}/soul-player" \
-				"${XDG_STATE_HOME:-${HOME}/.local/state}/soul-player"
+			set -- "${XDG_CONFIG_HOME:-${HOME}/.config}/soul-audio-player" \
+				"${XDG_CACHE_HOME:-${HOME}/.cache}/soul-audio-player" \
+				"${XDG_DATA_HOME:-${HOME}/.local/share}/soul-audio-player" \
+				"${XDG_STATE_HOME:-${HOME}/.local/state}/soul-audio-player"
 		fi
 		for d in "$@"; do
 			if [ -e "$d" ]; then rm -rf "$d" && say "removed ${d}"; fi
@@ -363,18 +363,18 @@ uninstall() {
 			say "Removed ${MAC_APP}."
 		fi
 	else
-		if command -v dpkg >/dev/null 2>&1 && dpkg -s soul-player >/dev/null 2>&1; then
+		if command -v dpkg >/dev/null 2>&1 && dpkg -s soul-audio-player >/dev/null 2>&1; then
 			found=1
 			say "Removing the package with apt..."
-			sudo_if_needed apt-get remove -y soul-player
-		elif command -v rpm >/dev/null 2>&1 && rpm -q soul-player >/dev/null 2>&1; then
+			sudo_if_needed apt-get remove -y soul-audio-player
+		elif command -v rpm >/dev/null 2>&1 && rpm -q soul-audio-player >/dev/null 2>&1; then
 			found=1
 			if command -v dnf >/dev/null 2>&1; then
 				say "Removing the package with dnf..."
-				sudo_if_needed dnf remove -y soul-player
+				sudo_if_needed dnf remove -y soul-audio-player
 			else
 				say "Removing the package with zypper..."
-				sudo_if_needed zypper --non-interactive remove soul-player
+				sudo_if_needed zypper --non-interactive remove soul-audio-player
 			fi
 		fi
 		if [ -e "$APPIMAGE_BIN" ] || [ -e "$DESKTOP_FILE" ]; then
@@ -384,11 +384,11 @@ uninstall() {
 		fi
 	fi
 	if [ -z "$found" ] && [ -z "$purge" ]; then
-		say "Soul Player is not installed (nothing installed by this script was found)."
+		say "Soul Audio Player is not installed (nothing installed by this script was found)."
 	elif [ -z "$purge" ]; then
 		say "Done. Settings and the library index were kept; remove them too with --uninstall --purge."
 	else
-		say "Done. Soul Player and everything it stored are gone."
+		say "Done. Soul Audio Player and everything it stored are gone."
 	fi
 }
 
@@ -439,21 +439,21 @@ kind=
 asset=
 if [ "$os" = Darwin ]; then
 	kind=dmg
-	asset="Soul-Player_${version}_universal.dmg"
+	asset="Soul-Audio-Player_${version}_universal.dmg"
 elif command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
 	kind=deb
 	case "$arch" in
-		x86_64) asset="soul-player_${version}_amd64.deb" ;;
-		aarch64) asset="soul-player_${version}_arm64.deb" ;;
+		x86_64) asset="soul-audio-player_${version}_amd64.deb" ;;
+		aarch64) asset="soul-audio-player_${version}_arm64.deb" ;;
 	esac
 elif command -v rpm >/dev/null 2>&1 && { command -v dnf >/dev/null 2>&1 || command -v zypper >/dev/null 2>&1; }; then
 	# openSUSE ships rpm with zypper and no dnf. Without this it fell through
 	# to the AppImage, quietly contradicting the docs that promise an rpm.
 	kind=rpm
-	asset="soul-player-${version}-1.${arch}.rpm"
+	asset="soul-audio-player-${version}-1.${arch}.rpm"
 else
 	kind=appimage
-	asset="soul-player_${version}_${arch}.AppImage"
+	asset="soul-audio-player_${version}_${arch}.AppImage"
 fi
 
 url="${BASE}/download/${tag}/${asset}"
@@ -510,7 +510,7 @@ case "$kind" in
 			sudo_if_needed dnf install -y "${tmp}/${asset}"
 			# `install` of an older rpm than the one installed does nothing;
 			# going back to a pinned version is an explicit downgrade.
-			if [ "$(rpm -q --qf '%{VERSION}' soul-player 2>/dev/null)" != "$version" ]; then
+			if [ "$(rpm -q --qf '%{VERSION}' soul-audio-player 2>/dev/null)" != "$version" ]; then
 				sudo_if_needed dnf downgrade -y "${tmp}/${asset}"
 			fi
 			say "Done. Updates will arrive through dnf."
@@ -527,11 +527,11 @@ esac
 # package manager that quietly keeps another version is not an install.
 installed=
 case "$kind" in
-	deb) installed=$(dpkg-query -W -f='${Version}' soul-player 2>/dev/null || true) ;;
-	rpm) installed=$(rpm -q --qf '%{VERSION}' soul-player 2>/dev/null || true) ;;
+	deb) installed=$(dpkg-query -W -f='${Version}' soul-audio-player 2>/dev/null || true) ;;
+	rpm) installed=$(rpm -q --qf '%{VERSION}' soul-audio-player 2>/dev/null || true) ;;
 esac
 case "$kind" in
-	deb | rpm) [ "$installed" = "$version" ] || err "the package manager reports soul-player '${installed}', expected ${version}" ;;
+	deb | rpm) [ "$installed" = "$version" ] || err "the package manager reports soul-audio-player '${installed}', expected ${version}" ;;
 esac
 
 case "$kind" in
@@ -541,19 +541,19 @@ case "$kind" in
 		mkdir -p "$bindir" "$appdir"
 		# Into place with a rename, so a running copy is never half-overwritten
 		# and an update that fails leaves the old one working.
-		install -m 0755 "${tmp}/${asset}" "${bindir}/.soul-player.new"
-		mv -f "${bindir}/.soul-player.new" "${bindir}/soul-player"
+		install -m 0755 "${tmp}/${asset}" "${bindir}/.soul-audio-player.new"
+		mv -f "${bindir}/.soul-audio-player.new" "${bindir}/soul-audio-player"
 		cat >"${appdir}/co.soulaudio.player.desktop" <<-DESKTOP
 			[Desktop Entry]
 			Type=Application
-			Name=Soul Player
+			Name=Soul Audio Player
 			Comment=Play your music library, gapless and bit-perfect
-			Exec=${bindir}/soul-player %U
+			Exec=${bindir}/soul-audio-player %U
 			Icon=co.soulaudio.player
 			Categories=AudioVideo;Audio;Player;
 			Terminal=false
 		DESKTOP
-		say "Installed to ${bindir}/soul-player."
+		say "Installed to ${bindir}/soul-audio-player."
 		case ":${PATH}:" in
 			*":${bindir}:"*) ;;
 			*) say "Note: ${bindir} is not on your PATH." ;;
@@ -568,25 +568,25 @@ case "$kind" in
 		# Detach even if the copy fails, so a failed run does not leave the
 		# image mounted.
 		trap 'hdiutil detach "$mountpoint" >/dev/null 2>&1 || true; cleanup' EXIT INT TERM
-		[ -d "${mountpoint}/Soul Player.app" ] || err "${asset} does not contain Soul Player.app"
+		[ -d "${mountpoint}/Soul Audio Player.app" ] || err "${asset} does not contain Soul Audio Player.app"
 		# /Applications is writable for admin accounts; a standard account
 		# needs sudo for it.
 		as=
 		[ -w /Applications ] || { need sudo; as=sudo; say "/Applications needs administrator rights; sudo may ask for your password."; }
-		staged="/Applications/.Soul Player.app.installing"
+		staged="/Applications/.Soul Audio Player.app.installing"
 		$as rm -rf "$staged"
-		say "Copying Soul Player.app to /Applications..."
+		say "Copying Soul Audio Player.app to /Applications..."
 		# ditto keeps the bundle's symlinks, permissions and extended attributes
 		# exactly as built; cp -R does not always.
-		$as ditto "${mountpoint}/Soul Player.app" "$staged" || { $as rm -rf "$staged"; err "copy failed; the existing app was left alone"; }
+		$as ditto "${mountpoint}/Soul Audio Player.app" "$staged" || { $as rm -rf "$staged"; err "copy failed; the existing app was left alone"; }
 		got=$(defaults read "${staged}/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)
 		[ "$got" = "$version" ] || { $as rm -rf "$staged"; err "the copied app reports version '${got}', expected ${version}; NOT installed"; }
 		# The old app is only removed once the new one is complete next to it.
-		if pgrep -x soul-player >/dev/null 2>&1; then
-			say "Soul Player is running; quit and reopen it to use ${version}."
+		if pgrep -x soul-audio-player >/dev/null 2>&1; then
+			say "Soul Audio Player is running; quit and reopen it to use ${version}."
 		fi
 		$as rm -rf "$MAC_APP"
 		$as mv "$staged" "$MAC_APP"
-		say "Done. Open Soul Player from Applications. Later updates install from inside the app."
+		say "Done. Open Soul Audio Player from Applications. Later updates install from inside the app."
 		;;
 esac

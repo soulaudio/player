@@ -21,14 +21,14 @@ const LOG_SUFFIX: &str = "log";
 /// builds, INFO everywhere in release.
 ///
 /// The target is the BINARY target's name with hyphens underscored, not the
-/// package's, Cargo passes `--crate-name soul_player` for `[[bin]] name =
-/// "soul-player"` even though the package is still `soul-player-rune`. Getting
+/// package's, Cargo passes `--crate-name soul_audio_player` for `[[bin]] name =
+/// "soul-audio-player"` even though the package is still `soul-player-rune`. Getting
 /// this wrong costs nothing visible: an `EnvFilter` directive that matches no
 /// target is not an error, so every one of our own debug lines would simply
 /// stop appearing. `the_debug_filter_targets_this_crate` below pins it.
 fn default_filter() -> &'static str {
     if cfg!(debug_assertions) {
-        "soul_player=debug,info"
+        "soul_audio_player=debug,info"
     } else {
         "info"
     }
@@ -100,9 +100,9 @@ pub(crate) fn read_recent_log(max_lines: usize) -> String {
     current_log_file().map_or_default(|f| read_log_tail(&f, max_lines))
 }
 
-/// The per-OS directory for Soul Player's log files: `%LOCALAPPDATA%\soul-player\logs`
-/// (Windows, Local not Roaming), `~/Library/Logs/Soul Player` (macOS), and
-/// `$XDG_STATE_HOME/soul-player/logs` (Linux). `None` only if the base dir can't
+/// The per-OS directory for Soul Audio Player's log files: `%LOCALAPPDATA%\soul-audio-player\logs`
+/// (Windows, Local not Roaming), `~/Library/Logs/Soul Audio Player` (macOS), and
+/// `$XDG_STATE_HOME/soul-audio-player/logs` (Linux). `None` only if the base dir can't
 /// be resolved (a very unusual environment).
 pub(crate) fn log_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -111,18 +111,22 @@ pub(crate) fn log_dir() -> Option<PathBuf> {
             dirs::home_dir()?
                 .join("Library")
                 .join("Logs")
-                .join("Soul Player"),
+                .join("Soul Audio Player"),
         )
     }
     #[cfg(target_os = "linux")]
     {
         let base = dirs::state_dir().or_else(dirs::data_local_dir)?;
-        Some(base.join("soul-player").join("logs"))
+        Some(base.join("soul-audio-player").join("logs"))
     }
     // Windows (and anything else): the Local, non-roaming app-data dir.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        Some(dirs::data_local_dir()?.join("soul-player").join("logs"))
+        Some(
+            dirs::data_local_dir()?
+                .join("soul-audio-player")
+                .join("logs"),
+        )
     }
 }
 
@@ -190,7 +194,7 @@ pub(crate) fn begin_session() -> bool {
     match begin {
         Begin::Owned { crashed } => crashed,
         Begin::OtherInstance => {
-            tracing::info!("another Soul Player instance is running");
+            tracing::info!("another Soul Audio Player instance is running");
             false
         }
     }

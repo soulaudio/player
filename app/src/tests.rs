@@ -2670,7 +2670,7 @@ fn e2e_set_then_remove_a_custom_playlist_cover() {
 }
 
 /// Clicking an album's "Edit Artwork" button opens the image file dialog
-/// and, on a pick, opens the CROP dialogue (the old Soul Player's crop step)
+/// and, on a pick, opens the CROP dialogue (the old Soul Audio Player's crop step)
 /// rather than setting the cover directly: the pick seeds `State::artwork_crop`
 /// and the crop modal renders, but NO cover is stored until the user confirms.
 /// The full pick -> crop -> confirm -> stored-cover path is covered by
@@ -6546,7 +6546,7 @@ fn move_to_applications_prompt_offers_and_remembers_keep_here() {
         scale: 2.0,
     };
     let offer = |place| MoveOffer {
-        bundle: PathBuf::from("/Users/me/Downloads/Soul Player.app"),
+        bundle: PathBuf::from("/Users/me/Downloads/Soul Audio Player.app"),
         place,
         error: None,
     };
@@ -6557,7 +6557,7 @@ fn move_to_applications_prompt_offers_and_remembers_keep_here() {
 
     let mut s = populated_state();
     s.move_offer = Some(offer(app_location::Place::DiskImage {
-        mount: PathBuf::from("/Volumes/Soul Player"),
+        mount: PathBuf::from("/Volumes/Soul Audio Player"),
     }));
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
@@ -6581,7 +6581,7 @@ fn move_to_applications_prompt_offers_and_remembers_keep_here() {
     click_key(&mut rt, "move-keep");
     assert_eq!(
         config::load_move_prompt_kept().as_deref(),
-        Some("/Users/me/Downloads/Soul Player.app"),
+        Some("/Users/me/Downloads/Soul Audio Player.app"),
         "a folder the user picked isn't asked about again"
     );
 
@@ -6625,7 +6625,7 @@ fn rosetta_prompt_and_updates_page_offer_the_apple_silicon_build() {
     let mut s = populated_state();
     s.rosetta_offer = true;
     s.move_offer = Some(MoveOffer {
-        bundle: PathBuf::from("/Users/me/Downloads/Soul Player.app"),
+        bundle: PathBuf::from("/Users/me/Downloads/Soul Audio Player.app"),
         place: app_location::Place::Elsewhere,
         error: None,
     });
@@ -6645,7 +6645,7 @@ fn rosetta_prompt_and_updates_page_offer_the_apple_silicon_build() {
     assert!(rt.find("install-update").is_some());
     assert_eq!(
         views::settings::update_status_text(&rt.state),
-        "The Apple silicon version of Soul Player is available for this Mac."
+        "The Apple silicon version of Soul Audio Player is available for this Mac."
     );
 }
 
@@ -10522,7 +10522,7 @@ fn sidebar_resize_handle_present_and_collapses_to_a_rail() {
 }
 
 // ── Sidebar resize & collapsed-mode e2e, driven through the real pointer ──
-// gestures and measured against the original soul-player's live
+// gestures and measured against the original Soul Audio Player's live
 // `useCollapsibleSidebar` + `CollapsedSidebarStrip`. Parity asserted here
 // (original → ours): width range 240–480 default 288; collapse snap < 200 px;
 // collapsed rail 12 px (`w-3`) with a 4×56 px grabber (`w-1 h-14`), centred;
@@ -14140,10 +14140,10 @@ fn release_notes_render_as_headings_and_bullets() {
             ),
         ]
     );
-    // A one-line note (the old manifests: "Soul Player v0.4.1") is plain text.
+    // A one-line note (the old manifests: "Soul Audio Player v0.4.1") is plain text.
     assert_eq!(
-        views::settings::release_note_lines("Soul Player v0.4.1"),
-        vec![(false, "Soul Player v0.4.1".to_string())]
+        views::settings::release_note_lines("Soul Audio Player v0.4.1"),
+        vec![(false, "Soul Audio Player v0.4.1".to_string())]
     );
 }
 
@@ -14156,11 +14156,11 @@ fn update_status_and_last_checked_read_naturally() {
     let text = |s: &State| views::settings::update_status_text(s);
     assert_eq!(text(&s), "Not checked yet.");
     s.update.status = updater::UpdateStatus::UpToDate;
-    assert_eq!(text(&s), "Soul Player is up to date.");
+    assert_eq!(text(&s), "Soul Audio Player is up to date.");
     s.update.status = updater::UpdateStatus::Ready(found("1.2.3", None));
     assert_eq!(
         text(&s),
-        "Version 1.2.3 is downloaded and installs when you quit Soul Player."
+        "Version 1.2.3 is downloaded and installs when you quit Soul Audio Player."
     );
     s.update.status = updater::UpdateStatus::Failed(
         "Could not fetch a valid release JSON from the remote".into(),
@@ -19950,7 +19950,7 @@ fn building_the_state_leaves_the_global_locale_alone() {
 /// long the batch takes to decode, and the decoded resolution at the grid-THUMB tier vs the
 /// full-screen VIEWER tier, then a WARM re-request (should be a pure cache hit, ~0). A viewer stuck
 /// on the thumbnail (the bucket-collision bug) shows up as `thumb == full` dims for a large scan.
-/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --bin soul-player scan_library_probe -- --ignored --nocapture`
+/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --bin soul-audio-player scan_library_probe -- --ignored --nocapture`
 #[test]
 #[ignore = "manual: set SOUL_SCAN_PROBE_DIR to a real library path"]
 fn scan_library_probe() {
@@ -20109,7 +20109,7 @@ fn scan_library_probe() {
 /// Manual: decode specific image files DIRECTLY through core's `decode_local_image` (no library,
 /// no pool, no scan indexing), to isolate whether a huge source image decodes, fails, or is just
 /// slow. `None` means core rejected or failed it (size limit / decode error).
-/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --bin soul-player decode_image_probe -- --ignored --nocapture`
+/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --bin soul-audio-player decode_image_probe -- --ignored --nocapture`
 #[test]
 #[ignore = "manual: set SOUL_DECODE_PROBE to ;-separated image paths"]
 fn decode_image_probe() {

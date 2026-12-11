@@ -1,5 +1,5 @@
 //! Shared harness for the host's acceptance E2E tests: a REAL in-process
-//! `soul-server` over a temp library, plus the browser-side half of the real
+//! `soul-audio-server` over a temp library, plus the browser-side half of the real
 //! OAuth 2.1 Authorization-Code+PKCE login.
 //!
 //! Both `remote_e2e.rs` (the add-source/sync/browse/play flow) and
@@ -23,15 +23,15 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
+use soul_audio_server::auth::signer::Signer;
+use soul_audio_server::domain::ports::UserStore;
+use soul_audio_server::domain::service::Services;
+use soul_audio_server::media::FsMedia;
+use soul_audio_server::proto::native::{self, AppState};
+use soul_audio_server::roots::RootsStore;
+use soul_audio_server::store::FileUsers;
+use soul_audio_server::swappable::SwappableIndex;
 use soul_player_host::remote::Tokens;
-use soul_server::auth::signer::Signer;
-use soul_server::domain::ports::UserStore;
-use soul_server::domain::service::Services;
-use soul_server::media::FsMedia;
-use soul_server::proto::native::{self, AppState};
-use soul_server::roots::RootsStore;
-use soul_server::store::FileUsers;
-use soul_server::swappable::SwappableIndex;
 
 /// Path to the repo's committed `testdata/` fixtures, three levels up from
 /// this crate's manifest dir to the repo root (same convention as
@@ -40,7 +40,7 @@ pub fn testdata_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
 }
 
-/// A real `soul-server` native router, bound to an ephemeral localhost port
+/// A real `soul-audio-server` native router, bound to an ephemeral localhost port
 /// and seeded with one user over a server-library temp dir.
 pub struct TestServer {
     pub url: String,
@@ -187,7 +187,7 @@ fn authorize_url(auth_endpoint: &str, challenge: &str, state: &str, redirect_uri
 
 /// Decodes `%XX` escapes in a query-string value; malformed escapes pass
 /// through unchanged (only ever reads values these tests or the trusted
-/// `soul-server` AS produced).
+/// `soul-audio-server` AS produced).
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

@@ -7,7 +7,7 @@
 | JetBrains Mono 400 | the install command | Latin-1 + punctuation |
 
 80 KB for all four, because each is subset to the characters this page actually
-sets. Fraunces only ever renders `Soul Player`, so it gets plain ASCII.
+sets. Fraunces only ever renders `Soul Audio Player`, so it gets plain ASCII.
 
 Self-hosted rather than loaded from a font CDN: one less third party on a page
 whose whole pitch is that the app does not phone home, and it keeps the

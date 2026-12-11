@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a problem with Soul Player
+description: Report a problem with Soul Audio Player
 title: "Bug: "
 labels: ["bug"]
 body:
@@ -16,13 +16,13 @@ body:
     attributes:
       label: Describe the problem
       description: What happened, what you expected instead, and the steps to reproduce it if you can.
-      placeholder: When I ..., Soul Player ...; I expected ...
+      placeholder: When I ..., Soul Audio Player ...; I expected ...
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: Soul Player version
+      label: Soul Audio Player version
       description: Settings → About shows the version.
       placeholder: e.g. 0.4.8
     validations:

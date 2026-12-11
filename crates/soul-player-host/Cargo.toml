@@ -162,10 +162,10 @@ soul-audio-import = { git = "https://github.com/soulaudio/core", branch = "main"
 # hot path allocates nothing). Kept in its own crate so this one stays
 # `#![forbid(unsafe_code)]` while still installing the allocator in the test build.
 alloc-probe = { path = "../alloc-probe" }
-# The `remote` module's tests drive a REAL in-process soul-server rather than
+# The `remote` module's tests drive a REAL in-process soul-audio-server rather than
 # faking the HTTP boundary, a dev-only dependency; the shipped player never
-# links soul-server (the client speaks its wire protocol over plain HTTP).
-soul-server = { path = "../soul-server" }
+# links soul-audio-server (the client speaks its wire protocol over plain HTTP).
+soul-audio-server = { path = "../soul-audio-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 axum = "0.7"
 # Cargo unions features for a dependency across normal + dev-dependencies when

@@ -1,4 +1,4 @@
-"""Publish the soul-player cask to soulaudio/homebrew-tap, tested before and after.
+"""Publish the soul-audio-player cask to soulaudio/homebrew-tap, tested before and after.
 
     publish-cask.py publish  --version 0.4.6 [--base main]   # after a release is verified
     publish-cask.py rollback --version 0.4.6 [--base main]   # take a version back out of the tap
@@ -54,10 +54,10 @@ TAP = "soulaudio/homebrew-tap"
 # Mac part, including after each merge (--no-brew, what the release uses).
 USE_BREW = True
 TAP_NAME = "soulaudio/tap"
-CASK = "soul-player"
-CASK_PATH = "Casks/soul-player.rb"
-APP = Path("/Applications/Soul Player.app")
-ZAP = ["Library/Application Support/soul-player", "Library/Logs/Soul Player", "Library/Caches/soul-player"]
+CASK = "soul-audio-player"
+CASK_PATH = "Casks/soul-audio-player.rb"
+APP = Path("/Applications/Soul Audio Player.app")
+ZAP = ["Library/Application Support/soul-audio-player", "Library/Logs/Soul Audio Player", "Library/Caches/soul-audio-player"]
 GEN = Path(__file__).with_name("gen-cask.py")
 
 
@@ -81,7 +81,7 @@ def api(method: str, path: str, body: dict | None = None, ok404: bool = False):
             "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "soul-player-release",
+            "User-Agent": "soul-audio-player-release",
         },
     )
     for attempt in range(5):
@@ -215,7 +215,7 @@ def brew_env() -> dict:
 
 
 def install_check(version: str, env: dict) -> None:
-    """Install soulaudio/tap/soul-player as a user would; check it's `version`,
+    """Install soulaudio/tap/soul-audio-player as a user would; check it's `version`,
     quarantined, launches; then zap it to nothing."""
     q = f"{TAP_NAME}/{CASK}"
     brew("install", "--cask", q, env=env)
@@ -292,7 +292,7 @@ def release_sha256(version: str) -> str:
     url = f"https://github.com/{APP_REPO}/releases/download/v{version}/SHA256SUMS"
     with urllib.request.urlopen(url, timeout=60) as r:
         sums = r.read().decode()
-    return sha_for(sums, f"Soul-Player_{version}_universal.dmg")
+    return sha_for(sums, f"Soul-Audio-Player_{version}_universal.dmg")
 
 
 def sha_for(sums: str, name: str) -> str:
@@ -308,7 +308,7 @@ def new_cask(version: str, sha: str) -> str:
 
 
 def publish(version: str, base: str, use_brew: bool) -> None:
-    log(f"publish soul-player {version} → {TAP}@{base}")
+    log(f"publish soul-audio-player {version} → {TAP}@{base}")
     current, _ = cask_at(base)
     text = new_cask(version, release_sha256(version))
     if current == text:
@@ -317,8 +317,8 @@ def publish(version: str, base: str, use_brew: bool) -> None:
     env = brew_env()
     if use_brew:
         preflight(text, version, env)
-    merged = pr_through_ci(base, text, f"soul-player {version}",
-                           f"Soul Player {version}: https://github.com/{APP_REPO}/releases/tag/v{version}\n\n"
+    merged = pr_through_ci(base, text, f"soul-audio-player {version}",
+                           f"Soul Audio Player {version}: https://github.com/{APP_REPO}/releases/tag/v{version}\n\n"
                            f"Opened by the release workflow after the release was published and verified; "
                            f"pre-flight tested on a Mac. Merges when `cask-ci` passes.")
     try:
@@ -331,7 +331,7 @@ def publish(version: str, base: str, use_brew: bool) -> None:
             wait_check(merged)
     except Failed as e:
         log(f"  post-publish check failed: {e}\n  rolling back")
-        revert(merged, base, f"Revert soul-player {version}", str(e))
+        revert(merged, base, f"Revert soul-audio-player {version}", str(e))
         raise
 
 
@@ -348,17 +348,17 @@ def revert(merged: str, base: str, title: str, why: str) -> None:
 
 def rollback(version: str, base: str) -> str | None:
     """Revert `version`'s commit on `base`. Returns the version now in the tap."""
-    log(f"rollback soul-player {version} on {TAP}@{base}")
+    log(f"rollback soul-audio-player {version} on {TAP}@{base}")
     text, _ = cask_at(base)
     if version_of(text) != version:
         log(f"  the tap has {version_of(text)}, not {version}: nothing to roll back")
         return version_of(text)
     commits = api("GET", f"repos/{TAP}/commits?sha={base}&path={CASK_PATH}&per_page=20")
     bump = next((c["sha"] for c in commits
-                 if re.match(rf"soul-player {re.escape(version)}\b", c["commit"]["message"])), None)
+                 if re.match(rf"soul-audio-player {re.escape(version)}\b", c["commit"]["message"])), None)
     if not bump:
-        raise Failed(f"no 'soul-player {version}' commit on {base}")
-    revert(bump, base, f"Revert soul-player {version}", "rolled back by the release workflow")
+        raise Failed(f"no 'soul-audio-player {version}' commit on {base}")
+    revert(bump, base, f"Revert soul-audio-player {version}", "rolled back by the release workflow")
     now = version_of(cask_at(base)[0])
     log(f"  the tap now has {now or 'no cask'}")
     return now
@@ -378,7 +378,7 @@ def drill(use_brew: bool) -> None:
     if before == version:
         # Already published: set the branch back to the cask before this version.
         commits = api("GET", f"repos/{TAP}/commits?sha=main&path={CASK_PATH}&per_page=20")
-        bump = next(c for c in commits if re.match(rf"soul-player {re.escape(version)}\b", c["commit"]["message"]))
+        bump = next(c for c in commits if re.match(rf"soul-audio-player {re.escape(version)}\b", c["commit"]["message"]))
         previous = cask_at(bump["parents"][0]["sha"])[0]
         before = version_of(previous)
         _, blob = cask_at(branch)
@@ -409,7 +409,7 @@ def drill(use_brew: bool) -> None:
         # cask-ci, its PR closed, and nothing land.
         bad = new_cask(version, "0" * 64)
         try:
-            pr_through_ci(branch, bad, f"drill broken soul-player {version}",
+            pr_through_ci(branch, bad, f"drill broken soul-audio-player {version}",
                           "Deliberately wrong sha256: cask-ci must reject this and it must never merge.")
         except Failed as e:
             log(f"  ok: cask-ci rejected the broken cask ({e})")
@@ -424,8 +424,8 @@ def drill(use_brew: bool) -> None:
 
 
 def selftest() -> None:
-    sums = "aa  Soul-Player_1.2.3_x86_64.dmg\nbb  Soul-Player_1.2.3_universal.dmg\n"
-    assert sha_for(sums, "Soul-Player_1.2.3_universal.dmg") == "bb"
+    sums = "aa  Soul-Audio-Player_1.2.3_x86_64.dmg\nbb  Soul-Audio-Player_1.2.3_universal.dmg\n"
+    assert sha_for(sums, "Soul-Audio-Player_1.2.3_universal.dmg") == "bb"
     try:
         sha_for(sums, "nope.dmg")
         raise AssertionError("accepted a missing file")

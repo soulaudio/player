@@ -1,8 +1,8 @@
-//! "Uninstall Soul Player": remove the app and everything it stored on this
+//! "Uninstall Soul Audio Player": remove the app and everything it stored on this
 //! computer, settings, playlists kept with them, the library index, caches,
 //! logs, saved sign-ins (OS keychain), and never the user's music.
 //!
-//! Started from Settings → About (with a confirmation) or `soul-player
+//! Started from Settings → About (with a confirmation) or `soul-audio-player
 //! --uninstall` (scripts, the release e2e). Runs once the app has let go of its
 //! files: in the quit hook, or before any window for the CLI.
 //!
@@ -49,26 +49,26 @@ pub struct Plan {
     pub app: AppRemoval,
 }
 
-/// The data folders and files Soul Player writes, on this platform.
+/// The data folders and files Soul Audio Player writes, on this platform.
 pub fn data_paths() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(d) = crate::config::soul_player_dir() {
         v.push(d);
     }
     if let Some(c) = dirs::cache_dir() {
-        v.push(c.join("soul-player"));
+        v.push(c.join("soul-audio-player"));
     }
     if let Some(logs) = crate::logging::log_dir() {
-        // `<state>/soul-player/logs` (Linux, Windows): the app's whole folder.
+        // `<state>/soul-audio-player/logs` (Linux, Windows): the app's whole folder.
         match logs.parent() {
-            Some(p) if p.file_name().is_some_and(|n| n == "soul-player") => v.push(p.into()),
+            Some(p) if p.file_name().is_some_and(|n| n == "soul-audio-player") => v.push(p.into()),
             _ => v.push(logs),
         }
     }
     if cfg!(target_os = "linux")
         && let Some(d) = dirs::data_local_dir()
     {
-        v.push(d.join("soul-player"));
+        v.push(d.join("soul-audio-player"));
     }
     if cfg!(target_os = "macos")
         && let Some(lib) = dirs::home_dir().map(|h| h.join("Library"))
@@ -87,7 +87,7 @@ pub fn data_paths() -> Vec<PathBuf> {
     v
 }
 
-/// Whether `p` is unmistakably one of Soul Player's own paths: its last
+/// Whether `p` is unmistakably one of Soul Audio Player's own paths: its last
 /// component names the app. Guards every removal.
 pub fn ours(p: &Path) -> bool {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
@@ -95,12 +95,12 @@ pub fn ours(p: &Path) -> bool {
     };
     let name = name.to_ascii_lowercase();
     p.components().count() > 2
-        && (name == "soul-player"
-            || name == "soul player"
-            || name == "soul player.app"
+        && (name == "soul-audio-player"
+            || name == "soul audio player"
+            || name == "soul audio player.app"
             || name.starts_with("co.soulaudio.player")
-            || (name.starts_with("soul-player") && name.ends_with(".appimage"))
-            || name == "soul-player.appimage")
+            || (name.starts_with("soul-audio-player") && name.ends_with(".appimage"))
+            || name == "soul-audio-player.appimage")
 }
 
 /// How the app itself goes, for this install.
@@ -130,9 +130,9 @@ pub fn app_removal() -> AppRemoval {
     }
     if exe.starts_with("/usr") || exe.starts_with("/opt") {
         let cmd = if Path::new("/usr/bin/dnf").exists() {
-            "sudo dnf remove soul-player"
+            "sudo dnf remove soul-audio-player"
         } else {
-            "sudo apt remove soul-player"
+            "sudo apt remove soul-audio-player"
         };
         return AppRemoval::PackageManager(cmd.into());
     }
@@ -234,7 +234,7 @@ fn remove(p: &Path, r: &mut Report) {
     };
     if !ours(p) {
         r.failed
-            .push((p.into(), "not one of Soul Player's paths".into()));
+            .push((p.into(), "not one of Soul Audio Player's paths".into()));
         return;
     }
     let res = if meta.is_dir() {
@@ -253,7 +253,7 @@ fn remove(p: &Path, r: &mut Report) {
 /// on another volume.
 fn trash(bundle: &Path) -> Result<PathBuf, String> {
     if !ours(bundle) {
-        return Err("not Soul Player's bundle".into());
+        return Err("not Soul Audio Player's bundle".into());
     }
     let bin = dirs::home_dir().ok_or("no home folder")?.join(".Trash");
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
@@ -319,7 +319,7 @@ pub fn cli() -> i32 {
         eprintln!("could not remove {}: {e}", p.display());
     }
     if let AppRemoval::PackageManager(cmd) = &plan.app {
-        println!("Soul Player's data is gone. Remove the package with: {cmd}");
+        println!("Soul Audio Player's data is gone. Remove the package with: {cmd}");
     }
     i32::from(!r.failed.is_empty())
 }
@@ -331,13 +331,13 @@ mod tests {
     #[test]
     fn only_soul_player_paths_are_ever_removed() {
         for p in [
-            "/Users/me/Library/Application Support/soul-player",
-            "/Users/me/Library/Logs/Soul Player",
+            "/Users/me/Library/Application Support/soul-audio-player",
+            "/Users/me/Library/Logs/Soul Audio Player",
             "/Users/me/Library/Caches/co.soulaudio.player",
             "/Users/me/Library/Preferences/co.soulaudio.player.plist",
-            "/Applications/Soul Player.app",
-            "/home/me/Applications/Soul-Player.AppImage",
-            "/home/me/Downloads/soul-player-rune_0.4.3_x86_64.AppImage",
+            "/Applications/Soul Audio Player.app",
+            "/home/me/Applications/Soul-Audio-Player.AppImage",
+            "/home/me/Downloads/soul-audio-player_0.1.0_x86_64.AppImage",
         ] {
             assert!(ours(Path::new(p)), "{p} is ours");
         }
@@ -347,7 +347,7 @@ mod tests {
             "/Users/me/Library",
             "/Users/me/Music",
             "/Applications",
-            "/soul-player",
+            "/soul-audio-player",
             "/home/me/Applications/Other.AppImage",
             "/Users/me/Library/Caches",
         ] {
@@ -359,14 +359,14 @@ mod tests {
     fn the_windows_script_waits_clears_our_data_then_uninstalls() {
         let s = windows_script(
             &[
-                PathBuf::from(r"C:/Users/me/AppData/Roaming/soul-player"),
+                PathBuf::from(r"C:/Users/me/AppData/Roaming/soul-audio-player"),
                 PathBuf::from(r"C:/Users/me/Music"),
             ],
-            Path::new(r"C:/Users/me/AppData/Local/Soul Player/uninstall.exe"),
+            Path::new(r"C:/Users/me/AppData/Local/Soul Audio Player/uninstall.exe"),
         );
         assert_eq!(
             s,
-            r#"ping -n 3 127.0.0.1 >nul & rmdir /s /q "C:/Users/me/AppData/Roaming/soul-player" 2>nul & "C:/Users/me/AppData/Local/Soul Player/uninstall.exe" /S"#,
+            r#"ping -n 3 127.0.0.1 >nul & rmdir /s /q "C:/Users/me/AppData/Roaming/soul-audio-player" 2>nul & "C:/Users/me/AppData/Local/Soul Audio Player/uninstall.exe" /S"#,
             "waits, removes only our folder, then runs the quoted uninstaller"
         );
     }
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn every_data_path_is_ours() {
         // Under test the config folder is a per-thread temp dir; the real
-        // one is `<config>/soul-player`.
+        // one is `<config>/soul-audio-player`.
         let test_dir = crate::config::soul_player_dir();
         for p in data_paths()
             .into_iter()
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn run_removes_our_folders_and_refuses_anything_else() {
         let root = std::env::temp_dir().join(format!("soul_rune_uninstall_{}", std::process::id()));
-        let ours_dir = root.join("data").join("soul-player");
+        let ours_dir = root.join("data").join("soul-audio-player");
         std::fs::create_dir_all(ours_dir.join("playlists")).unwrap();
         std::fs::write(ours_dir.join("config.toml"), "x").unwrap();
         let music = root.join("Music");
@@ -400,7 +400,7 @@ mod tests {
             data: vec![
                 ours_dir.clone(),
                 music.clone(),
-                root.join("data").join("soul-player-missing"),
+                root.join("data").join("soul-audio-player-missing"),
             ],
             sign_ins: vec![],
             app: AppRemoval::Nothing,

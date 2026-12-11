@@ -1,4 +1,4 @@
-//! The shared library card, the original soul-player's `MediaCard`. A cover tile
+//! The shared library card, the original Soul Audio Player's `MediaCard`. A cover tile
 //! (square for albums, circular for artists) with a hover play-overlay, a
 //! truncating title, and an optional muted subtitle. Clicking the card body runs
 //! `on_open` (navigate); only the overlay button plays. Album and artist cards are

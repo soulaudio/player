@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// A cargo workspace root, `dir` relative to the repo root. The root workspace
-/// is `dir = "."`; its members (soul-player-backend, soul-server) therefore map
+/// is `dir = "."`; its members (soul-player-backend, soul-audio-server) therefore map
 /// to "root" by falling through the non-root matcher.
 pub struct Ws {
     pub name: &'static str,
@@ -417,7 +417,7 @@ mod tests {
             vec!["root"]
         );
         assert_eq!(
-            names(&["crates/soul-server/src/main.rs"]).unwrap(),
+            names(&["crates/soul-audio-server/src/main.rs"]).unwrap(),
             vec!["root"]
         );
     }

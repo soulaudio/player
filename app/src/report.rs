@@ -51,7 +51,7 @@ pub(crate) fn issue_body(diag: &Diagnostics, log_tail: &str) -> String {
     s.push_str("### Describe the problem\n\n");
     s.push_str("<!-- What happened, what you expected, and steps to reproduce if you can. -->\n\n");
     s.push_str("### Environment\n");
-    s.push_str(&format!("- Soul Player: {}\n", diag.app_version));
+    s.push_str(&format!("- Soul Audio Player: {}\n", diag.app_version));
     s.push_str(&format!("- OS: {} ({})\n", diag.os, diag.arch));
     s.push_str(&format!("- CPUs: {}\n", diag.cpu_count));
     if let Some(dev) = &diag.audio_device {
@@ -161,7 +161,7 @@ mod tests {
             arch: "x86_64".into(),
             cpu_count: 8,
             audio_device: Some("Speakers".into()),
-            log_path: Some("C:\\Users\\alice\\AppData\\Local\\soul-player\\logs".into()),
+            log_path: Some("C:\\Users\\alice\\AppData\\Local\\soul-audio-player\\logs".into()),
         }
     }
 

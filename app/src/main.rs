@@ -1,4 +1,4 @@
-//! Rune UI head for Soul Player, the one desktop UI. Wires
+//! Rune UI head for Soul Audio Player, the one desktop UI. Wires
 //! `soul_player_host::PlayerHandle` into a Rune `App`: builds the host, autoloads
 //! a library from `SOUL_PLAYER_FOLDER`, and folds backend `Tick`/`Queue` events
 //! into `State` via `AppHandle::update`. The view is a two-region shell: a
@@ -437,7 +437,7 @@ pub(crate) fn go_back(s: &mut State) {
 }
 
 /// Which Settings category the content pane shows, a sub-navigation inside the
-/// Settings route, mirroring the original soul-player's settings rail
+/// Settings route, mirroring the original Soul Audio Player's settings rail
 /// (Appearance / Music Data / Audio / Keyboard / About). Ephemeral UI state (not
 /// persisted); defaults to `Appearance` each launch.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -992,7 +992,7 @@ struct State {
     settings_tab: SettingsTab,
     /// Selected theme (persisted): `system` | `day` | `night` | a custom id.
     active_theme: String,
-    /// User-created themes, loaded from `<config>/soul-player/themes/*.json`.
+    /// User-created themes, loaded from `<config>/soul-audio-player/themes/*.json`.
     custom_themes: Vec<theme::ThemeSpec>,
     /// Feedback from the last theme import (errors or low-contrast warnings),
     /// shown as a banner under the theme grid. Cleared on the next selection.
@@ -4499,7 +4499,7 @@ pub(crate) fn set_artist_credit_view(s: &mut State, view: config::ArtistCreditVi
     config::save_artist_credit_view(view);
 }
 
-/// Set + persist whether closing the window keeps Soul Player running in the tray,
+/// Set + persist whether closing the window keeps Soul Audio Player running in the tray,
 /// used by the Behavior settings toggle.
 pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     s.minimize_to_tray = on;
@@ -5766,7 +5766,7 @@ fn uninstall_overlay(s: &State, p: &theme::Palette) -> Option<El> {
 /// Confirmed: stage the uninstall and quit; the quit hook removes everything.
 fn confirm_uninstall(s: &mut State, tx: &mut Tx) {
     s.uninstall_confirm = false;
-    tracing::info!("uninstalling: removing Soul Player and its data on quit");
+    tracing::info!("uninstalling: removing Soul Audio Player and its data on quit");
     uninstall::stage(uninstall::plan());
     tx.quit();
 }
@@ -6006,7 +6006,7 @@ fn flush_on_exit(s: &mut State) {
         config::save_window_geometry(p.position, p.content_size, p.maximized, p.minimized);
     }
     logging::end_session();
-    tracing::info!("Soul Player exiting");
+    tracing::info!("Soul Audio Player exiting");
 }
 
 /// Dispatch an OS media-control event (routed from the media-session thread onto
@@ -6499,7 +6499,7 @@ fn main() -> anyhow::Result<()> {
         .skip(1)
         .any(|a| a == "--version" || a == "-V")
     {
-        println!("soul-player {}", env!("CARGO_PKG_VERSION"));
+        println!("soul-audio-player {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // Start file logging before anything else, so startup, every subsystem, and
@@ -6515,7 +6515,7 @@ fn main() -> anyhow::Result<()> {
         cpus = std::thread::available_parallelism().map_or(0, |n| n.get()),
         exe = %std::env::current_exe().map_or_default(|p| p.display().to_string()),
         rosetta = update::under_rosetta(),
-        "Soul Player starting",
+        "Soul Audio Player starting",
     );
     // Whether the previous session ended without a clean exit (and mark this one
     // running). Handed to `State` below so the UI can offer to report the crash.
@@ -6774,7 +6774,7 @@ fn main() -> anyhow::Result<()> {
             ("remote-health-open", scene_remote_health_open),
         ],
         ..AppSpec::new(
-            "Soul Player",
+            "Soul Audio Player",
             (1100.0, 720.0),
             || unreachable!("init overridden"),
             view,
@@ -7192,7 +7192,7 @@ fn main() -> anyhow::Result<()> {
     // The value must equal the basename of the shipped `.desktop` entry, which
     // is how a compositor resolves a window to its icon, see [`desktop_id`].
     rune::set_app_id(desktop_id());
-    // Window + taskbar icon: the Soul Player logo, set at runtime (the packaged
+    // Window + taskbar icon: the Soul Audio Player logo, set at runtime (the packaged
     // installer uses the same icons via [package.metadata.packager]).
     // macOS: the tiled Dock icon (matches the bundle's .icns); elsewhere the bare mark.
     #[cfg(target_os = "macos")]

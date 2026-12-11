@@ -31,7 +31,7 @@ const WANTED = [
   { id: 'linux-flatpak-aarch64', os: 'Linux', label: 'Flatpak bundle', arch: 'aarch64', match: (n) => n.endsWith('_aarch64.flatpak') },
 ];
 
-const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'soul-player-website' };
+const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'soul-audio-player-website' };
 if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
 
 const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers });

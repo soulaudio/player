@@ -496,7 +496,7 @@ pub fn apply_pending() {
 ///
 /// "Normally" is the catch. `current_exe` is the path of the build being
 /// REPLACED, so it only survives while the new build keeps the same binary
-/// name. Renaming the binary (`soul-player-rune` -> `soul-player` after 0.4.2)
+/// name. Renaming the binary (`soul-player-rune` -> `soul-audio-player` after 0.4.2)
 /// deletes that path as part of a perfectly successful install, and the relaunch
 /// then fails with ENOENT, the update is applied, the app just never comes
 /// back. That cannot be fixed for an upgrade FROM an already-published build,
@@ -580,8 +580,8 @@ mod tests {
 
         // The macOS case: `Contents/MacOS` holds exactly the new binary.
         assert_eq!(
-            pick_replacement_binary("soul-player-rune", &names(&["soul-player"]), false),
-            Some("soul-player".to_string())
+            pick_replacement_binary("soul-player-rune", &names(&["soul-audio-player"]), false),
+            Some("soul-audio-player".to_string())
         );
 
         // The Windows case: the install directory also holds the uninstaller,
@@ -589,10 +589,10 @@ mod tests {
         assert_eq!(
             pick_replacement_binary(
                 "soul-player-rune.exe",
-                &names(&["soul-player.exe", "uninstall.exe"]),
+                &names(&["soul-audio-player.exe", "uninstall.exe"]),
                 true
             ),
-            Some("soul-player.exe".to_string()),
+            Some("soul-audio-player.exe".to_string()),
             "uninstall.exe must be filtered out, leaving one candidate"
         );
         assert_eq!(
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(
             pick_replacement_binary(
                 "soul-player-rune",
-                &names(&["soul-player", "soul-player-old"]),
+                &names(&["soul-audio-player", "soul-audio-player-old"]),
                 false
             ),
             None,
@@ -645,7 +645,7 @@ mod tests {
             !manager_owned(
                 false,
                 true,
-                Some(Path::new("/tmp/.mount_soulpl123/usr/bin/soul-player"))
+                Some(Path::new("/tmp/.mount_soulpl123/usr/bin/soul-audio-player"))
             ),
             "an AppImage must keep self-update despite its /usr-shaped mount path"
         );
@@ -655,12 +655,12 @@ mod tests {
         assert!(manager_owned(
             false,
             false,
-            Some(Path::new("/usr/bin/soul-player"))
+            Some(Path::new("/usr/bin/soul-audio-player"))
         ));
         assert!(manager_owned(
             false,
             false,
-            Some(Path::new("/opt/soul-player/soul-player"))
+            Some(Path::new("/opt/soul-audio-player/soul-audio-player"))
         ));
 
         // Flatpak: read-only install, sandboxed; `flatpak update` owns it. The
@@ -668,14 +668,14 @@ mod tests {
         assert!(manager_owned(
             true,
             false,
-            Some(Path::new("/app/bin/soul-player"))
+            Some(Path::new("/app/bin/soul-audio-player"))
         ));
 
         // A loose build the user put somewhere writable keeps self-update.
         assert!(!manager_owned(
             false,
             false,
-            Some(Path::new("/home/me/Applications/soul-player"))
+            Some(Path::new("/home/me/Applications/soul-audio-player"))
         ));
         // Unknown path: assume self-update works rather than silently disabling
         // it, the install can still fail loudly, which is more debuggable.

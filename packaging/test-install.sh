@@ -20,7 +20,7 @@
 #   deb       a dpkg package
 #   rpm       an rpm package (dnf or zypper)
 #   appimage  an executable in ~/.local/bin plus a desktop entry
-#   macos     Soul Player.app in /Applications
+#   macos     Soul Audio Player.app in /Applications
 #   refuse    a NON-zero exit and nothing installed (unsupported system)
 #
 # The life it walks (each step checked, not just its exit status):
@@ -57,16 +57,16 @@ installer() {
 	sh "$SCRIPT" "$@"
 }
 
-MAC_APP="/Applications/Soul Player.app"
-APPIMAGE_BIN="$HOME/.local/bin/soul-player"
+MAC_APP="/Applications/Soul Audio Player.app"
+APPIMAGE_BIN="$HOME/.local/bin/soul-audio-player"
 DESKTOP_FILE="$HOME/.local/share/applications/co.soulaudio.player.desktop"
 
 if [ "$MODE" = macos ]; then
-	DATA="$HOME/Library/Application Support/soul-player"
-	CACHE="$HOME/Library/Caches/soul-player"
+	DATA="$HOME/Library/Application Support/soul-audio-player"
+	CACHE="$HOME/Library/Caches/soul-audio-player"
 else
-	DATA="${XDG_CONFIG_HOME:-$HOME/.config}/soul-player"
-	CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/soul-player"
+	DATA="${XDG_CONFIG_HOME:-$HOME/.config}/soul-audio-player"
+	CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/soul-audio-player"
 fi
 
 # Stand-ins for a user's data in the app's folders, so "kept" and "purged" are
@@ -90,16 +90,16 @@ data_gone() {
 
 exe() {
 	case "$MODE" in
-		macos) echo "$MAC_APP/Contents/MacOS/soul-player" ;;
+		macos) echo "$MAC_APP/Contents/MacOS/soul-audio-player" ;;
 		appimage) echo "$APPIMAGE_BIN" ;;
-		*) hash -r 2>/dev/null || true; command -v soul-player || true ;;
+		*) hash -r 2>/dev/null || true; command -v soul-audio-player || true ;;
 	esac
 }
 
 installed_version() {
 	case "$MODE" in
-		deb) dpkg-query -W -f='${Version}' soul-player 2>/dev/null || true ;;
-		rpm) rpm -q --qf '%{VERSION}' soul-player 2>/dev/null || true ;;
+		deb) dpkg-query -W -f='${Version}' soul-audio-player 2>/dev/null || true ;;
+		rpm) rpm -q --qf '%{VERSION}' soul-audio-player 2>/dev/null || true ;;
 		macos) defaults read "$MAC_APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || true ;;
 		appimage) [ -x "$APPIMAGE_BIN" ] && echo present || true ;;
 	esac
@@ -118,23 +118,23 @@ check_runs() {
 	[ -n "$bin" ] && [ -x "$bin" ] || fail "no executable to run ($bin)"
 	reported=$(APPIMAGE_EXTRACT_AND_RUN=1 "$bin" --version 2>/dev/null) || fail "$bin --version exited non-zero"
 	case "$reported" in
-		"soul-player "*) ok "it runs: $reported" ;;
+		"soul-audio-player "*) ok "it runs: $reported" ;;
 		*) fail "--version printed: $reported" ;;
 	esac
-	[ -z "$WANT" ] || [ "$reported" = "soul-player $WANT" ] ||
-		fail "--version said '$reported', expected 'soul-player $WANT'"
+	[ -z "$WANT" ] || [ "$reported" = "soul-audio-player $WANT" ] ||
+		fail "--version said '$reported', expected 'soul-audio-player $WANT'"
 }
 
 check_installed() { # [expected version]
 	want=${1:-}
 	case "$MODE" in
-		deb) dpkg -s soul-player >/dev/null 2>&1 || fail "no soul-player package" ;;
-		rpm) rpm -q soul-player >/dev/null 2>&1 || fail "no soul-player package" ;;
+		deb) dpkg -s soul-audio-player >/dev/null 2>&1 || fail "no soul-audio-player package" ;;
+		rpm) rpm -q soul-audio-player >/dev/null 2>&1 || fail "no soul-audio-player package" ;;
 		macos)
 			[ -d "$MAC_APP" ] || fail "no app at $MAC_APP"
-			[ ! -e "/Applications/.Soul Player.app.installing" ] || fail "the staging copy was left behind"
+			[ ! -e "/Applications/.Soul Audio Player.app.installing" ] || fail "the staging copy was left behind"
 			# The installer must not leave its disk image mounted.
-			! hdiutil info | grep -q '/Volumes/Soul Player' || fail "the disk image is still mounted"
+			! hdiutil info | grep -q '/Volumes/Soul Audio Player' || fail "the disk image is still mounted"
 			;;
 		appimage)
 			bin=$APPIMAGE_BIN
@@ -154,7 +154,7 @@ check_installed() { # [expected version]
 			esac
 			[ -z "$arch_want" ] || [ "$machine" = "$arch_want" ] ||
 				fail "$bin is built for e_machine $machine, this is $(uname -m)"
-			[ ! -e "$HOME/.local/bin/.soul-player.new" ] || fail "the staging copy was left behind"
+			[ ! -e "$HOME/.local/bin/.soul-audio-player.new" ] || fail "the staging copy was left behind"
 			[ -f "$DESKTOP_FILE" ] || fail "no desktop entry"
 			;;
 	esac
@@ -169,8 +169,8 @@ check_installed() { # [expected version]
 
 check_removed() {
 	case "$MODE" in
-		deb) ! dpkg -s soul-player >/dev/null 2>&1 || fail "the package is still installed" ;;
-		rpm) ! rpm -q soul-player >/dev/null 2>&1 || fail "the package is still installed" ;;
+		deb) ! dpkg -s soul-audio-player >/dev/null 2>&1 || fail "the package is still installed" ;;
+		rpm) ! rpm -q soul-audio-player >/dev/null 2>&1 || fail "the package is still installed" ;;
 		macos) [ ! -e "$MAC_APP" ] || fail "$MAC_APP is still there" ;;
 		appimage)
 			[ ! -e "$APPIMAGE_BIN" ] || fail "$APPIMAGE_BIN is still there"
@@ -178,7 +178,7 @@ check_removed() {
 			;;
 	esac
 	case "$MODE" in
-		deb | rpm) hash -r 2>/dev/null || true; ! command -v soul-player >/dev/null 2>&1 || fail "soul-player is still on PATH" ;;
+		deb | rpm) hash -r 2>/dev/null || true; ! command -v soul-audio-player >/dev/null 2>&1 || fail "soul-audio-player is still on PATH" ;;
 	esac
 	ok "the app is gone"
 }

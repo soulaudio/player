@@ -3522,6 +3522,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "soul-audio-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "image",
+ "jsonwebtoken",
+ "postcard",
+ "rand",
+ "ring",
+ "rpassword",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "soul-player-backend",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "soul-audio-tags"
 version = "0.1.0"
 source = "git+https://github.com/soulaudio/core?branch=main#43c88dd8e91410aa69111a92a1274b5988e4e279"
@@ -3588,44 +3619,13 @@ dependencies = [
  "soul-audio-multicatalog",
  "soul-audio-organize",
  "soul-audio-playlist",
+ "soul-audio-server",
  "soul-player-backend",
- "soul-server",
  "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
  "unicode-normalization",
-]
-
-[[package]]
-name = "soul-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "argon2",
- "axum",
- "base64 0.22.1",
- "clap",
- "futures-util",
- "image",
- "jsonwebtoken",
- "postcard",
- "rand",
- "ring",
- "rpassword",
- "rust-embed",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "soul-player-backend",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tower-http",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

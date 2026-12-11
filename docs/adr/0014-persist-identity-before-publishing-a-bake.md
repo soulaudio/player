@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-09 (recorded; the decision predates this record)
-- Enforced by: `a_failing_persister_keeps_old_bytes_and_leaves_the_journal`, `an_in_root_move_records_the_journal_then_truncates_and_keeps_the_uid` in `crates/soul-player-host/src/lib.rs`; `core_index_keeps_its_source_uid_across_a_restart` in `crates/soul-server/src/index.rs`
+- Enforced by: `a_failing_persister_keeps_old_bytes_and_leaves_the_journal`, `an_in_root_move_records_the_journal_then_truncates_and_keeps_the_uid` in `crates/soul-player-host/src/lib.rs`; `core_index_keeps_its_source_uid_across_a_restart` in `crates/soul-audio-server/src/index.rs`
 
 ## Context
 

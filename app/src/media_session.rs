@@ -113,7 +113,7 @@ use crate::State;
 fn dbus_name() -> &'static str {
     crate::desktop_id()
 }
-const DISPLAY_NAME: &str = "Soul Player";
+const DISPLAY_NAME: &str = "Soul Audio Player";
 
 // ---- artwork --------------------------------------------------------------------
 //
@@ -228,12 +228,16 @@ pub(crate) fn now_playing_cover(
     })
 }
 
-/// Where now-playing covers are cached (`~/Library/Caches/soul-player/now-playing` on
-/// macOS), beside the remote cache. Not "Soul Player": on Windows the cache dir is
-/// `%LOCALAPPDATA%`, where `%LOCALAPPDATA%\Soul Player` is the per-user INSTALL dir, a
+/// Where now-playing covers are cached (`~/Library/Caches/soul-audio-player/now-playing` on
+/// macOS), beside the remote cache. Not "Soul Audio Player": on Windows the cache dir is
+/// `%LOCALAPPDATA%`, where `%LOCALAPPDATA%\Soul Audio Player` is the per-user INSTALL dir, a
 /// cache there survives the uninstaller (the release e2e caught that).
 fn artwork_dir() -> Option<std::path::PathBuf> {
-    Some(dirs::cache_dir()?.join("soul-player").join("now-playing"))
+    Some(
+        dirs::cache_dir()?
+            .join("soul-audio-player")
+            .join("now-playing"),
+    )
 }
 
 /// Owned track metadata to publish (strings owned because `MediaMetadata` borrows).
@@ -498,11 +502,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn file_urls_are_absolute_and_percent_encoded() {
-        let p =
-            std::path::Path::new("/Users/me/Library/Caches/Soul Player/now-playing/cover-1.jpg");
+        let p = std::path::Path::new(
+            "/Users/me/Library/Caches/Soul Audio Player/now-playing/cover-1.jpg",
+        );
         assert_eq!(
             file_url(p),
-            "file:///Users/me/Library/Caches/Soul%20Player/now-playing/cover-1.jpg"
+            "file:///Users/me/Library/Caches/Soul%20Audio%20Player/now-playing/cover-1.jpg"
         );
         let odd = std::path::Path::new("/tmp/AC#DC ?/Björk.png");
         assert_eq!(file_url(odd), "file:///tmp/AC%23DC%20%3F/Bj%C3%B6rk.png");
@@ -514,10 +519,10 @@ mod tests {
         // The Windows drive-letter branch (`Component::Prefix`) builds `file:///C:/…`,
         // the path this platform actually runs, previously exercised only under
         // `#[cfg(unix)]`, so Windows had zero coverage of its own branch.
-        let p = std::path::Path::new(r"C:\Users\me\Soul Player\now-playing\cover-1.jpg");
+        let p = std::path::Path::new(r"C:\Users\me\Soul Audio Player\now-playing\cover-1.jpg");
         assert_eq!(
             file_url(p),
-            "file:///C:/Users/me/Soul%20Player/now-playing/cover-1.jpg"
+            "file:///C:/Users/me/Soul%20Audio%20Player/now-playing/cover-1.jpg"
         );
         // Special characters in a drive path are still percent-encoded per segment.
         let odd = std::path::Path::new(r"C:\Music\AC#DC ?\Björk.png");
@@ -536,12 +541,13 @@ mod tests {
         // percent-encoding. The RFC `file_url` form (`file:///C:/…%20…`) leaves `/C:/…%20…`,
         // which Windows rejects with ERROR_BAD_PATHNAME (0x800700A1), the "art never reaches
         // the volume OSD" bug this guards against.
-        let p =
-            std::path::Path::new(r"C:\Users\a b\AppData\Local\soul-player\now-playing\cover-5.png");
+        let p = std::path::Path::new(
+            r"C:\Users\a b\AppData\Local\soul-audio-player\now-playing\cover-5.png",
+        );
         let url = cover_url_for_session(p);
         let after_trim = url.trim_start_matches("file://");
         assert_eq!(
-            after_trim, r"C:\Users\a b\AppData\Local\soul-player\now-playing\cover-5.png",
+            after_trim, r"C:\Users\a b\AppData\Local\soul-audio-player\now-playing\cover-5.png",
             "souvlaki feeds exactly this to GetFileFromPathAsync"
         );
         assert!(

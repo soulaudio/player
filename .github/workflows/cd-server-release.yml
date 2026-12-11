@@ -1,17 +1,17 @@
 name: CD - Server release
 
-# Releases the self-hostable `soul-server`: a multi-arch container image on GHCR
+# Releases the self-hostable `soul-audio-server`: a multi-arch container image on GHCR
 # plus standalone Linux binaries on a GitHub Release. Independent of the desktop
-# app's `release.yml` (which owns `v*` tags) -- this owns `soul-server-v*`.
+# app's `release.yml` (which owns `v*` tags) -- this owns `soul-audio-server-v*`.
 #
-# A push of a `soul-server-v<X.Y.Z>` tag (whose version must equal
-# crates/soul-server/Cargo.toml) builds and publishes for real. A manual
+# A push of a `soul-audio-server-v<X.Y.Z>` tag (whose version must equal
+# crates/soul-audio-server/Cargo.toml) builds and publishes for real. A manual
 # `workflow_dispatch` is always a dry run: it builds the amd64 image and
 # smoke-tests it (admin bootstrap + /v0/ping + /admin), and builds the binaries,
 # but pushes and publishes nothing.
 on:
   push:
-    tags: ["soul-server-v*"]
+    tags: ["soul-audio-server-v*"]
   workflow_dispatch: {}
 
 permissions:
@@ -21,7 +21,7 @@ permissions:
   attestations: write
 
 env:
-  IMAGE: ghcr.io/soulaudio/soul-server
+  IMAGE: ghcr.io/soulaudio/soul-audio-server
 
 jobs:
   guard:
@@ -37,11 +37,11 @@ jobs:
         name: Resolve version and mode
         run: |
           set -euo pipefail
-          MANIFEST=$(grep -m1 '^version' crates/soul-server/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          MANIFEST=$(grep -m1 '^version' crates/soul-audio-server/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           if [ "${{ github.event_name }}" = "push" ]; then
-            TAG_VERSION="${GITHUB_REF_NAME#soul-server-v}"
+            TAG_VERSION="${GITHUB_REF_NAME#soul-audio-server-v}"
             if [ "$TAG_VERSION" != "$MANIFEST" ]; then
-              echo "::error::tag ${GITHUB_REF_NAME} does not match crates/soul-server/Cargo.toml version $MANIFEST"
+              echo "::error::tag ${GITHUB_REF_NAME} does not match crates/soul-audio-server/Cargo.toml version $MANIFEST"
               exit 1
             fi
             echo "dry_run=false" >> "$GITHUB_OUTPUT"
@@ -49,7 +49,7 @@ jobs:
             echo "dry_run=true" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$MANIFEST" >> "$GITHUB_OUTPUT"
-          echo "Releasing soul-server $MANIFEST (dry_run=$([ "${{ github.event_name }}" = push ] && echo false || echo true))"
+          echo "Releasing soul-audio-server $MANIFEST (dry_run=$([ "${{ github.event_name }}" = push ] && echo false || echo true))"
 
   image:
     needs: guard
@@ -83,23 +83,23 @@ jobs:
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
-          file: crates/soul-server/Dockerfile
+          file: crates/soul-audio-server/Dockerfile
           platforms: linux/amd64
           load: true
-          tags: soul-server:ci
+          tags: soul-audio-server:ci
           build-args: VERSION=${{ needs.guard.outputs.version }}
       - name: Scan the image (dry run; Trivy, fixable HIGH/CRITICAL)
         if: needs.guard.outputs.dry_run == 'true'
         run: |
           trivy image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
-            --exit-code 1 --no-progress --format table soul-server:ci
+            --exit-code 1 --no-progress --format table soul-audio-server:ci
       - name: Smoke-test the image (dry run)
         if: needs.guard.outputs.dry_run == 'true'
         run: |
           set -euo pipefail
           docker run -d --name soul \
             -e SOUL_ADMIN_USER=admin -e SOUL_ADMIN_PASSWORD=smoke-pw \
-            -p 8080:8080 soul-server:ci
+            -p 8080:8080 soul-audio-server:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8080/v0/ping >/dev/null; then ok=1; break; fi
             sleep 1
@@ -119,10 +119,10 @@ jobs:
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
-          file: crates/soul-server/Dockerfile
+          file: crates/soul-audio-server/Dockerfile
           platforms: linux/amd64
           load: true
-          tags: soul-server:scan
+          tags: soul-audio-server:scan
           build-args: VERSION=${{ needs.guard.outputs.version }}
           cache-to: type=gha,mode=max
           cache-from: type=gha
@@ -130,7 +130,7 @@ jobs:
         if: needs.guard.outputs.dry_run == 'false'
         run: |
           trivy image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
-            --exit-code 1 --no-progress --format table soul-server:scan
+            --exit-code 1 --no-progress --format table soul-audio-server:scan
 
       # Real release: build + push both arches as one multi-arch manifest.
       - name: Build and push multi-arch image
@@ -139,7 +139,7 @@ jobs:
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
-          file: crates/soul-server/Dockerfile
+          file: crates/soul-audio-server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
@@ -175,24 +175,24 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: crates/soul-server/admin-ui/package-lock.json
+          cache-dependency-path: crates/soul-audio-server/admin-ui/package-lock.json
       - name: Build the admin UI
-        working-directory: crates/soul-server/admin-ui
+        working-directory: crates/soul-audio-server/admin-ui
         run: |
           npm ci
           npm run build
       - uses: Swatinem/rust-cache@v2.9.3
       - name: Build the release binary (UI embedded)
-        run: cargo build --release --locked -p soul-server
+        run: cargo build --release --locked -p soul-audio-server
       - name: Package the archive
         run: |
           set -euo pipefail
           VER="${{ needs.guard.outputs.version }}"
-          NAME="soul-server-${VER}-linux-${{ matrix.arch }}"
+          NAME="soul-audio-server-${VER}-linux-${{ matrix.arch }}"
           mkdir -p "stage/${NAME}"
-          cp target/release/soul-server "stage/${NAME}/"
-          cp crates/soul-server/packaging/docker-config.toml "stage/${NAME}/config.example.toml"
-          cp crates/soul-server/README.md "stage/${NAME}/README.md"
+          cp target/release/soul-audio-server "stage/${NAME}/"
+          cp crates/soul-audio-server/packaging/docker-config.toml "stage/${NAME}/config.example.toml"
+          cp crates/soul-audio-server/README.md "stage/${NAME}/README.md"
           cp docs/SERVER.md "stage/${NAME}/SERVER.md"
           cp LICENSE "stage/${NAME}/LICENSE"
           tar -C stage -czf "${NAME}.tar.gz" "${NAME}"
@@ -232,7 +232,7 @@ jobs:
           # Draft first so a partial upload is never visible, then flip live. Not
           # marked --latest: the desktop app's v* release owns that pointer.
           gh release create "$TAG" \
-            --title "soul-server v${VER}" \
+            --title "soul-audio-server v${VER}" \
             --generate-notes \
             --draft \
             --latest=false \

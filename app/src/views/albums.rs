@@ -451,7 +451,7 @@ fn albums_skeleton(s: &State, p: &Palette, pane: f32) -> El {
 }
 
 /// The Albums page: an always-visible search box above a responsive grid of
-/// album cards, scrolled vertically. Mirrors the original soul-player's
+/// album cards, scrolled vertically. Mirrors the original Soul Audio Player's
 /// per-page search (and the genre-detail page's own search box, which this
 /// copies the styling of).
 pub fn albums_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {

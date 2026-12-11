@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/soul-player-backend", "crates/soul-server", "xtask"]
+members = ["crates/soul-player-backend", "crates/soul-audio-server", "xtask"]
 # `alloc-probe` is a standalone leaf crate with its own `[workspace]` (a dev-only
 # allocation probe). The backend dev-depends on it by path for the
 # `bench_data_pipeline_at_scale` profiling run; since it lives inside this

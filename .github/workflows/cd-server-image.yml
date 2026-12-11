@@ -1,6 +1,6 @@
 name: CD - Server image
 
-# Keeps the soul-server container build honest: builds the image and proves it
+# Keeps the soul-audio-server container build honest: builds the image and proves it
 # runs (admin bootstrap + /v0/ping + /admin). Scoped to the inputs that can break
 # the image build chain (the Dockerfile, the UI-embed glue, the serve entrypoint,
 # the locked deps), so ordinary UI/code changes -- already covered by the `rust`
@@ -9,20 +9,20 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/soul-server/Dockerfile'
-      - 'crates/soul-server/Dockerfile.dockerignore'
-      - 'crates/soul-server/packaging/**'
-      - 'crates/soul-server/src/bin/**'
-      - 'crates/soul-server/src/admin_ui.rs'
+      - 'crates/soul-audio-server/Dockerfile'
+      - 'crates/soul-audio-server/Dockerfile.dockerignore'
+      - 'crates/soul-audio-server/packaging/**'
+      - 'crates/soul-audio-server/src/bin/**'
+      - 'crates/soul-audio-server/src/admin_ui.rs'
       - 'Cargo.lock'
       - '.github/workflows/cd-server-image.yml'
   pull_request:
     paths:
-      - 'crates/soul-server/Dockerfile'
-      - 'crates/soul-server/Dockerfile.dockerignore'
-      - 'crates/soul-server/packaging/**'
-      - 'crates/soul-server/src/bin/**'
-      - 'crates/soul-server/src/admin_ui.rs'
+      - 'crates/soul-audio-server/Dockerfile'
+      - 'crates/soul-audio-server/Dockerfile.dockerignore'
+      - 'crates/soul-audio-server/packaging/**'
+      - 'crates/soul-audio-server/src/bin/**'
+      - 'crates/soul-audio-server/src/admin_ui.rs'
       - 'Cargo.lock'
       - '.github/workflows/cd-server-image.yml'
 
@@ -45,15 +45,15 @@ jobs:
         run: |
           curl -sSL -o /usr/local/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64"
           chmod +x /usr/local/bin/hadolint
-          hadolint --failure-threshold error crates/soul-server/Dockerfile
+          hadolint --failure-threshold error crates/soul-audio-server/Dockerfile
       - name: Build the amd64 image
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
-          file: crates/soul-server/Dockerfile
+          file: crates/soul-audio-server/Dockerfile
           platforms: linux/amd64
           load: true
-          tags: soul-server:ci
+          tags: soul-audio-server:ci
           build-args: VERSION=ci
       # Scan the built image for KNOWN, FIXABLE HIGH/CRITICAL CVEs (OS packages
       # and the Rust binary's statically-linked deps). `--ignore-unfixed` so a
@@ -71,13 +71,13 @@ jobs:
             --exit-code 1 \
             --no-progress \
             --format table \
-            soul-server:ci
+            soul-audio-server:ci
       - name: Smoke-test
         run: |
           set -euo pipefail
           docker run -d --name soul \
             -e SOUL_ADMIN_USER=admin -e SOUL_ADMIN_PASSWORD=smoke-pw \
-            -p 8080:8080 soul-server:ci
+            -p 8080:8080 soul-audio-server:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8080/v0/ping >/dev/null; then ok=1; break; fi
             sleep 1

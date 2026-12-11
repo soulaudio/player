@@ -9,7 +9,7 @@ Desktop installers are produced with [cargo-packager](https://github.com/crabneb
 ```sh
 cargo install cargo-packager          # once
 cd app
-cargo packager --release              # → target/release/soul-player_<ver>_x64-setup.exe
+cargo packager --release              # → target/release/soul-audio-player_<ver>_x64-setup.exe
 ```
 
 The build uses `app`'s pinned nightly (`rust-toolchain.toml`); cargo-packager
@@ -22,8 +22,8 @@ downloads `makensis` on first run. Output on Windows is an **NSIS setup `.exe`**
 ```sh
 cd app
 cargo build --release                 # cargo-packager packages, it doesn't build
-cargo packager --release -f app       # → target/release/Soul Player.app
-cargo packager --release -f dmg       # → target/release/Soul Player_<ver>_aarch64.dmg
+cargo packager --release -f app       # → target/release/Soul Audio Player.app
+cargo packager --release -f dmg       # → target/release/Soul Audio Player_<ver>_aarch64.dmg
 ```
 
 The bundle identity (`co.soulaudio.player`, category Music) comes from
@@ -39,7 +39,7 @@ Gatekeeper still blocks the first launch of a download (see *Shipping unsigned*)
 Developer ID signing + notarization come later (Apple Developer account).
 
 Check a packaged DMG the way the release does:
-`.github/scripts/verify-macos-bundle.sh <version> arm64 "target/release/Soul Player_<ver>_aarch64.dmg"`
+`.github/scripts/verify-macos-bundle.sh <version> arm64 "target/release/Soul Audio Player_<ver>_aarch64.dmg"`
 (signature, architecture, identity, version, icon, DMG layout, and a headless launch).
 
 ## Linux (.deb, .rpm, AppImage, Flatpak)
@@ -64,7 +64,7 @@ disagrees with the window's `app_id` silently costs the icon.
 
 ### The package name, and what the rename did and did not change
 
-Every Linux package is `soul-player`. The crate stays `soul-player-rune`:
+Every Linux package is `soul-audio-player`. The crate stays `soul-player-rune`:
 "rune" names this UI head, which means nothing to someone installing a music
 player, so it is kept to places only developers see (the crate, `cargo test
 -p`, the `nix develop .#rune` shell).
@@ -75,19 +75,19 @@ Two different names come from two different places, and conflating them is easy:
 |---|---|---|
 | `.deb`/AppImage/NSIS **filename** | main binary's name | **yes** |
 | installed binary, desktop entry, MPRIS suffix | main binary's name | **yes** |
-| `.deb` **`Package:`** field | kebab-cased `product-name` | no, always `soul-player` |
+| `.deb` **`Package:`** field | kebab-cased `product-name` | no, always `soul-audio-player` |
 | `.rpm` package name | `[package.metadata.generate-rpm] name` | no |
 
 So **no package was ever renamed**, and neither the `.deb` nor the `.rpm` needs
 `Provides`/`Conflicts`/`Replaces` or `Obsoletes`: do not add them. The
 published 0.4.2 `.deb` settles it: the file is
-`soul-player-rune_0.4.2_amd64.deb` and inside it is `Package: soul-player`.
+`soul-player-rune_0.4.2_amd64.deb` and inside it is `Package: soul-audio-player`.
 
 What the rename actually does is move `/usr/bin/soul-player-rune` to
-`/usr/bin/soul-player` *within* one package, and both package managers drop
+`/usr/bin/soul-audio-player` *within* one package, and both package managers drop
 paths a new version no longer ships. Verified in containers rather than
 reasoned about: install the published package, upgrade to the renamed build,
-and exactly one binary and one desktop entry remain (`Unpacking soul-player
+and exactly one binary and one desktop entry remain (`Unpacking soul-audio-player
 over (0.4.2)` on Debian; the same on Fedora with `rpm -U`).
 
 This was originally built the other way round, on the assumption that
@@ -137,7 +137,7 @@ evidence:
 
 ```sh
 podman run --rm -v "$PWD/app/target/release:/w:z" ubuntu:24.04 \
-  bash -c 'apt-get update -qq && apt-get install -y -qq /w/*.deb && soul-player --help'
+  bash -c 'apt-get update -qq && apt-get install -y -qq /w/*.deb && soul-audio-player --help'
 ```
 
 The release pipeline does this for real on every platform, and its Flatpak step
@@ -276,7 +276,7 @@ has nothing to do with Apple/Microsoft code-signing:
   `.signing/` (git-ignored) and as a CI secret. Signs every release. Never
   committed.
 
-The keypair already exists in `.signing/soul-player-updater.key{,.pub}` (created
+The keypair already exists in `.signing/soul-audio-player-updater.key{,.pub}` (created
 without a password). To rotate it: regenerate, replace `PUBKEY`, and update the
 secrets: note that **users on the old key can't auto-update to a build signed
 with a new key**, so rotate only with a plan (e.g. a one-time manual download).
@@ -333,7 +333,7 @@ published one, every upgrade path quietly tests nothing, each in its own way:
 None of those announce themselves as skipped; two of them look like a clean
 pass. A rename shipped this way would leave the old binary beside the new one
 on Windows and nobody would learn it from a green dry run, which is exactly
-what happened while preparing the `soul-player` rename, three times, before the
+what happened while preparing the `soul-audio-player` rename, three times, before the
 version was bumped.
 
 `.github/workflows/cd-release.yml` then runs, stage by stage, nothing reaches users
@@ -368,7 +368,7 @@ always points at the newest release, so the endpoint never changes.
 
 | Secret | Value |
 | --- | --- |
-| `UPDATER_PRIVATE_KEY` | the **contents** of `.signing/soul-player-updater.key` |
+| `UPDATER_PRIVATE_KEY` | the **contents** of `.signing/soul-audio-player-updater.key` |
 | `UPDATER_KEY_PASSWORD` | the key's password, **empty** for the current key |
 
 **Manual rollback** of a published release (outside the workflow):
@@ -380,7 +380,7 @@ We don't pay for OS code-signing yet, so first-run has friction. **Auto-update i
 unaffected**: the updater downloads programmatically (no "mark of the web" /
 quarantine), so updates after the first install are silent on every OS.
 
-- **Linux (AppImage)**: no gatekeeper. `chmod +x Soul-Player*.AppImage && ./…`.
+- **Linux (AppImage)**: no gatekeeper. `chmod +x soul-audio-player*.AppImage && ./…`.
   Clean; ship as-is.
 - **Windows (NSIS `.exe`)**, SmartScreen shows *"Windows protected your PC /
   unknown publisher"* on the **first** manual download. Users click **More info
@@ -389,7 +389,7 @@ quarantine), so updates after the first install are silent on every OS.
 - **macOS (unsigned `.app`)**, Gatekeeper **blocks** first launch, and macOS 15
   removed the right-click-Open shortcut. Users open **System Settings → Privacy
   & Security → Open Anyway**, or run
-  `xattr -dr com.apple.quarantine "/Applications/Soul Player.app"`. Treat macOS
+  `xattr -dr com.apple.quarantine "/Applications/Soul Audio Player.app"`. Treat macOS
   as an advanced channel until notarized.
 
 This is how other small/open-source apps ship without signing, a documented

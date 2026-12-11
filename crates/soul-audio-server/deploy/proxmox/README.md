@@ -14,7 +14,7 @@ guide in `docs/SERVER.md`.
 ## Usage
 
 ```hcl
-module "soul_server" {
+module "soul_audio_server" {
   source         = "git::https://github.com/soulaudio/player.git//crates/soul-audio-server/deploy/proxmox?ref=soul-audio-server-v0.1.0"
   proxmox_node   = "pve"
   storage_name   = "local-lvm"
@@ -23,7 +23,7 @@ module "soul_server" {
   vm_ip          = "192.168.1.180"
   gateway        = "192.168.1.1"
   ssh_public_key = file("~/.ssh/id_ed25519.pub")
-  nfs_export     = "192.168.1.100:/mnt/storage/soul-server"
+  nfs_export     = "192.168.1.100:/mnt/storage/soul-audio-server"
   admin_user     = "admin"
   admin_password = var.soul_admin_password
 }

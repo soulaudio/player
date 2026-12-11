@@ -1,0 +1,39 @@
+name: CI - Server infra
+
+# Validates the reusable soul-audio-server Proxmox Terraform module: fmt +
+# validate only, no credentials and no apply. Path-filtered to the module, so it
+# runs only when the module changes and is not part of the ci-main aggregator.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/soul-audio-server/deploy/**"
+      - ".github/workflows/ci-server-infra.yml"
+  pull_request:
+    paths:
+      - "crates/soul-audio-server/deploy/**"
+      - ".github/workflows/ci-server-infra.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: crates/soul-audio-server/deploy/proxmox
+
+jobs:
+  module:
+    name: validate the Proxmox module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: hashicorp/setup-terraform@v3.1.2
+        with:
+          terraform_version: 1.13.3
+          terraform_wrapper: false
+      - name: Format
+        run: terraform fmt -check -recursive -diff
+      - name: Validate
+        run: |
+          terraform init -backend=false
+          terraform validate

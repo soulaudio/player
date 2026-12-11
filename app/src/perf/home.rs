@@ -86,7 +86,7 @@ fn count_home_tiles(rt: &Runtime<State>) -> usize {
 /// runner-independent STRUCTURAL invariant, not a timing figure, so (per the suite's
 /// assert-guard doctrine) it is asserted UNCONDITIONALLY, in both debug and release,
 /// like `queue::bench_pr_queue_steady_tick_memo`. Run with:
-///   `cargo test -p soul-player-rune --bin soul-player bench_pr_home_pick_memo_holds -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --bin soul-audio-player bench_pr_home_pick_memo_holds -- --ignored --nocapture`.
 #[test]
 #[ignore = "exercises the full home_picks harness; run explicitly"]
 fn bench_pr_home_pick_memo_holds() {
@@ -128,7 +128,7 @@ fn bench_pr_home_pick_memo_holds() {
 /// `Rc<HomePicks>` (a refcount bump, no heap allocation). Per the suite convention, both
 /// ratio gates are guarded to release builds, mirroring `nav::bench_pr_nav_search_alloc`.
 /// Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_home_pick_alloc_sublinear -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_pr_home_pick_alloc_sublinear -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_home_pick_alloc_sublinear() {
@@ -186,7 +186,7 @@ fn bench_pr_home_pick_alloc_sublinear() {
 /// bento, not the cold-first-visit skeleton. This is a STRUCTURAL invariant that holds
 /// in both debug and release builds, so it is asserted UNCONDITIONALLY, mirrored on
 /// `nav::bench_pr_nav_browse_windowed`. Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_home_render_windowed -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_pr_home_render_windowed -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_home_render_windowed() {
@@ -220,7 +220,7 @@ fn bench_pr_home_render_windowed() {
 /// render-tile-count and frame-time numbers reported (not gated) at the scale where a
 /// memo or windowing regression would actually show up. `#[ignore]` (slow: it builds a
 /// million synthetic tracks); run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_nightly_home_1m -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_nightly_home_1m -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_nightly_home_1m() {
@@ -276,7 +276,7 @@ fn bench_nightly_home_1m() {
 /// when the library directory is absent, and its passes are NON-gated baselines (no
 /// budget assert), so it never flakes a CI that lacks the library. Mirrors
 /// `nav::bench_real_nav_first_paint` exactly. Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_real_home_first_paint -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_real_home_first_paint -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_real_home_first_paint() {

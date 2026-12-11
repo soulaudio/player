@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Rune (native GPU) UI head for Soul Player, over soul-player-host."
+description = "Rune (native GPU) UI head for Soul Audio Player, over soul-player-host."
 
 [[bin]]
 # The USER-VISIBLE name, and deliberately not the crate's. This name becomes
@@ -14,14 +14,14 @@ description = "Rune (native GPU) UI head for Soul Player, over soul-player-host.
 # (`package/deb/mod.rs`: `format!("{}_{}_{}", config.main_binary_name()?, ..)`).
 #
 # It does NOT set the .deb's `Package:` field: that is the kebab-cased
-# `product-name` below, and has read `soul-player` all along. Worth stating
+# `product-name` below, and has read `soul-audio-player` all along. Worth stating
 # because assuming otherwise produced a whole unnecessary package-transition
 # apparatus here before the published 0.4.2 .deb disproved it.
 #
 # "rune" is the internal name of this UI head, which means nothing to anyone
 # installing a music player, so it stays on the crate (`[package] name` above,
 # where only developers see it) and never reaches a package.
-name = "soul-player"
+name = "soul-audio-player"
 path = "src/main.rs"
 
 [workspace]
@@ -121,7 +121,7 @@ lto = "thin"
 strip = true
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "33cf66c732ce38e3d3b0de5395bdc584c776d9bb", features = ["native-file-dialog", "tooling"] }
 # Rune's parley stack pulls parley_engine WITHOUT its `complex-scripts` feature,
 # so CJK (Chinese/Japanese) text hits `new_for_non_complex_scripts` and logs
 # "No segmentation model for complex script". We don't use parley_engine
@@ -251,7 +251,7 @@ windows-registry = "0.6"
 # release CI are the deferred half of Phase 3. Build:  cargo packager --release
 # (from app). name/version/authors come from [package] above.
 [package.metadata.packager]
-product-name = "Soul Player"
+product-name = "Soul Audio Player"
 identifier = "co.soulaudio.player"
 # What a USER is shown, so it must not be the `[package] description`, that one
 # names the crate's role in this workspace ("Rune (native GPU) UI head for Soul
@@ -271,7 +271,7 @@ authors = ["datadir s. r. o. <hello@datadir.co>"]
 # one-line `description` above is the summary; without this the control file
 # carries a literal "(none)" as the body.
 long-description = """
-Soul Player is a native desktop music player for local and remote libraries,
+Soul Audio Player is a native desktop music player for local and remote libraries,
 with a GPU-rendered interface and an all-Rust audio engine, no web view.
 
 It plays every format the engine decodes (FLAC, ALAC, WavPack, AIFF, MPEG
@@ -288,7 +288,7 @@ category = "Music"
 # macOS gets a proper `.icns` (the mark on a rounded tile, 16–1024 px; see icons/macos/).
 icons = ["icons/icon.ico", "icons/128x128.png", "icons/macos/icon.icns"]
 formats = ["nsis"]
-# File associations ("Open With → Soul Player") wait for Rune's open-files hook
+# File associations ("Open With → Soul Audio Player") wait for Rune's open-files hook
 # (anomalyco/rune#157): receiving Finder's open-documents event needs AppKit code the app
 # won't carry itself (`unsafe_code = "forbid"`). `open_files` already handles the files once
 # they arrive; launch arguments work today. The removed setup is in git history (#265).
@@ -305,7 +305,7 @@ formats = ["nsis"]
 # runs it. The renamed build then lands BESIDE the old executable and the
 # install directory keeps both indefinitely, with the stale 0.4.2 binary still
 # launchable. The release e2e caught exactly that: "expected one app exe ...
-# found [soul-player-rune.exe, soul-player.exe]".
+# found [soul-player-rune.exe, soul-audio-player.exe]".
 #
 # Shortcuts need no equivalent: they are named `${PRODUCTNAME}.lnk` ("Soul
 # Player.lnk"), which the rename did not touch, and the install recreates them
@@ -317,6 +317,7 @@ formats = ["nsis"]
 preinstall-section = '''
 Section PreinstallRemoveRenamedBinary
   Delete "$INSTDIR\soul-player-rune.exe"
+  Delete "$INSTDIR\soul-player.exe"
 SectionEnd
 '''
 
@@ -325,7 +326,7 @@ SectionEnd
 # `/usr/share/doc/<package>/copyright`; `lintian` reports its absence as an
 # error. DEP-5 machine-readable format, pointing at the system copy of
 # Apache-2.0 as policy prefers.
-files = { "../packaging/deb/copyright" = "/usr/share/doc/soul-player/copyright", "../packaging/deb/generated/changelog.gz" = "/usr/share/doc/soul-player/changelog.gz" }
+files = { "../packaging/deb/copyright" = "/usr/share/doc/soul-audio-player/copyright", "../packaging/deb/generated/changelog.gz" = "/usr/share/doc/soul-audio-player/changelog.gz" }
 # "sound" is the Debian section for audio players (policy §B.4 / the archive's
 # own `sound` section, where every other music player lives).
 section = "sound"
@@ -396,8 +397,8 @@ depends = [
 # NOTE: no `Provides`/`Conflicts`/`Replaces`, for two separate reasons.
 #
 # They are not NEEDED: `Package:` is the kebab-cased `product-name`, so it has
-# been `soul-player` since before the binary rename (the published 0.4.2 .deb
-# is named soul-player-rune_0.4.2_amd64.deb and carries `Package: soul-player`).
+# been `soul-audio-player` since before the binary rename (the published 0.4.2 .deb
+# is named soul-player-rune_0.4.2_amd64.deb and carries `Package: soul-audio-player`).
 # The rename moves a file within one package, which dpkg handles by removing
 # paths the new version no longer ships.
 #
@@ -413,7 +414,7 @@ depends = [
 # RPM is built by `cargo-generate-rpm` from the same staged files the .deb
 # produced, see packaging/build-linux.sh and packaging/stage-linux.sh.
 [package.metadata.generate-rpm]
-name = "soul-player"
+name = "soul-audio-player"
 summary = "Play your music library, gapless, bit-perfect playback"
 license = "Apache-2.0"
 url = "https://github.com/soulaudio/player"
@@ -421,10 +422,10 @@ url = "https://github.com/soulaudio/player"
 # build script already produced; the desktop entry and icon come out of the
 # .deb so the two packages cannot disagree about the app's identity.
 assets = [
-    { source = "target/release/soul-player", dest = "/usr/bin/soul-player", mode = "755" },
-    { source = "target/release/linux-stage/soul-player.desktop", dest = "/usr/share/applications/soul-player.desktop", mode = "644" },
-    { source = "target/release/linux-stage/soul-player.png", dest = "/usr/share/icons/hicolor/128x128/apps/soul-player.png", mode = "644" },
-    { source = "../LICENSE", dest = "/usr/share/licenses/soul-player/LICENSE", mode = "644", doc = true },
+    { source = "target/release/soul-audio-player", dest = "/usr/bin/soul-audio-player", mode = "755" },
+    { source = "target/release/linux-stage/soul-audio-player.desktop", dest = "/usr/share/applications/soul-audio-player.desktop", mode = "644" },
+    { source = "target/release/linux-stage/soul-audio-player.png", dest = "/usr/share/icons/hicolor/128x128/apps/soul-audio-player.png", mode = "644" },
+    { source = "../LICENSE", dest = "/usr/share/licenses/soul-audio-player/LICENSE", mode = "644", doc = true },
 ]
 
 # RPM's dependency names differ from Debian's for nearly every library, so this

@@ -435,7 +435,7 @@ jobs:
 
   admin-ui:
     name: admin UI (build + test)
-    # The soul-server admin UI is an npm/Vite project embedded into the binary
+    # The soul-audio-server admin UI is an npm/Vite project embedded into the binary
     # by rust-embed. The Rust `rust` job compiles the server with
     # `#[allow_missing]`, so it is green without a build; this job type-checks,
     # unit-tests, and production-builds the frontend so a broken UI fails CI.
@@ -443,14 +443,14 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: crates/soul-server/admin-ui
+        working-directory: crates/soul-audio-server/admin-ui
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v5.0.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: crates/soul-server/admin-ui/package-lock.json
+          cache-dependency-path: crates/soul-audio-server/admin-ui/package-lock.json
       - run: npm ci
       - name: Type-check, unit test, build
         run: npm run build && npm test

@@ -110,7 +110,10 @@ fn apps_dirs() -> Vec<PathBuf> {
 
 /// Whether this user can create files in `dir` (std has no `access(2)`).
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".soul-player-write-test-{}", std::process::id()));
+    let probe = dir.join(format!(
+        ".soul-audio-player-write-test-{}",
+        std::process::id()
+    ));
     match std::fs::File::create(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
@@ -328,9 +331,9 @@ mod tests {
     fn the_bundle_is_found_from_its_executable() {
         assert_eq!(
             bundle_of(&p(
-                "/Applications/Soul Player.app/Contents/MacOS/soul-player-rune"
+                "/Applications/Soul Audio Player.app/Contents/MacOS/soul-player-rune"
             )),
-            Some(p("/Applications/Soul Player.app"))
+            Some(p("/Applications/Soul Audio Player.app"))
         );
         assert_eq!(bundle_of(&p("/usr/local/bin/soul-player-rune")), None);
     }
@@ -338,35 +341,41 @@ mod tests {
     #[test]
     fn places_are_told_apart() {
         let apps = [p("/Applications"), p("/Users/me/Applications")];
-        let mounts = [p("/Volumes/Soul Player"), p("/private/tmp/e2e/mnt")];
+        let mounts = [p("/Volumes/Soul Audio Player"), p("/private/tmp/e2e/mnt")];
         let at = |b: &str| classify(&p(b), &mounts, &apps);
-        assert_eq!(at("/Applications/Soul Player.app"), Place::Installed);
+        assert_eq!(at("/Applications/Soul Audio Player.app"), Place::Installed);
         assert_eq!(
-            at("/Users/me/Applications/Soul Player.app"),
+            at("/Users/me/Applications/Soul Audio Player.app"),
             Place::Installed
         );
-        assert_eq!(at("/Applications/Audio/Soul Player.app"), Place::Installed);
         assert_eq!(
-            at("/Volumes/Soul Player/Soul Player.app"),
+            at("/Applications/Audio/Soul Audio Player.app"),
+            Place::Installed
+        );
+        assert_eq!(
+            at("/Volumes/Soul Audio Player/Soul Audio Player.app"),
             Place::DiskImage {
-                mount: p("/Volumes/Soul Player")
+                mount: p("/Volumes/Soul Audio Player")
             }
         );
         // A disk image mounted anywhere, not only under /Volumes.
         assert_eq!(
-            at("/private/tmp/e2e/mnt/Soul Player.app"),
+            at("/private/tmp/e2e/mnt/Soul Audio Player.app"),
             Place::DiskImage {
                 mount: p("/private/tmp/e2e/mnt")
             }
         );
         assert_eq!(
-            at("/private/var/folders/x/T/AppTranslocation/ABC-123/d/Soul Player.app"),
+            at("/private/var/folders/x/T/AppTranslocation/ABC-123/d/Soul Audio Player.app"),
             Place::Translocated
         );
-        assert_eq!(at("/Users/me/Downloads/Soul Player.app"), Place::Elsewhere);
+        assert_eq!(
+            at("/Users/me/Downloads/Soul Audio Player.app"),
+            Place::Elsewhere
+        );
         // A volume that merely starts with a mount's name isn't on it.
         assert_eq!(
-            at("/Volumes/Soul Player 2/Soul Player.app"),
+            at("/Volumes/Soul Audio Player 2/Soul Audio Player.app"),
             Place::Elsewhere
         );
         assert!(!Place::Translocated.updatable());
@@ -375,20 +384,20 @@ mod tests {
 
     #[test]
     fn keep_here_silences_a_custom_folder_but_never_a_disk_image() {
-        let b = p("/Users/me/Downloads/Soul Player.app");
-        let kept = Some("/Users/me/Downloads/Soul Player.app");
+        let b = p("/Users/me/Downloads/Soul Audio Player.app");
+        let kept = Some("/Users/me/Downloads/Soul Audio Player.app");
         assert!(should_offer(&b, &Place::Elsewhere, None));
         assert!(!should_offer(&b, &Place::Elsewhere, kept));
         assert!(should_offer(
             &b,
             &Place::Elsewhere,
-            Some("/Users/me/Desktop/Soul Player.app")
+            Some("/Users/me/Desktop/Soul Audio Player.app")
         ));
         let dmg = Place::DiskImage {
-            mount: p("/Volumes/Soul Player"),
+            mount: p("/Volumes/Soul Audio Player"),
         };
         assert!(should_offer(
-            &p("/Volumes/Soul Player/Soul Player.app"),
+            &p("/Volumes/Soul Audio Player/Soul Audio Player.app"),
             &dmg,
             kept
         ));
@@ -409,7 +418,7 @@ mod tests {
 					<key>dev-entry</key>
 					<string>/dev/disk4s1</string>
 					<key>mount-point</key>
-					<string>/Volumes/Soul Player &amp; Co</string>
+					<string>/Volumes/Soul Audio Player &amp; Co</string>
 				</dict>
 				<dict>
 					<key>dev-entry</key>
@@ -420,7 +429,10 @@ mod tests {
 	</array>
 </dict>
 </plist>"#;
-        assert_eq!(mount_points(plist), vec![p("/Volumes/Soul Player & Co")]);
+        assert_eq!(
+            mount_points(plist),
+            vec![p("/Volumes/Soul Audio Player & Co")]
+        );
         assert!(mount_points("").is_empty());
     }
 
@@ -440,21 +452,24 @@ mod tests {
         }
         let work = Cleanup(root);
         let work = &work;
-        let src = work.0.as_path().join("src/Soul Player.app/Contents/MacOS");
+        let src = work
+            .0
+            .as_path()
+            .join("src/Soul Audio Player.app/Contents/MacOS");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("soul-player-rune"), b"new").unwrap();
         let apps = work.0.as_path().join("Applications");
-        let old = apps.join("Soul Player.app/Contents/MacOS");
+        let old = apps.join("Soul Audio Player.app/Contents/MacOS");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("soul-player-rune"), b"old").unwrap();
-        let bundle = work.0.as_path().join("src/Soul Player.app");
+        let bundle = work.0.as_path().join("src/Soul Audio Player.app");
         let _ = std::process::Command::new("/usr/bin/xattr")
             .args(["-w", "com.apple.quarantine", "0081;00000000;Safari;"])
             .arg(&bundle)
             .status();
 
         let dest = move_into(&bundle, &apps).unwrap();
-        assert_eq!(dest, apps.join("Soul Player.app"));
+        assert_eq!(dest, apps.join("Soul Audio Player.app"));
         assert_eq!(
             std::fs::read(dest.join("Contents/MacOS/soul-player-rune")).unwrap(),
             b"new"
@@ -471,6 +486,9 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(leftovers, vec![std::ffi::OsString::from("Soul Player.app")]);
+        assert_eq!(
+            leftovers,
+            vec![std::ffi::OsString::from("Soul Audio Player.app")]
+        );
     }
 }

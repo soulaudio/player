@@ -18,7 +18,7 @@ mkdir -p "$out"
 
 # The Rune head is a nested nightly workspace; its toolchain resolves from CWD.
 ( cd "$root/app" && cargo build )
-exe="$root/app/target/debug/soul-player"
+exe="$root/app/target/debug/soul-audio-player"
 [ -f "$exe.exe" ] && exe="$exe.exe"
 
 # The app expects a native path; convert from the MSYS path on Windows.

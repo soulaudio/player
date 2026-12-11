@@ -1,4 +1,4 @@
-//! The old soul-player Day/Night palettes as Rune colors, selected by system theme.
+//! The old Soul Audio Player Day/Night palettes as Rune colors, selected by system theme.
 #![forbid(unsafe_code)]
 
 use rune::Color;

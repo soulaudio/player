@@ -110,7 +110,7 @@ when they first loaded the page, somewhere no purge can reach.
 ## If an apply fails on the zone name
 
 Storage and pull zone names are globally unique across all of Bunny, and a
-deleted name stays reserved for hours. If `soul-player-site` is ever taken or
+deleted name stays reserved for hours. If `soul-audio-player-site` is ever taken or
 stuck, set `-var site_name=soulaudio-player-site-2` and re-apply. The same
 thing is why the datum site in the infrastructure repo lives at
 `datadir-datum-site-5`.

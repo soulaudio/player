@@ -190,7 +190,7 @@ fn queue_op_latency_run(label: &str, mut s: State) {
 /// Routed on Home to isolate the sidebar rail. Covers are warmed (`media.settle`) so a steady
 /// tick has no pending decode and the memo holds. `#[ignore]`, release-gated (a debug build is
 /// ~50-100x slower, so it only REPORTS there); run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_queue_op_latency -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_pr_queue_op_latency -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_queue_op_latency() {
@@ -207,7 +207,7 @@ fn bench_pr_queue_op_latency() {
 /// PR-tier bench stays purely synthetic. Self-skips (printing a SKIP line) when
 /// `SOUL_MEDIA_BENCH_LIB` (default `E:/audio-library`) is absent. Run with
 /// `cargo xtask perf --tier pr --local`, or directly:
-/// `cargo test -p soul-player-rune --release --bin soul-player bench_real_queue_op_latency -- --ignored --nocapture`.
+/// `cargo test -p soul-player-rune --release --bin soul-audio-player bench_real_queue_op_latency -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_real_queue_op_latency() {
@@ -271,7 +271,7 @@ fn populated_queue_runtime(up_next_n: usize, context_n: usize) -> Runtime<State>
 /// invariant, not a timing figure, so (per the suite's assert-guard doctrine) it is asserted
 /// UNCONDITIONALLY, in both debug and release (unlike the 16 ms budget in
 /// `bench_pr_queue_op_latency`, which only means something release-side). Run with:
-///   `cargo test -p soul-player-rune --bin soul-player bench_pr_queue_steady_tick_memo -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --bin soul-audio-player bench_pr_queue_steady_tick_memo -- --ignored --nocapture`.
 #[test]
 #[ignore = "exercises the full Runtime harness; run explicitly"]
 fn bench_pr_queue_steady_tick_memo() {
@@ -319,7 +319,7 @@ fn bench_pr_queue_steady_tick_memo() {
 ///    `bench_pr_queue_op_latency` keeps the sanctioned 16 ms budget assert).
 ///
 /// `#[ignore]` (slow: builds a 10k/10k queue); run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_nightly_queue_load -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_nightly_queue_load -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_nightly_queue_load() {

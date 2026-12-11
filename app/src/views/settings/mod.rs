@@ -1,6 +1,6 @@
 //! Settings page: a left category rail (Appearance / Music Data / Audio /
 //! About) switching a content pane of grouped **cards**, mirroring the original
-//! soul-player's `SettingsLayout` (a narrow nav aside + a `max-w` content column
+//! soul-audio-player's `SettingsLayout` (a narrow nav aside + a `max-w` content column
 //! of rounded `bg-muted` cards, each a heading + description per group).
 //!
 //! The groups manage: the Day/Night theme and UI language (Appearance), the
@@ -268,7 +268,7 @@ mod history;
 mod radio;
 
 /// Music Data: the watched-folder set (+ Add Source / Rescan, one row per
-/// folder). Named like the original soul-player so the heading doesn't clash
+/// folder). Named like the original Soul Audio Player so the heading doesn't clash
 /// with the sidebar's "Tracks" library view.
 fn music_data_card(s: &State, p: &Palette) -> El {
     let mut c = card("sources", p).child(
@@ -1098,7 +1098,7 @@ fn readout_card(
         )
 }
 
-/// "Uninstall Soul Player": what it removes, and the (destructive-looking)
+/// "Uninstall Soul Audio Player": what it removes, and the (destructive-looking)
 /// button that opens the confirmation (`uninstall_overlay` in main).
 fn uninstall_card(p: &Palette) -> El {
     card("uninstall", p)
@@ -1566,7 +1566,7 @@ fn switch_row(
 
 // ── Keyboard shortcuts ───────────────────────────────────────────────────────
 
-/// The **Keyboard** category pane (mirrors the original soul-player's Keyboard
+/// The **Keyboard** category pane (mirrors the original Soul Audio Player's Keyboard
 /// settings tab), now **editable**: a heading over a card listing every rebindable
 /// playback shortcut, each an action label on the left and its current chord in a pill
 /// on the right. Clicking a pill arms that row to "listen" for a new key (the next press

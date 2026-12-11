@@ -297,7 +297,7 @@ fn artist_card(s: &State, p: &Palette, slot: usize, a: &Artist, card_w: f32, sca
 }
 
 /// The Artists page: an always-visible search box above a responsive grid of
-/// artist cards, scrolled vertically. Mirrors the original soul-player's
+/// artist cards, scrolled vertically. Mirrors the original Soul Audio Player's
 /// per-page search (and the genre-detail page's own search box, which this
 /// copies the styling of).
 /// An artist card's non-cover height (name + "{n} albums · {n} tracks").

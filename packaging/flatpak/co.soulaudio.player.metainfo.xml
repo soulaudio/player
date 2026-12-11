@@ -11,7 +11,7 @@
   <id>co.soulaudio.player</id>
   <launchable type="desktop-id">co.soulaudio.player.desktop</launchable>
 
-  <name>Soul Player</name>
+  <name>Soul Audio Player</name>
   <summary>Play your music library with gapless, bit-perfect output</summary>
 
   <metadata_license>CC0-1.0</metadata_license>
@@ -22,7 +22,7 @@
 
   <description>
     <p>
-      Soul Player is a native desktop music player for local and remote
+      Soul Audio Player is a native desktop music player for local and remote
       libraries, with a GPU-rendered interface and an all-Rust audio engine:
       no web view, no browser runtime.
     </p>
@@ -97,7 +97,7 @@
   <releases>
     <release version="0.1.0" date="2026-12-11">
       <description>
-        <p>First public release of Soul Player under its own name (co.soulaudio.player).</p>
+        <p>First public release of Soul Audio Player under its own name (co.soulaudio.player).</p>
         <ul>
           <li>Bit-perfect local playback with per-track native-rate exclusive output on Windows, macOS, and Linux</li>
           <li>Library browsing, playlists, and fast search</li>

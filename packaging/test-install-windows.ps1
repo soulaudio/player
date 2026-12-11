@@ -22,11 +22,11 @@ param(
     [string]$PrevVersion = ''
 )
 $ErrorActionPreference = 'Stop'
-$AppName = 'Soul Player'
-$ExeName = 'soul-player.exe'
+$AppName = 'Soul Audio Player'
+$ExeName = 'soul-audio-player.exe'
 # dirs::config_dir() and dirs::cache_dir()/data_local_dir() on Windows.
-$Data = Join-Path $env:APPDATA 'soul-player'
-$LocalData = Join-Path $env:LOCALAPPDATA 'soul-player'
+$Data = Join-Path $env:APPDATA 'soul-audio-player'
+$LocalData = Join-Path $env:LOCALAPPDATA 'soul-audio-player'
 $Marker = Join-Path $Data 'user-data.marker'
 $env:SOUL_PLAYER_NO_UPDATE = '1'   # the launched app must not update itself mid-test
 
@@ -104,7 +104,7 @@ function Assert-Installed([string]$Want) {
 function Assert-Runs([string]$Exe, [string]$Want) {
     $out = (& $Exe --version 2>$null | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { Fail "$ExeName --version exited $LASTEXITCODE" }
-    if ($out -ne "soul-player $Want") { Fail "--version printed '$out', expected 'soul-player $Want'" }
+    if ($out -ne "soul-audio-player $Want") { Fail "--version printed '$out', expected 'soul-audio-player $Want'" }
     Ok "it runs: $out"
 }
 

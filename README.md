@@ -4,10 +4,10 @@
      Tor) that force prefers-color-scheme to light. Same-repo images are proxied, so
      there is no muted fallback tile and the hide actually applies (an absolute URL in
      an HTML <img> gets neither). The marks are pre-sized (markdown can't resize). -->
-![Soul Player](docs/soul-mark-dark.png#gh-dark-mode-only)
-![Soul Player](docs/soul-mark-light.png#gh-light-mode-only)
+![Soul Audio Player](docs/soul-mark-dark.png#gh-dark-mode-only)
+![Soul Audio Player](docs/soul-mark-light.png#gh-light-mode-only)
 
-# Soul Player
+# Soul Audio Player
 
 A desktop music player for people who still keep their own files.
 
@@ -36,17 +36,17 @@ a `-setup.exe` for Windows, a universal `.dmg` for macOS, and `.deb`, `.rpm`,
 `.AppImage` or Flatpak for Linux (x86_64 and aarch64, glibc 2.35+).
 
 ```sh
-sudo apt install ./soul-player_*_amd64.deb              # Debian / Ubuntu
-sudo dnf install ./soul-player-*.x86_64.rpm             # Fedora / openSUSE
-chmod +x soul-player_*.AppImage && ./soul-player_*.AppImage
-flatpak install --bundle ./Soul-Player_*.flatpak        # any distro with Flatpak
+sudo apt install ./soul-audio-player_*_amd64.deb              # Debian / Ubuntu
+sudo dnf install ./soul-audio-player-*.x86_64.rpm             # Fedora / openSUSE
+chmod +x soul-audio-player_*.AppImage && ./soul-audio-player_*.AppImage
+flatpak install --bundle ./Soul-Audio-Player_*.flatpak        # any distro with Flatpak
 ```
 
 On macOS, Homebrew works too:
 
 ```sh
 brew tap soulaudio/tap && brew trust soulaudio/tap
-brew install --cask soul-player
+brew install --cask soul-audio-player
 ```
 
 Details, including which formats update themselves, are in
@@ -54,7 +54,7 @@ Details, including which formats update themselves, are in
 
 ## Self-hosting
 
-`soul-server` serves your library to the player over the network, sending the
+`soul-audio-server` serves your library to the player over the network, sending the
 original file bytes, so a remote track is as bit-perfect as a local one.
 [docs/SERVER.md](docs/SERVER.md) has the setup.
 
@@ -75,7 +75,7 @@ suites in [docs/DEVELOP.md](docs/DEVELOP.md).
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the layers fit together |
 | [docs/DEVELOP.md](docs/DEVELOP.md) | Toolchains, system deps, Nix, tests |
-| [docs/SERVER.md](docs/SERVER.md) | Running Soul Server, and its wire protocol |
+| [docs/SERVER.md](docs/SERVER.md) | Running Soul Audio Server, and its wire protocol |
 | [docs/INSTALL.md](docs/INSTALL.md) | Package formats, glibc floor, self-update |
 | [app/PACKAGING.md](app/PACKAGING.md) | Installers, signing, auto-update, releases |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose a change |

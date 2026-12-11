@@ -1,6 +1,6 @@
 name: CD - Homebrew
 
-# The soul-player cask in soulaudio/homebrew-tap, published from here.
+# The soul-audio-player cask in soulaudio/homebrew-tap, published from here.
 #
 #   publish   after a release is verified (release.yml calls this): PR the new
 #             cask to the tap, merge only when the tap's cask-ci passes on a Mac

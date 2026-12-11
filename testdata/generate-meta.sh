@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerate the committed `meta.*` **real-music** fixtures, the Aria corpus
 # that `crates/soul-player-host/tests/format_matrix_e2e.rs` drives through both
-# a local folder source and a real `soul-server` remote source.
+# a local folder source and a real `soul-audio-server` remote source.
 #
 # Companion to `generate.sh`, which makes the synthetic `tone.*` signal fixtures.
 # The split matters: `tone.*` fixtures carry a signal the harnesses can measure

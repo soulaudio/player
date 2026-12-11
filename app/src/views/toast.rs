@@ -20,7 +20,7 @@ use crate::{PlaybackNotice, State};
 /// A stable identity per toast kind, for keying, dismissal routing, and dedup.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ToastId {
-    /// "Soul Player is still running in the tray" after a first hide-to-tray.
+    /// "Soul Audio Player is still running in the tray" after a first hide-to-tray.
     TrayMinimized,
     /// An update is downloaded/available and can be installed.
     Update,

@@ -13,7 +13,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 app="$root/app"
-bin="$app/target/release/soul-player"
+bin="$app/target/release/soul-audio-player"
 version=$(grep -m1 '^version = ' "$app/Cargo.toml" | cut -d'"' -f2)
 
 if [ "${1:-}" != "--skip-build" ]; then
@@ -62,9 +62,9 @@ echo "    binary needs glibc $need; .deb declares $declared"
 echo "==> changelog"
 mkdir -p "$root/packaging/deb/generated"
 {
-  echo "soul-player ($version) stable; urgency=medium"
+  echo "soul-audio-player ($version) stable; urgency=medium"
   echo
-  echo "  * Soul Player $version."
+  echo "  * Soul Audio Player $version."
   echo "    Release notes: https://github.com/soulaudio/player/releases/tag/v$version"
   echo
   echo " -- datadir s. r. o. <hello@datadir.co>  $(date -R)"
@@ -77,17 +77,17 @@ echo "    $deb"
 
 # NOTE: no `Provides`/`Conflicts`/`Replaces` here, and none are needed.
 #
-# The binary rename (soul-player-rune -> soul-player) changes the .deb's
+# The binary rename (soul-player-rune -> soul-audio-player) changes the .deb's
 # FILENAME, which cargo-packager builds from the main binary's name, but NOT the
 # package's identity: `Package:` is the kebab-cased `product-name` ("Soul
-# Player" -> soul-player), so it has read `soul-player` since long before the
+# Player" -> soul-audio-player), so it has read `soul-audio-player` since long before the
 # rename, the published 0.4.2 package proves it, filename
-# soul-player-rune_0.4.2_amd64.deb with `Package: soul-player` inside.
+# soul-player-rune_0.4.2_amd64.deb with `Package: soul-audio-player` inside.
 #
 # So an upgrade is an ordinary same-package upgrade in which one file moved,
 # and dpkg removes paths the new version no longer ships: installing 0.4.2 then
 # this build leaves exactly one binary and one desktop entry ("Unpacking
-# soul-player over (0.4.2)"), same as rpm. Adding transition fields would be
+# soul-audio-player over (0.4.2)"), same as rpm. Adding transition fields would be
 # declaring a rename that never happened.
 
 echo "==> staging shared files (desktop entry + icon, from the .deb)"

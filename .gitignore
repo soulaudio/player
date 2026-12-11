@@ -50,9 +50,9 @@ packaging/deb/generated/
 # matched byte-for-byte), so generating it when needed loses nothing.
 packaging/flathub/cargo-sources.json
 
-# A local soul-server config (library paths, bind address, db location). The
-# committed template is soul-server.example.toml.
-/soul-server.toml
+# A local soul-audio-server config (library paths, bind address, db location). The
+# committed template is soul-audio-server.example.toml.
+/soul-audio-server.toml
 
 # website/: dependencies, build output, and the generated files. The three
 # under public/ are copied in at build time from their source of truth
@@ -75,8 +75,8 @@ packaging/flathub/cargo-sources.json
 *.tfvars
 !*.tfvars.example
 
-# soul-server admin UI (npm project, not a cargo member): dependencies and the
+# soul-audio-server admin UI (npm project, not a cargo member): dependencies and the
 # Vite build output. dist/ is embedded into the binary at build time by
 # rust-embed, rebuilt by `cargo xtask build-admin-ui` and in CI.
-/crates/soul-server/admin-ui/node_modules/
-/crates/soul-server/admin-ui/dist/
+/crates/soul-audio-server/admin-ui/node_modules/
+/crates/soul-audio-server/admin-ui/dist/

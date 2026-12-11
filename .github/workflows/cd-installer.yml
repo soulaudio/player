@@ -31,7 +31,7 @@ on:
         default: false
         type: boolean
       skip-run-check:
-        description: "Skip `soul-player --version`, for releases older than the one that fixed it"
+        description: "Skip `soul-audio-player --version`, for releases older than the one that fixed it"
         default: false
         type: boolean
       inject-failure:
@@ -49,7 +49,7 @@ on:
         required: false
         type: string
       skip-run-check:
-        description: "Skip `soul-player --version` (needed for 0.4.6 and older)"
+        description: "Skip `soul-audio-player --version` (needed for 0.4.6 and older)"
         default: false
         type: boolean
 
@@ -211,7 +211,7 @@ jobs:
 
       - name: Leave the runner clean
         if: always()
-        run: sudo rm -rf "/Applications/Soul Player.app" "/Applications/.Soul Player.app.installing"
+        run: sudo rm -rf "/Applications/Soul Audio Player.app" "/Applications/.Soul Audio Player.app.installing"
 
   # The Windows setup .exe, the way a user gets it: downloaded (from the
   # candidate before publishing, from the published release after), checked

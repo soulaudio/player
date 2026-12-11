@@ -24,7 +24,7 @@ package job wrote). Each package job drops a `<key>.meta.json` sidecar next to
 its artifact:
 
     {"target_key": "windows-x86_64", "format": "nsis",
-     "artifact": "Soul Player_0.2.0_x64-setup.exe", "signature": "<sig bytes>"}
+     "artifact": "soul-audio-player_0.2.0_x64-setup.exe", "signature": "<sig bytes>"}
 
 This script reads every sidecar in --meta-dir, turns each `artifact` basename
 into its GitHub release-asset URL, and writes the assembled manifest. Keeping it

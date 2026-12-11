@@ -1,4 +1,4 @@
-//! The "Edit Artwork" CROP dialogue (the old Soul Player's cover-crop step):
+//! The "Edit Artwork" CROP dialogue (the old Soul Audio Player's cover-crop step):
 //! after a file is picked, the user PANS (drag) and ZOOMS (a slider) the picked
 //! image behind a fixed frame, a CIRCLE for an artist avatar, a SQUARE for an
 //! album cover, then confirms to crop + store it (or removes the current cover

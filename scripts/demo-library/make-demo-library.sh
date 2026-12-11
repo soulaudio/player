@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Builds a tagged demo library that exercises every format / rate Soul Player plays, handy
+# Builds a tagged demo library that exercises every format / rate Soul Audio Player plays, handy
 # on a machine with no music, for exclusive-mode rate switching, DSD and surround fold-down.
 #
-#   scripts/demo-library/make-demo-library.sh [dest]   (default: ~/Music/Soul Player Demo)
+#   scripts/demo-library/make-demo-library.sh [dest]   (default: ~/Music/Soul Audio Player Demo)
 #
 # Needs: ffmpeg (brew install ffmpeg), python3, cargo. Re-running overwrites the files.
 # Albums (artist "Soul Demo Ensemble", 30 s synthesized arpeggio pieces + folder covers):
@@ -15,7 +15,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-dest="${1:-$HOME/Music/Soul Player Demo}"
+dest="${1:-$HOME/Music/Soul Audio Player Demo}"
 ART="Soul Demo Ensemble"
 command -v ffmpeg >/dev/null || { echo "need ffmpeg (brew install ffmpeg)"; exit 2; }
 
@@ -100,4 +100,4 @@ venv="${XDG_CACHE_HOME:-$HOME/.cache}/soul-demo-library-venv"
 "$venv/bin/python" -I "$here/tag_missing.py" "$dest/$ART" | grep -v '^ok' || true
 
 echo "done: $(find "$dest" -type f ! -name cover.jpg | wc -l | tr -d ' ') tracks, $(du -sh "$dest" | cut -f1) in $dest"
-echo "add it in Soul Player: Settings → Sources → Add local folder."
+echo "add it in Soul Audio Player: Settings → Sources → Add local folder."

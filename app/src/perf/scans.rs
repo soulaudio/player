@@ -146,7 +146,7 @@ fn synth_scan_runtime(n: u32, size: (f32, f32)) -> (Runtime<crate::State>, PathB
 /// silently erase a different picture just because it happens to share a byte size and
 /// decoded dimensions with another scan. This is the ONE dedup gate (no second
 /// near-duplicate dedup bench alongside it). Run with:
-///   `cargo test -p soul-player-rune --bin soul-player bench_pr_scans_dedup -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --bin soul-audio-player bench_pr_scans_dedup -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_scans_dedup() {
@@ -228,7 +228,7 @@ fn bench_pr_scans_dedup() {
 /// exact regression this bench exists to prevent is a return to building every scan
 /// unconditionally. Deterministic (counts built elements, not a wall-clock), so it
 /// runs in CI with no real library. Run with:
-///   `cargo test -p soul-player-rune --bin soul-player bench_pr_scans_virtualize -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --bin soul-audio-player bench_pr_scans_virtualize -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_scans_virtualize() {
@@ -270,7 +270,7 @@ fn bench_pr_scans_virtualize() {
 /// an exact unique count and `multi_disc == false`, both UNCONDITIONAL. The
 /// `build_scan_model` wall-clock is PRINTED via `perf!`, never asserted (per the
 /// suite's doctrine: a wall-clock figure is reported, not gated). Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_nightly_scans_dedup_2000 -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_nightly_scans_dedup_2000 -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_nightly_scans_dedup_2000() {
@@ -314,7 +314,7 @@ fn bench_nightly_scans_dedup_2000() {
 /// would cost O(1000) cells instead of a small O(window) handful, actually visible
 /// in the built-cell count. Same STRUCTURAL assert as `bench_pr_scans_virtualize`:
 /// the built-cell window stays bounded, asserted UNCONDITIONALLY. Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_nightly_scans_virtualize_1000 -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_nightly_scans_virtualize_1000 -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_nightly_scans_virtualize_1000() {

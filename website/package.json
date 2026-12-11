@@ -1,9 +1,9 @@
 {
-  "name": "soul-player-website",
+  "name": "soul-audio-player-website",
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "player.soulaudio.co: the download page for Soul Player.",
+  "description": "player.soulaudio.co: the download page for Soul Audio Player.",
   "scripts": {
     "stage": "node scripts/fetch-release.mjs && node scripts/copy-assets.mjs",
     "dev": "npm run stage && astro dev",

@@ -9,7 +9,7 @@ Two heads sit on the same headless stack: the desktop UI, and the server.
 ```mermaid
 graph TD
     app["app (Rune)<br/>native GPU UI, binds the host directly<br/>no webview, no IPC"]
-    server["crates/soul-server<br/>remote source server:<br/>index, auth, Range streaming"]
+    server["crates/soul-audio-server<br/>remote source server:<br/>index, auth, Range streaming"]
     host["crates/soul-player-host<br/>the waist: picks the audio sink,<br/>owns the live Library, fans backend events out"]
     backend["crates/soul-player-backend<br/>headless desktop logic (std):<br/>folder scan, actor lifecycle, cover resolution, Command/Event"]
     core["soul-audio-core (git dep)<br/>reusable engine: decode, playback control,<br/>queue, tag/metadata parsing. no_std-capable"]
@@ -22,12 +22,12 @@ graph TD
 
 An arrow is a dependency: each layer may depend only on the ones below it. The
 dependency direction is the architecture: `app` → `soul-player-host` →
-`soul-player-backend` → `soul-audio-core`, and `soul-server` →
+`soul-player-backend` → `soul-audio-core`, and `soul-audio-server` →
 `soul-player-backend` → `soul-audio-core`. The UI reaches the backend **only**
 through `PlayerHandle`, calling Rust methods directly, never by embedding logic
 in the view.
 
-`soul-server` skips the host: the host's job is owning an audio *sink*, and a
+`soul-audio-server` skips the host: the host's job is owning an audio *sink*, and a
 server has no speakers. It takes the same backend scan/catalog logic, wraps it in
 its own hexagon (domain + ports, with HTTP as one inbound adapter), and serves the
 untouched file bytes. See [SERVER.md](SERVER.md).
@@ -129,7 +129,7 @@ to prevent.
   rename hints only scope a rescan and suppress a redundant missing/moved toast,
   they never re-key.
 
-- **The server keeps its own durable identity.** `soul-server` does not use the
+- **The server keeps its own durable identity.** `soul-audio-server` does not use the
   host (it has no audio sink). It runs the same backend scan/bake over its own
   `ScanStatePersister` rooted at its `state_dir`, so a restart keeps each root's
   `source_uid` and uid space (no "new library per restart"), truncates its
@@ -141,7 +141,7 @@ to prevent.
   wrong bytes. See [SERVER.md](SERVER.md).
 
 Where this lives on disk: the identity and the disposable scan metadata live in
-the **app's config dir** (`<config>/soul-player/scan/`), never inside the music
+the **app's config dir** (`<config>/soul-audio-player/scan/`), never inside the music
 library. A scan of a read-only library creates and modifies nothing under the
 library root (no `.soulidx/` lock or journal appears there): scan state is the
 app's, the user's files are the user's.

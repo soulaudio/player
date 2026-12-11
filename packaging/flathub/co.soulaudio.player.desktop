@@ -13,9 +13,9 @@
 # must resolve under the same name, while `Exec` stays the binary's name because
 # that is what `command:` runs inside the sandbox.
 Type=Application
-Name=Soul Player
+Name=Soul Audio Player
 Comment=Play your music library, gapless, bit-perfect playback
-Exec=soul-player
+Exec=soul-audio-player
 Icon=co.soulaudio.player
 Categories=AudioVideo;Audio;Music;
 Terminal=false

@@ -421,7 +421,7 @@ fn same_root(a: &Path, b: &Path) -> bool {
 fn remote_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("soul-player")
+        .join("soul-audio-player")
         .join("remote-cache")
 }
 
@@ -523,7 +523,7 @@ fn distill_burst(events: &[DebouncedEvent]) -> (Vec<PathBuf>, RenameHint) {
 }
 
 /// What kind of source a [`SourceStatus`] describes, a local folder root, or
-/// a remote `soul-server` identified by its base URL. Lets a UI head render
+/// a remote `soul-audio-server` identified by its base URL. Lets a UI head render
 /// the two kinds distinctly (a Local/Remote badge) without inferring it from
 /// `path` (a remote's `path` is a synthetic stand-in, not a real filesystem
 /// location, see [`SourceStatus::path`]).
@@ -534,7 +534,7 @@ pub enum SourceKind {
         /// The configured root path.
         path: PathBuf,
     },
-    /// A remote `soul-server`, by its base URL (no trailing slash).
+    /// A remote `soul-audio-server`, by its base URL (no trailing slash).
     Remote {
         /// The server's base URL, as given to
         /// [`PlayerHandle::add_remote_source_with_tokens`].
@@ -1182,7 +1182,7 @@ const FOLLOW_DEFAULT_POLL: Duration = Duration::from_secs(1);
 fn spawn_follow_default_watcher(output_config: Arc<Mutex<OutputConfig>>) {
     let (watcher, events) = soul_audio_desktop::device_watch::DeviceWatcher::spawn();
     let build = std::thread::Builder::new()
-        .name("soul-player-follow-default".to_string())
+        .name("soul-audio-player-follow-default".to_string())
         .spawn(move || {
             // Keep the real listener alive for as long as this thread polls its events;
             // it is never explicitly stopped, so this runs until the process exits.
@@ -3709,7 +3709,7 @@ impl PlayerHandle {
         }
     }
 
-    /// Log into a soul-server via the OAuth2.1 Authorization-Code+PKCE
+    /// Log into a soul-audio-server via the OAuth2.1 Authorization-Code+PKCE
     /// browser flow ([`remote::login`]), durably store the issued refresh
     /// token in the OS keychain ([`remote::KeyringStore`]) so a later
     /// session can skip the interactive login, then fetch the catalog index

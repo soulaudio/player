@@ -8,7 +8,7 @@
 
 ## Context
 
-Soul Player is a desktop app today, but the goal is a reusable audio engine (a future
+Soul Audio Player is a desktop app today, but the goal is a reusable audio engine (a future
 DAP / firmware head reads the same logic). If playback, queueing, library, scanning, and
 media logic leak into the GUI layer, none of it is reusable off the desktop, and the GUI
 framework becomes load-bearing for correctness.

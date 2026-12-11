@@ -103,8 +103,8 @@ pub(crate) fn refresh(tray: &Tray, now_playing: Option<&str>, playing: bool) {
 /// `None` where the platform has no tray / creation failed. The menu starts idle and is
 /// kept current by [`refresh`].
 pub(crate) fn create(host: PlayerHandle, ah: AppHandle<State>, dark: bool) -> Option<Tray> {
-    let spec = TraySpec::new("soul-player", "Soul Player", icon(dark)?)
-        .tooltip("Soul Player")
+    let spec = TraySpec::new("soul-audio-player", "Soul Audio Player", icon(dark)?)
+        .tooltip("Soul Audio Player")
         .menu(menu_items(None, false));
     match Tray::new(spec, move |event| handle(&host, &ah, event)) {
         Ok(tray) => {

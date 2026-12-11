@@ -1,7 +1,7 @@
 //! The macOS menu bar and Dock menu (#66), as Rune native-menu items (`MenuItem` →
 //! `NSMenu`), so no AppKit code lives here:
 //!
-//! - **Soul Player** (the app menu, after About): Check for Updates…, Settings… ⌘,
+//! - **Soul Audio Player** (the app menu, after About): Check for Updates…, Settings… ⌘,
 //!   (About, Services, Hide, Quit ⌘Q are AppKit's own).
 //! - **Edit** / **Window**: Rune's standard items (Copy/Paste…, Minimize ⌘M, Close ⌘W).
 //! - **View**: the sidebar's pages ⌘1–⌘6, Zoom In ⌘+, Zoom Out ⌘−, Actual Size ⌘0.
@@ -558,12 +558,12 @@ mod tests {
             Some("Steuerung")
         );
         assert_eq!(
-            label(Label::Quit("Soul Player")).as_deref(),
-            Some("Soul Player beenden")
+            label(Label::Quit("Soul Audio Player")).as_deref(),
+            Some("Soul Audio Player beenden")
         );
         assert_eq!(
-            label(Label::About("Soul Player")).as_deref(),
-            Some("Über Soul Player")
+            label(Label::About("Soul Audio Player")).as_deref(),
+            Some("Über Soul Audio Player")
         );
         assert_eq!(
             label(Label::LearnSpelling),
@@ -608,8 +608,11 @@ mod tests {
                 assert!(!v.is_empty() && v != key, "{loc}: {key} is missing");
             }
             for key in ["menu.about", "menu.hide", "menu.quit"] {
-                let v = t!(key, name = "Soul Player").to_string();
-                assert!(v.contains("Soul Player") && v != key, "{loc}: {key} = {v}");
+                let v = t!(key, name = "Soul Audio Player").to_string();
+                assert!(
+                    v.contains("Soul Audio Player") && v != key,
+                    "{loc}: {key} = {v}"
+                );
             }
         }
     }

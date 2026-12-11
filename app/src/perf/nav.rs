@@ -35,7 +35,7 @@ use crate::{AlbumRef, Route, State, playlists};
 /// rows (~4k albums at 50k tracks); virtualization keeps the built set to a
 /// bounded viewport window instead. This is a STRUCTURAL invariant that holds in
 /// both debug and release builds, so it is asserted UNCONDITIONALLY. Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_nav_browse_windowed -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_pr_nav_browse_windowed -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_nav_browse_windowed() {
@@ -87,7 +87,7 @@ fn bench_pr_nav_browse_windowed() {
 /// (~2x) passes with margin while a quadratic blow-up fails. Per the suite
 /// convention, a timing/alloc RATIO gate is guarded to release builds; the match
 /// count (a structural sanity check) is asserted unconditionally. Run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_nav_search_alloc -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_pr_nav_search_alloc -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_nav_search_alloc() {
@@ -400,9 +400,9 @@ fn run_prewarm(label: &str, make: impl Fn() -> State, gated: bool) {
 /// cover-I/O layer is `bench_real_nav_first_paint`; the regression gate is the arch test +
 /// the F1 stamp test).
 ///
-/// `#[ignore]`, release: run with (note `--bin soul-player` avoids rebuilding the normal
+/// `#[ignore]`, release: run with (note `--bin soul-audio-player` avoids rebuilding the normal
 /// release bin, which may be running and locked):
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_pr_nav_first_paint -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_pr_nav_first_paint -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_pr_nav_first_paint() {
@@ -441,7 +441,7 @@ fn bench_pr_nav_first_paint() {
 /// NON-gated baselines (no budget assert), so it never flakes a CI that lacks the library.
 ///
 /// `#[ignore]`, release: run with:
-///   `cargo test -p soul-player-rune --release --bin soul-player bench_real_nav_first_paint -- --ignored --nocapture`.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_real_nav_first_paint -- --ignored --nocapture`.
 #[test]
 #[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
 fn bench_real_nav_first_paint() {

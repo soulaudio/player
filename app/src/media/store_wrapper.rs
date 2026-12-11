@@ -574,7 +574,7 @@ impl MediaCache {
         }
     }
 
-    /// The persistent disk thumb cache dir: `<cache>/soul-player/thumbs` in production
+    /// The persistent disk thumb cache dir: `<cache>/soul-audio-player/thumbs` in production
     /// (same path the old `DiskThumbCache::default_root` used), the calling thread's
     /// isolated temp dir under `#[cfg(test)]` so the suite never reads or writes the
     /// user's real thumb cache.
@@ -582,7 +582,7 @@ impl MediaCache {
     fn cache_dir() -> std::path::PathBuf {
         dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("soul-player")
+            .join("soul-audio-player")
             .join("thumbs")
     }
     #[cfg(test)]
@@ -592,7 +592,7 @@ impl MediaCache {
             .join("thumbs")
     }
 
-    /// The custom-art dir: `<config>/soul-player/covers` in production (the SAME
+    /// The custom-art dir: `<config>/soul-audio-player/covers` in production (the SAME
     /// `<config>/covers` the old `CoverStore` used, so existing `albumuid-`/`albumid-`/
     /// `artist-` files are recognized in place with zero migration), the calling
     /// thread's isolated temp config dir under `#[cfg(test)]` (via

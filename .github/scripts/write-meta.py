@@ -8,7 +8,7 @@ and record {target_key, format, staged-name, signature}. gen-latest-json.py
 later turns these sidecars into `latest.json`.
 
 The sanitize-and-stage matters: GitHub rewrites release-asset filenames,
-replacing spaces and other specials with `.` (so `Soul Player.app.tar.gz`
+replacing spaces and other specials with `.` (so `Soul Audio Player.app.tar.gz`
 uploads as `Soul.Player.app.tar.gz`). If we recorded the original name the
 manifest URL would 404. By staging under the already-sanitized name, the name we
 upload is the name GitHub keeps, so the URL matches. The signature is over the
@@ -40,7 +40,7 @@ def main() -> int:
         "--asset-name",
         help="stage under this (GitHub-safe) name instead of the artifact's own, needed "
         "when two targets produce the same file name (e.g. macOS aarch64 + x86_64 both "
-        "emit `Soul Player.app.tar.gz`)",
+        "emit `Soul Audio Player.app.tar.gz`)",
     )
     a = ap.parse_args()
 

@@ -1,10 +1,10 @@
-//! `remote`: client side of the soul-server remote-source protocol,
+//! `remote`: client side of the soul-audio-server remote-source protocol,
 //! authenticate against a server, fetch its catalog index, and download
 //! track originals into a local cache.
 //!
-//! The server lives in the separate `soul-server` crate; this module speaks
+//! The server lives in the separate `soul-audio-server` crate; this module speaks
 //! its `/v0` wire protocol over plain `reqwest::blocking` HTTP without
-//! depending on that crate at runtime (`soul-server` is a dev-dependency
+//! depending on that crate at runtime (`soul-audio-server` is a dev-dependency
 //! here, only to drive this module's tests against a REAL in-process
 //! server), the wire format is the contract, not the crate.
 //!
@@ -42,7 +42,7 @@ use soul_player_backend::library::{IndexBlob, Library, TrackSource, index_format
 
 use crate::RemoteHealth;
 
-/// A soul-server the player has logged into via OAuth: its base URL (no
+/// A soul-audio-server the player has logged into via OAuth: its base URL (no
 /// trailing slash) and the short-lived JWT access token obtained via
 /// [`login`] (or [`exchange_code`]/[`refresh`]) and carried OPAQUELY, this
 /// client never parses or validates it, it only ever forwards it as a
@@ -359,7 +359,7 @@ pub struct StaleRemote {
 /// root/blob in the combined list passed to `from_source_bytes` (the high
 /// bits), `local` is the id within that one blob's own baked index (the low
 /// bits), see [`pack`]/[`unpack`]. A remote server bakes its OWN roots into
-/// a `Library` the exact same way (`soul-server`'s index just wraps
+/// a `Library` the exact same way (`soul-audio-server`'s index just wraps
 /// `Library::scan_many_incremental`), so for the `j`-th root/blob of a server
 /// occupying this aggregate's sources `[base, base + k)`, the server's own id
 /// for a track is `pack(j, local)`, where `(source, local) = unpack(aggregate_id)`
@@ -741,7 +741,7 @@ impl HttpRangeReader {
     /// total length (parsed from the response's `Content-Range` header).
     ///
     /// The server clamps an over-long range to end-of-file (see
-    /// `soul_server::proto::native::track`), so this never errors just
+    /// `soul_audio_server::proto::native::track`), so this never errors just
     /// because `start + CHUNK_SIZE` runs past EOF, except when the WHOLE
     /// track is empty, in which case the server answers `416 Range Not
     /// Satisfiable` for any range at all; that degenerate case is reported
@@ -1117,7 +1117,7 @@ fn fetch_authed_bytes(server: &RemoteServer, path: &str) -> anyhow::Result<Vec<u
 /// Split a bundle framed as `[u32 LE n][per blob: u32 LE length, that many
 /// bytes]` back into its `n` blobs.
 ///
-/// This mirrors the server's `soul_server::index::frame_index`/`deframe_index`
+/// This mirrors the server's `soul_audio_server::index::frame_index`/`deframe_index`
 /// byte-for-byte, reimplemented here rather than taken as a runtime
 /// dependency on that crate, the wire format is the contract.
 fn deframe(bytes: &[u8]) -> anyhow::Result<Vec<IndexBlob>> {
@@ -1324,7 +1324,7 @@ fn query_param(url_or_query: &str, key: &str) -> Option<String> {
 /// Decodes `%XX` escapes in a query-string value. Any malformed escape (a
 /// stray `%` not followed by two hex digits) is passed through unchanged
 /// rather than erroring, this only ever reads values this client or the
-/// trusted `soul-server` AS produced.
+/// trusted `soul-audio-server` AS produced.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1400,7 +1400,7 @@ pub fn exchange_code(
 }
 
 /// Redeem a stored refresh token for a fresh [`Tokens`] pair. The server
-/// rotates refresh tokens on every use (see `soul_server::auth::refresh`),
+/// rotates refresh tokens on every use (see `soul_audio_server::auth::refresh`),
 /// so the caller MUST persist the returned `refresh`, not just `access`.
 pub fn refresh(url: &str, refresh: &str) -> anyhow::Result<Tokens> {
     let (_, token_endpoint) = discover(url)?;
@@ -1486,7 +1486,7 @@ fn accept_callback(listener: &std::net::TcpListener) -> anyhow::Result<(String, 
                 write_callback_response(
                     &mut stream,
                     "200 OK",
-                    "You can close this tab and return to soul-player.",
+                    "You can close this tab and return to Soul Audio Player.",
                 );
                 return Ok((code, state));
             }
@@ -1566,15 +1566,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use soul_audio_core::Decoder;
-    use soul_server::auth::signer::Signer;
-    use soul_server::domain::UserId;
-    use soul_server::domain::ports::{IndexPort, UserStore};
-    use soul_server::domain::service::Services;
-    use soul_server::index::CoreIndex;
-    use soul_server::media::FsMedia;
-    use soul_server::proto::native::{self, AppServices, AppState};
-    use soul_server::store::FileUsers;
-    use soul_server::swappable::SwappableIndex;
+    use soul_audio_server::auth::signer::Signer;
+    use soul_audio_server::domain::UserId;
+    use soul_audio_server::domain::ports::{IndexPort, UserStore};
+    use soul_audio_server::domain::service::Services;
+    use soul_audio_server::index::CoreIndex;
+    use soul_audio_server::media::FsMedia;
+    use soul_audio_server::proto::native::{self, AppServices, AppState};
+    use soul_audio_server::store::FileUsers;
+    use soul_audio_server::swappable::SwappableIndex;
 
     use super::*;
 
@@ -1659,7 +1659,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
     }
 
-    /// A real `soul-server` native router, bound to an ephemeral localhost
+    /// A real `soul-audio-server` native router, bound to an ephemeral localhost
     /// port and seeded with one user (`"u"`/`"p"`) over `testdata/`.
     struct TestServer {
         url: String,
@@ -1721,7 +1721,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let index = SwappableIndex::scan(roots.clone()).expect("scan the given roots");
         let roots_store = Arc::new(
-            soul_server::roots::RootsStore::open(&dir.path().join("roots.json"), &roots)
+            soul_audio_server::roots::RootsStore::open(&dir.path().join("roots.json"), &roots)
                 .expect("open test roots store"),
         );
         let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
@@ -2394,7 +2394,7 @@ mod tests {
     #[test]
     fn deframe_round_trips_with_the_servers_frame_index() {
         let blobs = vec![b"hello".to_vec(), Vec::new(), b"a bit longer blob".to_vec()];
-        let framed = soul_server::index::frame_index(&blobs);
+        let framed = soul_audio_server::index::frame_index(&blobs);
 
         let back = deframe(&framed).expect("deframe should parse what the server framed");
         assert_eq!(back.len(), blobs.len());
@@ -2697,7 +2697,7 @@ mod tests {
         );
         assert_eq!(
             health.server_version,
-            Some(soul_server::version().to_string()),
+            Some(soul_audio_server::version().to_string()),
             "/v0/ping echoes the server crate's own version"
         );
         assert!(

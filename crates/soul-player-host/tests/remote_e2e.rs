@@ -1,6 +1,6 @@
 //! Acceptance E2E: add a remote source, sync its `.soulidx`, browse the
 //! aggregated library, and play a real remote track end to end, against a
-//! REAL in-process `soul-server`, not a faked HTTP boundary.
+//! REAL in-process `soul-audio-server`, not a faked HTTP boundary.
 //!
 //! This is the "add source and syncing .soulidx working, showing the albums
 //! etc and being able to play tracks" deliverable, proven as one flow:

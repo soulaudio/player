@@ -1,5 +1,5 @@
 //! The shared responsive grid: how many equal columns of cards fill a content
-//! pane, and each card's width, the original soul-player's `grid-cols-2..8`
+//! pane, and each card's width, the original Soul Audio Player's `grid-cols-2..8`
 //! breakpoints as one pure rule, reused by every browse page and the artist
 //! discography. Factored out of the album grid so the pages stay consistent.
 #![forbid(unsafe_code)]

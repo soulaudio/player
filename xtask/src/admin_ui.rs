@@ -1,4 +1,4 @@
-//! Build the soul-server admin UI (`crates/soul-server/admin-ui`): the Vite
+//! Build the soul-audio-server admin UI (`crates/soul-audio-server/admin-ui`): the Vite
 //! React app whose `dist/` is embedded into the server binary by `rust-embed`.
 //! Kept out of `cargo build` (no `build.rs` invoking npm, so `cargo build` /
 //! `cargo install` stay hermetic); run explicitly here and in CI.
@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-const UI_DIR: &str = "crates/soul-server/admin-ui";
+const UI_DIR: &str = "crates/soul-audio-server/admin-ui";
 
 /// Run `npm ci` then `npm run build` in the admin-ui directory.
 pub fn build() -> Result<(), String> {

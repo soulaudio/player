@@ -10,8 +10,15 @@
 //! *correctly* reported as unclean.
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+
+/// The app-level quit action, set once the app (and its quit hooks) exist.
+/// Until then a termination signal has nothing to quit, so [`spawn`] exits
+/// cleanly rather than letting the signal kill the process.
+static QUIT: OnceLock<Box<dyn Fn(i32) + Send + Sync>> = OnceLock::new();
 
 /// The signals that mean "please quit".
 pub(crate) const QUIT_SIGNALS: [i32; 3] = [SIGTERM, SIGINT, SIGHUP];
@@ -33,8 +40,26 @@ pub(crate) fn action(nth: usize, signal: i32) -> Action {
     }
 }
 
-/// Listen for [`QUIT_SIGNALS`] on a background thread, calling `quit` on the first.
-pub(crate) fn spawn(quit: impl Fn(i32) + Send + 'static) {
+/// Wire the app-level quit action (⌘Q-equivalent), once the app and its quit
+/// hooks exist. A quit signal that arrives before this is set (during startup,
+/// before the window is built) is handled by [`spawn`]'s clean-exit fallback.
+pub(crate) fn set_quit(quit: impl Fn(i32) + Send + Sync + 'static) {
+    if QUIT.set(Box::new(quit)).is_err() {
+        tracing::warn!("quit action already set");
+    }
+}
+
+/// Listen for [`QUIT_SIGNALS`] on a background thread. Spawn this EARLY in
+/// startup, before the heavy app construction, so the handler is registered
+/// before a termination signal can arrive: otherwise an early SIGTERM is the
+/// process's default kill (status -15), which the next launch would report as
+/// an unclean exit.
+///
+/// The first quit signal runs the app's quit action once [`set_quit`] has wired
+/// it ([`crate::App`]'s quit, so the quit hooks run). A signal that arrives
+/// before then has nothing to flush, so it marks the session clean and exits 0
+/// rather than dying by the signal. A second signal exits at once (`128 + sig`).
+pub(crate) fn spawn() {
     let mut signals = match Signals::new(QUIT_SIGNALS) {
         Ok(s) => s,
         Err(e) => {
@@ -47,10 +72,20 @@ pub(crate) fn spawn(quit: impl Fn(i32) + Send + 'static) {
         .spawn(move || {
             for (i, sig) in signals.forever().enumerate() {
                 match action(i + 1, sig) {
-                    Action::Quit => {
-                        tracing::info!(signal = sig, "quit requested by signal");
-                        quit(sig);
-                    }
+                    Action::Quit => match QUIT.get() {
+                        Some(quit) => {
+                            tracing::info!(signal = sig, "quit requested by signal");
+                            quit(sig);
+                        }
+                        None => {
+                            tracing::info!(
+                                signal = sig,
+                                "quit signal during startup; exiting cleanly"
+                            );
+                            crate::logging::end_session();
+                            std::process::exit(0);
+                        }
+                    },
                     Action::Exit(code) => {
                         tracing::warn!(signal = sig, "second quit signal; exiting now");
                         std::process::exit(code);
@@ -81,9 +116,13 @@ mod tests {
     #[test]
     fn a_real_signal_reaches_the_quit_callback() {
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn(move |sig| {
-            let _ = tx.send(sig);
+        // `mpsc::Sender` is !Sync; `set_quit` wants Send + Sync (the real quit
+        // action is), so share the sender through a Mutex for this test.
+        let tx = std::sync::Mutex::new(tx);
+        set_quit(move |sig| {
+            let _ = tx.lock().expect("tx mutex").send(sig);
         });
+        spawn();
         // SIGHUP: caught by our handler (registered above), so the test process survives.
         signal_hook::low_level::raise(SIGHUP).expect("raise");
         let got = rx

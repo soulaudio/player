@@ -137,15 +137,23 @@ jobs:
             fi
           fi
 
-          prev=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          # The desktop player's own releases are tagged `vX.Y.Z`. This repo ALSO
+          # publishes the server under `soul-audio-server-v*`; that tag must never
+          # be read as a player release (it carries no player assets, so the
+          # installer tests would 404 / "release not found" against it). Filter to
+          # player tags everywhere a "previous player release" is resolved.
+          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts -L 50 \
+                   --json tagName --jq '.[].tagName' | grep -E '^v[0-9]' | head -1 || true)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "previous=$prev" >> "$GITHUB_OUTPUT"
-          # What the installer tests update FROM: the newest published release
-          # that is not this version (a rehearsal of an already-released version
-          # would otherwise have nothing to update from).
-          from=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases -L 20 \
-                   --json tagName --jq '.[].tagName' | grep -vx "v$ver" | head -1 || true)
+          # What the installer tests update FROM: the newest published PLAYER
+          # release that is not this version (empty on a first/relaunch release,
+          # which test-install.sh handles as a fresh install, no upgrade step). A
+          # rehearsal of an already-released version would otherwise have nothing
+          # to update from.
+          from=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases -L 50 \
+                   --json tagName --jq '.[].tagName' | grep -E '^v[0-9]' | grep -vx "v$ver" | head -1 || true)
           echo "update_from=$from" >> "$GITHUB_OUTPUT"
           if [ "$REHEARSAL" = "true" ]; then
             echo "release_tag=$tag-rehearsal.$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"

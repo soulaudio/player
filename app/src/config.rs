@@ -1403,10 +1403,11 @@ pub fn save_output_follow_default(on: bool) {
 
 // --- ReplayGain preference ---
 
-/// `<config>/soul-audio-player/replaygain.txt`: the persisted ReplayGain choice, two
-/// lines: the mode (`off`/`track`/`album`) then the preamp in dB (e.g.
-/// `"track\n3"`). A missing / unreadable / partial file falls back to the
-/// defaults (`Off`, `0.0`).
+/// `<config>/soul-audio-player/replaygain.txt`: the persisted ReplayGain choice, a
+/// single line with the mode token (`off` or `auto`). A legacy file may carry a
+/// second preamp line and a `track`/`album` mode from before the single On/Off
+/// toggle; both are migrated on read (the preamp is dropped, on-modes become
+/// `auto`). A missing / unreadable file falls back to `Off`.
 pub fn replaygain_path() -> Option<PathBuf> {
     Some(soul_player_dir()?.join("replaygain.txt"))
 }
@@ -1516,48 +1517,50 @@ pub fn save_profiles(set: &ProfileSet) {
     save(&cfg);
 }
 
-/// Map a persisted mode string to the enum; anything unknown is `Off`.
+/// Map a persisted mode token to the enum. "off" is Off; any on-token ("auto"/"on",
+/// or a LEGACY "track"/"album" from before the single On/Off toggle) migrates to the
+/// one on-mode [`Auto`](ReplayGainMode::Auto); anything unknown is Off.
 fn mode_from_str(s: &str) -> ReplayGainMode {
     match s.trim() {
-        "track" => ReplayGainMode::Track,
-        "album" => ReplayGainMode::Album,
+        "track" | "album" | "auto" | "on" => ReplayGainMode::Auto,
         _ => ReplayGainMode::Off,
     }
 }
 
-/// The on-disk token for a mode (the inverse of [`mode_from_str`]).
+/// The on-disk token for a mode (the inverse of [`mode_from_str`]). The current UI
+/// only ever persists `off` or `auto`; `track`/`album` are retained so a value that
+/// somehow predates the toggle still serializes.
 fn mode_as_str(mode: ReplayGainMode) -> &'static str {
     match mode {
         ReplayGainMode::Off => "off",
+        ReplayGainMode::Auto => "auto",
         ReplayGainMode::Track => "track",
         ReplayGainMode::Album => "album",
     }
 }
 
-/// Read `(mode, preamp)` from `path` (the testable core): line 1 = mode, line 2 =
-/// preamp dB. A missing/unparseable line falls back to that field's default.
+/// Read the persisted mode from `path` (the testable core): line 1 is the mode token.
+/// A legacy second line (a preamp dB) is ignored — the preamp control was removed and
+/// normalization is now a single on/off choice. Missing/unreadable → Off. The `f32`
+/// in the tuple is kept for call-site compatibility and is always `0.0`.
 fn load_rg_from(path: &Path) -> (ReplayGainMode, f32) {
     match std::fs::read_to_string(path) {
-        Ok(s) => {
-            let mut lines = s.lines();
-            let mode = lines.next().map_or(ReplayGainMode::Off, mode_from_str);
-            let preamp = lines
-                .next()
-                .and_then(|l| l.trim().parse::<f32>().ok())
-                .unwrap_or(0.0);
-            (mode, preamp)
-        }
+        Ok(s) => (
+            s.lines().next().map_or(ReplayGainMode::Off, mode_from_str),
+            0.0,
+        ),
         Err(_) => (ReplayGainMode::Off, 0.0),
     }
 }
 
-/// Write `(mode, preamp)` to `path`, creating the parent dir. The testable core
-/// of [`save_replaygain`].
-fn save_rg_to(path: &Path, mode: ReplayGainMode, preamp_db: f32) -> std::io::Result<()> {
+/// Write the ReplayGain mode to `path` (one line), creating the parent dir. The
+/// preamp is no longer persisted (the control was removed); `_preamp_db` is kept for
+/// call-site compatibility and ignored. The testable core of [`save_replaygain`].
+fn save_rg_to(path: &Path, mode: ReplayGainMode, _preamp_db: f32) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    atomic_write(path, format!("{}\n{preamp_db}", mode_as_str(mode)))
+    atomic_write(path, format!("{}\n", mode_as_str(mode)))
 }
 
 // --- hybrid-ReplayGain loudness cache ---
@@ -3311,20 +3314,27 @@ mod tests {
     }
 
     #[test]
-    fn save_then_load_replaygain_roundtrips() {
+    fn replaygain_mode_persists_on_off_and_migrates_legacy() {
         let dir = std::env::temp_dir().join(format!("soul_rune_rg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("replaygain.txt");
-        for (mode, preamp) in [
-            (ReplayGainMode::Off, 0.0f32),
-            (ReplayGainMode::Track, 3.0),
-            (ReplayGainMode::Album, -4.5),
-        ] {
-            save_rg_to(&path, mode, preamp).unwrap();
+        // Off and the single on-mode (Auto) round-trip; the preamp is gone (always 0).
+        for mode in [ReplayGainMode::Off, ReplayGainMode::Auto] {
+            save_rg_to(&path, mode, 0.0).unwrap();
             let (m, pa) = load_rg_from(&path);
             assert_eq!(m, mode, "mode reloads verbatim");
-            assert!((pa - preamp).abs() < 1e-6, "preamp {pa} != {preamp}");
+            assert_eq!(pa, 0.0, "preamp is no longer persisted");
         }
+        // A legacy file (mode + preamp line, Track/Album) migrates to Auto, preamp dropped.
+        for legacy in ["track\n3", "album\n-4.5"] {
+            std::fs::write(&path, legacy).unwrap();
+            let (m, pa) = load_rg_from(&path);
+            assert_eq!(m, ReplayGainMode::Auto, "legacy on-mode migrates to Auto");
+            assert_eq!(pa, 0.0, "legacy preamp is ignored");
+        }
+        // A legacy explicit "off" (with a stale preamp line) stays Off.
+        std::fs::write(&path, "off\n6").unwrap();
+        assert_eq!(load_rg_from(&path).0, ReplayGainMode::Off);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

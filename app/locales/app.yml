@@ -3961,6 +3961,20 @@ settings.rgAlbum:
   zh: '专辑'
   cs: 'Album'
   ja: 'アルバム'
+settings.rgNormalize:
+  en: 'Normalize loudness'
+  de: 'Lautstärke normalisieren'
+  es: 'Normalizar volumen'
+  zh: '响度标准化'
+  cs: 'Normalizovat hlasitost'
+  ja: '音量を正規化'
+settings.rgNormalizeDesc:
+  en: 'Albums keep their dynamics, shuffles stay level, with no added compression.'
+  de: 'Alben behalten ihre Dynamik, im Zufallsmodus bleibt alles ausgeglichen, ohne zusätzliche Kompression.'
+  es: 'Los álbumes conservan su dinámica, el modo aleatorio mantiene el nivel, sin compresión añadida.'
+  zh: '专辑保留其动态，随机播放保持均衡，且不添加压缩。'
+  cs: 'Alba si zachovají dynamiku, náhodné přehrávání zůstane vyrovnané, bez přidané komprese.'
+  ja: 'アルバムは強弱を保ち、シャッフルは音量をそろえ、圧縮は加えません。'
 settings.preamp:
   en: 'Preamp'
   de: 'Vorverstärkung'

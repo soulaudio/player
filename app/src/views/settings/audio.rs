@@ -28,7 +28,7 @@ pub(crate) fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>, mobile: boo
             p,
         ))
         .child(pipeline_arrow(p))
-        .child(replaygain_card(s, p, cx))
+        .child(replaygain_card(s, p))
         .child(pipeline_arrow(p))
         .child(readout_card(
             "sp-stage-resample",
@@ -1139,100 +1139,34 @@ pub(crate) fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile:
     }
 }
 
-/// ReplayGain: an Off / Track / Album mode row plus a preamp slider (−15..+15
-/// dB). Selecting a mode or moving the preamp updates the live actor immediately
-/// and persists the choice. The slider commits on release (its value maps the
-/// 0..1 track position onto the dB range), and the current dB is shown to its
-/// right.
-pub(crate) fn replaygain_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
-    let preamp = s.replaygain_preamp;
-    let value01 = ((preamp - RG_PREAMP_MIN) / (RG_PREAMP_MAX - RG_PREAMP_MIN)).clamp(0.0, 1.0);
-    let modes = row()
-        .gap(space::SM)
-        .flex_wrap()
-        .child(rg_mode_button(
-            t!("settings.rgOff").to_string(),
-            "rg-off",
-            ReplayGainMode::Off,
-            s.replaygain_mode == ReplayGainMode::Off,
-            p,
-        ))
-        .child(rg_mode_button(
-            t!("settings.rgTrack").to_string(),
-            "rg-track",
-            ReplayGainMode::Track,
-            s.replaygain_mode == ReplayGainMode::Track,
-            p,
-        ))
-        .child(rg_mode_button(
-            t!("settings.rgAlbum").to_string(),
-            "rg-album",
-            ReplayGainMode::Album,
-            s.replaygain_mode == ReplayGainMode::Album,
-            p,
-        ));
-    // Map the 0..1 slider position back onto the dB range, rounded to 0.1 dB so the
-    // persisted value stays clean. Scrub applies the gain LIVE (audible as you drag)
-    // but does not persist; release commits once, so dragging does not rewrite
-    // config.toml on every tick.
-    let scrub_preamp = |st: &mut State, v: f32| {
-        let db = RG_PREAMP_MIN + v * (RG_PREAMP_MAX - RG_PREAMP_MIN);
-        set_replaygain_preamp_live(st, (db * 10.0).round() / 10.0);
-    };
-    let commit_preamp = |st: &mut State, v: f32| {
-        let db = RG_PREAMP_MIN + v * (RG_PREAMP_MAX - RG_PREAMP_MIN);
-        set_replaygain_preamp(st, (db * 10.0).round() / 10.0);
-    };
-    // Label + current dB on their own row above a full-width slider, rather than
-    // label | slider | value in one row with fixed-width text cells: a longer
-    // locale's label (e.g. German "Vorverstärkung") then has the whole width and
-    // can't overrun a fixed cell into the slider.
-    let preamp_row = col()
-        .key("rg-preamp-row")
-        .w_full()
-        .gap(space::XS)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(t!("settings.preamp").to_string())
-                        .color(p.text_secondary)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(text(format!("{preamp:+.1} dB")).color(p.text_secondary)),
-        )
-        .child(row().w_full().child(slider(
-            "rg-preamp",
-            value01,
-            s.dragging_slider.as_deref() == Some("rg-preamp"),
-            cx,
-            p,
-            // Scrub applies live (knob tracks the pointer, gain updates as you drag);
-            // release commits + persists once.
-            scrub_preamp,
-            commit_preamp,
-        )));
-    // Accent dot when ReplayGain is applying gain (a processing stage), else a
-    // clean primary dot, the same Roon-style semantic as the signal-path flow.
-    let rg_dot = if s.replaygain_mode == ReplayGainMode::Off {
-        p.primary
-    } else {
-        p.accent
-    };
+/// ReplayGain: a single On/Off toggle. "On" normalizes loudness automatically,
+/// album gain on album playback (so a record's inter-track dynamics are preserved)
+/// and track gain on shuffle, to the -18 LUFS ReplayGain 2.0 reference, with
+/// transparent peak-based clip prevention (no limiter). There is no track/album or
+/// preamp control: loudness normalization is simply on or off.
+pub(crate) fn replaygain_card(s: &State, p: &Palette) -> El {
+    let on = s.replaygain_mode != ReplayGainMode::Off;
+    // Accent dot when normalizing (a processing stage), else a clean primary dot,
+    // the same Roon-style semantic as the signal-path flow.
+    let dot = if on { p.accent } else { p.primary };
     card("sp-stage-replaygain", p)
         .child(stage_header(
-            rg_dot,
+            dot,
             &icons::VOLUME,
             t!("settings.replayGain").to_string(),
-            Some(t!("settings.replayGainDesc").to_string()),
+            None,
             None,
             false,
             p,
         ))
-        .child(modes)
-        .child(preamp_row)
+        .child(switch_row(
+            "rg",
+            t!("settings.rgNormalize").to_string(),
+            t!("settings.rgNormalizeDesc").to_string(),
+            on,
+            crate::toggle_replaygain,
+            p,
+        ))
 }
 
 /// A quiet, bordered action button for the About card (`p.bg` fill against the

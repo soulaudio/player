@@ -1295,29 +1295,8 @@ pub(crate) fn transport_caption(t: &Transport) -> String {
     }
 }
 
-/// One ReplayGain mode choice; the active mode is filled with the primary color
-/// (mirrors `theme_button` / `device_button`).
-pub(crate) fn rg_mode_button(
-    label: String,
-    key: &str,
-    mode: ReplayGainMode,
-    active: bool,
-    p: &Palette,
-) -> El {
-    el().key(key.to_string())
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .padding(space::SM)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .fill(if active { p.primary } else { p.muted })
-        .child(text(label).color(if active { p.bg } else { p.fg }))
-        .on_press(move |s: &mut State| set_replaygain_mode(s, mode))
-}
-
 /// One indexing-speed choice; the active mode is filled with the primary color
-/// (mirrors [`rg_mode_button`]). Selecting it applies + persists via
+/// (mirrors `device_button`). Selecting it applies + persists via
 /// [`set_indexing_mode`].
 pub(crate) fn indexing_mode_button(
     label: String,

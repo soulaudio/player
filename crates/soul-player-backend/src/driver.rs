@@ -290,6 +290,21 @@ pub struct RgInfo {
     pub album_peak: Option<f32>,
 }
 
+/// Resolve [`ReplayGainMode::Auto`] to a concrete per-track policy from the playback
+/// context: `Album` in album order (inter-track dynamics preserved), `Track` when
+/// `shuffled` (so a mixed, cross-album sequence stays loudness-consistent). Every
+/// other mode passes through unchanged. The pump calls this at each track boundary
+/// (and when shuffle toggles) before [`resolve_rg_info`] and [`applied_gain_db`], so
+/// those only ever see a concrete `Off`/`Track`/`Album`.
+#[must_use]
+pub fn effective_rg_mode(mode: ReplayGainMode, shuffled: bool) -> ReplayGainMode {
+    match mode {
+        ReplayGainMode::Auto if shuffled => ReplayGainMode::Track,
+        ReplayGainMode::Auto => ReplayGainMode::Album,
+        other => other,
+    }
+}
+
 /// The dB to apply for one track under `mode` + `preamp_db`, given its RG tags
 /// (`None` = untagged). Pure: the single source of truth for the normalization
 /// policy, unit-tested directly:
@@ -297,6 +312,8 @@ pub struct RgInfo {
 ///   bit-identical passthrough).
 /// - `Track` → track gain (or `0.0` if that tag is absent) `+ preamp`.
 /// - `Album` → album gain, falling back to the track gain, (or `0.0`) `+ preamp`.
+/// - `Auto` → treated as `Album` here; the pump resolves `Auto` via
+///   [`effective_rg_mode`] first, so this is only the defensive default.
 ///
 /// The result is then clip-capped by the matching peak (track, or album falling back
 /// to track) so a boosted track cannot exceed full scale (see [`cap_for_peak`]); an
@@ -310,7 +327,9 @@ pub fn applied_gain_db(mode: ReplayGainMode, preamp_db: f32, info: Option<&RgInf
             info.and_then(|i| i.track_gain_db),
             info.and_then(|i| i.track_peak),
         ),
-        ReplayGainMode::Album => (
+        // Auto is resolved to a concrete mode upstream by `effective_rg_mode`; this
+        // arm keeps the match exhaustive and defaults Auto to album-preferring.
+        ReplayGainMode::Album | ReplayGainMode::Auto => (
             info.and_then(|i| i.album_gain_db.or(i.track_gain_db)),
             info.and_then(|i| i.album_peak.or(i.track_peak)),
         ),
@@ -3588,6 +3607,34 @@ mod tests {
         assert_eq!(applied_gain_db(ReplayGainMode::Track, 4.0, None), 4.0);
         assert_eq!(applied_gain_db(ReplayGainMode::Album, 4.0, None), 4.0);
         assert_eq!(applied_gain_db(ReplayGainMode::Off, 4.0, None), 0.0);
+    }
+
+    #[test]
+    fn effective_rg_mode_resolves_auto_by_shuffle() {
+        use ReplayGainMode::{Album, Auto, Off, Track};
+        // Auto = Album in album order (dynamics preserved), Track when shuffled.
+        assert_eq!(effective_rg_mode(Auto, false), Album);
+        assert_eq!(effective_rg_mode(Auto, true), Track);
+        // Every explicit mode passes through unchanged, shuffle or not.
+        for m in [Off, Track, Album] {
+            assert_eq!(effective_rg_mode(m, false), m);
+            assert_eq!(effective_rg_mode(m, true), m);
+        }
+    }
+
+    /// Auto reaching `applied_gain_db` directly (it should not: the pump resolves it
+    /// first) defaults to album-preferring, so it is never a silent unity passthrough.
+    #[test]
+    fn applied_gain_db_treats_auto_as_album_preferring() {
+        let tagged = RgInfo {
+            track_gain_db: Some(-6.0),
+            album_gain_db: Some(-9.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            applied_gain_db(ReplayGainMode::Auto, 0.0, Some(&tagged)),
+            -9.0
+        );
     }
 
     #[test]

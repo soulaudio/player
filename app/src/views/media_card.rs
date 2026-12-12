@@ -184,11 +184,17 @@ fn media_card_inner(
         // avatar); once a real image is set the card reads as a plain photo.
         cover_from_path(s, path, card_w, corner, p, scale)
     } else if spec.circular {
-        // Artist avatar: real art, else the artist-seeded generated cover,
-        // softly blurred so the person silhouette reads on top (the original's
-        // artist cards blur the art behind the glyph). Sigma scales with the
-        // card so the look is consistent at every grid density.
-        artist_cover(s, spec.cover_id, &spec.title, card_w, corner, p, scale).blur(card_w * 0.05)
+        // Artist avatar: real art, else the artist-seeded generated cover. The person
+        // silhouette + scrim below read on top of it (matching the artist detail hero, which
+        // draws the SAME avatar unblurred). NO live `.blur()`: a per-element Gaussian blur
+        // composites the card to an offscreen render target plus a blur-scratch texture, and in
+        // the VIRTUALIZED grid that windows 100+ cards (churned on scroll and exit transitions)
+        // Rune's layer-target pool grows to the peak concurrent blur count and never shrinks -
+        // hundreds of MB of GPU-shared memory per Artists visit (measured: the page held 1.4 GB
+        // / 570 MB GPU-shared with the blur, 372 MB / 109 MB without). The scrim already dims the
+        // art behind the glyph, so the blur bought almost nothing visually. Guarded by
+        // `artists::tests::artist_grid_cards_do_not_live_blur`.
+        artist_cover(s, spec.cover_id, &spec.title, card_w, corner, p, scale)
     } else if let Some(album) = spec.album.filter(|_| spec.remote_source.is_some()) {
         // A REMOTE album card: `host.art` has no local file to read for a remote track, so
         // the server renders the album's cover thumbnail, resolved through the same async
@@ -241,8 +247,7 @@ fn media_card_inner(
                     .cursor(Cursor::Pointer)
                     .center()
                     .on_press(move |st: &mut State| {
-                        st.host
-                            .send(card_play_command(st.now_playing_id, &overlay_ids));
+                        st.dispatch_play(card_play_command(st.now_playing_id, &overlay_ids));
                     })
                     .child(
                         icon(

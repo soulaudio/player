@@ -303,7 +303,12 @@ pub fn finish() {
     };
     let r = run(&plan);
     for (p, e) in &r.failed {
-        eprintln!("could not remove {}: {e}", p.display());
+        // This runs in the quit hook, where a GUI-subsystem build (Windows release)
+        // has no console: a raw eprintln! would hit a NULL stderr handle and panic
+        // ("failed printing to stderr"). The diagnostic belongs in the file log
+        // anyway, where support can actually find it. The CLI path (`cli`) keeps its
+        // stderr reporting; it only ever runs from a shell, which has a console.
+        tracing::warn!(path = %p.display(), error = %e, "uninstall: could not remove a path");
     }
 }
 

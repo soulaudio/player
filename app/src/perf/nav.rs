@@ -720,3 +720,55 @@ fn bench_nightly_nav_cold_open() {
     rt2.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Library);
     let _ = timed!("frame_first_1k", 1000u32, rt2.frame(1.0));
 }
+
+/// Reports the cold first-paint of a browse page WHILE a scan is live - the path every other
+/// nav bench missed, because none of them ever set `scan_progress`. It is the nav-freeze
+/// scenario: a first browse during a big library's scan used to build the O(library) grouping
+/// synchronously on the UI thread. With the fix the grouping builds OFF the UI thread even
+/// during a scan, so this first paint is a skeleton (O(window)), not the grouping. The HARD
+/// regression gate is the always-run structural test
+/// `the_albums_page_is_skeleton_first_then_grid_during_a_scan_e2e` (plus the artist-detail
+/// skeleton test); this prints the wall-clock so a regression (grouping back on the UI thread
+/// during a scan) also shows up as a number. Each sample is a FRESH, genuinely-cold State, so
+/// the measured frame is the skeleton (the off-thread build has not landed yet). `#[ignore]`,
+/// release:
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_nightly_nav_scan_active -- --ignored --nocapture`.
+#[test]
+#[ignore = "release benchmark; run with --release -- --ignored --nocapture"]
+fn bench_nightly_nav_scan_active() {
+    for &(name, route) in &[("albums", Route::Albums), ("artists", Route::Artists)] {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let mut s = State::new(PlayerHandle::offline());
+            s.library = synth_tracks(50_000);
+            s.media.wire(Arc::new(|| {}));
+            s.warmer.wire();
+            // A live scan: the branch that used to force a synchronous O(library) build.
+            s.scan_progress = Some(soul_player_host::ScanProgress {
+                phase: soul_player_host::ScanPhase::Extracting,
+                done: 1,
+                total: 2,
+            });
+            s.route = Route::Library; // mount the chrome on a neutral route first
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(s, crate::view, (1280.0, 900.0), env);
+            rt.frame(0.0);
+            rt.frame(0.016);
+            // Navigate to the browse page while the scan is live and time the first paint.
+            rt.update(move |s: &mut State, _tx: &mut Tx| s.route = route);
+            let t = Instant::now();
+            rt.frame(1.0); // cold, mid-scan: a skeleton, built off the UI thread (not O(library))
+            best = best.min(t.elapsed());
+        }
+        let slug = format!("scan_active_first_paint_{name}");
+        crate::perf!(
+            "nav",
+            &slug,
+            cold_ms = best.as_secs_f64() * 1000.0,
+            n = 50_000
+        );
+    }
+}

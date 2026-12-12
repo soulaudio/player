@@ -48,6 +48,29 @@ pub fn taskbar_dark() -> bool {
     dark
 }
 
+/// On a GUI-subsystem build the process owns no console, so output from a terminal
+/// invocation (notably `--version` / `--help`) would otherwise vanish. Bind this
+/// process to the *parent's* console if it has one, so that output reaches the
+/// terminal the app was launched from. This never *allocates* a console, so a launch
+/// from Explorer (which has no parent console) stays windowless, the whole point of
+/// the GUI subsystem. Already-redirected stdout/stderr (a pipe or file, as when the
+/// install test does `soul-audio-player --version | ...`) keep their inherited handles
+/// untouched. No-op off Windows. Call once, before any output, at the start of `main`.
+#[cfg(windows)]
+pub fn attach_parent_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+    // SAFETY: AttachConsole takes no caller buffers; it attaches to the parent's
+    // console when one exists and returns Err otherwise (ignored: no parent console is
+    // the normal Explorer-launch case). It sets this process's standard handles only
+    // when they are not already set, so a redirected stdout is left as-is. Rust reads
+    // STD_OUTPUT_HANDLE afresh on each write, so a later `println!` picks up whichever
+    // handle this call leaves in place.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 /// Start following the Windows taskbar theme: sets `hwnd`'s icon immediately to the
 /// variant that contrasts the current theme, then updates it on every later flip,
 /// for the app's lifetime. `hwnd` is the raw Win32 handle as `isize`. The PNG bytes
@@ -228,6 +251,11 @@ fn set_window_icon(hwnd: isize, png: &[u8]) {
 pub fn taskbar_dark() -> bool {
     true
 }
+
+/// Off Windows every build already has a normal stdout/stderr, so there is no parent
+/// console to attach to: no-op.
+#[cfg(not(windows))]
+pub fn attach_parent_console() {}
 
 /// Off Windows there is no live taskbar-icon change here (macOS swaps the Dock image
 /// through Rune's own `set_app_icon`; Linux takes its icon from the `.desktop` file).

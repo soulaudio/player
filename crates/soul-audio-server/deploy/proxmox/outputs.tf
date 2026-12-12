@@ -5,7 +5,7 @@ output "ip_address" {
 
 output "vm_id" {
   description = "The Proxmox VM id."
-  value       = proxmox_virtual_environment_vm.soul_server.vm_id
+  value       = proxmox_virtual_environment_vm.soul_audio_server.vm_id
 }
 
 output "url" {

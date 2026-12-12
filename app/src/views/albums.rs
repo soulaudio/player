@@ -861,6 +861,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         album.name.clone(),
         album.remote_source.clone(),
         album_subtitle(album, s.album_year),
+        (!album.artist.is_empty()).then(|| album.artist.clone()),
         meta,
         Some(&crate::views::icons::CLOCK),
         detail_actions("album-play-all", page.play_ids.to_vec(), p),

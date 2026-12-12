@@ -2507,13 +2507,14 @@ impl State {
     /// The album pane's inner width available to a render-only section below the
     /// tracklist (the Scans grid), in device-independent points. Derived from the
     /// content pane's measured width ([`State::content_pane_w_px`], cached each frame
-    /// in `content_pane`): the album page lays out at `size / ui_zoom`, so divide by
-    /// the zoom, then subtract the detail pane's `space::PANE` padding on each edge.
+    /// in `content_pane`). The whole app is zoomed via Rune's `cx.zoom`, so the measured
+    /// width is already in the zoomed layout's points (the same space this off-`cx` grid
+    /// lays out in); just subtract the detail pane's `space::PANE` padding on each edge.
     /// Clamped to at least one cell so a mid-resize or first-frame measurement never
     /// yields a zero/negative width. The responsive flow reflows on the real container
     /// width via flex-wrap regardless; this only sizes each cell to fill a row evenly.
     pub(crate) fn content_pane_w(&self) -> f32 {
-        let outer = self.content_pane_w_px.get() / self.ui_zoom;
+        let outer = self.content_pane_w_px.get();
         (outer - 2.0 * crate::ui::space::PANE).max(views::scans::CELL)
     }
 
@@ -5424,6 +5425,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let vp = ui::Viewport::from_width(window_w);
     let mobile = vp.is_mobile();
 
+    // Whole-app zoom (Ctrl +/-/0): drive Rune's native host zoom so the ENTIRE UI (sidebar,
+    // content pane and title bar together) lays out at `window / ui_zoom` and scales to fill, a
+    // true reflow zoom that also goes below 100% (fit more). Rune reports the chrome and titlebar
+    // insets in the zoomed view's points, so the window controls stay aligned (see
+    // `views::titlebar`, which scales `titlebar_height` by the zoom per Rune's contract).
+    cx.zoom(s.ui_zoom);
+
     // The window shell. `app-root` keeps the key `window_w`/mobile detection
     // measure (a row or col reports its laid-out width identically).
     let shell = if mobile {
@@ -5584,12 +5592,11 @@ fn content_pane(
     if let Some([w, _]) = cx.layout_size("content") {
         s.content_pane_w_px.set(w);
     }
-    // Image-decode scale for the zoomed page: the content pane is magnified by
-    // `ui_zoom` (the `content-zoom` wrapper below lays the page out at `pane / zoom`
-    // and scales it back up), so a cover drawn at `card_w * ui_zoom` must be DECODED
-    // at that size too. Folding the zoom into the scale the pages hand `media_card`
-    // makes Ctrl +/- load covers at the right resolution instead of upscaling the
-    // unzoomed texture. At 100% this is a no-op (`* 1.0`).
+    // Image-decode scale for the zoomed app: Rune's `cx.zoom` scales the whole render but not
+    // `env().scale`, so a cover laid out at `card_w` is drawn at `card_w * ui_zoom` on screen and
+    // must be DECODED at that size. Folding the zoom into the scale the pages hand `media_card`
+    // loads covers at the right resolution instead of upscaling the unzoomed texture. At 100% this
+    // is a no-op (`* 1.0`).
     let scale = scale * s.ui_zoom;
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
@@ -5606,33 +5613,13 @@ fn content_pane(
         Route::Lyrics => views::lyrics::page(s, p, cx).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
-    // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
-    // scale it back up to fill the pane. Because the page, and its responsive grid,
-    // lays out in that smaller logical width, the grid re-columns: a true reflow zoom,
-    // not a paint-only magnify. At 100 % we skip the wrapper so the common path's
-    // layout is untouched. `content`'s own size is parent-driven (grow), so reading it
-    // back here is stable (no feedback with the wrapper we size from it).
-    let inner = if (s.ui_zoom - 1.0).abs() < 0.001 {
-        page
-    } else {
-        let [pane_w, pane_h] = cx.layout_size("content").unwrap_or([900.0, 700.0]);
-        col()
-            .key("content-zoom")
-            .w(pane_w / s.ui_zoom)
-            .h(pane_h / s.ui_zoom)
-            // Hold the zoom frame to its measured width; a browse grid's min-content must
-            // not expand it past the pane (see `shell`'s note), or the page overflows.
-            .min_w(0.0)
-            .scale(s.ui_zoom)
-            .origin(0.0, 0.0)
-            .child(page)
-    };
-    // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
-    // min-content can't hold it open when the window shrinks (reflow, don't overflow).
-    // The "couldn't play that track" notice is a bottom-right toast now (views::toast),
-    // not a banner pinned above the page.
+    // The whole app is zoomed through Rune's native `cx.zoom` (driven in `view`), so the page
+    // lays out normally here, no per-pane scale wrapper. `min_w(0)`: the content column tracks the
+    // shell's width, so a wide browse grid's min-content can't hold it open when the window shrinks
+    // (reflow, don't overflow). The "couldn't play that track" notice is a bottom-right toast now
+    // (views::toast), not a banner pinned above the page.
     let content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
-    content.child(inner)
+    content.child(page)
 }
 
 /// The "Move to Applications" prompt's state (see `app_location`).
@@ -6292,12 +6279,10 @@ fn setup_art(s: &mut State, waker: Waker) {
     }
 }
 
-/// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:
-/// the reflow lays the pane out at `size / zoom`, so below 100 % that box is
-/// *larger* than the window and Rune's paint-scale (which doesn't shrink the
-/// layout box) clips it. The floor is therefore 100 %; a sub-100 % "fit more"
-/// zoom is a follow-up that needs logical size-scaling, not a paint transform.
-const MIN_ZOOM: f32 = 1.0;
+/// App zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. The whole app is zoomed through Rune's
+/// native `cx.zoom` (laid out at `window / zoom` and scaled to fill), so it ranges BELOW 100 %
+/// (fit more on screen) up to `MAX_ZOOM`.
+const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 2.0;
 const ZOOM_STEP: f32 = 0.1;
 
@@ -6319,7 +6304,7 @@ pub(crate) fn stepped_zoom(current: f32, dir: i32) -> f32 {
     next.clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
-/// Set the content-pane zoom and persist it (a no-op when unchanged).
+/// Set the app zoom and persist it (a no-op when unchanged).
 pub(crate) fn set_zoom(s: &mut State, zoom: f32) {
     let zoom = sane_zoom(zoom);
     if (s.ui_zoom - zoom).abs() > f32::EPSILON {

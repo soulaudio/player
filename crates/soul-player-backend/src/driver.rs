@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use soul_audio_control::Player;
 use soul_audio_core::{
     BACKOFF_START, DeckError, SampleFormat, SeekableDecoder, Sink, SinkError, next_backoff,
+    volume_gain,
 };
 use soul_audio_queue::{Context, Repeat, SliceContext, TwoLevelQueue, shuffle_index};
 
@@ -419,9 +420,17 @@ impl VolumeState {
         self.muted
     }
 
-    /// The gain actually applied to the deck: silent while muted, else `volume`.
+    /// The gain actually applied to the deck: silent while muted, else the
+    /// perceptual (logarithmic) taper of `volume` via [`volume_gain`]. The user
+    /// `volume` fraction is the slider position; hearing is logarithmic, so the
+    /// deck runs at its dB-tapered gain while [`volume`](Self::volume) (and so
+    /// `Tick.volume` and the slider) keeps reporting the raw fraction.
     pub fn gain(&self) -> f32 {
-        if self.muted { 0.0 } else { self.volume }
+        if self.muted {
+            0.0
+        } else {
+            volume_gain(self.volume)
+        }
     }
 }
 
@@ -3329,7 +3338,8 @@ mod tests {
         let mut v = VolumeState::new();
         v.set_volume(0.3);
         assert_eq!(v.volume(), 0.3);
-        assert_eq!(v.gain(), 0.3);
+        // gain() applies the perceptual taper; volume() stays the raw fraction.
+        assert_eq!(v.gain(), soul_audio_core::volume_gain(0.3));
         v.set_volume(1.5);
         assert_eq!(v.volume(), 1.0, "clamped to 1.0");
         v.set_volume(-0.2);
@@ -3347,7 +3357,11 @@ mod tests {
         assert_eq!(v.volume(), 0.6, "the volume level is preserved across mute");
         v.toggle_mute();
         assert!(!v.muted());
-        assert_eq!(v.gain(), 0.6, "un-mute restores the exact pre-mute gain");
+        assert_eq!(
+            v.gain(),
+            soul_audio_core::volume_gain(0.6),
+            "un-mute restores the exact pre-mute gain"
+        );
     }
 
     #[test]
@@ -3360,7 +3374,7 @@ mod tests {
             !v.muted(),
             "a positive volume un-mutes (the VolumeControl behaviour)"
         );
-        assert_eq!(v.gain(), 0.4);
+        assert_eq!(v.gain(), soul_audio_core::volume_gain(0.4));
     }
 
     #[test]
@@ -3392,7 +3406,7 @@ mod tests {
             assert!(!v.muted());
             assert_eq!(
                 v.gain(),
-                0.75,
+                soul_audio_core::volume_gain(0.75),
                 "each round trip returns to the pre-mute level"
             );
         }
@@ -3411,7 +3425,9 @@ mod tests {
             0,
         )
         .unwrap();
-        // Half volume via the state's effective gain; settle the ramp.
+        // A mid-fader level (dB-tapered) via the state's effective gain; settle
+        // the ramp. The exact gain is incidental here: the test only checks that
+        // mute silences the sink and un-mute restores the same pre-mute level.
         let mut vol = VolumeState::new();
         vol.set_volume(0.5);
         apply_command(&mut p, Command::SetVolume(vol.gain()), 0).unwrap();

@@ -286,6 +286,36 @@ pub(crate) fn eq_card(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> E
             )
             .child(profile_bar(s, p)),
     );
+    // Prevent-clipping (auto headroom): when on, the chain pushed to the sink is
+    // attenuated by each EQ unit's combined peak gain so a boost never clips at output
+    // (the transparent foobar2000 / AutoEQ / Roon default). Off trades that safety for
+    // maximum level (useful with external amp headroom).
+    card = card.child(
+        row()
+            .key("eq-headroom-row")
+            .w_full()
+            .center_y()
+            .gap(space::SM)
+            .flex_wrap()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(space::XXS)
+                    .child(
+                        text(t!("settings.eqPreventClipping").to_string())
+                            .font(type_::ITEM)
+                            .color(p.fg),
+                    )
+                    .child(
+                        text(t!("settings.eqPreventClippingDesc").to_string())
+                            .font(type_::CAPTION)
+                            .color(p.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .child(eq_headroom_toggle(s.eq_auto_headroom, p)),
+    );
     // One expandable unit card per position, in processing order; a drop line marks
     // the GAP the dragged card will land in. Moving a card DOWN (to > from) it lands
     // *after* `to`, so the line sits before `to + 1` (or at the very end); moving it
@@ -594,6 +624,27 @@ pub(crate) fn dsp_type_options() -> Vec<(String, String)> {
 /// ([`add_dsp_menu`], mounted at the window root). (The dropdown is now light-dismiss,
 /// an outside press / scroll / Escape closes it, so it behaves even anchored deep
 /// in the settings scroll.)
+/// The "prevent clipping (auto headroom)" On/Off toggle shown in the DSP card.
+pub(crate) fn eq_headroom_toggle(on: bool, p: &Palette) -> El {
+    el().key("eq-headroom-toggle")
+        .role("button")
+        .label(t!("settings.eqPreventClipping").to_string())
+        .focusable(true)
+        .padding(space::SM)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(if on { p.primary } else { p.muted })
+        .child(
+            text(if on {
+                t!("settings.on").to_string()
+            } else {
+                t!("settings.off").to_string()
+            })
+            .color(if on { p.bg } else { p.fg }),
+        )
+        .on_press(move |s: &mut State| set_eq_auto_headroom(s, !s.eq_auto_headroom))
+}
+
 pub(crate) fn add_dsp_control(p: &Palette) -> El {
     // A touch taller than a row chip (py SM vs XXS) so the add action reads as the
     // chain's primary control.

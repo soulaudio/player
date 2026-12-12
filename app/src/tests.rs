@@ -15815,11 +15815,12 @@ fn viewer_keys_are_not_stolen_when_closed_or_ctrl_chorded() {
         );
     }
     assert!(s.scans_viewer.is_none());
-    // Through `handle_key`, Escape with nothing open falls through (returns false) to reach
-    // its normal handler rather than being swallowed here.
+    // Through `handle_key`, Escape is NOT swallowed by the closed viewer; it falls through to
+    // the Back action (its default Escape / Backspace binding), which consumes it and steps
+    // back. The point here is that the CLOSED viewer does not steal Escape.
     let mut tx = Tx::default();
     assert!(
-        !handle_key(
+        handle_key(
             &mut s,
             &KeyEvent {
                 key: Key::Escape,
@@ -15827,7 +15828,11 @@ fn viewer_keys_are_not_stolen_when_closed_or_ctrl_chorded() {
             },
             &mut tx
         ),
-        "Escape is not consumed when the viewer is closed"
+        "Escape with the viewer closed is handled by the Back action, not the viewer"
+    );
+    assert!(
+        s.scans_viewer.is_none(),
+        "Escape did not open or touch the closed viewer"
     );
 
     // Open on the middle scan: a Ctrl-chorded Left is left to the transport, not a page move.

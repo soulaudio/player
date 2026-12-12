@@ -285,6 +285,51 @@ fn artist_link(name: &str, p: &Palette) -> El {
     )
 }
 
+/// Navigate to the album described by `r`. Shared by every album link (track rows, now
+/// playing). Mirrors [`open_artist`].
+pub(crate) fn open_album(st: &mut State, r: crate::AlbumRef) {
+    crate::navigate_to(st, crate::Route::Album, Some(r), None, None, None);
+}
+
+/// Turn a text El whose content is the album name into a Rune LINK to that album: only the
+/// name's glyphs take the pointer (hand cursor), it is a Tab stop that Enter/Space presses,
+/// and pressing it opens that album's page (Rune hit-tests the innermost target, so a
+/// surrounding clickable row still works). The caller styles the text; this only adds the
+/// link behaviour. The captured [`crate::AlbumRef`] carries the durable uid, so the link
+/// resolves to the same page an album card opens. Plain text for an empty name (no dead
+/// link). Mirrors [`link_to_artist`]; used app-wide so every album name is clickable.
+pub(crate) fn link_to_album(t: El, album: crate::AlbumRef, p: &Palette) -> El {
+    if album.name.is_empty() {
+        return t;
+    }
+    let len = album.name.len();
+    t.link(
+        rune::Link::new(0..len, album.name.clone())
+            .hover(rune::LinkPaint::new().underline(p.fg))
+            .focused(rune::LinkPaint::new().underline(p.fg)),
+    )
+    .link_cursor(Cursor::Pointer)
+    .on_link(move |st: &mut State, _id: &str, _tx: &mut Tx| open_album(st, album.clone()))
+}
+
+/// One album name as a navigable link in the track-row body style, or plain text when the
+/// track has no album title.
+fn album_link(t: &TrackView, p: &Palette) -> El {
+    let name = t.album.as_deref().unwrap_or_default();
+    link_to_album(
+        text(name.to_string())
+            .font(type_::ITEM)
+            .color(p.text_secondary)
+            .truncate(),
+        crate::AlbumRef {
+            key: t.album_key,
+            name: name.to_string(),
+            album: t.album_ref,
+        },
+        p,
+    )
+}
+
 /// Whether a role belongs on the track row's ARTIST line: Main (1), Featured (2) or
 /// Performer (3). Composer (5), Producer (6) and Remixer (4) are NOT the performing
 /// artist, so they stay out of the artist column (otherwise a track whose composer
@@ -500,14 +545,7 @@ fn track_row_inner(
         };
     }
     if !compact && spec.show_album {
-        r = r.child(
-            text(t.album.as_deref().unwrap_or_default())
-                .font(type_::ITEM)
-                .color(p.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
+        r = r.child(album_link(t, p).grow(1.0).min_w(0.0));
     }
     // The FORMAT badge, mirroring the old app's column order (artist/album,
     // then FORMAT, then duration). Like Integrated LUFS, it only joins on a
@@ -993,6 +1031,59 @@ mod tests {
             rt.state.open_artist.as_deref(),
             Some("Zephyr Quartet"),
             "and opens the clicked artist",
+        );
+    }
+
+    /// Clicking a track row's album name navigates to that album's page (the link is found
+    /// by its id = the album name, then pressed). Covers every list with an album column:
+    /// Tracks, Genre, and an artist's Top Songs.
+    #[test]
+    fn clicking_a_track_row_album_opens_that_album() {
+        fn view(s: &State, _cx: &mut Cx<State>) -> El {
+            let ids: std::rc::Rc<[u32]> = std::rc::Rc::from([1u32]);
+            track_row(
+                s,
+                &crate::theme::night(),
+                &s.library[0],
+                &ids,
+                0,
+                &TRACKS_SPEC,
+                2.0,
+                "track-1",
+            )
+        }
+        let mut t = probe_track();
+        t.album = Some("Moonlit Harbor".into()); // a distinctive, findable name
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = vec![t];
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1000.0, 200.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.state.route != crate::Route::Album,
+            "not on the album page yet"
+        );
+        let (x, y) = rt
+            .find("Moonlit Harbor")
+            .expect("the album name is a findable link");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.route == crate::Route::Album,
+            "clicking the album name navigates to the album page"
+        );
+        assert_eq!(
+            rt.state.open_album.as_ref().map(|r| r.name.as_str()),
+            Some("Moonlit Harbor"),
+            "and opens the clicked album",
         );
     }
 

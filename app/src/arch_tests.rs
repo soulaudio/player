@@ -371,6 +371,99 @@ fn the_view_io_walker_flags_blocking_media_and_file_calls() {
     assert!(offending_view_io("let n = tracks.len();").is_none());
 }
 
+/// Raw artist/album NAME renders forbidden in a view: a `text(<name field>)` not routed
+/// through the shared link helpers. A new page that prints an artist or album name as plain,
+/// non-navigable text trips this. A textual guard (like the sibling walkers): the link-wrapped
+/// cells funnel through `link_to_artist` / `link_to_album`, and the genuine non-links carry an
+/// audited `// arch-allow:`.
+const FORBIDDEN_NAME_TEXT: &[&str] = &[
+    "text(artist",
+    "text(album",
+    "text(t.artist",
+    "text(t.album",
+    "text(&artist",
+    "text(&album",
+];
+
+/// The first forbidden raw-name token in `code` (a source line with any trailing `//` comment
+/// already stripped), or `None`. Exposed so a unit test can pin the matching rules.
+fn offending_name_text(code: &str) -> Option<&'static str> {
+    FORBIDDEN_NAME_TEXT
+        .iter()
+        .copied()
+        .find(|pat| code.contains(pat))
+}
+
+#[test]
+fn artist_and_album_names_are_navigable_links() {
+    let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("views");
+    let mut files = Vec::new();
+    rust_sources(&views, &mut files);
+
+    let mut offenders = Vec::new();
+    for (path, text) in &files {
+        if text
+            .lines()
+            .any(|l| l.trim_start().starts_with("#![cfg(test)]"))
+        {
+            continue;
+        }
+        let test_lines = test_region_lines(text);
+        let lines: Vec<&str> = text.lines().collect();
+        let allow = |l: &str| l.contains("//") && l.contains("arch-allow:");
+        for (n, line) in lines.iter().enumerate() {
+            if test_lines.contains(&n) {
+                continue;
+            }
+            // An audited non-link: the marker sits on the line or the line directly above it
+            // (rustfmt may float a trailing comment up a line in a method chain).
+            if allow(line) || n.checked_sub(1).is_some_and(|m| allow(lines[m])) {
+                continue;
+            }
+            let code = line.split("//").next().unwrap_or(line);
+            let Some(tok) = offending_name_text(code) else {
+                continue;
+            };
+            // A name cell wrapped in a link helper is correct. rustfmt puts the `link_to_*(`
+            // call on the line (or up to two lines) above the inner `text(..)`.
+            let wrapped = code.contains("link_to_artist(")
+                || code.contains("link_to_album(")
+                || (1..=2).any(|back| {
+                    n.checked_sub(back).is_some_and(|m| {
+                        lines[m].contains("link_to_artist(") || lines[m].contains("link_to_album(")
+                    })
+                });
+            if !wrapped {
+                offenders.push(format!("  {}:{} -> {}", path.display(), n + 1, tok));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "[ADR 0019: docs/adr/0019-names-are-navigable-links.md] artist/album names in a view must \
+         be navigable links (via views::track_row::link_to_artist / link_to_album), not plain \
+         text; route these through a link helper or mark `// arch-allow:` with a reason:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The name-text matcher flags a raw artist/album field render, not the link helpers' own
+/// neutral `name` binding nor a generic title/subtitle variable.
+#[test]
+fn the_name_text_walker_flags_plain_names_not_neutral_bindings() {
+    assert!(offending_name_text("text(album.to_string())").is_some());
+    assert!(offending_name_text("text(artist.clone())").is_some());
+    assert!(offending_name_text("text(t.album.as_deref().unwrap_or_default())").is_some());
+    // Not a raw name field: the link helpers' own `name` binding, the now-playing album's
+    // `aref.name`, and generic title/subtitle variables.
+    assert!(offending_name_text("text(name.to_string())").is_none());
+    assert!(offending_name_text("text(aref.name.clone())").is_none());
+    assert!(offending_name_text("text(title).font(type_::DISPLAY)").is_none());
+    assert!(offending_name_text("text(sub)").is_none());
+}
+
 /// The brace-balanced body (including the outer `{}`) of the first free fn whose
 /// definition starts with `sig`, for scanning one function in isolation. A textual
 /// matcher: it assumes the fn has no `{`/`}` inside a string or char literal (true of

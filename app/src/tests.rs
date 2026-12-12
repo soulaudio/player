@@ -12879,9 +12879,10 @@ fn opening_a_playlist_sets_open_playlist_and_back_returns() {
 }
 
 /// Partially-typed New-playlist text does not survive leaving the page
-/// (via navigate_to, go_back, or a sidebar tab).
+/// (via navigate_to, go_back, or a sidebar tab), but the playlist grid search
+/// persists on back the same as `library_search` does.
 #[test]
-fn new_playlist_field_text_is_cleared_on_navigate_away() {
+fn new_playlist_edit_fields_reset_but_the_search_persists() {
     let _guard = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
     s.route = Route::Playlists;
@@ -12890,13 +12891,13 @@ fn new_playlist_field_text_is_cleared_on_navigate_away() {
     s.playlists_adding = true;
     navigate_to(&mut s, Route::Albums, None, None, None, None);
     assert_eq!(s.playlist_new_buf.text, "");
-    assert_eq!(s.playlist_search.text, "", "the grid search clears too");
+    assert_eq!(s.playlist_search.text, "road", "the grid search persists");
     assert!(!s.playlists_adding, "the New-playlist toggle resets");
     s.playlist_new_buf = rune::TextEdit::new("again");
     s.playlist_search = rune::TextEdit::new("focus");
     go_back(&mut s);
     assert_eq!(s.playlist_new_buf.text, "");
-    assert_eq!(s.playlist_search.text, "");
+    assert_eq!(s.playlist_search.text, "focus");
 }
 
 /// The shared browse-page search is BOUNDED, not full-width: on a wide
@@ -12933,26 +12934,27 @@ fn browse_search_is_bounded_not_full_width() {
     }
 }
 
-/// The Albums/Artists grid search boxes are ephemeral, same convention as
-/// `genre_search`/`playlist_new_buf`: partially-typed text in either one
-/// does not survive leaving the page, whether via `navigate_to`,
-/// `go_back`, or a sidebar tab switch.
+/// The Albums/Artists grid search boxes persist across back-navigation, the
+/// same convention `library_search` already follows: a `navigate_to` into a
+/// detail page and then `go_back` keep the typed text. A sidebar tab switch
+/// is a fresh start, though, and still clears both (the same nav-item
+/// `on_press` that already clears `genre_search`/`playlist_new_buf`).
 #[test]
-fn albums_and_artists_search_are_cleared_on_navigate_away() {
+fn albums_and_artists_search_persist_on_back_but_reset_on_sidebar() {
     let _guard = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
     s.route = Route::Albums;
     s.album_search = rune::TextEdit::new("crooked");
     s.artist_search = rune::TextEdit::new("pavement");
     navigate_to(&mut s, Route::Artists, None, None, None, None);
-    assert_eq!(s.album_search.text, "");
-    assert_eq!(s.artist_search.text, "");
+    assert_eq!(s.album_search.text, "crooked");
+    assert_eq!(s.artist_search.text, "pavement");
 
     s.album_search = rune::TextEdit::new("again");
     s.artist_search = rune::TextEdit::new("again");
     go_back(&mut s);
-    assert_eq!(s.album_search.text, "");
-    assert_eq!(s.artist_search.text, "");
+    assert_eq!(s.album_search.text, "again");
+    assert_eq!(s.artist_search.text, "again");
 
     // A sidebar tab switch clears both too (the same nav-item `on_press`
     // that already clears `genre_search`/`playlist_new_buf`).
@@ -12968,6 +12970,33 @@ fn albums_and_artists_search_are_cleared_on_navigate_away() {
     click(&mut rt, "nav-genres");
     assert_eq!(rt.state.album_search.text, "");
     assert_eq!(rt.state.artist_search.text, "");
+}
+
+/// Back-navigation keeps the Albums search text AND the selected genre filter (the
+/// user-requested "keep the filter that was selected ... but also search form value");
+/// a sidebar switch still clears both.
+#[test]
+fn back_keeps_the_albums_search_and_genre_filter() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Albums;
+    s.album_search = rune::TextEdit::new("jazz");
+    s.album_genre_filter.insert("Jazz".into());
+    navigate_to(&mut s, Route::Album, None, None, None, None);
+    assert_eq!(
+        s.album_search.text, "jazz",
+        "search survives into the detail"
+    );
+    assert!(
+        !s.album_genre_filter.is_empty(),
+        "the genre filter survives into the detail"
+    );
+    go_back(&mut s);
+    assert_eq!(s.album_search.text, "jazz", "back keeps the Albums search");
+    assert!(
+        !s.album_genre_filter.is_empty(),
+        "back keeps the genre filter"
+    );
 }
 
 /// With more than five tracks, Show more expands the Top-Songs list.
@@ -21649,4 +21678,294 @@ fn refresh_home_all_advances_both_seeds_and_stamps_the_clock() {
         s.home_genre_last_refresh.is_some(),
         "a global refresh must stamp the genre auto-rotate clock"
     );
+}
+
+#[test]
+fn scrolling_the_albums_grid_records_its_offset() {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    let recorded = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        (recorded - 600.0).abs() < 2.0,
+        "the grid's offset was recorded, got {recorded}"
+    );
+}
+
+/// Ctrl+End and Ctrl+Home, the rebindable `ScrollTop`/`ScrollBottom` shortcuts, drive the
+/// route's active list through `dispatch_shortcut` -> `scroll::scroll_key_for` ->
+/// `Tx::scroll_to_bottom`/`scroll_to_y`, and the recorded offset (wired by
+/// `on_scroll_offset` -> `scroll::record` on the albums grid) reflects it.
+#[test]
+fn ctrl_end_then_ctrl_home_scroll_the_active_list() {
+    use rune::{Env, Runtime};
+    // A library big enough to be scrollable.
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    // Ctrl+End scrolls to the bottom.
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        handle_key(
+            s,
+            &KeyEvent {
+                key: Key::End,
+                mods: Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(0.016);
+    let bottom = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        bottom > 0.0,
+        "ctrl+end moved the albums grid off the top, got {bottom}"
+    );
+    // Ctrl+Home returns to the top.
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        handle_key(
+            s,
+            &KeyEvent {
+                key: Key::Home,
+                mods: Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(0.032);
+    let top = crate::scroll::offset("albums-scroll").unwrap_or(-1.0);
+    assert!(
+        top <= 1.0,
+        "ctrl+home returned the albums grid to the top, got {top}"
+    );
+}
+
+fn scrollable_albums_runtime() -> (rune::Runtime<State>,) {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // Without this, `rt.frame()` never drives `spectrum_poll`, so `scroll_restore_poll`
+    // (called from inside it) never runs and the restore/clamp machinery under test is
+    // never exercised (see the other `rt.poll = Some(spectrum_poll);` call sites).
+    rt.poll = Some(spectrum_poll);
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    (rt,)
+}
+
+#[test]
+fn back_out_of_an_album_restores_the_grid_offset() {
+    let (mut rt,) = scrollable_albums_runtime();
+    // Scroll the grid, then open an album (via navigate_to), then go back.
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        let r = s
+            .grouped_albums_ready()
+            .and_then(|a| a.first().map(|a| a.open_ref()));
+        navigate_to(s, Route::Album, r, None, None, None);
+    });
+    // Dwell on the album detail page a realistic several frames (not just one): rune
+    // keeps an exited viewport's OWN scroll state alive for a few frames past its
+    // unmount (same grace period any exited viewport gets), so a too-short dwell would
+    // let this test pass by riding THAT instead of proving our restore path works.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| go_back(s));
+    // Pump a few frames so the restore poll re-applies after the grid remounts.
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let restored = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        (restored - 600.0).abs() < 2.0,
+        "back restored the grid to ~600, got {restored}"
+    );
+    assert!(rt.state.route == Route::Albums);
+}
+
+#[test]
+fn a_sidebar_switch_does_not_restore_scroll() {
+    let (mut rt,) = scrollable_albums_runtime();
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    // Sidebar nav sets route directly and clears history (no NavEntry, no saved offset).
+    rt.update(|s: &mut State, _tx| {
+        s.route = Route::Artists;
+        s.nav_history.clear();
+    });
+    // Dwell on Artists long enough for rune to actually drop the departed
+    // "albums-scroll" viewport's scroll state (it lingers a few frames after
+    // unmount, mid its own exit teardown, same as any exited viewport); a single
+    // away-frame would still see the OLD offset on the very next remount, which
+    // would conflate rune's own exit lag with our restore mechanism actually
+    // firing. Neither `pending_scroll_restore` nor `scroll::offset` is touched by
+    // this path (no `navigate_to`/`go_back`), so this is purely rune settling.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| {
+        s.route = Route::Albums;
+    });
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let after = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        after <= 1.0,
+        "a sidebar re-entry starts at the top, got {after}"
+    );
+}
+
+#[test]
+fn restore_clamps_and_releases_when_the_list_shrank() {
+    let (mut rt,) = scrollable_albums_runtime();
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        let r = s
+            .grouped_albums_ready()
+            .and_then(|a| a.first().map(|a| a.open_ref()));
+        navigate_to(s, Route::Album, r, None, None, None);
+    });
+    rt.frame(0.032);
+    // Shrink the library so the grid is now short (max offset << 600).
+    rt.update(|s: &mut State, _tx| {
+        s.library.truncate(8);
+        *s.albums_cache.borrow_mut() = None;
+    });
+    rt.update(|s: &mut State, _tx| go_back(s));
+    for i in 0..8 {
+        rt.frame(0.06 + i as f64 * 0.016);
+    }
+    assert!(
+        rt.state.pending_scroll_restore.is_none(),
+        "the restore released within its frame budget"
+    );
+}
+
+fn scrollable_genre_runtime() -> (rune::Runtime<State>,) {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32).map(|i| genre_track(i, "Rock")).collect();
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.route = Route::Genre;
+    s.open_genre = Some("Rock".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // Without this, `rt.frame()` never drives `spectrum_poll`, so `scroll_restore_poll`
+    // (called from inside it) never runs and the restore/clamp machinery under test is
+    // never exercised (see the other `rt.poll = Some(spectrum_poll);` call sites).
+    rt.poll = Some(spectrum_poll);
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    (rt,)
+}
+
+#[test]
+fn back_out_of_a_genre_destination_restores_the_tracks_offset() {
+    let (mut rt,) = scrollable_genre_runtime();
+    // Scroll the genre detail's own track list, then navigate away (as if following a
+    // track link to Now Playing, or hopping to the Genres list) and come back.
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("genre-tracks-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        navigate_to(s, Route::Genres, None, None, None, None);
+    });
+    // Dwell on the Genres list a realistic several frames (not just one): rune keeps an
+    // exited viewport's OWN scroll state alive for a few frames past its unmount (same
+    // grace period any exited viewport gets), so a too-short dwell would let this test
+    // pass by riding THAT instead of proving our restore path works.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| go_back(s));
+    // Pump a few frames so the restore poll re-applies after the genre detail remounts.
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let restored = crate::scroll::offset("genre-tracks-scroll").unwrap_or(0.0);
+    assert!(
+        (restored - 600.0).abs() < 2.0,
+        "back restored the genre tracks list to ~600, got {restored}"
+    );
+    assert!(rt.state.route == Route::Genre);
+    assert_eq!(rt.state.open_genre.as_deref(), Some("Rock"));
 }

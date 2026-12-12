@@ -510,6 +510,25 @@ pub(crate) fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>, mobile:
         )
         .padding(space::MD)
         .child(header);
+    if armed {
+        // While this card is armed, a press ANYWHERE outside it disarms it (and still
+        // reaches whatever was pressed, in one click), so scrolling the settings page
+        // past the EQ no longer nudges bands and the wheel falls through to the page
+        // scroll again. A press inside keeps it armed for editing. This is the same
+        // dismiss-and-propagate `on_any_press` hook the context menu uses: `ev` arrives
+        // in the card's own coordinates, so a press outside its [0,w]x[0,h] box is one
+        // that landed elsewhere.
+        unit_card = unit_card.on_any_press(
+            move |st: &mut State,
+                  _btn: rune::PointerButton,
+                  ev: rune::PointerEvent,
+                  _tx: &mut rune::Tx| {
+                if ev.x < 0.0 || ev.y < 0.0 || ev.x > ev.w || ev.y > ev.h {
+                    crate::disarm_dsp_card(st);
+                }
+            },
+        );
+    }
     if expanded {
         // Preamp slider (same ± range as a band; commits live), keyed per unit.
         let preamp = unit_preamp(s, i);

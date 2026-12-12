@@ -16,7 +16,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Multipart, Path, Query,
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, async_trait};
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,7 @@ pub fn router(state: AppState) -> Router {
     // every route. Access logging (`TraceLayer`) sits outside it.
     let metrics_layer = from_fn_with_state(state.clone(), metrics_middleware);
     Router::new()
+        .route("/", get(root_redirect))
         .route("/v0/ping", get(ping))
         // Orchestrator-standard health probes, unauthenticated and unversioned.
         // `/v0/ping` stays for the desktop client (it carries the index version).
@@ -1431,11 +1432,10 @@ button:hover {{ filter:brightness(1.05); }}
 <form class="card" method="post" action="/authorize">
 <div class="brand">
 <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><rect x="2" y="9" width="3" height="11" rx="1.5" fill="currentColor"/><rect x="7" y="5" width="3" height="15" rx="1.5" fill="currentColor"/><rect x="12" y="2" width="3" height="18" rx="1.5" fill="currentColor"/><rect x="17" y="11" width="3" height="9" rx="1.5" fill="currentColor"/></svg>
-<div><div class="name">Soul Audio</div><div class="tag">Remote source</div></div>
+<div><div class="name">Soul Audio Server</div></div>
 </div>
 <hr>
-<h1>Sign in to Soul Audio Player</h1>
-<p class="sub">Connecting a remote source</p>
+<h1>Sign in</h1>
 {error_html}
 <input type="hidden" name="response_type" value="code">
 <input type="hidden" name="client_id" value="soul-player">
@@ -1460,6 +1460,13 @@ button:hover {{ filter:brightness(1.05); }}
         scope_field = scope_field,
     ))
     .into_response()
+}
+
+/// `GET /`: the bare root is not an app surface, so send a human who lands here
+/// to the admin console. A temporary (307) redirect, not permanent, so the root
+/// is free to become its own page later without browsers having cached a 308.
+async fn root_redirect() -> Redirect {
+    Redirect::temporary("/admin")
 }
 
 async fn authorize_get(Query(params): Query<AuthorizeParams>) -> Response {

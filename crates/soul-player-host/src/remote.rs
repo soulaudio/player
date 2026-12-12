@@ -1486,25 +1486,72 @@ fn accept_callback(listener: &std::net::TcpListener) -> anyhow::Result<(String, 
                 write_callback_response(
                     &mut stream,
                     "200 OK",
-                    "You can close this tab and return to Soul Audio Player.",
+                    "text/html; charset=utf-8",
+                    CALLBACK_SUCCESS_HTML,
                 );
                 return Ok((code, state));
             }
             None => {
                 // Not the callback (favicon / preconnect / OPTIONS). Answer it
                 // politely and keep waiting for the real redirect.
-                write_callback_response(&mut stream, "404 Not Found", "not found");
+                write_callback_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "not found",
+                );
             }
         }
     }
 }
 
-/// Write a minimal plain-text HTTP response to a loopback-callback connection.
-/// Best-effort: a write failure on a throwaway probe socket must not abort the
-/// login (the caller keeps waiting for the real callback).
-fn write_callback_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+/// A themed HTML page shown in the browser tab after a successful loopback
+/// callback, so the user gets a friendly confirmation instead of bare text
+/// before returning to the app. Self-contained (inline CSS + SVG), light/dark
+/// aware, matching the server's sign-in card.
+const CALLBACK_SUCCESS_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signed in</title>
+<style>
+:root { color-scheme: light dark; --bg:#fbfaf8; --card:#f7f6f2; --fg:#2c2621; --accent:#c07859; --border:#e5e1dc; --muted:#6b6157; }
+@media (prefers-color-scheme: dark) { :root { --bg:#110f1a; --card:#1b1825; --fg:#e9e9ed; --accent:#dd9a3c; --border:#2a2735; --muted:#9a94ab; } }
+* { box-sizing:border-box; }
+body { font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--fg); }
+.card { width:min(380px,92vw); padding:30px 32px; border-radius:16px; background:var(--card); border:1px solid var(--border); box-shadow:0 10px 34px rgba(0,0,0,.14); text-align:center; }
+.brand { display:flex; align-items:center; justify-content:center; gap:10px; }
+.brand svg { color:var(--accent); }
+.brand .name { font-weight:700; font-size:.98rem; }
+.check { width:44px; height:44px; margin:18px auto 6px; color:var(--accent); }
+h1 { font-size:1.2rem; margin:6px 0 4px; }
+.sub { margin:0; color:var(--muted); font-size:.9rem; }
+</style>
+</head>
+<body>
+<div class="card">
+<div class="brand"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><rect x="2" y="9" width="3" height="11" rx="1.5" fill="currentColor"/><rect x="7" y="5" width="3" height="15" rx="1.5" fill="currentColor"/><rect x="12" y="2" width="3" height="18" rx="1.5" fill="currentColor"/><rect x="17" y="11" width="3" height="9" rx="1.5" fill="currentColor"/></svg><div class="name">Soul Audio Player</div></div>
+<svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 12.5l2.5 2.5L16 9"/></svg>
+<h1>Signed in</h1>
+<p class="sub">You can close this tab and return to Soul Audio Player.</p>
+</div>
+</body>
+</html>
+"#;
+
+/// Write a minimal HTTP response to a loopback-callback connection with an
+/// explicit content type. Best-effort: a write failure on a throwaway probe
+/// socket must not abort the login (the caller keeps waiting for the real
+/// callback).
+fn write_callback_response(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
     let _ = stream.write_all(response.as_bytes());

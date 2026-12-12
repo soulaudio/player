@@ -80,10 +80,15 @@ jobs:
       - name: End-to-end (serve + sync + stream a mounted library)
         run: |
           set -euo pipefail
-          # Mount the committed test corpus read-only as /music; persist /data in a volume.
+          # Mount a WRITABLE copy of the committed test corpus as /music, so the
+          # upload + delete round-trip below can place and remove files. The
+          # container runs as uid 10001, so the copy is made world-writable.
+          rm -rf /tmp/e2e-music && mkdir -p /tmp/e2e-music
+          cp -r testdata/. /tmp/e2e-music/
+          chmod -R 0777 /tmp/e2e-music
           docker run -d --name soul \
             -e SOUL_ADMIN_USER=admin -e SOUL_ADMIN_PASSWORD=smoke-pw \
-            -v "$PWD/testdata:/music:ro" \
+            -v "/tmp/e2e-music:/music" \
             -p 8080:8080 soul-audio-server:ci
           base=http://127.0.0.1:8080
           # 1. /healthz is up at bind (before the scan finishes).
@@ -115,4 +120,18 @@ jobs:
           [ "$code" = 206 ] || { echo "range stream returned $code, not 206"; docker logs soul; exit 1; }
           [ -s /tmp/chunk ] || { echo "streamed chunk is empty"; exit 1; }
           echo "ok: healthz up, readyz ready, admin login, index album $album, streamed track $track ($code)"
+          # 7. Upload over multipart (the admin UI's path), into a subfolder; the
+          #    default rescan indexes it immediately.
+          up=$(curl -s -X POST "$base/admin/api/upload" -H "$auth" \
+                 -F "subpath=E2E" -F "file=@testdata/tone.flac;filename=e2e-upload.flac")
+          echo "$up" | jq -e '.output == "uploaded"' >/dev/null \
+            || { echo "upload failed: $up"; docker logs soul; exit 1; }
+          # 8. Delete the streamed track: its file is removed and a rescan drops it.
+          del=$(curl -s -X DELETE "$base/admin/api/library/tracks/$track" -H "$auth")
+          echo "$del" | jq -e '.output == "removed" and .removed >= 1' >/dev/null \
+            || { echo "delete failed: $del"; docker logs soul; exit 1; }
+          # 9. The deleted track is gone (404); the server is still healthy.
+          gone=$(curl -s -o /dev/null -w '%{http_code}' "$base/admin/api/library/tracks/$track" -H "$auth")
+          [ "$gone" = 404 ] || { echo "track still present after delete ($gone)"; docker logs soul; exit 1; }
+          echo "ok: upload + delete round-trip on the running image"
           docker rm -f soul

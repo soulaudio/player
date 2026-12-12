@@ -2251,6 +2251,19 @@ fn upload_fixture() -> UploadFixture {
 /// and a `file` field (`filename`, raw `bytes`), returning it alongside the
 /// matching `Content-Type` header value.
 fn multipart_upload(root: Option<&str>, filename: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    multipart_upload_full(root, None, None, filename, bytes)
+}
+
+/// Like [`multipart_upload`] but also emits optional `subpath` and `rescan` text
+/// fields, so the folder-upload (`subpath`) and batch-defer (`rescan=false`)
+/// paths through the adapter can be exercised end to end.
+fn multipart_upload_full(
+    root: Option<&str>,
+    subpath: Option<&str>,
+    rescan: Option<bool>,
+    filename: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
     const BOUNDARY: &str = "----soul-audio-server-test-boundary----";
     let mut body = Vec::new();
     if let Some(root) = root {
@@ -2259,6 +2272,27 @@ fn multipart_upload(root: Option<&str>, filename: &str, bytes: &[u8]) -> (String
                 "--{BOUNDARY}\r\n\
                  Content-Disposition: form-data; name=\"root\"\r\n\r\n\
                  {root}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(subpath) = subpath {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"subpath\"\r\n\r\n\
+                 {subpath}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(rescan) = rescan {
+        let value = if rescan { "true" } else { "false" };
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"rescan\"\r\n\r\n\
+                 {value}\r\n"
             )
             .as_bytes(),
         );
@@ -2299,6 +2333,95 @@ async fn post_upload(
         )
         .await
         .unwrap()
+}
+
+/// POST a hand-built multipart upload with optional `subpath`/`rescan` fields.
+async fn post_upload_full(
+    router: &Router,
+    token: &str,
+    root: Option<&str>,
+    subpath: Option<&str>,
+    rescan: Option<bool>,
+    filename: &str,
+    bytes: &[u8],
+) -> axum::response::Response {
+    let (content_type, body) = multipart_upload_full(root, subpath, rescan, filename, bytes);
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// `rescan=false` (what the admin UI sends for every file in a batch) still
+/// places the file, but reports a null index version and does NOT bump the
+/// served index, so the caller can issue one rescan when the batch drains.
+#[tokio::test]
+async fn upload_with_rescan_false_places_the_file_without_bumping_the_index() {
+    let fx = upload_fixture();
+    let admin_token = login(&fx.router).await;
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let before = fetch_index_version(&fx.router, &admin_token).await;
+    let resp = post_upload_full(
+        &fx.router,
+        &uploader_token,
+        None,
+        None,
+        Some(false),
+        "deferred.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "uploaded");
+    assert!(
+        body["index_version"].is_null(),
+        "rescan=false must defer indexing, got {body}"
+    );
+    assert!(
+        fx.root.join("deferred.flac").is_file(),
+        "the file is still placed on disk"
+    );
+    let after = fetch_index_version(&fx.router, &admin_token).await;
+    assert_eq!(
+        after, before,
+        "a deferred upload must not bump the served index version"
+    );
+}
+
+/// A `subpath` (what a folder drop sends per file) recreates the folder layout
+/// under the managed root.
+#[tokio::test]
+async fn upload_with_a_subpath_lands_under_the_subfolder() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload_full(
+        &fx.router,
+        &uploader_token,
+        None,
+        Some("Artist/Album"),
+        None,
+        "01.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let placed = fx.root.join("Artist").join("Album").join("01.flac");
+    assert!(
+        placed.is_file(),
+        "a subpath upload must recreate the folder layout under the root"
+    );
 }
 
 /// A `library:upload`-capped token uploads a tiny `.flac`: `200 Uploaded`,

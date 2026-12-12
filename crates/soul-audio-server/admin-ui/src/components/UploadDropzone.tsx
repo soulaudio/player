@@ -57,6 +57,10 @@ const UPLOADABLE_EXTS = new Set([
   "webp",
   "gif",
   "bmp",
+  "jxl",
+  "tiff",
+  "tif",
+  "pdf",
   "lrc",
   "cue",
 ]);
@@ -488,7 +492,7 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
           <input
             id={inputId}
             type="file"
-            accept="audio/*,image/*,.lrc,.cue"
+            accept="audio/*,image/*,.jxl,.tiff,.tif,.pdf,.lrc,.cue"
             multiple
             aria-label={t("library.dropzoneLabel")}
             onChange={handleInputChange}

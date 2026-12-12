@@ -514,6 +514,15 @@ pub(crate) fn cycle_eq_band_kind(s: &mut State, unit: usize, band: usize) {
     apply_dsp(s);
 }
 
+/// Set unit `unit`'s band `band` to a specific filter shape (pick from the type chip's
+/// right-click dropdown). Like [`cycle_eq_band_kind`] but jumps straight to `kind`.
+pub(crate) fn set_eq_band_kind(s: &mut State, unit: usize, band: usize, kind: BandKind) {
+    if let Some(slot) = band_mut(s, unit, band) {
+        slot.kind = kind;
+    }
+    apply_dsp(s);
+}
+
 /// Enable/disable a single band of unit `unit` (its handle's bypass toggle).
 pub(crate) fn set_eq_band_enabled(s: &mut State, unit: usize, band: usize, on: bool) {
     if let Some(slot) = band_mut(s, unit, band) {

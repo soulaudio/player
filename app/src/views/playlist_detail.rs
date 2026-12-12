@@ -719,6 +719,7 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
         playlist.name.clone(),
         None, // remote_source: a playlist spans sources, never one remote host
         s.playlists.description(id), // subtitle: the user's description (Spotify-style)
+        None, // subtitle_artist: a playlist description has no artist to link
         meta,
         Some(&crate::views::icons::CLOCK),
         hero_actions(s, p, id, play_ids),
@@ -798,6 +799,9 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
                 .key("playlist-tracks-scroll")
                 .scroll(ScrollSpec {
                     stick_bottom: false,
+                })
+                .on_scroll_offset(|at| {
+                    crate::scroll::record("playlist-tracks-scroll", at.offset[1]);
                 })
                 .scroll_edge_fade(24.0)
                 .grow(1.0)

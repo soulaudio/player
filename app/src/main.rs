@@ -75,6 +75,7 @@ mod plural;
 mod radio;
 mod report;
 mod scans;
+mod scroll;
 mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
@@ -386,14 +387,28 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
 const NAV_HISTORY_CAP: usize = 64;
 
 /// One entry in the navigation back-stack: a full location (route + which
-/// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
-#[derive(Clone, PartialEq)]
+/// album/artist/genre is open) plus the scroll offset of the list left behind, so
+/// `go_back` returns to the same place AND the same scroll position.
+#[derive(Clone)]
 pub(crate) struct NavEntry {
     pub route: Route,
     pub open_album: Option<AlbumRef>,
     pub open_artist: Option<String>,
     pub open_genre: Option<String>,
     pub open_playlist: Option<playlists::PlaylistId>,
+    /// Scroll offset of this location's list when it was left. Metadata, NOT part of
+    /// location identity (see PartialEq), so re-navigating to the same place still dedups.
+    pub scroll_y: f32,
+}
+
+impl PartialEq for NavEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.route == other.route
+            && self.open_album == other.open_album
+            && self.open_artist == other.open_artist
+            && self.open_genre == other.open_genre
+            && self.open_playlist == other.open_playlist
+    }
 }
 
 /// The current location as a `NavEntry`.
@@ -404,6 +419,9 @@ fn here(s: &State) -> NavEntry {
         open_artist: s.open_artist.clone(),
         open_genre: s.open_genre.clone(),
         open_playlist: s.open_playlist,
+        scroll_y: scroll::scroll_key_for(s.route)
+            .and_then(scroll::offset)
+            .unwrap_or(0.0),
     }
 }
 
@@ -424,6 +442,7 @@ pub(crate) fn navigate_to(
         open_artist: open_artist.clone(),
         open_genre: open_genre.clone(),
         open_playlist,
+        scroll_y: 0.0,
     };
     let current = here(s);
     if current != target {
@@ -445,18 +464,11 @@ pub(crate) fn navigate_to(
     // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
     // open track context menu so it never lingers over the new page.
     s.track_menu = None;
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
-    // A playlist's inline new/rename/delete-confirm fields are page-scoped
-    // ephemeral UI, same as `genre_search` above; reset rather than carried to
-    // wherever we land next (including back onto the same detail page via a
-    // fresh open).
+    // Page-scoped ephemeral edit UI: reset rather than carried to wherever we
+    // land next (including back onto the same detail page via a fresh open).
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
@@ -468,27 +480,24 @@ pub(crate) fn navigate_to(
 /// empty, fall back to the current page's browse parent so back is never a dead
 /// end.
 pub(crate) fn go_back(s: &mut State) {
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
     // A fresh visit: re-validate the album-detail Scans gallery's side set off-thread (F-P1).
     s.scan_revalidated.set(false);
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
     if let Some(prev) = s.nav_history.pop() {
+        let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
         s.open_album = prev.open_album;
         s.open_artist = prev.open_artist;
         s.open_genre = prev.open_genre;
         s.open_playlist = prev.open_playlist;
+        s.pending_scroll_restore = restore;
     } else {
         s.route = match s.route {
             Route::Album | Route::Albums => Route::Albums,
@@ -1026,6 +1035,10 @@ struct State {
     /// hardcoded parent. Pushed by [`navigate_to`], popped by [`go_back`]; cleared
     /// by a top-level sidebar nav.
     nav_history: Vec<NavEntry>,
+    /// A back-nav wants the just-remounted list re-scrolled to `.1`; `.2` is a frame
+    /// budget so the clamp case (the list shrank) can never poll forever. Set by
+    /// `go_back`, flushed by `scroll_restore_poll`.
+    pending_scroll_restore: Option<(&'static str, f32, u8)>,
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
@@ -1788,6 +1801,7 @@ impl State {
             open_genre: None,
             open_playlist: None,
             nav_history: Vec::new(),
+            pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),
@@ -2501,13 +2515,14 @@ impl State {
     /// The album pane's inner width available to a render-only section below the
     /// tracklist (the Scans grid), in device-independent points. Derived from the
     /// content pane's measured width ([`State::content_pane_w_px`], cached each frame
-    /// in `content_pane`): the album page lays out at `size / ui_zoom`, so divide by
-    /// the zoom, then subtract the detail pane's `space::PANE` padding on each edge.
+    /// in `content_pane`). The whole app is zoomed via Rune's `cx.zoom`, so the measured
+    /// width is already in the zoomed layout's points (the same space this off-`cx` grid
+    /// lays out in); just subtract the detail pane's `space::PANE` padding on each edge.
     /// Clamped to at least one cell so a mid-resize or first-frame measurement never
     /// yields a zero/negative width. The responsive flow reflows on the real container
     /// width via flex-wrap regardless; this only sizes each cell to fill a row evenly.
     pub(crate) fn content_pane_w(&self) -> f32 {
-        let outer = self.content_pane_w_px.get() / self.ui_zoom;
+        let outer = self.content_pane_w_px.get();
         (outer - 2.0 * crate::ui::space::PANE).max(views::scans::CELL)
     }
 
@@ -5489,6 +5504,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let vp = ui::Viewport::from_width(window_w);
     let mobile = vp.is_mobile();
 
+    // Whole-app zoom (Ctrl +/-/0): drive Rune's native host zoom so the ENTIRE UI (sidebar,
+    // content pane and title bar together) lays out at `window / ui_zoom` and scales to fill, a
+    // true reflow zoom that also goes below 100% (fit more). Rune reports the chrome and titlebar
+    // insets in the zoomed view's points, so the window controls stay aligned (see
+    // `views::titlebar`, which scales `titlebar_height` by the zoom per Rune's contract).
+    cx.zoom(s.ui_zoom);
+
     // The window shell. `app-root` keeps the key `window_w`/mobile detection
     // measure (a row or col reports its laid-out width identically).
     let shell = if mobile {
@@ -5649,12 +5671,11 @@ fn content_pane(
     if let Some([w, _]) = cx.layout_size("content") {
         s.content_pane_w_px.set(w);
     }
-    // Image-decode scale for the zoomed page: the content pane is magnified by
-    // `ui_zoom` (the `content-zoom` wrapper below lays the page out at `pane / zoom`
-    // and scales it back up), so a cover drawn at `card_w * ui_zoom` must be DECODED
-    // at that size too. Folding the zoom into the scale the pages hand `media_card`
-    // makes Ctrl +/- load covers at the right resolution instead of upscaling the
-    // unzoomed texture. At 100% this is a no-op (`* 1.0`).
+    // Image-decode scale for the zoomed app: Rune's `cx.zoom` scales the whole render but not
+    // `env().scale`, so a cover laid out at `card_w` is drawn at `card_w * ui_zoom` on screen and
+    // must be DECODED at that size. Folding the zoom into the scale the pages hand `media_card`
+    // loads covers at the right resolution instead of upscaling the unzoomed texture. At 100% this
+    // is a no-op (`* 1.0`).
     let scale = scale * s.ui_zoom;
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
@@ -5671,33 +5692,13 @@ fn content_pane(
         Route::Lyrics => views::lyrics::page(s, p, cx).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
-    // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
-    // scale it back up to fill the pane. Because the page, and its responsive grid,
-    // lays out in that smaller logical width, the grid re-columns: a true reflow zoom,
-    // not a paint-only magnify. At 100 % we skip the wrapper so the common path's
-    // layout is untouched. `content`'s own size is parent-driven (grow), so reading it
-    // back here is stable (no feedback with the wrapper we size from it).
-    let inner = if (s.ui_zoom - 1.0).abs() < 0.001 {
-        page
-    } else {
-        let [pane_w, pane_h] = cx.layout_size("content").unwrap_or([900.0, 700.0]);
-        col()
-            .key("content-zoom")
-            .w(pane_w / s.ui_zoom)
-            .h(pane_h / s.ui_zoom)
-            // Hold the zoom frame to its measured width; a browse grid's min-content must
-            // not expand it past the pane (see `shell`'s note), or the page overflows.
-            .min_w(0.0)
-            .scale(s.ui_zoom)
-            .origin(0.0, 0.0)
-            .child(page)
-    };
-    // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
-    // min-content can't hold it open when the window shrinks (reflow, don't overflow).
-    // The "couldn't play that track" notice is a bottom-right toast now (views::toast),
-    // not a banner pinned above the page.
+    // The whole app is zoomed through Rune's native `cx.zoom` (driven in `view`), so the page
+    // lays out normally here, no per-pane scale wrapper. `min_w(0)`: the content column tracks the
+    // shell's width, so a wide browse grid's min-content can't hold it open when the window shrinks
+    // (reflow, don't overflow). The "couldn't play that track" notice is a bottom-right toast now
+    // (views::toast), not a banner pinned above the page.
     let content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
-    content.child(inner)
+    content.child(page)
 }
 
 /// The "Move to Applications" prompt's state (see `app_location`).
@@ -6357,12 +6358,10 @@ fn setup_art(s: &mut State, waker: Waker) {
     }
 }
 
-/// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:
-/// the reflow lays the pane out at `size / zoom`, so below 100 % that box is
-/// *larger* than the window and Rune's paint-scale (which doesn't shrink the
-/// layout box) clips it. The floor is therefore 100 %; a sub-100 % "fit more"
-/// zoom is a follow-up that needs logical size-scaling, not a paint transform.
-const MIN_ZOOM: f32 = 1.0;
+/// App zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. The whole app is zoomed through Rune's
+/// native `cx.zoom` (laid out at `window / zoom` and scaled to fill), so it ranges BELOW 100 %
+/// (fit more on screen) up to `MAX_ZOOM`.
+const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 2.0;
 const ZOOM_STEP: f32 = 0.1;
 
@@ -6384,7 +6383,7 @@ pub(crate) fn stepped_zoom(current: f32, dir: i32) -> f32 {
     next.clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
-/// Set the content-pane zoom and persist it (a no-op when unchanged).
+/// Set the app zoom and persist it (a no-op when unchanged).
 pub(crate) fn set_zoom(s: &mut State, zoom: f32) {
     let zoom = sane_zoom(zoom);
     if (s.ui_zoom - zoom).abs() > f32::EPSILON {
@@ -6487,7 +6486,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The rebindable transport shortcuts, dispatched through the live keybinding table so
     // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
     if let Some(action) = s.shortcuts.action_for(ev) {
-        dispatch_shortcut(s, action);
+        dispatch_shortcut(s, action, tx);
         return true;
     }
     // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
@@ -6502,7 +6501,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
-fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut Tx) {
     use shortcuts::ShortcutAction as A;
     match action {
         A::PlayPause => s.host.send(Command::TogglePlay),
@@ -6519,6 +6518,18 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
                 RepeatMode::One => RepeatMode::Off,
             };
             s.host.send(Command::SetRepeat(next));
+        }
+        // Jump the current route's active list/grid to its top or bottom (Ctrl+Home /
+        // Ctrl+End). A route with no single list to scroll (Home, Settings) is a no-op.
+        A::ScrollTop => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_y(key, 0.0);
+            }
+        }
+        A::ScrollBottom => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_bottom(key);
+            }
         }
         // The lyrics sync nudge acts only on the lyrics page (where the Sync control
         // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound

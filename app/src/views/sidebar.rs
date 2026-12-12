@@ -289,10 +289,10 @@ pub fn sidebar(
             let mut nav = col()
                 .key("nav")
                 .px(space::LG)
-                // The content pane is zoomed (`ui_zoom`) but the sidebar is not, so its
-                // top inset must scale to keep the first nav item level with the first
-                // content element (whose own `space::PANE` top is scaled by the zoom).
-                .pt(space::LG * s.ui_zoom)
+                // The whole app is zoomed uniformly via Rune's `cx.zoom`, so the sidebar scales
+                // with the content; this top inset stays a plain token (the zoom keeps the first
+                // nav item level with the first content element automatically).
+                .pt(space::LG)
                 .pb(space::LG)
                 .instant_changes();
             for def in NAV_DEFS {
@@ -314,6 +314,20 @@ pub fn sidebar(
         .child(queue_section(s, p, scale, None))
         .child(player_panel(s, p, cx, scale, mode.shows_selection()))
         .child(settings_footer(s, p, mode))
+}
+
+/// Pressing the Settings gear: open the Settings page, or, when it is already open, step back to
+/// the page we came from. The gear is a toggle, mirroring the lyrics mic (`views::player`'s
+/// `toggle_lyrics`): opening remembers the current location via [`crate::navigate_to`], and
+/// pressing it again on Settings pops that entry via [`crate::go_back`] (falling back to a browse
+/// parent or Home when the stack is empty). Before this, the selected gear re-navigated to
+/// Settings, a no-op, so there was no way to leave Settings from its own button.
+fn toggle_settings(s: &mut State) {
+    if s.route == Route::Settings {
+        crate::go_back(s);
+    } else {
+        crate::navigate_to(s, Route::Settings, None, None, None, None);
+    }
 }
 
 /// The bottom footer (old app's `SettingsFooter`): a Settings gear on the left,
@@ -338,9 +352,7 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                 .padding(space::SNUG)
                 .radius(radius::MD)
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| {
-                    crate::navigate_to(s, Route::Settings, None, None, None, None);
-                })
+                .on_press(toggle_settings)
                 .child(icon(&icons::SETTINGS, 16.0).color(if active {
                     p.primary
                 } else {
@@ -475,6 +487,41 @@ mod tests {
         assert!(!gear_is_selected(SidebarMode::Rail, Route::Home));
         // Menu: never, even on the Settings route.
         assert!(!gear_is_selected(SidebarMode::Menu, Route::Settings));
+    }
+
+    /// The Settings gear is a toggle, like the lyrics mic: from another page it opens Settings
+    /// (remembering where we were), and pressing it again on Settings steps back to that page.
+    #[test]
+    fn the_settings_gear_opens_then_steps_back() {
+        use soul_player_host::PlayerHandle;
+        let _g = config::use_test_config_dir();
+        let mut s = State::new(PlayerHandle::offline());
+        s.route = Route::Albums;
+        toggle_settings(&mut s);
+        assert!(
+            matches!(s.route, Route::Settings),
+            "the gear opens Settings"
+        );
+        toggle_settings(&mut s);
+        assert!(
+            matches!(s.route, Route::Albums),
+            "pressing the gear while on Settings returns to the previous page"
+        );
+    }
+
+    /// Stepping back off Settings is never a dead end: with nothing on the nav stack it falls
+    /// back to Home.
+    #[test]
+    fn the_settings_gear_back_with_no_history_falls_back_to_home() {
+        use soul_player_host::PlayerHandle;
+        let _g = config::use_test_config_dir();
+        let mut s = State::new(PlayerHandle::offline());
+        s.route = Route::Settings;
+        toggle_settings(&mut s);
+        assert!(
+            matches!(s.route, Route::Home),
+            "back off Settings with an empty nav stack lands on Home"
+        );
     }
 
     /// The original app's sidebar orders Playlists before Genres (home, albums,

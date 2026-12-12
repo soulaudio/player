@@ -19,15 +19,35 @@ const AUDIO_EXTS: &[&str] = &[
     "dff",
 ];
 
-/// Whether `path`'s extension (case-insensitive) is in [`AUDIO_EXTS`].
-/// `pub(crate)` so the HTTP adapter (`proto::native`) can pre-check an
-/// upload's filename before spooling its body, reusing this same allowlist
-/// rather than duplicating it.
-pub(crate) fn is_audio_ext(path: &Path) -> bool {
+/// Non-audio companion files accepted alongside audio on upload, so a whole
+/// album folder can be ingested intact: cover art / scans, synced lyrics, and
+/// cue sheets (lowercased, no dot). The indexer only picks up audio; these just
+/// live next to the tracks, where the cover endpoint and the player read sidecar
+/// art and lyrics. Kept narrow on purpose: an allowlist, not "anything".
+const COMPANION_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "lrc", "cue"];
+
+/// Whether `path`'s extension (case-insensitive) is in `list`.
+fn ext_in(path: &Path, list: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
-        .is_some_and(|e| AUDIO_EXTS.contains(&e.as_str()))
+        .is_some_and(|e| list.contains(&e.as_str()))
+}
+
+/// Whether `path`'s extension (case-insensitive) is in [`AUDIO_EXTS`]. Used by
+/// the folder browser to flag which entries are playable tracks (companions are
+/// not), so it stays audio-only even though uploads accept more.
+pub(crate) fn is_audio_ext(path: &Path) -> bool {
+    ext_in(path, AUDIO_EXTS)
+}
+
+/// Whether `path`'s extension is one the server accepts for upload: an audio
+/// file ([`is_audio_ext`]) or a recognized companion ([`COMPANION_EXTS`]).
+/// `pub(crate)` so the HTTP adapter (`proto::native`) can pre-check an upload's
+/// filename before spooling its body, reusing this same allowlist rather than
+/// duplicating it.
+pub(crate) fn is_uploadable_ext(path: &Path) -> bool {
+    is_audio_ext(path) || ext_in(path, COMPANION_EXTS)
 }
 
 /// Whether `name` contains a character that is a surprising on-disk entry
@@ -127,6 +147,7 @@ pub(super) fn upload(
     source: &Path,
     root: Option<&Path>,
     subpath: Option<&Path>,
+    do_rescan: bool,
 ) -> Result<CommandOutput, CommandError> {
     let Some(roots) = ctx.roots else {
         return Err(CommandError::BadRequest("roots store unavailable".into()));
@@ -170,7 +191,7 @@ pub(super) fn upload(
             "upload source is not a file".into(),
         ));
     }
-    if !is_audio_ext(source) {
+    if !is_uploadable_ext(source) {
         return Err(CommandError::BadRequest("unsupported file type".into()));
     }
     if meta.len() > MAX_UPLOAD_BYTES {
@@ -226,10 +247,16 @@ pub(super) fn upload(
         return Err(CommandError::Other(err));
     }
 
-    // Rescan live if a handle is present (HTTP); the CLI applies it on restart.
-    let index_version = match ctx.rescan {
-        Some(rescan) => Some(rescan.rescan(roots).map_err(CommandError::Other)?.0),
-        None => None,
+    // Rescan live if asked AND a handle is present (HTTP); the CLI applies it on
+    // restart. A batch upload passes `do_rescan = false` for every file and
+    // issues a single rescan when it finishes, so an album scans once.
+    let index_version = if do_rescan {
+        match ctx.rescan {
+            Some(rescan) => Some(rescan.rescan(roots).map_err(CommandError::Other)?.0),
+            None => None,
+        }
+    } else {
+        None
     };
     Ok(CommandOutput::Uploaded {
         path: dest,
@@ -272,6 +299,108 @@ fn resolve_subdir(root: &Path, sub: &Path) -> Result<std::path::PathBuf, Command
         return Err(CommandError::BadRequest("subpath escapes the root".into()));
     }
     Ok(joined)
+}
+
+/// `library-remove`: delete each file in `paths`, prune any directory they
+/// empty, then rescan. Every path is validated to sit inside a managed root
+/// BEFORE anything is deleted, so a request that names even one path outside the
+/// library removes nothing (a clean `BadRequest`, never a partial delete). Only
+/// regular files are removed; a missing file is treated as already-gone so a
+/// re-issued delete (or a companion a sibling delete already took) is
+/// idempotent. The resolved paths come from the adapter (an album/track id
+/// mapped through the live index) or a CLI operator; they are never taken from
+/// an HTTP JSON body (`#[serde(skip)]` on the command), so a `/command` caller
+/// cannot ask the server to delete an arbitrary server-side path.
+pub(super) fn remove(ctx: &Ctx, paths: &[PathBuf]) -> Result<CommandOutput, CommandError> {
+    let Some(roots) = ctx.roots else {
+        return Err(CommandError::BadRequest("roots store unavailable".into()));
+    };
+    if paths.is_empty() {
+        return Err(CommandError::BadRequest("no files to remove".into()));
+    }
+    let managed = roots.list();
+
+    // Validate EVERYTHING before deleting ANYTHING: one path outside every
+    // managed root refuses the whole request with nothing removed.
+    for path in paths {
+        if !path_within_any_root(path, &managed) {
+            return Err(CommandError::BadRequest(format!(
+                "path is not inside a managed root: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut removed = 0usize;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                removed += 1;
+                if let Some(parent) = path.parent() {
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+            // Already gone: idempotent, not an error.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CommandError::Other(e.into())),
+        }
+    }
+
+    prune_empty_dirs(&dirs, &managed);
+
+    // Rescan live if a handle is present (HTTP); the CLI applies it on restart.
+    let index_version = match ctx.rescan {
+        Some(rescan) => Some(rescan.rescan(roots).map_err(CommandError::Other)?.0),
+        None => None,
+    };
+    Ok(CommandOutput::Removed {
+        removed,
+        index_version,
+    })
+}
+
+/// Whether `path` resolves inside one of `roots`, using the same component-wise,
+/// case-folded-on-Windows normalization the roots store and scanner use (via
+/// [`crate::index::normalized_root`]), so a non-canonical but equivalent spelling
+/// still matches. A prefix test anchored at a separator, so `/musiconly` never
+/// counts as inside `/music`. This is the delete-side guard: a path that does
+/// not sit strictly under a managed root is refused.
+fn path_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    let np = crate::index::normalized_root(path);
+    roots.iter().any(|r| {
+        let nr = crate::index::normalized_root(r);
+        np.starts_with(&format!("{nr}/"))
+    })
+}
+
+/// Remove any directory in `dirs` left empty by a delete, walking upward through
+/// now-empty ancestors, stopping at (and never removing) a managed root or the
+/// first non-empty directory. Deepest paths first, so a child is pruned before
+/// its parent is considered. Best-effort: `remove_dir` only succeeds on an empty
+/// directory, which is exactly the gate, so a dir that still holds files just
+/// ends that chain. Nothing here can fail the delete, which already happened.
+fn prune_empty_dirs(dirs: &[PathBuf], roots: &[PathBuf]) {
+    let is_root = |p: &Path| {
+        let np = crate::index::normalized_root(p);
+        roots.iter().any(|r| crate::index::normalized_root(r) == np)
+    };
+    let mut queue: Vec<PathBuf> = dirs.to_vec();
+    queue.sort();
+    queue.dedup();
+    queue.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in queue {
+        let mut cur = dir;
+        while !is_root(&cur) {
+            if std::fs::remove_dir(&cur).is_err() {
+                break;
+            }
+            match cur.parent() {
+                Some(parent) => cur = parent.to_path_buf(),
+                None => break,
+            }
+        }
+    }
 }
 
 /// `status`: the server crate version, user/root counts, and (when `ctx`
@@ -690,7 +819,7 @@ mod tests {
             roots: None,
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -711,7 +840,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None, None).unwrap();
+        let out = upload(&ctx, &source, None, None, true).unwrap();
         match out {
             CommandOutput::Uploaded {
                 path,
@@ -741,7 +870,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -763,7 +892,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, Some(other.as_path()), None).unwrap_err();
+        let err = upload(&ctx, &source, Some(other.as_path()), None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -784,7 +913,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
     }
 
@@ -803,7 +932,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -823,7 +952,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None, None).unwrap();
+        let out = upload(&ctx, &source, None, None, true).unwrap();
         match out {
             CommandOutput::Uploaded {
                 path,
@@ -993,5 +1122,192 @@ mod tests {
             resolve_subdir(&root, Path::new("/etc/passwd")),
             Err(CommandError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn is_uploadable_ext_accepts_audio_and_companions_only() {
+        assert!(is_uploadable_ext(Path::new("song.flac")));
+        assert!(is_uploadable_ext(Path::new("song.MP3")));
+        assert!(is_uploadable_ext(Path::new("cover.jpg")));
+        assert!(is_uploadable_ext(Path::new("folder.PNG")));
+        assert!(is_uploadable_ext(Path::new("lyrics.lrc")));
+        assert!(is_uploadable_ext(Path::new("album.cue")));
+        assert!(!is_uploadable_ext(Path::new("notes.txt")));
+        assert!(!is_uploadable_ext(Path::new("run.sh")));
+        // The folder-browser flag stays audio-only even though uploads accept more.
+        assert!(is_audio_ext(Path::new("song.flac")));
+        assert!(!is_audio_ext(Path::new("cover.jpg")));
+    }
+
+    #[test]
+    fn upload_accepts_a_companion_cover_image() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("cover.jpg");
+        std::fs::write(&source, b"img bytes").unwrap();
+        let fake_roots = FakeRoots(vec![root.clone()]);
+        let handle = FakeRescan(5);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: Some(&handle),
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        let out = upload(&ctx, &source, None, None, true).unwrap();
+        match out {
+            CommandOutput::Uploaded { path, .. } => {
+                assert_eq!(path, root.join("cover.jpg"));
+                assert!(path.is_file(), "a companion file is placed like audio");
+            }
+            other => panic!("expected Uploaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_with_rescan_false_places_the_file_but_does_not_rescan() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let fake_roots = FakeRoots(vec![root]);
+        let handle = FakeRescan(9);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: Some(&handle),
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        // A batch member: the file lands, but no rescan runs despite the handle,
+        // so the caller issues ONE rescan once the whole batch has uploaded.
+        let out = upload(&ctx, &source, None, None, false).unwrap();
+        match out {
+            CommandOutput::Uploaded {
+                path,
+                index_version,
+            } => {
+                assert!(path.is_file(), "the file is still placed");
+                assert_eq!(index_version, None, "the rescan was deferred");
+            }
+            other => panic!("expected Uploaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remove_deletes_files_and_prunes_emptied_dirs_up_to_the_root() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let album = root.join("Artist").join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let track = album.join("01.flac");
+        std::fs::write(&track, b"bytes").unwrap();
+        let users = NoUsers;
+        let handle = FakeRescan(11);
+        let fake_roots = FakeRoots(vec![root.clone()]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: Some(&handle),
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        let out = remove(&ctx, std::slice::from_ref(&track)).unwrap();
+        match out {
+            CommandOutput::Removed {
+                removed,
+                index_version,
+            } => {
+                assert_eq!(removed, 1);
+                assert_eq!(index_version, Some(11));
+            }
+            other => panic!("expected Removed, got {other:?}"),
+        }
+        assert!(!track.exists(), "the file is gone");
+        assert!(!album.exists(), "the emptied album dir is pruned");
+        assert!(
+            !root.join("Artist").exists(),
+            "the emptied artist dir is pruned too"
+        );
+        assert!(root.exists(), "the managed root itself is never pruned");
+    }
+
+    #[test]
+    fn remove_refuses_a_path_outside_every_root_and_deletes_nothing() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("secret.flac");
+        std::fs::write(&outside, b"bytes").unwrap();
+        let users = NoUsers;
+        let fake_roots = FakeRoots(vec![root]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        let err = remove(&ctx, std::slice::from_ref(&outside)).unwrap_err();
+        assert!(matches!(err, CommandError::BadRequest(_)));
+        assert!(
+            outside.exists(),
+            "a path outside every managed root must never be deleted"
+        );
+    }
+
+    #[test]
+    fn remove_is_idempotent_for_an_already_missing_file() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let missing = root.join("gone.flac");
+        let users = NoUsers;
+        let fake_roots = FakeRoots(vec![root]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        let out = remove(&ctx, std::slice::from_ref(&missing)).unwrap();
+        match out {
+            CommandOutput::Removed { removed, .. } => {
+                assert_eq!(removed, 0, "a missing file is a no-op, not an error");
+            }
+            other => panic!("expected Removed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remove_leaves_a_dir_that_still_holds_a_companion_file() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let album = root.join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let track = album.join("01.flac");
+        std::fs::write(&track, b"bytes").unwrap();
+        let cover = album.join("cover.jpg");
+        std::fs::write(&cover, b"img").unwrap();
+        let users = NoUsers;
+        let fake_roots = FakeRoots(vec![root]);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: None,
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        remove(&ctx, std::slice::from_ref(&track)).unwrap();
+        assert!(!track.exists());
+        assert!(
+            album.exists(),
+            "a dir with a leftover companion must not be pruned"
+        );
+        assert!(cover.exists(), "the untargeted companion is left untouched");
     }
 }

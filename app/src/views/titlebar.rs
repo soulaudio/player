@@ -172,7 +172,10 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     // Hide the native Windows caption symbols, we draw our own (animatable) glyphs
     // over the buttons, which still take the clicks. alpha 0 keeps macOS unaffected.
     cx.caption_color(p.fg.alpha(0.0));
-    cx.titlebar_height(HEIGHT);
+    // Scale the band with the app zoom per Rune's contract (`titlebar_height(h * zoom.max(1))`),
+    // so it grows with a zoom-in and the OS caption buttons stay aligned; `.max(1.0)` keeps it at
+    // least HEIGHT when zoomed out so the native buttons still fit.
+    cx.titlebar_height(HEIGHT * s.ui_zoom.max(1.0));
 
     // The BAND's own committed width (previous frame), not the window's. On desktop
     // the band sits inside the shell, right of the resizable sidebar, so its width is

@@ -861,6 +861,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         album.name.clone(),
         album.remote_source.clone(),
         album_subtitle(album, s.album_year),
+        (!album.artist.is_empty()).then(|| album.artist.clone()),
         meta,
         Some(&crate::views::icons::CLOCK),
         detail_actions("album-play-all", page.play_ids.to_vec(), p),
@@ -916,6 +917,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         col()
             .key("album-detail-content")
             .padding(space::PANE)
+            .on_scroll_offset(|at| crate::scroll::record("album-detail-content", at.offset[1]))
             .child(hero)
             .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
             .child(list)
@@ -2305,23 +2307,30 @@ mod tests {
         );
     }
 
-    /// The Albums filter state is page-scoped: navigating away clears it.
+    /// The selected Albums genre filter SURVIVES navigation (go_back + navigate_to) so
+    /// returning to the list keeps what you filtered to; only the filter PANEL toggle is
+    /// page-scoped and closes. A sidebar switch resets the filter (see the sidebar tests).
     #[test]
-    fn albums_filter_state_resets_on_nav() {
+    fn albums_filter_persists_on_nav_while_the_panel_closes() {
         let mut s = State::new(soul_player_host::PlayerHandle::offline());
         s.albums_filters_open = true;
         s.album_genre_filter.insert("Jazz".into());
         crate::go_back(&mut s);
+        assert!(!s.albums_filters_open, "go_back closes the filter panel");
         assert!(
-            !s.albums_filters_open && s.album_genre_filter.is_empty(),
-            "go_back clears the Albums filter state"
+            s.album_genre_filter.contains("Jazz"),
+            "go_back keeps the selected genre filter"
         );
         s.albums_filters_open = true;
         s.album_genre_filter.insert("Rock".into());
         crate::navigate_to(&mut s, crate::Route::Albums, None, None, None, None);
         assert!(
-            !s.albums_filters_open && s.album_genre_filter.is_empty(),
-            "navigate_to clears the Albums filter state"
+            !s.albums_filters_open,
+            "navigate_to closes the filter panel"
+        );
+        assert!(
+            s.album_genre_filter.contains("Jazz") && s.album_genre_filter.contains("Rock"),
+            "navigate_to keeps the selected genre filter"
         );
     }
 

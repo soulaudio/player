@@ -3,6 +3,21 @@
 import type { Catalog } from "../index";
 
 const en: Catalog = {
+  // Folder upload + library delete.
+  "library.or": "or",
+  "library.browseFolder": "a folder",
+  "library.dropzoneFolderLabel": "Choose a folder to upload",
+  "library.uploadRescanning": "Indexing uploaded files...",
+  "library.uploadRescanned": "Library updated (index v{version}).",
+  "library.uploadRescanFailed":
+    "Uploaded, but the library index did not refresh. Rescan from Manage.",
+  "library.deleteAlbum": "Delete album",
+  "library.deleteTrack": "Delete track",
+  "library.deleteAlbumConfirm":
+    'Permanently delete "{title}" and its {count} tracks from the server? This cannot be undone.',
+  "library.deleteTrackConfirm":
+    'Permanently delete "{title}" from the server? This cannot be undone.',
+  "library.deleteError": "Could not delete. Try again.",
   // Brand / product identity (not translated, but keyed so no string is hardcoded).
   "brand.name": "Soul Audio",
   "app.name": "Soul Audio Server",
@@ -133,8 +148,8 @@ const en: Catalog = {
   "library.errorRescan": "Could not rescan the library. Try again.",
   "library.uploadHeading": "Upload",
   "library.uploadTo": "Upload to",
-  "library.dropzoneLabel": "Choose audio files to upload",
-  "library.dropHere": "Drag audio files here, or",
+  "library.dropzoneLabel": "Choose files to upload",
+  "library.dropHere": "Drag files here, or",
   "library.browse": "browse",
   "library.dropToUpload": "Drop to upload",
   "library.sizeHint": "Up to 2 GiB per file.",

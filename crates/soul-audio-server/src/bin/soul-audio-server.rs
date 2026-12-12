@@ -278,6 +278,13 @@ fn render(output: &CommandOutput) {
                 path.display()
             ),
         },
+        CommandOutput::Removed {
+            removed,
+            index_version,
+        } => match index_version {
+            Some(v) => println!("removed {removed} file(s) (index version {v})"),
+            None => println!("removed {removed} file(s) (restart or rescan to update the index)"),
+        },
         CommandOutput::Status {
             version,
             user_count,

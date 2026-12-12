@@ -2,6 +2,21 @@
 import type { Catalog } from "../index";
 
 const es: Catalog = {
+  // Folder upload + library delete.
+  "library.or": "o",
+  "library.browseFolder": "una carpeta",
+  "library.dropzoneFolderLabel": "Elegir una carpeta para subir",
+  "library.uploadRescanning": "Indexando los archivos subidos...",
+  "library.uploadRescanned": "Biblioteca actualizada (índice v{version}).",
+  "library.uploadRescanFailed":
+    "Subido, pero el índice de la biblioteca no se actualizó. Vuelve a escanear desde Administrar.",
+  "library.deleteAlbum": "Eliminar álbum",
+  "library.deleteTrack": "Eliminar pista",
+  "library.deleteAlbumConfirm":
+    '¿Eliminar permanentemente "{title}" y sus {count} pistas del servidor? Esto no se puede deshacer.',
+  "library.deleteTrackConfirm":
+    '¿Eliminar permanentemente "{title}" del servidor? Esto no se puede deshacer.',
+  "library.deleteError": "No se pudo eliminar. Inténtalo de nuevo.",
   "brand.name": "Soul Audio",
   "app.name": "Soul Audio Server",
 

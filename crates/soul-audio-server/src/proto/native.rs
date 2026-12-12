@@ -169,8 +169,14 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/library/stats", get(library_stats))
         .route("/admin/api/library/search", get(library_search))
         .route("/admin/api/library/albums", get(library_albums))
-        .route("/admin/api/library/albums/:id", get(library_album))
-        .route("/admin/api/library/tracks/:id", get(library_track))
+        .route(
+            "/admin/api/library/albums/:id",
+            get(library_album).delete(library_album_delete),
+        )
+        .route(
+            "/admin/api/library/tracks/:id",
+            get(library_track).delete(library_track_delete),
+        )
         .route("/admin/api/library/folders", get(library_folders))
         .route(
             "/admin/api/library/cover/:source_uid/:album_uid",
@@ -1906,6 +1912,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
     // Find the file field and an optional `root` text field.
     let mut root: Option<std::path::PathBuf> = None;
     let mut subpath: Option<std::path::PathBuf> = None;
+    let mut rescan = true;
     let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
     loop {
         let mut field = match multipart.next_field().await {
@@ -1936,6 +1943,15 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
                     subpath = Some(std::path::PathBuf::from(text));
                 }
             }
+            Some("rescan") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                // Default on; only an explicit "false" defers the rescan (used by
+                // the admin UI for every file in a batch, which then rescans once).
+                rescan = text != "false";
+            }
             Some("file") => {
                 // Reduce the client filename to a single safe component: this
                 // is the real traversal guard, the name comes from the client.
@@ -1963,11 +1979,13 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
                         "invalid file name".into(),
                     ));
                 }
-                // Reject a non-audio extension BEFORE spooling the body: without
-                // this, a non-audio upload would stream up to MAX_UPLOAD_BYTES to
-                // disk before the `Upload` command's own (still-kept, defense in
-                // depth) extension check ever ran. Same allowlist both places.
-                if !crate::command::is_audio_ext(std::path::Path::new(&name)) {
+                // Reject an unsupported extension BEFORE spooling the body:
+                // without this, a rejected upload would stream up to
+                // MAX_UPLOAD_BYTES to disk before the `Upload` command's own
+                // (still-kept, defense in depth) extension check ever ran. Same
+                // allowlist both places: audio plus companion art/lyrics/cue, so
+                // a whole album folder (tracks + scans + .lrc) uploads intact.
+                if !crate::command::is_uploadable_ext(std::path::Path::new(&name)) {
                     return command_error_response(&CommandError::BadRequest(
                         "unsupported file type".into(),
                     ));
@@ -2004,6 +2022,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
         source,
         root,
         subpath,
+        rescan,
     };
     let actor = Actor::User {
         id: auth.user,
@@ -2253,6 +2272,155 @@ async fn library_track(
             command_error_response(&CommandError::Other(anyhow::anyhow!("track task failed")))
         }
     }
+}
+
+/// `DELETE /admin/api/library/albums/:id`: delete every file of the album with
+/// catalog key `id` (its member tracks, plus owned sidecar art/lyrics/cue in any
+/// directory the album fully vacates), prune the emptied directories, then
+/// rescan. `library:manage`-gated. `404` when no indexed track carries that
+/// album key. The id is mapped to concrete paths HERE, through the live index,
+/// and handed to the `LibraryRemove` command, which re-validates every path is
+/// inside a managed root (defense in depth) before deleting.
+async fn library_album_delete(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<u32>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let services = state.services.clone();
+    let roots = state.roots.clone();
+    let metrics = state.metrics.clone();
+    let actor = Actor::User {
+        id: auth.user,
+        caps: auth.caps,
+    };
+    // Resolve + delete off the async worker: resolving reads the catalog and the
+    // album directories (for sidecar cleanup), and the delete itself ends in a
+    // seconds-to-minutes rescan, so neither belongs on a tokio worker.
+    let result = tokio::task::spawn_blocking(move || {
+        let paths = resolve_album_files(&snapshot, id);
+        if paths.is_empty() {
+            return Err(CommandError::NotFound);
+        }
+        let ctx = Ctx {
+            users: &services.users,
+            actor,
+            rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
+            metrics: Some(&metrics),
+        };
+        AdminCommand::LibraryRemove { paths }.run(&ctx)
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(error)) => command_error_response(&error),
+        Err(_) => command_error_response(&CommandError::Other(anyhow::anyhow!(
+            "album delete task failed"
+        ))),
+    }
+}
+
+/// `DELETE /admin/api/library/tracks/:id`: delete the single file backing track
+/// `id`, prune its directory if that empties it, then rescan. `library:manage`-
+/// gated. `404` when `id` is unknown (or has no local path). Unlike an album
+/// delete this never touches sibling companion files: removing one track must
+/// not take the album's shared cover.
+async fn library_track_delete(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<u32>,
+) -> Response {
+    if let Some(reject) = require_library_manage(&auth) {
+        return reject;
+    }
+    let snapshot = state.index.snapshot();
+    let services = state.services.clone();
+    let roots = state.roots.clone();
+    let metrics = state.metrics.clone();
+    let actor = Actor::User {
+        id: auth.user,
+        caps: auth.caps,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        use crate::domain::ports::IndexPort;
+        let Some(path) = snapshot.locate(id) else {
+            return Err(CommandError::NotFound);
+        };
+        let ctx = Ctx {
+            users: &services.users,
+            actor,
+            rescan: Some(&services.index),
+            roots: Some(roots.as_ref()),
+            metrics: Some(&metrics),
+        };
+        AdminCommand::LibraryRemove { paths: vec![path] }.run(&ctx)
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => (StatusCode::OK, Json(output)).into_response(),
+        Ok(Err(error)) => command_error_response(&error),
+        Err(_) => command_error_response(&CommandError::Other(anyhow::anyhow!(
+            "track delete task failed"
+        ))),
+    }
+}
+
+/// Resolve every file to delete for an album: each member track's current path
+/// (via [`IndexPort::locate`](crate::domain::ports::IndexPort::locate)), plus
+/// owned companion files (art/lyrics/cue) in any directory the album fully
+/// vacates. A directory is "owned" only when every indexed audio file in it
+/// belongs to this album, so a shared folder never loses a companion that a
+/// staying track still needs. Returns empty when the key matches no track, which
+/// the caller maps to `404`.
+fn resolve_album_files(index: &crate::index::CoreIndex, album_key: u32) -> Vec<std::path::PathBuf> {
+    use crate::domain::ports::IndexPort;
+    let mut audio: Vec<std::path::PathBuf> = index
+        .track_views()
+        .iter()
+        .filter(|t| t.album_key == album_key)
+        .filter_map(|t| index.locate(t.id))
+        .collect();
+    audio.sort();
+    audio.dedup();
+    if audio.is_empty() {
+        return Vec::new();
+    }
+    let audio_set: std::collections::HashSet<std::path::PathBuf> = audio.iter().cloned().collect();
+    let all_audio = index.path_ids();
+    let mut dirs: Vec<std::path::PathBuf> = audio
+        .iter()
+        .filter_map(|p| p.parent().map(std::path::Path::to_path_buf))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let mut paths = audio.clone();
+    for dir in dirs {
+        let dir_owned = all_audio
+            .keys()
+            .filter(|p| p.parent() == Some(dir.as_path()))
+            .all(|p| audio_set.contains(p));
+        if !dir_owned {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && crate::command::is_uploadable_ext(&p)
+                    && !crate::command::is_audio_ext(&p)
+                {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 #[derive(Deserialize)]

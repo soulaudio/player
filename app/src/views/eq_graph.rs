@@ -288,7 +288,16 @@ fn smooth(pts: &[[f32; 2]], sub: usize) -> Vec<[f32; 2]> {
             };
             out.push([
                 cr(p0[0], p1[0], p2[0], p3[0]),
-                cr(p0[1], p1[1], p2[1], p3[1]),
+                // Clamp the smoothed Y to the plot box. Catmull-Rom overshoots a sharp
+                // knee, e.g. the live spectrum dropping to the display floor where a
+                // track has no high-frequency content. An overshoot *below* the fill's
+                // baseline (y = 1) makes the fill polygon self-intersect its own bottom
+                // edge, and the tessellator flips the winding and paints a spurious
+                // triangle fanning to the corner (the "weird triangle" bug). Keeping
+                // every point inside [0,1] removes the crossing; the input is already in
+                // range (both `spec_yf` and `y_frac` clamp), so only the interpolated
+                // overshoot needs reining in.
+                cr(p0[1], p1[1], p2[1], p3[1]).clamp(0.0, 1.0),
             ]);
         }
     }
@@ -688,6 +697,32 @@ pub(crate) fn eq_graph(unit: usize, s: &State, p: &Palette, cx: &Cx<State>) -> E
 mod tests {
     use super::*;
     use soul_player_host::default_bands;
+
+    #[test]
+    fn smoothing_keeps_the_curve_inside_the_plot_box() {
+        // A sharp knee: mid-level content, then a hard drop to the bottom (y = 1). This
+        // is what the live spectrum does when a track carries no high-frequency energy,
+        // the top columns resting on the display floor. Catmull-Rom overshoots such a
+        // knee; if the overshoot dips BELOW the fill's baseline (y = 1) the input-fill
+        // polygon (curve + the [1,1]/[0,1] corners) self-intersects its own bottom edge,
+        // and the tessellator flips the winding and paints a spurious triangle fanning
+        // to the corner, the "weird triangle when the high end is 0" bug. Every smoothed
+        // point must therefore stay inside the [0,1] plot box.
+        let mut pts: Vec<[f32; 2]> = Vec::new();
+        let n = 40usize;
+        for i in 0..n {
+            let x = i as f32 / (n - 1) as f32;
+            pts.push([x, if x < 0.66 { 0.35 } else { 1.0 }]);
+        }
+        for sub in [SPEC_SUB, CURVE_SUB] {
+            for p in smooth(&pts, sub) {
+                assert!(
+                    (0.0..=1.0).contains(&p[1]),
+                    "smoothed point left the plot box (sub={sub}): {p:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn frequency_axis_is_an_invertible_log_map() {

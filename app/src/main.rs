@@ -6861,6 +6861,10 @@ fn main() -> anyhow::Result<()> {
             ("settings-keyboard", scene_settings_keyboard),
             ("settings-audio", scene_settings_audio),
             ("settings-audio-eq", scene_settings_audio_eq),
+            (
+                "settings-audio-eq-silent-high",
+                scene_settings_audio_eq_silent_high,
+            ),
             ("settings-audio-eq-off", scene_settings_audio_eq_off),
             ("settings-about", scene_settings_about),
             ("settings-updates", scene_settings_updates),

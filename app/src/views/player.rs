@@ -257,8 +257,25 @@ pub(crate) fn image_el(
     stack
 }
 
-/// An artist avatar: the cover track's real art if it has any, else the generated cover
-/// seeded by the **artist** (not the album), so an art-less artist keeps one look everywhere.
+/// How far the GRID artist avatar's texture is downscaled below its draw size. The texture is
+/// requested at `size * AVATAR_SOFT_SCALE` and drawn at `size`, so the bilinear upscale softens the
+/// art behind the silhouette glyph: this is the soft look the cards used to get from a live `.blur()`,
+/// but WITHOUT the per-element offscreen render target a blur allocates (which pooled into ~1 GB of
+/// GPU-shared scratch across the virtualized grid, see `media_card`). The softness lives in a small
+/// cached texture governed by the byte-budgeted LRU, so it scales to any grid size. A generated
+/// gradient is already smooth, so the downscale is invisible on art-less artists; only a real-art
+/// avatar visibly softens. ~0.33 is a ~3x upscale, matching the old blur's strength without looking
+/// interpolated.
+const AVATAR_SOFT_SCALE: f32 = 0.33;
+/// A floor (logical px) on the downscaled avatar texture, so a very dense grid still requests a sane
+/// texture rather than a degenerate few-pixel one.
+const AVATAR_SOFT_MIN_PX: f32 = 24.0;
+
+/// A GRID artist avatar: the cover track's real art if it has any, else the generated cover seeded by
+/// the **artist** (not the album), so an art-less artist keeps one look everywhere. Drawn at `size`,
+/// but with the texture requested at a FRACTION of it ([`AVATAR_SOFT_SCALE`]) so it upscales soft, the
+/// old per-card blur look without its render-target cost. The artist detail HERO calls
+/// [`artist_avatar`] directly and stays full-resolution.
 pub fn artist_cover(
     s: &State,
     cover_id: u32,
@@ -268,7 +285,15 @@ pub fn artist_cover(
     p: &Palette,
     scale: f32,
 ) -> El {
-    artist_avatar(s, cover_id, artist_seed(artist), size, corner, p, scale)
+    let tex_px = (size * AVATAR_SOFT_SCALE).max(AVATAR_SOFT_MIN_PX);
+    let frame = s.media.image(
+        MediaRequest::ArtistAvatar {
+            cover_id,
+            seed: artist_seed(artist),
+        },
+        DisplaySize { px: tex_px, scale },
+    );
+    image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
 /// The shared [`MediaRequest::ArtistAvatar`] render (the grid card AND the artist detail hero): one

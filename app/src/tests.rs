@@ -7259,6 +7259,49 @@ fn scrolling_over_the_graph_changes_a_bands_q() {
     );
 }
 
+/// Clicking anywhere outside an armed DSP card disarms it, so scrolling the settings
+/// page past the EQ stops nudging bands; clicking inside (its graph) keeps it armed for
+/// editing. This is the `on_any_press` dismiss-and-propagate hook wired onto the card.
+#[test]
+fn clicking_outside_the_armed_dsp_card_disarms_it() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    s.dsp_expanded = vec![true];
+    s.dsp_active = Some(0); // armed
+    let mut rt = Runtime::new(s, view, (1100.0, 2200.0), env);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.dsp_active,
+        Some(0),
+        "precondition: the card is armed"
+    );
+    // A press inside the card (on its graph) keeps it armed, so you can keep editing.
+    let (gx, gy) = rt.find("eq-graph-0").expect("the EQ graph renders");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.dsp_active,
+        Some(0),
+        "a press inside the card keeps it armed"
+    );
+    // A press out in the left sidebar (empty space, well outside the card) disarms it.
+    rt.pointer_down(80.0, 700.0);
+    rt.pointer_up(80.0, 700.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.dsp_active, None,
+        "a press outside the card disarms it"
+    );
+}
+
 /// The expandable editor adds and removes bands and cycles a band's shape.
 #[test]
 fn the_band_editor_adds_removes_and_edits_bands() {

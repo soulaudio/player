@@ -329,6 +329,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         localize_genre(&genre.name), // hero title localized; the seed above stays canonical
         genre.remote_source.clone(),
         None,
+        None, // subtitle_artist: the genre hero has no subtitle
         meta,
         Some(&icons::CLOCK),
         detail_actions("genre-play-all", genre.ids.clone(), p),

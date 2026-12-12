@@ -522,6 +522,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         artist.name.clone(),
         artist.remote_source.clone(),
         None,
+        None, // subtitle_artist: the artist hero has no subtitle
         meta,
         None, // no clock: artist meta is "albums, tracks", not a duration
         detail_actions("artist-play-all", artist.ids.clone(), p),

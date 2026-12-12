@@ -364,19 +364,18 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
             p,
         ));
     }
-    if let Some(album) = track.and_then(|t| t.album.as_deref()) {
-        let mut album_el = text(album.to_string())
-            .font(type_::CAPTION)
-            .color(p.text_secondary)
-            .truncate();
-        if let Some(a) = album_nav {
-            album_el = album_el
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| {
-                    crate::navigate_to(st, crate::Route::Album, Some(a.clone()), None, None, None);
-                });
-        }
-        info = info.child(album_el);
+    // The album name is a link (hover/focus underline via the shared helper), matching the
+    // artist line above and the track-row album column. `album_nav` is `Some` exactly when the
+    // track has an album title (its `name` is that title), so this renders only with an album.
+    if let Some(aref) = album_nav {
+        info = info.child(crate::views::track_row::link_to_album(
+            text(aref.name.clone())
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .truncate(),
+            aref,
+            p,
+        ));
     }
     // A dimmer metadata line under the album: year · format · duration · DR · genre.
     if let Some(meta) = track.and_then(|t| track_meta_caption(s, t)) {

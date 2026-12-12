@@ -239,6 +239,9 @@ pub(crate) fn detail_hero(
     title: String,
     remote_source: Option<String>,
     subtitle: Option<String>,
+    // When the subtitle starts with an artist name (the album hero's "Artist . year"), the
+    // leading glyphs become a link to that artist. `None` leaves the subtitle plain.
+    subtitle_artist: Option<String>,
     meta: String,
     meta_icon: Option<&'static Icon>,
     actions: El,
@@ -275,12 +278,17 @@ pub(crate) fn detail_hero(
         .child(text(eyebrow).font(type_::SECTION).color(p.text_secondary))
         .child(title_row);
     if let Some(sub) = subtitle {
-        info = info.child(
-            text(sub)
-                .font(type_::CARD_TITLE)
-                .color(p.text_secondary)
-                .truncate(),
-        );
+        let sub_el = text(sub)
+            .font(type_::CARD_TITLE)
+            .color(p.text_secondary)
+            .truncate();
+        // Link the leading artist glyphs (the album subtitle is "Artist . year"), leaving
+        // the rest plain, so the hero matches the album card's linked artist.
+        let sub_el = match &subtitle_artist {
+            Some(a) if !a.is_empty() => crate::views::track_row::link_to_artist(sub_el, a, p),
+            _ => sub_el,
+        };
+        info = info.child(sub_el);
     }
     // The meta line (track/duration counts). A `meta_icon` (the clock on
     // duration-bearing pages) sits before the text, like the original's hero.

@@ -1016,13 +1016,24 @@ fn toggle_lyrics(st: &mut State) {
     }
 }
 
+/// Whether the lyrics mic shows its "selected" accent, mirroring the Settings gear
+/// (`sidebar::gear_is_selected`): only where the sidebar shows selection at all
+/// (`shows_selection`, i.e. the desktop rail) and only on the lyrics route. The mobile
+/// menu is a launcher that highlights nothing, so the mic is NOT selected there even on
+/// the lyrics page, matching the gear and the nav items.
+fn lyrics_is_selected(shows_selection: bool, route: crate::Route) -> bool {
+    shows_selection && route == crate::Route::Lyrics
+}
+
 /// The lyrics toggle: a microphone that opens the full-page synced-lyrics view
-/// (`Route::Lyrics`) for the now-playing track, highlighted (accent) while that page
-/// is open, where pressing it again steps back off the page ([`toggle_lyrics`]).
-/// Disabled with no track, like its transport-row siblings. Same 32pt glyph button
-/// shape as `shuffle_button` / `repeat_button`.
-fn lyrics_button(s: &State, p: &Palette) -> El {
-    let active = s.route == crate::Route::Lyrics;
+/// (`Route::Lyrics`) for the now-playing track, pressing it again steps back off the page
+/// ([`toggle_lyrics`]). It carries the accent "selected" wash while the lyrics page is
+/// open, but only where the sidebar shows selection (the desktop rail); the mobile menu
+/// suppresses it ([`lyrics_is_selected`]), exactly like the Settings gear. Disabled with
+/// no track, like its transport-row siblings. Same 32pt glyph button shape as
+/// `shuffle_button` / `repeat_button`.
+fn lyrics_button(s: &State, p: &Palette, shows_selection: bool) -> El {
+    let active = lyrics_is_selected(shows_selection, s.route);
     let enabled = s.now_playing_id.is_some();
     let base = el()
         .key("lyrics-toggle")
@@ -1053,7 +1064,7 @@ fn lyrics_button(s: &State, p: &Palette) -> El {
 /// Shuffle/prev/play/next/repeat plus the lyrics toggle in one row. At
 /// 32+32+40+32+32+32 = 200pt of buttons plus 5 gaps (`ROW_GAP` = 8pt, 40pt), that
 /// is 240pt, still under the sidebar's ~248pt content width.
-fn transport_row(s: &State, p: &Palette) -> El {
+fn transport_row(s: &State, p: &Palette, shows_selection: bool) -> El {
     // With no current track every control is disabled, as the old app's
     // PlaybackControls (`disabled={!hasCurrentTrack}` on all five).
     let enabled = s.now_playing_id.is_some();
@@ -1080,7 +1091,7 @@ fn transport_row(s: &State, p: &Palette) -> El {
             |st: &mut State| st.host.send(Command::Next),
         ))
         .child(repeat_button(s, p))
-        .child(lyrics_button(s, p))
+        .child(lyrics_button(s, p, shows_selection))
 }
 
 /// The volume slider likewise fills whatever's left of the row; see
@@ -1166,7 +1177,15 @@ fn volume_row(s: &State, p: &Palette, cx: &Cx<State>) -> El {
 /// `cx` is threaded down to the seek/volume sliders (`views::slider`) so
 /// they can read their own real laid-out width back (`Cx::layout_size`)
 /// instead of this panel computing it by hand from a fixed outer width.
-pub fn player_panel(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
+/// `shows_selection` gates the lyrics mic's "selected" accent: the desktop rail shows it,
+/// the mobile menu does not (mirroring the Settings gear).
+pub fn player_panel(
+    s: &State,
+    p: &Palette,
+    cx: &Cx<State>,
+    scale: f32,
+    shows_selection: bool,
+) -> El {
     let now = s.now_playing_id.and_then(|id| s.track(id));
     col()
         .key("player")
@@ -1199,7 +1218,7 @@ pub fn player_panel(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .pb(CTRL_PAD_B)
                 .gap(CTRL_GAP)
                 .child(seek_row(s, p, cx))
-                .child(transport_row(s, p))
+                .child(transport_row(s, p, shows_selection))
                 .child(volume_row(s, p, cx)),
         )
 }
@@ -1214,8 +1233,8 @@ mod tests {
     use soul_player_host::PlayerHandle;
 
     use super::{
-        generated_seed_for_track, group_remote_source, player_panel, toggle_lyrics,
-        wheel_volume_delta,
+        generated_seed_for_track, group_remote_source, lyrics_is_selected, player_panel,
+        toggle_lyrics, wheel_volume_delta,
     };
     use crate::State;
     use crate::config;
@@ -1502,7 +1521,7 @@ mod tests {
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
         let p = crate::current_palette(s, cx.system_dark());
         let scale = cx.env().scale;
-        player_panel(s, &p, cx, scale)
+        player_panel(s, &p, cx, scale, true)
     }
 
     /// A minimal valid stereo PCM WAV (silence), just enough for the importer
@@ -1624,5 +1643,20 @@ mod tests {
             matches!(s.route, crate::Route::Home),
             "back off Lyrics with an empty nav stack lands on Home, not a dead end"
         );
+    }
+
+    /// The lyrics mic shows its "selected" accent only where the sidebar shows selection
+    /// (the desktop rail) and only on the lyrics route, mirroring `gear_is_selected`. In
+    /// the mobile menu nothing is selected, so the mic is NOT selected there even on the
+    /// lyrics page.
+    #[test]
+    fn lyrics_mic_is_selected_on_the_rail_only() {
+        use crate::Route;
+        // Desktop rail (shows_selection = true): selected on the lyrics route, not elsewhere.
+        assert!(lyrics_is_selected(true, Route::Lyrics));
+        assert!(!lyrics_is_selected(true, Route::Home));
+        // Mobile menu (shows_selection = false): never selected, even on the lyrics route,
+        // just like the Settings gear and the nav items.
+        assert!(!lyrics_is_selected(false, Route::Lyrics));
     }
 }

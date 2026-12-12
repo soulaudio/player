@@ -19,9 +19,47 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# CI-only compile speedups, applied to every job via the workflow env so the
+# committed profiles (and local dev) are untouched. `line-tables-only` keeps
+# panic/backtrace file:line while dropping the heavier DWARF (faster codegen +
+# link); a fresh CI job never reuses incremental state, so turning it off removes
+# pure overhead and shrinks the cached target dir. (LLD is already the default
+# linker on the pinned nightly for x86_64-linux, so there is nothing to add for
+# linking. See docs/ci-performance-assessment-2026-12-12.md.)
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
 jobs:
+  # Does this change touch anything the heavy Rust/rune jobs care about? Docs-,
+  # website- and markdown-only changes skip them (seconds instead of ~6 min);
+  # anything else runs the full suite. The filter is INVERTED (match everything
+  # that is NOT docs/website/md), so a brand-new path defaults to RUNNING, never
+  # to being silently skipped. The `CI success` gate accepts a filtered-out
+  # `skipped` as a pass, so the single required check still reports green on a
+  # docs-only PR. See docs/ci-performance-assessment-2026-12-12.md.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dorny/paths-filter@v3.0.4
+        id: filter
+        with:
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!website/**'
+              - '!**/*.md'
+
   rust:
     name: rust (service + host)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # Run the whole suite on Linux, Windows, and macOS so platform regressions
     # (paths, audio backend, toolchain) are caught. fmt + clippy are
     # platform-independent and run once (Linux); every OS still compiles
@@ -81,6 +119,8 @@ jobs:
           workspaces: |
             .
             crates/soul-player-host
+          # Write only from main (see the rune job); PRs restore, don't churn the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format (service + host)
         if: runner.os == 'Linux'
@@ -141,6 +181,8 @@ jobs:
 
   rune:
     name: rune (native UI head)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # The UI head's interaction tests click focusable controls, which routes
     # through rune's window/GPU/accessibility stack. Linux provides it headlessly
     # (Xvfb + software Vulkan + accesskit-unix) and macOS has Metal + a login
@@ -200,6 +242,11 @@ jobs:
         with:
           workspaces: app
           shared-key: rune
+          # Restore on PRs, write only from main: otherwise every PR run writes a
+          # fresh target cache and churns the shared 10 GB/repo budget, evicting
+          # the warm caches PRs restore from (random cold builds). See the perf
+          # assessment doc.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # app/rust-toolchain.toml pins the nightly (rune uses unstable compiler
       # features); the first cargo invocation auto-installs it. fmt + clippy are
@@ -253,6 +300,8 @@ jobs:
   # release rehearsal. A check of every target is enough to catch that class.
   rune-windows:
     name: rune (Windows build)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -267,12 +316,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: app
+          # Write only from main (see the rune job); PRs restore, don't churn the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check (all targets)
         run: cargo check --locked --all-targets
 
   rune-wayland:
     name: rune (Wayland)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # The `rune` job above runs under Xvfb, X11 only. Wayland is the default
     # session on most current Linux desktops AND a materially different path:
     # winit picks a different backend, wgpu a different surface, and (the reason
@@ -318,6 +371,11 @@ jobs:
         with:
           workspaces: app
           shared-key: rune
+          # Restore on PRs, write only from main: otherwise every PR run writes a
+          # fresh target cache and churns the shared 10 GB/repo budget, evicting
+          # the warm caches PRs restore from (random cold builds). See the perf
+          # assessment doc.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test (headless Wayland)
         # The suite runs as a CHILD of sway (its config's `exec`) so it inherits
@@ -412,6 +470,8 @@ jobs:
 
   perf:
     name: rune (perf suite, PR tier)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # The PR-tier performance suite is a RELEASE build of every `bench_pr_*` test
     # under app/src/perf/, driven by `cargo xtask perf --tier pr` so the local dev
     # command and the CI gate are the exact same invocation. It used to run as an
@@ -459,6 +519,8 @@ jobs:
           workspaces: |
             .
             app
+          # Write only from main (see the rune job); PRs restore, don't churn the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `cargo xtask` is the ROOT workspace's alias (`.cargo/config.toml`), and
       # `app` is its own independent workspace (see xtask/src/gate.rs's module doc),
@@ -550,6 +612,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       [
+        changes,
         rust,
         rune,
         rune-windows,
@@ -565,11 +628,12 @@ jobs:
         # For a matrix job, `needs.<job>.result` is success only when EVERY matrix
         # leg (ubuntu/windows/macos) succeeded: so this gate covers all platforms.
         #
-        # The gate stays strict: anything other than success fails it, because
-        # "we don't know" is not "it passed". What changed is that it now SAYS
-        # which job and in what way, because `cancelled` and `failure` call for
-        # opposite responses and the old message ("a required CI job failed")
-        # could not tell them apart.
+        # The gate stays strict: failure and cancellation both fail it, and it
+        # SAYS which job and in what way, because `cancelled` and `failure` call
+        # for opposite responses and the old message ("a required CI job failed")
+        # could not tell them apart. The ONE accepted non-success is `skipped`,
+        # which now means the `changes` path-filter judged the heavy jobs
+        # unnecessary (a docs/website/md-only change); see that arm below.
         #
         # A cancelled job is usually a hosted-runner shortage, macOS especially:
         # the job sits with zero steps until GitHub gives up. Nothing is wrong
@@ -578,7 +642,8 @@ jobs:
         # it cost three separate diagnoses in one afternoon to learn that.
         run: |
           bad=0
-          for pair in "prose=${{ needs.prose.result }}" \
+          for pair in "changes=${{ needs.changes.result }}" \
+                      "prose=${{ needs.prose.result }}" \
                       "rust=${{ needs.rust.result }}" \
                       "rune=${{ needs.rune.result }}" \
                       "rune-windows=${{ needs.rune-windows.result }}" \
@@ -599,8 +664,12 @@ jobs:
                 bad=1
                 ;;
               skipped)
-                echo "::error::$job was SKIPPED, a required job must actually run."
-                bad=1
+                # A heavy job skips only when the `changes` filter determined this
+                # is a docs/website/markdown-only change, which is a legitimate pass.
+                # `changes` itself always runs, so it is never skipped here; if it
+                # ever failed it hits the `*` arm below and fails the gate (so we
+                # never silently skip the whole suite because detection broke).
+                printf '  ok (skipped) %s\n' "$job"
                 ;;
               *)
                 echo "::error::$job: $result, a real failure; read its log."

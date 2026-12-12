@@ -1,14 +1,21 @@
 //! "Report a problem" plumbing for Settings → About: gather diagnostics, redact
-//! the user's home-dir, assemble a Markdown issue body, and build a pre-filled
-//! GitHub new-issue URL small enough to survive GitHub's logged-out login
-//! redirect (it re-encodes the whole URL into `login?return_to=…` and, past
-//! ~8 KB, shows "Whoops, something went wrong"), by trimming the attached log
-//! tail. Nothing is sent from here: the URL opens GitHub's web form, which is the
-//! user's review-and-submit step.
+//! the user's home-dir, and open GitHub's **bug-report form**
+//! (`.github/ISSUE_TEMPLATE/1-bug-report.yml`) with the environment fields and the
+//! recent-log tail pre-filled via URL query parameters. The URL is kept small
+//! enough to survive GitHub's logged-out login redirect (it re-encodes the whole
+//! URL into `login?return_to=…` and, past ~8 KB, shows "Whoops, something went
+//! wrong") by trimming the attached log tail. Nothing is sent from here: the URL
+//! opens the form, which is the user's review-and-submit step (they still describe
+//! the problem and tick the checklist before filing).
 #![forbid(unsafe_code)]
 
 /// The GitHub repository (owner/name) that bug reports are filed against.
 pub(crate) const ISSUE_REPO: &str = "soulaudio/player";
+
+/// The bug-report issue-form template filename (under `.github/ISSUE_TEMPLATE/`).
+/// The form owns the issue title (`Bug: `) and the `bug` label, so the reporter
+/// only pre-fills the environment/log fields and lets the form do the rest.
+pub(crate) const BUG_TEMPLATE: &str = "1-bug-report.yml";
 
 /// GitHub's practical ~8192-byte request-URI cap. We budget the issue URL by its
 /// LOGGED-OUT, login-redirect-wrapped length (see [`login_wrapped_len`]) against
@@ -44,45 +51,38 @@ pub(crate) fn redact_home(text: &str, home: &str) -> String {
     text.replace(home, "~")
 }
 
-/// The Markdown issue body: a description stub, an environment block, and the
-/// (already-redacted) recent-log tail fenced as a code block.
-pub(crate) fn issue_body(diag: &Diagnostics, log_tail: &str) -> String {
-    let mut s = String::new();
-    s.push_str("### Describe the problem\n\n");
-    s.push_str("<!-- What happened, what you expected, and steps to reproduce if you can. -->\n\n");
-    s.push_str("### Environment\n");
-    s.push_str(&format!("- Soul Audio Player: {}\n", diag.app_version));
-    s.push_str(&format!("- OS: {} ({})\n", diag.os, diag.arch));
-    s.push_str(&format!("- CPUs: {}\n", diag.cpu_count));
-    if let Some(dev) = &diag.audio_device {
-        s.push_str(&format!("- Audio output: {dev}\n"));
-    }
-    if !log_tail.is_empty() {
-        s.push_str("\n### Recent log\n```\n");
-        s.push_str(log_tail);
-        s.push_str("\n```\n");
-    }
-    if let Some(path) = &diag.log_path {
-        s.push_str(&format!(
-            "\n> Full log: Settings -> About -> \"Open logs folder\", then attach the file ({path}).\n"
-        ));
-    }
-    s
-}
-
-/// A percent-encoded, pre-filled GitHub new-issue URL that never exceeds
-/// `max_len`: the log tail is trimmed oldest-line-first to fit, and dropped with
-/// a note if even an empty tail won't fit.
+/// A percent-encoded GitHub new-issue URL that opens the bug-report form with the
+/// environment and recent-log fields pre-filled, never exceeding `max_len`: the
+/// log tail is trimmed oldest-line-first to fit, and the log field dropped if even
+/// an empty one won't fit. Query-parameter names are the form's field ids
+/// (`version`, `os`, `audio-output`, `logs`); the description field is left for
+/// the user, and the title + `bug` label come from the form itself.
 pub(crate) fn report_url(repo: &str, diag: &Diagnostics, log_tail: &str, max_len: usize) -> String {
     let base = format!("https://github.com/{repo}/issues/new");
-    let title = "Bug: ";
-    let build = |tail: &str| -> String {
-        let body = issue_body(diag, tail);
-        format!(
-            "{base}?title={}&labels=bug&body={}",
-            urlencoding::encode(title),
-            urlencoding::encode(&body),
-        )
+    let os_field = format!("{}, {}, {} CPUs", diag.os, diag.arch, diag.cpu_count);
+    // The form's "Recent log" field also carries the exact log-file path, so the
+    // user knows which file to attach (its own description only points at the logs
+    // folder in general).
+    let log_note = match &diag.log_path {
+        Some(p) => format!("Full log file: {p}\n\n"),
+        None => String::new(),
+    };
+    let build = |logs: Option<&str>| -> String {
+        let mut url = format!(
+            "{base}?template={}&version={}&os={}",
+            urlencoding::encode(BUG_TEMPLATE),
+            urlencoding::encode(&diag.app_version),
+            urlencoding::encode(&os_field),
+        );
+        if let Some(dev) = &diag.audio_device {
+            url.push_str("&audio-output=");
+            url.push_str(&urlencoding::encode(dev));
+        }
+        if let Some(tail) = logs {
+            url.push_str("&logs=");
+            url.push_str(&urlencoding::encode(&format!("{log_note}{tail}")));
+        }
+        url
     };
 
     // Keep as many of the most-recent log lines as fit under the cap. Growing the
@@ -90,25 +90,20 @@ pub(crate) fn report_url(repo: &str, diag: &Diagnostics, log_tail: &str, max_len
     // (the fitting tail is small), rather than rebuilding the whole log each drop.
     let all: Vec<&str> = log_tail.lines().collect();
     let mut start = all.len();
-    while start > 0 && login_wrapped_len(&build(&all[start - 1..].join("\n"))) <= max_len {
+    while start > 0 && login_wrapped_len(&build(Some(&all[start - 1..].join("\n")))) <= max_len {
         start -= 1;
     }
     if start < all.len() {
-        return build(&all[start..].join("\n"));
+        return build(Some(&all[start..].join("\n")));
     }
 
-    // Not even one log line fits: drop the log (with a note) and return the base.
-    let no_log = build("");
+    // Not even one log line fits: keep the log field (and its path note) but empty.
+    // If even that overflows, drop the log field entirely so the form still opens.
+    let no_log = build(Some(""));
     if login_wrapped_len(&no_log) <= max_len || log_tail.is_empty() {
         return no_log;
     }
-    let mut b = issue_body(diag, "");
-    b.push_str("\n> Log omitted (too large for the URL). Please attach the log file.\n");
-    format!(
-        "{base}?title={}&labels=bug&body={}",
-        urlencoding::encode(title),
-        urlencoding::encode(&b),
-    )
+    build(None)
 }
 
 /// The length of the URL GitHub redirects a logged-OUT user to when they open an
@@ -181,31 +176,47 @@ mod tests {
     }
 
     #[test]
-    fn issue_body_includes_version_os_and_the_log_tail() {
-        let body = issue_body(&sample_diag(), "line one\nline two");
-        assert!(body.contains("0.3.0"), "has version: {body}");
-        assert!(body.contains("Windows 11"), "has OS: {body}");
-        assert!(body.contains("line one\nline two"), "has log tail: {body}");
-        assert!(body.contains("### Environment"), "has env heading: {body}");
-    }
-
-    #[test]
-    fn report_url_targets_the_repo_new_issue_endpoint_with_labels() {
+    fn report_url_targets_the_bug_report_form() {
         let url = report_url("owner/repo", &sample_diag(), "short log", MAX_URL_LEN);
         assert!(
             url.starts_with("https://github.com/owner/repo/issues/new?"),
             "{url}"
         );
-        assert!(url.contains("labels=bug"), "{url}");
+        // Routes through the bug-report issue FORM (which owns the title and the
+        // `bug` label), not a blank prefilled issue.
+        assert!(url.contains("template=1-bug-report.yml"), "{url}");
     }
 
     #[test]
-    fn report_url_percent_encodes_the_body() {
+    fn report_url_prefills_the_environment_fields() {
+        let url = report_url(
+            "owner/repo",
+            &sample_diag(),
+            "line one\nline two",
+            MAX_URL_LEN,
+        );
+        // Query-parameter names are the form field ids.
+        assert!(url.contains("version=0.3.0"), "has version field: {url}");
+        assert!(url.contains("&os="), "has os field: {url}");
+        assert!(
+            url.contains("&audio-output="),
+            "has audio-output field: {url}"
+        );
+        assert!(url.contains("&logs="), "has logs field: {url}");
+        // The description is left for the user to write, not pre-filled.
+        assert!(
+            !url.contains("what-happened="),
+            "leaves the description blank: {url}"
+        );
+    }
+
+    #[test]
+    fn report_url_percent_encodes_fields() {
         let url = report_url("owner/repo", &sample_diag(), "a b", MAX_URL_LEN);
-        assert!(url.contains("body="), "{url}");
-        // Markdown markers are encoded (`#` -> `%23`), not left raw in the URL.
-        assert!(!url.contains("### Environment"), "{url}");
-        assert!(url.contains("%23"), "{url}");
+        // The os field ("... 8 CPUs") and the log tail ("a b") contain spaces,
+        // which must be percent-encoded (space -> %20), never left raw in the URL.
+        assert!(!url.contains(' '), "no raw spaces: {url}");
+        assert!(url.contains("%20"), "spaces are encoded: {url}");
     }
 
     #[test]

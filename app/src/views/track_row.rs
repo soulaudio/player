@@ -443,25 +443,52 @@ fn track_row_inner(
     // running index is redundant and only steals width the title needs (Spotify/Apple Music
     // likewise drop it on mobile). Album/Artist detail keep it (no cover; the per-disc number
     // is the row's identity), as does every non-compact pane.
+    // The leading cell. At rest it shows the track number; on row hover it cross-fades
+    // to a PLAY button (Spotify-style "swap the index for play on hover"); and the
+    // now-playing row shows the accent PLAY/PAUSE state glyph. Both layers (number +
+    // glyph) are ALWAYS built with stable keys and the number stays in flow to anchor
+    // the 28 px cell, so the now-playing swap diffs in place (it is memo-versioned on
+    // the playback state) instead of remounting, and the hover reveal is a paint-time
+    // `group_opacity` on the row's hover group, NOT a rebuild, so neither path flickers.
+    // The glyph is a pure visual affordance: clicking anywhere on the row already plays
+    // the track or toggles pause (see `on_press`), so it is not a separate focus target.
+    // Dropped only on a phone-width pane that already carries a cover (the cover is the
+    // anchor there; see `track_list`), same as before.
     if !(compact && spec.show_cover) {
-        r = r.child(
-            // The now-playing row shows a play/pause state glyph in the accent
-            // colour (pause while playing, click the row to pause; play when paused);
-            // other rows show their track number. The old app's TrackList swaps
-            // the index for a play/pause button on the current/hovered row.
-            if playing {
-                text(if s.playing { "⏸" } else { "▶" }).color(p.accent)
-            } else {
-                let n = match spec.number {
-                    TrackNumber::RowIndex => index as u32 + 1,
-                    TrackNumber::Explicit(n) => n,
-                };
-                text(format!("{n}")).color(p.text_secondary)
-            }
+        let n = match spec.number {
+            TrackNumber::RowIndex => index as u32 + 1,
+            TrackNumber::Explicit(num) => num,
+        };
+        // Visible at rest, fades out on hover; hidden outright while this row plays (the
+        // glyph takes over). Kept in flow (opacity, not removal) so the cell never resizes.
+        let number = text(format!("{n}"))
             .key(format!("track-num-{}", t.id))
             .font(type_::ITEM)
+            .color(p.text_secondary)
             .align(Align::Center)
-            .w(28.0),
+            .group_opacity(if playing { 0.0 } else { 1.0 }, 0.0);
+        // PAUSE/PLAY in accent while this row plays (shown at rest and on hover); else a
+        // PLAY button that only reveals on hover. Pinned over the cell so it shares the
+        // number's box with no layout shift.
+        let glyph = if playing && s.playing {
+            &icons::PAUSE
+        } else {
+            &icons::PLAY
+        };
+        let mut glyph_overlay = el()
+            .key(format!("track-play-{}", t.id))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .child(icon(glyph, 16.0).color(if playing { p.accent } else { p.fg }));
+        if !playing {
+            glyph_overlay = glyph_overlay.group_opacity(0.0, 1.0);
+        }
+        r = r.child(
+            el().key(format!("track-lead-{}", t.id))
+                .w(28.0)
+                .center()
+                .child(number)
+                .child(glyph_overlay),
         );
     }
     r = r.child(title_col);
@@ -851,6 +878,55 @@ mod tests {
                 .as_deref(),
             Some("7"),
             "Explicit(7) shows the given track number",
+        );
+    }
+
+    /// The leading cell carries BOTH layers at once: the track-number text (shown at
+    /// rest) and a play/pause glyph overlay (`track-play-{id}`) that the row's hover
+    /// reveals. Keeping both built with stable keys is what lets the now-playing swap
+    /// and the hover reveal happen without a remount/flicker.
+    #[test]
+    fn leading_cell_has_number_and_play_glyph_overlay() {
+        let album = rendered(probe_album);
+        assert!(
+            album.find("track-num-1").is_some(),
+            "the track-number layer is present",
+        );
+        assert!(
+            album.find("track-play-1").is_some(),
+            "the play/pause glyph overlay is present (revealed on hover)",
+        );
+    }
+
+    /// While a row is the now-playing one it shows the glyph (pause when playing), and
+    /// the number layer stays built (opacity 0) so the cell keeps its size, the swap
+    /// diffing in place rather than remounting.
+    #[test]
+    fn the_now_playing_row_shows_the_glyph_over_the_number() {
+        fn view(s: &State, cx: &mut Cx<State>) -> El {
+            probe_album(s, cx)
+        }
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = vec![probe_track()];
+        s.now_playing_id = Some(1);
+        s.playing = true;
+        let mut rt = Runtime::new(
+            s,
+            view,
+            (1000.0, 200.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.find("track-play-1").is_some(),
+            "the now-playing row shows the play/pause glyph",
+        );
+        assert!(
+            rt.find("track-num-1").is_some(),
+            "the number layer stays built to anchor the cell size",
         );
     }
 

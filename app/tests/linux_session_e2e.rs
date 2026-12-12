@@ -209,6 +209,51 @@ fn position_us(conn: &Connection) -> i64 {
     i64::try_from(get(conn, PLAYER_IFACE, "Position")).expect("Position is an int64")
 }
 
+/// Poll `Position` until it differs from `from`, returning the new value and the
+/// monotonic instant it was observed at. Bounded by [`SETTLE`]: a sink that never
+/// advances (fully dead) fails here rather than hanging.
+fn wait_for_tick(conn: &Connection, from: i64, what: &str) -> (i64, Instant) {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let pos = position_us(conn);
+        if pos != from {
+            return (pos, Instant::now());
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One edge-synchronized playback-rate sample, returning `(played_secs, wall_secs)`.
+///
+/// MPRIS `Position` only refreshes about once a second, so reading it twice at
+/// arbitrary instants carries up to +/-2 quanta (~+/-2 s) of error, which over a
+/// short window dwarfs the real rate (the frequency-counter +/-1-count problem).
+/// Instead of a bare `sleep` plus two arbitrary reads, latch BOTH endpoints on a
+/// position tick and time the gap with a monotonic clock: synchronizing the gate
+/// to the counter's own quantization edges collapses the error to the ~50 ms poll
+/// granularity (the reciprocal counting technique). `window` is the minimum gate;
+/// the sample ends on the first tick at or after it, so it spans whole ticks.
+fn measure_playback_rate(conn: &Connection, window: Duration) -> (f64, f64) {
+    let base = position_us(conn);
+    let (pos0, start) = wait_for_tick(conn, base, "the first position tick");
+
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let pos = position_us(conn);
+        let now = Instant::now();
+        if now.duration_since(start) >= window && pos != pos0 {
+            let wall = now.duration_since(start).as_secs_f64();
+            return ((pos - pos0) as f64 / 1e6, wall);
+        }
+        assert!(
+            now < deadline,
+            "position never ticked past the {window:?} gate"
+        );
+    }
+}
+
 fn call(conn: &Connection, method: &str) {
     conn.call_method(
         Some(bus().as_str()),
@@ -477,10 +522,13 @@ fn staged_long_tracks(seconds: u32, count: usize) -> tempfile::TempDir {
 /// with DSD's 64–512x decimation) plays at the WRONG SPEED while still looking
 /// healthy over the bus.
 ///
-/// The tolerance is deliberately wide. A loaded CI runner can stall this
-/// process between the two reads, and a flaky timing test would get muted,
-/// which would cost more than the precision is worth. Anything inside it still
-/// rules out "stalled" and "running at double speed".
+/// Resilient without weakening: MPRIS `Position` only refreshes about once a
+/// second, so the measurement is edge-synchronized (latched on position ticks,
+/// timed with a monotonic clock) to kill the quantization error that made a
+/// sleep-and-divide reading flaky, and taken as the median of three windows so a
+/// lone loaded-CI stall does not fail it. The 0.6/1.5 bounds stay strict: they
+/// still rule out "stalled/starving" and "running at the wrong speed", both of
+/// which are persistent and so fail every window.
 #[test]
 #[ignore = "needs a D-Bus session bus and a display; see the module docs"]
 fn playback_advances_at_wall_clock_rate() {
@@ -492,27 +540,38 @@ fn playback_advances_at_wall_clock_rate() {
         (playback_status(&conn) == "Playing").then_some(())
     });
 
-    // One long track, so no boundary can swallow played time: the difference
-    // between two readings IS the elapsed playback.
-    let started = Instant::now();
-    let first = position_us(&conn);
-    std::thread::sleep(Duration::from_secs(3));
-    let played = (position_us(&conn) - first) as f64 / 1e6;
-    let wall = started.elapsed().as_secs_f64();
+    // One long track, so no boundary can swallow played time. Sample the rate
+    // over three edge-synchronized windows (see `measure_playback_rate`): a
+    // single loaded-CI stall can dent one window, so the verdict is the MEDIAN.
+    // The faults this test exists for are PERSISTENT, a starving sink reads ~0 on
+    // every window and a wrong-speed decode reads ~2.0 on every window, so the
+    // median still catches them; only a lone transient outlier is tolerated.
+    // (Do NOT copy this median-of-N tolerance onto a probabilistic assertion: it
+    // is safe here only because the target faults cannot be a single bad window.)
+    const WINDOW: Duration = Duration::from_secs(6);
+    let mut ratios: Vec<f64> = (0..3)
+        .map(|i| {
+            let (played, wall) = measure_playback_rate(&conn, WINDOW);
+            let ratio = played / wall;
+            eprintln!("rate window {i}: played={played:.3}s wall={wall:.3}s ratio={ratio:.3}");
+            ratio
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios[1];
 
-    // Wide bounds on purpose: the OS position refreshes about once a second, so
-    // the reading quantises, and a loaded CI runner can stall this process
-    // between samples. The window still rules out the failures that matter,
-    // a stalled or starving sink, and playback running at the wrong speed.
+    // Bounds unchanged: the floor rules out a stalled/starving sink, the ceiling
+    // rules out playback running fast (a decode/sink rate mismatch). Edge-sync and
+    // the median, not wider bounds, are what remove the flake, so these stay strict.
     assert!(
-        played > wall * 0.6,
-        "position advanced {played:.2}s over {wall:.2}s of wall clock: \
-         the sink is starving or playback stalled"
+        median > 0.6,
+        "median position rate {median:.2} is too low: the sink is starving or \
+         playback stalled (window ratios: {ratios:?})"
     );
     assert!(
-        played < wall * 1.5,
-        "position advanced {played:.2}s over {wall:.2}s of wall clock: \
-         playback is running fast (a decode/sink rate mismatch)"
+        median < 1.5,
+        "median position rate {median:.2} is too high: playback is running fast \
+         (a decode/sink rate mismatch) (window ratios: {ratios:?})"
     );
 }
 

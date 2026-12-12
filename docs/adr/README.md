@@ -47,6 +47,7 @@ architectural boundary is worth an ADR. `architecture_decisions_are_all_recorded
 | [0016](0016-one-sanctioned-catalog-read-path.md) | One sanctioned catalog read path through `soul-audio-library` (no raw reader) | `app/src/arch_tests.rs` + `clippy.toml` |
 | [0017](0017-layers-depend-downward-only.md) | Layers depend downward only (app to host to backend to core) | `crates/soul-player-backend/tests/architecture.rs` |
 | [0018](0018-aac-is-deliberately-not-decodable.md) | AAC and HE-AAC are deliberately not decodable (patent) | `crates/soul-player-host/tests/format_matrix_e2e.rs` |
+| [0019](0019-names-are-navigable-links.md) | Artist and album names are navigable links | `app/src/arch_tests.rs` |
 
 Policy guards that fail the build but are not architecture boundaries (i18n string
 completeness in `app/src/i18n_tests.rs`, release-mode perf-budget ratios in

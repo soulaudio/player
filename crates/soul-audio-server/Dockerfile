@@ -5,11 +5,13 @@
 #
 #   docker build -f crates/soul-audio-server/Dockerfile -t soul-audio-server .
 #
-# Three stages: build the Vite admin UI, compile the server with that UI embedded
-# (rust-embed bakes crates/soul-audio-server/admin-ui/dist at compile time), then copy
-# just the binary into a slim runtime. The first two stages matter because a
-# plain `cargo build` embeds whatever happens to be in admin-ui/dist, so here we
-# guarantee a freshly built UI is present before the Rust build runs.
+# Stages: build the Vite admin UI; capture a cargo-chef recipe from the full
+# workspace; cook dependencies into a layer keyed only on the manifests (so the
+# server workflows' existing `cache-to: type=gha,mode=max` reuses it across
+# source-only changes instead of recompiling every dependency on every build);
+# compile the server with that UI embedded (rust-embed bakes
+# crates/soul-audio-server/admin-ui/dist at compile time); then copy just the
+# binary into a slim runtime.
 
 # 1. Build the admin UI.
 FROM node:22-slim AS ui
@@ -21,18 +23,43 @@ RUN npm ci
 COPY crates/soul-audio-server/admin-ui/ ./
 RUN npm run build
 
-# 2. Build the server binary with the UI embedded.
-FROM rust:1.93.1-slim-bookworm AS build
+# Shared chef base: the SAME Rust version in every chef-derived stage, which
+# cargo-chef requires for the cooked-dependency layer to be reused.
+FROM rust:1.93.1-slim-bookworm AS chef
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential pkg-config git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+# Pinned for the same reason as the release's cargo-packager: a tool that shapes
+# the build should not change under us silently.
+RUN cargo install cargo-chef --version 0.1.78 --locked
 WORKDIR /build
+
+# 2. Capture the dependency recipe from the full workspace (manifests + lockfile).
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# 3. Cook dependencies (the cached layer), then build the server with the UI embedded.
+FROM chef AS build
+COPY --from=planner /build/recipe.json recipe.json
+# `alloc-probe` is EXCLUDED from the root workspace and is its own `[workspace]`
+# root, but soul-player-backend dev-depends on it by path, so cargo must RESOLVE
+# its manifest when it computes the lockfile for the release build. It is a
+# dev-dependency, so it is never compiled here, but cargo-chef's reconstructed
+# skeleton omits an excluded, self-rooted path dep, which made an earlier `cook`
+# fail reading crates/alloc-probe/Cargo.toml. Plant the manifest + a stub so
+# resolution succeeds; the real `COPY . .` below replaces them.
+COPY crates/alloc-probe/Cargo.toml crates/alloc-probe/Cargo.toml
+RUN mkdir -p crates/alloc-probe/src && echo '// cargo-chef resolution stub' > crates/alloc-probe/src/lib.rs
+# Depends only on recipe.json (the manifests), so the server workflows'
+# `cache-to: type=gha,mode=max` caches + reuses this across source-only changes.
+RUN cargo chef cook --release --recipe-path recipe.json -p soul-audio-server
 COPY . .
 COPY --from=ui /ui/dist crates/soul-audio-server/admin-ui/dist
 # --locked: build exactly the committed Cargo.lock (fails if it is stale).
 RUN cargo build --release --locked -p soul-audio-server
 
-# 3. Runtime: just the binary, a default config, and a non-root user.
+# 4. Runtime: just the binary, a default config, and a non-root user.
 FROM debian:bookworm-slim AS runtime
 ARG VERSION=0.0.0
 LABEL org.opencontainers.image.title="Soul Audio Server" \

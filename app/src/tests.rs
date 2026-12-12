@@ -1715,32 +1715,6 @@ fn restored_sources_paint_before_the_deferred_scan() {
     );
 }
 
-/// The now-playing toast fires once per genuine track change: `feed_media_session`
-/// advances `notify_last_id` on a new track and dedups repeat events for the same
-/// one (the toast itself is cfg!(test)-suppressed; this covers the change detection).
-#[test]
-fn now_playing_detection_fires_once_per_track() {
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.add_folder(&testdata_dir()).expect("add_folder");
-    apply_watch(&mut s, up);
-    let first = s.library.first().map(|t| t.id).expect("a scanned track");
-
-    s.now_playing_id = Some(first);
-    feed_media_session(&mut s);
-    assert_eq!(
-        s.notify_last_id,
-        Some(first),
-        "new track advances the marker"
-    );
-
-    feed_media_session(&mut s);
-    assert_eq!(s.notify_last_id, Some(first), "same track does not re-fire");
-
-    s.now_playing_id = None;
-    feed_media_session(&mut s);
-    assert_eq!(s.notify_last_id, None, "stopping advances the marker back");
-}
-
 /// A `State` routed to Settings seeded with a given source set. Each source's
 /// availability is now derived by the host (a path that isn't a readable dir
 /// reads as offline), so the second argument is retained only for call-site
@@ -6067,11 +6041,10 @@ fn apply_watch_clears_the_missing_notices() {
 #[test]
 fn a_watch_update_remaps_the_now_playing_id() {
     // The app has no persistent track *selection*; the held TrackIds that must
-    // survive a swap are the now-playing id and the OS-media trackers.
+    // survive a swap are the now-playing id and the OS-media tracker.
     let mut s = populated_state();
     s.now_playing_id = Some(5);
     s.media_last_id = Some(5);
-    s.notify_last_id = Some(5);
     // A rebake shifted id 5 -> 42 (and would drop 7 as a ghost).
     remap_held_ids(&mut s, |id| match id {
         5 => Some(42),
@@ -6088,7 +6061,6 @@ fn a_watch_update_remaps_the_now_playing_id() {
         Some(42),
         "the media-session tracker follows too"
     );
-    assert_eq!(s.notify_last_id, Some(42), "and the toast tracker");
 }
 
 #[test]

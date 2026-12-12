@@ -171,17 +171,24 @@ jobs:
           - os: windows-2025
             target_key: windows-x86_64
             format: nsis
-          # macOS ships per architecture: Apple silicon and Intel.
+          # macOS ships per architecture: Apple silicon natively, and Intel
+          # cross-compiled on the SAME Apple-silicon runner (no separate
+          # `macos-15-intel` runner). GitHub retires hosted Intel macOS after the
+          # macos-15 image (Fall 2027) and Apple is winding Intel down; building
+          # x86_64 with `--target x86_64-apple-darwin` on an arm64 runner keeps the
+          # Intel build and the universal binary without the slow, scarce Intel
+          # runner. The universal lipo and the Rosetta e2e still cover x86_64.
           - os: macos-15
             target_key: macos-aarch64
             format: app
             arch: arm64
             asset_arch: aarch64
-          - os: macos-15-intel
+          - os: macos-15
             target_key: macos-x86_64
             format: app
             arch: x86_64
             asset_arch: x86_64
+            target_triple: x86_64-apple-darwin
           # Linux ships per architecture too. `ubuntu-24.04-arm` is a standard
           # GitHub-hosted runner (free on public repos), so this is a native
           # build rather than a cross-compile, which matters for a project that
@@ -219,10 +226,13 @@ jobs:
       # a cold target on every platform; the final app crate + thin-LTO relink are
       # not cacheable, but the dependency graph (the bulk) is. The key auto-hashes
       # app/Cargo.lock + app/rust-toolchain.toml, so the nightly pin and the two
-      # git-dep revisions are already part of it.
+      # git-dep revisions are already part of it. Keyed per platform leg so the
+      # two macOS legs (now both on macos-15: native arm64 + cross-compiled
+      # x86_64) keep separate caches instead of colliding on one key.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: app
+          key: ${{ matrix.target_key }}
 
       - name: Install cargo-packager
         # PINNED, deliberately. `--locked` only respects cargo-packager's own
@@ -261,10 +271,20 @@ jobs:
           done
           echo "::error::apt-get failed after 5 attempts"; exit 1
 
-      # cargo-packager only packages a pre-built binary, so build first.
+      # Cross-compiling the Intel build on an Apple-silicon runner needs the
+      # x86_64 target added to the pinned toolchain. Only the Intel leg has a
+      # target_triple; every other leg skips this.
+      - name: Add the cross-compile target (macOS Intel)
+        if: matrix.target_triple != ''
+        working-directory: app
+        run: rustup target add ${{ matrix.target_triple }}
+
+      # cargo-packager only packages a pre-built binary, so build first. The Intel
+      # leg builds for x86_64-apple-darwin; every other leg builds its native host
+      # target (no --target), so the binary lands in target/release as before.
       - name: Build the release binary
         working-directory: app
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${{ matrix.target_triple && format('--target {0}', matrix.target_triple) || '' }}
 
       # Strip before any package is built, so the AppImage, the .deb and the
       # .rpm all carry the smaller binary. A full strip (symbols as well as
@@ -299,7 +319,7 @@ jobs:
 
       - name: Package + updater-sign
         working-directory: app
-        run: cargo packager --release -f ${{ matrix.format }}
+        run: cargo packager --release -f ${{ matrix.format }} ${{ matrix.target_triple && format('--target {0}', matrix.target_triple) || '' }}
 
       # The promise is glibc 2.35 (Ubuntu 22.04, Debian 12; install.sh refuses
       # anything older). Linux therefore BUILDS on Ubuntu 22.04: the AppImage
@@ -343,7 +363,7 @@ jobs:
       - name: Stage artifact + write updater sidecar
         run: |
           python .github/scripts/write-meta.py \
-            --out-dir app/target/release \
+            --out-dir ${{ matrix.target_triple && format('app/target/{0}/release', matrix.target_triple) || 'app/target/release' }} \
             --target-key ${{ matrix.target_key }} \
             --format ${{ matrix.format }} \
             --stage-dir dist \
@@ -818,17 +838,20 @@ jobs:
         if: runner.os == 'macOS'
         working-directory: app
         run: |
-          rm -f target/release/*.dmg
+          # The Intel leg builds under target/x86_64-apple-darwin/release; the
+          # native arm64 leg under target/release.
+          reldir="target/${{ matrix.target_triple && format('{0}/release', matrix.target_triple) || 'release' }}"
+          rm -f "$reldir"/*.dmg
           # create-dmg mounts a scratch image with hdiutil, which now and then
           # fails on hosted runners ("Mounting disk image..." then nothing): retry.
           for attempt in 1 2 3; do
-            cargo packager --release -f dmg && break
+            cargo packager --release -f dmg ${{ matrix.target_triple && format('--target {0}', matrix.target_triple) || '' }} && break
             [ "$attempt" = 3 ] && exit 1
             echo "::warning::DMG packaging failed (attempt $attempt), retrying"
-            rm -f target/release/*.dmg target/release/rw.*.dmg
+            rm -f "$reldir"/*.dmg "$reldir"/rw.*.dmg
             sleep 10
           done
-          cp target/release/*.dmg "../dist/Soul-Audio-Player_${VERSION}_${{ matrix.asset_arch }}.dmg"
+          cp "$reldir"/*.dmg "../dist/Soul-Audio-Player_${VERSION}_${{ matrix.asset_arch }}.dmg"
 
       - name: Static bundle checks (macOS)
         if: runner.os == 'macOS'
@@ -873,6 +896,15 @@ jobs:
       - name: Install the pinned toolchain
         working-directory: app
         run: rustup show
+
+      # This job builds no crates (it lipos the per-arch binaries), so the only
+      # thing worth caching is the cargo-installed packager binary: with cache-bin
+      # (on by default) the pinned cargo-packager is restored instead of being
+      # recompiled from source on every release.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: app
+          key: macos-universal
 
       - name: Install cargo-packager
         # PINNED, deliberately. `--locked` only respects cargo-packager's own
@@ -956,9 +988,10 @@ jobs:
           - os: macos-15
             target_key: macos-aarch64
             installer: "*.dmg"
-          - os: macos-15-intel
-            target_key: macos-x86_64
-            installer: "*.dmg"
+          # No native Intel e2e leg: there is no separate Intel runner any more.
+          # x86_64 is still covered here, on this Apple-silicon runner: the leg
+          # below downloads the Intel DMG and exercises it under Rosetta (the
+          # "Rosetta (Apple silicon)" + --rosetta-installer path).
           - os: ubuntu-24.04
             target_key: linux-x86_64
             installer: "*.AppImage"

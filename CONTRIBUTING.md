@@ -47,6 +47,23 @@ expected to happen instead. A log file beats a description.
 
 For security issues, do not open a public issue: see [SECURITY.md](SECURITY.md).
 
+## Working across the two repos
+
+Soul Audio is split across two repositories:
+
+- **[soulaudio/player](https://github.com/soulaudio/player)** (this repo) is the
+  desktop player: the Rune UI, the app, and the host that drive and visualize
+  playback.
+- **[soulaudio/core](https://github.com/soulaudio/core)** is the engine it consumes:
+  decode, resample, DSP, indexing, and gapless playback.
+
+When a change spans both, file the **integration / UX** issue here and the
+**implementation** issue in the core repo, then cross-reference them with a full
+`owner/repo#number` link in a "Related" line (GitHub renders those as live
+cross-repo links). Label issues that are waiting on engine work with `needs-core`;
+the core repo tags the matching implementation issues with `player`. This is about
+*issue* titles and labels; PR titles still follow Conventional Commits (above).
+
 ## Licensing
 
 The project is Apache 2.0. By contributing you agree your contribution ships under

@@ -6398,6 +6398,9 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
             };
             s.host.send(Command::SetRepeat(next));
         }
+        // Scroll actions are handled by the scroll module (not in this sketch).
+        A::ScrollTop => {}
+        A::ScrollBottom => {}
         // The lyrics sync nudge acts only on the lyrics page (where the Sync control
         // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound
         // globally but a no-op elsewhere, so the key is free on every other page.

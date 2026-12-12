@@ -23,6 +23,9 @@ pub(crate) enum ShortcutAction {
     Mute,
     Shuffle,
     RepeatCycle,
+    /// Scroll the active list/grid fully to the top / bottom (Ctrl+Home / Ctrl+End).
+    ScrollTop,
+    ScrollBottom,
     /// Nudge the lyrics sync offset earlier / later, or reset it. These act only on the
     /// lyrics page (see `dispatch_shortcut`); registered here so they are rebindable and
     /// show in Settings -> Keyboard like every other binding.
@@ -33,7 +36,7 @@ pub(crate) enum ShortcutAction {
 
 impl ShortcutAction {
     /// Every action, in display order.
-    pub(crate) const ALL: [ShortcutAction; 11] = [
+    pub(crate) const ALL: [ShortcutAction; 13] = [
         Self::PlayPause,
         Self::Next,
         Self::Prev,
@@ -42,6 +45,8 @@ impl ShortcutAction {
         Self::Mute,
         Self::Shuffle,
         Self::RepeatCycle,
+        Self::ScrollTop,
+        Self::ScrollBottom,
         Self::LyricsSyncEarlier,
         Self::LyricsSyncLater,
         Self::LyricsSyncReset,
@@ -59,6 +64,8 @@ impl ShortcutAction {
             Self::Mute => "mute",
             Self::Shuffle => "shuffle",
             Self::RepeatCycle => "repeat",
+            Self::ScrollTop => "scroll-top",
+            Self::ScrollBottom => "scroll-bottom",
             Self::LyricsSyncEarlier => "lyrics-sync-earlier",
             Self::LyricsSyncLater => "lyrics-sync-later",
             Self::LyricsSyncReset => "lyrics-sync-reset",
@@ -76,6 +83,8 @@ impl ShortcutAction {
             Self::Mute => "settings.kbdMute",
             Self::Shuffle => "settings.kbdShuffle",
             Self::RepeatCycle => "settings.kbdRepeat",
+            Self::ScrollTop => "settings.kbdScrollTop",
+            Self::ScrollBottom => "settings.kbdScrollBottom",
             Self::LyricsSyncEarlier => "settings.kbdLyricsEarlier",
             Self::LyricsSyncLater => "settings.kbdLyricsLater",
             Self::LyricsSyncReset => "settings.kbdLyricsReset",
@@ -94,6 +103,8 @@ impl ShortcutAction {
             Self::Mute => "ctrl+m",
             Self::Shuffle => "s",
             Self::RepeatCycle => "r",
+            Self::ScrollTop => "ctrl+home",
+            Self::ScrollBottom => "ctrl+end",
             Self::LyricsSyncEarlier => "=",
             Self::LyricsSyncLater => "-",
             Self::LyricsSyncReset => "0",
@@ -388,5 +399,24 @@ mod tests {
             s.action_for_on(&ev(Key::Command('m'), ctrl()), PC),
             Some(ShortcutAction::Mute)
         );
+    }
+
+    #[test]
+    fn scroll_actions_bind_ctrl_home_and_ctrl_end() {
+        let s = Shortcuts::default();
+        assert_eq!(
+            s.action_for_on(&ev(Key::Home, ctrl()), PC),
+            Some(ShortcutAction::ScrollTop)
+        );
+        assert_eq!(
+            s.action_for_on(&ev(Key::End, ctrl()), PC),
+            Some(ShortcutAction::ScrollBottom)
+        );
+        assert_eq!(ShortcutAction::ALL.len(), 13);
+        // Stable ids + default chords round-trip through parse.
+        assert_eq!(ShortcutAction::ScrollTop.id(), "scroll-top");
+        assert_eq!(ShortcutAction::ScrollBottom.id(), "scroll-bottom");
+        assert!(Chord::parse(ShortcutAction::ScrollTop.default_chord()).is_ok());
+        assert!(Chord::parse(ShortcutAction::ScrollBottom.default_chord()).is_ok());
     }
 }

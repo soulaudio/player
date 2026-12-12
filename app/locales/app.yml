@@ -3072,6 +3072,20 @@ settings.kbdRepeat:
   zh: '重复'
   cs: 'Opakovat'
   ja: 'リピート'
+settings.kbdScrollTop:
+  en: 'Scroll to top'
+  de: 'Zum Anfang'
+  es: 'Al inicio'
+  zh: '滚动到顶部'
+  cs: 'Na začátek'
+  ja: '上へスクロール'
+settings.kbdScrollBottom:
+  en: 'Scroll to bottom'
+  de: 'Zum Ende'
+  es: 'Al final'
+  zh: '滚动到底部'
+  cs: 'Na konec'
+  ja: '下へスクロール'
 settings.kbdLyricsEarlier:
   en: 'Lyrics sync earlier'
   de: 'Liedtext früher'

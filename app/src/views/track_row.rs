@@ -533,7 +533,7 @@ fn track_row_inner(
             r.child(artist_links(&performers, p))
         } else if artist.is_empty() {
             r.child(
-                text(artist)
+                text(artist) // arch-allow: an empty artist has no page to link to
                     .font(type_::ITEM)
                     .color(p.text_secondary)
                     .truncate()

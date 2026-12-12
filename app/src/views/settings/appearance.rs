@@ -825,7 +825,7 @@ pub(crate) fn theme_preview_entry(
                         .truncate(),
                 )
                 .child(
-                    text(artist.to_string())
+                    text(artist.to_string()) // arch-allow: theme-preview sample track, not a real library artist
                         .font(type_::CAPTION)
                         .color(pal.text_secondary)
                         .truncate(),

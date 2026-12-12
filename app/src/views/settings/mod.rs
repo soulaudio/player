@@ -2470,6 +2470,7 @@ fn missing_group(s: &State, i: usize, g: &MissingGroup, p: &Palette) -> El {
                         .grow(1.0)
                         .min_w(160.0)
                         .gap(space::XXS)
+                        // arch-allow: a missing-files group, its tracks are gone (no album page to open)
                         .child(text(album).font(type_::ITEM_STRONG).color(p.fg).wrap())
                         .child(
                             text(missing_group_subtitle(g))

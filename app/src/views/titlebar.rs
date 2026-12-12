@@ -139,6 +139,25 @@ fn back_cell(key: &'static str, width: f32, p: &Palette) -> El {
         .child(text("←").font(type_::NAV).color(p.fg))
 }
 
+/// Whether the leading back arrow shows for `route` on desktop. The drill-in
+/// routes, the browse detail pages (Album/Artist/Genre/Playlist), the full-page
+/// Lyrics (opened by the transport mic), Now Playing (opened by tapping the
+/// now-playing cover), and Settings, are each reached FROM somewhere and push
+/// `nav_history` on the way in, so the arrow's `go_back` returns where you came
+/// from. The browse roots (Home/Albums/...) are top-level and show none.
+pub(crate) fn shows_back(route: crate::Route) -> bool {
+    matches!(
+        route,
+        crate::Route::Album
+            | crate::Route::Artist
+            | crate::Route::Genre
+            | crate::Route::Playlist
+            | crate::Route::Lyrics
+            | crate::Route::NowPlaying
+            | crate::Route::Settings
+    )
+}
+
 /// The window title-bar band over the content: `HEIGHT` tall, draggable. On Windows
 /// it carries our own always-visible `_ [] X` glyphs at the trailing edge; the open
 /// area to their left is where custom header components go later.
@@ -185,19 +204,10 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     // below. On mobile it carries only the arrow (no page title). The desktop band
     // starts right of the sidebar, so a desktop back lands at the content's top-left.
     let mobile_content = mobile && s.mobile_show_content;
-    // The leading back arrow shows on the drill-in routes: the browse detail pages,
-    // plus the full-page Lyrics (opened by the transport mic) and Settings, which are
-    // likewise reached FROM somewhere and want a way back. Each pushed `nav_history`
-    // on the way in, so `go_back` returns where you came from.
-    let shows_back = matches!(
-        s.route,
-        crate::Route::Album
-            | crate::Route::Artist
-            | crate::Route::Genre
-            | crate::Route::Playlist
-            | crate::Route::Lyrics
-            | crate::Route::Settings
-    );
+    // The leading back arrow shows on the drill-in routes ([`shows_back`]); Now
+    // Playing is one of them, so the page reached by tapping the now-playing cover
+    // gets a way back too (it was previously the one drill-in route with no back).
+    let show_back = shows_back(s.route);
     // Match the caption buttons' per-cell width (their shared `chrome.trailing` gutter
     // split three ways) so the back cell is the same size as `X`; where no gutter is
     // reserved (non-Windows), fall back to a comfortable cell.
@@ -208,7 +218,7 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     };
     if mobile_content {
         content = content.child(mobile_back_button(cap_cell, p));
-    } else if !mobile && shows_back {
+    } else if !mobile && show_back {
         // Pull the back button left over the resize handle so its cell sits FLUSH
         // against the open sidebar, instead of a small gap away: the band lives in
         // the shell, right of the `HANDLE_WIDTH` resize handle, so without this the
@@ -816,6 +826,39 @@ mod tests {
         ];
         for (label, sources, want) in cases {
             assert_eq!(remote_health_summary(&sources), want, "case: {label}");
+        }
+    }
+
+    /// The leading back arrow shows on the drill-in routes (the detail pages,
+    /// Lyrics, Now Playing, Settings) and never on a top-level browse root. Now
+    /// Playing is included so the page opened by tapping the now-playing cover has
+    /// a way back, it was the one drill-in route that previously showed none.
+    #[test]
+    fn back_arrow_shows_on_drill_in_routes_only() {
+        use crate::Route;
+        for r in [
+            Route::Album,
+            Route::Artist,
+            Route::Genre,
+            Route::Playlist,
+            Route::Lyrics,
+            Route::NowPlaying,
+            Route::Settings,
+        ] {
+            assert!(shows_back(r), "a drill-in route must show the back arrow");
+        }
+        for r in [
+            Route::Home,
+            Route::Albums,
+            Route::Artists,
+            Route::Genres,
+            Route::Playlists,
+            Route::Library,
+        ] {
+            assert!(
+                !shows_back(r),
+                "a top-level browse root must show no back arrow"
+            );
         }
     }
 }

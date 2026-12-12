@@ -7312,10 +7312,12 @@ fn eq_auto_headroom_pulls_a_boost_under_full_scale() {
     band.gain_db = 12.0;
     band.q = 1.0;
     band.enabled = true;
-    let mut eq = EqUnit::default();
-    eq.enabled = true;
-    eq.preamp_db = 3.0;
-    eq.bands = vec![band];
+    let eq = EqUnit {
+        enabled: true,
+        preamp_db: 3.0,
+        bands: vec![band],
+        ..EqUnit::default()
+    };
 
     // Before: a +12 dB bell plus a +3 dB preamp needs real headroom (> 6 dB).
     let need = eq_headroom_db(&eq.bands, eq.preamp_db);
@@ -7338,7 +7340,7 @@ fn eq_auto_headroom_pulls_a_boost_under_full_scale() {
     );
 
     // A disabled unit is a passthrough and is left untouched.
-    let mut off = eq.clone();
+    let mut off = eq;
     off.enabled = false;
     let out = chain_with_headroom(&[DspUnit::Eq(off.clone())]);
     let u = out[0].as_eq().unwrap();

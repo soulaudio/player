@@ -2421,6 +2421,44 @@ async fn upload_with_rescan_false_places_the_file_without_bumping_the_index() {
 }
 
 /// A `subpath` (what a folder drop sends per file) recreates the folder layout
+/// A `.jxl` scan (JPEG XL, as real rips store booklet art) is an accepted
+/// companion and lands next to the audio.
+#[tokio::test]
+async fn upload_accepts_a_jxl_scan() {
+    let fx = upload_fixture();
+    let token = login_as(&fx.router, "uploader", "p").await;
+    let resp = post_upload(
+        &fx.router,
+        &token,
+        None,
+        "booklet.jxl",
+        b"\x00\x00\x00fake jxl",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        fx.root.join("booklet.jxl").is_file(),
+        "a jxl scan is stored as a companion"
+    );
+}
+
+/// A non-ASCII (UTF-8) filename, as a CJK-tagged rip uses, is accepted and
+/// stored under that exact name: the browser sends UTF-8 multipart filenames
+/// and the adapter must keep them intact (not mangle the extension off).
+#[tokio::test]
+async fn upload_accepts_a_utf8_filename() {
+    let fx = upload_fixture();
+    let token = login_as(&fx.router, "uploader", "p").await;
+    let name = "01 \u{70ec}\u{706b} Emberfire.flac"; // "烬火"
+    let resp = post_upload(&fx.router, &token, None, name, b"fake flac bytes").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        fx.root.join(name).is_file(),
+        "the UTF-8 filename must be stored intact at {}",
+        fx.root.join(name).display()
+    );
+}
+
 /// under the managed root.
 #[tokio::test]
 async fn upload_with_a_subpath_lands_under_the_subfolder() {

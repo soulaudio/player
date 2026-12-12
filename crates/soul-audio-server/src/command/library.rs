@@ -20,11 +20,16 @@ const AUDIO_EXTS: &[&str] = &[
 ];
 
 /// Non-audio companion files accepted alongside audio on upload, so a whole
-/// album folder can be ingested intact: cover art / scans, synced lyrics, and
-/// cue sheets (lowercased, no dot). The indexer only picks up audio; these just
-/// live next to the tracks, where the cover endpoint and the player read sidecar
-/// art and lyrics. Kept narrow on purpose: an allowlist, not "anything".
-const COMPANION_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "lrc", "cue"];
+/// album folder can be ingested intact: cover art / scans / booklets, synced
+/// lyrics, and cue sheets (lowercased, no dot). The indexer only picks up audio;
+/// these just live next to the tracks, where the cover endpoint and the player
+/// read sidecar art and lyrics. `jxl` (JPEG XL) and `tiff`/`pdf` are here
+/// because real rips store scans and booklets in them. Kept to media
+/// companions on purpose: an allowlist, not "anything" (no `.log`/`.txt`/
+/// `.json` tool sidecars).
+const COMPANION_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "jxl", "tiff", "tif", "pdf", "lrc", "cue",
+];
 
 /// Whether `path`'s extension (case-insensitive) is in `list`.
 fn ext_in(path: &Path, list: &[&str]) -> bool {
@@ -1132,7 +1137,12 @@ mod tests {
         assert!(is_uploadable_ext(Path::new("folder.PNG")));
         assert!(is_uploadable_ext(Path::new("lyrics.lrc")));
         assert!(is_uploadable_ext(Path::new("album.cue")));
+        // Scans and booklets as real rips store them.
+        assert!(is_uploadable_ext(Path::new("booklet.jxl")));
+        assert!(is_uploadable_ext(Path::new("back.TIFF")));
+        assert!(is_uploadable_ext(Path::new("liner.pdf")));
         assert!(!is_uploadable_ext(Path::new("notes.txt")));
+        assert!(!is_uploadable_ext(Path::new("rip.log")));
         assert!(!is_uploadable_ext(Path::new("run.sh")));
         // The folder-browser flag stays audio-only even though uploads accept more.
         assert!(is_audio_ext(Path::new("song.flac")));

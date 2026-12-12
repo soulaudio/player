@@ -7857,7 +7857,7 @@ fn per_card_toggle_remove_and_reorder() {
     );
 }
 
-/// Audio profiles: editing auto-saves into the active profile; new/switch/duplicate/
+/// DSP profiles: editing auto-saves into the active profile; new/switch/duplicate/
 /// delete manage the set; the live chain follows the active profile; the last profile
 /// can't be deleted; and editing one profile leaves the others untouched.
 #[test]

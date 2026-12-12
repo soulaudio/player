@@ -8093,6 +8093,9 @@ fn profile_json_round_trips_and_import_appends_disambiguated() {
 fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
     let _g = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
+    // This test asserts the pushed chain equals the profile byte-for-byte; auto-headroom
+    // (default on) would attenuate an enabled boosting unit, so turn it off here.
+    s.eq_auto_headroom = false;
     s.profile_set = ProfileSet::new(
         vec![Profile::new(
             "Mastering",
@@ -8146,6 +8149,9 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
 fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
     let _g = config::use_test_config_dir();
     let mut s = populated_state();
+    // Asserts the engine holds the switched-to chain exactly; auto-headroom (default on)
+    // would attenuate an enabled boosting unit's preamp, so turn it off for this test.
+    s.eq_auto_headroom = false;
     s.profile_set = ProfileSet::new(
         vec![
             Profile::new(

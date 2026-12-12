@@ -120,18 +120,29 @@ jobs:
           [ "$code" = 206 ] || { echo "range stream returned $code, not 206"; docker logs soul; exit 1; }
           [ -s /tmp/chunk ] || { echo "streamed chunk is empty"; exit 1; }
           echo "ok: healthz up, readyz ready, admin login, index album $album, streamed track $track ($code)"
+          # Track ids and album keys are assigned per scan, so assert the
+          # upload + delete round-trip through the track_count delta and always
+          # re-resolve a current id right before deleting.
+          count() { curl -fsS "$base/admin/api/library/stats" -H "$auth" | jq -r '.track_count'; }
           # 7. Upload over multipart (the admin UI's path), into a subfolder; the
-          #    default rescan indexes it immediately.
+          #    default rescan indexes it, so track_count rises by one.
+          n0=$(count)
           up=$(curl -s -X POST "$base/admin/api/upload" -H "$auth" \
                  -F "subpath=E2E" -F "file=@testdata/tone.flac;filename=e2e-upload.flac")
           echo "$up" | jq -e '.output == "uploaded"' >/dev/null \
             || { echo "upload failed: $up"; docker logs soul; exit 1; }
-          # 8. Delete the streamed track: its file is removed and a rescan drops it.
-          del=$(curl -s -X DELETE "$base/admin/api/library/tracks/$track" -H "$auth")
+          n1=$(count)
+          [ "$n1" -eq "$((n0 + 1))" ] \
+            || { echo "upload did not add a track ($n0 -> $n1)"; docker logs soul; exit 1; }
+          # 8. Delete a current track (re-resolved post-rescan): its file is
+          #    removed and a rescan drops it, so track_count falls by one.
+          alb=$(curl -fsS "$base/admin/api/library/albums?limit=1" -H "$auth" | jq -r '.[0].album_key')
+          delid=$(curl -fsS "$base/admin/api/library/albums/$alb" -H "$auth" | jq -r '.tracks[0].id')
+          del=$(curl -s -X DELETE "$base/admin/api/library/tracks/$delid" -H "$auth")
           echo "$del" | jq -e '.output == "removed" and .removed >= 1' >/dev/null \
             || { echo "delete failed: $del"; docker logs soul; exit 1; }
-          # 9. The deleted track is gone (404); the server is still healthy.
-          gone=$(curl -s -o /dev/null -w '%{http_code}' "$base/admin/api/library/tracks/$track" -H "$auth")
-          [ "$gone" = 404 ] || { echo "track still present after delete ($gone)"; docker logs soul; exit 1; }
-          echo "ok: upload + delete round-trip on the running image"
+          n2=$(count)
+          [ "$n2" -eq "$((n1 - 1))" ] \
+            || { echo "delete did not drop a track ($n1 -> $n2)"; docker logs soul; exit 1; }
+          echo "ok: upload (+1) and delete (-1) round-trip on the running image ($n0 -> $n1 -> $n2)"
           docker rm -f soul

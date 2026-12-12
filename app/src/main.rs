@@ -6314,7 +6314,10 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.kbd_capturing = None;
                     }
                     None => {
-                        s.shortcuts.set(action, chord);
+                        // Append, not replace: an action can hold several chords (for
+                        // example Back is Escape plus Backspace), so capturing a key adds a
+                        // binding rather than overwriting the existing one(s).
+                        s.shortcuts.add(action, chord);
                         s.kbd_capturing = None;
                         s.kbd_conflict = None;
                         config::save_keybinds(&s.shortcuts.overrides());
@@ -6413,6 +6416,11 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
                 set_lyrics_sync(s, 0);
             }
         }
+        // Step back to the previous view (default Escape / Backspace). Dispatched at the
+        // `action_for` site below the dropdown/scans/track-menu Escape early-returns, so Esc
+        // still closes an open overlay first; Backspace is consumed by a focused text field
+        // before it reaches here, so it only steps back when not typing.
+        A::Back => go_back(s),
     }
 }
 
@@ -6468,6 +6476,15 @@ pub(crate) fn start_kbd_capture(s: &mut State, action: shortcuts::ShortcutAction
 /// Restore one action to its default binding and persist.
 pub(crate) fn reset_keybind(s: &mut State, action: shortcuts::ShortcutAction) {
     s.shortcuts.reset(action);
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
+}
+
+/// Drop one chord from an action (Settings -> Keyboard, the per-chord remove) and persist.
+/// The table keeps at least one chord per action, so this is a no-op on the last one.
+pub(crate) fn remove_keybind(s: &mut State, action: shortcuts::ShortcutAction, chord: rune::Chord) {
+    s.shortcuts.remove(action, chord);
     s.kbd_capturing = None;
     s.kbd_conflict = None;
     config::save_keybinds(&s.shortcuts.overrides());

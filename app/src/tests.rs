@@ -5248,7 +5248,7 @@ fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
     rt.frame(0.0);
 
     // Click the Play/Pause pill → that row listens for a new key.
-    click_key(&mut rt, "kbd-edit-play-pause");
+    click_key(&mut rt, "kbd-add-play-pause");
     rt.frame(0.0);
     assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
 
@@ -5264,7 +5264,8 @@ fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
         "Play/Pause was rebound"
     );
 
-    // P now toggles play; the old Ctrl+Space no longer does.
+    // P now toggles play; the original Ctrl+Space STILL does too. Capturing a key ADDS a
+    // binding rather than replacing it, so an action can hold several chords.
     let base = rt.state.host.recorded_commands().len();
     rt.key(plain(Key::Text("p".to_string())));
     rt.frame(0.0);
@@ -5276,8 +5277,12 @@ fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
     rt.frame(0.0);
     assert_eq!(
         rt.state.host.recorded_commands().len(),
-        base,
-        "the old Ctrl+Space binding is gone"
+        base + 1,
+        "the original Ctrl+Space binding still toggles play"
+    );
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::TogglePlay)
     );
 
     // Persisted: a simulated restart off the same config reads the override back.
@@ -5307,7 +5312,7 @@ fn a_conflicting_rebind_is_refused_and_noted() {
     rt.frame(0.0);
 
     // Listen on Next, then press Ctrl+Left, which Prev already owns.
-    click_key(&mut rt, "kbd-edit-next");
+    click_key(&mut rt, "kbd-add-next");
     rt.frame(0.0);
     rt.key(ctrl_ev(Key::Left));
     rt.frame(0.0);
@@ -5347,12 +5352,12 @@ fn resetting_a_rebound_shortcut_restores_the_default() {
     rt.frame(0.0);
 
     // Rebind Mute to plain J through the pane.
-    click_key(&mut rt, "kbd-edit-mute");
+    click_key(&mut rt, "kbd-add-mute");
     rt.frame(0.0);
     rt.key(plain(Key::Text("j".to_string())));
     rt.frame(0.0);
     assert!(!rt.state.shortcuts.is_default(ShortcutAction::Mute));
-    // J now mutes, Ctrl+M no longer does.
+    // J now mutes too (added alongside the default Ctrl+M).
     rt.key(plain(Key::Text("j".to_string())));
     rt.frame(0.0);
     assert!(
@@ -5405,7 +5410,7 @@ fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
     rt.on_key = Some(handle_key);
     rt.frame(0.0);
 
-    click_key(&mut rt, "kbd-edit-play-pause");
+    click_key(&mut rt, "kbd-add-play-pause");
     rt.frame(0.0);
     assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
 
@@ -5422,6 +5427,52 @@ fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
         rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
         "no accidental rebind happened"
     );
+}
+
+/// The Back action (default Escape / Backspace) steps back through `handle_key`: with no
+/// overlay open and no text field focused, either key pops the nav stack, just like the
+/// title-bar back arrow. Both of Back's default chords are exercised end to end.
+#[test]
+fn back_keys_step_back_through_handle_key() {
+    use crate::shortcuts::ShortcutAction;
+    let _g = config::use_test_config_dir();
+    config::save_keybinds(&std::collections::HashMap::new());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    // Start on a known page (Home) and drill in to Settings; navigate_to pushes Home onto the
+    // back stack. Settings renders without a virtualized grid, so this exercises the Back keys,
+    // not page layout.
+    s.route = Route::Home;
+    navigate_to(&mut s, Route::Settings, None, None, None, None);
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+
+    // Escape steps back to Home.
+    rt.key(plain(Key::Escape));
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.route, Route::Home),
+        "Escape steps back to the previous view"
+    );
+
+    // Backspace does too (the second default Back chord).
+    rt.update(|st: &mut State, _tx: &mut rune::Tx| {
+        navigate_to(st, Route::Settings, None, None, None, None)
+    });
+    rt.frame(0.0);
+    rt.key(plain(Key::Backspace));
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.route, Route::Home),
+        "Backspace steps back to the previous view"
+    );
+
+    // Back is a rebindable action, so it shows in Settings -> Keyboard like the rest.
+    assert!(ShortcutAction::ALL.contains(&ShortcutAction::Back));
 }
 
 /// Capstone end-to-end: the whole Playlists lifecycle driven through ONE

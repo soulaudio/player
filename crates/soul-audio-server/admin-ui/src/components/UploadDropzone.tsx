@@ -1,11 +1,20 @@
 // The library:upload section: a drag-and-drop (and click-to-pick) zone for
-// audio files, with a per-file progress row driven by api.ts's uploadFile.
-// When the caller also holds library:manage, Library passes down the roots
-// list it already fetched so a target root can be chosen; otherwise the
-// select is omitted and the server defaults to its first configured root.
-// The server remains the authority on path/extension/size validation; this
-// component only adds a soft, non-blocking note for files over 2 GiB, since
-// the server rejects those with a 413 regardless.
+// audio files AND the companions a track needs (cover art, .lrc lyrics, .cue
+// sheets), with a per-file progress row driven by api.ts's uploadFile. A whole
+// folder can be dropped (or picked): directories are walked recursively and each
+// file keeps its path relative to the drop as the upload subpath, so the album
+// layout is recreated under the target root. Uploads defer the server's
+// per-file rescan (rescan=false) and the zone issues ONE rescan when the batch
+// drains, so dropping a 100-track album scans the library once, not a hundred
+// times.
+//
+// When the caller also holds library:manage, Library passes down the roots list
+// it already fetched so a target root can be chosen; otherwise the select is
+// omitted and the server defaults to its first configured root. The server
+// remains the authority on path/extension/size validation; this component only
+// adds a soft, non-blocking note for files over 2 GiB (the server rejects those
+// with a 413 regardless) and skips obviously-unsupported files client-side so a
+// dropped folder's stray files do not each become an error row.
 import {
   useCallback,
   useEffect,
@@ -15,12 +24,53 @@ import {
   type ChangeEvent,
   type DragEvent,
 } from "react";
-import { ApiError, AuthRequiredError, uploadFile } from "../api";
+import { ApiError, AuthRequiredError, rescanLibrary, uploadFile } from "../api";
 import { formatBytes } from "../format";
 import { translate, useT } from "../i18n";
 
 const TWO_GIB = 2 * 1024 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS = 2;
+
+/// Extensions the server accepts for upload (audio plus companion art/lyrics/
+/// cue). Kept in sync with `is_uploadable_ext` in
+/// `crates/soul-audio-server/src/command/library.rs`; used only to skip clearly
+/// unsupported files when a folder is dropped, so the server stays the real
+/// authority.
+const UPLOADABLE_EXTS = new Set([
+  "flac",
+  "mp3",
+  "wav",
+  "ogg",
+  "opus",
+  "m4a",
+  "aac",
+  "aiff",
+  "aif",
+  "wv",
+  "ape",
+  "alac",
+  "dsf",
+  "dff",
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "gif",
+  "bmp",
+  "lrc",
+  "cue",
+]);
+
+function isUploadable(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && UPLOADABLE_EXTS.has(name.slice(dot + 1).toLowerCase());
+}
+
+/** A file queued for upload, with the folder-relative subpath to recreate. */
+interface PendingFile {
+  file: File;
+  subpath?: string;
+}
 
 type UploadStatus = "queued" | "uploading" | "done" | "error";
 
@@ -36,10 +86,19 @@ interface UploadItem {
    * item is still queued behind MAX_CONCURRENT_UPLOADS) cannot redirect it.
    */
   root?: string;
+  /** The folder-relative subfolder to place this file under (folder uploads). */
+  subpath?: string;
   path?: string;
   indexVersion?: number | null;
   error?: string;
 }
+
+/** The post-batch rescan state, shown as one line under the upload rows. */
+type RescanState =
+  | { kind: "idle" }
+  | { kind: "running" }
+  | { kind: "done"; version: number }
+  | { kind: "error"; message: string };
 
 function describeUploadError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -59,6 +118,78 @@ let uploadSequence = 0;
 function nextId(): string {
   uploadSequence += 1;
   return `upload-${uploadSequence}`;
+}
+
+/** The parent directory of a `/`-rooted or relative path, as an upload subpath. */
+function subpathOf(relative: string): string | undefined {
+  const trimmed = relative.replace(/^\/+/, "");
+  const slash = trimmed.lastIndexOf("/");
+  return slash > 0 ? trimmed.slice(0, slash) : undefined;
+}
+
+/** Resolve a `FileSystemFileEntry` to its `File`. */
+function entryToFile(entry: FileSystemFileEntry): Promise<File> {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
+}
+
+/** Drain a directory reader fully (`readEntries` returns one batch per call). */
+function readAllEntries(
+  reader: FileSystemDirectoryReader,
+): Promise<FileSystemEntry[]> {
+  return new Promise((resolve, reject) => {
+    const all: FileSystemEntry[] = [];
+    const next = () =>
+      reader.readEntries((batch) => {
+        if (batch.length === 0) {
+          resolve(all);
+          return;
+        }
+        all.push(...batch);
+        next();
+      }, reject);
+    next();
+  });
+}
+
+/** Recursively collect the uploadable files under a dropped entry. */
+async function walkEntry(entry: FileSystemEntry): Promise<PendingFile[]> {
+  if (entry.isFile) {
+    const file = await entryToFile(entry as FileSystemFileEntry);
+    if (!isUploadable(file.name)) {
+      return [];
+    }
+    return [{ file, subpath: subpathOf(entry.fullPath) }];
+  }
+  if (entry.isDirectory) {
+    const children = await readAllEntries(
+      (entry as FileSystemDirectoryEntry).createReader(),
+    );
+    const nested = await Promise.all(children.map(walkEntry));
+    return nested.flat();
+  }
+  return [];
+}
+
+/**
+ * Collect the uploadable files from a drop. Prefers the `webkitGetAsEntry`
+ * tree (so dropped folders are walked and their layout preserved as subpaths),
+ * and falls back to the flat `files` list on browsers without entry support.
+ */
+async function pendingFromDrop(dt: DataTransfer): Promise<PendingFile[]> {
+  const items = dt.items;
+  const entries =
+    items && items.length > 0
+      ? Array.from(items, (item) =>
+          item.webkitGetAsEntry ? item.webkitGetAsEntry() : null,
+        ).filter((entry): entry is FileSystemEntry => entry != null)
+      : [];
+  if (entries.length > 0) {
+    const collected = await Promise.all(entries.map(walkEntry));
+    return collected.flat();
+  }
+  return Array.from(dt.files ?? [])
+    .filter((file) => isUploadable(file.name))
+    .map((file) => ({ file }));
 }
 
 function UploadIcon({ active }: { active: boolean }) {
@@ -84,12 +215,13 @@ function UploadRow({ item }: { item: UploadItem }) {
   const { t } = useT();
   const pct = Math.round(item.progress * 100);
   const showBar = item.status === "queued" || item.status === "uploading";
+  const label = item.subpath ? `${item.subpath}/${item.file.name}` : item.file.name;
 
   return (
     <li className="flex flex-col gap-2 px-5 py-3">
       <div className="flex items-center justify-between gap-3">
-        <span className="min-w-0 flex-1 truncate text-sm text-fg" title={item.file.name}>
-          {item.file.name}
+        <span className="min-w-0 flex-1 truncate text-sm text-fg" title={label}>
+          {label}
         </span>
         <span className="shrink-0 text-xs text-text-secondary">
           {formatBytes(item.file.size)}
@@ -108,7 +240,7 @@ function UploadRow({ item }: { item: UploadItem }) {
           aria-valuenow={pct}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-label={t("library.uploadingAria", { name: item.file.name })}
+          aria-label={t("library.uploadingAria", { name: label })}
           className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
         >
           <div
@@ -124,8 +256,6 @@ function UploadRow({ item }: { item: UploadItem }) {
         <p className="text-sm text-online">
           {t("library.uploadedTo")}{" "}
           <span className="font-mono">{item.path}</span>
-          {item.indexVersion != null &&
-            t("library.uploadedIndex", { version: item.indexVersion })}
         </p>
       )}
 
@@ -153,12 +283,27 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
   const [items, setItems] = useState<UploadItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [targetRoot, setTargetRoot] = useState("");
+  const [rescan, setRescan] = useState<RescanState>({ kind: "idle" });
   const inputId = useId();
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
   const pendingRef = useRef<UploadItem[]>([]);
   const activeCountRef = useRef(0);
+  // Whether any file in the current batch uploaded successfully, so the
+  // post-batch rescan only runs when there is something new to index.
+  const batchSucceededRef = useRef(false);
 
   const showRootSelect = !!roots && roots.length > 0;
+
+  // The folder picker needs the non-standard `webkitdirectory` attribute, which
+  // React does not type; set it on the DOM node directly so a click opens a
+  // directory chooser rather than a file chooser.
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute("webkitdirectory", "");
+      folderInputRef.current.setAttribute("directory", "");
+    }
+  }, []);
 
   useEffect(() => {
     if (roots && roots.length > 0 && !roots.includes(targetRoot)) {
@@ -174,9 +319,16 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
     async (item: UploadItem) => {
       updateItem(item.id, { status: "uploading", progress: 0 });
       try {
-        const result = await uploadFile(item.file, item.root, (fraction) => {
-          updateItem(item.id, { progress: fraction });
-        });
+        // rescan=false: a batch defers indexing and the zone rescans once when
+        // the whole queue drains (see drainQueue).
+        const result = await uploadFile(
+          item.file,
+          item.root,
+          (fraction) => updateItem(item.id, { progress: fraction }),
+          item.subpath,
+          false,
+        );
+        batchSucceededRef.current = true;
         updateItem(item.id, {
           status: "done",
           progress: 1,
@@ -190,9 +342,24 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
     [updateItem],
   );
 
+  // After the whole batch drains, rebuild the index ONCE (the uploads deferred
+  // it). Only runs when at least one file landed, and resets the flag so the
+  // next batch starts clean.
+  const finishBatch = useCallback(() => {
+    if (!batchSucceededRef.current) {
+      return;
+    }
+    batchSucceededRef.current = false;
+    setRescan({ kind: "running" });
+    rescanLibrary()
+      .then((version) => setRescan({ kind: "done", version }))
+      .catch((err) => setRescan({ kind: "error", message: describeUploadError(err) }));
+  }, []);
+
   // A small worker-pool scheduler: at most MAX_CONCURRENT_UPLOADS files are
   // in flight at once, so dropping a whole album does not open a dozen
-  // concurrent XHRs. Finishing a slot drains the next queued item.
+  // concurrent XHRs. Finishing a slot drains the next queued item, and the
+  // slot that empties the queue triggers the single post-batch rescan.
   const drainQueue = useCallback(() => {
     while (activeCountRef.current < MAX_CONCURRENT_UPLOADS && pendingRef.current.length > 0) {
       const item = pendingRef.current.shift();
@@ -203,22 +370,30 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
       void runUpload(item).finally(() => {
         activeCountRef.current -= 1;
         drainQueue();
+        if (activeCountRef.current === 0 && pendingRef.current.length === 0) {
+          finishBatch();
+        }
       });
     }
-  }, [runUpload]);
+  }, [runUpload, finishBatch]);
 
   const enqueue = useCallback(
-    (files: File[]) => {
+    (files: PendingFile[]) => {
+      if (files.length === 0) {
+        return;
+      }
       const root = showRootSelect ? targetRoot || undefined : undefined;
-      const newItems: UploadItem[] = files.map((file) => ({
+      const newItems: UploadItem[] = files.map(({ file, subpath }) => ({
         id: nextId(),
         file,
         status: "queued",
         progress: 0,
         oversized: file.size > TWO_GIB,
         root,
+        subpath,
       }));
       setItems((prev) => [...prev, ...newItems]);
+      setRescan({ kind: "idle" });
       pendingRef.current.push(...newItems);
       drainQueue();
     },
@@ -248,18 +423,28 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
     event.preventDefault();
     dragCounterRef.current = 0;
     setDragging(false);
-    const files = Array.from(event.dataTransfer?.files ?? []);
-    if (files.length > 0) {
-      enqueue(files);
+    const dt = event.dataTransfer;
+    if (!dt) {
+      return;
     }
+    // Resolve the (possibly nested) drop asynchronously, then enqueue.
+    void pendingFromDrop(dt).then((files) => enqueue(files));
   }
 
   function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []);
     event.target.value = "";
-    if (files.length > 0) {
-      enqueue(files);
-    }
+    enqueue(files.filter((file) => isUploadable(file.name)).map((file) => ({ file })));
+  }
+
+  function handleFolderInputChange(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    enqueue(
+      files
+        .filter((file) => isUploadable(file.name))
+        .map((file) => ({ file, subpath: subpathOf(file.webkitRelativePath) })),
+    );
   }
 
   return (
@@ -303,10 +488,18 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
           <input
             id={inputId}
             type="file"
-            accept="audio/*"
+            accept="audio/*,image/*,.lrc,.cue"
             multiple
             aria-label={t("library.dropzoneLabel")}
             onChange={handleInputChange}
+            className="sr-only"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            aria-label={t("library.dropzoneFolderLabel")}
+            onChange={handleFolderInputChange}
             className="sr-only"
           />
           <UploadIcon active={dragging} />
@@ -318,7 +511,20 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
                 {t("library.dropHere")}{" "}
                 <span className="font-medium text-accent">
                   {t("library.browse")}
-                </span>
+                </span>{" "}
+                {t("library.or")}{" "}
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    // The label would route a click to the file input; stop it
+                    // and open the folder chooser instead.
+                    event.preventDefault();
+                    folderInputRef.current?.click();
+                  }}
+                  className="font-medium text-accent underline-offset-2 hover:underline"
+                >
+                  {t("library.browseFolder")}
+                </button>
               </>
             )}
           </p>
@@ -331,6 +537,24 @@ export default function UploadDropzone({ roots }: UploadDropzoneProps) {
               <UploadRow key={item.id} item={item} />
             ))}
           </ul>
+        )}
+
+        {rescan.kind !== "idle" && (
+          <div className="border-t border-border px-5 py-3 text-sm">
+            {rescan.kind === "running" && (
+              <p className="text-text-secondary">{t("library.uploadRescanning")}</p>
+            )}
+            {rescan.kind === "done" && (
+              <p className="text-online">
+                {t("library.uploadRescanned", { version: rescan.version })}
+              </p>
+            )}
+            {rescan.kind === "error" && (
+              <p role="alert" className="text-danger">
+                {t("library.uploadRescanFailed")}
+              </p>
+            )}
+          </div>
         )}
       </div>
     </section>

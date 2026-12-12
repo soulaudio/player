@@ -1912,6 +1912,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
     // Find the file field and an optional `root` text field.
     let mut root: Option<std::path::PathBuf> = None;
     let mut subpath: Option<std::path::PathBuf> = None;
+    let mut rescan = true;
     let mut spooled: Option<(std::path::PathBuf, tempfile::TempDir)> = None;
     loop {
         let mut field = match multipart.next_field().await {
@@ -1941,6 +1942,15 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
                 if !text.is_empty() {
                     subpath = Some(std::path::PathBuf::from(text));
                 }
+            }
+            Some("rescan") => {
+                let text = match read_bounded_root_field(&mut field).await {
+                    Ok(text) => text,
+                    Err(resp) => return resp,
+                };
+                // Default on; only an explicit "false" defers the rescan (used by
+                // the admin UI for every file in a batch, which then rescans once).
+                rescan = text != "false";
             }
             Some("file") => {
                 // Reduce the client filename to a single safe component: this
@@ -2012,6 +2022,7 @@ async fn upload(State(state): State<AppState>, auth: Authed, mut multipart: Mult
         source,
         root,
         subpath,
+        rescan,
     };
     let actor = Actor::User {
         id: auth.user,

@@ -2,6 +2,21 @@
 import type { Catalog } from "../index";
 
 const de: Catalog = {
+  // Folder upload + library delete.
+  "library.or": "oder",
+  "library.browseFolder": "einen Ordner",
+  "library.dropzoneFolderLabel": "Ordner zum Hochladen auswählen",
+  "library.uploadRescanning": "Hochgeladene Dateien werden indiziert...",
+  "library.uploadRescanned": "Bibliothek aktualisiert (Index v{version}).",
+  "library.uploadRescanFailed":
+    "Hochgeladen, aber der Bibliotheksindex wurde nicht aktualisiert. Unter Verwalten neu einlesen.",
+  "library.deleteAlbum": "Album löschen",
+  "library.deleteTrack": "Titel löschen",
+  "library.deleteAlbumConfirm":
+    '"{title}" und die {count} Titel dauerhaft vom Server löschen? Dies kann nicht rückgängig gemacht werden.',
+  "library.deleteTrackConfirm":
+    '"{title}" dauerhaft vom Server löschen? Dies kann nicht rückgängig gemacht werden.',
+  "library.deleteError": "Löschen fehlgeschlagen. Bitte erneut versuchen.",
   "brand.name": "Soul Audio",
   "app.name": "Soul Audio Server",
 

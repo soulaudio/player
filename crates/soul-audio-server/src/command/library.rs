@@ -147,6 +147,7 @@ pub(super) fn upload(
     source: &Path,
     root: Option<&Path>,
     subpath: Option<&Path>,
+    do_rescan: bool,
 ) -> Result<CommandOutput, CommandError> {
     let Some(roots) = ctx.roots else {
         return Err(CommandError::BadRequest("roots store unavailable".into()));
@@ -246,10 +247,16 @@ pub(super) fn upload(
         return Err(CommandError::Other(err));
     }
 
-    // Rescan live if a handle is present (HTTP); the CLI applies it on restart.
-    let index_version = match ctx.rescan {
-        Some(rescan) => Some(rescan.rescan(roots).map_err(CommandError::Other)?.0),
-        None => None,
+    // Rescan live if asked AND a handle is present (HTTP); the CLI applies it on
+    // restart. A batch upload passes `do_rescan = false` for every file and
+    // issues a single rescan when it finishes, so an album scans once.
+    let index_version = if do_rescan {
+        match ctx.rescan {
+            Some(rescan) => Some(rescan.rescan(roots).map_err(CommandError::Other)?.0),
+            None => None,
+        }
+    } else {
+        None
     };
     Ok(CommandOutput::Uploaded {
         path: dest,
@@ -812,7 +819,7 @@ mod tests {
             roots: None,
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -833,7 +840,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None, None).unwrap();
+        let out = upload(&ctx, &source, None, None, true).unwrap();
         match out {
             CommandOutput::Uploaded {
                 path,
@@ -863,7 +870,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -885,7 +892,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, Some(other.as_path()), None).unwrap_err();
+        let err = upload(&ctx, &source, Some(other.as_path()), None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -906,7 +913,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::Conflict(_)));
     }
 
@@ -925,7 +932,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let err = upload(&ctx, &source, None, None).unwrap_err();
+        let err = upload(&ctx, &source, None, None, true).unwrap_err();
         assert!(matches!(err, CommandError::BadRequest(_)));
     }
 
@@ -945,7 +952,7 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None, None).unwrap();
+        let out = upload(&ctx, &source, None, None, true).unwrap();
         match out {
             CommandOutput::Uploaded {
                 path,
@@ -1149,11 +1156,43 @@ mod tests {
             roots: Some(&fake_roots),
             metrics: None,
         };
-        let out = upload(&ctx, &source, None, None).unwrap();
+        let out = upload(&ctx, &source, None, None, true).unwrap();
         match out {
             CommandOutput::Uploaded { path, .. } => {
                 assert_eq!(path, root.join("cover.jpg"));
                 assert!(path.is_file(), "a companion file is placed like audio");
+            }
+            other => panic!("expected Uploaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_with_rescan_false_places_the_file_but_does_not_rescan() {
+        let users = NoUsers;
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().to_path_buf();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = src_dir.path().join("song.flac");
+        std::fs::write(&source, b"fake flac bytes").unwrap();
+        let fake_roots = FakeRoots(vec![root]);
+        let handle = FakeRescan(9);
+        let ctx = Ctx {
+            users: &users,
+            actor: Actor::Operator,
+            rescan: Some(&handle),
+            roots: Some(&fake_roots),
+            metrics: None,
+        };
+        // A batch member: the file lands, but no rescan runs despite the handle,
+        // so the caller issues ONE rescan once the whole batch has uploaded.
+        let out = upload(&ctx, &source, None, None, false).unwrap();
+        match out {
+            CommandOutput::Uploaded {
+                path,
+                index_version,
+            } => {
+                assert!(path.is_file(), "the file is still placed");
+                assert_eq!(index_version, None, "the rescan was deferred");
             }
             other => panic!("expected Uploaded, got {other:?}"),
         }

@@ -181,6 +181,13 @@ pub enum AdminCommand {
         #[arg(long = "subpath")]
         #[serde(default)]
         subpath: Option<std::path::PathBuf>,
+        /// Whether to rescan the live index after placing the file. Defaults to
+        /// true, so a lone upload indexes immediately. The admin UI sets it
+        /// false for every file in a batch and issues ONE rescan when the batch
+        /// drains, so dropping a whole album scans once, not once per track.
+        #[arg(long = "no-rescan", action = clap::ArgAction::SetFalse, default_value_t = true)]
+        #[serde(default = "default_true")]
+        rescan: bool,
     },
     /// Delete one or more files from the managed library, then rescan. The
     /// paths are set by the adapter (resolved from an album or track id via the
@@ -323,7 +330,8 @@ impl AdminCommand {
                 source,
                 root,
                 subpath,
-            } => library::upload(ctx, &source, root.as_deref(), subpath.as_deref()),
+                rescan,
+            } => library::upload(ctx, &source, root.as_deref(), subpath.as_deref(), rescan),
             AdminCommand::LibraryRemove { paths } => library::remove(ctx, &paths),
             AdminCommand::Status => library::status(ctx),
         }
@@ -375,6 +383,13 @@ pub fn bootstrap_admin_if_empty(
     .run(&ctx)
     .map_err(anyhow::Error::new)?;
     Ok(true)
+}
+
+/// serde default for a bool field that should default to `true` (serde's own
+/// `bool` default is `false`). Used by `Upload::rescan`, so an HTTP body that
+/// omits the field still rescans, matching the CLI's default.
+fn default_true() -> bool {
+    true
 }
 
 /// Minimum password length. A floor (not a complexity policy) so a

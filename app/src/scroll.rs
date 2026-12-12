@@ -40,7 +40,6 @@ thread_local! {
 }
 
 /// Record a viewport's current vertical scroll offset (called from `on_scroll_offset`).
-#[allow(dead_code)]
 pub(crate) fn record(key: &str, y: f32) {
     OFFSETS.with(|m| {
         m.borrow_mut().insert(key.to_string(), y);

@@ -916,6 +916,7 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         col()
             .key("album-detail-content")
             .padding(space::PANE)
+            .on_scroll_offset(|at| crate::scroll::record("album-detail-content", at.offset[1]))
             .child(hero)
             .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
             .child(list)

@@ -738,6 +738,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             col()
                 .key("artist-detail-content")
                 .padding(space::PANE)
+                .on_scroll_offset(|at| crate::scroll::record("artist-detail-content", at.offset[1]))
                 .child(hero)
                 .child(top)
                 .child(disc)

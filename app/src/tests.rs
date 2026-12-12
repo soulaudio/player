@@ -21324,3 +21324,38 @@ fn refresh_home_all_advances_both_seeds_and_stamps_the_clock() {
         "a global refresh must stamp the genre auto-rotate clock"
     );
 }
+
+#[test]
+fn scrolling_the_albums_grid_records_its_offset() {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    let recorded = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        (recorded - 600.0).abs() < 2.0,
+        "the grid's offset was recorded, got {recorded}"
+    );
+}

@@ -1,12 +1,20 @@
 locals {
   hostname = "soul-audio-server"
 
+  # With a TLS domain, the Caddy sidecar fronts HTTPS and the advertised origin is
+  # https://<domain>; otherwise fall back to the explicit public_url (or empty for
+  # plain LAN HTTP).
+  tls_enabled    = var.tls_domain != ""
+  public_url_eff = local.tls_enabled ? "https://${var.tls_domain}" : var.public_url
+
   docker_compose = templatefile("${path.module}/templates/docker-compose.yml.tpl", {
     image_tag      = var.image_tag
     admin_user     = var.admin_user
     admin_password = var.admin_password
-    public_url     = var.public_url
+    public_url     = local.public_url_eff
     metrics_token  = var.metrics_token
+    tls_domain     = var.tls_domain
+    bunny_api_key  = var.bunny_api_key
   })
 }
 
@@ -27,11 +35,13 @@ resource "proxmox_virtual_environment_file" "cloud_init" {
       registry_host      = var.registry_auth == null ? "" : var.registry_auth.host
       registry_user      = var.registry_auth == null ? "" : var.registry_auth.user
       registry_token     = var.registry_auth == null ? "" : var.registry_auth.token
+      tls_domain         = var.tls_domain
+      tls_email          = var.tls_email
     })
   }
 }
 
-resource "proxmox_virtual_environment_vm" "soul_server" {
+resource "proxmox_virtual_environment_vm" "soul_audio_server" {
   name      = local.hostname
   node_name = var.proxmox_node
   vm_id     = var.vm_id

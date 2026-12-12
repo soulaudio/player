@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "soul-audio-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",

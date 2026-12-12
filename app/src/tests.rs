@@ -12735,9 +12735,10 @@ fn opening_a_playlist_sets_open_playlist_and_back_returns() {
 }
 
 /// Partially-typed New-playlist text does not survive leaving the page
-/// (via navigate_to, go_back, or a sidebar tab).
+/// (via navigate_to, go_back, or a sidebar tab), but the playlist grid search
+/// persists on back the same as `library_search` does.
 #[test]
-fn new_playlist_field_text_is_cleared_on_navigate_away() {
+fn new_playlist_edit_fields_reset_but_the_search_persists() {
     let _guard = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
     s.route = Route::Playlists;
@@ -12746,13 +12747,13 @@ fn new_playlist_field_text_is_cleared_on_navigate_away() {
     s.playlists_adding = true;
     navigate_to(&mut s, Route::Albums, None, None, None, None);
     assert_eq!(s.playlist_new_buf.text, "");
-    assert_eq!(s.playlist_search.text, "", "the grid search clears too");
+    assert_eq!(s.playlist_search.text, "road", "the grid search persists");
     assert!(!s.playlists_adding, "the New-playlist toggle resets");
     s.playlist_new_buf = rune::TextEdit::new("again");
     s.playlist_search = rune::TextEdit::new("focus");
     go_back(&mut s);
     assert_eq!(s.playlist_new_buf.text, "");
-    assert_eq!(s.playlist_search.text, "");
+    assert_eq!(s.playlist_search.text, "focus");
 }
 
 /// The shared browse-page search is BOUNDED, not full-width: on a wide
@@ -12789,26 +12790,27 @@ fn browse_search_is_bounded_not_full_width() {
     }
 }
 
-/// The Albums/Artists grid search boxes are ephemeral, same convention as
-/// `genre_search`/`playlist_new_buf`: partially-typed text in either one
-/// does not survive leaving the page, whether via `navigate_to`,
-/// `go_back`, or a sidebar tab switch.
+/// The Albums/Artists grid search boxes persist across back-navigation, the
+/// same convention `library_search` already follows: a `navigate_to` into a
+/// detail page and then `go_back` keep the typed text. A sidebar tab switch
+/// is a fresh start, though, and still clears both (the same nav-item
+/// `on_press` that already clears `genre_search`/`playlist_new_buf`).
 #[test]
-fn albums_and_artists_search_are_cleared_on_navigate_away() {
+fn albums_and_artists_search_persist_on_back_but_reset_on_sidebar() {
     let _guard = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
     s.route = Route::Albums;
     s.album_search = rune::TextEdit::new("crooked");
     s.artist_search = rune::TextEdit::new("pavement");
     navigate_to(&mut s, Route::Artists, None, None, None, None);
-    assert_eq!(s.album_search.text, "");
-    assert_eq!(s.artist_search.text, "");
+    assert_eq!(s.album_search.text, "crooked");
+    assert_eq!(s.artist_search.text, "pavement");
 
     s.album_search = rune::TextEdit::new("again");
     s.artist_search = rune::TextEdit::new("again");
     go_back(&mut s);
-    assert_eq!(s.album_search.text, "");
-    assert_eq!(s.artist_search.text, "");
+    assert_eq!(s.album_search.text, "again");
+    assert_eq!(s.artist_search.text, "again");
 
     // A sidebar tab switch clears both too (the same nav-item `on_press`
     // that already clears `genre_search`/`playlist_new_buf`).
@@ -12824,6 +12826,33 @@ fn albums_and_artists_search_are_cleared_on_navigate_away() {
     click(&mut rt, "nav-genres");
     assert_eq!(rt.state.album_search.text, "");
     assert_eq!(rt.state.artist_search.text, "");
+}
+
+/// Back-navigation keeps the Albums search text AND the selected genre filter (the
+/// user-requested "keep the filter that was selected ... but also search form value");
+/// a sidebar switch still clears both.
+#[test]
+fn back_keeps_the_albums_search_and_genre_filter() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Albums;
+    s.album_search = rune::TextEdit::new("jazz");
+    s.album_genre_filter.insert("Jazz".into());
+    navigate_to(&mut s, Route::Album, None, None, None, None);
+    assert_eq!(
+        s.album_search.text, "jazz",
+        "search survives into the detail"
+    );
+    assert!(
+        !s.album_genre_filter.is_empty(),
+        "the genre filter survives into the detail"
+    );
+    go_back(&mut s);
+    assert_eq!(s.album_search.text, "jazz", "back keeps the Albums search");
+    assert!(
+        !s.album_genre_filter.is_empty(),
+        "back keeps the genre filter"
+    );
 }
 
 /// With more than five tracks, Show more expands the Top-Songs list.

@@ -406,18 +406,11 @@ pub(crate) fn navigate_to(
     // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
     // open track context menu so it never lingers over the new page.
     s.track_menu = None;
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
-    // A playlist's inline new/rename/delete-confirm fields are page-scoped
-    // ephemeral UI, same as `genre_search` above; reset rather than carried to
-    // wherever we land next (including back onto the same detail page via a
-    // fresh open).
+    // Page-scoped ephemeral edit UI: reset rather than carried to wherever we
+    // land next (including back onto the same detail page via a fresh open).
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
@@ -429,16 +422,11 @@ pub(crate) fn navigate_to(
 /// empty, fall back to the current page's browse parent so back is never a dead
 /// end.
 pub(crate) fn go_back(s: &mut State) {
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
     // A fresh visit: re-validate the album-detail Scans gallery's side set off-thread (F-P1).
     s.scan_revalidated.set(false);
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");

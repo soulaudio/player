@@ -32,7 +32,7 @@ use std::time::Duration;
 use crate::types::TrackLoudness;
 use soul_audio_core::Decoder;
 use soul_audio_desktop::open_track;
-use soul_audio_loudness::{NO_LOUDNESS, R128Analyzer, REPLAYGAIN2_TARGET_LUFS};
+use soul_audio_loudness::{NO_LOUDNESS, R128Analyzer, REPLAYGAIN2_TARGET_LUFS, approx_album_gain};
 
 /// The ReplayGain-2.0 track gain (dB, to the −18 LUFS target) derived from a
 /// track's integrated loudness.
@@ -185,44 +185,29 @@ impl LoudnessCache {
     }
 
     /// The whole-album ReplayGain for an UNTAGGED album, built from the per-track
-    /// loudness already cached for its `members` (each `(path, duration_secs)`).
-    /// Returns `(album_gain_db, album_peak_linear)` from the duration-weighted energy
-    /// mean of the analyzed members' integrated loudness. This is an approximation of
-    /// the exact BS.1770 whole-programme album measurement (soul_audio_loudness's
-    /// AlbumLoudness pools the gating blocks and re-gates once); weighting each gated
-    /// track loudness by its duration matches the exact value except at the album
-    /// relative-gate boundary, typically within a few tenths of a LU, and reuses the
-    /// per-track sweep's work with no album re-decode. `None` until at least one member
-    /// with a known duration is analyzed (the caller then falls back to per-track
-    /// gain). The peak is the loudest member's true peak (linear, 1.0 = full scale),
-    /// `0.0` when none is known.
+    /// loudness already cached for its `members` (each `(path, duration_secs)`), via
+    /// [`approx_album_gain`] (duration-weighted energy mean with a track-level relative
+    /// gate). Returns `(album_gain_db, album_peak_linear)`, or `None` until at least one
+    /// member with a known duration is analyzed (the caller then falls back to
+    /// per-track gain). Reuses the per-track sweep's work with no album re-decode, and
+    /// tracks the exact `AlbumLoudness` within a few tenths of a LU (validated in
+    /// soul-audio-loudness `tests/conformance`).
     #[must_use]
     pub fn album_gain(&self, members: &[(PathBuf, f64)]) -> Option<(f32, f32)> {
-        let g = self.inner.lock().expect("loudness cache mutex");
-        let mut energy = 0.0f64;
-        let mut secs_total = 0.0f64;
-        let mut peak = 0.0f64;
-        for (path, secs) in members {
-            if *secs <= 0.0 {
-                continue;
-            }
-            let Some(Some(m)) = g.done.get(path) else {
-                continue;
-            };
-            if !m.integrated_lufs.is_finite() {
-                continue;
-            }
-            energy += secs * 10f64.powf(f64::from(m.integrated_lufs) / 10.0);
-            secs_total += secs;
-            if m.true_peak_dbtp.is_finite() {
-                peak = peak.max(10f64.powf(f64::from(m.true_peak_dbtp) / 20.0));
-            }
-        }
-        if secs_total <= 0.0 {
-            return None;
-        }
-        let album_lufs = 10.0 * (energy / secs_total).log10();
-        Some((REPLAYGAIN2_TARGET_LUFS - album_lufs as f32, peak as f32))
+        // Snapshot the analyzed members' (integrated LUFS, true peak, duration) under
+        // one lock; `approx_album_gain` does the gating/weighting (and skips any
+        // non-finite loudness or non-positive duration).
+        let summaries: Vec<(f32, f32, f64)> = {
+            let g = self.inner.lock().expect("loudness cache mutex");
+            members
+                .iter()
+                .filter_map(|(path, secs)| {
+                    let m = g.done.get(path)?.as_ref()?;
+                    Some((m.integrated_lufs, m.true_peak_dbtp, *secs))
+                })
+                .collect()
+        };
+        approx_album_gain(&summaries, REPLAYGAIN2_TARGET_LUFS)
     }
 
     /// Single-flight enqueue: schedule a background analysis of `path` iff it is

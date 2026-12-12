@@ -13791,7 +13791,9 @@ fn clicking_the_now_playing_track_row_toggles_pause() {
     };
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
-    click(&mut rt, "track-1"); // the current track's row
+    // Click the leading number cell: a non-link part of the row (the artist/album names are
+    // navigable links now), so this exercises the row's own play/pause press.
+    click(&mut rt, "track-num-1"); // the current track's row
     assert_eq!(
         rt.state.host.recorded_commands(),
         vec![Command::TogglePlay],
@@ -13813,7 +13815,8 @@ fn clicking_a_non_playing_track_row_plays_it() {
     };
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
-    click(&mut rt, "track-2"); // not the current track
+    // The leading number cell is a non-link part of the row (artist/album names navigate now).
+    click(&mut rt, "track-num-2"); // not the current track
     assert_eq!(
         rt.state.host.recorded_commands(),
         vec![Command::PlayContext {

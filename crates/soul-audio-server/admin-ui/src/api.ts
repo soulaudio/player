@@ -304,6 +304,58 @@ export async function changePassword(
   }
 }
 
+/** The `removed` output returned by the DELETE library endpoints. */
+export interface RemovedResult {
+  /** How many files were deleted. */
+  removed: number;
+  /** The index version after the rescan the delete triggered, or null offline. */
+  index_version: number | null;
+}
+
+/**
+ * Delete an album and everything it owns on disk (all its tracks, plus sidecar
+ * art/lyrics/cue in any folder the album fully vacates), via
+ * `DELETE /admin/api/library/albums/:albumKey`. Requires `library:manage`. The
+ * server prunes emptied directories and rescans. Throws `ApiError` (404 when the
+ * album key is unknown).
+ */
+export async function removeAlbum(albumKey: number): Promise<RemovedResult> {
+  const res = await authedFetch(`/admin/api/library/albums/${albumKey}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await readErrorMessage(res));
+  }
+  return (await res.json()) as RemovedResult;
+}
+
+/**
+ * Delete a single track's file via `DELETE /admin/api/library/tracks/:id`.
+ * Requires `library:manage`. Unlike an album delete this never touches sibling
+ * companion files. Throws `ApiError` (404 when `id` is unknown).
+ */
+export async function removeTrack(id: number): Promise<RemovedResult> {
+  const res = await authedFetch(`/admin/api/library/tracks/${id}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await readErrorMessage(res));
+  }
+  return (await res.json()) as RemovedResult;
+}
+
+/**
+ * Rebuild the library index from its configured roots (POST the `rescan`
+ * command) and return the new index version. Called once after an upload batch
+ * drains, so a whole dropped album is indexed in a single pass.
+ */
+export async function rescanLibrary(): Promise<number> {
+  const out = await apiCommand<Extract<CommandOutput, { output: "rescanned" }>>({
+    command: "rescan",
+  });
+  return out.index_version;
+}
+
 /** The `uploaded` command output, returned by POST /admin/api/upload. */
 export interface UploadResult {
   path: string;
@@ -341,6 +393,7 @@ function postUpload(
   file: File,
   root: string | undefined,
   subpath: string | undefined,
+  rescan: boolean,
   onProgress: (fraction: number) => void,
 ): Promise<RawUploadResponse> {
   return new Promise((resolve, reject) => {
@@ -366,6 +419,10 @@ function postUpload(
     if (subpath) {
       form.append("subpath", subpath);
     }
+    // Default is to rescan; only send the field when deferring (batch uploads).
+    if (!rescan) {
+      form.append("rescan", "false");
+    }
     form.append("file", file);
     xhr.send(form);
   });
@@ -390,8 +447,9 @@ export async function uploadFile(
   root: string | undefined,
   onProgress: (fraction: number) => void,
   subpath?: string,
+  rescan = true,
 ): Promise<UploadResult> {
-  const first = await postUpload(file, root, subpath, onProgress);
+  const first = await postUpload(file, root, subpath, rescan, onProgress);
   if (first.status >= 200 && first.status < 300) {
     return JSON.parse(first.text) as UploadResult;
   }
@@ -403,7 +461,7 @@ export async function uploadFile(
       throw new AuthRequiredError();
     }
 
-    const retry = await postUpload(file, root, subpath, onProgress);
+    const retry = await postUpload(file, root, subpath, rescan, onProgress);
     if (retry.status >= 200 && retry.status < 300) {
       return JSON.parse(retry.text) as UploadResult;
     }

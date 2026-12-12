@@ -75,6 +75,7 @@ mod plural;
 mod radio;
 mod report;
 mod scans;
+mod scroll;
 mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
@@ -386,14 +387,28 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
 const NAV_HISTORY_CAP: usize = 64;
 
 /// One entry in the navigation back-stack: a full location (route + which
-/// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
-#[derive(Clone, PartialEq)]
+/// album/artist/genre is open) plus the scroll offset of the list left behind, so
+/// `go_back` returns to the same place AND the same scroll position.
+#[derive(Clone)]
 pub(crate) struct NavEntry {
     pub route: Route,
     pub open_album: Option<AlbumRef>,
     pub open_artist: Option<String>,
     pub open_genre: Option<String>,
     pub open_playlist: Option<playlists::PlaylistId>,
+    /// Scroll offset of this location's list when it was left. Metadata, NOT part of
+    /// location identity (see PartialEq), so re-navigating to the same place still dedups.
+    pub scroll_y: f32,
+}
+
+impl PartialEq for NavEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.route == other.route
+            && self.open_album == other.open_album
+            && self.open_artist == other.open_artist
+            && self.open_genre == other.open_genre
+            && self.open_playlist == other.open_playlist
+    }
 }
 
 /// The current location as a `NavEntry`.
@@ -404,6 +419,9 @@ fn here(s: &State) -> NavEntry {
         open_artist: s.open_artist.clone(),
         open_genre: s.open_genre.clone(),
         open_playlist: s.open_playlist,
+        scroll_y: scroll::scroll_key_for(s.route)
+            .and_then(scroll::offset)
+            .unwrap_or(0.0),
     }
 }
 
@@ -424,6 +442,7 @@ pub(crate) fn navigate_to(
         open_artist: open_artist.clone(),
         open_genre: open_genre.clone(),
         open_playlist,
+        scroll_y: 0.0,
     };
     let current = here(s);
     if current != target {
@@ -445,18 +464,11 @@ pub(crate) fn navigate_to(
     // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
     // open track context menu so it never lingers over the new page.
     s.track_menu = None;
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
-    // A playlist's inline new/rename/delete-confirm fields are page-scoped
-    // ephemeral UI, same as `genre_search` above; reset rather than carried to
-    // wherever we land next (including back onto the same detail page via a
-    // fresh open).
+    // Page-scoped ephemeral edit UI: reset rather than carried to wherever we
+    // land next (including back onto the same detail page via a fresh open).
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
@@ -468,27 +480,24 @@ pub(crate) fn navigate_to(
 /// empty, fall back to the current page's browse parent so back is never a dead
 /// end.
 pub(crate) fn go_back(s: &mut State) {
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
     // A fresh visit: re-validate the album-detail Scans gallery's side set off-thread (F-P1).
     s.scan_revalidated.set(false);
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
     if let Some(prev) = s.nav_history.pop() {
+        let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
         s.open_album = prev.open_album;
         s.open_artist = prev.open_artist;
         s.open_genre = prev.open_genre;
         s.open_playlist = prev.open_playlist;
+        s.pending_scroll_restore = restore;
     } else {
         s.route = match s.route {
             Route::Album | Route::Albums => Route::Albums,
@@ -1026,6 +1035,10 @@ struct State {
     /// hardcoded parent. Pushed by [`navigate_to`], popped by [`go_back`]; cleared
     /// by a top-level sidebar nav.
     nav_history: Vec<NavEntry>,
+    /// A back-nav wants the just-remounted list re-scrolled to `.1`; `.2` is a frame
+    /// budget so the clamp case (the list shrank) can never poll forever. Set by
+    /// `go_back`, flushed by `scroll_restore_poll`.
+    pending_scroll_restore: Option<(&'static str, f32, u8)>,
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
@@ -1781,6 +1794,7 @@ impl State {
             open_genre: None,
             open_playlist: None,
             nav_history: Vec::new(),
+            pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),
@@ -6393,7 +6407,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The rebindable transport shortcuts, dispatched through the live keybinding table so
     // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
     if let Some(action) = s.shortcuts.action_for(ev) {
-        dispatch_shortcut(s, action);
+        dispatch_shortcut(s, action, tx);
         return true;
     }
     // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
@@ -6408,7 +6422,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
-fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut Tx) {
     use shortcuts::ShortcutAction as A;
     match action {
         A::PlayPause => s.host.send(Command::TogglePlay),
@@ -6425,6 +6439,18 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
                 RepeatMode::One => RepeatMode::Off,
             };
             s.host.send(Command::SetRepeat(next));
+        }
+        // Jump the current route's active list/grid to its top or bottom (Ctrl+Home /
+        // Ctrl+End). A route with no single list to scroll (Home, Settings) is a no-op.
+        A::ScrollTop => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_y(key, 0.0);
+            }
+        }
+        A::ScrollBottom => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_bottom(key);
+            }
         }
         // The lyrics sync nudge acts only on the lyrics page (where the Sync control
         // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound

@@ -40,6 +40,7 @@ export type CommandOutput =
     }
   | { output: "user_created"; id: number; name: string; caps: Capability[] }
   | { output: "uploaded"; path: string; index_version: number | null }
+  | { output: "removed"; removed: number; index_version: number | null }
   | { output: "done" };
 
 // --- Library browser (GET /admin/api/library/*) ----------------------------

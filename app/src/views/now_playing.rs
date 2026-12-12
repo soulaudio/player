@@ -186,6 +186,7 @@ pub fn page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .on_scroll_offset(|at| crate::scroll::record("np-content", at.offset[1]))
                 .scroll_edge_fade(24.0)
                 .child(
                     col().key("np-inner").w_full().padding(pad).child(

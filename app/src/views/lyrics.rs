@@ -134,14 +134,12 @@ fn sync_control(s: &State, p: &Palette) -> El {
         .shortcuts
         .chords(ShortcutAction::LyricsSyncEarlier)
         .first()
-        .map(|c| c.label_on(platform))
-        .unwrap_or_default();
+        .map_or_default(|c| c.label_on(platform));
     let later = s
         .shortcuts
         .chords(ShortcutAction::LyricsSyncLater)
         .first()
-        .map(|c| c.label_on(platform))
-        .unwrap_or_default();
+        .map_or_default(|c| c.label_on(platform));
     let tip = format!("{}  ({} / {})", t!("lyrics.sync"), earlier, later);
     let tint = if has_offset || open {
         p.accent
@@ -191,8 +189,7 @@ pub(crate) fn sync_overlay(s: &State, p: &Palette) -> Option<El> {
         s.shortcuts
             .chords(a)
             .first()
-            .map(|c| c.label_on(platform))
-            .unwrap_or_default()
+            .map_or_default(|c| c.label_on(platform))
     };
     let panel = col()
         .key("lyrics-sync-panel")

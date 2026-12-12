@@ -5490,7 +5490,7 @@ fn back_keys_step_back_through_handle_key() {
 
     // Backspace does too (the second default Back chord).
     rt.update(|st: &mut State, _tx: &mut rune::Tx| {
-        navigate_to(st, Route::Settings, None, None, None, None)
+        navigate_to(st, Route::Settings, None, None, None, None);
     });
     rt.frame(0.0);
     rt.key(plain(Key::Backspace));

@@ -109,6 +109,42 @@ pub(crate) fn scene_settings_audio_eq(s: &mut State) {
         })
         .collect();
 }
+/// REPRO (bug: "weird triangles when the high end is fully 0"): a spectrum whose
+/// high frequencies carry NO energy (the analyzer floors silent columns at
+/// `FLOOR_DB`, ≈ −100 dBFS), with a FLAT EQ so the only thing on screen is the
+/// spectrum render. Mimics a bass-heavy / band-limited track where everything
+/// above a few kHz is silent.
+pub(crate) fn scene_settings_audio_eq_silent_high(s: &mut State) {
+    scene_settings_audio_eq(s);
+    // The bug shows "when playing audio", i.e. with the live spectrum behind the
+    // curve. A true `playing` flag keeps the scene-seeded spectrum through the
+    // per-frame poll (which otherwise clears it when nothing is playing).
+    s.playing = true;
+    // Flat EQ, nothing selected, so the plot is purely the spectrum (no curve shape
+    // to confuse the diagnosis).
+    let bands = default_bands().to_vec();
+    s.dsp_units = vec![DspUnit::Eq(EqUnit {
+        bands,
+        preamp_db: 0.0,
+        enabled: true,
+        name: None,
+    })];
+    s.dsp_expanded = vec![true];
+    s.eq_selected = None;
+    s.dsp_active = Some(0);
+    // Reuse the base scene's synthetic spectrum, then silence everything above ~2 kHz
+    // down to the display floor: the "high end is fully 0" the report describes (a
+    // bass-heavy / band-limited track). Flooring the base spectrum (rather than
+    // generating a fresh one) keeps the content region identical to the working case,
+    // so the silent high end is the only variable.
+    let floor = soul_player_host::FLOOR_DB;
+    let span = (s.spectrum.len().max(1) - 1) as f32;
+    for (i, col) in s.spectrum.iter_mut().enumerate() {
+        if i as f32 / span.max(1.0) >= 0.68 {
+            *col = floor;
+        }
+    }
+}
 /// Like [`scene_settings_audio_eq`] but with the master enable OFF, so `--snap`
 /// shows the dimmed-when-off card (only the On/Off toggle stays lit).
 pub(crate) fn scene_settings_audio_eq_off(s: &mut State) {

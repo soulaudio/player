@@ -50,7 +50,7 @@ use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, System};
 use remote::{DownloadCache, MediaFetch, RemoteLibrary, RemoteServer, TokenStore};
 
 pub use analyzer::{
-    LiveLoudnessFrame, LiveLoudnessShared, SPECTRUM_COLS, SpectrumFrame, SpectrumShared,
+    FLOOR_DB, LiveLoudnessFrame, LiveLoudnessShared, SPECTRUM_COLS, SpectrumFrame, SpectrumShared,
 };
 pub use eq::{
     Band, BandKind, DspChain, DspKind, DspShared, DspUnit, EqUnit, FREQ_MAX, FREQ_MIN,

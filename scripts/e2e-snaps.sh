@@ -50,6 +50,11 @@ echo "Rendering UI snapshots to $out:"
 snap library-dark  -           dark
 snap library-light -           light
 snap settings      settings    dark
+# The EQ response graph with a live spectrum whose high end is silent (at the display
+# floor). Guards the "weird triangle fanning to the corner" bug: Catmull-Rom smoothing
+# used to overshoot the sharp drop-to-floor below the fill baseline, self-intersecting
+# the fill polygon. The spectrum should drop cleanly with a flat floor, no triangle.
+snap settings-audio-eq-silent-high settings-audio-eq-silent-high dark "$data_native" 1200x1340
 snap search        search      dark
 snap no-match      no-match    dark
 # `--frames 2` renders two frames before the snap so the cached thumbnails upload and

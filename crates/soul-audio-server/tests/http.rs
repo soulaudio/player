@@ -193,6 +193,18 @@ fn post_form(uri: &str, body: String) -> Request<Body> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn root_redirects_to_admin() {
+    let (router, _guard, _services, _signer) = test_router();
+    let resp = router
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    // A temporary redirect (307), unauthenticated, straight to the admin console.
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/admin");
+}
+
 /// Pulls `key`'s value out of a `?a=1&b=2`-style query string (as found in
 /// a `Location` header), unescaped. Panics if absent: every call site
 /// asserts presence anyway.
@@ -615,6 +627,15 @@ async fn oauth_authorization_code_and_refresh_flow_end_to_end() {
     assert!(html.contains(r#"name="code_challenge""#));
     assert!(html.contains(r#"name="state""#));
     assert!(html.contains(r#"action="/authorize""#));
+    // The page is branded as the server, with the old remote-source label gone.
+    assert!(
+        html.contains("Soul Audio Server"),
+        "login page is branded as the server, got {html}"
+    );
+    assert!(
+        !html.contains("Remote source"),
+        "the old 'Remote source' label must be gone, got {html}"
+    );
 
     // Step 2: POST /authorize with correct creds -> 302 to redirect_uri with
     // a code + the echoed state.

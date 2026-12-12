@@ -1098,6 +1098,10 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
+    /// Whether the EQ auto-applies negative headroom (= -(combined peak gain)) so a
+    /// boosted band never clips at output. Default on; persisted. See
+    /// `state_ops::chain_with_headroom`.
+    eq_auto_headroom: bool,
     /// Which artist credits the Artists list groups by (Roon-style Main / Performers /
     /// All-credits). Persisted (Settings -> Appearance); folded into
     /// [`State::artists_fingerprint`] so every artist memo (grid, discography, search)
@@ -1819,6 +1823,7 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
+            eq_auto_headroom: config::load_eq_auto_headroom(),
             artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
             radio_autoplay: config::load_radio_autoplay(),

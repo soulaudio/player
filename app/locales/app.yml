@@ -2036,6 +2036,20 @@ settings.dspProfiles:
   zh: 'DSP 配置文件'
   cs: 'DSP profily'
   ja: 'DSP プロファイル'
+settings.eqPreventClipping:
+  en: 'Prevent clipping'
+  de: 'Übersteuern verhindern'
+  es: 'Evitar saturación'
+  zh: '防止削波'
+  cs: 'Zabránit ořezu'
+  ja: 'クリッピングを防ぐ'
+settings.eqPreventClippingDesc:
+  en: 'Automatically lowers the level by the EQ peak boost so it never clips. Turn off for maximum volume if your amp has headroom.'
+  de: 'Senkt den Pegel automatisch um die maximale EQ-Anhebung, damit es nie übersteuert. Für maximale Lautstärke ausschalten, wenn der Verstärker Reserve hat.'
+  es: 'Baja automáticamente el nivel según el realce máximo del EQ para que nunca sature. Desactívalo para máximo volumen si tu amplificador tiene margen.'
+  zh: '自动按均衡器的最大提升量降低电平，使其永不削波。若功放有余量，可关闭以获得最大音量。'
+  cs: 'Automaticky sníží úroveň o špičkové zesílení EQ, aby nikdy nedošlo k ořezu. Vypněte pro maximální hlasitost, pokud má zesilovač rezervu.'
+  ja: 'EQ の最大ブースト分だけ自動的にレベルを下げ、クリッピングを防ぎます。アンプに余裕がある場合は最大音量のためにオフにしてください。'
 settings.profileNew:
   en: 'New DSP profile'
   de: 'Neues DSP-Profil'

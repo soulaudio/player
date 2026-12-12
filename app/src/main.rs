@@ -1412,12 +1412,6 @@ struct State {
     tray_last_id: Option<u32>,
     #[cfg(not(target_os = "macos"))]
     tray_last_playing: bool,
-    /// Whether the window currently has OS focus (`App::on_focus`). Gates
-    /// now-playing toasts: foreground users already see the UI. Starts `true`.
-    focused: bool,
-    /// Last track id a now-playing toast was considered for, independent of the
-    /// media session (`media_last_id`) so the toast fires on every platform.
-    notify_last_id: Option<u32>,
     /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCache`): covers,
     /// artists, generated, custom images AND the album-scans gallery resolve through it.
     /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
@@ -1849,8 +1843,6 @@ impl State {
             tray_last_id: None,
             #[cfg(not(target_os = "macos"))]
             tray_last_playing: false,
-            focused: true,
-            notify_last_id: None,
             media: media::MediaCache::new(),
             scans_viewer: None,
             cover_viewer: None,
@@ -3450,13 +3442,12 @@ impl State {
 /// [`soul_player_host::IdRemap`] lookup (`old -> Some(new)`, or `None` when the
 /// track is gone). The now-playing panel reads `now_playing_id` to render the
 /// current track between the swap and the next `Tick`; without this it would show
-/// whatever now sits at the stale id. The OS-media trackers follow so no stale
-/// "now playing" toast fires. A ghost (gone) clears to `None`; the next `Tick`
-/// confirms whatever the actor is actually playing.
+/// whatever now sits at the stale id. The OS-media tracker follows so no stale
+/// metadata is pushed to the media session. A ghost (gone) clears to `None`; the
+/// next `Tick` confirms whatever the actor is actually playing.
 pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.now_playing_id = s.now_playing_id.and_then(&map);
     s.media_last_id = s.media_last_id.and_then(&map);
-    s.notify_last_id = s.notify_last_id.and_then(&map);
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and
@@ -6081,18 +6072,6 @@ fn refresh_tray_menu(s: &mut State) {
 /// Push now-playing changes to the OS media session after each event is folded
 /// into `State`. No-op until the session is up (`media_tx`).
 fn feed_media_session(s: &mut State) {
-    // Now-playing toast on a genuine track change, gated to backgrounded-only.
-    // Done before the media-session gate below so it fires regardless of whether
-    // the OS session (`media_tx`) is up, and tracked by its own `notify_last_id`.
-    if s.now_playing_id != s.notify_last_id {
-        s.notify_last_id = s.now_playing_id;
-        if let Some(track) = s.now_playing_id.and_then(|id| s.track(id)) {
-            let title = track.title.clone().unwrap_or_default();
-            let artist = track.artist.clone().unwrap_or_default();
-            notify::now_playing(s.focused, &title, &artist);
-        }
-    }
-
     // Keep the tray menu's now-playing header + Play/Pause label current, gated on an actual
     // (track, playing) change so the native menu is not rebuilt every tick. Done before the
     // media-session gate below so it tracks playback even if the OS session never came up.
@@ -6316,7 +6295,10 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.kbd_capturing = None;
                     }
                     None => {
-                        s.shortcuts.set(action, chord);
+                        // Append, not replace: an action can hold several chords (for
+                        // example Back is Escape plus Backspace), so capturing a key adds a
+                        // binding rather than overwriting the existing one(s).
+                        s.shortcuts.add(action, chord);
                         s.kbd_capturing = None;
                         s.kbd_conflict = None;
                         config::save_keybinds(&s.shortcuts.overrides());
@@ -6415,6 +6397,11 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
                 set_lyrics_sync(s, 0);
             }
         }
+        // Step back to the previous view (default Escape / Backspace). Dispatched at the
+        // `action_for` site below the dropdown/scans/track-menu Escape early-returns, so Esc
+        // still closes an open overlay first; Backspace is consumed by a focused text field
+        // before it reaches here, so it only steps back when not typing.
+        A::Back => go_back(s),
     }
 }
 
@@ -6470,6 +6457,15 @@ pub(crate) fn start_kbd_capture(s: &mut State, action: shortcuts::ShortcutAction
 /// Restore one action to its default binding and persist.
 pub(crate) fn reset_keybind(s: &mut State, action: shortcuts::ShortcutAction) {
     s.shortcuts.reset(action);
+    s.kbd_capturing = None;
+    s.kbd_conflict = None;
+    config::save_keybinds(&s.shortcuts.overrides());
+}
+
+/// Drop one chord from an action (Settings -> Keyboard, the per-chord remove) and persist.
+/// The table keeps at least one chord per action, so this is a no-op on the last one.
+pub(crate) fn remove_keybind(s: &mut State, action: shortcuts::ShortcutAction, chord: rune::Chord) {
+    s.shortcuts.remove(action, chord);
     s.kbd_capturing = None;
     s.kbd_conflict = None;
     config::save_keybinds(&s.shortcuts.overrides());
@@ -6972,8 +6968,6 @@ fn main() -> anyhow::Result<()> {
             // has let go of its session (no-op without a move).
             app_location::finish_move();
         })
-        // Track focus so now-playing toasts fire only while backgrounded.
-        .on_focus(|s: &mut State, focused: bool, _tx: &mut Tx| s.focused = focused)
         // When the window rests (hidden to the tray, minimised, or covered whole),
         // rune has already given back its own renderer/GPU memory; drop the app's
         // CPU-resident cover textures too (the decoded RGBA a `rune::Image` pins).

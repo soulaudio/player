@@ -1579,35 +1579,75 @@ fn keyboard_settings(s: &State, p: &Palette) -> El {
     let mut list = card("settings-keyboard-card", p);
     for action in crate::shortcuts::ShortcutAction::ALL {
         let capturing = s.kbd_capturing == Some(action);
-        // The chord pill doubles as the "change shortcut" button; while listening it reads
-        // "Press a key…" and lights up.
-        let pill_text = if capturing {
-            t!("settings.kbdListening").to_string()
+        // One pill per bound chord. An action can hold several (for example Back is Escape
+        // and Backspace); each pill shows its label, and, when the action has more than one,
+        // a small remove (x) so a single binding can be dropped without resetting the row.
+        let chords = s.shortcuts.chords(action);
+        let removable = chords.len() > 1;
+        let mut right = row().center_y().gap(space::SM);
+        for (i, chord) in chords.iter().enumerate() {
+            let chord = *chord;
+            let mut pill = row()
+                .key(format!("kbd-chord-{}-{}", action.id(), i))
+                .center_y()
+                .gap(space::XS)
+                .px(space::SM)
+                .py(space::XS)
+                .radius(radius::SM)
+                .fill(p.muted)
+                .child(
+                    text(chord.label_on(platform))
+                        .font(type_::CAPTION.mono())
+                        .color(p.text_secondary),
+                );
+            if removable {
+                pill = pill.child(
+                    el().key(format!("kbd-remove-{}-{}", action.id(), i))
+                        .role("button")
+                        .label(t!("settings.kbdRemoveKey").to_string())
+                        .help(t!("settings.kbdRemoveKey").to_string())
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .child(icon(&icons::X, 11.0).color(p.text_secondary))
+                        .on_press(move |st: &mut State| crate::remove_keybind(st, action, chord)),
+                );
+            }
+            right = right.child(pill);
+        }
+        // The "add key" button arms the row to listen for one more chord; while listening it
+        // reads "Press a key…" and lights up (the next press in `handle_key` is captured and
+        // appended, not overwriting the existing binding(s)).
+        let (add_fill, add_fg, add_text) = if capturing {
+            (
+                p.primary.alpha(0.18),
+                p.primary,
+                t!("settings.kbdListening").to_string(),
+            )
         } else {
-            s.shortcuts.chord(action).label_on(platform)
+            (
+                p.muted,
+                p.text_secondary,
+                t!("settings.kbdAddKey").to_string(),
+            )
         };
-        let (pill_fill, pill_fg) = if capturing {
-            (p.primary.alpha(0.18), p.primary)
-        } else {
-            (p.muted, p.text_secondary)
-        };
-        let pill = text(pill_text)
-            .font(type_::CAPTION.mono())
-            .color(pill_fg)
-            .px(space::SM)
-            .py(space::XS)
-            .radius(radius::SM)
-            .fill(pill_fill)
-            .key(format!("kbd-edit-{}", action.id()))
-            .role("button")
-            .label(t!("settings.kbdRebind").to_string())
-            .help(t!("settings.kbdRebind").to_string())
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut State| crate::start_kbd_capture(st, action));
-        let mut right = row().center_y().gap(space::SM).child(pill);
+        right = right.child(
+            text(add_text)
+                .font(type_::CAPTION.mono())
+                .color(add_fg)
+                .px(space::SM)
+                .py(space::XS)
+                .radius(radius::SM)
+                .fill(add_fill)
+                .key(format!("kbd-add-{}", action.id()))
+                .role("button")
+                .label(t!("settings.kbdAddKey").to_string())
+                .help(t!("settings.kbdAddKey").to_string())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut State| crate::start_kbd_capture(st, action)),
+        );
         // A changed row grows a reset-to-default affordance (circular-arrow icon button),
-        // with an explicit size so it is a solid, separated hit target next to the pill.
+        // with an explicit size so it is a solid, separated hit target next to the pills.
         if !s.shortcuts.is_default(action) {
             right = right.child(
                 el().key(format!("kbd-reset-{}", action.id()))

@@ -4,7 +4,7 @@
 
 Please report security issues **privately**, not via public issues or PRs.
 
-- Email: sebastian.stupak@pm.me
+- Email: security@datadir.co
 - Or open a GitHub [private vulnerability report](https://github.com/soulaudio/player/security/advisories/new).
 
 Include a description, affected version, and reproduction steps. We aim to

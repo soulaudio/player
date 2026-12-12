@@ -1,0 +1,82 @@
+name: Feature request
+description: Suggest an idea, enhancement, or new capability for Soul Audio Player
+title: "Feature: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. The more you tell us about the
+        **problem** you are hitting, the easier it is to find the right fix, even if
+        it ends up different from the idea below.
+
+        For anything larger than a small tweak, this is also the right first step:
+        [CONTRIBUTING.md](https://github.com/soulaudio/player/blob/main/CONTRIBUTING.md)
+        asks you to open an issue before writing the code.
+  - type: checkboxes
+    id: before-you-submit
+    attributes:
+      label: Before you submit
+      description: A couple of quick checks that save everyone time.
+      options:
+        - label: I searched the [existing issues](https://github.com/soulaudio/player/issues?q=is%3Aissue) and did not find this already requested.
+          required: true
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/soulaudio/player/blob/main/CODE_OF_CONDUCT.md).
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: >
+        Describe the situation or limitation you keep running into. Focus on the
+        problem, not a specific fix: what are you unable to do, or what is harder
+        than it should be?
+      placeholder: >
+        When I ..., there is no way to ..., so I have to ... every time.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed solution
+      description: If you have an idea of how this could work, describe it here. It is fine to leave this blank.
+      placeholder: It would help if Soul Audio Player could ...
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Anything you already do to work around this today, or other approaches you considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Who would this affect?
+      description: A rough sense of how widely this comes up.
+      options:
+        - Just me or a rare edge case
+        - A specific workflow (e.g. large libraries, a given format, remote sources)
+        - Most people who use this part of the app
+        - Everyone, regularly
+    validations:
+      required: false
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to help build it?
+      description: Optional, and "yes" does not commit you to anything. It just helps us plan.
+      options:
+        - "Yes, I would like to open a PR"
+        - "Maybe, with some guidance"
+        - "No, just suggesting the idea"
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Links, mockups, related issues, or other context. You can drag and drop images here.
+    validations:
+      required: false

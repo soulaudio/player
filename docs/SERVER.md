@@ -288,6 +288,11 @@ module "soul_audio_server" {
 }
 ```
 
+To serve HTTPS under your own domain, add `tls_domain` (plus `bunny_api_key`):
+the module runs a Caddy + Bunny DNS-01 sidecar that gets a real Let's Encrypt
+certificate (no inbound port) and advertises `public_url` as `https://<domain>`.
+See the module README for details.
+
 ## Connect from the player
 
 In Soul Audio Player: **Settings → Sources → Add → Remote**, enter the server URL

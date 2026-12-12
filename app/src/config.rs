@@ -771,12 +771,20 @@ pub fn save_sources(folders: &[PathBuf]) {
 /// The saved sources paired with their enabled flag. A path absent from
 /// `sources_disabled` (which includes every path in an old config written before
 /// the field existed) loads as enabled.
+///
+/// Remote server URLs are ignored: `sources` is the LOCAL watched-folder list, but
+/// an earlier bug persisted a remote's URL here too (its `SourceStatus.path` is the
+/// URL). Such an entry, restored as a local "folder", would never be a directory and
+/// would show as an offline, 0-track duplicate of the remote. Skipping anything that
+/// carries a URL scheme (`://`, which a filesystem path never does) heals an already-
+/// corrupted config on the next launch; remotes still reconnect from `config.remotes`.
 pub fn load_sources_with_enabled() -> Vec<(PathBuf, bool)> {
     let cfg = load();
     let disabled: std::collections::HashSet<&str> =
         cfg.sources_disabled.iter().map(String::as_str).collect();
     cfg.sources
         .iter()
+        .filter(|s| !s.contains("://"))
         .map(|s| (PathBuf::from(s), !disabled.contains(s.as_str())))
         .collect()
 }
@@ -2864,6 +2872,22 @@ mod tests {
         assert_eq!(
             load_sources_with_enabled(),
             vec![(PathBuf::from("/a"), true), (PathBuf::from("/b"), true)]
+        );
+    }
+
+    #[test]
+    fn load_sources_ignores_a_remote_url_leaked_into_sources() {
+        let _config_guard = use_test_config_dir();
+        // A config corrupted by the earlier leak: a real local folder plus a remote
+        // server URL that was wrongly persisted into `sources`.
+        save_sources_enabled(&[
+            (PathBuf::from("/music"), true),
+            (PathBuf::from("https://sas.soulaudio.co"), true),
+        ]);
+        assert_eq!(
+            load_sources_with_enabled(),
+            vec![(PathBuf::from("/music"), true)],
+            "a remote URL leaked into `sources` is ignored on load (self-heal); only local folders remain"
         );
     }
 

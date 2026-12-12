@@ -11829,6 +11829,82 @@ fn connected_remote_row_shows_the_enable_toggle_alongside_the_dot() {
     );
 }
 
+/// Regression: a remote source's URL must never be persisted into `config.sources`
+/// (the LOCAL watched-folder list). `s.sources` includes remote entries whose
+/// `.path` is the server URL; `apply_and_save` must drop those, or the URL is
+/// restored next launch as a bogus offline "folder" duplicating the remote (and the
+/// duplicate grows by one every save). Asserts the RAW persisted `sources` via
+/// `config::load_sources()`, not `load_sources_with_enabled` (which also heals on read).
+#[test]
+fn apply_and_save_persists_only_local_folders_never_a_remote_url() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    let mut s = State::new(PlayerHandle::offline());
+    let local = testdata_dir();
+    let up = WatchUpdate {
+        views: Vec::new(),
+        sources: vec![
+            SourceStatus {
+                path: local.clone(),
+                enabled: true,
+                available: true,
+                track_count: 3,
+                kind: SourceKind::Local {
+                    path: local.clone(),
+                },
+                remote: None,
+                index_skew: None,
+            },
+            online_remote_status("https://sas.soulaudio.co"),
+        ],
+        remap: None,
+    };
+    apply_and_save(&mut s, up);
+    assert_eq!(
+        config::load_sources(),
+        vec![local],
+        "only the local folder is persisted; the remote URL must not leak into config.sources"
+    );
+}
+
+/// Regression (symptom: every local track shows the cloud badge after a restart with
+/// a remote configured): the startup remote-reconnect apply must read the host's
+/// CURRENT library, not a snapshot captured on the reconnect worker, which races the
+/// deferred local scan and can hold a remote-first aggregate (every track stamped
+/// `remote_source`). `apply_reconnected_remotes` re-reads `host.views()`/`sources()`,
+/// so a library scanned after any stale snapshot is reflected rather than clobbered.
+#[test]
+fn apply_reconnected_remotes_reads_the_live_library_not_a_stale_snapshot() {
+    let _config_guard = config::use_test_config_dir();
+    let dir = e2e_lib_dir("reconnect-fresh");
+    test_fixtures::put(
+        &dir,
+        "A1.flac",
+        &test_fixtures::flac_with_comments(&["ARTIST=Aa", "TITLE=A1"]),
+    );
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir]).expect("scan the temp library");
+    let mut s = State::new(host);
+    assert_eq!(s.library.len(), 1, "the fixture scanned into the host");
+    // The stale (pre-scan, empty / remote-first) snapshot the OLD worker captured and
+    // would have blindly assigned.
+    s.library = Vec::new();
+    s.sources = Vec::new();
+
+    apply_reconnected_remotes(&mut s);
+
+    assert_eq!(
+        s.library.len(),
+        1,
+        "the apply reads the host's CURRENT views, not the stale snapshot"
+    );
+    assert_eq!(s.sources.len(), 1, "sources reflect the live local source");
+    assert!(
+        s.sources.iter().all(|x| x.remote.is_none()),
+        "a purely local library has no remote-stamped source"
+    );
+}
+
 /// Clicking a connected remote row's enable toggle drives
 /// `toggle_remote_enabled` with that row's own url: it persists the
 /// disabled flag via `config::set_remote_enabled`, the same way clicking

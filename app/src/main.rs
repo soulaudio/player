@@ -4068,9 +4068,15 @@ pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
 /// from the pure `apply_watch` so unit tests never touch the user's config on disk.
 pub(crate) fn apply_and_save(s: &mut State, up: WatchUpdate) {
     apply_watch(s, up);
+    // Persist ONLY local watched folders. A remote source's `SourceStatus.path` is
+    // its server URL (a synthetic path, see `remote_statuses`), and remotes are
+    // persisted separately in `config.remotes`. Writing them here too would restore
+    // each URL as a bogus local "folder" next launch (an offline, 0-track duplicate
+    // of the remote), and the duplicate would grow by one every save.
     let entries: Vec<(PathBuf, bool)> = s
         .sources
         .iter()
+        .filter(|x| matches!(x.kind, SourceKind::Local { .. }))
         .map(|x| (x.path.clone(), x.enabled))
         .collect();
     config::save_sources_enabled(&entries);
@@ -4998,15 +5004,17 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                         let _ = host.set_remote_enabled(url, false);
                     }
                 }
-                let sources = host.refresh_remote_health();
-                let library = host.views();
-                handle.update(move |s: &mut State, _tx: &mut Tx| {
-                    seed_synced_baseline(s, &sources);
-                    s.library = library;
-                    s.sources = sources;
-                    reapply_sort(s, false, true);
-                    adopt_legacy_album_covers(s);
-                });
+                // Probe health over the network (blocking) so the cached health is
+                // fresh; the returned listing is deliberately discarded. The apply
+                // below RE-READS the library + sources on the UI thread instead of
+                // carrying a snapshot captured here: this worker races the concurrent
+                // startup local scan (see `main`'s first-frame kickoff), and a snapshot
+                // taken before the local library's bytes were baked would hold a
+                // remote-first aggregate (every track stamped `remote_source`) that,
+                // applied after the scan, would clobber the scanned library and show the
+                // cloud badge on every local track.
+                let _ = host.refresh_remote_health();
+                handle.update(move |s: &mut State, _tx: &mut Tx| apply_reconnected_remotes(s));
             });
         }
         None => {
@@ -5017,14 +5025,27 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                     let _ = s.host.set_remote_enabled(url, false);
                 }
             }
-            let sources = s.host.refresh_remote_health();
-            seed_synced_baseline(s, &sources);
-            s.sources = sources;
-            s.library = s.host.views();
-            reapply_sort(s, false, true);
-            adopt_legacy_album_covers(s);
+            let _ = s.host.refresh_remote_health();
+            apply_reconnected_remotes(s);
         }
     }
+}
+
+/// Fold a completed startup remote-reconnect pass into UI state, reading the host's
+/// CURRENT library + sources FRESH. Reading here (on the UI thread), rather than from
+/// a snapshot captured on the reconnect worker, is deliberate: the worker runs
+/// concurrently with the deferred startup local scan, and a snapshot taken before the
+/// local library was baked would carry a remote-first aggregate that, applied after
+/// the scan, would overwrite the correctly-scanned library with one where every local
+/// track is stamped `remote_source` (the cloud badge on every track). By the time any
+/// apply runs, the host's aggregate is authoritative, so re-read it.
+pub(crate) fn apply_reconnected_remotes(s: &mut State) {
+    let sources = s.host.sources();
+    seed_synced_baseline(s, &sources);
+    s.library = s.host.views();
+    s.sources = sources;
+    reapply_sort(s, false, true);
+    adopt_legacy_album_covers(s);
 }
 
 /// Open the dropdown with this key, or close it if it is already open (clicking

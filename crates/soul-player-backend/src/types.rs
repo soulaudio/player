@@ -244,7 +244,7 @@ impl LoudnessAnalysisMode {
 /// - [`Album`](ReplayGainMode::Album): `album_gain` (falling back to the track
 ///   gain), `+ preamp` (untagged → `preamp`).
 /// - [`Auto`](ReplayGainMode::Auto): resolved per playback context by
-///   `effective_rg_mode` — `Album` in album order, `Track` when shuffled — so album
+///   `effective_rg_mode` (`Album` in album order, `Track` when shuffled), so album
 ///   dynamics are preserved on album playback and loudness stays consistent across a
 ///   shuffle. This is what "On" means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

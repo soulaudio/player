@@ -1540,7 +1540,7 @@ fn mode_as_str(mode: ReplayGainMode) -> &'static str {
 }
 
 /// Read the persisted mode from `path` (the testable core): line 1 is the mode token.
-/// A legacy second line (a preamp dB) is ignored — the preamp control was removed and
+/// A legacy second line (a preamp dB) is ignored: the preamp control was removed and
 /// normalization is now a single on/off choice. Missing/unreadable → Off. The `f32`
 /// in the tuple is kept for call-site compatibility and is always `0.0`.
 fn load_rg_from(path: &Path) -> (ReplayGainMode, f32) {

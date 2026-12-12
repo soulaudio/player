@@ -51,9 +51,8 @@ use crate::{
     set_loudness_analysis_mode, set_managed_dest, set_managed_disc_folders, set_managed_layout,
     set_managed_strategy, set_minimize_to_tray, set_nav_visible, set_output_device,
     set_settings_tab, set_show_loudness_columns, start_dsp_rename, start_profile_rename,
-    switch_profile,
-    toggle_dsp_expanded, toggle_eq_bands_expanded, toggle_remote_enabled, unit_bands, unit_enabled,
-    unit_preamp,
+    switch_profile, toggle_dsp_expanded, toggle_eq_bands_expanded, toggle_remote_enabled,
+    unit_bands, unit_enabled, unit_preamp,
 };
 use soul_player_host::{IndexingMode, LoudnessAnalysisMode};
 

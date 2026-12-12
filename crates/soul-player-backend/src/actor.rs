@@ -23,9 +23,9 @@ use soul_audio_engine::{Engine, Provided};
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
     apply_replay_gain, classify_pump_error, drive_output_recovery, effective_rg_mode,
-    follow_default_if_changed,
-    handle_device_lost, maybe_apply_output_change, maybe_switch_native_rate, project_queue,
-    project_signal_path, project_tick, queue_for, rebuild_output_sink,
+    follow_default_if_changed, handle_device_lost, maybe_apply_output_change,
+    maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
+    rebuild_output_sink,
 };
 use crate::library::{PlaybackDecoder, TrackSource};
 use crate::loudness::LoudnessCache;

@@ -51,15 +51,28 @@ jobs:
           echo "version=$MANIFEST" >> "$GITHUB_OUTPUT"
           echo "Releasing soul-audio-server $MANIFEST (dry_run=$([ "${{ github.event_name }}" = push ] && echo false || echo true))"
 
+  # Each architecture is built on its OWN native runner and pushed by digest; the
+  # `image-manifest` job then assembles the multi-arch manifest from those
+  # digests. arm64 used to be built under QEMU emulation on the amd64 runner,
+  # which compiled the Rust server ~15-25x slower than native (~50 min, versus the
+  # ~2 min the `binaries` job below takes natively on ubuntu-22.04-arm, the same
+  # free hosted arm64 runner used here). A manual workflow_dispatch stays a dry
+  # run: it builds + smoke-tests amd64 only (the arm64 leg is a no-op) and pushes
+  # nothing. See docs/ci-performance-assessment-2026-12-12.md.
   image:
     needs: guard
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, arch: amd64, platform: linux/amd64 }
+          - { runner: ubuntu-22.04-arm, arch: arm64, platform: linux/arm64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@v3.6.0
-        if: needs.guard.outputs.dry_run == 'false'
+      # No setup-qemu-action: each arch builds natively on its own runner.
       - uses: docker/setup-buildx-action@v3.11.1
       - name: Log in to GHCR
         if: needs.guard.outputs.dry_run == 'false'
@@ -69,17 +82,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Trivy for the image vuln scan: both the dry-run and the real path scan
-      # the amd64 image before anything is published. Pinned binary (no new
-      # pinned Action); the vuln DB is fetched fresh at scan time.
+      # Trivy for the image vuln scan: both the dry-run and the real path scan the
+      # image before anything is published. Pinned binary (no new pinned Action);
+      # the vuln DB is fetched fresh at scan time. The fixable-CVE gate is
+      # arch-independent (same source tree, same base image), so scanning the
+      # amd64 build covers both arches; only the amd64 leg installs/runs it.
       - name: Install Trivy
+        if: matrix.arch == 'amd64'
         run: |
           curl -sSLf "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz" | tar -xz trivy
           sudo mv trivy /usr/local/bin/
 
-      # Dry run: build only amd64, load it, and prove it actually runs.
+      # Dry run (amd64 only): build, load it, and prove it actually runs. On a dry
+      # run the arm64 leg has no steps and is a near-instant no-op.
       - name: Build amd64 image (dry run)
-        if: needs.guard.outputs.dry_run == 'true'
+        if: needs.guard.outputs.dry_run == 'true' && matrix.arch == 'amd64'
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
@@ -89,12 +106,12 @@ jobs:
           tags: soul-audio-server:ci
           build-args: VERSION=${{ needs.guard.outputs.version }}
       - name: Scan the image (dry run; Trivy, fixable HIGH/CRITICAL)
-        if: needs.guard.outputs.dry_run == 'true'
+        if: needs.guard.outputs.dry_run == 'true' && matrix.arch == 'amd64'
         run: |
           trivy image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
             --exit-code 1 --no-progress --format table soul-audio-server:ci
       - name: Smoke-test the image (dry run)
-        if: needs.guard.outputs.dry_run == 'true'
+        if: needs.guard.outputs.dry_run == 'true' && matrix.arch == 'amd64'
         run: |
           set -euo pipefail
           docker run -d --name soul \
@@ -111,11 +128,11 @@ jobs:
           docker logs soul | grep -q "seeded admin" && echo "env admin bootstrap ran"
           docker rm -f soul
 
-      # Real release: scan before publishing. Build amd64 with load (cached via
-      # the GHA buildx cache so the multi-arch push below reuses these layers
-      # instead of recompiling amd64), scan it, and only then build + push.
+      # Real release: scan before publishing. Build amd64 with load (per-arch GHA
+      # cache scope so the by-digest build below reuses these layers instead of
+      # recompiling), scan it, and only then push by digest.
       - name: Build amd64 image for scanning (real)
-        if: needs.guard.outputs.dry_run == 'false'
+        if: needs.guard.outputs.dry_run == 'false' && matrix.arch == 'amd64'
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
@@ -124,49 +141,106 @@ jobs:
           load: true
           tags: soul-audio-server:scan
           build-args: VERSION=${{ needs.guard.outputs.version }}
-          cache-to: type=gha,mode=max
-          cache-from: type=gha
+          cache-to: type=gha,mode=max,scope=amd64
+          cache-from: type=gha,scope=amd64
       - name: Scan the image (real; Trivy, fixable HIGH/CRITICAL)
-        if: needs.guard.outputs.dry_run == 'false'
+        if: needs.guard.outputs.dry_run == 'false' && matrix.arch == 'amd64'
         run: |
           trivy image --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL \
             --exit-code 1 --no-progress --format table soul-audio-server:scan
 
-      # Real release: build + push both arches as one multi-arch manifest.
-      - name: Build and push multi-arch image
-        id: push
+      # Real release: build THIS architecture natively and push it by digest (no
+      # tag). `image-manifest` assembles the :version / :latest manifest from the
+      # per-arch digests, so no partially-tagged multi-arch image is ever visible.
+      # Per-arch cache scope keeps the amd64 and arm64 layers from evicting each
+      # other.
+      - name: Build and push by digest (real)
+        id: build
         if: needs.guard.outputs.dry_run == 'false'
         uses: docker/build-push-action@v6.18.0
         with:
           context: .
           file: crates/soul-audio-server/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ needs.guard.outputs.version }}
-            ${{ env.IMAGE }}:latest
+          platforms: ${{ matrix.platform }}
           build-args: VERSION=${{ needs.guard.outputs.version }}
           provenance: true
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export the digest
+        if: needs.guard.outputs.dry_run == 'false'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4.6.2
+        if: needs.guard.outputs.dry_run == 'false'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Assemble the per-arch digests into one multi-arch manifest and attest it. Only
+  # runs for a real release (the dry run never pushed a digest).
+  image-manifest:
+    needs: [guard, image]
+    if: needs.guard.outputs.dry_run == 'false'
+    runs-on: ubuntu-22.04
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: docker/setup-buildx-action@v3.11.1
+      - name: Log in to GHCR
+        uses: docker/login-action@v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+      - name: Assemble and push the multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          # Each file in this dir is named for one per-arch image digest (sha256
+          # hex, no prefix). Build the source refs as an array so each is one
+          # argument to imagetools create (no word-splitting on a command string).
+          refs=()
+          for d in *; do
+            refs+=("${IMAGE}@sha256:${d}")
+          done
+          docker buildx imagetools create \
+            -t "${IMAGE}:${{ needs.guard.outputs.version }}" \
+            -t "${IMAGE}:latest" \
+            "${refs[@]}"
+      - name: Read the manifest digest
+        id: digest
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${{ needs.guard.outputs.version }}" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "multi-arch manifest: $digest"
       - name: Attest image provenance
         id: attest_image
         continue-on-error: true
-        if: needs.guard.outputs.dry_run == 'false'
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
           push-to-registry: true
       # Sigstore's transparency log intermittently 500s; retry once so a
       # transient does not fail the release (attestation stays mandatory).
       - name: Attest image provenance (retry)
-        if: needs.guard.outputs.dry_run == 'false' && steps.attest_image.outcome == 'failure'
+        if: steps.attest_image.outcome == 'failure'
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
           push-to-registry: true
 
   binaries:
@@ -217,7 +291,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [guard, image, binaries]
+    needs: [guard, image-manifest, binaries]
     if: needs.guard.outputs.dry_run == 'false'
     runs-on: ubuntu-22.04
     steps:

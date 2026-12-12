@@ -44,24 +44,13 @@ pub(crate) fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>, mobile: boo
         .child(output_card(s, p))
         .child(pipeline_arrow(p))
         .child(exclusive_card(s, p));
-    // Audio profiles belong to the whole page, not the DSP card, so they ride a bar
-    // pinned to the top of the audio pipeline, switch/manage profiles while scrolled
-    // anywhere down the chain. `fill(p.bg)` hides cards scrolling under it; a hairline
-    // `stuck_shadow` separates it from the content only once it's actually stuck.
-    let profiles = profile_bar(s, p)
-        .py(space::SM)
-        .fill(p.bg)
-        .sticky_top(0.0)
-        .stuck_shadow(Shadow {
-            y: 0.5,
-            color: p.border,
-            ..Default::default()
-        });
+    // DSP profiles snapshot ONLY the DSP chain (nothing else on this page), so the
+    // switcher/manage bar lives INSIDE the DSP card (see `eq_card`), not pinned to
+    // the whole page.
     col()
         .key("settings-content")
         .w_full()
         .gap(space::MD)
-        .child(profiles)
         .child(pipeline)
 }
 
@@ -232,7 +221,7 @@ pub(crate) fn profile_bar(s: &State, p: &Palette) -> El {
                         title: t!("settings.profileImport").to_string(),
                         ..Default::default()
                     }
-                    .filter("Audio profile (*.json)", &["json"]),
+                    .filter("DSP profile (*.json)", &["json"]),
                     move |s: &mut State, result, _tx| {
                         if let Ok(Some(path)) = result {
                             import_profile(s, &path);
@@ -253,7 +242,7 @@ pub(crate) fn profile_bar(s: &State, p: &Palette) -> El {
                         file_name: Some("profile.json".into()),
                         ..Default::default()
                     }
-                    .filter("Audio profile (*.json)", &["json"]),
+                    .filter("DSP profile (*.json)", &["json"]),
                     move |s: &mut State, result, _tx| {
                         if let Ok(Some(path)) = result {
                             export_profile(s, &path);
@@ -283,6 +272,20 @@ pub(crate) fn eq_card(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> E
         false,
         p,
     ));
+    // DSP profiles: switch/manage the saved DSP chains. A profile snapshots ONLY this
+    // card's chain, so the bar lives here (labelled), not pinned to the page top.
+    card = card.child(
+        col()
+            .key("dsp-profiles")
+            .w_full()
+            .gap(space::XS)
+            .child(
+                text(t!("settings.dspProfiles").to_string())
+                    .font(type_::LABEL)
+                    .color(p.text_secondary),
+            )
+            .child(profile_bar(s, p)),
+    );
     // One expandable unit card per position, in processing order; a drop line marks
     // the GAP the dragged card will land in. Moving a card DOWN (to > from) it lands
     // *after* `to`, so the line sits before `to + 1` (or at the very end); moving it

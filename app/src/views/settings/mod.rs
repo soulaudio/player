@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Live, Phase, ScrollSpec, Shadow,
+    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Live, Phase, ScrollSpec,
     Tx, WheelEvent, col, el, icon, row, text, text_input,
 };
 use soul_player_host::device_transport::Transport;

@@ -185,7 +185,7 @@ pub(crate) fn reorder_dsp_units(s: &mut State, from: usize, to: usize) {
     apply_dsp(s);
 }
 
-// ---- Audio profiles (named snapshots of the whole DSP chain) ----
+// ---- DSP profiles (named snapshots of the DSP chain) ----
 //
 // The set, its switching and the unique-naming live in `soul_player_host::ProfileSet`
 // (the shared `soul-audio-dsp` crate, reused by the DAP). These wrappers delegate to it,

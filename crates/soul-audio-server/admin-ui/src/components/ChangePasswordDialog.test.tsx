@@ -58,3 +58,20 @@ test("surfaces the server message when the current password is wrong", async () 
     ),
   );
 });
+
+// Regression: the dialog's password fields used to render with wrapping labels,
+// no name, and autoFocus, which tripped password managers into re-selecting the
+// value so the next keystroke overwrote it. They now match UserForm's known-good
+// pattern (explicit label + stable name + autocomplete, no autoFocus).
+test("password fields have explicit labels, stable names, and autocomplete", () => {
+  render(<ChangePasswordDialog onClose={vi.fn()} />);
+  const current = screen.getByLabelText(/current password/i);
+  const next = screen.getByLabelText(/^new password/i);
+  const confirm = screen.getByLabelText(/confirm new password/i);
+  expect(current).toHaveAttribute("name", "current-password");
+  expect(current).toHaveAttribute("autocomplete", "current-password");
+  expect(next).toHaveAttribute("name", "new-password");
+  expect(next).toHaveAttribute("autocomplete", "new-password");
+  expect(confirm).toHaveAttribute("name", "confirm-new-password");
+  expect(confirm).toHaveAttribute("autocomplete", "new-password");
+});

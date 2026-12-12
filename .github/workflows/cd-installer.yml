@@ -172,8 +172,11 @@ jobs:
             sh -c '${{ matrix.prep }} >/dev/null 2>&1 || true; sh /test-install.sh ${{ matrix.mode }} "$0" "$1"' "$EXPECT" "${PREVIOUS#v}"
 
   # No container: the installer mounts a dmg and copies into /Applications,
-  # which only means anything on a real Mac. Both architectures, since the one
-  # universal DMG has to install and run natively on each.
+  # which only means anything on a real Mac. Installs the universal DMG on a
+  # native Apple-silicon runner. x86_64 install + launch is covered by the
+  # release e2e's Rosetta leg (release.yml, --rosetta-installer); there is no
+  # separate macos-15-intel runner any more (GitHub is retiring hosted Intel
+  # macOS, and the release now cross-compiles x86_64 on Apple silicon).
   macos:
     name: macOS dmg (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -184,8 +187,6 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
     steps:
       - uses: actions/checkout@v7.0.1
         with:

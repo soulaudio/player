@@ -679,7 +679,10 @@ fn track_row_inner(
                     start,
                 }
             };
-            st.host.send(cmd);
+            // Route through `dispatch_play`: starting this list as a new context
+            // resets the queue and suppresses the end-of-queue radio; a toggle on the
+            // current track is sent as-is.
+            st.dispatch_play(cmd);
         })
 }
 

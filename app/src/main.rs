@@ -1651,6 +1651,13 @@ struct State {
     /// batch and every top-up. The queue radio badge reads it by resolved id for
     /// its hover tooltip. Only ever holds entries for the radio's own tracks.
     radio_reasons: std::collections::HashMap<u32, String>,
+    /// The track id an explicit new-context start ([`play_context`](State::play_context))
+    /// is waiting to see go live, while that is pending. `maybe_start_radio` holds off
+    /// whenever this is `Some`, so the context swap's transient Playing -> Stopped tick
+    /// (read against the OLD end-of-context snapshot) can't be mistaken for the queue
+    /// ending and start a radio from the context the user just left. Cleared once
+    /// `now_playing_id` reaches it (the swap completed).
+    radio_suppress_start: Option<u32>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1960,6 +1967,7 @@ impl State {
             radio_context: None,
             radio_session: false,
             radio_reasons: std::collections::HashMap::new(),
+            radio_suppress_start: None,
         }
     }
 
@@ -3069,6 +3077,14 @@ impl State {
                 // dragging the seek knob (then the live preview is theirs to keep).
                 let track_changed = self.now_playing_id != t.now_playing_id;
                 self.now_playing_id = t.now_playing_id;
+                // An explicit new-context start (`play_context`) suppresses the radio
+                // auto-start until its chosen track is the one playing; lift the guard
+                // the moment the swap completes so a LATER natural end can radio again.
+                if self.radio_suppress_start.is_some()
+                    && self.radio_suppress_start == self.now_playing_id
+                {
+                    self.radio_suppress_start = None;
+                }
                 self.position_secs = t.position_secs;
                 // Snap the interpolated playhead to the authoritative tick; the frame
                 // poll advances it from here between ticks (see `playhead_interp`).
@@ -3410,7 +3426,66 @@ impl State {
     /// `prev_now_playing` is the track that was playing BEFORE this Stopped tick
     /// cleared `now_playing_id`; it seeds the batch together with the finished
     /// context's played-tracks band (see [`radio_batch`](Self::radio_batch)).
+    /// Start a NEW playback context the user explicitly chose (an album / artist /
+    /// playlist / a track in a list). A user-chosen context fully resets the queue:
+    /// it ends any live radio session and clears the manual Up-Next band (so the
+    /// fresh context never inherits leftover or radio tracks), and it suppresses the
+    /// radio auto-start until the chosen track is actually playing, so the context
+    /// swap's transient Playing -> Stopped tick cannot be mistaken for the queue
+    /// ending and start a radio seeded from the context being left. The radio's OWN
+    /// continuation ([`maybe_start_radio`](State::maybe_start_radio)) sends
+    /// `PlayContext` directly and must NOT route through here.
+    pub(crate) fn play_context(&mut self, ids: Vec<u32>, start: u32) {
+        if ids.is_empty() {
+            return;
+        }
+        // The track we expect to go live; `maybe_start_radio` holds off until it does.
+        self.radio_suppress_start = ids.get(start as usize).copied();
+        self.reset_queue_for_new_context();
+        self.host.send(Command::PlayContext { ids, start });
+    }
+
+    /// Like [`play_context`](State::play_context) but shuffled (the context-menu
+    /// Shuffle). Shuffle picks its own first track, so there is no single id to
+    /// suppress the radio against; the reset (end the radio + clear the queue) still
+    /// applies, and clearing the guard avoids leaving a stale one from a prior start.
+    pub(crate) fn play_shuffled(&mut self, ids: Vec<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.radio_suppress_start = None;
+        self.reset_queue_for_new_context();
+        self.host.send(Command::PlayShuffled { ids });
+    }
+
+    /// Dispatch a card/row play action that is either "toggle the current track" or
+    /// "start this context": a context start routes through [`play_context`] (queue
+    /// reset + radio suppression); a toggle (or any other command) is sent as-is.
+    pub(crate) fn dispatch_play(&mut self, cmd: Command) {
+        match cmd {
+            Command::PlayContext { ids, start } => self.play_context(ids, start),
+            other => self.host.send(other),
+        }
+    }
+
+    /// End any live radio session and clear the manual Up-Next band: the shared reset
+    /// a user-chosen context start performs before issuing its play command, so the
+    /// fresh context starts from an empty queue with no radio lingering.
+    fn reset_queue_for_new_context(&mut self) {
+        self.radio_session = false;
+        self.radio_context = None;
+        self.radio_reasons.clear();
+        self.host.send(Command::ClearQueue);
+    }
+
     fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {
+        // An explicit new-context start ([`play_context`]) is in flight: hold off
+        // until its chosen track is live, so the context swap's transient
+        // Playing -> Stopped is not misread as the queue ending (and a radio started
+        // from the context the user just left). The guard lifts in the Tick handler.
+        if self.radio_suppress_start.is_some() {
+            return;
+        }
         // Must be a genuine Playing -> Stopped transition. `self.playing` is false
         // for both Paused and Stopped, so checking `!self.playing` would spuriously
         // fire on a pause of the context's last track. This heuristic relies on the
@@ -3525,6 +3600,10 @@ impl State {
 pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.now_playing_id = s.now_playing_id.and_then(&map);
     s.media_last_id = s.media_last_id.and_then(&map);
+    // The pending explicit-context-start guard names a track id; keep it pointing
+    // at the same song across the renumber (a ghost clears it, which at worst lets
+    // the next Tick lift the guard early, harmless).
+    s.radio_suppress_start = s.radio_suppress_start.and_then(&map);
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and

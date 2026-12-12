@@ -247,8 +247,7 @@ fn media_card_inner(
                     .cursor(Cursor::Pointer)
                     .center()
                     .on_press(move |st: &mut State| {
-                        st.host
-                            .send(card_play_command(st.now_playing_id, &overlay_ids));
+                        st.dispatch_play(card_play_command(st.now_playing_id, &overlay_ids));
                     })
                     .child(
                         icon(

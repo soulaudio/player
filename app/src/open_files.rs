@@ -10,8 +10,6 @@
 
 use std::path::{Path, PathBuf};
 
-use soul_player_host::Command;
-
 use crate::State;
 
 /// Extensions the player decodes (soul-audio-core + the desktop container dispatch). No
@@ -154,7 +152,7 @@ fn after_scan_failed(s: &mut State, e: anyhow::Error) {
 
 fn play(s: &mut State, ids: Vec<u32>) {
     if !ids.is_empty() {
-        s.host.send(Command::PlayContext { ids, start: 0 });
+        s.play_context(ids, 0);
     }
 }
 

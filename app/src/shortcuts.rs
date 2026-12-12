@@ -1,11 +1,14 @@
 //! The **rebindable keyboard-shortcut table**. One source of truth for the in-window
-//! transport shortcuts: an [`ShortcutAction`] per command, each mapped to a `rune::Chord`
-//! that defaults to the advertised binding and can be overridden by the user (persisted in
+//! shortcuts: a [`ShortcutAction`] per command, each mapped to one or more `rune::Chord`s
+//! that default to the advertised bindings and can be overridden by the user (persisted in
 //! `config.toml`). `handle_key` dispatches through [`Shortcuts::action_for`], and the
 //! Settings -> Keyboard pane edits the same table, so what the pane shows is exactly what
 //! fires. Built on rune's `Chord` model (parse / match / canonical `Display` / conflict
 //! `same_keys` / per-platform `label`), so bindings follow the platform (Ctrl vs the primary
 //! modifier) and round-trip through the config file cleanly.
+//!
+//! An action can carry SEVERAL chords (for example Back is Escape and Backspace); any one of
+//! them fires it, and the Keyboard pane can add or drop individual chords.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
@@ -29,11 +32,16 @@ pub(crate) enum ShortcutAction {
     LyricsSyncEarlier,
     LyricsSyncLater,
     LyricsSyncReset,
+    /// Step back to the previous view (`crate::go_back`). Bound to BOTH Escape and Backspace
+    /// by default, the first multi-chord action; a focused text field consumes Backspace for
+    /// editing before `handle_key` sees it, and Escape first closes any open overlay, so Back
+    /// only fires when neither applies.
+    Back,
 }
 
 impl ShortcutAction {
     /// Every action, in display order.
-    pub(crate) const ALL: [ShortcutAction; 11] = [
+    pub(crate) const ALL: [ShortcutAction; 12] = [
         Self::PlayPause,
         Self::Next,
         Self::Prev,
@@ -45,6 +53,7 @@ impl ShortcutAction {
         Self::LyricsSyncEarlier,
         Self::LyricsSyncLater,
         Self::LyricsSyncReset,
+        Self::Back,
     ];
 
     /// The stable id used as this action's key in the config file. Never change these, old
@@ -62,6 +71,7 @@ impl ShortcutAction {
             Self::LyricsSyncEarlier => "lyrics-sync-earlier",
             Self::LyricsSyncLater => "lyrics-sync-later",
             Self::LyricsSyncReset => "lyrics-sync-reset",
+            Self::Back => "back",
         }
     }
 
@@ -79,63 +89,76 @@ impl ShortcutAction {
             Self::LyricsSyncEarlier => "settings.kbdLyricsEarlier",
             Self::LyricsSyncLater => "settings.kbdLyricsLater",
             Self::LyricsSyncReset => "settings.kbdLyricsReset",
+            Self::Back => "settings.kbdBack",
         }
     }
 
-    /// The default chord string (rune's accelerator grammar), the binding shipped out of the
-    /// box and what "reset" restores.
-    pub(crate) fn default_chord(self) -> &'static str {
+    /// The default chord strings (rune's accelerator grammar), the binding(s) shipped out of
+    /// the box and what "reset" restores. Most actions have one; Back has two.
+    pub(crate) fn default_chords(self) -> &'static [&'static str] {
         match self {
-            Self::PlayPause => "ctrl+space",
-            Self::Next => "ctrl+right",
-            Self::Prev => "ctrl+left",
-            Self::VolumeUp => "ctrl+up",
-            Self::VolumeDown => "ctrl+down",
-            Self::Mute => "ctrl+m",
-            Self::Shuffle => "s",
-            Self::RepeatCycle => "r",
-            Self::LyricsSyncEarlier => "=",
-            Self::LyricsSyncLater => "-",
-            Self::LyricsSyncReset => "0",
+            Self::PlayPause => &["ctrl+space"],
+            Self::Next => &["ctrl+right"],
+            Self::Prev => &["ctrl+left"],
+            Self::VolumeUp => &["ctrl+up"],
+            Self::VolumeDown => &["ctrl+down"],
+            Self::Mute => &["ctrl+m"],
+            Self::Shuffle => &["s"],
+            Self::RepeatCycle => &["r"],
+            Self::LyricsSyncEarlier => &["="],
+            Self::LyricsSyncLater => &["-"],
+            Self::LyricsSyncReset => &["0"],
+            Self::Back => &["escape", "backspace"],
         }
     }
 
-    fn default_parsed(self) -> Chord {
-        Chord::parse(self.default_chord()).expect("a default chord string always parses")
+    fn default_parsed(self) -> Vec<Chord> {
+        self.default_chords()
+            .iter()
+            .map(|s| Chord::parse(s).expect("a default chord string always parses"))
+            .collect()
     }
 }
 
-/// The live keybinding table: every action's default with the user's overrides applied.
+/// The live keybinding table: every action's defaults with the user's overrides applied.
+/// Each action keeps at least one chord (see [`Shortcuts::remove`]).
 #[derive(Clone)]
 pub(crate) struct Shortcuts {
-    binds: BTreeMap<ShortcutAction, Chord>,
+    binds: BTreeMap<ShortcutAction, Vec<Chord>>,
 }
 
 impl Shortcuts {
-    /// Build from persisted overrides (`action-id -> chord string`). An unknown id or an
-    /// unparseable chord falls back to the default, so a stale or hand-edited config never
-    /// leaves an action unbound.
+    /// Build from persisted overrides (`action-id -> chord string`, one or more chords joined
+    /// by `, `). An unknown id, an unparseable chord, or an override that yields no usable
+    /// chord falls back to the default, so a stale or hand-edited config never leaves an
+    /// action unbound.
     pub(crate) fn from_overrides(overrides: &HashMap<String, String>) -> Self {
         let binds = ShortcutAction::ALL
             .into_iter()
             .map(|a| {
-                let chord = overrides
+                let chords = overrides
                     .get(a.id())
-                    .and_then(|s| Chord::parse(s).ok())
+                    .map(|s| {
+                        s.split(',')
+                            .filter_map(|part| Chord::parse(part.trim()).ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|parsed| !parsed.is_empty())
                     .unwrap_or_else(|| a.default_parsed());
-                (a, chord)
+                (a, chords)
             })
             .collect();
         Self { binds }
     }
 
-    /// The chord currently bound to `a`.
-    pub(crate) fn chord(&self, a: ShortcutAction) -> Chord {
-        self.binds[&a]
+    /// The chords currently bound to `a` (at least one).
+    pub(crate) fn chords(&self, a: ShortcutAction) -> &[Chord] {
+        &self.binds[&a]
     }
 
     /// The action `ev` triggers, resolving chords with `platform`'s conventions (pass the
-    /// running platform in the app; a fixed one in tests).
+    /// running platform in the app; a fixed one in tests). Any one of an action's chords fires
+    /// it.
     pub(crate) fn action_for_on(
         &self,
         ev: &KeyEvent,
@@ -143,7 +166,7 @@ impl Shortcuts {
     ) -> Option<ShortcutAction> {
         ShortcutAction::ALL
             .into_iter()
-            .find(|a| self.binds[a].matches_on(ev, platform))
+            .find(|a| self.binds[a].iter().any(|c| c.matches_on(ev, platform)))
     }
 
     /// The action `ev` triggers on the running platform.
@@ -152,7 +175,8 @@ impl Shortcuts {
     }
 
     /// The action already bound to the same keys as `chord` (other than `except`), for a
-    /// conflict warning while rebinding. `None` when `chord` is free.
+    /// conflict warning while rebinding. `None` when `chord` is free. Checks every chord of
+    /// every other action.
     pub(crate) fn conflict(
         &self,
         chord: &Chord,
@@ -161,27 +185,52 @@ impl Shortcuts {
     ) -> Option<ShortcutAction> {
         ShortcutAction::ALL
             .into_iter()
-            .find(|&a| a != except && self.binds[&a].same_keys(chord, platform))
+            .find(|&a| a != except && self.binds[&a].iter().any(|c| c.same_keys(chord, platform)))
     }
 
-    /// Rebind `a` to `chord`.
+    /// Rebind `a` to exactly `chord`, replacing any existing chords. A test-only helper for the
+    /// replace case; production code appends chords via [`Shortcuts::add`] and drops them via
+    /// [`Shortcuts::remove`].
+    #[cfg(test)]
     pub(crate) fn set(&mut self, a: ShortcutAction, chord: Chord) {
-        self.binds.insert(a, chord);
+        self.binds.insert(a, vec![chord]);
     }
 
-    /// Restore `a` to its default.
+    /// Append `chord` to `a`'s bindings, unless an existing chord already resolves to the same
+    /// keys (dedup), so capturing a key the action already has is a no-op.
+    pub(crate) fn add(&mut self, a: ShortcutAction, chord: Chord) {
+        let platform = KeyPlatform::current();
+        let binds = self.binds.entry(a).or_default();
+        if !binds.iter().any(|c| c.same_keys(&chord, platform)) {
+            binds.push(chord);
+        }
+    }
+
+    /// Drop the chord matching `chord` from `a`, but only while more than one remains: an
+    /// action never becomes unbound. A no-op when `a` has a single chord or none match.
+    pub(crate) fn remove(&mut self, a: ShortcutAction, chord: Chord) {
+        let platform = KeyPlatform::current();
+        let binds = self.binds.entry(a).or_default();
+        if binds.len() > 1
+            && let Some(i) = binds.iter().position(|c| c.same_keys(&chord, platform))
+        {
+            binds.remove(i);
+        }
+    }
+
+    /// Restore `a` to its default binding(s).
     pub(crate) fn reset(&mut self, a: ShortcutAction) {
         self.binds.insert(a, a.default_parsed());
     }
 
-    /// Restore every action to its default.
+    /// Restore every action to its defaults.
     pub(crate) fn reset_all(&mut self) {
         for a in ShortcutAction::ALL {
             self.reset(a);
         }
     }
 
-    /// Whether `a` is still bound to its default.
+    /// Whether `a` is still bound to exactly its defaults.
     pub(crate) fn is_default(&self, a: ShortcutAction) -> bool {
         self.binds[&a] == a.default_parsed()
     }
@@ -191,13 +240,22 @@ impl Shortcuts {
         ShortcutAction::ALL.into_iter().all(|a| self.is_default(a))
     }
 
-    /// Only the non-default bindings as `id -> canonical chord string`, so the config stores
-    /// the user's changes, not a frozen copy of the defaults (new defaults then take effect).
+    /// Only the non-default bindings as `id -> canonical chord string(s)` (several chords
+    /// joined by `, `), so the config stores the user's changes, not a frozen copy of the
+    /// defaults (new defaults then take effect). Every action keeps at least one chord, so a
+    /// stored value is never empty.
     pub(crate) fn overrides(&self) -> HashMap<String, String> {
         ShortcutAction::ALL
             .into_iter()
             .filter(|&a| !self.is_default(a))
-            .map(|a| (a.id().to_string(), self.binds[&a].to_string()))
+            .map(|a| {
+                let joined = self.binds[&a]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (a.id().to_string(), joined)
+            })
             .collect()
     }
 }
@@ -307,6 +365,21 @@ mod tests {
     }
 
     #[test]
+    fn back_binds_escape_and_backspace_by_default() {
+        let s = Shortcuts::default();
+        // Both of Back's default chords fire it.
+        assert_eq!(
+            s.action_for_on(&ev(Key::Escape, Mods::default()), PC),
+            Some(ShortcutAction::Back)
+        );
+        assert_eq!(
+            s.action_for_on(&ev(Key::Backspace, Mods::default()), PC),
+            Some(ShortcutAction::Back)
+        );
+        assert_eq!(s.chords(ShortcutAction::Back).len(), 2);
+    }
+
+    #[test]
     fn an_override_replaces_the_default() {
         let mut ov = HashMap::new();
         ov.insert("play-pause".to_string(), "space".to_string());
@@ -317,6 +390,32 @@ mod tests {
             Some(ShortcutAction::PlayPause)
         );
         assert_eq!(s.action_for_on(&ev(text(" "), ctrl()), PC), None);
+    }
+
+    #[test]
+    fn a_multi_chord_override_round_trips() {
+        // An action can carry several chords, joined by `, ` in the config.
+        let mut ov = HashMap::new();
+        ov.insert("play-pause".to_string(), "space, ctrl+p".to_string());
+        let s = Shortcuts::from_overrides(&ov);
+        assert_eq!(s.chords(ShortcutAction::PlayPause).len(), 2);
+        // Either chord fires the action.
+        assert_eq!(
+            s.action_for_on(&ev(text(" "), Mods::default()), PC),
+            Some(ShortcutAction::PlayPause)
+        );
+        assert_eq!(
+            s.action_for_on(&ev(Key::Command('p'), ctrl()), PC),
+            Some(ShortcutAction::PlayPause)
+        );
+        // It round-trips through overrides()/from_overrides unchanged.
+        let ov2 = s.overrides();
+        assert_eq!(
+            ov2.get("play-pause").map(String::as_str),
+            Some("space, ctrl+p")
+        );
+        let s2 = Shortcuts::from_overrides(&ov2);
+        assert_eq!(s2.chords(ShortcutAction::PlayPause).len(), 2);
     }
 
     #[test]
@@ -331,6 +430,24 @@ mod tests {
     }
 
     #[test]
+    fn add_dedups_and_remove_keeps_at_least_one() {
+        let mut s = Shortcuts::default();
+        let esc = Chord::parse("escape").unwrap();
+        let bsp = Chord::parse("backspace").unwrap();
+        // Back ships with both chords.
+        assert_eq!(s.chords(ShortcutAction::Back).len(), 2);
+        // Adding a chord the action already has is a no-op (dedup).
+        s.add(ShortcutAction::Back, esc);
+        assert_eq!(s.chords(ShortcutAction::Back).len(), 2);
+        // Removing one leaves the other.
+        s.remove(ShortcutAction::Back, bsp);
+        assert_eq!(s.chords(ShortcutAction::Back).len(), 1);
+        // Removing the last is refused: an action never becomes unbound.
+        s.remove(ShortcutAction::Back, esc);
+        assert_eq!(s.chords(ShortcutAction::Back).len(), 1);
+    }
+
+    #[test]
     fn conflict_detects_a_chord_already_bound_elsewhere() {
         let s = Shortcuts::default();
         // Ctrl+Left is Prev; trying to assign it to Next flags the conflict.
@@ -341,6 +458,12 @@ mod tests {
         );
         // Re-assigning an action its own current chord is not a conflict.
         assert_eq!(s.conflict(&prev_chord, ShortcutAction::Prev, PC), None);
+        // Backspace is one of Back's chords, so it reports Back as the owner.
+        let bsp = Chord::parse("backspace").unwrap();
+        assert_eq!(
+            s.conflict(&bsp, ShortcutAction::Next, PC),
+            Some(ShortcutAction::Back)
+        );
         // A free chord has no conflict.
         let free = Chord::parse("ctrl+j").unwrap();
         assert_eq!(s.conflict(&free, ShortcutAction::Next, PC), None);

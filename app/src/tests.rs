@@ -367,6 +367,39 @@ fn clicking_the_now_playing_album_opens_that_album() {
     );
 }
 
+/// The album-detail hero subtitle ("Artist . year") links its artist, matching the album
+/// card. The album artist differs from the per-track artist so the hero's name is the one
+/// found (not a track row's artist link).
+#[test]
+fn album_detail_hero_subtitle_artist_is_a_link() {
+    let mut s = State::new(PlayerHandle::offline());
+    let mut t = album_track(1, "Opening");
+    t.album = Some("Aurora".into());
+    t.album_artist = Some("Nova Reef".into()); // the album artist in the hero subtitle
+    t.artist = Some("Studio Guest".into()); // a different per-track artist (the rows)
+    t.artists = Vec::new();
+    s.library = vec![t];
+    s.route = Route::Album;
+    s.open_album = Some(AlbumRef::by_name("Aurora"));
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), env);
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("Nova Reef")
+        .expect("the hero subtitle artist is a findable link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking the hero subtitle artist opens the artist page"
+    );
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Nova Reef"));
+}
+
 /// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
 /// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
 /// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same

@@ -22,7 +22,6 @@ pub(crate) use sections::CRATE_TILES;
 pub(crate) use sections::GENRE_DISC_MAX;
 
 use rune::{Cursor, Cx, Drag, El, Phase, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
-use soul_player_host::Command;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -244,10 +243,7 @@ pub fn home_page(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                     .hover(p.bg.alpha(fx::HOVER_FILL))
                     .press(p.bg.alpha(fx::PRESS_FILL))
                     .on_press(move |st: &mut State| {
-                        st.host.send(Command::PlayContext {
-                            ids: play_ids.to_vec(),
-                            start: 0,
-                        });
+                        st.play_context(play_ids.to_vec(), 0);
                     })
                     .child(
                         row()

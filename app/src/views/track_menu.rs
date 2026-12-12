@@ -432,13 +432,10 @@ fn run_item(st: &mut State, id: &str) {
                 MenuTarget::Track { start, .. } => *start,
                 _ => 0,
             };
-            st.host.send(Command::PlayContext {
-                ids: ids.to_vec(),
-                start,
-            });
+            st.play_context(ids.to_vec(), start);
         }
         "shuffle" => {
-            st.host.send(Command::PlayShuffled { ids: ids.to_vec() });
+            st.play_shuffled(ids.to_vec());
         }
         "play-next" => match &target {
             MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
@@ -633,7 +630,11 @@ mod tests {
         run_item(&mut s, "shuffle");
         assert_eq!(
             s.host.recorded_commands(),
-            vec![Command::PlayShuffled { ids: vec![5, 9, 7] }],
+            // A new (shuffled) context resets the queue first, then plays shuffled.
+            vec![
+                Command::ClearQueue,
+                Command::PlayShuffled { ids: vec![5, 9, 7] }
+            ],
         );
     }
 

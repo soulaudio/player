@@ -335,7 +335,7 @@ fn clicking_the_now_playing_album_opens_that_album() {
     let mut s = State::new(PlayerHandle::offline());
     s.sidebar_collapsed = false;
     let mut t = album_track(1, "Solo");
-    t.album = Some("Glass Cathedral".into());
+    t.album = Some("Album Two".into());
     s.library = vec![t];
     s.now_playing_id = Some(1);
     s.playing = true;
@@ -352,7 +352,7 @@ fn clicking_the_now_playing_album_opens_that_album() {
         "still on Now Playing before the click"
     );
     let (x, y) = rt
-        .find("Glass Cathedral")
+        .find("Album Two")
         .expect("the playing track's album is a findable link");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -363,7 +363,7 @@ fn clicking_the_now_playing_album_opens_that_album() {
     );
     assert_eq!(
         rt.state.open_album.as_ref().map(|r| r.name.as_str()),
-        Some("Glass Cathedral")
+        Some("Album Two")
     );
 }
 
@@ -374,13 +374,13 @@ fn clicking_the_now_playing_album_opens_that_album() {
 fn album_detail_hero_subtitle_artist_is_a_link() {
     let mut s = State::new(PlayerHandle::offline());
     let mut t = album_track(1, "Opening");
-    t.album = Some("Aurora".into());
-    t.album_artist = Some("Nova Reef".into()); // the album artist in the hero subtitle
-    t.artist = Some("Studio Guest".into()); // a different per-track artist (the rows)
+    t.album = Some("Album Two".into());
+    t.album_artist = Some("Artist Two".into()); // the album artist in the hero subtitle
+    t.artist = Some("Artist One".into()); // a different per-track artist (the rows)
     t.artists = Vec::new();
     s.library = vec![t];
     s.route = Route::Album;
-    s.open_album = Some(AlbumRef::by_name("Aurora"));
+    s.open_album = Some(AlbumRef::by_name("Album Two"));
     let env = Env {
         system_dark: true,
         scale: 2.0,
@@ -388,7 +388,7 @@ fn album_detail_hero_subtitle_artist_is_a_link() {
     let mut rt = Runtime::new(s, view, (1200.0, 800.0), env);
     rt.frame(0.0);
     let (x, y) = rt
-        .find("Nova Reef")
+        .find("Artist Two")
         .expect("the hero subtitle artist is a findable link");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -397,7 +397,56 @@ fn album_detail_hero_subtitle_artist_is_a_link() {
         rt.state.route == Route::Artist,
         "clicking the hero subtitle artist opens the artist page"
     );
-    assert_eq!(rt.state.open_artist.as_deref(), Some("Nova Reef"));
+    assert_eq!(rt.state.open_artist.as_deref(), Some("Artist Two"));
+}
+
+/// A track tagged with a single comma-joined ARTIST ("A, B") is ONE artist entity: core
+/// never splits on a comma (it would break real names that legitimately contain one), so
+/// `t.artists` is empty and the row shows one link. Clicking it must still navigate to a
+/// POPULATED artist page for "A, B" (its hero + Play All render), never the blank fallback,
+/// so even this ambiguous tag never dead-ends.
+#[test]
+fn comma_joined_artist_navigates_to_a_populated_page() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut solo = album_track(1, "Track One");
+    solo.artist = Some("Artist One".into());
+    solo.artists = Vec::new();
+    let mut collab = album_track(2, "Track Two");
+    collab.artist = Some("Artist Two, Artist Three".into()); // a single comma-joined field, no multi-value tag
+    collab.artists = Vec::new();
+    s.library = vec![solo, collab];
+    s.route = Route::Library;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("Artist Two, Artist Three")
+        .expect("the comma-joined artist is a findable link on the row");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    // The artist grouping warms off-thread on a cold visit; settle so the detail page
+    // resolves rather than painting its skeleton.
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking the comma-joined artist opens an artist page"
+    );
+    assert_eq!(
+        rt.state.open_artist.as_deref(),
+        Some("Artist Two, Artist Three")
+    );
+    assert!(
+        rt.find("artist-play-all").is_some(),
+        "the artist page is populated (hero + Play All), not a blank fallback"
+    );
 }
 
 /// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs

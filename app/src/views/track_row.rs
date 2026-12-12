@@ -1053,7 +1053,7 @@ mod tests {
             )
         }
         let mut t = probe_track();
-        t.album = Some("Moonlit Harbor".into()); // a distinctive, findable name
+        t.album = Some("Album Two".into()); // a distinctive, findable name
         let mut s = State::new(PlayerHandle::offline());
         s.library = vec![t];
         let mut rt = Runtime::new(
@@ -1071,7 +1071,7 @@ mod tests {
             "not on the album page yet"
         );
         let (x, y) = rt
-            .find("Moonlit Harbor")
+            .find("Album Two")
             .expect("the album name is a findable link");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -1082,7 +1082,7 @@ mod tests {
         );
         assert_eq!(
             rt.state.open_album.as_ref().map(|r| r.name.as_str()),
-            Some("Moonlit Harbor"),
+            Some("Album Two"),
             "and opens the clicked album",
         );
     }

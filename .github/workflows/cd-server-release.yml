@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      # No setup-qemu-action: each arch builds natively on its own runner.
+      # No QEMU emulation layer: each arch builds natively on its own runner.
       - uses: docker/setup-buildx-action@v3.11.1
       - name: Log in to GHCR
         if: needs.guard.outputs.dry_run == 'false'

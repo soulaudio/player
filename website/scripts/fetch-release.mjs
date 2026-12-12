@@ -35,45 +35,72 @@ const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'soul-aud
 if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
 
 const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers });
-if (!res.ok) {
+
+// A repo with no "latest" release yet makes /releases/latest return 404: either
+// it is brand new, or its only releases are drafts/prereleases (the server's tag
+// is published `--latest=false`, so it never becomes "latest"). That is NOT a
+// build failure. The site should ship a plainer page with no download buttons
+// until the first desktop release publishes, at which point release.yml
+// redeploys it. The download template already drops any platform whose asset is
+// absent, so an empty download set renders cleanly. Any OTHER non-OK status
+// (rate limit, 5xx, ...) is a real error and still fails the build loudly.
+let release = null;
+if (res.status === 404) {
+  console.warn(`no published "latest" release for ${REPO} yet; building the site with no downloads`);
+} else if (!res.ok) {
   throw new Error(`GitHub returned ${res.status} ${res.statusText} for the latest release of ${REPO}`);
+} else {
+  release = await res.json();
 }
-const release = await res.json();
 
 const downloads = [];
-const missing = [];
-for (const want of WANTED) {
-  const asset = release.assets.find((a) => want.match(a.name));
-  if (!asset) {
-    missing.push(want.id);
-    continue;
+if (release) {
+  const missing = [];
+  for (const want of WANTED) {
+    const asset = release.assets.find((a) => want.match(a.name));
+    if (!asset) {
+      missing.push(want.id);
+      continue;
+    }
+    downloads.push({
+      id: want.id,
+      os: want.os,
+      label: want.label,
+      arch: want.arch,
+      name: asset.name,
+      url: asset.browser_download_url,
+      size: asset.size,
+    });
   }
-  downloads.push({
-    id: want.id,
-    os: want.os,
-    label: want.label,
-    arch: want.arch,
-    name: asset.name,
-    url: asset.browser_download_url,
-    size: asset.size,
-  });
+
+  // A release that exists but is missing an expected asset is still a hard error:
+  // it means the pipeline renamed something or published incompletely, and a dead
+  // download button must never ship. (This only applies once there IS a release.)
+  if (missing.length) {
+    throw new Error(
+      `release ${release.tag_name} has no asset matching: ${missing.join(', ')}. ` +
+        `Either the pipeline renamed something, or the release is incomplete.`,
+    );
+  }
 }
 
-if (missing.length) {
-  throw new Error(
-    `release ${release.tag_name} has no asset matching: ${missing.join(', ')}. ` +
-      `Either the pipeline renamed something, or the release is incomplete.`,
-  );
-}
-
-const data = {
-  version: release.tag_name.replace(/^v/, ''),
-  tag: release.tag_name,
-  published: release.published_at,
-  releaseUrl: release.html_url,
-  checksums: release.assets.find((a) => a.name === 'SHA256SUMS')?.browser_download_url ?? null,
-  downloads,
-};
+const data = release
+  ? {
+      version: release.tag_name.replace(/^v/, ''),
+      tag: release.tag_name,
+      published: release.published_at,
+      releaseUrl: release.html_url,
+      checksums: release.assets.find((a) => a.name === 'SHA256SUMS')?.browser_download_url ?? null,
+      downloads,
+    }
+  : {
+      version: null,
+      tag: null,
+      published: null,
+      releaseUrl: `https://github.com/${REPO}/releases`,
+      checksums: null,
+      downloads,
+    };
 
 await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, `${JSON.stringify(data, null, 2)}\n`);
@@ -86,4 +113,8 @@ const MARKER = resolve(HERE, '../public/version.json');
 await mkdir(dirname(MARKER), { recursive: true });
 await writeFile(MARKER, `${JSON.stringify({ version: data.version, tag: data.tag }, null, 2)}\n`);
 
-console.log(`release ${data.tag}: ${downloads.length} downloads -> src/data/release.json`);
+console.log(
+  release
+    ? `release ${data.tag}: ${downloads.length} downloads -> src/data/release.json`
+    : `no release yet: 0 downloads -> src/data/release.json`,
+);

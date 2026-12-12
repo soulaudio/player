@@ -12475,10 +12475,13 @@ fn the_artist_detail_lists_tracks_with_play_all_and_back() {
     click(&mut rt, "artist-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays only this artist's tracks, from the top"
     );
 }
@@ -12994,10 +12997,13 @@ fn the_genre_detail_lists_tracks_with_play_all_and_back() {
     click(&mut rt, "genre-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays only this genre's tracks, from the top"
     );
 }
@@ -13438,10 +13444,13 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
     click(&mut rt, "home-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play all plays the whole library from the top"
     );
 }
@@ -13542,10 +13551,13 @@ fn clicking_the_card_play_button_plays_without_navigating() {
     click(&mut rt, "play-btn");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "the play button plays the album"
     );
     assert!(
@@ -13586,10 +13598,13 @@ fn the_album_detail_page_lists_tracks_with_play_and_back() {
     click(&mut rt, "track-2");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 1
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 1
+            }
+        ],
         "clicking a track plays the album from that position"
     );
     click(&mut rt, "detail-back");
@@ -13692,10 +13707,13 @@ fn the_album_detail_play_all_plays_from_the_top() {
     click(&mut rt, "album-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays the album from the top"
     );
 }
@@ -13719,10 +13737,13 @@ fn the_album_detail_play_all_plays_the_album() {
     click(&mut rt, "album-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays the album from the top"
     );
 }
@@ -13767,10 +13788,13 @@ fn clicking_a_non_playing_track_row_plays_it() {
     click(&mut rt, "track-2"); // not the current track
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 1
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 1
+            }
+        ],
         "clicking another row plays the library from that track"
     );
 }
@@ -17738,7 +17762,8 @@ fn album_menu_playback_acts_on_every_album_track() {
     assert!(
         matches!(
             rt.state.host.recorded_commands().as_slice(),
-            [Command::PlayContext { ids, start: 0 }] if ids.as_slice() == [10, 20, 30]
+            [Command::ClearQueue, Command::PlayContext { ids, start: 0 }]
+                if ids.as_slice() == [10, 20, 30]
         ),
         "Play starts the whole album from the top"
     );
@@ -20851,6 +20876,110 @@ fn playing_another_context_clears_the_radio_session() {
     assert!(
         !rt.state.radio_session,
         "playing another context ends the radio session"
+    );
+}
+
+/// THE BUG: sitting on the LAST track of a context, explicitly starting a NEW
+/// context (clicking an album / artist / playlist) must NOT kick into radio. The
+/// context swap momentarily stops the deck, and that Playing -> Stopped tick lands
+/// while the stale end-of-context snapshot (at the last track, queue empty) is
+/// still live, which the radio trigger would otherwise read as "the queue ended".
+/// `play_context` suppresses the auto-start until the chosen track is playing.
+#[test]
+fn starting_a_new_context_from_the_last_track_starts_no_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Sit on the last track with the queue exhausted (the end-of-context snapshot).
+    let last = *ids.last().unwrap();
+    rt.state.now_playing_id = Some(last);
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: ids.len() as u32 - 1,
+        context_len: ids.len() as u32,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    // The user explicitly starts a DIFFERENT context (a foreign album).
+    let foreign = vec![9_001u32, 9_002, 9_003];
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.play_context(foreign.clone(), 0);
+    // The swap's transient stop: a Stopped tick while the stale snapshot is live.
+    let prev_playing = rt.state.playing;
+    let prev_now = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing, prev_now);
+    // The only context started is the user's foreign one, no radio batch alongside.
+    let started: Vec<Vec<u32>> = rt.state.host.recorded_commands()[before..]
+        .iter()
+        .filter_map(|c| match c {
+            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec![foreign],
+        "the only context started is the user's; no radio batch is generated"
+    );
+    assert!(
+        !rt.state.radio_session,
+        "an explicit new context starts no radio session"
+    );
+}
+
+/// A new context fully resets the queue: starting one clears the manual Up-Next
+/// band (so the fresh context does not inherit leftover / radio tracks), and the
+/// clear is issued before the context so it starts from an empty queue.
+#[test]
+fn starting_a_new_context_clears_the_manual_queue() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.play_context(vec![1, 2, 3], 0);
+    let cmds = s.host.recorded_commands();
+    let clear = cmds.iter().position(|c| matches!(c, Command::ClearQueue));
+    let play = cmds
+        .iter()
+        .position(|c| matches!(c, Command::PlayContext { .. }));
+    assert!(
+        clear.is_some(),
+        "starting a new context clears the manual Up-Next queue"
+    );
+    assert!(
+        play.is_some() && clear < play,
+        "the queue is cleared before the new context starts"
+    );
+}
+
+/// `play_context` arms the radio suppression on the track it is about to start,
+/// and the suppression lifts once that track is actually the now-playing one (the
+/// swap completed), so a LATER natural end of the new context can radio normally.
+#[test]
+fn play_context_arms_and_lifts_the_radio_suppression() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.play_context(vec![42, 43], 0);
+    assert_eq!(
+        s.radio_suppress_start,
+        Some(42),
+        "play_context arms suppression on the chosen first track"
+    );
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: Some(42),
+        position_secs: 0.0,
+        duration_secs: Some(100.0),
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.radio_suppress_start, None,
+        "suppression lifts once the chosen track is actually playing"
     );
 }
 

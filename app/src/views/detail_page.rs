@@ -332,10 +332,7 @@ pub(crate) fn play_all_pill(key: &str, ids: Vec<u32>, p: &Palette) -> El {
         .hover(p.bg.alpha(fx::HOVER_FILL))
         .press(p.bg.alpha(fx::PRESS_FILL))
         .on_press(move |st: &mut State| {
-            st.host.send(Command::PlayContext {
-                ids: ids.clone(),
-                start: 0,
-            });
+            st.play_context(ids.clone(), 0);
         })
         .child(
             row()

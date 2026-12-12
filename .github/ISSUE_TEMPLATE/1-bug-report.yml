@@ -11,6 +11,18 @@ body:
         **If you can reach the app, the fastest path is Settings → About → "Report a
         problem".** It fills most of this in for you (version, OS, a home-dir-redacted
         recent log) and opens a pre-filled issue. This form is the same thing by hand.
+  - type: checkboxes
+    id: before-you-submit
+    attributes:
+      label: Before you submit
+      description: A couple of quick checks that save everyone time.
+      options:
+        - label: I searched the [existing issues](https://github.com/soulaudio/player/issues?q=is%3Aissue) and did not find this already reported.
+          required: true
+        - label: This is a bug, not a security report. Security issues follow [SECURITY.md](https://github.com/soulaudio/player/blob/main/SECURITY.md) privately, not a public issue.
+          required: true
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/soulaudio/player/blob/main/CODE_OF_CONDUCT.md).
+          required: true
   - type: textarea
     id: what-happened
     attributes:

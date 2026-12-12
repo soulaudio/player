@@ -638,6 +638,77 @@ pub(crate) fn kind_chip_label(kind: BandKind) -> &'static str {
     }
 }
 
+/// A stable string id for a band shape: the dropdown option id, round-tripping
+/// through [`band_kind_from_id`].
+pub(crate) fn band_kind_id(kind: BandKind) -> &'static str {
+    match kind {
+        BandKind::LowShelf => "lowshelf",
+        BandKind::Peaking => "peaking",
+        BandKind::HighShelf => "highshelf",
+        BandKind::LowCut => "lowcut",
+        BandKind::HighCut => "highcut",
+        BandKind::Notch => "notch",
+    }
+}
+
+/// Parse a [`band_kind_id`] back to its [`BandKind`].
+pub(crate) fn band_kind_from_id(id: &str) -> Option<BandKind> {
+    Some(match id {
+        "lowshelf" => BandKind::LowShelf,
+        "peaking" => BandKind::Peaking,
+        "highshelf" => BandKind::HighShelf,
+        "lowcut" => BandKind::LowCut,
+        "highcut" => BandKind::HighCut,
+        "notch" => BandKind::Notch,
+        _ => return None,
+    })
+}
+
+/// All band shapes as `(id, label)` choices for the type dropdown, in the same order
+/// the click-cycle steps through them.
+pub(crate) fn band_kind_options() -> Vec<(String, String)> {
+    [
+        BandKind::LowShelf,
+        BandKind::Peaking,
+        BandKind::HighShelf,
+        BandKind::LowCut,
+        BandKind::HighCut,
+        BandKind::Notch,
+    ]
+    .into_iter()
+    .map(|k| (band_kind_id(k).to_string(), kind_chip_label(k).to_string()))
+    .collect()
+}
+
+/// If `key` is a band type-chip dropdown key (`eq-band-type-{unit}-{band}`), the
+/// `(unit, band)` it targets.
+pub(crate) fn parse_eq_band_type_key(key: &str) -> Option<(usize, usize)> {
+    let (u, b) = key.strip_prefix("eq-band-type-")?.split_once('-')?;
+    Some((u.parse().ok()?, b.parse().ok()?))
+}
+
+/// The shape-picker dropdown panel for whichever band type chip was right-clicked
+/// (its key is the open dropdown), mounted on the settings overlay layer. `None`
+/// when no band type chip is open. Picking a shape sets that band to it.
+pub(crate) fn eq_band_kind_panel(s: &State, p: &Palette) -> Option<El> {
+    let key = s.open_dropdown.as_deref()?;
+    let (unit, band) = parse_eq_band_type_key(key)?;
+    let selected = band_kind_id(unit_bands(s, unit).get(band)?.kind).to_string();
+    Some(dropdown::panel(
+        key,
+        &band_kind_options(),
+        &selected,
+        None,
+        move |st: &mut State, id: &str| {
+            if let Some(kind) = band_kind_from_id(id) {
+                set_eq_band_kind(st, unit, band, kind);
+            }
+        },
+        None,
+        p,
+    ))
+}
+
 /// A small chip-style button for the editor rows.
 pub(crate) fn chip_btn(
     key: String,
@@ -986,13 +1057,26 @@ pub(crate) fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile:
         (p.muted, p.text_secondary)
     };
     let enabled = band.enabled;
-    let type_chip = chip_btn(
-        format!("eq-band-type-{unit}-{i}"),
-        kind_chip_label(band.kind).to_string(),
-        p.muted,
-        p.fg,
-        move |st| cycle_eq_band_kind(st, unit, i),
-    );
+    // Shape chip: left-click cycles to the next shape (quick tweak); right-click opens
+    // a dropdown of ALL shapes to pick one directly (anchored to this chip's key, panel
+    // mounted via `eq_band_kind_panel` on the overlay layer).
+    let type_chip = text(kind_chip_label(band.kind).to_string())
+        .font(type_::LABEL)
+        .px(space::SNUG)
+        .py(space::XXS)
+        .radius(radius::SM)
+        .key(format!("eq-band-type-{unit}-{i}"))
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .fill(p.muted)
+        .color(p.fg)
+        .on_press(move |st: &mut State| cycle_eq_band_kind(st, unit, i))
+        .on_secondary_press(
+            move |st: &mut State, _press: rune::PointerPress, _tx: &mut Tx| {
+                crate::toggle_dropdown(st, &format!("eq-band-type-{unit}-{i}"));
+            },
+        );
     let enable = chip_btn(
         format!("eq-band-en-{unit}-{i}"),
         if enabled { "On" } else { "Off" }.into(),

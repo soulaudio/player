@@ -2,15 +2,35 @@
 // URL) showing the album cover plus the full metadata, the resolved file path,
 // and size.
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import { ApiError, getTrack } from "../api";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { ApiError, getTrack, removeTrack } from "../api";
+import { useAuth } from "../auth";
 import AlbumCover from "../components/AlbumCover";
+import ConfirmDialog from "../components/ConfirmDialog";
+import Modal from "../components/Modal";
 import { formatBytes, formatDuration } from "../format";
 import { useT } from "../i18n";
 import type { TrackDetail } from "../types";
 
 function describe(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
+}
+
+function TrashIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="h-4 w-4"
+      aria-hidden="true"
+    >
+      <path d="M4 7h16M10 11v6M14 11v6M5 7l1 13a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-13M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" />
+    </svg>
+  );
 }
 
 function BackLink() {
@@ -51,9 +71,15 @@ function DetailRow({ label, value }: { label: string; value: string }) {
 export default function LibraryTrack() {
   const { t } = useT();
   const { id } = useParams();
+  const navigate = useNavigate();
+  const { caps } = useAuth();
+  const canManage = caps.has("library:manage") || caps.has("*");
   const trackId = Number(id);
   const [track, setTrack] = useState<TrackDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -64,6 +90,18 @@ export default function LibraryTrack() {
       live = false;
     };
   }, [trackId, t]);
+
+  async function handleDelete() {
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await removeTrack(trackId);
+      navigate("/library");
+    } catch (e) {
+      setDeleteError(describe(e, t("library.deleteError")));
+      setDeleting(false);
+    }
+  }
 
   const dash = "-";
   return (
@@ -94,6 +132,19 @@ export default function LibraryTrack() {
                 {track.artist ?? dash}
               </p>
             </div>
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteError(null);
+                  setConfirming(true);
+                }}
+                className="ml-auto inline-flex shrink-0 items-center gap-1.5 self-start rounded border border-danger/40 px-3 py-1.5 text-sm font-medium text-danger hover:bg-danger/10"
+              >
+                <TrashIcon />
+                {t("library.deleteTrack")}
+              </button>
+            )}
           </div>
 
           <div className="flex flex-col divide-y divide-border rounded border border-border bg-card px-4">
@@ -134,6 +185,29 @@ export default function LibraryTrack() {
             </div>
           </div>
         </div>
+      )}
+
+      {confirming && track && (
+        <Modal
+          title={t("library.deleteTrack")}
+          onClose={() => {
+            if (!deleting) {
+              setConfirming(false);
+            }
+          }}
+        >
+          <ConfirmDialog
+            danger
+            message={t("library.deleteTrackConfirm", {
+              title: track.title ?? t("library.unknownTitle"),
+            })}
+            confirmLabel={t("library.deleteTrack")}
+            pending={deleting}
+            error={deleteError}
+            onConfirm={handleDelete}
+            onCancel={() => setConfirming(false)}
+          />
+        </Modal>
       )}
     </div>
   );

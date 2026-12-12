@@ -136,6 +136,39 @@ fn test_router_scan_pending() -> (Router, tempfile::TempDir) {
     (native::router(state), dir)
 }
 
+/// Like [`test_router`] but scans and manages `root` (a writable directory the
+/// caller owns) instead of the shared, read-only `testdata/`, so destructive
+/// tests (delete) operate only on throwaway copies and can never corrupt the
+/// committed fixtures. Returns the router, the state-dir `TempDir` guard, and
+/// the `Services` handle (to look up a track id / album key directly).
+fn test_router_over(root: PathBuf) -> (Router, tempfile::TempDir, Arc<AppServices>) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SwappableIndex::scan(vec![root.clone()]).expect("scan temp root");
+    let users = FileUsers::open(&dir.path().join("users.json")).expect("open user store");
+    users.add_user("u", "p", &[]).expect("seed test user"); // first user -> full admin
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &dir.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots = test_roots_store(dir.path(), vec![root]);
+    let state = AppState::new(
+        services.clone(),
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots,
+    );
+    (native::router(state), dir, services)
+}
+
 /// `base64url_no_pad(sha256(verifier))`: the PKCE `S256` code-challenge
 /// derivation (RFC 7636 §4.2), computed inline for tests rather than
 /// depending on a `pub` helper in `soul_audio_server::auth::oauth` (that module
@@ -2218,6 +2251,19 @@ fn upload_fixture() -> UploadFixture {
 /// and a `file` field (`filename`, raw `bytes`), returning it alongside the
 /// matching `Content-Type` header value.
 fn multipart_upload(root: Option<&str>, filename: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    multipart_upload_full(root, None, None, filename, bytes)
+}
+
+/// Like [`multipart_upload`] but also emits optional `subpath` and `rescan` text
+/// fields, so the folder-upload (`subpath`) and batch-defer (`rescan=false`)
+/// paths through the adapter can be exercised end to end.
+fn multipart_upload_full(
+    root: Option<&str>,
+    subpath: Option<&str>,
+    rescan: Option<bool>,
+    filename: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
     const BOUNDARY: &str = "----soul-audio-server-test-boundary----";
     let mut body = Vec::new();
     if let Some(root) = root {
@@ -2226,6 +2272,27 @@ fn multipart_upload(root: Option<&str>, filename: &str, bytes: &[u8]) -> (String
                 "--{BOUNDARY}\r\n\
                  Content-Disposition: form-data; name=\"root\"\r\n\r\n\
                  {root}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(subpath) = subpath {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"subpath\"\r\n\r\n\
+                 {subpath}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    if let Some(rescan) = rescan {
+        let value = if rescan { "true" } else { "false" };
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"rescan\"\r\n\r\n\
+                 {value}\r\n"
             )
             .as_bytes(),
         );
@@ -2266,6 +2333,95 @@ async fn post_upload(
         )
         .await
         .unwrap()
+}
+
+/// POST a hand-built multipart upload with optional `subpath`/`rescan` fields.
+async fn post_upload_full(
+    router: &Router,
+    token: &str,
+    root: Option<&str>,
+    subpath: Option<&str>,
+    rescan: Option<bool>,
+    filename: &str,
+    bytes: &[u8],
+) -> axum::response::Response {
+    let (content_type, body) = multipart_upload_full(root, subpath, rescan, filename, bytes);
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/api/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// `rescan=false` (what the admin UI sends for every file in a batch) still
+/// places the file, but reports a null index version and does NOT bump the
+/// served index, so the caller can issue one rescan when the batch drains.
+#[tokio::test]
+async fn upload_with_rescan_false_places_the_file_without_bumping_the_index() {
+    let fx = upload_fixture();
+    let admin_token = login(&fx.router).await;
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let before = fetch_index_version(&fx.router, &admin_token).await;
+    let resp = post_upload_full(
+        &fx.router,
+        &uploader_token,
+        None,
+        None,
+        Some(false),
+        "deferred.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "uploaded");
+    assert!(
+        body["index_version"].is_null(),
+        "rescan=false must defer indexing, got {body}"
+    );
+    assert!(
+        fx.root.join("deferred.flac").is_file(),
+        "the file is still placed on disk"
+    );
+    let after = fetch_index_version(&fx.router, &admin_token).await;
+    assert_eq!(
+        after, before,
+        "a deferred upload must not bump the served index version"
+    );
+}
+
+/// A `subpath` (what a folder drop sends per file) recreates the folder layout
+/// under the managed root.
+#[tokio::test]
+async fn upload_with_a_subpath_lands_under_the_subfolder() {
+    let fx = upload_fixture();
+    let uploader_token = login_as(&fx.router, "uploader", "p").await;
+
+    let resp = post_upload_full(
+        &fx.router,
+        &uploader_token,
+        None,
+        Some("Artist/Album"),
+        None,
+        "01.flac",
+        b"fake flac bytes",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let placed = fx.root.join("Artist").join("Album").join("01.flac");
+    assert!(
+        placed.is_file(),
+        "a subpath upload must recreate the folder layout under the root"
+    );
 }
 
 /// A `library:upload`-capped token uploads a tiny `.flac`: `200 Uploaded`,
@@ -2817,4 +2973,107 @@ async fn metrics_served_as_prometheus_text_with_the_token() {
         body.contains("soul_audio_server_http_responses_total"),
         "exposition includes the response counter"
     );
+}
+
+#[tokio::test]
+async fn admin_delete_track_removes_the_file_then_404s_on_an_unknown_id() {
+    // A writable root holding one real audio file copied out of testdata, so the
+    // delete acts on a throwaway copy and never touches the shared fixtures.
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path().to_path_buf();
+    let copied = root.join("tone.flac");
+    std::fs::copy(testdata_dir().join("tone.flac"), &copied).expect("copy fixture");
+
+    let (router, _guard, services) = test_router_over(root.clone());
+    let token = login(&router).await;
+    let id = services.index.snapshot().track_views()[0].id;
+    assert!(
+        copied.exists(),
+        "the file is present and indexed before delete"
+    );
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/admin/api/library/tracks/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "removed");
+    assert_eq!(body["removed"], 1);
+    assert!(!copied.exists(), "the file is deleted from disk");
+
+    // The live rescan dropped the track, so a repeat delete of that id is a 404.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/admin/api/library/tracks/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_delete_album_removes_its_track_and_owned_cover_then_prunes() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path().to_path_buf();
+    let album = root.join("Album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::copy(testdata_dir().join("meta.flac"), album.join("01.flac")).expect("copy fixture");
+    // A sidecar cover the album-delete should sweep once the dir is emptied of
+    // audio (the album fully owns this directory).
+    std::fs::write(album.join("cover.jpg"), b"img").unwrap();
+
+    let (router, _guard, services) = test_router_over(root.clone());
+    let token = login(&router).await;
+    let album_key = services.index.snapshot().track_views()[0].album_key;
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/admin/api/library/albums/{album_key}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(body["output"], "removed");
+    assert!(!album.join("01.flac").exists(), "the track file is gone");
+    assert!(
+        !album.join("cover.jpg").exists(),
+        "the owned sidecar cover is swept with the album"
+    );
+    assert!(!album.exists(), "the emptied album directory is pruned");
+    assert!(root.exists(), "the managed root itself is never pruned");
+
+    // An unknown album key is a 404.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/admin/api/library/albums/4294967295")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

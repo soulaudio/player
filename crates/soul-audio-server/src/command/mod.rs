@@ -15,11 +15,15 @@ use serde::Deserialize;
 /// before the `Upload` command re-checks it against the spooled file's size.
 pub use library::MAX_UPLOAD_BYTES;
 
-/// The audio-extension allowlist check, re-exported so the HTTP adapter
-/// (`proto::native`) can reject a non-audio upload before spooling its body
-/// to disk, reusing the same allowlist the `Upload` command re-checks later
-/// (defense in depth).
+/// The audio-extension allowlist check, re-exported so the folder browser
+/// (`query::list_folder`) can flag which entries are playable tracks.
 pub(crate) use library::is_audio_ext;
+
+/// The upload allowlist check (audio plus companion art/lyrics/cue), re-exported
+/// so the HTTP adapter (`proto::native`) can reject an unsupported upload before
+/// spooling its body to disk, reusing the same allowlist the `Upload` command
+/// re-checks later (defense in depth).
+pub(crate) use library::is_uploadable_ext;
 
 /// The unsafe-filename-character check (an NTFS alternate-data-stream colon
 /// or a control character), re-exported so the HTTP adapter (`proto::native`)
@@ -178,6 +182,17 @@ pub enum AdminCommand {
         #[serde(default)]
         subpath: Option<std::path::PathBuf>,
     },
+    /// Delete one or more files from the managed library, then rescan. The
+    /// paths are set by the adapter (resolved from an album or track id via the
+    /// live index) or a CLI operator; they are never taken from an HTTP JSON
+    /// body (`#[serde(skip)]`), so a `/command` caller cannot ask the server to
+    /// delete an arbitrary server-side path. Each path must resolve inside a
+    /// managed root; emptied directories are pruned.
+    LibraryRemove {
+        /// The files to delete (CLI positional paths, or adapter-resolved).
+        #[serde(skip)]
+        paths: Vec<std::path::PathBuf>,
+    },
     /// Report server version, user/root counts, and (when served over HTTP)
     /// live uptime and `/v0` metrics.
     Status,
@@ -219,6 +234,13 @@ pub enum CommandOutput {
     Uploaded {
         /// The path the file was stored at.
         path: std::path::PathBuf,
+        /// The new index version if a live rescan ran, else `None` (CLI: applies on restart).
+        index_version: Option<u64>,
+    },
+    /// Files were removed from the library and (when live) the index rebuilt.
+    Removed {
+        /// How many files were actually deleted (a missing file counts as 0).
+        removed: usize,
         /// The new index version if a live rescan ran, else `None` (CLI: applies on restart).
         index_version: Option<u64>,
     },
@@ -274,6 +296,7 @@ impl AdminCommand {
             | AdminCommand::RootsList
             | AdminCommand::RootsAdd { .. }
             | AdminCommand::RootsRemove { .. }
+            | AdminCommand::LibraryRemove { .. }
             | AdminCommand::Status => Capability::LibraryManage,
             AdminCommand::Upload { .. } => Capability::LibraryUpload,
         }
@@ -301,6 +324,7 @@ impl AdminCommand {
                 root,
                 subpath,
             } => library::upload(ctx, &source, root.as_deref(), subpath.as_deref()),
+            AdminCommand::LibraryRemove { paths } => library::remove(ctx, &paths),
             AdminCommand::Status => library::status(ctx),
         }
     }
@@ -556,6 +580,10 @@ mod tests {
             CommandOutput::Uploaded {
                 path: std::path::PathBuf::from("/music/track.flac"),
                 index_version: Some(3),
+            },
+            CommandOutput::Removed {
+                removed: 2,
+                index_version: Some(4),
             },
             CommandOutput::Status {
                 version: "0.1.0".into(),

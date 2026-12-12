@@ -184,16 +184,15 @@ fn media_card_inner(
         // avatar); once a real image is set the card reads as a plain photo.
         cover_from_path(s, path, card_w, corner, p, scale)
     } else if spec.circular {
-        // Artist avatar: real art, else the artist-seeded generated cover. The person
-        // silhouette + scrim below read on top of it (matching the artist detail hero, which
-        // draws the SAME avatar unblurred). NO live `.blur()`: a per-element Gaussian blur
-        // composites the card to an offscreen render target plus a blur-scratch texture, and in
-        // the VIRTUALIZED grid that windows 100+ cards (churned on scroll and exit transitions)
-        // Rune's layer-target pool grows to the peak concurrent blur count and never shrinks -
-        // hundreds of MB of GPU-shared memory per Artists visit (measured: the page held 1.4 GB
-        // / 570 MB GPU-shared with the blur, 372 MB / 109 MB without). The scrim already dims the
-        // art behind the glyph, so the blur bought almost nothing visually. Guarded by
-        // `artists::tests::artist_grid_cards_do_not_live_blur`.
+        // Artist avatar: real art, else the artist-seeded generated cover, drawn SOFT so the person
+        // silhouette + scrim read on top of it (the look the original's artist cards got from a blur).
+        // `artist_cover` bakes the softness into a small UPSCALED texture rather than a live `.blur()`:
+        // a per-element blur composites the card to an offscreen render target + blur scratch, and in
+        // the VIRTUALIZED grid (100+ cards churned on scroll and exit transitions) Rune's layer-target
+        // pool grows to the peak concurrent blur count and never shrinks - ~1 GB of GPU-shared memory
+        // per Artists visit (measured: 1.4 GB / 570 MB GPU-shared with the blur, far less without).
+        // The upscale IS the blur, with no render target and a fraction of the texture bytes. Guarded
+        // by `artists::tests::artist_grid_cards_do_not_live_blur`.
         artist_cover(s, spec.cover_id, &spec.title, card_w, corner, p, scale)
     } else if let Some(album) = spec.album.filter(|_| spec.remote_source.is_some()) {
         // A REMOTE album card: `host.art` has no local file to read for a remote track, so

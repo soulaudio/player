@@ -453,6 +453,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .on_scroll_offset(|at| crate::scroll::record("genre-tracks-scroll", at.offset[1]))
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)

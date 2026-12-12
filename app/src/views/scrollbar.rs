@@ -170,9 +170,11 @@ pub(crate) fn attach(
     let drag_key = key.to_string();
     let hover_key = key.to_string();
     let vkey = viewport_key.to_string();
+    let record_key = viewport_key.to_string();
     viewport
         .on_hover_change_any(move |inside, _tx| set_vis(&hover_key, Some(inside), None))
         .on_scroll_offset(move |at| {
+            crate::scroll::record(&record_key, at.offset[1]);
             SCROLL_GEOM.with(|m| {
                 m.borrow_mut().insert(geom_key.clone(), at);
             });

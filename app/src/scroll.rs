@@ -13,7 +13,6 @@ use crate::Route;
 /// The scroll viewport key for a route's primary list/grid, or None for a route with
 /// no single list to remember (Home, Settings). Keys match each view's scroll
 /// container (albums_page "albums-scroll", library "tracks", etc.).
-#[allow(dead_code)]
 pub(crate) fn scroll_key_for(route: Route) -> Option<&'static str> {
     Some(match route {
         Route::Albums => "albums-scroll",

@@ -6365,7 +6365,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The rebindable transport shortcuts, dispatched through the live keybinding table so
     // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
     if let Some(action) = s.shortcuts.action_for(ev) {
-        dispatch_shortcut(s, action);
+        dispatch_shortcut(s, action, tx);
         return true;
     }
     // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
@@ -6380,7 +6380,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
-fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut Tx) {
     use shortcuts::ShortcutAction as A;
     match action {
         A::PlayPause => s.host.send(Command::TogglePlay),
@@ -6398,9 +6398,18 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
             };
             s.host.send(Command::SetRepeat(next));
         }
-        // Scroll actions are handled by the scroll module (not in this sketch).
-        A::ScrollTop => {}
-        A::ScrollBottom => {}
+        // Jump the current route's active list/grid to its top or bottom (Ctrl+Home /
+        // Ctrl+End). A route with no single list to scroll (Home, Settings) is a no-op.
+        A::ScrollTop => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_y(key, 0.0);
+            }
+        }
+        A::ScrollBottom => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_bottom(key);
+            }
+        }
         // The lyrics sync nudge acts only on the lyrics page (where the Sync control
         // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound
         // globally but a no-op elsewhere, so the key is free on every other page.

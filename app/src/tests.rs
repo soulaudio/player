@@ -21359,3 +21359,76 @@ fn scrolling_the_albums_grid_records_its_offset() {
         "the grid's offset was recorded, got {recorded}"
     );
 }
+
+/// Ctrl+End and Ctrl+Home, the rebindable `ScrollTop`/`ScrollBottom` shortcuts, drive the
+/// route's active list through `dispatch_shortcut` -> `scroll::scroll_key_for` ->
+/// `Tx::scroll_to_bottom`/`scroll_to_y`, and the recorded offset (wired by
+/// `on_scroll_offset` -> `scroll::record` on the albums grid) reflects it.
+#[test]
+fn ctrl_end_then_ctrl_home_scroll_the_active_list() {
+    use rune::{Env, Runtime};
+    // A library big enough to be scrollable.
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    // Ctrl+End scrolls to the bottom.
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        handle_key(
+            s,
+            &KeyEvent {
+                key: Key::End,
+                mods: Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(0.016);
+    let bottom = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        bottom > 0.0,
+        "ctrl+end moved the albums grid off the top, got {bottom}"
+    );
+    // Ctrl+Home returns to the top.
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        handle_key(
+            s,
+            &KeyEvent {
+                key: Key::Home,
+                mods: Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(0.032);
+    let top = crate::scroll::offset("albums-scroll").unwrap_or(-1.0);
+    assert!(
+        top <= 1.0,
+        "ctrl+home returned the albums grid to the top, got {top}"
+    );
+}

@@ -328,6 +328,45 @@ fn clicking_the_now_playing_artist_opens_that_artist() {
     assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
 }
 
+/// Clicking the now-playing PAGE's album name navigates to that album's page (the album
+/// line is a `link_to_album`, like the artist line above it).
+#[test]
+fn clicking_the_now_playing_album_opens_that_album() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Solo");
+    t.album = Some("Glass Cathedral".into());
+    s.library = vec![t];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    s.route = Route::NowPlaying;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::NowPlaying,
+        "still on Now Playing before the click"
+    );
+    let (x, y) = rt
+        .find("Glass Cathedral")
+        .expect("the playing track's album is a findable link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Album,
+        "clicking the now-playing album navigates to the album page"
+    );
+    assert_eq!(
+        rt.state.open_album.as_ref().map(|r| r.name.as_str()),
+        Some("Glass Cathedral")
+    );
+}
+
 /// The Now Playing crossfade is driven MANUALLY from the poll clock (rune's own transitions/springs
 /// are snapped by the `tx.instant()` each backend event commits with). `tick_np_crossfade` fades
 /// between DIFFERENT cover sources but SWAPS WITHOUT A FADE between tracks that share a cover (same

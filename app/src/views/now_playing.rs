@@ -364,18 +364,16 @@ fn cover_hero(s: &State, p: &Palette, scale: f32, side: f32) -> El {
         ));
     }
     if let Some(album) = track.and_then(|t| t.album.as_deref()) {
-        let mut album_el = text(album.to_string())
+        // The album name is a link (hover/focus underline via the shared helper), matching
+        // the artist line above and the track-row album column.
+        let cell = text(album.to_string())
             .font(type_::CAPTION)
             .color(p.text_secondary)
             .truncate();
-        if let Some(a) = album_nav {
-            album_el = album_el
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| {
-                    crate::navigate_to(st, crate::Route::Album, Some(a.clone()), None, None, None);
-                });
-        }
-        info = info.child(album_el);
+        info = info.child(match album_nav {
+            Some(aref) => crate::views::track_row::link_to_album(cell, aref, p),
+            None => cell,
+        });
     }
     // A dimmer metadata line under the album: year · format · duration · DR · genre.
     if let Some(meta) = track.and_then(|t| track_meta_caption(s, t)) {

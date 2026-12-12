@@ -75,6 +75,7 @@ mod plural;
 mod radio;
 mod report;
 mod scans;
+mod scroll;
 mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
@@ -386,14 +387,28 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
 const NAV_HISTORY_CAP: usize = 64;
 
 /// One entry in the navigation back-stack: a full location (route + which
-/// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
-#[derive(Clone, PartialEq)]
+/// album/artist/genre is open) plus the scroll offset of the list left behind, so
+/// `go_back` returns to the same place AND the same scroll position.
+#[derive(Clone)]
 pub(crate) struct NavEntry {
     pub route: Route,
     pub open_album: Option<AlbumRef>,
     pub open_artist: Option<String>,
     pub open_genre: Option<String>,
     pub open_playlist: Option<playlists::PlaylistId>,
+    /// Scroll offset of this location's list when it was left. Metadata, NOT part of
+    /// location identity (see PartialEq), so re-navigating to the same place still dedups.
+    pub scroll_y: f32,
+}
+
+impl PartialEq for NavEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.route == other.route
+            && self.open_album == other.open_album
+            && self.open_artist == other.open_artist
+            && self.open_genre == other.open_genre
+            && self.open_playlist == other.open_playlist
+    }
 }
 
 /// The current location as a `NavEntry`.
@@ -404,6 +419,9 @@ fn here(s: &State) -> NavEntry {
         open_artist: s.open_artist.clone(),
         open_genre: s.open_genre.clone(),
         open_playlist: s.open_playlist,
+        scroll_y: scroll::scroll_key_for(s.route)
+            .and_then(scroll::offset)
+            .unwrap_or(0.0),
     }
 }
 
@@ -424,6 +442,7 @@ pub(crate) fn navigate_to(
         open_artist: open_artist.clone(),
         open_genre: open_genre.clone(),
         open_playlist,
+        scroll_y: 0.0,
     };
     let current = here(s);
     if current != target {
@@ -445,18 +464,11 @@ pub(crate) fn navigate_to(
     // Navigating (a nav click, a card open, the menu's own Go-to-artist/album) closes an
     // open track context menu so it never lingers over the new page.
     s.track_menu = None;
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
-    // A playlist's inline new/rename/delete-confirm fields are page-scoped
-    // ephemeral UI, same as `genre_search` above; reset rather than carried to
-    // wherever we land next (including back onto the same detail page via a
-    // fresh open).
+    // Page-scoped ephemeral edit UI: reset rather than carried to wherever we
+    // land next (including back onto the same detail page via a fresh open).
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
@@ -468,27 +480,24 @@ pub(crate) fn navigate_to(
 /// empty, fall back to the current page's browse parent so back is never a dead
 /// end.
 pub(crate) fn go_back(s: &mut State) {
-    s.genre_search = rune::TextEdit::new("");
-    s.album_search = rune::TextEdit::new("");
-    s.artist_search = rune::TextEdit::new("");
     s.albums_filters_open = false;
     s.tracks_sort_open = false;
-    s.album_genre_filter.clear();
     // A fresh visit: re-validate the album-detail Scans gallery's side set off-thread (F-P1).
     s.scan_revalidated.set(false);
     s.playlist_new_buf = rune::TextEdit::new("");
-    s.playlist_search = rune::TextEdit::new("");
     s.playlists_adding = false;
     s.playlist_renaming = None;
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
     if let Some(prev) = s.nav_history.pop() {
+        let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
         s.open_album = prev.open_album;
         s.open_artist = prev.open_artist;
         s.open_genre = prev.open_genre;
         s.open_playlist = prev.open_playlist;
+        s.pending_scroll_restore = restore;
     } else {
         s.route = match s.route {
             Route::Album | Route::Albums => Route::Albums,
@@ -1026,6 +1035,10 @@ struct State {
     /// hardcoded parent. Pushed by [`navigate_to`], popped by [`go_back`]; cleared
     /// by a top-level sidebar nav.
     nav_history: Vec<NavEntry>,
+    /// A back-nav wants the just-remounted list re-scrolled to `.1`; `.2` is a frame
+    /// budget so the clamp case (the list shrank) can never poll forever. Set by
+    /// `go_back`, flushed by `scroll_restore_poll`.
+    pending_scroll_restore: Option<(&'static str, f32, u8)>,
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
@@ -1327,16 +1340,13 @@ struct State {
     /// applies to shared output only, a pinned exclusive device is never
     /// retargeted (see `soul_player_host::PlayerHandle::set_follow_default`).
     follow_default: bool,
-    /// ReplayGain normalization mode (persisted), rendered by Settings →
-    /// ReplayGain; `Off` = no normalization.
+    /// ReplayGain normalization mode (persisted), toggled by Settings → ReplayGain
+    /// and the signal-path chip; `Off` = no normalization, `Auto` = the single "on"
+    /// mode (album gain on album playback, track gain on shuffle).
     replaygain_mode: ReplayGainMode,
-    /// ReplayGain preamp in dB (persisted), a constant offset on top of the mode's
-    /// gain. Rendered as a slider in Settings → ReplayGain.
-    replaygain_preamp: f32,
-    /// The non-`Off` ReplayGain mode to restore when the signal-path on/off toggle is
-    /// flipped back on, so a quick off/on from Album mode returns to Album rather than
-    /// collapsing to Track. Session-only (the persisted mode carries across launches);
-    /// seeded from the loaded mode.
+    /// The non-`Off` mode the on/off toggle restores when flipped back on. Always
+    /// `Auto` now (the single on-mode), kept as a field so the signal-path toggle's
+    /// generic off/on logic is unchanged. Session-only, seeded from the loaded mode.
     rg_mode_last_on: ReplayGainMode,
     /// Saved audio profiles: each a named snapshot of the whole DSP chain, with one
     /// active. The *active* one's chain is the live `dsp_units`; editing writes back
@@ -1638,6 +1648,13 @@ struct State {
     /// batch and every top-up. The queue radio badge reads it by resolved id for
     /// its hover tooltip. Only ever holds entries for the radio's own tracks.
     radio_reasons: std::collections::HashMap<u32, String>,
+    /// The track id an explicit new-context start ([`play_context`](State::play_context))
+    /// is waiting to see go live, while that is pending. `maybe_start_radio` holds off
+    /// whenever this is `Some`, so the context swap's transient Playing -> Stopped tick
+    /// (read against the OLD end-of-context snapshot) can't be mistaken for the queue
+    /// ending and start a radio from the context the user just left. Cleared once
+    /// `now_playing_id` reaches it (the swap completed).
+    radio_suppress_start: Option<u32>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1679,7 +1696,7 @@ impl State {
         let output_device_active = host.output_device();
         // Restore the persisted ReplayGain choice (defaults: Off, 0 dB); main()
         // has already pushed the same value to the host before the first spawn.
-        let (replaygain_mode, replaygain_preamp) = config::load_replaygain();
+        let (replaygain_mode, _) = config::load_replaygain();
         // Restore the persisted DSP chain (defaults: one off, flat unit); main() has
         // already pushed the same chain to the host before the first spawn. Each
         // card edits `dsp_units[i]` directly (no mirror).
@@ -1781,6 +1798,7 @@ impl State {
             open_genre: None,
             open_playlist: None,
             nav_history: Vec::new(),
+            pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),
@@ -1859,9 +1877,8 @@ impl State {
             exclusive_strict: config::load_output_exclusive_strict(),
             follow_default: config::load_output_follow_default(),
             replaygain_mode,
-            replaygain_preamp,
             rg_mode_last_on: if replaygain_mode == ReplayGainMode::Off {
-                ReplayGainMode::Track
+                ReplayGainMode::Auto
             } else {
                 replaygain_mode
             },
@@ -1946,6 +1963,7 @@ impl State {
             radio_context: None,
             radio_session: false,
             radio_reasons: std::collections::HashMap::new(),
+            radio_suppress_start: None,
         }
     }
 
@@ -2493,13 +2511,14 @@ impl State {
     /// The album pane's inner width available to a render-only section below the
     /// tracklist (the Scans grid), in device-independent points. Derived from the
     /// content pane's measured width ([`State::content_pane_w_px`], cached each frame
-    /// in `content_pane`): the album page lays out at `size / ui_zoom`, so divide by
-    /// the zoom, then subtract the detail pane's `space::PANE` padding on each edge.
+    /// in `content_pane`). The whole app is zoomed via Rune's `cx.zoom`, so the measured
+    /// width is already in the zoomed layout's points (the same space this off-`cx` grid
+    /// lays out in); just subtract the detail pane's `space::PANE` padding on each edge.
     /// Clamped to at least one cell so a mid-resize or first-frame measurement never
     /// yields a zero/negative width. The responsive flow reflows on the real container
     /// width via flex-wrap regardless; this only sizes each cell to fill a row evenly.
     pub(crate) fn content_pane_w(&self) -> f32 {
-        let outer = self.content_pane_w_px.get() / self.ui_zoom;
+        let outer = self.content_pane_w_px.get();
         (outer - 2.0 * crate::ui::space::PANE).max(views::scans::CELL)
     }
 
@@ -3054,6 +3073,14 @@ impl State {
                 // dragging the seek knob (then the live preview is theirs to keep).
                 let track_changed = self.now_playing_id != t.now_playing_id;
                 self.now_playing_id = t.now_playing_id;
+                // An explicit new-context start (`play_context`) suppresses the radio
+                // auto-start until its chosen track is the one playing; lift the guard
+                // the moment the swap completes so a LATER natural end can radio again.
+                if self.radio_suppress_start.is_some()
+                    && self.radio_suppress_start == self.now_playing_id
+                {
+                    self.radio_suppress_start = None;
+                }
                 self.position_secs = t.position_secs;
                 // Snap the interpolated playhead to the authoritative tick; the frame
                 // poll advances it from here between ticks (see `playhead_interp`).
@@ -3395,7 +3422,66 @@ impl State {
     /// `prev_now_playing` is the track that was playing BEFORE this Stopped tick
     /// cleared `now_playing_id`; it seeds the batch together with the finished
     /// context's played-tracks band (see [`radio_batch`](Self::radio_batch)).
+    /// Start a NEW playback context the user explicitly chose (an album / artist /
+    /// playlist / a track in a list). A user-chosen context fully resets the queue:
+    /// it ends any live radio session and clears the manual Up-Next band (so the
+    /// fresh context never inherits leftover or radio tracks), and it suppresses the
+    /// radio auto-start until the chosen track is actually playing, so the context
+    /// swap's transient Playing -> Stopped tick cannot be mistaken for the queue
+    /// ending and start a radio seeded from the context being left. The radio's OWN
+    /// continuation ([`maybe_start_radio`](State::maybe_start_radio)) sends
+    /// `PlayContext` directly and must NOT route through here.
+    pub(crate) fn play_context(&mut self, ids: Vec<u32>, start: u32) {
+        if ids.is_empty() {
+            return;
+        }
+        // The track we expect to go live; `maybe_start_radio` holds off until it does.
+        self.radio_suppress_start = ids.get(start as usize).copied();
+        self.reset_queue_for_new_context();
+        self.host.send(Command::PlayContext { ids, start });
+    }
+
+    /// Like [`play_context`](State::play_context) but shuffled (the context-menu
+    /// Shuffle). Shuffle picks its own first track, so there is no single id to
+    /// suppress the radio against; the reset (end the radio + clear the queue) still
+    /// applies, and clearing the guard avoids leaving a stale one from a prior start.
+    pub(crate) fn play_shuffled(&mut self, ids: Vec<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.radio_suppress_start = None;
+        self.reset_queue_for_new_context();
+        self.host.send(Command::PlayShuffled { ids });
+    }
+
+    /// Dispatch a card/row play action that is either "toggle the current track" or
+    /// "start this context": a context start routes through [`play_context`] (queue
+    /// reset + radio suppression); a toggle (or any other command) is sent as-is.
+    pub(crate) fn dispatch_play(&mut self, cmd: Command) {
+        match cmd {
+            Command::PlayContext { ids, start } => self.play_context(ids, start),
+            other => self.host.send(other),
+        }
+    }
+
+    /// End any live radio session and clear the manual Up-Next band: the shared reset
+    /// a user-chosen context start performs before issuing its play command, so the
+    /// fresh context starts from an empty queue with no radio lingering.
+    fn reset_queue_for_new_context(&mut self) {
+        self.radio_session = false;
+        self.radio_context = None;
+        self.radio_reasons.clear();
+        self.host.send(Command::ClearQueue);
+    }
+
     fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {
+        // An explicit new-context start ([`play_context`]) is in flight: hold off
+        // until its chosen track is live, so the context swap's transient
+        // Playing -> Stopped is not misread as the queue ending (and a radio started
+        // from the context the user just left). The guard lifts in the Tick handler.
+        if self.radio_suppress_start.is_some() {
+            return;
+        }
         // Must be a genuine Playing -> Stopped transition. `self.playing` is false
         // for both Paused and Stopped, so checking `!self.playing` would spuriously
         // fire on a pause of the context's last track. This heuristic relies on the
@@ -3510,6 +3596,10 @@ impl State {
 pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     s.now_playing_id = s.now_playing_id.and_then(&map);
     s.media_last_id = s.media_last_id.and_then(&map);
+    // The pending explicit-context-start guard names a track id; keep it pointing
+    // at the same song across the renumber (a ghost clears it, which at worst lets
+    // the next Tick lift the guard early, harmless).
+    s.radio_suppress_start = s.radio_suppress_start.and_then(&map);
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and
@@ -3978,9 +4068,15 @@ pub(crate) fn adopt_legacy_album_covers(s: &mut State) {
 /// from the pure `apply_watch` so unit tests never touch the user's config on disk.
 pub(crate) fn apply_and_save(s: &mut State, up: WatchUpdate) {
     apply_watch(s, up);
+    // Persist ONLY local watched folders. A remote source's `SourceStatus.path` is
+    // its server URL (a synthetic path, see `remote_statuses`), and remotes are
+    // persisted separately in `config.remotes`. Writing them here too would restore
+    // each URL as a bogus local "folder" next launch (an offline, 0-track duplicate
+    // of the remote), and the duplicate would grow by one every save.
     let entries: Vec<(PathBuf, bool)> = s
         .sources
         .iter()
+        .filter(|x| matches!(x.kind, SourceKind::Local { .. }))
         .map(|x| (x.path.clone(), x.enabled))
         .collect();
     config::save_sources_enabled(&entries);
@@ -4908,15 +5004,17 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                         let _ = host.set_remote_enabled(url, false);
                     }
                 }
-                let sources = host.refresh_remote_health();
-                let library = host.views();
-                handle.update(move |s: &mut State, _tx: &mut Tx| {
-                    seed_synced_baseline(s, &sources);
-                    s.library = library;
-                    s.sources = sources;
-                    reapply_sort(s, false, true);
-                    adopt_legacy_album_covers(s);
-                });
+                // Probe health over the network (blocking) so the cached health is
+                // fresh; the returned listing is deliberately discarded. The apply
+                // below RE-READS the library + sources on the UI thread instead of
+                // carrying a snapshot captured here: this worker races the concurrent
+                // startup local scan (see `main`'s first-frame kickoff), and a snapshot
+                // taken before the local library's bytes were baked would hold a
+                // remote-first aggregate (every track stamped `remote_source`) that,
+                // applied after the scan, would clobber the scanned library and show the
+                // cloud badge on every local track.
+                let _ = host.refresh_remote_health();
+                handle.update(move |s: &mut State, _tx: &mut Tx| apply_reconnected_remotes(s));
             });
         }
         None => {
@@ -4927,14 +5025,27 @@ pub(crate) fn reconnect_remotes_on_startup(s: &mut State) {
                     let _ = s.host.set_remote_enabled(url, false);
                 }
             }
-            let sources = s.host.refresh_remote_health();
-            seed_synced_baseline(s, &sources);
-            s.sources = sources;
-            s.library = s.host.views();
-            reapply_sort(s, false, true);
-            adopt_legacy_album_covers(s);
+            let _ = s.host.refresh_remote_health();
+            apply_reconnected_remotes(s);
         }
     }
+}
+
+/// Fold a completed startup remote-reconnect pass into UI state, reading the host's
+/// CURRENT library + sources FRESH. Reading here (on the UI thread), rather than from
+/// a snapshot captured on the reconnect worker, is deliberate: the worker runs
+/// concurrently with the deferred startup local scan, and a snapshot taken before the
+/// local library was baked would carry a remote-first aggregate that, applied after
+/// the scan, would overwrite the correctly-scanned library with one where every local
+/// track is stamped `remote_source` (the cloud badge on every track). By the time any
+/// apply runs, the host's aggregate is authoritative, so re-read it.
+pub(crate) fn apply_reconnected_remotes(s: &mut State) {
+    let sources = s.host.sources();
+    seed_synced_baseline(s, &sources);
+    s.library = s.host.views();
+    s.sources = sources;
+    reapply_sort(s, false, true);
+    adopt_legacy_album_covers(s);
 }
 
 /// Open the dropdown with this key, or close it if it is already open (clicking
@@ -5347,29 +5458,25 @@ pub(crate) fn set_follow_default(s: &mut State, on: bool) {
     s.host.set_follow_default(on);
 }
 
-/// Choose + persist the ReplayGain mode (used by the ReplayGain settings buttons).
-/// Updates the UI selection, writes the config, and tells the host, which applies
-/// it to the live actor immediately (and remembers it for the next session).
+/// Choose + persist the ReplayGain mode (`Off` or `Auto`). Updates the UI selection,
+/// writes the config, and tells the host, which applies it to the live actor
+/// immediately. The preamp control was removed, so the host always gets a 0 dB
+/// offset.
 pub(crate) fn set_replaygain_mode(s: &mut State, mode: ReplayGainMode) {
     s.replaygain_mode = mode;
-    config::save_replaygain(mode, s.replaygain_preamp);
-    s.host.set_replay_gain(mode, s.replaygain_preamp);
+    config::save_replaygain(mode, 0.0);
+    s.host.set_replay_gain(mode, 0.0);
 }
 
-/// Apply the ReplayGain preamp to the live stream WITHOUT persisting it, for a
-/// slider scrub: the knob tracks the pointer and the gain updates audibly on every
-/// drag tick, but the config file is not rewritten each tick. The commit is done
-/// once on release by [`set_replaygain_preamp`].
-pub(crate) fn set_replaygain_preamp_live(s: &mut State, preamp_db: f32) {
-    s.replaygain_preamp = preamp_db;
-    s.host.set_replay_gain(s.replaygain_mode, preamp_db);
-}
-
-/// Set, apply, and persist the ReplayGain preamp in dB (the slider's release
-/// commit). Same store-tell-host-persist path as [`set_replaygain_mode`].
-pub(crate) fn set_replaygain_preamp(s: &mut State, preamp_db: f32) {
-    set_replaygain_preamp_live(s, preamp_db);
-    config::save_replaygain(s.replaygain_mode, preamp_db);
+/// Flip loudness normalization on (`Auto`) or off, the single ReplayGain control
+/// (Settings toggle + the signal-path chip).
+pub(crate) fn toggle_replaygain(s: &mut State) {
+    let next = if s.replaygain_mode == ReplayGainMode::Off {
+        ReplayGainMode::Auto
+    } else {
+        ReplayGainMode::Off
+    };
+    set_replaygain_mode(s, next);
 }
 
 mod state_ops;
@@ -5409,6 +5516,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // already read a bool.
     let vp = ui::Viewport::from_width(window_w);
     let mobile = vp.is_mobile();
+
+    // Whole-app zoom (Ctrl +/-/0): drive Rune's native host zoom so the ENTIRE UI (sidebar,
+    // content pane and title bar together) lays out at `window / ui_zoom` and scales to fill, a
+    // true reflow zoom that also goes below 100% (fit more). Rune reports the chrome and titlebar
+    // insets in the zoomed view's points, so the window controls stay aligned (see
+    // `views::titlebar`, which scales `titlebar_height` by the zoom per Rune's contract).
+    cx.zoom(s.ui_zoom);
 
     // The window shell. `app-root` keeps the key `window_w`/mobile detection
     // measure (a row or col reports its laid-out width identically).
@@ -5570,12 +5684,11 @@ fn content_pane(
     if let Some([w, _]) = cx.layout_size("content") {
         s.content_pane_w_px.set(w);
     }
-    // Image-decode scale for the zoomed page: the content pane is magnified by
-    // `ui_zoom` (the `content-zoom` wrapper below lays the page out at `pane / zoom`
-    // and scales it back up), so a cover drawn at `card_w * ui_zoom` must be DECODED
-    // at that size too. Folding the zoom into the scale the pages hand `media_card`
-    // makes Ctrl +/- load covers at the right resolution instead of upscaling the
-    // unzoomed texture. At 100% this is a no-op (`* 1.0`).
+    // Image-decode scale for the zoomed app: Rune's `cx.zoom` scales the whole render but not
+    // `env().scale`, so a cover laid out at `card_w` is drawn at `card_w * ui_zoom` on screen and
+    // must be DECODED at that size. Folding the zoom into the scale the pages hand `media_card`
+    // loads covers at the right resolution instead of upscaling the unzoomed texture. At 100% this
+    // is a no-op (`* 1.0`).
     let scale = scale * s.ui_zoom;
     let page = match s.route {
         Route::Home => views::home::home_page(s, p, cx, scale).grow(1.0),
@@ -5592,33 +5705,13 @@ fn content_pane(
         Route::Lyrics => views::lyrics::page(s, p, cx).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
-    // Content zoom (Ctrl +/-/0): lay the page out in a `pane / zoom` logical box and
-    // scale it back up to fill the pane. Because the page, and its responsive grid,
-    // lays out in that smaller logical width, the grid re-columns: a true reflow zoom,
-    // not a paint-only magnify. At 100 % we skip the wrapper so the common path's
-    // layout is untouched. `content`'s own size is parent-driven (grow), so reading it
-    // back here is stable (no feedback with the wrapper we size from it).
-    let inner = if (s.ui_zoom - 1.0).abs() < 0.001 {
-        page
-    } else {
-        let [pane_w, pane_h] = cx.layout_size("content").unwrap_or([900.0, 700.0]);
-        col()
-            .key("content-zoom")
-            .w(pane_w / s.ui_zoom)
-            .h(pane_h / s.ui_zoom)
-            // Hold the zoom frame to its measured width; a browse grid's min-content must
-            // not expand it past the pane (see `shell`'s note), or the page overflows.
-            .min_w(0.0)
-            .scale(s.ui_zoom)
-            .origin(0.0, 0.0)
-            .child(page)
-    };
-    // `min_w(0)`: the content column tracks the shell's width, so a wide browse grid's
-    // min-content can't hold it open when the window shrinks (reflow, don't overflow).
-    // The "couldn't play that track" notice is a bottom-right toast now (views::toast),
-    // not a banner pinned above the page.
+    // The whole app is zoomed through Rune's native `cx.zoom` (driven in `view`), so the page
+    // lays out normally here, no per-pane scale wrapper. `min_w(0)`: the content column tracks the
+    // shell's width, so a wide browse grid's min-content can't hold it open when the window shrinks
+    // (reflow, don't overflow). The "couldn't play that track" notice is a bottom-right toast now
+    // (views::toast), not a banner pinned above the page.
     let content = col().key("content").grow(1.0).min_h(0.0).min_w(0.0);
-    content.child(inner)
+    content.child(page)
 }
 
 /// The "Move to Applications" prompt's state (see `app_location`).
@@ -6278,12 +6371,10 @@ fn setup_art(s: &mut State, waker: Waker) {
     }
 }
 
-/// Content-pane zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. **Zoom-IN only**:
-/// the reflow lays the pane out at `size / zoom`, so below 100 % that box is
-/// *larger* than the window and Rune's paint-scale (which doesn't shrink the
-/// layout box) clips it. The floor is therefore 100 %; a sub-100 % "fit more"
-/// zoom is a follow-up that needs logical size-scaling, not a paint transform.
-const MIN_ZOOM: f32 = 1.0;
+/// App zoom bounds and step (Ctrl +/-/0). 1.0 = 100 %. The whole app is zoomed through Rune's
+/// native `cx.zoom` (laid out at `window / zoom` and scaled to fill), so it ranges BELOW 100 %
+/// (fit more on screen) up to `MAX_ZOOM`.
+const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 2.0;
 const ZOOM_STEP: f32 = 0.1;
 
@@ -6305,7 +6396,7 @@ pub(crate) fn stepped_zoom(current: f32, dir: i32) -> f32 {
     next.clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
-/// Set the content-pane zoom and persist it (a no-op when unchanged).
+/// Set the app zoom and persist it (a no-op when unchanged).
 pub(crate) fn set_zoom(s: &mut State, zoom: f32) {
     let zoom = sane_zoom(zoom);
     if (s.ui_zoom - zoom).abs() > f32::EPSILON {
@@ -6408,7 +6499,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The rebindable transport shortcuts, dispatched through the live keybinding table so
     // what the Settings → Keyboard pane shows is exactly what fires (see `crate::shortcuts`).
     if let Some(action) = s.shortcuts.action_for(ev) {
-        dispatch_shortcut(s, action);
+        dispatch_shortcut(s, action, tx);
         return true;
     }
     // Content zoom (Ctrl +/-/0, ⌘ on macOS): "=" / "+" zoom in, "-" / "_" out, "0" resets to
@@ -6423,7 +6514,7 @@ fn handle_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Run the effect of a rebindable [`shortcuts::ShortcutAction`].
-fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
+fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut Tx) {
     use shortcuts::ShortcutAction as A;
     match action {
         A::PlayPause => s.host.send(Command::TogglePlay),
@@ -6440,6 +6531,18 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction) {
                 RepeatMode::One => RepeatMode::Off,
             };
             s.host.send(Command::SetRepeat(next));
+        }
+        // Jump the current route's active list/grid to its top or bottom (Ctrl+Home /
+        // Ctrl+End). A route with no single list to scroll (Home, Settings) is a no-op.
+        A::ScrollTop => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_y(key, 0.0);
+            }
+        }
+        A::ScrollBottom => {
+            if let Some(key) = scroll::scroll_key_for(s.route) {
+                tx.scroll_to_bottom(key);
+            }
         }
         // The lyrics sync nudge acts only on the lyrics page (where the Sync control
         // lives). `+`/earlier leads the lyrics, `-`/later delays them, `0` resets. Bound
@@ -6663,8 +6766,8 @@ fn main() -> anyhow::Result<()> {
     // Restore the persisted ReplayGain choice before any spawn, so the first
     // playback session is already normalized (the host banks it and tells the
     // actor on spawn).
-    let (rg_mode, rg_preamp) = config::load_replaygain();
-    host.set_replay_gain(rg_mode, rg_preamp);
+    let (rg_mode, _) = config::load_replaygain();
+    host.set_replay_gain(rg_mode, 0.0);
     // Restore the persisted DSP chain before any spawn too, so the first stream
     // opens with the user's units already applied.
     host.set_dsp_chain(config::load_dsp_chain());

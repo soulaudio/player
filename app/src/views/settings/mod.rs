@@ -14,8 +14,8 @@
 use std::path::Path;
 
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Live, Phase, ScrollSpec, Shadow,
-    Tx, WheelEvent, col, el, icon, row, text, text_input,
+    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Live, Phase, ScrollSpec, Tx,
+    WheelEvent, col, el, icon, row, text, text_input,
 };
 use soul_player_host::device_transport::Transport;
 use soul_player_host::organize;
@@ -46,14 +46,13 @@ use crate::{
     log_scan_error, new_profile, open_remote_form, organize_begin, organize_confirm,
     organize_dismiss, organize_ready, reconnect_remote_now, remove_dsp_unit, remove_eq_band,
     reorder_dsp_units, scan_in_background, set_active_theme, set_album_year,
-    set_artist_credit_view, set_dsp_unit_enabled, set_eq_band_enabled, set_eq_preamp,
-    set_exclusive, set_exclusive_strict, set_indexing_mode, set_locale_pref,
+    set_artist_credit_view, set_dsp_unit_enabled, set_eq_band_enabled, set_eq_band_kind,
+    set_eq_preamp, set_exclusive, set_exclusive_strict, set_indexing_mode, set_locale_pref,
     set_loudness_analysis_mode, set_managed_dest, set_managed_disc_folders, set_managed_layout,
     set_managed_strategy, set_minimize_to_tray, set_nav_visible, set_output_device,
-    set_replaygain_mode, set_replaygain_preamp, set_replaygain_preamp_live, set_settings_tab,
-    set_show_loudness_columns, start_dsp_rename, start_profile_rename, switch_profile,
-    toggle_dsp_expanded, toggle_eq_bands_expanded, toggle_remote_enabled, unit_bands, unit_enabled,
-    unit_preamp,
+    set_settings_tab, set_show_loudness_columns, start_dsp_rename, start_profile_rename,
+    switch_profile, toggle_dsp_expanded, toggle_eq_bands_expanded, toggle_remote_enabled,
+    unit_bands, unit_enabled, unit_preamp,
 };
 use soul_player_host::{IndexingMode, LoudnessAnalysisMode};
 
@@ -63,10 +62,6 @@ use crate::{
     close_missing_review, confirm_forget_missing, open_missing_review, relink_missing,
     toggle_missing, toggle_missing_group,
 };
-
-/// Preamp slider bounds, in dB (a conventional ReplayGain preamp range).
-const RG_PREAMP_MIN: f32 = -15.0;
-const RG_PREAMP_MAX: f32 = 15.0;
 
 /// Points of trackpad `precise` wheel travel that make one discrete number-box step,
 /// so a fine two-finger scroll accumulates into steps instead of flying or stalling.
@@ -2197,6 +2192,10 @@ pub fn settings_overlays(s: &State, p: &Palette, cx: &Cx<State>) -> Vec<El> {
     }
     if dropdown::is_open(s, ADD_DSP_MENU) {
         overlays.push(add_dsp_menu(p));
+    }
+    // A right-clicked EQ band's shape dropdown (keyed `eq-band-type-{unit}-{band}`).
+    if let Some(panel) = eq_band_kind_panel(s, p) {
+        overlays.push(panel);
     }
     if dropdown::is_open(s, PROFILE_PICKER) {
         // Match the panel width to the trigger; the active profile is pre-selected.

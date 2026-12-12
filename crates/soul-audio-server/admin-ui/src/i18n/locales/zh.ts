@@ -2,6 +2,19 @@
 import type { Catalog } from "../index";
 
 const zh: Catalog = {
+  // Folder upload + library delete.
+  "library.or": "或",
+  "library.browseFolder": "文件夹",
+  "library.dropzoneFolderLabel": "选择要上传的文件夹",
+  "library.uploadRescanning": "正在索引已上传的文件...",
+  "library.uploadRescanned": "资料库已更新（索引 v{version}）。",
+  "library.uploadRescanFailed": "已上传，但资料库索引未刷新。请在“管理”中重新扫描。",
+  "library.deleteAlbum": "删除专辑",
+  "library.deleteTrack": "删除曲目",
+  "library.deleteAlbumConfirm":
+    "确定要从服务器永久删除“{title}”及其 {count} 首曲目吗？此操作无法撤销。",
+  "library.deleteTrackConfirm": "确定要从服务器永久删除“{title}”吗？此操作无法撤销。",
+  "library.deleteError": "删除失败，请重试。",
   "brand.name": "Soul Audio",
   "app.name": "Soul Audio Server",
 

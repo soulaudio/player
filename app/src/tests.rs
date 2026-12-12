@@ -7342,6 +7342,48 @@ fn the_band_editor_adds_removes_and_edits_bands() {
     assert_eq!(active_eq(&rt.state).bands.len(), n0, "remove drops a band");
 }
 
+/// Right-clicking a band's type chip opens a shape dropdown; picking a shape sets the
+/// band to exactly that shape (unlike the left-click, which only cycles to the next).
+#[test]
+fn eq_band_type_dropdown_picks_a_specific_shape() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    // Start band 0 as a low shelf so picking a high shelf is a real change.
+    active_eq_mut(&mut s).bands[0].kind = BandKind::LowShelf;
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    // Right-click band 0's type chip = open its shape dropdown (what on_secondary_press does).
+    crate::toggle_dropdown(&mut rt.state, "eq-band-type-0-0");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("eq-band-type-0-0-menu").is_some(),
+        "the shape dropdown opens"
+    );
+    // Pick "Hi shelf" directly from the dropdown.
+    click_key(&mut rt, "eq-band-type-0-0-opt-highshelf");
+    rt.frame(0.0);
+    assert_eq!(
+        active_eq(&rt.state).bands[0].kind,
+        BandKind::HighShelf,
+        "picking a shape sets the band to exactly that shape"
+    );
+    assert!(
+        rt.state.open_dropdown.is_none(),
+        "picking a shape closes the dropdown"
+    );
+}
+
 /// The band-table numbers are Ableton-style number boxes: unit-test the gesture
 /// mutators directly, a vertical drag applies absolutely from the press value
 /// (up raises it), the wheel nudges it one notch, and gain/freq/Q each use their
@@ -7900,7 +7942,7 @@ fn per_card_toggle_remove_and_reorder() {
     );
 }
 
-/// Audio profiles: editing auto-saves into the active profile; new/switch/duplicate/
+/// DSP profiles: editing auto-saves into the active profile; new/switch/duplicate/
 /// delete manage the set; the live chain follows the active profile; the last profile
 /// can't be deleted; and editing one profile leaves the others untouched.
 #[test]
@@ -9070,12 +9112,13 @@ fn signal_path_panel_opens_with_stages_and_rg_toggle() {
         assert!(rt.find(k).is_some(), "loudness row {k} renders");
     }
 
-    // The ReplayGain toggle is the one real pipeline toggle: Off → Track.
+    // The ReplayGain toggle is the one real pipeline toggle: Off → Auto (the single
+    // on-mode after the on/off rework).
     click_key(&mut rt, "sp-rg-toggle");
     rt.frame(0.0);
     assert_eq!(
         rt.state.replaygain_mode,
-        ReplayGainMode::Track,
+        ReplayGainMode::Auto,
         "the ReplayGain toggle turns it on"
     );
 }
@@ -11829,6 +11872,82 @@ fn connected_remote_row_shows_the_enable_toggle_alongside_the_dot() {
     );
 }
 
+/// Regression: a remote source's URL must never be persisted into `config.sources`
+/// (the LOCAL watched-folder list). `s.sources` includes remote entries whose
+/// `.path` is the server URL; `apply_and_save` must drop those, or the URL is
+/// restored next launch as a bogus offline "folder" duplicating the remote (and the
+/// duplicate grows by one every save). Asserts the RAW persisted `sources` via
+/// `config::load_sources()`, not `load_sources_with_enabled` (which also heals on read).
+#[test]
+fn apply_and_save_persists_only_local_folders_never_a_remote_url() {
+    let _config_guard = config::use_test_config_dir();
+    drain_remotes();
+    let mut s = State::new(PlayerHandle::offline());
+    let local = testdata_dir();
+    let up = WatchUpdate {
+        views: Vec::new(),
+        sources: vec![
+            SourceStatus {
+                path: local.clone(),
+                enabled: true,
+                available: true,
+                track_count: 3,
+                kind: SourceKind::Local {
+                    path: local.clone(),
+                },
+                remote: None,
+                index_skew: None,
+            },
+            online_remote_status("https://sas.soulaudio.co"),
+        ],
+        remap: None,
+    };
+    apply_and_save(&mut s, up);
+    assert_eq!(
+        config::load_sources(),
+        vec![local],
+        "only the local folder is persisted; the remote URL must not leak into config.sources"
+    );
+}
+
+/// Regression (symptom: every local track shows the cloud badge after a restart with
+/// a remote configured): the startup remote-reconnect apply must read the host's
+/// CURRENT library, not a snapshot captured on the reconnect worker, which races the
+/// deferred local scan and can hold a remote-first aggregate (every track stamped
+/// `remote_source`). `apply_reconnected_remotes` re-reads `host.views()`/`sources()`,
+/// so a library scanned after any stale snapshot is reflected rather than clobbered.
+#[test]
+fn apply_reconnected_remotes_reads_the_live_library_not_a_stale_snapshot() {
+    let _config_guard = config::use_test_config_dir();
+    let dir = e2e_lib_dir("reconnect-fresh");
+    test_fixtures::put(
+        &dir,
+        "A1.flac",
+        &test_fixtures::flac_with_comments(&["ARTIST=Aa", "TITLE=A1"]),
+    );
+    let host = PlayerHandle::recording();
+    host.set_folders(&[dir]).expect("scan the temp library");
+    let mut s = State::new(host);
+    assert_eq!(s.library.len(), 1, "the fixture scanned into the host");
+    // The stale (pre-scan, empty / remote-first) snapshot the OLD worker captured and
+    // would have blindly assigned.
+    s.library = Vec::new();
+    s.sources = Vec::new();
+
+    apply_reconnected_remotes(&mut s);
+
+    assert_eq!(
+        s.library.len(),
+        1,
+        "the apply reads the host's CURRENT views, not the stale snapshot"
+    );
+    assert_eq!(s.sources.len(), 1, "sources reflect the live local source");
+    assert!(
+        s.sources.iter().all(|x| x.remote.is_none()),
+        "a purely local library has no remote-stamped source"
+    );
+}
+
 /// Clicking a connected remote row's enable toggle drives
 /// `toggle_remote_enabled` with that row's own url: it persists the
 /// disabled flag via `config::set_remote_enabled`, the same way clicking
@@ -12355,7 +12474,7 @@ fn settings_shows_appearance_theme_options() {
 }
 
 #[test]
-fn settings_shows_replaygain_section_with_modes_and_preamp() {
+fn settings_shows_replaygain_section_with_on_off_toggle() {
     let env = Env {
         system_dark: true,
         scale: 2.0,
@@ -12368,8 +12487,13 @@ fn settings_shows_replaygain_section_with_modes_and_preamp() {
         rt.find("sp-stage-replaygain").is_some(),
         "Settings → Audio has a ReplayGain stage card"
     );
-    for key in ["rg-off", "rg-track", "rg-album", "rg-preamp"] {
-        assert!(rt.find(key).is_some(), "ReplayGain control {key} present");
+    assert!(
+        rt.find("rg-toggle").is_some(),
+        "ReplayGain is a single On/Off toggle"
+    );
+    // The old Track/Album mode buttons and preamp slider are gone (on/off only).
+    for gone in ["rg-track", "rg-album", "rg-preamp"] {
+        assert!(rt.find(gone).is_none(), "{gone} removed (on/off only)");
     }
 }
 
@@ -12639,10 +12763,13 @@ fn the_artist_detail_lists_tracks_with_play_all_and_back() {
     click(&mut rt, "artist-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays only this artist's tracks, from the top"
     );
 }
@@ -12922,9 +13049,10 @@ fn opening_a_playlist_sets_open_playlist_and_back_returns() {
 }
 
 /// Partially-typed New-playlist text does not survive leaving the page
-/// (via navigate_to, go_back, or a sidebar tab).
+/// (via navigate_to, go_back, or a sidebar tab), but the playlist grid search
+/// persists on back the same as `library_search` does.
 #[test]
-fn new_playlist_field_text_is_cleared_on_navigate_away() {
+fn new_playlist_edit_fields_reset_but_the_search_persists() {
     let _guard = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
     s.route = Route::Playlists;
@@ -12933,13 +13061,13 @@ fn new_playlist_field_text_is_cleared_on_navigate_away() {
     s.playlists_adding = true;
     navigate_to(&mut s, Route::Albums, None, None, None, None);
     assert_eq!(s.playlist_new_buf.text, "");
-    assert_eq!(s.playlist_search.text, "", "the grid search clears too");
+    assert_eq!(s.playlist_search.text, "road", "the grid search persists");
     assert!(!s.playlists_adding, "the New-playlist toggle resets");
     s.playlist_new_buf = rune::TextEdit::new("again");
     s.playlist_search = rune::TextEdit::new("focus");
     go_back(&mut s);
     assert_eq!(s.playlist_new_buf.text, "");
-    assert_eq!(s.playlist_search.text, "");
+    assert_eq!(s.playlist_search.text, "focus");
 }
 
 /// The shared browse-page search is BOUNDED, not full-width: on a wide
@@ -12976,26 +13104,27 @@ fn browse_search_is_bounded_not_full_width() {
     }
 }
 
-/// The Albums/Artists grid search boxes are ephemeral, same convention as
-/// `genre_search`/`playlist_new_buf`: partially-typed text in either one
-/// does not survive leaving the page, whether via `navigate_to`,
-/// `go_back`, or a sidebar tab switch.
+/// The Albums/Artists grid search boxes persist across back-navigation, the
+/// same convention `library_search` already follows: a `navigate_to` into a
+/// detail page and then `go_back` keep the typed text. A sidebar tab switch
+/// is a fresh start, though, and still clears both (the same nav-item
+/// `on_press` that already clears `genre_search`/`playlist_new_buf`).
 #[test]
-fn albums_and_artists_search_are_cleared_on_navigate_away() {
+fn albums_and_artists_search_persist_on_back_but_reset_on_sidebar() {
     let _guard = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
     s.route = Route::Albums;
     s.album_search = rune::TextEdit::new("crooked");
     s.artist_search = rune::TextEdit::new("pavement");
     navigate_to(&mut s, Route::Artists, None, None, None, None);
-    assert_eq!(s.album_search.text, "");
-    assert_eq!(s.artist_search.text, "");
+    assert_eq!(s.album_search.text, "crooked");
+    assert_eq!(s.artist_search.text, "pavement");
 
     s.album_search = rune::TextEdit::new("again");
     s.artist_search = rune::TextEdit::new("again");
     go_back(&mut s);
-    assert_eq!(s.album_search.text, "");
-    assert_eq!(s.artist_search.text, "");
+    assert_eq!(s.album_search.text, "again");
+    assert_eq!(s.artist_search.text, "again");
 
     // A sidebar tab switch clears both too (the same nav-item `on_press`
     // that already clears `genre_search`/`playlist_new_buf`).
@@ -13011,6 +13140,33 @@ fn albums_and_artists_search_are_cleared_on_navigate_away() {
     click(&mut rt, "nav-genres");
     assert_eq!(rt.state.album_search.text, "");
     assert_eq!(rt.state.artist_search.text, "");
+}
+
+/// Back-navigation keeps the Albums search text AND the selected genre filter (the
+/// user-requested "keep the filter that was selected ... but also search form value");
+/// a sidebar switch still clears both.
+#[test]
+fn back_keeps_the_albums_search_and_genre_filter() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.route = Route::Albums;
+    s.album_search = rune::TextEdit::new("jazz");
+    s.album_genre_filter.insert("Jazz".into());
+    navigate_to(&mut s, Route::Album, None, None, None, None);
+    assert_eq!(
+        s.album_search.text, "jazz",
+        "search survives into the detail"
+    );
+    assert!(
+        !s.album_genre_filter.is_empty(),
+        "the genre filter survives into the detail"
+    );
+    go_back(&mut s);
+    assert_eq!(s.album_search.text, "jazz", "back keeps the Albums search");
+    assert!(
+        !s.album_genre_filter.is_empty(),
+        "back keeps the genre filter"
+    );
 }
 
 /// With more than five tracks, Show more expands the Top-Songs list.
@@ -13158,10 +13314,13 @@ fn the_genre_detail_lists_tracks_with_play_all_and_back() {
     click(&mut rt, "genre-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays only this genre's tracks, from the top"
     );
 }
@@ -13602,10 +13761,13 @@ fn the_home_page_offers_play_all_and_the_bento_sections() {
     click(&mut rt, "home-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play all plays the whole library from the top"
     );
 }
@@ -13706,10 +13868,13 @@ fn clicking_the_card_play_button_plays_without_navigating() {
     click(&mut rt, "play-btn");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "the play button plays the album"
     );
     assert!(
@@ -13750,10 +13915,13 @@ fn the_album_detail_page_lists_tracks_with_play_and_back() {
     click(&mut rt, "track-2");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 1
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 1
+            }
+        ],
         "clicking a track plays the album from that position"
     );
     click(&mut rt, "detail-back");
@@ -13856,10 +14024,13 @@ fn the_album_detail_play_all_plays_from_the_top() {
     click(&mut rt, "album-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays the album from the top"
     );
 }
@@ -13883,10 +14054,13 @@ fn the_album_detail_play_all_plays_the_album() {
     click(&mut rt, "album-play-all");
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 0
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 0
+            }
+        ],
         "Play All plays the album from the top"
     );
 }
@@ -13934,10 +14108,13 @@ fn clicking_a_non_playing_track_row_plays_it() {
     click(&mut rt, "track-num-2"); // not the current track
     assert_eq!(
         rt.state.host.recorded_commands(),
-        vec![Command::PlayContext {
-            ids: vec![1, 2],
-            start: 1
-        }],
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2],
+                start: 1
+            }
+        ],
         "clicking another row plays the library from that track"
     );
 }
@@ -14871,18 +15048,25 @@ fn settings_controls_apply_their_effect_on_click() {
     click_key(&mut rt, "album-year-original");
     assert_eq!(rt.state.album_year, config::AlbumYearSource::Original);
 
-    // Audio controls: start on the Audio tab so the ReplayGain buttons are
-    // laid out, then clicking a mode flows through to the state.
+    // Audio controls: start on the Audio tab so the ReplayGain toggle is laid out,
+    // then clicking it flips normalization on (Auto) and back off.
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::Audio;
+    s.replaygain_mode = ReplayGainMode::Off;
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
-    click_key(&mut rt, "rg-track");
-    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Track);
-    click_key(&mut rt, "rg-album");
-    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Album);
-    click_key(&mut rt, "rg-off");
-    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Off);
+    click_key(&mut rt, "rg-toggle");
+    assert_eq!(
+        rt.state.replaygain_mode,
+        ReplayGainMode::Auto,
+        "toggles on to Auto"
+    );
+    click_key(&mut rt, "rg-toggle");
+    assert_eq!(
+        rt.state.replaygain_mode,
+        ReplayGainMode::Off,
+        "toggles back off"
+    );
 }
 
 #[test]
@@ -17905,7 +18089,8 @@ fn album_menu_playback_acts_on_every_album_track() {
     assert!(
         matches!(
             rt.state.host.recorded_commands().as_slice(),
-            [Command::PlayContext { ids, start: 0 }] if ids.as_slice() == [10, 20, 30]
+            [Command::ClearQueue, Command::PlayContext { ids, start: 0 }]
+                if ids.as_slice() == [10, 20, 30]
         ),
         "Play starts the whole album from the top"
     );
@@ -18909,8 +19094,9 @@ fn e2e_ctrl_chord_zooms_reflows_and_resets_via_the_runtime_key_path() {
         rt.state.ui_zoom
     );
     assert!(
-        rt.find("content-zoom").is_some(),
-        "the zoom wrapper is active"
+        (rt.zoom() - 1.5).abs() < 1e-3,
+        "the whole-app zoom is active at 150%, got {}",
+        rt.zoom()
     );
     let zoomed_cols = first_row_count(&rt, 18);
     assert!(
@@ -18922,7 +19108,7 @@ fn e2e_ctrl_chord_zooms_reflows_and_resets_via_the_runtime_key_path() {
     chord(&mut rt, '0');
     rt.frame(0.0);
     assert_eq!(rt.state.ui_zoom, 1.0, "Ctrl+0 resets");
-    assert!(rt.find("content-zoom").is_none(), "no wrapper at 100 %");
+    assert!((rt.zoom() - 1.0).abs() < 1e-3, "back to 100% zoom");
     assert_eq!(
         first_row_count(&rt, 18),
         base_cols,
@@ -18987,23 +19173,49 @@ fn zoom_step_snaps_to_the_grid_and_clamps() {
     assert!((stepped_zoom(1.0, 1) - 1.1).abs() < 1e-4, "one step in");
     assert!(
         (stepped_zoom(1.5, -1) - 1.4).abs() < 1e-4,
-        "one step out, above the floor"
+        "one step out, above 100 %"
     );
-    assert_eq!(
-        stepped_zoom(1.0, -1),
-        MIN_ZOOM,
-        "Ctrl- at 100 % holds at the floor (zoom-in only)"
+    assert!(
+        (stepped_zoom(1.0, -1) - 0.9).abs() < 1e-4,
+        "one step out from 100 % now goes below it (sub-fit zoom)"
     );
     assert_eq!(stepped_zoom(2.0, 1), MAX_ZOOM, "clamps at the ceiling");
     assert_eq!(
-        stepped_zoom(0.5, -1),
+        stepped_zoom(MIN_ZOOM, -1),
         MIN_ZOOM,
-        "a below-floor value clamps up"
+        "stepping out at the floor holds at the floor"
     );
     assert_eq!(stepped_zoom(1.95, 1), MAX_ZOOM, "a near-max step clamps");
     assert_eq!(sane_zoom(f32::NAN), 1.0, "non-finite → 100 %");
     assert_eq!(sane_zoom(5.0), MAX_ZOOM, "out-of-range clamps up");
-    assert_eq!(sane_zoom(0.1), MIN_ZOOM, "out-of-range clamps down");
+    assert_eq!(
+        sane_zoom(0.1),
+        MIN_ZOOM,
+        "below-range clamps down to the floor"
+    );
+}
+
+/// Sub-100% zoom (fit more on screen) is reachable now that the whole app zooms via Rune's
+/// `cx.zoom` (the old content-only wrapper floored at 100%): `set_zoom` reaches 50% and it
+/// drives the Runtime's host zoom.
+#[test]
+fn app_zoom_goes_below_100_percent() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.ui_zoom = 1.0;
+    set_zoom(&mut s, 0.5);
+    assert!((s.ui_zoom - 0.5).abs() < 1e-4, "set_zoom reaches 50%");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        (rt.zoom() - 0.5).abs() < 1e-3,
+        "the Runtime host zoom reflects sub-100% zoom, got {}",
+        rt.zoom()
+    );
 }
 
 /// A primary-modifier chord (Ctrl elsewhere, ⌘ on macOS), the form a real
@@ -19080,23 +19292,20 @@ fn ctrl_zoom_reflows_the_album_grid_into_fewer_columns() {
     let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
     rt.frame(0.0);
     rt.frame(0.0);
-    assert!(
-        rt.find("content-zoom").is_none(),
-        "no zoom wrapper at 100 %"
-    );
+    assert!((rt.zoom() - 1.0).abs() < 1e-3, "starts at 100% zoom");
     let base_cols = first_row_count(&rt, 24);
     assert!(
         base_cols >= 3,
         "a wide window has several columns, got {base_cols}"
     );
 
-    // Zoom to 150 %: the page lays out in pane/1.5 → the grid re-columns to fewer.
+    // Zoom to 150 %: `cx.zoom` lays the app out at window/1.5 → the grid re-columns to fewer.
     rt.update(|st: &mut State, _tx: &mut Tx| st.ui_zoom = 1.5);
     rt.frame(0.0);
     rt.frame(0.0);
     assert!(
-        rt.find("content-zoom").is_some(),
-        "the zoom wrapper wraps the pane at 150 %"
+        (rt.zoom() - 1.5).abs() < 1e-3,
+        "the whole app is zoomed to 150 %"
     );
     let zoomed_cols = first_row_count(&rt, 24);
     assert!(
@@ -19166,14 +19375,13 @@ fn the_album_grid_packs_rows_to_the_top_of_a_tall_window() {
     );
 }
 
-/// After a zoom change the live app renders a SINGLE frame (it is event-driven,
-/// not continuously repainting), so the grid must fill the pane on that one
-/// frame. It used to read its width back from the laid-out page, which lagged a
-/// frame under the zoom wrapper, leaving the cards sized for the previous zoom
-/// and the grid short of the right edge until the next relayout (a window
-/// resize). The width is now threaded from the stable content size ÷ zoom.
+/// Zooming out reflows the album grid to fill the pane width: the top-row cards reach the pane's
+/// right edge, not left short for the previous (larger) zoom. Measured from the cards' own drawn
+/// positions against the window, since under Rune's `cx.zoom` the grid's growth-stack element
+/// reports a rect in a scaled layer that is not a reliable right-edge reference. The column reflow
+/// is covered separately by `ctrl_zoom_reflows_the_album_grid_into_fewer_columns`.
 #[test]
-fn zooming_out_fills_the_album_grid_width_on_one_frame() {
+fn zooming_out_fills_the_album_grid_width() {
     let _locale = crate::config::use_test_locale("en");
     let _g = config::use_test_config_dir(); // set_zoom would persist
     let mut s = State::new(PlayerHandle::offline());
@@ -19188,13 +19396,10 @@ fn zooming_out_fills_the_album_grid_width_on_one_frame() {
     let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
     rt.frame(0.0);
     rt.frame(0.0); // settle at 200 %
-    // Reset to 100 % and render ONE frame, exactly as a Ctrl+0 keypress does.
+    // Reset to 100 % and render a frame, as a Ctrl+0 keypress does.
     rt.update(|st: &mut State, _tx: &mut Tx| st.ui_zoom = 1.0);
     rt.frame(0.0);
-    let grid = el_info(&rt, "albums-grid").rect; // [x, y, w, h]
-    let inner_right = grid[0] + grid[2] - crate::ui::space::PANE;
-    // First-row cards, measured from element rects (top-left + width) so the row
-    // test and the right-edge span share one coordinate space.
+    // The top row's furthest-right card edge, from the cards' own drawn rects.
     let r0_top = el_info(&rt, "album-0").rect[1];
     let mut max_right = f32::MIN;
     for e in rt.elements() {
@@ -19207,11 +19412,13 @@ fn zooming_out_fills_the_album_grid_width_on_one_frame() {
             max_right = max_right.max(e.rect[0] + e.rect[2]);
         }
     }
-    let slack = inner_right - max_right;
+    // The cards reach the content pane's right edge (the window width less the pane's padding). A
+    // grid still sized for the previous 200 % zoom would leave the top row far short of it.
+    let pane_right = 1400.0 - 2.0 * crate::ui::space::PANE;
     assert!(
-        slack.abs() <= 3.0,
-        "the grid fills to its right inner edge on one frame: slack={slack:.1} \
-             (inner right {inner_right:.0}, cards reach {max_right:.0})"
+        max_right >= pane_right,
+        "zooming out fills the album grid to the pane's right edge: top-row cards reach \
+             {max_right:.0}, expected at least {pane_right:.0} in a 1400 pt window"
     );
 }
 
@@ -21021,6 +21228,110 @@ fn playing_another_context_clears_the_radio_session() {
     );
 }
 
+/// THE BUG: sitting on the LAST track of a context, explicitly starting a NEW
+/// context (clicking an album / artist / playlist) must NOT kick into radio. The
+/// context swap momentarily stops the deck, and that Playing -> Stopped tick lands
+/// while the stale end-of-context snapshot (at the last track, queue empty) is
+/// still live, which the radio trigger would otherwise read as "the queue ended".
+/// `play_context` suppresses the auto-start until the chosen track is playing.
+#[test]
+fn starting_a_new_context_from_the_last_track_starts_no_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Sit on the last track with the queue exhausted (the end-of-context snapshot).
+    let last = *ids.last().unwrap();
+    rt.state.now_playing_id = Some(last);
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: ids.len() as u32 - 1,
+        context_len: ids.len() as u32,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    // The user explicitly starts a DIFFERENT context (a foreign album).
+    let foreign = vec![9_001u32, 9_002, 9_003];
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.play_context(foreign.clone(), 0);
+    // The swap's transient stop: a Stopped tick while the stale snapshot is live.
+    let prev_playing = rt.state.playing;
+    let prev_now = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    rt.state.maybe_start_radio(prev_playing, prev_now);
+    // The only context started is the user's foreign one, no radio batch alongside.
+    let started: Vec<Vec<u32>> = rt.state.host.recorded_commands()[before..]
+        .iter()
+        .filter_map(|c| match c {
+            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec![foreign],
+        "the only context started is the user's; no radio batch is generated"
+    );
+    assert!(
+        !rt.state.radio_session,
+        "an explicit new context starts no radio session"
+    );
+}
+
+/// A new context fully resets the queue: starting one clears the manual Up-Next
+/// band (so the fresh context does not inherit leftover / radio tracks), and the
+/// clear is issued before the context so it starts from an empty queue.
+#[test]
+fn starting_a_new_context_clears_the_manual_queue() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.play_context(vec![1, 2, 3], 0);
+    let cmds = s.host.recorded_commands();
+    let clear = cmds.iter().position(|c| matches!(c, Command::ClearQueue));
+    let play = cmds
+        .iter()
+        .position(|c| matches!(c, Command::PlayContext { .. }));
+    assert!(
+        clear.is_some(),
+        "starting a new context clears the manual Up-Next queue"
+    );
+    assert!(
+        play.is_some() && clear < play,
+        "the queue is cleared before the new context starts"
+    );
+}
+
+/// `play_context` arms the radio suppression on the track it is about to start,
+/// and the suppression lifts once that track is actually the now-playing one (the
+/// swap completed), so a LATER natural end of the new context can radio normally.
+#[test]
+fn play_context_arms_and_lifts_the_radio_suppression() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.play_context(vec![42, 43], 0);
+    assert_eq!(
+        s.radio_suppress_start,
+        Some(42),
+        "play_context arms suppression on the chosen first track"
+    );
+    s.apply(&Event::Tick(soul_player_host::Tick {
+        now_playing_id: Some(42),
+        position_secs: 0.0,
+        duration_secs: Some(100.0),
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }));
+    assert_eq!(
+        s.radio_suppress_start, None,
+        "suppression lifts once the chosen track is actually playing"
+    );
+}
+
 /// A live radio keeps the manual Up-Next band topped up with its own tracks.
 /// When the user then plays a DIFFERENT (non-radio) context, those leftover
 /// radio tracks must be REMOVED from the queue, not merely un-badged: the user
@@ -21692,4 +22003,294 @@ fn refresh_home_all_advances_both_seeds_and_stamps_the_clock() {
         s.home_genre_last_refresh.is_some(),
         "a global refresh must stamp the genre auto-rotate clock"
     );
+}
+
+#[test]
+fn scrolling_the_albums_grid_records_its_offset() {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    let recorded = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        (recorded - 600.0).abs() < 2.0,
+        "the grid's offset was recorded, got {recorded}"
+    );
+}
+
+/// Ctrl+End and Ctrl+Home, the rebindable `ScrollTop`/`ScrollBottom` shortcuts, drive the
+/// route's active list through `dispatch_shortcut` -> `scroll::scroll_key_for` ->
+/// `Tx::scroll_to_bottom`/`scroll_to_y`, and the recorded offset (wired by
+/// `on_scroll_offset` -> `scroll::record` on the albums grid) reflects it.
+#[test]
+fn ctrl_end_then_ctrl_home_scroll_the_active_list() {
+    use rune::{Env, Runtime};
+    // A library big enough to be scrollable.
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    // Ctrl+End scrolls to the bottom.
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        handle_key(
+            s,
+            &KeyEvent {
+                key: Key::End,
+                mods: Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(0.016);
+    let bottom = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        bottom > 0.0,
+        "ctrl+end moved the albums grid off the top, got {bottom}"
+    );
+    // Ctrl+Home returns to the top.
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        handle_key(
+            s,
+            &KeyEvent {
+                key: Key::Home,
+                mods: Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            tx,
+        );
+    });
+    rt.frame(0.032);
+    let top = crate::scroll::offset("albums-scroll").unwrap_or(-1.0);
+    assert!(
+        top <= 1.0,
+        "ctrl+home returned the albums grid to the top, got {top}"
+    );
+}
+
+fn scrollable_albums_runtime() -> (rune::Runtime<State>,) {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32)
+        .map(|i| {
+            artist_album_track(
+                i,
+                &format!("Artist {}", i % 40),
+                &format!("Album {}", i % 80),
+            )
+        })
+        .collect();
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.route = Route::Albums;
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // Without this, `rt.frame()` never drives `spectrum_poll`, so `scroll_restore_poll`
+    // (called from inside it) never runs and the restore/clamp machinery under test is
+    // never exercised (see the other `rt.poll = Some(spectrum_poll);` call sites).
+    rt.poll = Some(spectrum_poll);
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    (rt,)
+}
+
+#[test]
+fn back_out_of_an_album_restores_the_grid_offset() {
+    let (mut rt,) = scrollable_albums_runtime();
+    // Scroll the grid, then open an album (via navigate_to), then go back.
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        let r = s
+            .grouped_albums_ready()
+            .and_then(|a| a.first().map(|a| a.open_ref()));
+        navigate_to(s, Route::Album, r, None, None, None);
+    });
+    // Dwell on the album detail page a realistic several frames (not just one): rune
+    // keeps an exited viewport's OWN scroll state alive for a few frames past its
+    // unmount (same grace period any exited viewport gets), so a too-short dwell would
+    // let this test pass by riding THAT instead of proving our restore path works.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| go_back(s));
+    // Pump a few frames so the restore poll re-applies after the grid remounts.
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let restored = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        (restored - 600.0).abs() < 2.0,
+        "back restored the grid to ~600, got {restored}"
+    );
+    assert!(rt.state.route == Route::Albums);
+}
+
+#[test]
+fn a_sidebar_switch_does_not_restore_scroll() {
+    let (mut rt,) = scrollable_albums_runtime();
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    // Sidebar nav sets route directly and clears history (no NavEntry, no saved offset).
+    rt.update(|s: &mut State, _tx| {
+        s.route = Route::Artists;
+        s.nav_history.clear();
+    });
+    // Dwell on Artists long enough for rune to actually drop the departed
+    // "albums-scroll" viewport's scroll state (it lingers a few frames after
+    // unmount, mid its own exit teardown, same as any exited viewport); a single
+    // away-frame would still see the OLD offset on the very next remount, which
+    // would conflate rune's own exit lag with our restore mechanism actually
+    // firing. Neither `pending_scroll_restore` nor `scroll::offset` is touched by
+    // this path (no `navigate_to`/`go_back`), so this is purely rune settling.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| {
+        s.route = Route::Albums;
+    });
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let after = crate::scroll::offset("albums-scroll").unwrap_or(0.0);
+    assert!(
+        after <= 1.0,
+        "a sidebar re-entry starts at the top, got {after}"
+    );
+}
+
+#[test]
+fn restore_clamps_and_releases_when_the_list_shrank() {
+    let (mut rt,) = scrollable_albums_runtime();
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("albums-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        let r = s
+            .grouped_albums_ready()
+            .and_then(|a| a.first().map(|a| a.open_ref()));
+        navigate_to(s, Route::Album, r, None, None, None);
+    });
+    rt.frame(0.032);
+    // Shrink the library so the grid is now short (max offset << 600).
+    rt.update(|s: &mut State, _tx| {
+        s.library.truncate(8);
+        *s.albums_cache.borrow_mut() = None;
+    });
+    rt.update(|s: &mut State, _tx| go_back(s));
+    for i in 0..8 {
+        rt.frame(0.06 + i as f64 * 0.016);
+    }
+    assert!(
+        rt.state.pending_scroll_restore.is_none(),
+        "the restore released within its frame budget"
+    );
+}
+
+fn scrollable_genre_runtime() -> (rune::Runtime<State>,) {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32).map(|i| genre_track(i, "Rock")).collect();
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.route = Route::Genre;
+    s.open_genre = Some("Rock".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // Without this, `rt.frame()` never drives `spectrum_poll`, so `scroll_restore_poll`
+    // (called from inside it) never runs and the restore/clamp machinery under test is
+    // never exercised (see the other `rt.poll = Some(spectrum_poll);` call sites).
+    rt.poll = Some(spectrum_poll);
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    (rt,)
+}
+
+#[test]
+fn back_out_of_a_genre_destination_restores_the_tracks_offset() {
+    let (mut rt,) = scrollable_genre_runtime();
+    // Scroll the genre detail's own track list, then navigate away (as if following a
+    // track link to Now Playing, or hopping to the Genres list) and come back.
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("genre-tracks-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        navigate_to(s, Route::Genres, None, None, None, None);
+    });
+    // Dwell on the Genres list a realistic several frames (not just one): rune keeps an
+    // exited viewport's OWN scroll state alive for a few frames past its unmount (same
+    // grace period any exited viewport gets), so a too-short dwell would let this test
+    // pass by riding THAT instead of proving our restore path works.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| go_back(s));
+    // Pump a few frames so the restore poll re-applies after the genre detail remounts.
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let restored = crate::scroll::offset("genre-tracks-scroll").unwrap_or(0.0);
+    assert!(
+        (restored - 600.0).abs() < 2.0,
+        "back restored the genre tracks list to ~600, got {restored}"
+    );
+    assert!(rt.state.route == Route::Genre);
+    assert_eq!(rt.state.open_genre.as_deref(), Some("Rock"));
 }

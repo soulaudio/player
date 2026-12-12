@@ -739,6 +739,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             col()
                 .key("artist-detail-content")
                 .padding(space::PANE)
+                .on_scroll_offset(|at| crate::scroll::record("artist-detail-content", at.offset[1]))
                 .child(hero)
                 .child(top)
                 .child(disc)
@@ -1390,6 +1391,79 @@ mod tests {
         assert!(
             texts(&rt).iter().any(|t| t == "Bach") && texts(&rt).iter().any(|t| t == "Satie"),
             "clearing the query shows every artist again"
+        );
+    }
+
+    /// The Artists grid is virtualized the same way the Albums grid is (see
+    /// `albums::tests::albums_grid_virtualizes_a_huge_library`): a 100k-track library
+    /// (~1k artists) mounts only a bounded WINDOW of card rows, not all ~75 rows, so
+    /// the page stays smooth at scale.
+    #[test]
+    fn artists_grid_virtualizes_a_huge_library() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            artists_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = crate::perf::generators::synth_library(100_000); // ~1042 artists
+        s.route = crate::Route::Artists;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        let rows = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("artists-grid-row-"))
+            })
+            .count();
+        assert!(
+            (1..60).contains(&rows),
+            "the artists grid windows its rows at 100k tracks, got {rows}"
+        );
+    }
+
+    /// REGRESSION (the ~1 GB Artists-page memory hog): an artist grid card must NOT apply a
+    /// live per-element `.blur()`. A Gaussian blur composites the card to an offscreen render
+    /// target plus a blur-scratch texture; in a virtualized grid that windows 100+ cards and
+    /// churns them on scroll and exit transitions, Rune's layer-target pool grows to the peak
+    /// concurrent blur count and never shrinks. Measured on the real library: the Artists page
+    /// held 1441 MB private / 570 MB GPU-shared with the blur, 372 MB / 109 MB without it. The
+    /// avatar's "profile" look comes from the scrim + person-silhouette glyph (and matches the
+    /// detail hero, which draws the same avatar unblurred), not a live filter. Guard: no element
+    /// the Artists page renders carries a nonzero blur.
+    #[test]
+    fn artist_grid_cards_do_not_live_blur() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            artists_page(s, &p, cx, cx.env().scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = crate::perf::generators::synth_library(2_400); // ~25 artists: a full grid window
+        s.route = crate::Route::Artists;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        let blurred: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.blur > 0.0)
+            .map(|e| e.key.clone().unwrap_or_else(|| e.path.clone()))
+            .collect();
+        assert!(
+            blurred.is_empty(),
+            "an Artists-page element applies a live blur (offscreen render-target leak), \
+             bake softness into the texture instead: {blurred:?}"
         );
     }
 

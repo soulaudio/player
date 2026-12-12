@@ -2,6 +2,21 @@
 import type { Catalog } from "../index";
 
 const cs: Catalog = {
+  // Folder upload + library delete.
+  "library.or": "nebo",
+  "library.browseFolder": "složku",
+  "library.dropzoneFolderLabel": "Vyberte složku k nahrání",
+  "library.uploadRescanning": "Indexuji nahrané soubory...",
+  "library.uploadRescanned": "Knihovna aktualizována (index v{version}).",
+  "library.uploadRescanFailed":
+    "Nahráno, ale index knihovny se neobnovil. Znovu naskenujte v sekci Správa.",
+  "library.deleteAlbum": "Smazat album",
+  "library.deleteTrack": "Smazat skladbu",
+  "library.deleteAlbumConfirm":
+    'Trvale smazat "{title}" a jejích {count} skladeb ze serveru? Tuto akci nelze vrátit zpět.',
+  "library.deleteTrackConfirm":
+    'Trvale smazat "{title}" ze serveru? Tuto akci nelze vrátit zpět.',
+  "library.deleteError": "Smazání se nezdařilo. Zkuste to znovu.",
   "brand.name": "Soul Audio",
   "app.name": "Soul Audio Server",
 

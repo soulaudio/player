@@ -22,9 +22,10 @@ use soul_audio_engine::{Engine, Provided};
 
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
-    apply_replay_gain, classify_pump_error, drive_output_recovery, follow_default_if_changed,
-    handle_device_lost, maybe_apply_output_change, maybe_switch_native_rate, project_queue,
-    project_signal_path, project_tick, queue_for, rebuild_output_sink,
+    apply_replay_gain, classify_pump_error, drive_output_recovery, effective_rg_mode,
+    follow_default_if_changed, handle_device_lost, maybe_apply_output_change,
+    maybe_switch_native_rate, project_queue, project_signal_path, project_tick, queue_for,
+    rebuild_output_sink,
 };
 use crate::library::{PlaybackDecoder, TrackSource};
 use crate::loudness::LoudnessCache;
@@ -488,6 +489,10 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
     // when the config changes, together they decide when to (re)apply the gain.
     // `None` + dirty means "apply once up front" (sets the deck to unity).
     let mut rg_applied_for: Option<u32> = None;
+    // The shuffle state the current gain was computed under: when `rg_mode` is Auto,
+    // toggling shuffle flips the effective mode (Album <-> Track), so a change here
+    // must force a re-apply even on the same track. `None` until the first apply.
+    let mut rg_applied_shuffled: Option<bool> = None;
     let mut rg_dirty = true;
     // Caches the current track's loudness-key path (id -> path_of(id)) so the
     // per-tick signal-path emission reuses it instead of calling `path_of` ~8x/s.
@@ -882,10 +887,17 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
         //     audible level jump partway through a song. (`resolve_rg_info` carries
         //     the full rationale.)
         let cur = player.current();
-        if cur != rg_applied_for || rg_dirty {
-            let info = resolve_rg_info(cur, rg_mode, &rg_tags, &library, &loudness);
-            apply_replay_gain(&mut player, rg_mode, rg_preamp, info.as_ref());
+        let shuffled = player.is_shuffled();
+        // Auto resolves to Album in album order and Track when shuffled, so a shuffle
+        // toggle under Auto must re-apply even on the same track.
+        let shuffle_flipped =
+            rg_mode == ReplayGainMode::Auto && rg_applied_shuffled != Some(shuffled);
+        if cur != rg_applied_for || rg_dirty || shuffle_flipped {
+            let eff = effective_rg_mode(rg_mode, shuffled);
+            let info = resolve_rg_info(cur, eff, &rg_tags, &library, &loudness);
+            apply_replay_gain(&mut player, eff, rg_preamp, info.as_ref());
             rg_applied_for = cur;
+            rg_applied_shuffled = Some(shuffled);
             rg_dirty = false;
         }
 
@@ -973,15 +985,19 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
     let _ = analyzer.join();
 }
 
-/// The [`RgInfo`] to apply for the current track under the hybrid policy: its read
-/// RG tags, except that an *untagged* track (no track/album gain) under Track or
-/// Album substitutes a background-computed loudness gain when the analyzer has one
-/// cached, folded in as the **track** gain (which Album mode also falls back to,
-/// matching the "no album gain computed → use the per-track gain" untagged policy).
-/// On a cache miss it enqueues a single-flight analysis and returns the untagged
-/// tags unchanged, so this play is preamp-only and the computed gain takes effect
-/// only on the track's NEXT play. `Off` and already-tagged tracks pass straight
-/// through, never analyzed.
+/// The [`RgInfo`] to apply for the current track under the hybrid policy. A tagged
+/// track (or `Off`) passes its read RG tags straight through, never analyzed. An
+/// *untagged* track substitutes background-computed loudness:
+/// - Track mode folds in the per-track computed gain (when the analyzer has it
+///   cached), else enqueues a single-flight analysis and plays preamp-only this time
+///   (the computed gain then applies on the track's NEXT play).
+/// - Album mode additionally measures the WHOLE album from its members' per-track
+///   loudness ([`LoudnessCache::album_gain`], #585) and folds it in as the album gain
+///   (so inter-track dynamics survive), enqueuing any unanalyzed members; until the
+///   album has an analyzed member it falls back to the per-track path above.
+///
+/// `mode` here is the already-resolved concrete mode (see `effective_rg_mode`), never
+/// `Auto`.
 fn resolve_rg_info(
     cur: Option<u32>,
     mode: ReplayGainMode,
@@ -999,17 +1015,42 @@ fn resolve_rg_info(
     if tagged {
         return tags;
     }
-    // Untagged under Track/Album: resolve the path and consult the loudness cache.
+    // Untagged: the per-track computed gain + true peak (if analyzed) are the
+    // Track-mode value and the Album-mode fallback. True peak (dBTP) becomes a linear
+    // full-scale value so a computed gain is clip-capped exactly like a tagged track's.
     let path = resolve_source_path(library, id)?;
-    if let Some(gain) = loudness.lookup(&path) {
+    let track_gain = loudness.lookup(&path);
+    let track_peak = loudness
+        .metrics(&path)
+        .map(|m| 10f32.powf(m.true_peak_dbtp / 20.0));
+
+    // Album mode: measure the whole UNTAGGED album from its members' per-track
+    // loudness, and enqueue any members not yet analyzed so it completes in the
+    // background (#585). Until a member is analyzed, `album_gain` is None and we fall
+    // through to the per-track path.
+    if mode == ReplayGainMode::Album {
+        let members = resolve_album_members(library, id);
+        for (mid, mpath, _secs) in &members {
+            let akey = resolve_audio_key(library, *mid).unwrap_or(0);
+            loudness.enqueue(*mid, mpath.clone(), akey);
+        }
+        let paths: Vec<(PathBuf, f64)> =
+            members.into_iter().map(|(_, p, secs)| (p, secs)).collect();
+        if let Some((album_gain, album_peak)) = loudness.album_gain(&paths) {
+            return Some(RgInfo {
+                track_gain_db: track_gain,
+                album_gain_db: Some(album_gain),
+                track_peak,
+                album_peak: (album_peak > 0.0).then_some(album_peak),
+            });
+        }
+    }
+
+    if let Some(gain) = track_gain {
         Some(RgInfo {
             track_gain_db: Some(gain),
             album_gain_db: None,
-            // The analyzer's true peak (dBTP) as a linear full-scale value, so a
-            // computed gain is clip-capped exactly like a tagged track's.
-            track_peak: loudness
-                .metrics(&path)
-                .map(|m| 10f32.powf(m.true_peak_dbtp / 20.0)),
+            track_peak,
             album_peak: None,
         })
     } else {
@@ -1020,6 +1061,27 @@ fn resolve_rg_info(
         loudness.enqueue(id, path, audio_key);
         tags
     }
+}
+
+/// Snapshot the album's member tracks for whole-album loudness: `(id, path, duration)`
+/// for each track sharing the current track's album. One library-lock acquisition
+/// (clone-and-release like [`resolve_source_path`]); members that don't resolve to a
+/// path are dropped, and the list is empty for a source that can't group by album
+/// (a remote or stub source), which leaves Album mode on the per-track fallback.
+fn resolve_album_members(
+    library: &Arc<Mutex<Arc<dyn TrackSource>>>,
+    id: u32,
+) -> Vec<(u32, PathBuf, f64)> {
+    let source = library.lock().expect("library mutex").clone();
+    source
+        .album_members(id)
+        .into_iter()
+        .filter_map(|mid| {
+            let p = source.path_of(mid)?;
+            let secs = source.duration_of(mid).unwrap_or(0.0);
+            Some((mid, p, secs))
+        })
+        .collect()
 }
 
 /// Resolve track `id`'s retag-stable audio content key without holding the library

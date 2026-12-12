@@ -75,21 +75,28 @@ export default function ChangePasswordDialog({
               {error}
             </p>
           )}
-          <label className="block">
-            <span className={LABEL}>{t("changePassword.current")}</span>
+          <div className="block">
+            <label htmlFor="change-password-current" className={LABEL}>
+              {t("changePassword.current")}
+            </label>
             <input
+              id="change-password-current"
+              name="current-password"
               type="password"
               autoComplete="current-password"
               value={current}
               onChange={(e) => setCurrent(e.target.value)}
               required
-              autoFocus
               className={INPUT}
             />
-          </label>
-          <label className="block">
-            <span className={LABEL}>{t("changePassword.new")}</span>
+          </div>
+          <div className="block">
+            <label htmlFor="change-password-new" className={LABEL}>
+              {t("changePassword.new")}
+            </label>
             <input
+              id="change-password-new"
+              name="new-password"
               type="password"
               autoComplete="new-password"
               value={next}
@@ -97,10 +104,14 @@ export default function ChangePasswordDialog({
               required
               className={INPUT}
             />
-          </label>
-          <label className="block">
-            <span className={LABEL}>{t("changePassword.confirm")}</span>
+          </div>
+          <div className="block">
+            <label htmlFor="change-password-confirm" className={LABEL}>
+              {t("changePassword.confirm")}
+            </label>
             <input
+              id="change-password-confirm"
+              name="confirm-new-password"
               type="password"
               autoComplete="new-password"
               value={confirm}
@@ -108,7 +119,7 @@ export default function ChangePasswordDialog({
               required
               className={INPUT}
             />
-          </label>
+          </div>
           <div className="mt-2 flex justify-end gap-2">
             <button
               type="button"

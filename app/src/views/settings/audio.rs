@@ -28,7 +28,7 @@ pub(crate) fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>, mobile: boo
             p,
         ))
         .child(pipeline_arrow(p))
-        .child(replaygain_card(s, p, cx))
+        .child(replaygain_card(s, p))
         .child(pipeline_arrow(p))
         .child(readout_card(
             "sp-stage-resample",
@@ -44,24 +44,13 @@ pub(crate) fn audio_pipeline(s: &State, p: &Palette, cx: &Cx<State>, mobile: boo
         .child(output_card(s, p))
         .child(pipeline_arrow(p))
         .child(exclusive_card(s, p));
-    // Audio profiles belong to the whole page, not the DSP card, so they ride a bar
-    // pinned to the top of the audio pipeline, switch/manage profiles while scrolled
-    // anywhere down the chain. `fill(p.bg)` hides cards scrolling under it; a hairline
-    // `stuck_shadow` separates it from the content only once it's actually stuck.
-    let profiles = profile_bar(s, p)
-        .py(space::SM)
-        .fill(p.bg)
-        .sticky_top(0.0)
-        .stuck_shadow(Shadow {
-            y: 0.5,
-            color: p.border,
-            ..Default::default()
-        });
+    // DSP profiles snapshot ONLY the DSP chain (nothing else on this page), so the
+    // switcher/manage bar lives INSIDE the DSP card (see `eq_card`), not pinned to
+    // the whole page.
     col()
         .key("settings-content")
         .w_full()
         .gap(space::MD)
-        .child(profiles)
         .child(pipeline)
 }
 
@@ -232,7 +221,7 @@ pub(crate) fn profile_bar(s: &State, p: &Palette) -> El {
                         title: t!("settings.profileImport").to_string(),
                         ..Default::default()
                     }
-                    .filter("Audio profile (*.json)", &["json"]),
+                    .filter("DSP profile (*.json)", &["json"]),
                     move |s: &mut State, result, _tx| {
                         if let Ok(Some(path)) = result {
                             import_profile(s, &path);
@@ -253,7 +242,7 @@ pub(crate) fn profile_bar(s: &State, p: &Palette) -> El {
                         file_name: Some("profile.json".into()),
                         ..Default::default()
                     }
-                    .filter("Audio profile (*.json)", &["json"]),
+                    .filter("DSP profile (*.json)", &["json"]),
                     move |s: &mut State, result, _tx| {
                         if let Ok(Some(path)) = result {
                             export_profile(s, &path);
@@ -283,6 +272,20 @@ pub(crate) fn eq_card(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> E
         false,
         p,
     ));
+    // DSP profiles: switch/manage the saved DSP chains. A profile snapshots ONLY this
+    // card's chain, so the bar lives here (labelled), not pinned to the page top.
+    card = card.child(
+        col()
+            .key("dsp-profiles")
+            .w_full()
+            .gap(space::XS)
+            .child(
+                text(t!("settings.dspProfiles").to_string())
+                    .font(type_::LABEL)
+                    .color(p.text_secondary),
+            )
+            .child(profile_bar(s, p)),
+    );
     // One expandable unit card per position, in processing order; a drop line marks
     // the GAP the dragged card will land in. Moving a card DOWN (to > from) it lands
     // *after* `to`, so the line sits before `to + 1` (or at the very end); moving it
@@ -654,6 +657,77 @@ pub(crate) fn kind_chip_label(kind: BandKind) -> &'static str {
     }
 }
 
+/// A stable string id for a band shape: the dropdown option id, round-tripping
+/// through [`band_kind_from_id`].
+pub(crate) fn band_kind_id(kind: BandKind) -> &'static str {
+    match kind {
+        BandKind::LowShelf => "lowshelf",
+        BandKind::Peaking => "peaking",
+        BandKind::HighShelf => "highshelf",
+        BandKind::LowCut => "lowcut",
+        BandKind::HighCut => "highcut",
+        BandKind::Notch => "notch",
+    }
+}
+
+/// Parse a [`band_kind_id`] back to its [`BandKind`].
+pub(crate) fn band_kind_from_id(id: &str) -> Option<BandKind> {
+    Some(match id {
+        "lowshelf" => BandKind::LowShelf,
+        "peaking" => BandKind::Peaking,
+        "highshelf" => BandKind::HighShelf,
+        "lowcut" => BandKind::LowCut,
+        "highcut" => BandKind::HighCut,
+        "notch" => BandKind::Notch,
+        _ => return None,
+    })
+}
+
+/// All band shapes as `(id, label)` choices for the type dropdown, in the same order
+/// the click-cycle steps through them.
+pub(crate) fn band_kind_options() -> Vec<(String, String)> {
+    [
+        BandKind::LowShelf,
+        BandKind::Peaking,
+        BandKind::HighShelf,
+        BandKind::LowCut,
+        BandKind::HighCut,
+        BandKind::Notch,
+    ]
+    .into_iter()
+    .map(|k| (band_kind_id(k).to_string(), kind_chip_label(k).to_string()))
+    .collect()
+}
+
+/// If `key` is a band type-chip dropdown key (`eq-band-type-{unit}-{band}`), the
+/// `(unit, band)` it targets.
+pub(crate) fn parse_eq_band_type_key(key: &str) -> Option<(usize, usize)> {
+    let (u, b) = key.strip_prefix("eq-band-type-")?.split_once('-')?;
+    Some((u.parse().ok()?, b.parse().ok()?))
+}
+
+/// The shape-picker dropdown panel for whichever band type chip was right-clicked
+/// (its key is the open dropdown), mounted on the settings overlay layer. `None`
+/// when no band type chip is open. Picking a shape sets that band to it.
+pub(crate) fn eq_band_kind_panel(s: &State, p: &Palette) -> Option<El> {
+    let key = s.open_dropdown.as_deref()?;
+    let (unit, band) = parse_eq_band_type_key(key)?;
+    let selected = band_kind_id(unit_bands(s, unit).get(band)?.kind).to_string();
+    Some(dropdown::panel(
+        key,
+        &band_kind_options(),
+        &selected,
+        None,
+        move |st: &mut State, id: &str| {
+            if let Some(kind) = band_kind_from_id(id) {
+                set_eq_band_kind(st, unit, band, kind);
+            }
+        },
+        None,
+        p,
+    ))
+}
+
 /// A small chip-style button for the editor rows.
 pub(crate) fn chip_btn(
     key: String,
@@ -1002,13 +1076,26 @@ pub(crate) fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile:
         (p.muted, p.text_secondary)
     };
     let enabled = band.enabled;
-    let type_chip = chip_btn(
-        format!("eq-band-type-{unit}-{i}"),
-        kind_chip_label(band.kind).to_string(),
-        p.muted,
-        p.fg,
-        move |st| cycle_eq_band_kind(st, unit, i),
-    );
+    // Shape chip: left-click cycles to the next shape (quick tweak); right-click opens
+    // a dropdown of ALL shapes to pick one directly (anchored to this chip's key, panel
+    // mounted via `eq_band_kind_panel` on the overlay layer).
+    let type_chip = text(kind_chip_label(band.kind).to_string())
+        .font(type_::LABEL)
+        .px(space::SNUG)
+        .py(space::XXS)
+        .radius(radius::SM)
+        .key(format!("eq-band-type-{unit}-{i}"))
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .fill(p.muted)
+        .color(p.fg)
+        .on_press(move |st: &mut State| cycle_eq_band_kind(st, unit, i))
+        .on_secondary_press(
+            move |st: &mut State, _press: rune::PointerPress, _tx: &mut Tx| {
+                crate::toggle_dropdown(st, &format!("eq-band-type-{unit}-{i}"));
+            },
+        );
     let enable = chip_btn(
         format!("eq-band-en-{unit}-{i}"),
         if enabled { "On" } else { "Off" }.into(),
@@ -1071,100 +1158,34 @@ pub(crate) fn eq_band_row(unit: usize, i: usize, s: &State, p: &Palette, mobile:
     }
 }
 
-/// ReplayGain: an Off / Track / Album mode row plus a preamp slider (−15..+15
-/// dB). Selecting a mode or moving the preamp updates the live actor immediately
-/// and persists the choice. The slider commits on release (its value maps the
-/// 0..1 track position onto the dB range), and the current dB is shown to its
-/// right.
-pub(crate) fn replaygain_card(s: &State, p: &Palette, cx: &Cx<State>) -> El {
-    let preamp = s.replaygain_preamp;
-    let value01 = ((preamp - RG_PREAMP_MIN) / (RG_PREAMP_MAX - RG_PREAMP_MIN)).clamp(0.0, 1.0);
-    let modes = row()
-        .gap(space::SM)
-        .flex_wrap()
-        .child(rg_mode_button(
-            t!("settings.rgOff").to_string(),
-            "rg-off",
-            ReplayGainMode::Off,
-            s.replaygain_mode == ReplayGainMode::Off,
-            p,
-        ))
-        .child(rg_mode_button(
-            t!("settings.rgTrack").to_string(),
-            "rg-track",
-            ReplayGainMode::Track,
-            s.replaygain_mode == ReplayGainMode::Track,
-            p,
-        ))
-        .child(rg_mode_button(
-            t!("settings.rgAlbum").to_string(),
-            "rg-album",
-            ReplayGainMode::Album,
-            s.replaygain_mode == ReplayGainMode::Album,
-            p,
-        ));
-    // Map the 0..1 slider position back onto the dB range, rounded to 0.1 dB so the
-    // persisted value stays clean. Scrub applies the gain LIVE (audible as you drag)
-    // but does not persist; release commits once, so dragging does not rewrite
-    // config.toml on every tick.
-    let scrub_preamp = |st: &mut State, v: f32| {
-        let db = RG_PREAMP_MIN + v * (RG_PREAMP_MAX - RG_PREAMP_MIN);
-        set_replaygain_preamp_live(st, (db * 10.0).round() / 10.0);
-    };
-    let commit_preamp = |st: &mut State, v: f32| {
-        let db = RG_PREAMP_MIN + v * (RG_PREAMP_MAX - RG_PREAMP_MIN);
-        set_replaygain_preamp(st, (db * 10.0).round() / 10.0);
-    };
-    // Label + current dB on their own row above a full-width slider, rather than
-    // label | slider | value in one row with fixed-width text cells: a longer
-    // locale's label (e.g. German "Vorverstärkung") then has the whole width and
-    // can't overrun a fixed cell into the slider.
-    let preamp_row = col()
-        .key("rg-preamp-row")
-        .w_full()
-        .gap(space::XS)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(t!("settings.preamp").to_string())
-                        .color(p.text_secondary)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(text(format!("{preamp:+.1} dB")).color(p.text_secondary)),
-        )
-        .child(row().w_full().child(slider(
-            "rg-preamp",
-            value01,
-            s.dragging_slider.as_deref() == Some("rg-preamp"),
-            cx,
-            p,
-            // Scrub applies live (knob tracks the pointer, gain updates as you drag);
-            // release commits + persists once.
-            scrub_preamp,
-            commit_preamp,
-        )));
-    // Accent dot when ReplayGain is applying gain (a processing stage), else a
-    // clean primary dot, the same Roon-style semantic as the signal-path flow.
-    let rg_dot = if s.replaygain_mode == ReplayGainMode::Off {
-        p.primary
-    } else {
-        p.accent
-    };
+/// ReplayGain: a single On/Off toggle. "On" normalizes loudness automatically,
+/// album gain on album playback (so a record's inter-track dynamics are preserved)
+/// and track gain on shuffle, to the -18 LUFS ReplayGain 2.0 reference, with
+/// transparent peak-based clip prevention (no limiter). There is no track/album or
+/// preamp control: loudness normalization is simply on or off.
+pub(crate) fn replaygain_card(s: &State, p: &Palette) -> El {
+    let on = s.replaygain_mode != ReplayGainMode::Off;
+    // Accent dot when normalizing (a processing stage), else a clean primary dot,
+    // the same Roon-style semantic as the signal-path flow.
+    let dot = if on { p.accent } else { p.primary };
     card("sp-stage-replaygain", p)
         .child(stage_header(
-            rg_dot,
+            dot,
             &icons::VOLUME,
             t!("settings.replayGain").to_string(),
-            Some(t!("settings.replayGainDesc").to_string()),
+            None,
             None,
             false,
             p,
         ))
-        .child(modes)
-        .child(preamp_row)
+        .child(switch_row(
+            "rg",
+            t!("settings.rgNormalize").to_string(),
+            t!("settings.rgNormalizeDesc").to_string(),
+            on,
+            crate::toggle_replaygain,
+            p,
+        ))
 }
 
 /// A quiet, bordered action button for the About card (`p.bg` fill against the

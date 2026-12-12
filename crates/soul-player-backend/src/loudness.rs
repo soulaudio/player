@@ -184,6 +184,47 @@ impl LoudnessCache {
             .flatten()
     }
 
+    /// The whole-album ReplayGain for an UNTAGGED album, built from the per-track
+    /// loudness already cached for its `members` (each `(path, duration_secs)`).
+    /// Returns `(album_gain_db, album_peak_linear)` from the duration-weighted energy
+    /// mean of the analyzed members' integrated loudness. This is an approximation of
+    /// the exact BS.1770 whole-programme album measurement (soul_audio_loudness's
+    /// AlbumLoudness pools the gating blocks and re-gates once); weighting each gated
+    /// track loudness by its duration matches the exact value except at the album
+    /// relative-gate boundary, typically within a few tenths of a LU, and reuses the
+    /// per-track sweep's work with no album re-decode. `None` until at least one member
+    /// with a known duration is analyzed (the caller then falls back to per-track
+    /// gain). The peak is the loudest member's true peak (linear, 1.0 = full scale),
+    /// `0.0` when none is known.
+    #[must_use]
+    pub fn album_gain(&self, members: &[(PathBuf, f64)]) -> Option<(f32, f32)> {
+        let g = self.inner.lock().expect("loudness cache mutex");
+        let mut energy = 0.0f64;
+        let mut secs_total = 0.0f64;
+        let mut peak = 0.0f64;
+        for (path, secs) in members {
+            if *secs <= 0.0 {
+                continue;
+            }
+            let Some(Some(m)) = g.done.get(path) else {
+                continue;
+            };
+            if !m.integrated_lufs.is_finite() {
+                continue;
+            }
+            energy += secs * 10f64.powf(f64::from(m.integrated_lufs) / 10.0);
+            secs_total += secs;
+            if m.true_peak_dbtp.is_finite() {
+                peak = peak.max(10f64.powf(f64::from(m.true_peak_dbtp) / 20.0));
+            }
+        }
+        if secs_total <= 0.0 {
+            return None;
+        }
+        let album_lufs = 10.0 * (energy / secs_total).log10();
+        Some((REPLAYGAIN2_TARGET_LUFS - album_lufs as f32, peak as f32))
+    }
+
     /// Single-flight enqueue: schedule a background analysis of `path` iff it is
     /// neither already analyzed (in `done`) nor already queued/analyzing (in
     /// `inflight`). Returns whether a job was actually enqueued. Marks the path
@@ -441,6 +482,35 @@ mod tests {
         // Seeded = analyzed → never scheduled; nothing was sent to the worker.
         assert!(!cache.enqueue(0, a, 0), "a seeded path is not enqueued");
         assert!(rx.try_recv().is_err(), "seeding queues no jobs");
+    }
+
+    #[test]
+    fn album_gain_is_the_duration_weighted_whole_album() {
+        let (cache, _rx) = headless();
+        let a = PathBuf::from("/m/a.flac");
+        let b = PathBuf::from("/m/b.flac");
+        // A long, loud track (-14 LUFS, 200 s) and a short, quiet one (-30 LUFS, 20 s).
+        complete(&cache, &a, Some(metrics_at(-14.0)));
+        complete(&cache, &b, Some(metrics_at(-30.0)));
+        let (gain, _peak) = cache
+            .album_gain(&[(a, 200.0), (b, 20.0)])
+            .expect("two analyzed members");
+        // Energy-weighted toward the loud, long A (album ~-14.4 LUFS -> gain ~-3.6),
+        // NOT the +4 dB per-track-gain average ((-4)+(+12))/2.
+        assert!(
+            (-4.5..=-3.0).contains(&gain),
+            "album gain {gain} dB should track the whole album, want ~-3.6"
+        );
+    }
+
+    #[test]
+    fn album_gain_is_none_until_a_member_is_analyzed() {
+        let (cache, _rx) = headless();
+        assert_eq!(
+            cache.album_gain(&[(PathBuf::from("/m/x.flac"), 180.0)]),
+            None,
+            "no analyzed member yet"
+        );
     }
 
     #[test]

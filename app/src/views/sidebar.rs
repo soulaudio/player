@@ -289,10 +289,10 @@ pub fn sidebar(
             let mut nav = col()
                 .key("nav")
                 .px(space::LG)
-                // The content pane is zoomed (`ui_zoom`) but the sidebar is not, so its
-                // top inset must scale to keep the first nav item level with the first
-                // content element (whose own `space::PANE` top is scaled by the zoom).
-                .pt(space::LG * s.ui_zoom)
+                // The whole app is zoomed uniformly via Rune's `cx.zoom`, so the sidebar scales
+                // with the content; this top inset stays a plain token (the zoom keeps the first
+                // nav item level with the first content element automatically).
+                .pt(space::LG)
                 .pb(space::LG)
                 .instant_changes();
             for def in NAV_DEFS {

@@ -721,6 +721,25 @@ impl Library {
             .read(|repo| repo.catalog().audio_key(id).map(|k| k.0))
     }
 
+    /// The track ids sharing `id`'s album (including `id`), in source/local order, for
+    /// whole-album loudness. Empty if `id` is unknown. O(tracks): a single catalog
+    /// scan, called only off the hot path (an untagged album played under Auto album
+    /// mode), never per frame.
+    #[must_use]
+    pub fn album_members(&self, id: u32) -> Vec<u32> {
+        let all = self.all_track_ids();
+        self.inner.read(|repo| {
+            let cat = repo.catalog();
+            let Ok(t0) = cat.track(id) else {
+                return Vec::new();
+            };
+            let album = t0.album;
+            all.into_iter()
+                .filter(|&tid| cat.track(tid).map(|t| t.album == album).unwrap_or(false))
+                .collect()
+        })
+    }
+
     /// Track `id`'s MusicBrainz recording id as lower-case hyphenated text, or
     /// `None` when the file carries none. A playlist entry stores this as a
     /// last-resort content match after the ref, locator and audio key.
@@ -1246,6 +1265,14 @@ pub trait TrackSource: Send + Sync {
         None
     }
 
+    /// The track ids that share `id`'s album (including `id`), for whole-album
+    /// loudness normalization. Empty when the source can't group by album (a remote
+    /// or stub source) or the id is unknown; the caller then falls back to per-track
+    /// gain. Called only off the hot path (an untagged album under Auto album mode).
+    fn album_members(&self, _id: u32) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Open the decoder for track `id`, what the loader thread calls to build
     /// the `OwnedDecoder` it hands to the pump. The default resolves
     /// [`path_of`](Self::path_of) and opens the local file with
@@ -1289,6 +1316,10 @@ impl TrackSource for Library {
 
     fn audio_key(&self, id: u32) -> Option<u64> {
         Library::audio_key(self, id)
+    }
+
+    fn album_members(&self, id: u32) -> Vec<u32> {
+        Library::album_members(self, id)
     }
 
     fn segment_of(&self, id: u32) -> Option<TrackSegment> {

@@ -7342,6 +7342,54 @@ fn the_band_editor_adds_removes_and_edits_bands() {
     assert_eq!(active_eq(&rt.state).bands.len(), n0, "remove drops a band");
 }
 
+/// EQ auto-headroom: a boosting unit's combined response is pulled back to <= 0 dBFS by
+/// folding -(peak) into the preamp pushed to the sink (the transparent foobar2000 /
+/// AutoEQ / Roon default), while a disabled unit is left untouched.
+#[test]
+fn eq_auto_headroom_pulls_a_boost_under_full_scale() {
+    use crate::state_ops::{chain_with_headroom, eq_headroom_db};
+    use soul_player_host::{Band, DspUnit, EqUnit, default_bands};
+    let mut band: Band = default_bands()[0];
+    band.kind = BandKind::Peaking;
+    band.freq = 1000.0;
+    band.gain_db = 12.0;
+    band.q = 1.0;
+    band.enabled = true;
+    let eq = EqUnit {
+        enabled: true,
+        preamp_db: 3.0,
+        bands: vec![band],
+        ..EqUnit::default()
+    };
+
+    // Before: a +12 dB bell plus a +3 dB preamp needs real headroom (> 6 dB).
+    let need = eq_headroom_db(&eq.bands, eq.preamp_db);
+    assert!(
+        need < -6.0,
+        "a hot EQ needs more than 6 dB of headroom (got {need})"
+    );
+
+    let out = chain_with_headroom(&[DspUnit::Eq(eq.clone())]);
+    let folded = out[0].as_eq().expect("expected an EQ unit back");
+    // After folding, the pushed unit needs ~no further headroom: it peaks at ~0 dBFS.
+    let residual = eq_headroom_db(&folded.bands, folded.preamp_db);
+    assert!(
+        residual >= -0.2,
+        "auto-headroom lands the peak at ~0 dBFS (residual {residual})"
+    );
+    assert!(
+        folded.preamp_db < eq.preamp_db,
+        "the pushed preamp is attenuated"
+    );
+
+    // A disabled unit is a passthrough and is left untouched.
+    let mut off = eq;
+    off.enabled = false;
+    let out = chain_with_headroom(&[DspUnit::Eq(off.clone())]);
+    let u = out[0].as_eq().unwrap();
+    assert_eq!(u.preamp_db, off.preamp_db, "a disabled unit is left alone");
+}
+
 /// Right-clicking a band's type chip opens a shape dropdown; picking a shape sets the
 /// band to exactly that shape (unlike the left-click, which only cycles to the next).
 #[test]
@@ -8088,6 +8136,9 @@ fn profile_json_round_trips_and_import_appends_disambiguated() {
 fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
     let _g = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
+    // This test asserts the pushed chain equals the profile byte-for-byte; auto-headroom
+    // (default on) would attenuate an enabled boosting unit, so turn it off here.
+    s.eq_auto_headroom = false;
     s.profile_set = ProfileSet::new(
         vec![Profile::new(
             "Mastering",
@@ -8141,6 +8192,9 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
 fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
     let _g = config::use_test_config_dir();
     let mut s = populated_state();
+    // Asserts the engine holds the switched-to chain exactly; auto-headroom (default on)
+    // would attenuate an enabled boosting unit's preamp, so turn it off for this test.
+    s.eq_auto_headroom = false;
     s.profile_set = ProfileSet::new(
         vec![
             Profile::new(

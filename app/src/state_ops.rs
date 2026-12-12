@@ -10,10 +10,75 @@ use super::*;
 /// back into the active profile (auto-save), then saves + pushes.
 pub(crate) fn apply_dsp(s: &mut State) {
     // Write the live chain back into the active profile (auto-save), then persist + push.
+    // The persisted chain keeps the user's manual preamp; only the copy pushed to the
+    // sink gets auto-headroom folded in (so a saved profile round-trips unchanged).
     s.profile_set
         .set_active_chain(soul_player_host::DspChain::new(s.dsp_units.clone()));
     config::save_profiles(&s.profile_set);
-    s.host.set_dsp_chain(s.dsp_units.clone());
+    let live = if s.eq_auto_headroom {
+        chain_with_headroom(&s.dsp_units)
+    } else {
+        s.dsp_units.clone()
+    };
+    s.host.set_dsp_chain(live);
+}
+
+/// Representative sample rate for the headroom sweep (the response-graph analysis
+/// rate). A bell/shelf's peak gain is effectively rate-independent away from Nyquist,
+/// and [`HEADROOM_PAD_DB`] covers the edge.
+const HEADROOM_FS: f32 = 48_000.0;
+/// Log-spaced frequency points the combined response is sampled at to find its peak.
+const HEADROOM_POINTS: usize = 512;
+/// Safety pad added to the measured peak (AutoEQ uses 0.1 dB) so rounding / inter-rate
+/// differences never leave a hair of positive gain.
+const HEADROOM_PAD_DB: f32 = 0.1;
+
+/// The negative headroom (dB, `<= 0`) that keeps an EQ unit's combined response at or
+/// below 0 dBFS: the peak of the summed band + preamp magnitude over a log-frequency
+/// sweep, negated (0 when the unit is net-attenuating). Pure; computed per EQ change,
+/// never per sample. This is the transparent "preamp = -(max boost)" approach foobar2000
+/// / AutoEQ / Roon use, reusing the same magnitude math (`eq_magnitude_db`) as the graph.
+pub(crate) fn eq_headroom_db(bands: &[soul_player_host::Band], preamp_db: f32) -> f32 {
+    use soul_player_host::{FREQ_MAX, FREQ_MIN, eq_magnitude_db};
+    let ratio = FREQ_MAX / FREQ_MIN;
+    let mut peak = f32::NEG_INFINITY;
+    for k in 0..HEADROOM_POINTS {
+        let f = FREQ_MIN * ratio.powf(k as f32 / (HEADROOM_POINTS - 1) as f32);
+        peak = peak.max(eq_magnitude_db(bands, preamp_db, f, HEADROOM_FS));
+    }
+    if peak > 0.0 {
+        -(peak + HEADROOM_PAD_DB)
+    } else {
+        0.0
+    }
+}
+
+/// A copy of `units` with auto-headroom folded into each enabled EQ unit's preamp, so
+/// the live stream never clips from an EQ boost. Only the pushed copy is attenuated;
+/// the persisted chain keeps the user's manual preamp.
+pub(crate) fn chain_with_headroom(
+    units: &[soul_player_host::DspUnit],
+) -> Vec<soul_player_host::DspUnit> {
+    units
+        .iter()
+        .cloned()
+        .map(|mut u| {
+            if let Some(eq) = u.as_eq_mut()
+                && eq.enabled
+            {
+                eq.preamp_db += eq_headroom_db(&eq.bands, eq.preamp_db);
+            }
+            u
+        })
+        .collect()
+}
+
+/// Toggle EQ auto-headroom (prevent clipping); persists and re-pushes the chain so the
+/// change takes effect live.
+pub(crate) fn set_eq_auto_headroom(s: &mut State, on: bool) {
+    s.eq_auto_headroom = on;
+    config::save_eq_auto_headroom(on);
+    apply_dsp(s);
 }
 
 /// The bands of the EQ unit at `unit` (empty if the index is out of range or the

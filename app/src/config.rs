@@ -242,6 +242,12 @@ struct Config {
     /// `#[serde(default)]` would wrongly default a missing bool to `false`).
     #[serde(default = "default_true")]
     show_loudness_columns: bool,
+    /// Prevent the EQ from clipping by auto-applying negative headroom equal to the
+    /// EQ's combined peak gain (the transparent "preamp = -(max boost)" that foobar2000
+    /// / AutoEQ / Roon use). Default on (`default_true`, so a config from before this
+    /// setting keeps the clip-safe behaviour).
+    #[serde(default = "default_true")]
+    eq_auto_headroom: bool,
     /// Settings → Updates: check for updates at launch and on a schedule. Default
     /// on (`default_true`, so a config from before this setting keeps checking).
     #[serde(default = "default_true")]
@@ -484,6 +490,7 @@ impl Default for Config {
             window: None,
             album_year_source: AlbumYearSource::Original,
             show_loudness_columns: true,
+            eq_auto_headroom: true,
             update_auto_check: true,
             update_auto_install: false,
             move_prompt_kept: None,
@@ -949,6 +956,18 @@ pub fn load_show_loudness_columns() -> bool {
 pub fn save_show_loudness_columns(show: bool) {
     let mut cfg = load();
     cfg.show_loudness_columns = show;
+    save(&cfg);
+}
+
+/// Whether the EQ auto-applies negative headroom to prevent clipping. Default `true`.
+pub fn load_eq_auto_headroom() -> bool {
+    load().eq_auto_headroom
+}
+
+/// Persist the EQ auto-headroom (prevent-clipping) preference.
+pub fn save_eq_auto_headroom(on: bool) {
+    let mut cfg = load();
+    cfg.eq_auto_headroom = on;
     save(&cfg);
 }
 
@@ -2516,6 +2535,7 @@ mod tests {
             }),
             album_year_source: AlbumYearSource::Release,
             show_loudness_columns: false,
+            eq_auto_headroom: false,
             update_auto_check: false,
             update_auto_install: true,
             move_prompt_kept: Some("/Users/me/Downloads/Soul Audio Player.app".into()),
@@ -2553,6 +2573,7 @@ mod tests {
         assert_eq!(back.active_profile, 0);
         assert_eq!(back.album_year_source, AlbumYearSource::Release);
         assert!(!back.show_loudness_columns);
+        assert!(!back.eq_auto_headroom);
         assert!(!back.update_auto_check && back.update_auto_install);
         assert!(
             back.minimize_to_tray && back.tray_hint_seen,

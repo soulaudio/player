@@ -312,7 +312,7 @@ pub fn sidebar(
         // page renders its own copy; the page's queue skips memo so the two
         // instances don't collide on the global row memo ids).
         .child(queue_section(s, p, scale, None))
-        .child(player_panel(s, p, cx, scale))
+        .child(player_panel(s, p, cx, scale, mode.shows_selection()))
         .child(settings_footer(s, p, mode))
 }
 

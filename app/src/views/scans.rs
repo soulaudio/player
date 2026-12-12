@@ -15,7 +15,10 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, GrowthSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{
+    Anim, Color, Cursor, Drag, El, GrowthSpec, Phase, SurfaceFit, WheelEvent, col, el, icon, row,
+    text,
+};
 use soul_player_host::{ImageFormat, SideRole};
 
 use crate::State;
@@ -366,42 +369,26 @@ fn stage_caps(dims: Option<(u16, u16)>, tex_w: u32, tex_h: u32, scale: f32) -> (
     (w / h, w / scale, h / scale)
 }
 
-/// One round viewer control (previous / next): a 44pt hit target drawing `glyph`, white when
-/// enabled and muted when not. A disabled control (at a clamped end of the gallery) is inert:
-/// not focusable, with no hover, press or action.
+/// One round viewer control (previous / next): a 44pt white hit target drawing `glyph`. Rendered
+/// only when the move is possible; at the first / last scan the arrow is omitted entirely (a
+/// spacer holds its place) rather than shown greyed, so there is no disabled state here.
 fn nav_button(
     key: &'static str,
     glyph: &'static rune::Icon,
-    enabled: bool,
-    p: &Palette,
     on: impl Fn(&mut State) + 'static,
 ) -> El {
-    let mut b = el()
-        .key(key)
+    el().key(key)
         .size(44.0, 44.0)
         .center()
         .radius(radius::MD)
         .role("button")
         .label(t!(key).to_string())
-        .child(icon(glyph, 24.0).color(if enabled {
-            Color::WHITE
-        } else {
-            p.text_secondary
-        }));
-    if enabled {
-        b = b
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .hover(Color::WHITE.alpha(fx::HOVER))
-            .press(Color::WHITE.alpha(fx::PRESS))
-            .on_press(on);
-    } else {
-        // A disabled control still absorbs its own press, so a click on the greyed arrow
-        // does not fall through to the backdrop (`scans-viewer`'s `on_press`) and close the
-        // viewer. It carries no handler, so the press does nothing.
-        b = b.hit();
-    }
-    b
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(Color::WHITE.alpha(fx::HOVER))
+        .press(Color::WHITE.alpha(fx::PRESS))
+        .on_press(on)
+        .child(icon(glyph, 24.0).color(Color::WHITE))
 }
 
 /// The fullscreen scan viewer: the scan at `State::scans_viewer.cur` fit to the viewport over
@@ -438,11 +425,18 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
             let img = image.expect("a Thumb stage has a texture");
             let (tw, th) = img.pixels().size();
             let (ratio, cap_w, cap_h) = stage_caps(item.dims, tw, th, scale);
+            // Zoom (scale about the centre) + pan (offset), landing instantly (`Anim::INSTANT`)
+            // so the image tracks the wheel and the drag with no spring lag. `1.0` = fit; the
+            // unscaled `scan-stage` below clips it, since scaling does not clip to the parent.
             el().key("scan-image")
                 .aspect_fit(ratio)
                 .max_w(cap_w)
                 .max_h(cap_h)
                 .pixels_fit(img.pixels(), SurfaceFit::Fit) // arch-allow: scans viewer (aspect-fit stage)
+                .scale(crate::clamp_scan_zoom(v.zoom))
+                .scale_motion(Anim::INSTANT)
+                .offset(v.pan[0], v.pan[1])
+                .offset_motion(Anim::INSTANT)
         }
         CellKind::Broken => icon(&icons::IMAGE_OFF, 64.0).color(p.text_secondary),
         CellKind::Decoding => el().key("scan-decoding"),
@@ -453,33 +447,82 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
         .h_full()
         .min_h(0.0)
         .center()
+        // Unscaled viewport: clips the zoomed image so it never paints over / steals presses from
+        // the controls, and hosts the zoom (wheel) and pan (drag) gestures.
+        .clip_soft(0.0)
+        .on_wheel(|st: &mut State, e: WheelEvent, _tx| {
+            if let Some(vv) = st.scans_viewer.as_mut() {
+                // Wheel up (dy > 0, the app's scroll-up convention) zooms IN. A notched wheel
+                // steps a fixed factor; a trackpad's precise deltas zoom proportionally.
+                let factor = if e.precise {
+                    (1.0 + e.dy * 0.01).clamp(0.5, 2.0)
+                } else if e.dy > 0.0 {
+                    crate::SCAN_ZOOM_STEP
+                } else if e.dy < 0.0 {
+                    1.0 / crate::SCAN_ZOOM_STEP
+                } else {
+                    1.0
+                };
+                vv.zoom = crate::clamp_scan_zoom(vv.zoom * factor);
+                if vv.zoom <= 1.0 {
+                    vv.pan = [0.0, 0.0];
+                }
+            }
+            true
+        })
+        .on_drag(|st: &mut State, d: &mut Drag, _tx| {
+            // Pan only while zoomed in; free pan (no clamp) for v1. `scans_pan_start` snapshots the
+            // pan at press so each `Move` is that plus the gesture's cumulative travel.
+            if !st.scans_viewer.is_some_and(|vv| vv.zoom > 1.0) {
+                return;
+            }
+            match d.phase {
+                Phase::Down => {
+                    st.scans_pan_start = st.scans_viewer.map_or([0.0, 0.0], |vv| vv.pan);
+                }
+                Phase::Move => {
+                    let start = st.scans_pan_start;
+                    if let Some(vv) = st.scans_viewer.as_mut() {
+                        vv.pan = [start[0] + d.dx, start[1] + d.dy];
+                    }
+                }
+                Phase::Up => {}
+            }
+        })
         .child(stage_inner);
 
     let (first, last) = (v.cur == 0, v.cur + 1 >= len);
-    let prev = nav_button(
-        "scans.prev",
-        &icons::CHEVRON_LEFT,
-        !first,
-        p,
-        move |st: &mut State| {
+    // No left arrow on the first scan, no right arrow on the last (hidden, not greyed). A fixed
+    // 44pt spacer holds the slot so the stage stays centred and the Close button does not jump as
+    // the page changes. Paging resets zoom + pan to 100%, like the keyboard (`viewer_key`).
+    let prev = if first {
+        el().key("scans-prev-spacer").size(44.0, 44.0)
+    } else {
+        nav_button("scans.prev", &icons::CHEVRON_LEFT, move |st: &mut State| {
             if let Some(vv) = st.scans_viewer.as_mut() {
                 vv.cur = crate::scans::prev_index(vv.cur, len, false);
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
             }
             crate::prefetch_viewer(st);
-        },
-    );
-    let next = nav_button(
-        "scans.next",
-        &icons::CHEVRON_RIGHT,
-        !last,
-        p,
-        move |st: &mut State| {
-            if let Some(vv) = st.scans_viewer.as_mut() {
-                vv.cur = crate::scans::next_index(vv.cur, len, false);
-            }
-            crate::prefetch_viewer(st);
-        },
-    );
+        })
+    };
+    let next = if last {
+        el().key("scans-next-spacer").size(44.0, 44.0)
+    } else {
+        nav_button(
+            "scans.next",
+            &icons::CHEVRON_RIGHT,
+            move |st: &mut State| {
+                if let Some(vv) = st.scans_viewer.as_mut() {
+                    vv.cur = crate::scans::next_index(vv.cur, len, false);
+                    vv.zoom = 1.0;
+                    vv.pan = [0.0, 0.0];
+                }
+                crate::prefetch_viewer(st);
+            },
+        )
+    };
     let close = el()
         .key("scan-close")
         .size(36.0, 36.0)

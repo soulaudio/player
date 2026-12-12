@@ -15636,26 +15636,31 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         "a small wide scan shows at native size, never upscaled: {img:?}"
     );
 
-    // Previous is disabled at the first page: clicking it is absorbed (no action), and
-    // crucially does NOT fall through to the backdrop and close the viewer.
-    click_key(&mut rt, "scans.prev");
-    assert_eq!(
-        rt.state.scans_viewer.map(|v| v.cur),
-        Some(0),
-        "a disabled Previous is inert and never closes the viewer"
+    // On the first page the Previous arrow is HIDDEN entirely (not greyed), so there is no dead
+    // control to press; Next is present (two scans).
+    assert!(
+        rt.find("scans.prev").is_none(),
+        "no Previous arrow on the first scan"
     );
-    // Next advances the page, then clamps at the last one.
+    assert!(
+        rt.find("scans.next").is_some(),
+        "Next is present on the first of two scans"
+    );
+    // Next advances to the last page.
     click_key(&mut rt, "scans.next");
     assert_eq!(
         rt.state.scans_viewer.map(|v| v.cur),
         Some(1),
         "Next advances to the second scan"
     );
-    click_key(&mut rt, "scans.next");
-    assert_eq!(
-        rt.state.scans_viewer.map(|v| v.cur),
-        Some(1),
-        "Next clamps at the last scan"
+    // On the last page the Next arrow is HIDDEN (no clamp-click to make), and Previous is present.
+    assert!(
+        rt.find("scans.next").is_none(),
+        "no Next arrow on the last scan"
+    );
+    assert!(
+        rt.find("scans.prev").is_some(),
+        "Previous is present on the last of two scans"
     );
 
     // The Close button closes the viewer.
@@ -15894,6 +15899,138 @@ fn viewer_arrows_step_clamp_home_end_and_esc_before_the_transport_arms() {
     // Escape closes the viewer.
     assert!(handle_key(&mut s, &kev(Key::Escape), &mut tx));
     assert!(s.scans_viewer.is_none(), "Escape closes the viewer");
+}
+
+/// The viewer hides the chevron at each end: no left arrow on the first scan, no right arrow on
+/// the last, both in the middle (where "first/last" is 0 / n-1 of this album's scan set).
+#[test]
+fn scan_viewer_hides_the_arrow_at_each_end() {
+    let (mut s, album) = scan_album_state("viewer_arrows_hidden");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    assert!(len >= 3, "need a first, middle and last scan, got {len}");
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0f32, 720.0f32), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+
+    // First scan: left arrow absent, right present.
+    rt.update(move |s: &mut State, _| crate::open_scans_viewer(s, album, 0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("scans.prev").is_none(),
+        "first scan hides the left arrow"
+    );
+    assert!(
+        rt.find("scans.next").is_some(),
+        "first scan keeps the right arrow"
+    );
+    // A middle scan: both arrows.
+    rt.update(move |s: &mut State, _| crate::open_scans_viewer(s, album, 1));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("scans.prev").is_some() && rt.find("scans.next").is_some(),
+        "a middle scan shows both arrows"
+    );
+    // Last scan: right arrow absent, left present.
+    rt.update(move |s: &mut State, _| crate::open_scans_viewer(s, album, len - 1));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("scans.prev").is_some(),
+        "last scan keeps the left arrow"
+    );
+    assert!(
+        rt.find("scans.next").is_none(),
+        "last scan hides the right arrow"
+    );
+}
+
+/// Zoom + pan are per-viewing and restart at 100%: opening a scan is 1.0, and paging (arrows /
+/// Home / End) resets zoom to 1.0 and pan to the origin. The bare `0` key also resets, and `+`
+/// zooms in.
+#[test]
+fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
+    let (mut s, album) = scan_album_state("viewer_zoom_reset");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    assert!(len >= 3);
+    open_scans_viewer(&mut s, album, 1);
+    assert_eq!(
+        s.scans_viewer.unwrap().zoom,
+        1.0,
+        "opening a scan starts at 100%"
+    );
+    assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0]);
+
+    // Zoom + pan, then page right: both reset.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 2.0;
+        vv.pan = [40.0, -30.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Right, false));
+    assert_eq!(
+        s.scans_viewer.unwrap().zoom,
+        1.0,
+        "paging resets zoom to 100%"
+    );
+    assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0], "paging resets pan");
+
+    // Home resets too.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 3.0;
+        vv.pan = [5.0, 5.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Home, false));
+    assert_eq!(s.scans_viewer.unwrap().zoom, 1.0);
+
+    // The bare `0` key resets; `+` zooms in (both consumed).
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 4.0;
+    }
+    assert!(viewer_key(&mut s, &Key::Text("0".to_string()), false));
+    assert_eq!(
+        s.scans_viewer.unwrap().zoom,
+        1.0,
+        "the 0 key resets zoom to 100%"
+    );
+    assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
+    assert!(s.scans_viewer.unwrap().zoom > 1.0, "the + key zooms in");
+}
+
+/// `clamp_scan_zoom` coerces a zoom factor to the legal range, with non-finite falling back to
+/// fit (1.0).
+#[test]
+fn clamp_scan_zoom_coerces_to_the_legal_range() {
+    assert_eq!(
+        crate::clamp_scan_zoom(0.1),
+        crate::SCAN_ZOOM_MIN,
+        "below min clamps up"
+    );
+    assert_eq!(
+        crate::clamp_scan_zoom(99.0),
+        crate::SCAN_ZOOM_MAX,
+        "above max clamps down"
+    );
+    assert_eq!(crate::clamp_scan_zoom(1.0), 1.0, "in range is unchanged");
+    assert_eq!(
+        crate::clamp_scan_zoom(f32::NAN),
+        1.0,
+        "NaN falls back to fit"
+    );
+    assert_eq!(
+        crate::clamp_scan_zoom(f32::INFINITY),
+        1.0,
+        "infinity falls back to fit"
+    );
 }
 
 /// `viewer_key` is inert when the viewer is CLOSED, so Left/Right/Esc are not stolen and reach

@@ -60,6 +60,21 @@ jobs:
         # no second copy to drift from.
         run: packaging/flathub/generate-sources.sh
 
+      # Cache the user flatpak installation (the Platform + Sdk runtimes and the
+      # org.flatpak.Builder app, ~1-2 GB), so the install below restores them
+      # instead of re-downloading on every run. The install step stays and is a
+      # near no-op on a hit (the refs are already present). Keyed by the pinned
+      # runtime branch; bump the -vN suffix to force a refresh. The build's
+      # `--install` of the app also lands in this dir, but the key is immutable
+      # (saved once) and the build is `--force-clean`, so a stale cached app is
+      # harmless. Weekly scheduled runs (and 7-day cache eviction) re-pull the
+      # runtimes often enough to still catch an upstream runtime that vanishes.
+      - name: Cache the flatpak runtimes and builder
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-user-${{ runner.os }}-platform-sdk-26.08-v1
+
       - name: Install flatpak and the Flathub builder
         run: |
           sudo apt-get update -qq

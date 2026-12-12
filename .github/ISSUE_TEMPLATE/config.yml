@@ -1,7 +1,8 @@
-# Keep blank issues ENABLED: the in-app "Report a problem" (app/src/report.rs)
-# deep-links to `issues/new?title=Bug:&labels=bug&body=<prefilled diagnostics>`,
-# which only lands on a pre-filled editor while blank issues are allowed.
-# Disabling this would silently break the desktop reporter.
+# The in-app "Report a problem" (app/src/report.rs) deep-links to the bug-report
+# FORM (`issues/new?template=1-bug-report.yml&version=...&os=...&logs=...`) with the
+# environment and recent log pre-filled by field id. Blank issues stay enabled as a
+# general escape hatch; the reporter does not depend on it (template deep-links work
+# either way).
 blank_issues_enabled: true
 contact_links:
   - name: Security vulnerability

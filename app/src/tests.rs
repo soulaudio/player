@@ -18866,8 +18866,9 @@ fn e2e_ctrl_chord_zooms_reflows_and_resets_via_the_runtime_key_path() {
         rt.state.ui_zoom
     );
     assert!(
-        rt.find("content-zoom").is_some(),
-        "the zoom wrapper is active"
+        (rt.zoom() - 1.5).abs() < 1e-3,
+        "the whole-app zoom is active at 150%, got {}",
+        rt.zoom()
     );
     let zoomed_cols = first_row_count(&rt, 18);
     assert!(
@@ -18879,7 +18880,7 @@ fn e2e_ctrl_chord_zooms_reflows_and_resets_via_the_runtime_key_path() {
     chord(&mut rt, '0');
     rt.frame(0.0);
     assert_eq!(rt.state.ui_zoom, 1.0, "Ctrl+0 resets");
-    assert!(rt.find("content-zoom").is_none(), "no wrapper at 100 %");
+    assert!((rt.zoom() - 1.0).abs() < 1e-3, "back to 100% zoom");
     assert_eq!(
         first_row_count(&rt, 18),
         base_cols,
@@ -18944,23 +18945,49 @@ fn zoom_step_snaps_to_the_grid_and_clamps() {
     assert!((stepped_zoom(1.0, 1) - 1.1).abs() < 1e-4, "one step in");
     assert!(
         (stepped_zoom(1.5, -1) - 1.4).abs() < 1e-4,
-        "one step out, above the floor"
+        "one step out, above 100 %"
     );
-    assert_eq!(
-        stepped_zoom(1.0, -1),
-        MIN_ZOOM,
-        "Ctrl- at 100 % holds at the floor (zoom-in only)"
+    assert!(
+        (stepped_zoom(1.0, -1) - 0.9).abs() < 1e-4,
+        "one step out from 100 % now goes below it (sub-fit zoom)"
     );
     assert_eq!(stepped_zoom(2.0, 1), MAX_ZOOM, "clamps at the ceiling");
     assert_eq!(
-        stepped_zoom(0.5, -1),
+        stepped_zoom(MIN_ZOOM, -1),
         MIN_ZOOM,
-        "a below-floor value clamps up"
+        "stepping out at the floor holds at the floor"
     );
     assert_eq!(stepped_zoom(1.95, 1), MAX_ZOOM, "a near-max step clamps");
     assert_eq!(sane_zoom(f32::NAN), 1.0, "non-finite → 100 %");
     assert_eq!(sane_zoom(5.0), MAX_ZOOM, "out-of-range clamps up");
-    assert_eq!(sane_zoom(0.1), MIN_ZOOM, "out-of-range clamps down");
+    assert_eq!(
+        sane_zoom(0.1),
+        MIN_ZOOM,
+        "below-range clamps down to the floor"
+    );
+}
+
+/// Sub-100% zoom (fit more on screen) is reachable now that the whole app zooms via Rune's
+/// `cx.zoom` (the old content-only wrapper floored at 100%): `set_zoom` reaches 50% and it
+/// drives the Runtime's host zoom.
+#[test]
+fn app_zoom_goes_below_100_percent() {
+    let _g = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.ui_zoom = 1.0;
+    set_zoom(&mut s, 0.5);
+    assert!((s.ui_zoom - 0.5).abs() < 1e-4, "set_zoom reaches 50%");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    assert!(
+        (rt.zoom() - 0.5).abs() < 1e-3,
+        "the Runtime host zoom reflects sub-100% zoom, got {}",
+        rt.zoom()
+    );
 }
 
 /// A primary-modifier chord (Ctrl elsewhere, ⌘ on macOS), the form a real
@@ -19037,23 +19064,20 @@ fn ctrl_zoom_reflows_the_album_grid_into_fewer_columns() {
     let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
     rt.frame(0.0);
     rt.frame(0.0);
-    assert!(
-        rt.find("content-zoom").is_none(),
-        "no zoom wrapper at 100 %"
-    );
+    assert!((rt.zoom() - 1.0).abs() < 1e-3, "starts at 100% zoom");
     let base_cols = first_row_count(&rt, 24);
     assert!(
         base_cols >= 3,
         "a wide window has several columns, got {base_cols}"
     );
 
-    // Zoom to 150 %: the page lays out in pane/1.5 → the grid re-columns to fewer.
+    // Zoom to 150 %: `cx.zoom` lays the app out at window/1.5 → the grid re-columns to fewer.
     rt.update(|st: &mut State, _tx: &mut Tx| st.ui_zoom = 1.5);
     rt.frame(0.0);
     rt.frame(0.0);
     assert!(
-        rt.find("content-zoom").is_some(),
-        "the zoom wrapper wraps the pane at 150 %"
+        (rt.zoom() - 1.5).abs() < 1e-3,
+        "the whole app is zoomed to 150 %"
     );
     let zoomed_cols = first_row_count(&rt, 24);
     assert!(
@@ -19123,14 +19147,13 @@ fn the_album_grid_packs_rows_to_the_top_of_a_tall_window() {
     );
 }
 
-/// After a zoom change the live app renders a SINGLE frame (it is event-driven,
-/// not continuously repainting), so the grid must fill the pane on that one
-/// frame. It used to read its width back from the laid-out page, which lagged a
-/// frame under the zoom wrapper, leaving the cards sized for the previous zoom
-/// and the grid short of the right edge until the next relayout (a window
-/// resize). The width is now threaded from the stable content size ÷ zoom.
+/// Zooming out reflows the album grid to fill the pane width: the top-row cards reach the pane's
+/// right edge, not left short for the previous (larger) zoom. Measured from the cards' own drawn
+/// positions against the window, since under Rune's `cx.zoom` the grid's growth-stack element
+/// reports a rect in a scaled layer that is not a reliable right-edge reference. The column reflow
+/// is covered separately by `ctrl_zoom_reflows_the_album_grid_into_fewer_columns`.
 #[test]
-fn zooming_out_fills_the_album_grid_width_on_one_frame() {
+fn zooming_out_fills_the_album_grid_width() {
     let _locale = crate::config::use_test_locale("en");
     let _g = config::use_test_config_dir(); // set_zoom would persist
     let mut s = State::new(PlayerHandle::offline());
@@ -19145,13 +19168,10 @@ fn zooming_out_fills_the_album_grid_width_on_one_frame() {
     let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
     rt.frame(0.0);
     rt.frame(0.0); // settle at 200 %
-    // Reset to 100 % and render ONE frame, exactly as a Ctrl+0 keypress does.
+    // Reset to 100 % and render a frame, as a Ctrl+0 keypress does.
     rt.update(|st: &mut State, _tx: &mut Tx| st.ui_zoom = 1.0);
     rt.frame(0.0);
-    let grid = el_info(&rt, "albums-grid").rect; // [x, y, w, h]
-    let inner_right = grid[0] + grid[2] - crate::ui::space::PANE;
-    // First-row cards, measured from element rects (top-left + width) so the row
-    // test and the right-edge span share one coordinate space.
+    // The top row's furthest-right card edge, from the cards' own drawn rects.
     let r0_top = el_info(&rt, "album-0").rect[1];
     let mut max_right = f32::MIN;
     for e in rt.elements() {
@@ -19164,11 +19184,13 @@ fn zooming_out_fills_the_album_grid_width_on_one_frame() {
             max_right = max_right.max(e.rect[0] + e.rect[2]);
         }
     }
-    let slack = inner_right - max_right;
+    // The cards reach the content pane's right edge (the window width less the pane's padding). A
+    // grid still sized for the previous 200 % zoom would leave the top row far short of it.
+    let pane_right = 1400.0 - 2.0 * crate::ui::space::PANE;
     assert!(
-        slack.abs() <= 3.0,
-        "the grid fills to its right inner edge on one frame: slack={slack:.1} \
-             (inner right {inner_right:.0}, cards reach {max_right:.0})"
+        max_right >= pane_right,
+        "zooming out fills the album grid to the pane's right edge: top-row cards reach \
+             {max_right:.0}, expected at least {pane_right:.0} in a 1400 pt window"
     );
 }
 

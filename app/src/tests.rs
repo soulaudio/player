@@ -9069,12 +9069,13 @@ fn signal_path_panel_opens_with_stages_and_rg_toggle() {
         assert!(rt.find(k).is_some(), "loudness row {k} renders");
     }
 
-    // The ReplayGain toggle is the one real pipeline toggle: Off → Track.
+    // The ReplayGain toggle is the one real pipeline toggle: Off → Auto (the single
+    // on-mode after the on/off rework).
     click_key(&mut rt, "sp-rg-toggle");
     rt.frame(0.0);
     assert_eq!(
         rt.state.replaygain_mode,
-        ReplayGainMode::Track,
+        ReplayGainMode::Auto,
         "the ReplayGain toggle turns it on"
     );
 }
@@ -12354,7 +12355,7 @@ fn settings_shows_appearance_theme_options() {
 }
 
 #[test]
-fn settings_shows_replaygain_section_with_modes_and_preamp() {
+fn settings_shows_replaygain_section_with_on_off_toggle() {
     let env = Env {
         system_dark: true,
         scale: 2.0,
@@ -12367,8 +12368,13 @@ fn settings_shows_replaygain_section_with_modes_and_preamp() {
         rt.find("sp-stage-replaygain").is_some(),
         "Settings → Audio has a ReplayGain stage card"
     );
-    for key in ["rg-off", "rg-track", "rg-album", "rg-preamp"] {
-        assert!(rt.find(key).is_some(), "ReplayGain control {key} present");
+    assert!(
+        rt.find("rg-toggle").is_some(),
+        "ReplayGain is a single On/Off toggle"
+    );
+    // The old Track/Album mode buttons and preamp slider are gone (on/off only).
+    for gone in ["rg-track", "rg-album", "rg-preamp"] {
+        assert!(rt.find(gone).is_none(), "{gone} removed (on/off only)");
     }
 }
 
@@ -14923,18 +14929,25 @@ fn settings_controls_apply_their_effect_on_click() {
     click_key(&mut rt, "album-year-original");
     assert_eq!(rt.state.album_year, config::AlbumYearSource::Original);
 
-    // Audio controls: start on the Audio tab so the ReplayGain buttons are
-    // laid out, then clicking a mode flows through to the state.
+    // Audio controls: start on the Audio tab so the ReplayGain toggle is laid out,
+    // then clicking it flips normalization on (Auto) and back off.
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::Audio;
+    s.replaygain_mode = ReplayGainMode::Off;
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
-    click_key(&mut rt, "rg-track");
-    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Track);
-    click_key(&mut rt, "rg-album");
-    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Album);
-    click_key(&mut rt, "rg-off");
-    assert_eq!(rt.state.replaygain_mode, ReplayGainMode::Off);
+    click_key(&mut rt, "rg-toggle");
+    assert_eq!(
+        rt.state.replaygain_mode,
+        ReplayGainMode::Auto,
+        "toggles on to Auto"
+    );
+    click_key(&mut rt, "rg-toggle");
+    assert_eq!(
+        rt.state.replaygain_mode,
+        ReplayGainMode::Off,
+        "toggles back off"
+    );
 }
 
 #[test]

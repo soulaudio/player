@@ -234,12 +234,19 @@ impl LoudnessAnalysisMode {
     }
 }
 
-/// How ReplayGain tags are applied during playback, chosen in Settings →
-/// ReplayGain. The per-track dB the pump sets on the deck is:
+/// How ReplayGain is applied during playback. The user-facing control is a single
+/// On/Off toggle: **On** selects [`Auto`](ReplayGainMode::Auto) (the only on-mode
+/// the UI offers); `Track`/`Album` remain for the pump's internal resolution of
+/// `Auto` and for migrating a legacy saved choice. The per-track dB the pump sets
+/// on the deck is:
 /// - [`Off`](ReplayGainMode::Off): `0.0` (unity, RG ignored, no preamp).
 /// - [`Track`](ReplayGainMode::Track): `track_gain + preamp` (untagged → `preamp`).
 /// - [`Album`](ReplayGainMode::Album): `album_gain` (falling back to the track
 ///   gain), `+ preamp` (untagged → `preamp`).
+/// - [`Auto`](ReplayGainMode::Auto): resolved per playback context by
+///   `effective_rg_mode` (`Album` in album order, `Track` when shuffled), so album
+///   dynamics are preserved on album playback and loudness stays consistent across a
+///   shuffle. This is what "On" means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ReplayGainMode {
     /// No normalization: the deck plays at unity gain.
@@ -250,6 +257,10 @@ pub enum ReplayGainMode {
     /// Normalize to the album-gain tag (preserving inter-track dynamics), so a
     /// whole album plays at one consistent level.
     Album,
+    /// Context-aware normalization: `Album` in album order, `Track` when shuffled.
+    /// The mode the single On/Off toggle turns on; resolved at each track boundary
+    /// by `effective_rg_mode`.
+    Auto,
 }
 
 /// Repeat mode as seen by the UI (mirrors `soul_audio_queue::Repeat`, decoupled

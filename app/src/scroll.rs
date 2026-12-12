@@ -46,7 +46,6 @@ pub(crate) fn record(key: &str, y: f32) {
 }
 
 /// The last recorded offset for `key`, or None if it has never scrolled.
-#[allow(dead_code)]
 pub(crate) fn offset(key: &str) -> Option<f32> {
     OFFSETS.with(|m| m.borrow().get(key).copied())
 }

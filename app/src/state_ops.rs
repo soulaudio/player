@@ -710,12 +710,40 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Auto-scroll the lyrics to keep the active line centred while a lyrics surface is open.
     let lyrics_scrolling = lyrics_scroll_poll(s, tx, frame_dt);
+    let scroll_restoring = scroll_restore_poll(s, tx);
     spectrum_poll_inner(s, now, tx)
         || scanning
         || nav_animating
         || chips_animating
         || np_animating
         || lyrics_scrolling
+        || scroll_restoring
+}
+
+/// Re-apply a back-nav's saved scroll offset once the target list has remounted. The
+/// list is not mounted the frame `go_back` runs (the view rebuilds after this poll), so
+/// re-issue `scroll_to_instant` each frame while the request stands and the target list
+/// is the active route; release it when the viewport reports it reached the offset (within
+/// 1px) or the small frame budget runs out (the clamp case: the list shrank, so the max
+/// offset is below the target and it never matches). Returns whether it asked for a redraw.
+pub(crate) fn scroll_restore_poll(s: &mut State, tx: &mut Tx) -> bool {
+    let Some((key, y, frames)) = s.pending_scroll_restore else {
+        return false;
+    };
+    // Navigated elsewhere before the restore landed: abandon it.
+    if crate::scroll::scroll_key_for(s.route) != Some(key) {
+        s.pending_scroll_restore = None;
+        return false;
+    }
+    tx.scroll_to_instant(key, 0.0, y);
+    let reached = crate::scroll::offset(key).is_some_and(|cur| (cur - y).abs() <= 1.0);
+    if reached || frames <= 1 {
+        s.pending_scroll_restore = None;
+    } else {
+        s.pending_scroll_restore = Some((key, y, frames - 1));
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    true
 }
 
 /// Per-frame fraction the lyrics scroll closes toward its target (an exponential

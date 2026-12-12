@@ -329,14 +329,28 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
 const NAV_HISTORY_CAP: usize = 64;
 
 /// One entry in the navigation back-stack: a full location (route + which
-/// album/artist/genre is open). Pushed by `navigate_to`, restored by `go_back`.
-#[derive(Clone, PartialEq)]
+/// album/artist/genre is open) plus the scroll offset of the list left behind, so
+/// `go_back` returns to the same place AND the same scroll position.
+#[derive(Clone)]
 pub(crate) struct NavEntry {
     pub route: Route,
     pub open_album: Option<AlbumRef>,
     pub open_artist: Option<String>,
     pub open_genre: Option<String>,
     pub open_playlist: Option<playlists::PlaylistId>,
+    /// Scroll offset of this location's list when it was left. Metadata, NOT part of
+    /// location identity (see PartialEq), so re-navigating to the same place still dedups.
+    pub scroll_y: f32,
+}
+
+impl PartialEq for NavEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.route == other.route
+            && self.open_album == other.open_album
+            && self.open_artist == other.open_artist
+            && self.open_genre == other.open_genre
+            && self.open_playlist == other.open_playlist
+    }
 }
 
 /// The current location as a `NavEntry`.
@@ -347,6 +361,9 @@ fn here(s: &State) -> NavEntry {
         open_artist: s.open_artist.clone(),
         open_genre: s.open_genre.clone(),
         open_playlist: s.open_playlist,
+        scroll_y: scroll::scroll_key_for(s.route)
+            .and_then(scroll::offset)
+            .unwrap_or(0.0),
     }
 }
 
@@ -367,6 +384,7 @@ pub(crate) fn navigate_to(
         open_artist: open_artist.clone(),
         open_genre: open_genre.clone(),
         open_playlist,
+        scroll_y: 0.0,
     };
     let current = here(s);
     if current != target {
@@ -427,11 +445,13 @@ pub(crate) fn go_back(s: &mut State) {
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
     if let Some(prev) = s.nav_history.pop() {
+        let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
         s.open_album = prev.open_album;
         s.open_artist = prev.open_artist;
         s.open_genre = prev.open_genre;
         s.open_playlist = prev.open_playlist;
+        s.pending_scroll_restore = restore;
     } else {
         s.route = match s.route {
             Route::Album | Route::Albums => Route::Albums,
@@ -969,6 +989,10 @@ struct State {
     /// hardcoded parent. Pushed by [`navigate_to`], popped by [`go_back`]; cleared
     /// by a top-level sidebar nav.
     nav_history: Vec<NavEntry>,
+    /// A back-nav wants the just-remounted list re-scrolled to `.1`; `.2` is a frame
+    /// budget so the clamp case (the list shrank) can never poll forever. Set by
+    /// `go_back`, flushed by `scroll_restore_poll`.
+    pending_scroll_restore: Option<(&'static str, f32, u8)>,
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
@@ -1727,6 +1751,7 @@ impl State {
             open_genre: None,
             open_playlist: None,
             nav_history: Vec::new(),
+            pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),

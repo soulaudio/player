@@ -21586,3 +21586,60 @@ fn restore_clamps_and_releases_when_the_list_shrank() {
         "the restore released within its frame budget"
     );
 }
+
+fn scrollable_genre_runtime() -> (rune::Runtime<State>,) {
+    use rune::{Env, Runtime};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = (0..400u32).map(|i| genre_track(i, "Rock")).collect();
+    s.warmer.wire();
+    s.media.wire(std::sync::Arc::new(|| {}));
+    s.route = Route::Genre;
+    s.open_genre = Some("Rock".into());
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    // Without this, `rt.frame()` never drives `spectrum_poll`, so `scroll_restore_poll`
+    // (called from inside it) never runs and the restore/clamp machinery under test is
+    // never exercised (see the other `rt.poll = Some(spectrum_poll);` call sites).
+    rt.poll = Some(spectrum_poll);
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+    rt.frame(0.0);
+    (rt,)
+}
+
+#[test]
+fn back_out_of_a_genre_destination_restores_the_tracks_offset() {
+    let (mut rt,) = scrollable_genre_runtime();
+    // Scroll the genre detail's own track list, then navigate away (as if following a
+    // track link to Now Playing, or hopping to the Genres list) and come back.
+    rt.update(|_s, tx: &mut Tx| tx.scroll_to_instant("genre-tracks-scroll", 0.0, 600.0));
+    rt.frame(0.016);
+    rt.update(|s: &mut State, _tx| {
+        navigate_to(s, Route::Genres, None, None, None, None);
+    });
+    // Dwell on the Genres list a realistic several frames (not just one): rune keeps an
+    // exited viewport's OWN scroll state alive for a few frames past its unmount (same
+    // grace period any exited viewport gets), so a too-short dwell would let this test
+    // pass by riding THAT instead of proving our restore path works.
+    for i in 0..10 {
+        rt.frame(0.032 + i as f64 * 0.016);
+    }
+    rt.update(|s: &mut State, _tx| go_back(s));
+    // Pump a few frames so the restore poll re-applies after the genre detail remounts.
+    for i in 0..6 {
+        rt.frame(0.2 + i as f64 * 0.016);
+    }
+    let restored = crate::scroll::offset("genre-tracks-scroll").unwrap_or(0.0);
+    assert!(
+        (restored - 600.0).abs() < 2.0,
+        "back restored the genre tracks list to ~600, got {restored}"
+    );
+    assert!(rt.state.route == Route::Genre);
+    assert_eq!(rt.state.open_genre.as_deref(), Some("Rock"));
+}

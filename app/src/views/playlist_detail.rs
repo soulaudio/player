@@ -799,6 +799,9 @@ pub fn page(s: &State, p: &Palette, scale: f32, vp: crate::ui::Viewport) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .on_scroll_offset(|at| {
+                    crate::scroll::record("playlist-tracks-scroll", at.offset[1]);
+                })
                 .scroll_edge_fade(24.0)
                 .grow(1.0)
                 .min_h(0.0)

@@ -459,10 +459,15 @@ fn lyrics_scroll(
         // yanking back to the active line; clicking a lyric line resumes it. We read the
         // scroll SOURCE here (our own `scroll_to_y` is `Programmatic` and ignored; a
         // user's is `Direct`/`Momentum`) and route to state via the app handle, since the
-        // callback itself gets no `&mut State`.
+        // callback itself gets no `&mut State`. Also records the offset into
+        // `crate::scroll` (keyed by this viewport's own `scope`, matching
+        // `PAGE_SCROLL_KEY` for the full-page surface) so navigating away and back
+        // restores the scroll position, same as the list viewports.
         .on_scroll_offset({
             let ah = s.app_handle.clone();
+            let record_key = scope.to_string();
             move |pos: ScrollPos| {
+                crate::scroll::record(&record_key, pos.offset[1]);
                 if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum)
                     && let Some(ah) = &ah
                 {

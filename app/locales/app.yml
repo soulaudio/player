@@ -3107,6 +3107,13 @@ settings.kbdLyricsReset:
   zh: '重置歌词同步'
   cs: 'Reset synchronizace'
   ja: '歌詞同期をリセット'
+settings.kbdBack:
+  en: 'Back'
+  de: 'Zurück'
+  es: 'Atrás'
+  zh: '返回'
+  cs: 'Zpět'
+  ja: '戻る'
 settings.kbdListening:
   en: 'Press a key…'
   de: 'Taste drücken…'
@@ -3128,6 +3135,20 @@ settings.kbdReset:
   zh: '重置'
   cs: 'Obnovit výchozí'
   ja: '既定にリセット'
+settings.kbdAddKey:
+  en: 'Add key'
+  de: 'Taste hinzufügen'
+  es: 'Añadir tecla'
+  zh: '添加按键'
+  cs: 'Přidat klávesu'
+  ja: 'キーを追加'
+settings.kbdRemoveKey:
+  en: 'Remove key'
+  de: 'Taste entfernen'
+  es: 'Quitar tecla'
+  zh: '移除按键'
+  cs: 'Odebrat klávesu'
+  ja: 'キーを削除'
 settings.kbdResetAll:
   en: 'Reset all'
   de: 'Alle zurücksetzen'

@@ -1715,32 +1715,6 @@ fn restored_sources_paint_before_the_deferred_scan() {
     );
 }
 
-/// The now-playing toast fires once per genuine track change: `feed_media_session`
-/// advances `notify_last_id` on a new track and dedups repeat events for the same
-/// one (the toast itself is cfg!(test)-suppressed; this covers the change detection).
-#[test]
-fn now_playing_detection_fires_once_per_track() {
-    let mut s = State::new(PlayerHandle::offline());
-    let up = s.host.add_folder(&testdata_dir()).expect("add_folder");
-    apply_watch(&mut s, up);
-    let first = s.library.first().map(|t| t.id).expect("a scanned track");
-
-    s.now_playing_id = Some(first);
-    feed_media_session(&mut s);
-    assert_eq!(
-        s.notify_last_id,
-        Some(first),
-        "new track advances the marker"
-    );
-
-    feed_media_session(&mut s);
-    assert_eq!(s.notify_last_id, Some(first), "same track does not re-fire");
-
-    s.now_playing_id = None;
-    feed_media_session(&mut s);
-    assert_eq!(s.notify_last_id, None, "stopping advances the marker back");
-}
-
 /// A `State` routed to Settings seeded with a given source set. Each source's
 /// availability is now derived by the host (a path that isn't a readable dir
 /// reads as offline), so the second argument is retained only for call-site
@@ -5277,7 +5251,7 @@ fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
     rt.frame(0.0);
 
     // Click the Play/Pause pill → that row listens for a new key.
-    click_key(&mut rt, "kbd-edit-play-pause");
+    click_key(&mut rt, "kbd-add-play-pause");
     rt.frame(0.0);
     assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
 
@@ -5293,7 +5267,8 @@ fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
         "Play/Pause was rebound"
     );
 
-    // P now toggles play; the old Ctrl+Space no longer does.
+    // P now toggles play; the original Ctrl+Space STILL does too. Capturing a key ADDS a
+    // binding rather than replacing it, so an action can hold several chords.
     let base = rt.state.host.recorded_commands().len();
     rt.key(plain(Key::Text("p".to_string())));
     rt.frame(0.0);
@@ -5305,8 +5280,12 @@ fn rebinding_a_shortcut_in_the_pane_changes_what_the_key_does() {
     rt.frame(0.0);
     assert_eq!(
         rt.state.host.recorded_commands().len(),
-        base,
-        "the old Ctrl+Space binding is gone"
+        base + 1,
+        "the original Ctrl+Space binding still toggles play"
+    );
+    assert_eq!(
+        rt.state.host.recorded_commands().last(),
+        Some(&Command::TogglePlay)
     );
 
     // Persisted: a simulated restart off the same config reads the override back.
@@ -5336,7 +5315,7 @@ fn a_conflicting_rebind_is_refused_and_noted() {
     rt.frame(0.0);
 
     // Listen on Next, then press Ctrl+Left, which Prev already owns.
-    click_key(&mut rt, "kbd-edit-next");
+    click_key(&mut rt, "kbd-add-next");
     rt.frame(0.0);
     rt.key(ctrl_ev(Key::Left));
     rt.frame(0.0);
@@ -5376,12 +5355,12 @@ fn resetting_a_rebound_shortcut_restores_the_default() {
     rt.frame(0.0);
 
     // Rebind Mute to plain J through the pane.
-    click_key(&mut rt, "kbd-edit-mute");
+    click_key(&mut rt, "kbd-add-mute");
     rt.frame(0.0);
     rt.key(plain(Key::Text("j".to_string())));
     rt.frame(0.0);
     assert!(!rt.state.shortcuts.is_default(ShortcutAction::Mute));
-    // J now mutes, Ctrl+M no longer does.
+    // J now mutes too (added alongside the default Ctrl+M).
     rt.key(plain(Key::Text("j".to_string())));
     rt.frame(0.0);
     assert!(
@@ -5434,7 +5413,7 @@ fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
     rt.on_key = Some(handle_key);
     rt.frame(0.0);
 
-    click_key(&mut rt, "kbd-edit-play-pause");
+    click_key(&mut rt, "kbd-add-play-pause");
     rt.frame(0.0);
     assert_eq!(rt.state.kbd_capturing, Some(ShortcutAction::PlayPause));
 
@@ -5451,6 +5430,52 @@ fn leaving_the_keyboard_pane_cancels_a_pending_capture() {
         rt.state.shortcuts.is_default(ShortcutAction::PlayPause),
         "no accidental rebind happened"
     );
+}
+
+/// The Back action (default Escape / Backspace) steps back through `handle_key`: with no
+/// overlay open and no text field focused, either key pops the nav stack, just like the
+/// title-bar back arrow. Both of Back's default chords are exercised end to end.
+#[test]
+fn back_keys_step_back_through_handle_key() {
+    use crate::shortcuts::ShortcutAction;
+    let _g = config::use_test_config_dir();
+    config::save_keybinds(&std::collections::HashMap::new());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    // Start on a known page (Home) and drill in to Settings; navigate_to pushes Home onto the
+    // back stack. Settings renders without a virtualized grid, so this exercises the Back keys,
+    // not page layout.
+    s.route = Route::Home;
+    navigate_to(&mut s, Route::Settings, None, None, None, None);
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), env);
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+
+    // Escape steps back to Home.
+    rt.key(plain(Key::Escape));
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.route, Route::Home),
+        "Escape steps back to the previous view"
+    );
+
+    // Backspace does too (the second default Back chord).
+    rt.update(|st: &mut State, _tx: &mut rune::Tx| {
+        navigate_to(st, Route::Settings, None, None, None, None);
+    });
+    rt.frame(0.0);
+    rt.key(plain(Key::Backspace));
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.route, Route::Home),
+        "Backspace steps back to the previous view"
+    );
+
+    // Back is a rebindable action, so it shows in Settings -> Keyboard like the rest.
+    assert!(ShortcutAction::ALL.contains(&ShortcutAction::Back));
 }
 
 /// Capstone end-to-end: the whole Playlists lifecycle driven through ONE
@@ -6016,11 +6041,10 @@ fn apply_watch_clears_the_missing_notices() {
 #[test]
 fn a_watch_update_remaps_the_now_playing_id() {
     // The app has no persistent track *selection*; the held TrackIds that must
-    // survive a swap are the now-playing id and the OS-media trackers.
+    // survive a swap are the now-playing id and the OS-media tracker.
     let mut s = populated_state();
     s.now_playing_id = Some(5);
     s.media_last_id = Some(5);
-    s.notify_last_id = Some(5);
     // A rebake shifted id 5 -> 42 (and would drop 7 as a ghost).
     remap_held_ids(&mut s, |id| match id {
         5 => Some(42),
@@ -6037,7 +6061,6 @@ fn a_watch_update_remaps_the_now_playing_id() {
         Some(42),
         "the media-session tracker follows too"
     );
-    assert_eq!(s.notify_last_id, Some(42), "and the toast tracker");
 }
 
 #[test]
@@ -15518,26 +15541,31 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         "a small wide scan shows at native size, never upscaled: {img:?}"
     );
 
-    // Previous is disabled at the first page: clicking it is absorbed (no action), and
-    // crucially does NOT fall through to the backdrop and close the viewer.
-    click_key(&mut rt, "scans.prev");
-    assert_eq!(
-        rt.state.scans_viewer.map(|v| v.cur),
-        Some(0),
-        "a disabled Previous is inert and never closes the viewer"
+    // On the first page the Previous arrow is HIDDEN entirely (not greyed), so there is no dead
+    // control to press; Next is present (two scans).
+    assert!(
+        rt.find("scans.prev").is_none(),
+        "no Previous arrow on the first scan"
     );
-    // Next advances the page, then clamps at the last one.
+    assert!(
+        rt.find("scans.next").is_some(),
+        "Next is present on the first of two scans"
+    );
+    // Next advances to the last page.
     click_key(&mut rt, "scans.next");
     assert_eq!(
         rt.state.scans_viewer.map(|v| v.cur),
         Some(1),
         "Next advances to the second scan"
     );
-    click_key(&mut rt, "scans.next");
-    assert_eq!(
-        rt.state.scans_viewer.map(|v| v.cur),
-        Some(1),
-        "Next clamps at the last scan"
+    // On the last page the Next arrow is HIDDEN (no clamp-click to make), and Previous is present.
+    assert!(
+        rt.find("scans.next").is_none(),
+        "no Next arrow on the last scan"
+    );
+    assert!(
+        rt.find("scans.prev").is_some(),
+        "Previous is present on the last of two scans"
     );
 
     // The Close button closes the viewer.
@@ -15778,6 +15806,138 @@ fn viewer_arrows_step_clamp_home_end_and_esc_before_the_transport_arms() {
     assert!(s.scans_viewer.is_none(), "Escape closes the viewer");
 }
 
+/// The viewer hides the chevron at each end: no left arrow on the first scan, no right arrow on
+/// the last, both in the middle (where "first/last" is 0 / n-1 of this album's scan set).
+#[test]
+fn scan_viewer_hides_the_arrow_at_each_end() {
+    let (mut s, album) = scan_album_state("viewer_arrows_hidden");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    assert!(len >= 3, "need a first, middle and last scan, got {len}");
+    s.open_album = Some(AlbumRef {
+        key: 0,
+        name: "A".into(),
+        album: Some(album),
+    });
+    s.route = Route::Album;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0f32, 720.0f32), env);
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+
+    // First scan: left arrow absent, right present.
+    rt.update(move |s: &mut State, _| crate::open_scans_viewer(s, album, 0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("scans.prev").is_none(),
+        "first scan hides the left arrow"
+    );
+    assert!(
+        rt.find("scans.next").is_some(),
+        "first scan keeps the right arrow"
+    );
+    // A middle scan: both arrows.
+    rt.update(move |s: &mut State, _| crate::open_scans_viewer(s, album, 1));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("scans.prev").is_some() && rt.find("scans.next").is_some(),
+        "a middle scan shows both arrows"
+    );
+    // Last scan: right arrow absent, left present.
+    rt.update(move |s: &mut State, _| crate::open_scans_viewer(s, album, len - 1));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("scans.prev").is_some(),
+        "last scan keeps the left arrow"
+    );
+    assert!(
+        rt.find("scans.next").is_none(),
+        "last scan hides the right arrow"
+    );
+}
+
+/// Zoom + pan are per-viewing and restart at 100%: opening a scan is 1.0, and paging (arrows /
+/// Home / End) resets zoom to 1.0 and pan to the origin. The bare `0` key also resets, and `+`
+/// zooms in.
+#[test]
+fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
+    let (mut s, album) = scan_album_state("viewer_zoom_reset");
+    let len = s.scan_model(&album).expect("image scans").items.len();
+    assert!(len >= 3);
+    open_scans_viewer(&mut s, album, 1);
+    assert_eq!(
+        s.scans_viewer.unwrap().zoom,
+        1.0,
+        "opening a scan starts at 100%"
+    );
+    assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0]);
+
+    // Zoom + pan, then page right: both reset.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 2.0;
+        vv.pan = [40.0, -30.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Right, false));
+    assert_eq!(
+        s.scans_viewer.unwrap().zoom,
+        1.0,
+        "paging resets zoom to 100%"
+    );
+    assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0], "paging resets pan");
+
+    // Home resets too.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 3.0;
+        vv.pan = [5.0, 5.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Home, false));
+    assert_eq!(s.scans_viewer.unwrap().zoom, 1.0);
+
+    // The bare `0` key resets; `+` zooms in (both consumed).
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 4.0;
+    }
+    assert!(viewer_key(&mut s, &Key::Text("0".to_string()), false));
+    assert_eq!(
+        s.scans_viewer.unwrap().zoom,
+        1.0,
+        "the 0 key resets zoom to 100%"
+    );
+    assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
+    assert!(s.scans_viewer.unwrap().zoom > 1.0, "the + key zooms in");
+}
+
+/// `clamp_scan_zoom` coerces a zoom factor to the legal range, with non-finite falling back to
+/// fit (1.0).
+#[test]
+fn clamp_scan_zoom_coerces_to_the_legal_range() {
+    assert_eq!(
+        crate::clamp_scan_zoom(0.1),
+        crate::SCAN_ZOOM_MIN,
+        "below min clamps up"
+    );
+    assert_eq!(
+        crate::clamp_scan_zoom(99.0),
+        crate::SCAN_ZOOM_MAX,
+        "above max clamps down"
+    );
+    assert_eq!(crate::clamp_scan_zoom(1.0), 1.0, "in range is unchanged");
+    assert_eq!(
+        crate::clamp_scan_zoom(f32::NAN),
+        1.0,
+        "NaN falls back to fit"
+    );
+    assert_eq!(
+        crate::clamp_scan_zoom(f32::INFINITY),
+        1.0,
+        "infinity falls back to fit"
+    );
+}
+
 /// `viewer_key` is inert when the viewer is CLOSED, so Left/Right/Esc are not stolen and reach
 /// the transport/other handlers; and a Ctrl-chorded arrow stays the transport's even with the
 /// viewer open (prev/next track, not a page move).
@@ -15793,11 +15953,12 @@ fn viewer_keys_are_not_stolen_when_closed_or_ctrl_chorded() {
         );
     }
     assert!(s.scans_viewer.is_none());
-    // Through `handle_key`, Escape with nothing open falls through (returns false) to reach
-    // its normal handler rather than being swallowed here.
+    // Through `handle_key`, Escape is NOT swallowed by the closed viewer; it falls through to
+    // the Back action (its default Escape / Backspace binding), which consumes it and steps
+    // back. The point here is that the CLOSED viewer does not steal Escape.
     let mut tx = Tx::default();
     assert!(
-        !handle_key(
+        handle_key(
             &mut s,
             &KeyEvent {
                 key: Key::Escape,
@@ -15805,7 +15966,11 @@ fn viewer_keys_are_not_stolen_when_closed_or_ctrl_chorded() {
             },
             &mut tx
         ),
-        "Escape is not consumed when the viewer is closed"
+        "Escape with the viewer closed is handled by the Back action, not the viewer"
+    );
+    assert!(
+        s.scans_viewer.is_none(),
+        "Escape did not open or touch the closed viewer"
     );
 
     // Open on the middle scan: a Ctrl-chorded Left is left to the transport, not a page move.
@@ -17933,9 +18098,12 @@ fn a_deep_context_virtualizes_to_a_window_with_a_more_row_at_the_top() {
     );
 }
 
-/// Nothing queued and nothing upcoming shows the empty state, not stale rows.
+/// An empty queue in the sidebar rail shows NO "your queue is empty" copy: the
+/// line was just noise pinned above the now-playing panel. The queue container
+/// stays (reserving the flex space between the nav and the panel), it simply has
+/// no empty-state text child.
 #[test]
-fn empty_queue_shows_the_empty_state() {
+fn empty_queue_sidebar_shows_no_empty_text() {
     let mut s = State::new(PlayerHandle::offline());
     s.sidebar_collapsed = false;
     let env = Env {
@@ -17945,8 +18113,42 @@ fn empty_queue_shows_the_empty_state() {
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
     rt.frame(0.0);
     assert!(
-        rt.find("queue-empty").is_some(),
-        "an empty queue shows the empty state"
+        rt.find("queue").is_some(),
+        "the sidebar rail still reserves the queue's flex space"
+    );
+    assert!(
+        rt.find("queue-empty").is_none(),
+        "an empty queue shows no empty-state text in the sidebar"
+    );
+}
+
+/// The sidebar's top strip is a window-drag band of the SAME height as the title
+/// bar, so the window can be dragged from the sidebar's top too, not just from the
+/// title-bar band over the content (it was previously dead padding, the one part
+/// of the top band that did not move the window). Comparing the two presented
+/// heights keeps the assertion unit-agnostic.
+#[test]
+fn sidebar_top_strip_is_a_drag_band_matching_the_titlebar() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    let (strip, _) = rt
+        .presented("sidebar-drag")
+        .expect("the sidebar's top drag strip renders");
+    let (band, _) = rt
+        .presented("titlebar")
+        .expect("the title bar band renders");
+    // Rects are [x, y, w, h]: the sidebar strip's height matches the title bar's.
+    assert!(
+        (strip[3] - band[3]).abs() < 0.5,
+        "the sidebar drag strip height ({}) must match the title-bar band ({})",
+        strip[3],
+        band[3]
     );
 }
 

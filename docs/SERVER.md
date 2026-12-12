@@ -273,7 +273,7 @@ the `bpg/proxmox` provider. See `crates/soul-audio-server/deploy/proxmox/` for t
 module and its README. Minimal usage:
 
 ```hcl
-module "soul_server" {
+module "soul_audio_server" {
   source         = "git::https://github.com/soulaudio/player.git//crates/soul-audio-server/deploy/proxmox?ref=soul-audio-server-v0.1.0"
   proxmox_node   = "pve"
   storage_name   = "local-lvm"
@@ -282,11 +282,16 @@ module "soul_server" {
   vm_ip          = "192.168.1.180"
   gateway        = "192.168.1.1"
   ssh_public_key = file("~/.ssh/id_ed25519.pub")
-  nfs_export     = "192.168.1.100:/mnt/storage/soul-server"
+  nfs_export     = "192.168.1.100:/mnt/storage/soul-audio-server"
   admin_user     = "admin"
   admin_password = var.soul_admin_password
 }
 ```
+
+To serve HTTPS under your own domain, add `tls_domain` (plus `bunny_api_key`):
+the module runs a Caddy + Bunny DNS-01 sidecar that gets a real Let's Encrypt
+certificate (no inbound port) and advertises `public_url` as `https://<domain>`.
+See the module README for details.
 
 ## Connect from the player
 

@@ -19,9 +19,47 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# CI-only compile speedups, applied to every job via the workflow env so the
+# committed profiles (and local dev) are untouched. `line-tables-only` keeps
+# panic/backtrace file:line while dropping the heavier DWARF (faster codegen +
+# link); a fresh CI job never reuses incremental state, so turning it off removes
+# pure overhead and shrinks the cached target dir. (LLD is already the default
+# linker on the pinned nightly for x86_64-linux, so there is nothing to add for
+# linking. See docs/ci-performance-assessment-2026-12-12.md.)
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
 jobs:
+  # Does this change touch anything the heavy Rust/rune jobs care about? Docs-,
+  # website- and markdown-only changes skip them (seconds instead of ~6 min);
+  # anything else runs the full suite. The filter is INVERTED (match everything
+  # that is NOT docs/website/md), so a brand-new path defaults to RUNNING, never
+  # to being silently skipped. The `CI success` gate accepts a filtered-out
+  # `skipped` as a pass, so the single required check still reports green on a
+  # docs-only PR. See docs/ci-performance-assessment-2026-12-12.md.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dorny/paths-filter@v3.0.4
+        id: filter
+        with:
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!website/**'
+              - '!**/*.md'
+
   rust:
     name: rust (service + host)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # Run the whole suite on Linux, Windows, and macOS so platform regressions
     # (paths, audio backend, toolchain) are caught. fmt + clippy are
     # platform-independent and run once (Linux); every OS still compiles
@@ -29,7 +67,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS runs on main (and on-demand via workflow_dispatch) only: the
+        # hosted macOS-runner queue is the sole source of CI-Main's wall-clock
+        # variance (a PR leg has sat 26 min in queue before an otherwise-normal
+        # build). Windows + Linux still gate every PR; macOS regressions are
+        # caught at merge to main. See docs/ci-performance-assessment-2026-12-12.md.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
@@ -76,6 +119,8 @@ jobs:
           workspaces: |
             .
             crates/soul-player-host
+          # Write only from main (see the rune job); PRs restore, don't churn the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format (service + host)
         if: runner.os == 'Linux'
@@ -136,6 +181,8 @@ jobs:
 
   rune:
     name: rune (native UI head)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # The UI head's interaction tests click focusable controls, which routes
     # through rune's window/GPU/accessibility stack. Linux provides it headlessly
     # (Xvfb + software Vulkan + accesskit-unix) and macOS has Metal + a login
@@ -148,7 +195,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS on main (and workflow_dispatch) only, same reasoning as the `rust`
+        # job: the macOS leg is the critical path and its queue is the variance.
+        # The macOS Now Playing e2e (non-blocking) therefore also runs only on main.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
@@ -183,15 +233,20 @@ jobs:
           done
           echo "::error::apt-get failed after 5 attempts"; exit 1
 
-      # `cargo xtask perf` (below) builds the ROOT workspace's `xtask` binary too (it is
-      # the root workspace's alias, `app` being its own independent workspace), so this
-      # caches both: `.` (xtask, stable toolchain) and `app` (the UI head + benches,
-      # nightly toolchain). Mirrors perf.yml's identical scoping.
+      # This job builds only the `app` workspace (the UI head, nightly toolchain):
+      # fmt + clippy + the headless test suite. The release perf build that also
+      # needed the root `xtask` workspace now lives in its own `perf` job. The
+      # shared-key lets this job and `rune (Wayland)` (the other Linux `app` debug
+      # build) restore each other's dependency cache instead of each keeping its own.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          workspaces: |
-            .
-            app
+          workspaces: app
+          shared-key: rune
+          # Restore on PRs, write only from main: otherwise every PR run writes a
+          # fresh target cache and churns the shared 10 GB/repo budget, evicting
+          # the warm caches PRs restore from (random cold builds). See the perf
+          # assessment doc.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # app/rust-toolchain.toml pins the nightly (rune uses unstable compiler
       # features); the first cargo invocation auto-installs it. fmt + clippy are
@@ -216,58 +271,6 @@ jobs:
           else
             cargo nextest run
           fi
-
-      # Performance suite, PR tier (nav-latency-report B1 / responsiveness-audit F-Q1 /
-      # Resp-D Fix 1 / decoder-perf Resp-F, consolidated): a RELEASE run of every `bench_pr_*`
-      # test under app/src/perf/ (nav first-paint, queue op latency + steady-tick memo, scans
-      # dedup, decoder parity/alloc/throughput, load warm-vs-cold), driven by `cargo xtask perf
-      # --tier pr` so the local dev command and the CI gate are the exact same invocation. Each
-      # bench hard-asserts a runner-independent invariant or ratio, never an absolute wall-clock
-      # figure, with the sole sanctioned exception of the 16 ms single-frame paint deadline in
-      # `bench_pr_nav_first_paint` (see app/src/perf/mod.rs's gating-philosophy doc comment).
-      # Release-only + deterministic: the synthetic layer needs no real library; `bench_real_*`
-      # benches are a separate, unrun layer (SOUL_MEDIA_BENCH_LIB is stripped by the xtask
-      # outside `--local`). Output is teed to a log so the follow-up step can build a step-summary
-      # table; `set -o pipefail` keeps a non-zero xtask exit failing the job even through the pipe.
-      # `cargo xtask` is the ROOT workspace's alias (`.cargo/config.toml`: `run --package xtask --`);
-      # `app` has its own `[workspace]` marker (an independent workspace, see xtask/src/gate.rs's
-      # module doc), so this step overrides the job's `app` default working-directory back to the
-      # repo root. xtask itself cd's into `app` for the actual `cargo test` invocation.
-      - name: Performance suite (PR tier, release)
-        if: runner.os == 'Linux'
-        working-directory: .
-        run: |
-          set -o pipefail
-          xvfb-run -a cargo xtask perf --tier pr 2>&1 | tee perf-pr.log
-
-      # Always runs (even after the gate above fails) so a regression's actual numbers are visible
-      # without digging through the raw log: scrapes the `PERF area/name metric=value [n=N]` lines
-      # the perf! macro emits (app/src/perf/mod.rs) into a markdown table in the job's step summary.
-      # Same working-directory override as above: perf-pr.log was written at the repo root.
-      - name: Performance suite summary (release)
-        if: always() && runner.os == 'Linux'
-        working-directory: .
-        run: |
-          {
-            echo "### Performance suite (PR tier)"
-            echo
-            echo "| area/name | metric | value | n |"
-            echo "|---|---|---|---|"
-            if [ -f perf-pr.log ]; then
-              grep -o 'PERF .*' perf-pr.log | while read -r _ area_name rest; do
-                metric=${rest%%=*}
-                value_n=${rest#*=}
-                value=${value_n%% n=*}
-                case "$value_n" in
-                  *" n="*) n=${value_n##* n=} ;;
-                  *) n="" ;;
-                esac
-                echo "| $area_name | $metric | $value | $n |"
-              done
-            else
-              echo "| (no perf-pr.log found) | | | |"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
 
       # macOS e2e against the system Now Playing service (what Control Center, the lock
       # screen, media keys and AirPods read/drive): the real app autoplays silent tagged
@@ -297,6 +300,8 @@ jobs:
   # release rehearsal. A check of every target is enough to catch that class.
   rune-windows:
     name: rune (Windows build)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -311,12 +316,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: app
+          # Write only from main (see the rune job); PRs restore, don't churn the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check (all targets)
         run: cargo check --locked --all-targets
 
   rune-wayland:
     name: rune (Wayland)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     # The `rune` job above runs under Xvfb, X11 only. Wayland is the default
     # session on most current Linux desktops AND a materially different path:
     # winit picks a different backend, wgpu a different surface, and (the reason
@@ -356,9 +365,17 @@ jobs:
           done
           echo "::error::apt-get failed after 5 attempts"; exit 1
 
+      # Shares the Linux `app` debug dependency cache with the `rune` job (both
+      # build the same workspace on Linux) via a common shared-key.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: app
+          shared-key: rune
+          # Restore on PRs, write only from main: otherwise every PR run writes a
+          # fresh target cache and churns the shared 10 GB/repo budget, evicting
+          # the warm caches PRs restore from (random cold builds). See the perf
+          # assessment doc.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test (headless Wayland)
         # The suite runs as a CHILD of sway (its config's `exec`) so it inherits
@@ -451,6 +468,98 @@ jobs:
           echo "cargo test exited $status"
           exit "$status"
 
+  perf:
+    name: rune (perf suite, PR tier)
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    # The PR-tier performance suite is a RELEASE build of every `bench_pr_*` test
+    # under app/src/perf/, driven by `cargo xtask perf --tier pr` so the local dev
+    # command and the CI gate are the exact same invocation. It used to run as an
+    # extra step inside the `rune` Linux leg, where its release compile stacked on
+    # top of that job's debug test build and set the critical path. Split into its
+    # own job it runs in parallel instead, off the `rune` critical path. Each bench
+    # hard-asserts a runner-independent invariant or ratio, never an absolute
+    # wall-clock figure, with the sole sanctioned exception of the 16 ms
+    # single-frame paint deadline in `bench_pr_nav_first_paint` (see
+    # app/src/perf/mod.rs's gating-philosophy doc comment). Deterministic: the
+    # synthetic layer needs no real library; `bench_real_*` benches are a separate,
+    # unrun layer (SOUL_MEDIA_BENCH_LIB is stripped by the xtask outside `--local`).
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Same GPU/windowing + software Vulkan stack the `rune` Linux leg needs: the
+      # perf benches build and run the UI head under Xvfb.
+      - name: GPU/windowing deps + software Vulkan
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update \
+              && sudo apt-get install -y -o Acquire::Retries=3 \
+                   libxkbcommon-x11-0 libxkbcommon-dev libwayland-dev libxcb1-dev \
+                   mesa-vulkan-drivers vulkan-tools libasound2-dev libdbus-1-dev libssl-dev pkg-config xvfb; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed, retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
+          echo "::error::apt-get failed after 5 attempts"; exit 1
+
+      # `cargo xtask perf` builds the ROOT workspace's `xtask` binary (stable
+      # toolchain) and the `app` UI head + benches (nightly toolchain), so cache
+      # both. Its own key (not the `rune` shared-key): this is a release build, kept
+      # separate from the debug `app` cache the `rune`/`rune (Wayland)` jobs share.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            .
+            app
+          # Write only from main (see the rune job); PRs restore, don't churn the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # `cargo xtask` is the ROOT workspace's alias (`.cargo/config.toml`), and
+      # `app` is its own independent workspace (see xtask/src/gate.rs's module doc),
+      # so this runs from the repo root; xtask itself cd's into `app` for the actual
+      # `cargo test`. Output is teed so the summary step can build a table;
+      # `set -o pipefail` keeps a non-zero xtask exit failing the job through the pipe.
+      - name: Performance suite (PR tier, release)
+        run: |
+          set -o pipefail
+          xvfb-run -a cargo xtask perf --tier pr 2>&1 | tee perf-pr.log
+
+      # Always runs (even after the gate above fails) so a regression's actual
+      # numbers are visible without digging through the raw log: scrapes the
+      # `PERF area/name metric=value [n=N]` lines the perf! macro emits
+      # (app/src/perf/mod.rs) into a markdown table in the job's step summary.
+      - name: Performance suite summary (release)
+        if: always()
+        run: |
+          {
+            echo "### Performance suite (PR tier)"
+            echo
+            echo "| area/name | metric | value | n |"
+            echo "|---|---|---|---|"
+            if [ -f perf-pr.log ]; then
+              grep -o 'PERF .*' perf-pr.log | while read -r _ area_name rest; do
+                metric=${rest%%=*}
+                value_n=${rest#*=}
+                value=${value_n%% n=*}
+                case "$value_n" in
+                  *" n="*) n=${value_n##* n=} ;;
+                  *) n="" ;;
+                esac
+                echo "| $area_name | $metric | $value | $n |"
+              done
+            else
+              echo "| (no perf-pr.log found) | | | |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   admin-ui:
     name: admin UI (build + test)
     # The soul-audio-server admin UI is an npm/Vite project embedded into the binary
@@ -502,18 +611,29 @@ jobs:
     name: CI success
     runs-on: ubuntu-latest
     needs:
-      [rust, rune, rune-windows, rune-wayland, admin-ui, prose, installer-banner]
+      [
+        changes,
+        rust,
+        rune,
+        rune-windows,
+        rune-wayland,
+        perf,
+        admin-ui,
+        prose,
+        installer-banner,
+      ]
     if: always()
     steps:
       - name: Require all checks to pass
         # For a matrix job, `needs.<job>.result` is success only when EVERY matrix
         # leg (ubuntu/windows/macos) succeeded: so this gate covers all platforms.
         #
-        # The gate stays strict: anything other than success fails it, because
-        # "we don't know" is not "it passed". What changed is that it now SAYS
-        # which job and in what way, because `cancelled` and `failure` call for
-        # opposite responses and the old message ("a required CI job failed")
-        # could not tell them apart.
+        # The gate stays strict: failure and cancellation both fail it, and it
+        # SAYS which job and in what way, because `cancelled` and `failure` call
+        # for opposite responses and the old message ("a required CI job failed")
+        # could not tell them apart. The ONE accepted non-success is `skipped`,
+        # which now means the `changes` path-filter judged the heavy jobs
+        # unnecessary (a docs/website/md-only change); see that arm below.
         #
         # A cancelled job is usually a hosted-runner shortage, macOS especially:
         # the job sits with zero steps until GitHub gives up. Nothing is wrong
@@ -522,11 +642,13 @@ jobs:
         # it cost three separate diagnoses in one afternoon to learn that.
         run: |
           bad=0
-          for pair in "prose=${{ needs.prose.result }}" \
+          for pair in "changes=${{ needs.changes.result }}" \
+                      "prose=${{ needs.prose.result }}" \
                       "rust=${{ needs.rust.result }}" \
                       "rune=${{ needs.rune.result }}" \
                       "rune-windows=${{ needs.rune-windows.result }}" \
                       "rune-wayland=${{ needs.rune-wayland.result }}" \
+                      "perf=${{ needs.perf.result }}" \
                       "admin-ui=${{ needs.admin-ui.result }}" \
                       "installer-banner=${{ needs.installer-banner.result }}"; do
             job=${pair%%=*}
@@ -542,8 +664,12 @@ jobs:
                 bad=1
                 ;;
               skipped)
-                echo "::error::$job was SKIPPED, a required job must actually run."
-                bad=1
+                # A heavy job skips only when the `changes` filter determined this
+                # is a docs/website/markdown-only change, which is a legitimate pass.
+                # `changes` itself always runs, so it is never skipped here; if it
+                # ever failed it hits the `*` arm below and fails the gate (so we
+                # never silently skip the whole suite because detection broke).
+                printf '  ok (skipped) %s\n' "$job"
                 ;;
               *)
                 echo "::error::$job: $result, a real failure; read its log."

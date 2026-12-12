@@ -7299,6 +7299,48 @@ fn the_band_editor_adds_removes_and_edits_bands() {
     assert_eq!(active_eq(&rt.state).bands.len(), n0, "remove drops a band");
 }
 
+/// Right-clicking a band's type chip opens a shape dropdown; picking a shape sets the
+/// band to exactly that shape (unlike the left-click, which only cycles to the next).
+#[test]
+fn eq_band_type_dropdown_picks_a_specific_shape() {
+    let _guard = config::use_test_config_dir();
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = populated_state();
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::Audio;
+    active_eq_mut(&mut s).enabled = true;
+    active_eq_mut(&mut s).bands = soul_player_host::default_bands().to_vec();
+    // Start band 0 as a low shelf so picking a high shelf is a real change.
+    active_eq_mut(&mut s).bands[0].kind = BandKind::LowShelf;
+    s.dsp_expanded = vec![true];
+    let mut rt = Runtime::new(s, view, (1100.0, 2600.0), env);
+    rt.frame(0.0);
+    // Right-click band 0's type chip = open its shape dropdown (what on_secondary_press does).
+    crate::toggle_dropdown(&mut rt.state, "eq-band-type-0-0");
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("eq-band-type-0-0-menu").is_some(),
+        "the shape dropdown opens"
+    );
+    // Pick "Hi shelf" directly from the dropdown.
+    click_key(&mut rt, "eq-band-type-0-0-opt-highshelf");
+    rt.frame(0.0);
+    assert_eq!(
+        active_eq(&rt.state).bands[0].kind,
+        BandKind::HighShelf,
+        "picking a shape sets the band to exactly that shape"
+    );
+    assert!(
+        rt.state.open_dropdown.is_none(),
+        "picking a shape closes the dropdown"
+    );
+}
+
 /// The band-table numbers are Ableton-style number boxes: unit-test the gesture
 /// mutators directly, a vertical drag applies absolutely from the press value
 /// (up raises it), the wheel nudges it one notch, and gain/freq/Q each use their

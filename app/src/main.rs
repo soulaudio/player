@@ -201,21 +201,47 @@ impl AlbumRef {
 /// The open fullscreen scans viewer: which album's gallery, and the index (into the
 /// role-ordered `ScanModel::items`) of the page being shown. Opened by a grid cell
 /// (`open_scans_viewer`); the overlay renders it and the keyboard (`handle_key`) drives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScansViewer {
     pub album: AlbumUidRef,
     pub cur: usize,
     /// Whether the arrow keys wrap past the ends (D3: default `false`, so the ends clamp and
     /// Home/End are the way to jump to the first/last scan). Left reachable for a future toggle.
     pub wrap: bool,
+    /// Zoom factor for the shown scan, `1.0` = fit-to-screen. Clamped to
+    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to `1.0` on every open and
+    /// every page change, so each scan view starts at 100%.
+    pub zoom: f32,
+    /// Pan offset (points) of the zoomed scan from centre; only meaningful while zoomed in. Reset
+    /// to `[0, 0]` alongside `zoom`.
+    pub pan: [f32; 2],
 }
 
-/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery.
+/// The scans viewer's zoom range: `1.0` is fit-to-screen, so zooming OUT goes below `1.0` (the
+/// scan shrinks smaller than the viewport) and zooming IN goes above it. `SCAN_ZOOM_STEP` is one
+/// keyboard / notched-wheel step.
+pub(crate) const SCAN_ZOOM_MIN: f32 = 0.25;
+pub(crate) const SCAN_ZOOM_MAX: f32 = 5.0;
+pub(crate) const SCAN_ZOOM_STEP: f32 = 1.25;
+
+/// Coerce a scan zoom factor to the legal range: non-finite becomes `1.0` (fit), everything else
+/// clamps to `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]`. Pure, so the view, the keyboard and the tests agree.
+pub(crate) fn clamp_scan_zoom(z: f32) -> f32 {
+    if z.is_finite() {
+        z.clamp(SCAN_ZOOM_MIN, SCAN_ZOOM_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at 100% zoom.
 pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
     s.scans_viewer = Some(ScansViewer {
         album,
         cur,
         wrap: false,
+        zoom: 1.0,
+        pan: [0.0, 0.0],
     });
 }
 
@@ -291,6 +317,8 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Left if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::prev_index(vv.cur, len, v.wrap);
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
             true
@@ -298,6 +326,8 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Right if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::next_index(vv.cur, len, v.wrap);
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
             true
@@ -305,6 +335,8 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Home => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = 0;
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
             true
@@ -314,8 +346,34 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
                 && let Some(vv) = s.scans_viewer.as_mut()
             {
                 vv.cur = len - 1;
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
+            true
+        }
+        // Zoom the shown scan with bare +/=/-/0 (the viewer is a modal, so no text field competes
+        // for them): `+`/`=` in, `-` out, `0` back to 100%. These change zoom only, not the page.
+        Key::Text(t) if matches!(t.as_str(), "+" | "=") => {
+            if let Some(vv) = s.scans_viewer.as_mut() {
+                vv.zoom = clamp_scan_zoom(vv.zoom * SCAN_ZOOM_STEP);
+            }
+            true
+        }
+        Key::Text(t) if t == "-" => {
+            if let Some(vv) = s.scans_viewer.as_mut() {
+                vv.zoom = clamp_scan_zoom(vv.zoom / SCAN_ZOOM_STEP);
+                if vv.zoom <= 1.0 {
+                    vv.pan = [0.0, 0.0];
+                }
+            }
+            true
+        }
+        Key::Text(t) if t == "0" => {
+            if let Some(vv) = s.scans_viewer.as_mut() {
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
+            }
             true
         }
         _ => false,
@@ -1424,6 +1482,9 @@ struct State {
     /// reads it until the Task 5 overlay composites from it.
     #[allow(dead_code)] // read by the Task 5 fullscreen viewer overlay
     scans_viewer: Option<ScansViewer>,
+    /// Pan offset captured at the start of a scans-viewer pan drag, so each `Move` sets
+    /// `ScansViewer::pan` to this plus the gesture's cumulative travel. Transient, not persisted.
+    scans_pan_start: [f32; 2],
     /// The hero cover shown FULL-SCREEN (`views::cover_viewer`), set by a press on a real
     /// album/artist/playlist cover; `None` = closed. Holds the same `HeroArt` the hero
     /// drew, re-rendered large over a dim backdrop.
@@ -1845,6 +1906,7 @@ impl State {
             tray_last_playing: false,
             media: media::MediaCache::new(),
             scans_viewer: None,
+            scans_pan_start: [0.0, 0.0],
             cover_viewer: None,
             // A sane desktop default until the first layout measures the real pane.
             content_pane_w_px: std::cell::Cell::new(900.0),

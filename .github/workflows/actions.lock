@@ -4,6 +4,7 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/cd-flathub.yml':
+        - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
     '.github/workflows/cd-homebrew.yml':
         - 'actions/checkout@v7.0.1'
@@ -43,6 +44,7 @@ workflows:
     '.github/workflows/ci-main.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v5.0.0'
+        - 'dorny/paths-filter@v3.0.4'
         - 'swatinem/rust-cache@v2.9.3'
         - 'taiki-e/install-action@v2.90.1'
     '.github/workflows/ci-perf.yml':
@@ -74,6 +76,11 @@ dependencies:
         commit: 'sha1-508db95dd578ae2727ebd6217d5ba78e4fbda05d'
         owner_id: 44036562
         repo_id: 760701061
+    'actions/cache@v6.1.0':
+        ref: 'v6.1.0'
+        commit: 'sha1-55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
+        owner_id: 44036562
+        repo_id: 215566462
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -119,6 +126,11 @@ dependencies:
         commit: 'sha1-e468171a9de216ec08956ac3ada2f0791b6bd435'
         owner_id: 5429470
         repo_id: 288485773
+    'dorny/paths-filter@v3.0.4':
+        ref: 'v3.0.4'
+        commit: 'sha1-0e4a8c6effa4802afeda77dc8d303f8176d7dfad'
+        owner_id: 1588572
+        repo_id: 265601040
     'hashicorp/setup-terraform@v3.1.2':
         ref: 'v3.1.2'
         commit: 'sha1-b9cd54a3c349d3f38e8881555d616ced269862dd'

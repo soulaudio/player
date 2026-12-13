@@ -92,6 +92,19 @@ pub enum Command {
         /// The track ids forming the context, played in shuffled order.
         ids: Vec<u32>,
     },
+    /// Play `ids` as a radio, PARKING whatever is currently playing first. The backend snapshots
+    /// the live context (position, shuffle, Up-Next, and the prev-history log) so
+    /// [`ReturnFromRadio`](Self::ReturnFromRadio) can resume it EXACTLY, then plays `ids` as a
+    /// fresh context. The parked snapshot is dropped by any plain new-context start
+    /// (`PlayContext`/`PlayShuffled`/`ClearQueue`). Parks nothing if nothing is playing.
+    PlayRadio {
+        /// The generated radio batch to play.
+        ids: Vec<u32>,
+    },
+    /// Resume the context parked by the last [`PlayRadio`](Self::PlayRadio): restore its position
+    /// AND prev-history, so stepping back afterwards walks the tracks actually visited before the
+    /// radio, exactly as if it had never left. A no-op if nothing is parked.
+    ReturnFromRadio,
     /// Toggle between play and pause.
     TogglePlay,
     /// Begin or resume playback.

@@ -19,6 +19,7 @@ use soul_audio_core::{
     BACKOFF_START, Deck, DeckError, DecodeError, Progress, Quality, Sink, SinkError,
 };
 use soul_audio_engine::{Engine, Provided};
+use soul_audio_queue::{Context, SliceContext};
 
 use crate::driver::{
     OutputConfig, OutputSwap, PumpFailure, RgInfo, ServicePlayer, VolumeState, apply_command,
@@ -45,6 +46,8 @@ fn command_starts_playback(cmd: &Command) -> bool {
             | Command::TogglePlay
             | Command::PlayContext { .. }
             | Command::PlayShuffled { .. }
+            | Command::PlayRadio { .. }
+            | Command::ReturnFromRadio
             | Command::Next
             | Command::Prev
             | Command::PlayNext(_)
@@ -505,6 +508,11 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
     // (an idle/paused player burned CPU + battery doing it forever). Both payloads derive `PartialEq`.
     let mut last_queue = None;
     let mut last_sp = None;
+    // A context PARKED by `Command::PlayRadio` so `Command::ReturnFromRadio` can resume it exactly:
+    // its full track ids (to rebuild the source) paired with a `Snapshot` of its position, shuffle,
+    // Up-Next, and prev-history. `None` when nothing is parked. Dropped by any plain new-context
+    // start so a return never resurrects a context the user has moved on from.
+    let mut parked: Option<(Vec<u32>, soul_audio_queue::Snapshot<u32>)> = None;
 
     loop {
         // 1. Drain commands.
@@ -552,6 +560,36 @@ fn pump_thread<K, Mk, Pk, Ev, Df>(
                         // The user changed the background-analysis mode; the playback-yield
                         // pause is re-evaluated from it each tick (below).
                         Command::SetLoudnessAnalysisMode(m) => loudness_mode = *m,
+                        // Park the current context under a Snapshot (position + shuffle + Up-Next +
+                        // prev-history) so `ReturnFromRadio` can resume it EXACTLY, then play the
+                        // radio batch as a fresh source. `set_source` keeps Up-Next, so clear it
+                        // (the snapshot captured it) to start the radio clean. Handled here, not in
+                        // `apply_command`, because the parked state lives in this loop.
+                        Command::PlayRadio { ids } => {
+                            let len = player.sequencer().source_len();
+                            parked = (len > 0).then(|| {
+                                let album: Vec<u32> = (0..len)
+                                    .filter_map(|i| player.sequencer().context().handle_at(i))
+                                    .collect();
+                                (album, player.snapshot(0))
+                            });
+                            player.clear_queue();
+                            player.set_source(SliceContext::new(ids.clone()), 0);
+                        }
+                        // Resume the parked context with its position AND prev-history, so Prev
+                        // afterwards walks the tracks actually visited before the radio. A no-op if
+                        // nothing is parked.
+                        Command::ReturnFromRadio => {
+                            if let Some((album, snap)) = parked.take() {
+                                let _ = player.restore(SliceContext::new(album), &snap);
+                            }
+                        }
+                        // A plain new-context start forgets any parked return (so a later Prev never
+                        // resurrects a context the user moved on from); `apply_command` still plays
+                        // it below.
+                        Command::PlayContext { .. }
+                        | Command::PlayShuffled { .. }
+                        | Command::ClearQueue => parked = None,
                         _ => {}
                     }
                     seed = seed.wrapping_add(SEED_STEP);

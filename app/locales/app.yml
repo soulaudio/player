@@ -1265,6 +1265,20 @@ track.goToAlbum:
   zh: '转到专辑'
   cs: 'Přejít na album'
   ja: 'アルバムへ移動'
+track.hideFromAlbum:
+  en: 'Hide from album'
+  de: 'Aus Album ausblenden'
+  es: 'Ocultar del álbum'
+  zh: '从专辑中隐藏'
+  cs: 'Skrýt z alba'
+  ja: 'アルバムから非表示'
+track.showInAlbum:
+  en: 'Show in album'
+  de: 'Im Album anzeigen'
+  es: 'Mostrar en el álbum'
+  zh: '在专辑中显示'
+  cs: 'Zobrazit v albu'
+  ja: 'アルバムに表示'
 track.openFolder.windows:
   en: 'Reveal in File Explorer'
   de: 'Im Explorer anzeigen'

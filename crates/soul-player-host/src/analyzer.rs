@@ -72,6 +72,10 @@ pub struct LiveLoudnessFrame {
     pub short_term_lufs: f32,
     /// Recent sample peak in dBFS; `NEG_INFINITY` at silence.
     pub peak_dbfs: f32,
+    /// The output limiter's gain reduction this block, in dB (`<= 0`; `0.0` means the
+    /// limiter is idle or the chain is a passthrough). Lets the UI show when the
+    /// true-peak safety net is actually engaging, not just that it exists.
+    pub limiter_gr_db: f32,
     /// Publish sequence counter: bumps each frame so the UI can tell fresh from repeat.
     pub seq: u64,
 }
@@ -82,6 +86,7 @@ impl Default for LiveLoudnessFrame {
             momentary_lufs: f32::NEG_INFINITY,
             short_term_lufs: f32::NEG_INFINITY,
             peak_dbfs: f32::NEG_INFINITY,
+            limiter_gr_db: 0.0,
             seq: 0,
         }
     }

@@ -4217,6 +4217,13 @@ player.signalPath.peak:
   zh: '峰值'
   cs: 'Špička'
   ja: 'ピーク'
+player.signalPath.limiter:
+  en: 'Limiter'
+  de: 'Limiter'
+  es: 'Limitador'
+  zh: '限制器'
+  cs: 'Limiter'
+  ja: 'リミッター'
 player.signalPath.on:
   en: 'On'
   de: 'An'

@@ -61,10 +61,17 @@ pub fn slider(
 ) -> El {
     let (h, k, bar) = (22.0, 18.0, 4.0);
     let v = value01.clamp(0.0, 1.0);
-    // See the module doc: the real width this element rendered at last
-    // commit, for sizing the fill/knob this frame.
+    // Size the fill + thumb from the TRACK's committed width, not this slider element's own box.
+    // The track is `.w_full()`, so it always lays out at the slider's real CONTENT width. In a
+    // content-sized (shrink-wrap) parent -- the Edit Artwork crop dialogue, whose panel hugs the
+    // crop frame -- `cx.layout_size(key)` reports a box wider than the content the track/thumb
+    // actually occupy, so basing the thumb travel on it pushed the thumb and fill past the track's
+    // right end, out toward the `+` cap (#720). The track follows the content box, so a thumb/fill
+    // sized from it stay within the track in every container. For the fixed-width seek / volume
+    // sliders the track width already equals the slider width, so nothing changes there. (See the
+    // module doc for why a read-back width, rather than a caller-passed one, is used at all.)
     let w = cx
-        .layout_size(key)
+        .layout_size(&format!("{key}-track"))
         .map(|size| size[0])
         .filter(|w| *w > 0.0)
         .unwrap_or(FALLBACK_W)

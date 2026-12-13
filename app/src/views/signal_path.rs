@@ -507,6 +507,20 @@ pub(crate) fn loudness_block(s: &State, p: &Palette) -> El {
                 peak,
                 meter_frac(live.peak_dbfs),
                 p,
+            ))
+            // Limiter gain reduction: the output true-peak safety net's live action. A
+            // reading means the signal would have clipped and the limiter caught it (the
+            // clip / overload indicator); "—" means it is idle (the common case).
+            .child(meter_row(
+                "signal-path-limiter",
+                t!("player.signalPath.limiter").to_string(),
+                if live.limiter_gr_db < -0.05 {
+                    format!("{:.1} dB", live.limiter_gr_db)
+                } else {
+                    "—".to_string()
+                },
+                (-live.limiter_gr_db / 12.0).clamp(0.0, 1.0),
+                p,
             ));
     }
     block

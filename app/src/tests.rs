@@ -7589,6 +7589,44 @@ fn eq_auto_headroom_pulls_a_boost_under_full_scale() {
     assert_eq!(u.preamp_db, off.preamp_db, "a disabled unit is left alone");
 }
 
+/// Regression: boosting ALL bands needs more than the ±12 dB preamp clamp of headroom.
+/// The folded auto-headroom must survive the host's `sanitize_chain` (which used to clamp
+/// the preamp to -12 dB, re-introducing the clipping the headroom was meant to remove).
+#[test]
+fn eq_auto_headroom_covers_a_fully_boosted_chain_past_the_old_preamp_clamp() {
+    use crate::state_ops::{chain_with_headroom, eq_headroom_db};
+    use soul_player_host::{DspUnit, EqUnit, PlayerHandle, default_bands};
+    // Every default band boosted to the +12 dB max: the combined peak far exceeds 12 dB.
+    let mut bands = default_bands().to_vec();
+    for b in &mut bands {
+        b.kind = BandKind::Peaking;
+        b.gain_db = 12.0;
+        b.enabled = true;
+    }
+    let eq = EqUnit {
+        enabled: true,
+        preamp_db: 0.0,
+        bands,
+        ..EqUnit::default()
+    };
+    let need = eq_headroom_db(&eq.bands, eq.preamp_db);
+    assert!(
+        need < -12.0,
+        "a fully-boosted chain needs more than the old ±12 dB clamp (got {need})"
+    );
+
+    // Push the auto-headroom'd chain through the host, which sanitizes it, then read back.
+    let host = PlayerHandle::offline();
+    host.set_dsp_chain(chain_with_headroom(&[DspUnit::Eq(eq)]));
+    let live = host.dsp_chain();
+    let u = live.units[0].as_eq().expect("an EQ unit is live");
+    let residual = eq_headroom_db(&u.bands, u.preamp_db);
+    assert!(
+        residual >= -0.5,
+        "the sanitized live chain still clips by {residual} dB (the preamp clamp defeated the headroom)"
+    );
+}
+
 /// Right-clicking a band's type chip opens a shape dropdown; picking a shape sets the
 /// band to exactly that shape (unlike the left-click, which only cycles to the next).
 #[test]

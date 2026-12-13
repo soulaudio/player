@@ -858,6 +858,14 @@ struct State {
     /// frame after a change.
     albums_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::albums::Album]>)>>,
     artists_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::artists::Artist]>)>>,
+    /// The artist-detail page's FALLBACK resolution (see [`State::resolved_artist_fallback`]):
+    /// an artist SYNTHESIZED from the library for an `open_artist` name that matches no grid
+    /// group, memoized by `(artists_fingerprint, name)` so the O(library) scan runs once per
+    /// navigation, not every frame. The `Option` payload caches a MISS too (an unknown name),
+    /// so a stale target does not re-scan the library each frame.
+    #[allow(clippy::type_complexity)]
+    artist_fallback_cache:
+        std::cell::RefCell<Option<(u64, String, Option<std::rc::Rc<views::artists::Artist>>)>>,
     genres_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::genres::Genre]>)>>,
     /// The open Artist detail page's discography (its tracks grouped into albums,
     /// chronologically sorted), memoized by (library fingerprint, artist name,
@@ -1879,6 +1887,7 @@ impl State {
             library,
             albums_cache: std::cell::RefCell::new(None),
             artists_cache: std::cell::RefCell::new(None),
+            artist_fallback_cache: std::cell::RefCell::new(None),
             genres_cache: std::cell::RefCell::new(None),
             artist_discography_cache: std::cell::RefCell::new(None),
             album_page_cache: std::cell::RefCell::new(None),
@@ -2811,6 +2820,29 @@ impl State {
             views::artists::group_artists(&self.library, self.artist_credit_view).into();
         *self.artists_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
+    }
+
+    /// The artist-detail page's fallback resolver: an [`Artist`](views::artists::Artist)
+    /// SYNTHESIZED from the library for `name` when no grid group's display name matches it.
+    /// See [`views::artists::synthesize_artist`] for why a clicked name can miss the grouping
+    /// (entity-folded spelling variants; album-artist collectives with no Performers-view
+    /// card). Memoized by `(artists_fingerprint, name)` - a `None` miss included - so the
+    /// O(library) scan runs once per navigation, not every frame. Returns `None` when `name`
+    /// credits no track (a stale target), leaving the page's empty state in place.
+    pub(crate) fn resolved_artist_fallback(
+        &self,
+        name: &str,
+    ) -> Option<std::rc::Rc<views::artists::Artist>> {
+        let fp = self.artists_fingerprint();
+        if let Some((cfp, cname, rc)) = self.artist_fallback_cache.borrow().as_ref()
+            && *cfp == fp
+            && cname == name
+        {
+            return rc.clone();
+        }
+        let resolved = views::artists::synthesize_artist(&self.library, name).map(std::rc::Rc::new);
+        *self.artist_fallback_cache.borrow_mut() = Some((fp, name.to_string(), resolved.clone()));
+        resolved
     }
 
     /// The library grouped into genres, memoized like [`grouped_albums`].

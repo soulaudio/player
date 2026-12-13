@@ -5528,7 +5528,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-artbake"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io 0.6.1",
  "image",
@@ -5539,7 +5539,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-catalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io 0.6.1",
  "serde",
@@ -5549,7 +5549,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-control"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "soul-audio-core",
  "soul-audio-engine",
@@ -5559,7 +5559,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-core"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io 0.6.1",
 ]
@@ -5567,7 +5567,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-desktop"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "alsa",
  "anyhow",
@@ -5585,7 +5585,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-dsp"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "serde",
  "soul-audio-eq",
@@ -5594,7 +5594,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-engine"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "soul-audio-core",
 ]
@@ -5602,7 +5602,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-eq"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "libm",
  "soul-audio-core",
@@ -5611,7 +5611,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-history"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "serde",
  "soul-audio-catalog",
@@ -5620,7 +5620,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-import"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "chardetng",
  "embedded-io 0.6.1",
@@ -5639,7 +5639,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-index"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-artbake",
@@ -5650,7 +5650,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-library"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "anyhow",
  "embedded-io-adapters",
@@ -5666,12 +5666,12 @@ dependencies = [
 [[package]]
 name = "soul-audio-loudness"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 
 [[package]]
 name = "soul-audio-lyrics"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -5680,7 +5680,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-media"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "anyhow",
  "embedded-io 0.6.1",
@@ -5700,7 +5700,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-multicatalog"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "soul-audio-catalog",
  "soul-audio-index",
@@ -5709,7 +5709,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-organize"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io-adapters",
  "soul-audio-index",
@@ -5719,7 +5719,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-playlist"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "serde",
  "soul-audio-catalog",
@@ -5728,7 +5728,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-queue"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "heapless 0.8.0",
  "soul-audio-engine",
@@ -5737,7 +5737,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-repository"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io 0.6.1",
  "soul-audio-catalog",
@@ -5748,7 +5748,7 @@ dependencies = [
 [[package]]
 name = "soul-audio-tags"
 version = "0.1.0"
-source = "git+https://github.com/soulaudio/core?branch=main#9d64cd44a9959b4f6f1efc945dfcbe6aaf24dae5"
+source = "git+https://github.com/soulaudio/core?branch=main#d0b936dfb93e428ae3bade649bf63505670799da"
 dependencies = [
  "embedded-io 0.6.1",
  "serde",

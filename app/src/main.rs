@@ -1757,21 +1757,17 @@ struct State {
     /// The context a radio CONTINUED from, in natural play order, so Prev at the radio's
     /// head can return to it: the album/playlist the queue was on when the radio took over
     /// (auto-continue or Next-at-end), or the seed a "Start radio" acted on. Prev on the
-    /// FIRST radio track restores this context landing on its LAST track (where the user
-    /// was). The album<->radio toggle keeps it set after a return, so a later Prev can come
-    /// back again; a plain new-context start clears it. Empty = none.
-    radio_origin: Vec<u32>,
-    /// The CURRENT (or just-left) radio's ordered batch, so the toggle can re-enter the
-    /// SAME radio: after Prev returns to [`radio_origin`], Next at that album's end replays
-    /// THIS batch rather than generating a different radio. Set whenever a radio starts;
-    /// cleared by a plain new-context start. Empty = none.
+    /// Whether the backend has a context PARKED under this radio (the album/playlist the radio
+    /// continued from), i.e. `Command::PlayRadio` parked something that `Command::ReturnFromRadio`
+    /// can restore. Gates Prev-at-the-radio-head (see [`at_radio_head`](Self::at_radio_head));
+    /// the backend owns the parked snapshot (position + prev-history), so the app only tracks
+    /// that one IS parked. Cleared on return (consumed) or any plain new-context start.
+    radio_parked: bool,
+    /// The CURRENT (or just-left) radio's ordered batch, so the toggle can re-enter the SAME
+    /// radio: after Prev returns to the album, Next at its end replays THIS batch rather than
+    /// generating a different radio. Set whenever a radio starts; cleared by a plain new-context
+    /// start. Empty = none.
     radio_order: Vec<u32>,
-    /// The full ordered context (played + current + upcoming) of the LAST non-radio
-    /// playback, snapshotted each queue update while a real context plays. It seeds
-    /// [`radio_origin`] when a radio continues from it, captured while the album is still
-    /// playing so it survives the queue-end snapshot that can otherwise clear the played
-    /// band before the radio trigger reads it (the robust fix for "my history is gone").
-    pre_radio_context: Vec<u32>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -2087,9 +2083,8 @@ impl State {
             radio_session: false,
             radio_reasons: std::collections::HashMap::new(),
             radio_suppress_start: None,
-            radio_origin: Vec::new(),
+            radio_parked: false,
             radio_order: Vec::new(),
-            pre_radio_context: Vec::new(),
         }
     }
 
@@ -3420,9 +3415,8 @@ impl State {
                     self.radio_context = None;
                     self.radio_reasons.clear();
                     // A foreign context displaced the radio: the album<->radio toggle is over,
-                    // so there is no remembered radio to re-enter. (Prev's own return goes
-                    // through `return_from_radio`, which re-sets the pair after this runs.)
-                    self.radio_origin.clear();
+                    // so forget the parked return and the remembered batch.
+                    self.radio_parked = false;
                     self.radio_order.clear();
                 }
                 // A live radio session also ends once none of the tracks it
@@ -3436,34 +3430,13 @@ impl State {
                     self.radio_session = false;
                     self.radio_context = None;
                     self.radio_reasons.clear();
-                    self.radio_origin.clear();
+                    self.radio_parked = false;
                     self.radio_order.clear();
                 }
                 // While the session is live, keep the upcoming buffer topped up so
                 // the radio never hits a wall (ADR 0001: append via Enqueue, which
                 // never interrupts the current track nor touches a user context).
                 self.maybe_top_up_radio();
-                // Snapshot the full non-radio context (played band + current + upcoming, in
-                // play order) WHILE it is playing, so a radio that later continues from it can
-                // restore the WHOLE album for Prev-returns-to-context. Captured here, not at
-                // the queue-end stop, because the end snapshot can drop the played band before
-                // the radio trigger reads it ("my previous history is gone" after returning).
-                if !self.radio_session && q.context_len > 0 {
-                    let mut full: Vec<u32> = q.history.iter().map(|(id, _)| *id).collect();
-                    if let Some(now) = self.now_playing_id
-                        && !full.contains(&now)
-                    {
-                        full.push(now);
-                    }
-                    for &id in &q.context_ids {
-                        if !full.contains(&id) {
-                            full.push(id);
-                        }
-                    }
-                    if !full.is_empty() {
-                        self.pre_radio_context = full;
-                    }
-                }
             }
             Event::SignalPath(sp) => {
                 self.signal_path = *sp;
@@ -3759,11 +3732,10 @@ impl State {
         self.radio_session = false;
         self.radio_context = None;
         self.radio_reasons.clear();
-        // A plain new context forgets the album<->radio toggle: there is no origin to
-        // return to and no remembered radio to re-enter. The toggle methods
-        // ([`return_from_radio`], [`resume_radio`]) call this and then re-set the pair,
-        // so only a genuine new play actually drops it.
-        self.radio_origin.clear();
+        // A plain new context forgets the album<->radio toggle: nothing to return to and no
+        // remembered radio to re-enter. (The backend drops its parked snapshot on the same
+        // new-context command.)
+        self.radio_parked = false;
         self.radio_order.clear();
         self.host.send(Command::ClearQueue);
     }
@@ -3774,49 +3746,29 @@ impl State {
     /// seed yields no candidates (e.g. a one-track or single-source library with nothing
     /// similar). Mirrors the end-of-queue auto-radio setup in [`maybe_start_radio`].
     pub(crate) fn start_radio_from(&mut self, seed_ids: Vec<u32>) {
-        // A "Start radio" from a track/album returns (via Prev at the head) to that
-        // same seed context, landing on its last track.
-        let origin = seed_ids.clone();
-        self.start_radio_seeded(seed_ids, origin);
-    }
-
-    /// Shared on-demand radio start: generate a batch from `seed_ids` and, unless it yields no
-    /// candidates, install it as a radio session continuing from `origin` (the album/playlist
-    /// Prev at the head returns to).
-    fn start_radio_seeded(&mut self, seed_ids: Vec<u32>, origin: Vec<u32>) {
         let (ids, reasons) = self.radio_batch_from_seed(&seed_ids);
         if ids.is_empty() {
             return;
         }
-        self.install_radio(ids, reasons, origin);
+        self.install_radio(ids, reasons);
     }
 
-    /// Install `batch` as a LIVE radio session continuing from `origin`: reset the queue (end
-    /// any prior radio + clear the manual band), suppress the end-of-queue heuristic until the
-    /// first batch track is live, record the batch (ordered, so the toggle can re-enter the
-    /// SAME radio) and the origin (for Prev-returns-to-context), set the membership set +
-    /// reasons, play it, and advance the seed so a later reseed/top-up differs. The one place
-    /// a radio is actually put on the deck, shared by the on-demand start, the end-of-queue
-    /// auto-continue, and the re-enter-the-same-radio path.
-    fn install_radio(
-        &mut self,
-        batch: Vec<u32>,
-        reasons: std::collections::HashMap<u32, String>,
-        origin: Vec<u32>,
-    ) {
-        // A new context: end any prior radio and clear the manual Up-Next band. This also
-        // clears `radio_order`/`radio_origin`, which we re-set below from the arguments.
-        self.reset_queue_for_new_context();
+    /// Install `batch` as a LIVE radio session via [`Command::PlayRadio`], which PARKS whatever
+    /// is playing (its position + prev-history) in the backend so Prev at the radio head can
+    /// restore it. Records the batch (ordered, so the toggle can re-enter the SAME radio), the
+    /// membership set + reasons, suppresses the end-of-queue heuristic until the first batch
+    /// track is live, and advances the seed. The one place a radio is put on the deck: the
+    /// on-demand start, the end-of-queue auto-continue, and the re-enter path all route here.
+    fn install_radio(&mut self, batch: Vec<u32>, reasons: std::collections::HashMap<u32, String>) {
+        // We can return to the current context iff something is actually playing; the backend
+        // parks it under the radio. (It parks nothing from an idle deck, so neither do we.)
+        self.radio_parked = self.now_playing_id.is_some() || self.context_len > 0;
         self.radio_suppress_start = batch.first().copied();
         self.radio_context = Some(batch.iter().copied().collect());
         self.radio_reasons = reasons;
         self.radio_order = batch.clone();
-        self.radio_origin = origin;
         self.radio_session = true;
-        self.host.send(Command::PlayContext {
-            ids: batch,
-            start: 0,
-        });
+        self.host.send(Command::PlayRadio { ids: batch });
         self.radio_seed = self
             .radio_seed
             .wrapping_add(crate::views::home::HOME_SEED_STEP);
@@ -3833,26 +3785,12 @@ impl State {
             seed.push(id);
         }
         seed.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
-        self.start_radio_seeded(seed, self.current_origin_context());
-    }
-
-    /// The album/playlist to treat as the radio's ORIGIN (the thing Prev at the head returns
-    /// to): the robust snapshot captured while it was playing ([`pre_radio_context`]), or a
-    /// live-queue reconstruction (played band + current track) as a fallback.
-    fn current_origin_context(&self) -> Vec<u32> {
-        if !self.pre_radio_context.is_empty() {
-            return self.pre_radio_context.clone();
-        }
-        let mut origin: Vec<u32> = self.previously_played.iter().map(|(id, _)| *id).collect();
-        if let Some(id) = self.now_playing_id {
-            origin.push(id);
-        }
-        origin
+        self.start_radio_from(seed);
     }
 
     /// Re-enter the SAME radio we returned from (the album<->radio toggle's Next direction):
-    /// Next at the end of a restored origin context replays the remembered batch rather than
-    /// generating a different radio. A no-op without a remembered batch (callers gate on
+    /// Next at the end of a restored album replays the remembered batch rather than generating
+    /// a different radio. A no-op without a remembered batch (callers gate on
     /// [`has_radio_to_resume`](Self::has_radio_to_resume)). Per-track reasons are not
     /// regenerated (the badges simply return once the session tops up).
     pub(crate) fn resume_radio(&mut self) {
@@ -3860,8 +3798,7 @@ impl State {
             return;
         }
         let batch = self.radio_order.clone();
-        let origin = self.radio_origin.clone();
-        self.install_radio(batch, std::collections::HashMap::new(), origin);
+        self.install_radio(batch, std::collections::HashMap::new());
     }
 
     /// Whether Next at the end should RE-ENTER a remembered radio instead of starting a fresh
@@ -3931,40 +3868,48 @@ impl State {
         if ids.is_empty() {
             return;
         }
-        // Continue from the album that just finished, captured robustly while it was still
-        // playing (see [`pre_radio_context`]), so Prev at the radio's head restores the WHOLE
-        // album (not just its last track) and lands on where the user was.
-        let origin = self.current_origin_context();
-        self.install_radio(ids, reasons, origin);
+        // `install_radio` sends `PlayRadio`, which parks the album that just finished (its
+        // position + prev-history) in the backend, so Prev at the radio head restores it whole.
+        self.install_radio(ids, reasons);
     }
 
-    /// At the FIRST track of a live radio with a remembered origin context and nothing
-    /// played behind the current track (the radio's head). Pressing Prev here EXITS the
-    /// radio back to where it continued from, rather than dead-ending or restarting the
-    /// head track. The empty played-band is what pins "the head": one track into the
-    /// radio it is non-empty and Prev walks back WITHIN the radio as usual.
+    /// At the FIRST track of a live radio that PARKED a context, with nothing played behind the
+    /// current track (the radio's head). Pressing Prev here EXITS the radio, restoring the parked
+    /// context, rather than dead-ending or restarting the head track. The empty played-band pins
+    /// "the head": one track into the radio it is non-empty and Prev walks back WITHIN the radio.
     pub(crate) fn at_radio_head(&self) -> bool {
-        self.radio_session && !self.radio_origin.is_empty() && self.previously_played.is_empty()
+        self.radio_session && self.radio_parked && self.previously_played.is_empty()
     }
 
-    /// Exit a radio from its head: restore the context it continued from (the album /
-    /// playlist the queue was on) and land on its LAST track, where the user was when the
-    /// radio took over. Routes through [`play_context`], so it ends the radio session and
-    /// clears the radio's queue in one step. KEEPS the album<->radio toggle pair (origin +
-    /// the batch we just left) so Next at this album's end re-enters the SAME radio and a
-    /// later Prev can return here again. A no-op without a remembered origin (callers gate on
-    /// [`at_radio_head`](Self::at_radio_head)).
+    /// Exit a radio from its head: ask the backend to restore the context it parked under the
+    /// radio ([`Command::ReturnFromRadio`]), which brings back the position AND the prev-history,
+    /// so Prev afterwards walks the tracks actually visited before the radio. KEEPS the remembered
+    /// batch so Next at the restored album's end re-enters the SAME radio (the toggle). A no-op if
+    /// nothing is parked (callers gate on [`at_radio_head`](Self::at_radio_head)).
     pub(crate) fn return_from_radio(&mut self) {
-        if self.radio_origin.is_empty() {
+        if !self.radio_parked {
             return;
         }
-        // Capture the toggle pair before `play_context`'s reset clears it, then restore it.
-        let origin = self.radio_origin.clone();
-        let order = std::mem::take(&mut self.radio_order);
-        let last = origin.len().saturating_sub(1) as u32;
-        self.play_context(origin.clone(), last);
-        self.radio_origin = origin;
-        self.radio_order = order;
+        self.host.send(Command::ReturnFromRadio);
+        self.radio_session = false;
+        self.radio_parked = false;
+        self.radio_context = None;
+        self.radio_reasons.clear();
+        // The restored album plays its last track immediately, so clear the radio's swap guard;
+        // `radio_order` stays so Next can re-enter this radio.
+        self.radio_suppress_start = None;
+    }
+
+    /// Handle the Prev transport control: at a radio head, EXIT to the parked album
+    /// ([`return_from_radio`]); anywhere else the ordinary previous-track. No special walk-back
+    /// logic is needed because the backend restores the album's prev-history on return, so a
+    /// subsequent Prev steps through the tracks actually visited, natively.
+    pub(crate) fn prev_pressed(&mut self) {
+        if self.at_radio_head() {
+            self.return_from_radio();
+        } else {
+            self.host.send(Command::Prev);
+        }
     }
 
     /// Whether the generated radio set still overlaps the live queue (the
@@ -4057,13 +4002,10 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     // at the same song across the renumber (a ghost clears it, which at worst lets
     // the next Tick lift the guard early, harmless).
     s.radio_suppress_start = s.radio_suppress_start.and_then(&map);
-    // The album<->radio toggle's ordered id lists (the origin to return to, the batch to
-    // re-enter, and the tracked non-radio context) each translate id-by-id, dropping any
-    // now-gone (a ghost can't be played anyway).
-    let remap_ids = |v: &mut Vec<u32>| *v = v.iter().filter_map(|id| map(*id)).collect();
-    remap_ids(&mut s.radio_origin);
-    remap_ids(&mut s.radio_order);
-    remap_ids(&mut s.pre_radio_context);
+    // The remembered radio batch (re-entered on Next after a return) translates id-by-id,
+    // dropping any now-gone (a ghost can't be played anyway). The parked album the toggle
+    // returns to lives in the backend, which remaps its own queue on the same swap.
+    s.radio_order = s.radio_order.iter().filter_map(|id| map(*id)).collect();
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and

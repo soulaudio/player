@@ -49,6 +49,11 @@ pub fn apply_command<K: Sink, D: SeekableDecoder>(
             player.set_source(SliceContext::new(ids), start as usize);
             Ok(())
         }
+        // Park/restore for the radio continuation are handled in the actor (they need its
+        // parked-Snapshot state, which this pure per-command function has no access to); by the
+        // time control reaches here the actor has already done the set_source / restore, so these
+        // are no-ops.
+        Command::PlayRadio { .. } | Command::ReturnFromRadio => Ok(()),
         Command::PlayShuffled { ids } => {
             // Turn shuffle ON first, THEN install the context at play-order position 0. `set_source`
             // treats `start` as a position in PLAY order, so under shuffle, position 0 is the first

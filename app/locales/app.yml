@@ -1237,6 +1237,13 @@ library.addToQueue:
   zh: '添加到队列'
   cs: 'Přidat do fronty'
   ja: 'キューに追加'
+library.startRadio:
+  en: 'Start radio'
+  de: 'Radio starten'
+  es: 'Iniciar radio'
+  zh: '开始电台'
+  cs: 'Spustit rádio'
+  ja: 'ラジオを開始'
 track.moreOptions:
   en: 'More options'
   de: 'Weitere Optionen'
@@ -1258,6 +1265,20 @@ track.goToAlbum:
   zh: '转到专辑'
   cs: 'Přejít na album'
   ja: 'アルバムへ移動'
+track.hideFromAlbum:
+  en: 'Hide from album'
+  de: 'Aus Album ausblenden'
+  es: 'Ocultar del álbum'
+  zh: '从专辑中隐藏'
+  cs: 'Skrýt z alba'
+  ja: 'アルバムから非表示'
+track.showInAlbum:
+  en: 'Show in album'
+  de: 'Im Album anzeigen'
+  es: 'Mostrar en el álbum'
+  zh: '在专辑中显示'
+  cs: 'Zobrazit v albu'
+  ja: 'アルバムに表示'
 track.openFolder.windows:
   en: 'Reveal in File Explorer'
   de: 'Im Explorer anzeigen'
@@ -1342,6 +1363,13 @@ queue.upNext:
   zh: '即将播放'
   cs: 'Následuje'
   ja: '次に再生'
+queue.nextFrom:
+  en: 'Next from %{name}'
+  de: 'Als Nächstes aus %{name}'
+  es: 'A continuación de %{name}'
+  zh: '接下来自 %{name}'
+  cs: 'Dále z %{name}'
+  ja: '%{name} の続き'
 queue.recentlyPlayed:
   en: 'Previously played'
   de: 'Zuvor gespielt'
@@ -4932,6 +4960,20 @@ settings.releaseNotes:
   zh: '新功能'
   cs: 'Co je nového'
   ja: '新機能'
+settings.showMore:
+  en: 'Show more'
+  de: 'Mehr anzeigen'
+  es: 'Mostrar más'
+  zh: '显示更多'
+  cs: 'Zobrazit více'
+  ja: 'もっと見る'
+settings.showLess:
+  en: 'Show less'
+  de: 'Weniger anzeigen'
+  es: 'Mostrar menos'
+  zh: '收起'
+  cs: 'Zobrazit méně'
+  ja: '折りたたむ'
 settings.automaticUpdates:
   en: 'Automatic updates'
   de: 'Automatische Updates'

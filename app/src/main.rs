@@ -50,6 +50,7 @@ mod app_location;
 mod arch_tests;
 mod config;
 mod covers;
+mod hidden;
 mod history;
 #[cfg(test)]
 mod i18n_tests;
@@ -457,6 +458,16 @@ pub(crate) fn navigate_to(
     s.open_artist = open_artist;
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
+    // Forward navigation lands at the TOP of the destination, so clear its saved scroll
+    // offset: a detail route (Genre/Album/Artist/Playlist) shares ONE viewport key across
+    // every entity, and the offset registry only updates when you actually scroll, so a
+    // page opened and then left WITHOUT scrolling would otherwise capture a stale offset
+    // from the previously-viewed entity of the same route (genre B inheriting genre A's
+    // depth). Back-navigation restores from the per-entry `NavEntry::scroll_y` snapshot,
+    // not this registry, so it is unaffected.
+    if let Some(key) = scroll::scroll_key_for(route) {
+        scroll::record(key, 0.0);
+    }
     // A fresh visit: the album-detail Scans gallery must re-validate its side set off the UI
     // thread (F-P1), so a side-file-only change since the last visit cannot serve stale.
     s.scan_revalidated.set(false);
@@ -474,6 +485,10 @@ pub(crate) fn navigate_to(
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
+    // The genre-detail track search is scoped to the open genre: clear it on any nav so
+    // the genres-list query never crosses into it, and one genre's track filter never
+    // carries to the next. The genres GRID search (`genre_search`) stays sticky.
+    s.genre_detail_search = rune::TextEdit::new("");
 }
 
 /// The detail back button: pop to the previous location, or, if the stack is
@@ -490,6 +505,8 @@ pub(crate) fn go_back(s: &mut State) {
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
+    // Same as `navigate_to`: the genre-detail track search never survives a navigation.
+    s.genre_detail_search = rune::TextEdit::new("");
     if let Some(prev) = s.nav_history.pop() {
         let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
@@ -507,6 +524,27 @@ pub(crate) fn go_back(s: &mut State) {
             _ => Route::Home,
         };
     }
+}
+
+/// A sidebar tab press: a FRESH top-level entry. Drops the browse back-stack and resets
+/// every grid's search + the Albums filter so the page opens clean, mirroring the old app's
+/// NavBar. Deliberately distinct from `go_back` (which restores a grid's sticky search):
+/// reaching a list by its sidebar tab is a fresh start, reaching it with Back resumes where
+/// you were. ALL FIVE grid searches (albums/artists/genres/tracks/playlists) are cleared
+/// together, so no grid is an exception, plus the genre-detail search for good measure.
+pub(crate) fn navigate_top_level(s: &mut State, route: Route) {
+    s.nav_history.clear();
+    s.genre_search = rune::TextEdit::new("");
+    s.genre_detail_search = rune::TextEdit::new("");
+    s.album_search = rune::TextEdit::new("");
+    s.artist_search = rune::TextEdit::new("");
+    s.library_search = rune::TextEdit::new("");
+    s.playlist_search = rune::TextEdit::new("");
+    s.albums_filters_open = false;
+    s.album_genre_filter.clear();
+    s.playlist_new_buf = rune::TextEdit::new("");
+    s.route = route;
+    s.mobile_show_content = true;
 }
 
 /// Which Settings category the content pane shows, a sub-navigation inside the
@@ -838,6 +876,12 @@ struct State {
     /// ([`playlists::PlaylistStore::load`]). Every mutation
     /// (create/rename/delete/reorder) persists through the store itself.
     playlists: playlists::PlaylistStore,
+    /// Tracks the user has hidden from a specific album's tracklist (Spotify's
+    /// "Hide this song"), loaded from the on-disk store at startup
+    /// ([`hidden::HiddenStore::load`]). A hidden track keeps its (greyed, inert)
+    /// album row but is dropped from the album's play context; it plays normally
+    /// everywhere else. Each hide/show persists through the store itself.
+    hidden: hidden::HiddenStore,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1042,10 +1086,16 @@ struct State {
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
-    /// The Genre-detail in-page search box (ephemeral): filters the open genre's
-    /// track list. Separate from the library search so the two never cross over;
-    /// reset whenever we navigate (see [`navigate_to`]/[`go_back`]).
+    /// The Genres GRID search box: filters the genre tiles by name. Persists across
+    /// navigation so returning to the list restores it (the sticky-search contract).
+    /// A SEPARATE field from [`State::genre_detail_search`] so the list's query never
+    /// crosses into a genre's track search; mirrors `album_search`/`artist_search`,
+    /// where each grid owns its own field.
     genre_search: rune::TextEdit,
+    /// The genre-DETAIL track search box (ephemeral): filters the OPEN genre's track
+    /// list. Reset on every [`navigate_to`]/[`go_back`] so it never carries over from
+    /// the genres list, nor from one genre's tracks to another's.
+    genre_detail_search: rune::TextEdit,
     /// The Albums grid's in-page search box (ephemeral): filters the grid by
     /// album name or artist. Same convention as `genre_search`, reset whenever
     /// we navigate (see [`navigate_to`]/[`go_back`]).
@@ -1064,6 +1114,9 @@ struct State {
     /// Whether the artist detail's "Top Songs" section is expanded past the first
     /// five (toggled by its Show more/less link). Reset when a new artist opens.
     artist_top_expanded: bool,
+    /// Whether the Settings → Updates release notes are expanded past the first few
+    /// lines (toggled by their Show more/less link). Reset when a new update check runs.
+    update_notes_expanded: bool,
     /// Which Settings category the content pane shows (ephemeral; defaults to
     /// `Appearance`). Switched by the settings page's own category rail.
     settings_tab: SettingsTab,
@@ -1676,6 +1729,9 @@ impl State {
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
+        // Load the per-album "hidden from album" set from its own on-disk store
+        // (empty if nothing has been hidden yet).
+        let hidden = hidden::HiddenStore::load();
         // Load the persisted listening-history log (if any), pruning anything
         // older than the configured retention window. Disabled by default
         // (opt-in via Settings -> Music Data); a disabled store is inert.
@@ -1752,6 +1808,7 @@ impl State {
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
+            hidden,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -1805,12 +1862,14 @@ impl State {
             pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
+            genre_detail_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),
             albums_filters_open: false,
             tracks_sort_open: false,
             album_genre_filter: std::collections::BTreeSet::new(),
             artist_search: rune::TextEdit::new(""),
             artist_top_expanded: false,
+            update_notes_expanded: false,
             settings_tab: SettingsTab::Appearance,
             active_theme: config::load_active_theme(),
             custom_themes: config::load_custom_themes(),
@@ -2463,19 +2522,109 @@ impl State {
         let album = views::albums::resolve_album(&albums, r)?.clone();
         let members: Vec<&TrackView> = album.ids.iter().filter_map(|id| self.track(*id)).collect();
         let discs = soul_player_host::album_tracklist(&members);
+        // The tracks the user has hidden from THIS album: kept in `discs` (still
+        // shown, greyed) but dropped from `play_ids`, so Play-All, a row click,
+        // and auto-advance all skip them while they still play elsewhere.
+        let hidden = self.album_hidden_ids(&album.identity, &album.ids);
         let play_ids: std::rc::Rc<[u32]> = discs
             .iter()
             .flat_map(|d| d.rows.iter().map(|row| row.0))
+            .filter(|id| !hidden.contains(id))
             .collect();
         let total_secs = members.iter().map(|t| t.duration_secs).sum();
         let page = std::rc::Rc::new(views::albums::AlbumPage {
             album,
             discs,
             play_ids,
+            hidden,
             total_secs,
         });
         *self.album_page_cache.borrow_mut() = Some((fp, r.clone(), page.clone()));
         Some(page)
+    }
+
+    /// A track's durable identity for the hidden-from-album store, captured off
+    /// the host exactly as [`views::add_to_playlist::add_track_to_playlist`] does:
+    /// the locator (always), the stable ref, the content audio key (the `0`
+    /// untagged sentinel dropped), and the MBID. `None` when the id resolves to no
+    /// locator (no library open, or it has since vanished).
+    fn capture_hidden(&self, id: u32) -> Option<hidden::TrackKey> {
+        let locator = self.host.locator_of(id)?;
+        Some(hidden::TrackKey {
+            locator,
+            track_ref: self.host.persistent_ref(id),
+            audio_key: self
+                .host
+                .audio_key(id)
+                .filter(|&k| k != 0)
+                .map(soul_player_host::HexU64),
+            mbid: self.host.mbid(id),
+        })
+    }
+
+    /// The set of `member_ids` the user has hidden from the album identified by
+    /// `identity`. Takes the store's O(1) early-out when nothing is hidden for the
+    /// album (the common case), so no track's identity is captured unless the
+    /// album actually has hidden tracks.
+    fn album_hidden_ids(
+        &self,
+        identity: &covers::AlbumIdentity,
+        member_ids: &[u32],
+    ) -> std::collections::HashSet<u32> {
+        let key = hidden::album_key(identity);
+        if self.hidden.is_empty_for(&key) {
+            return std::collections::HashSet::new();
+        }
+        member_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.capture_hidden(id)
+                    .is_some_and(|k| self.hidden.is_hidden(&key, &k))
+            })
+            .collect()
+    }
+
+    /// The play context for `album` as a unit (an album card's Play / Shuffle /
+    /// queue actions), with the tracks hidden from it removed, so playing the
+    /// album from anywhere skips them. Returns the full member list unchanged
+    /// (and allocates no set) when the album has nothing hidden.
+    pub(crate) fn album_play_ids(&self, album: &views::albums::Album) -> Vec<u32> {
+        let hidden = self.album_hidden_ids(&album.identity, &album.ids);
+        if hidden.is_empty() {
+            return album.ids.clone();
+        }
+        album
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !hidden.contains(id))
+            .collect()
+    }
+
+    /// Hide (`hide = true`) or show (`hide = false`) track `id` within the
+    /// currently open album, persisting through the store and dropping the
+    /// memoized album page so the next render recomputes its `play_ids`. A no-op
+    /// if no album is open or the track resolves to no durable identity. Hiding
+    /// does not move the library fingerprint, so the page cache MUST be cleared
+    /// here or the greyed row and the filtered play list would not appear.
+    pub(crate) fn toggle_album_hidden(&mut self, id: u32, hide: bool) {
+        let Some(r) = self.open_album.clone() else {
+            return;
+        };
+        let Some(page) = self.album_page(&r) else {
+            return;
+        };
+        let key = hidden::album_key(&page.album.identity);
+        let Some(track) = self.capture_hidden(id) else {
+            return;
+        };
+        if hide {
+            self.hidden.hide(&key, &track);
+        } else {
+            self.hidden.show(&key, &track);
+        }
+        *self.album_page_cache.borrow_mut() = None;
     }
 
     /// The open album's scan (side-image) model, or `None` when it has no image side
@@ -3330,26 +3479,38 @@ impl State {
     /// Build a radio batch similar to what was just played: the track ids plus a
     /// per-id "why it was picked" reason map, or empty when there is no usable
     /// seed / library. Pure-ranked via `radio::rank_and_sample_with_reasons`.
+    /// A radio batch for the end-of-queue AUTO-continue: seed from the JUST-FINISHED context,
+    /// which is always available whether or not the opt-in listening history is enabled, its
+    /// played-tracks band (`previously_played`, oldest-first) plus the track that was playing
+    /// when it ended, newest-first. (History still shapes scoring via `History::stat` and the
+    /// recently-played exclusion, both simply neutral when history is off.) Delegates to
+    /// [`radio_batch_from_seed`](State::radio_batch_from_seed).
     pub(crate) fn radio_batch(
         &self,
         last_now_playing: Option<u32>,
     ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
-        // Seed from the JUST-FINISHED CONTEXT, which is always available whether
-        // or not the opt-in listening history is enabled: its played-tracks band
-        // (`previously_played`, oldest-first) plus the track that was playing when
-        // it ended. Newest-first, deduped, capped at the seed window. The history
-        // log is no longer the seed source (it was empty unless `history_enabled`,
-        // which left the feature inert for default users); it still shapes scoring
-        // via `History::stat` and the recently-played exclusion below, both simply
-        // neutral when history is off.
         let mut seed_ids_ordered: Vec<u32> = Vec::new();
         if let Some(id) = last_now_playing {
             seed_ids_ordered.push(id);
         }
         seed_ids_ordered.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        self.radio_batch_from_seed(&seed_ids_ordered)
+    }
+
+    /// A radio batch seeded from an EXPLICIT ordered set of track ids, the shared core of
+    /// both the auto-continue ([`radio_batch`](State::radio_batch)) and the on-demand "Start
+    /// radio" from a track/album/artist ([`start_radio_from`](State::start_radio_from)). Takes
+    /// the first [`RADIO_SEED_WINDOW`] distinct resolvable tracks, scores the library against
+    /// their artists/genres/decades, excludes the seed + recently-played, and (for a
+    /// single-source seed) stays on that source.
+    pub(crate) fn radio_batch_from_seed(
+        &self,
+        seed_ids: &[u32],
+    ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
         let mut seen = std::collections::HashSet::new();
-        let seed_tracks: Vec<&TrackView> = seed_ids_ordered
-            .into_iter()
+        let seed_tracks: Vec<&TrackView> = seed_ids
+            .iter()
+            .copied()
             .filter(|id| seen.insert(*id))
             .filter_map(|id| self.track(id))
             .take(RADIO_SEED_WINDOW)
@@ -3379,10 +3540,25 @@ impl State {
         }
         let recent_ids: std::collections::HashSet<u32> =
             self.recently_played(40).iter().map(|t| t.id).collect();
+        // Scope candidates to the seed's SOURCE: a radio seeded from local tracks stays
+        // local, one seeded from a single remote host stays on that host, so a local album
+        // never continues into remote tracks (or vice versa). Only a unanimous seed source
+        // imposes a scope; a mixed (local + remote) seed leaves the whole library in play.
+        // `seed_tracks` is non-empty here (checked above).
+        let seed_source = seed_tracks[0].remote_source.as_deref();
+        let scoped = seed_tracks
+            .iter()
+            .all(|t| t.remote_source.as_deref() == seed_source);
+        // `rank_and_sample_with_reasons` returns indices into `candidates`; after filtering,
+        // keep each candidate's ORIGINAL library index so picks resolve back to the right track.
+        let mut cand_lib_idx: Vec<usize> = Vec::new();
         let candidates: Vec<radio::RadioCandidate> = self
             .library
             .iter()
-            .map(|t| {
+            .enumerate()
+            .filter(|(_, t)| !scoped || t.remote_source.as_deref() == seed_source)
+            .map(|(i, t)| {
+                cand_lib_idx.push(i);
                 let stat = t.uid.as_ref().and_then(|r| self.history.history().stat(r));
                 radio::RadioCandidate {
                     artist_key: t
@@ -3409,8 +3585,8 @@ impl State {
         );
         let mut ids = Vec::with_capacity(picks.len());
         let mut reasons = std::collections::HashMap::new();
-        for (i, reason) in picks {
-            let track = &self.library[i];
+        for (ci, reason) in picks {
+            let track = &self.library[cand_lib_idx[ci]];
             ids.push(track.id);
             if let Some(text) = reason.and_then(|r| radio_reason_text(r, track)) {
                 reasons.insert(track.id, text);
@@ -3446,6 +3622,23 @@ impl State {
         self.host.send(Command::PlayContext { ids, start });
     }
 
+    /// Play a SPECIFIC track the user clicked within a list (the track row, or a track's
+    /// context-menu Play), starting the whole list as the context from that track. Core seats
+    /// `start` as a PLAY-ORDER position, so under shuffle a plain [`play_context`] would land on
+    /// the wrong track (play-order position `start` maps to some other natural index). Fix it
+    /// WITHOUT a core change: play the exact track in linear order, then re-enable shuffle, which
+    /// anchors to the now-current track, so the clicked track plays and the rest keeps shuffling
+    /// (the Spotify behavior). With shuffle off this is just [`play_context`].
+    pub(crate) fn play_track_in_context(&mut self, ids: Vec<u32>, start: u32) {
+        if self.shuffle {
+            self.host.send(Command::SetShuffle(false));
+            self.play_context(ids, start);
+            self.host.send(Command::SetShuffle(true));
+        } else {
+            self.play_context(ids, start);
+        }
+    }
+
     /// Like [`play_context`](State::play_context) but shuffled (the context-menu
     /// Shuffle). Shuffle picks its own first track, so there is no single id to
     /// suppress the radio against; the reset (end the radio + clear the queue) still
@@ -3477,6 +3670,42 @@ impl State {
         self.radio_context = None;
         self.radio_reasons.clear();
         self.host.send(Command::ClearQueue);
+    }
+
+    /// Start a radio ON DEMAND, seeded from `seed_ids` (a single track, or an album's/artist's
+    /// tracks). Ends any current context + radio and clears the manual queue (like a fresh
+    /// play), then plays a generated similar-tracks batch as a radio session. A no-op if the
+    /// seed yields no candidates (e.g. a one-track or single-source library with nothing
+    /// similar). Mirrors the end-of-queue auto-radio setup in [`maybe_start_radio`].
+    pub(crate) fn start_radio_from(&mut self, seed_ids: Vec<u32>) {
+        let (ids, reasons) = self.radio_batch_from_seed(&seed_ids);
+        if ids.is_empty() {
+            return;
+        }
+        // Treat it as a new context: end any prior radio and clear the manual Up-Next band.
+        self.reset_queue_for_new_context();
+        // Hold the end-of-queue heuristic off until the first radio track is live, so the
+        // swap's transient Playing -> Stopped is not misread as the queue ending.
+        self.radio_suppress_start = ids.first().copied();
+        self.radio_context = Some(ids.iter().copied().collect());
+        self.radio_reasons = reasons;
+        self.radio_session = true;
+        self.host.send(Command::PlayContext { ids, start: 0 });
+        // Advance the seed so a later reseed/top-up batch differs.
+        self.radio_seed = self
+            .radio_seed
+            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
+
+    /// Whether the Next control has anywhere to go: a manually queued track, a later
+    /// track in the current context, or a repeat-all wrap. False at the natural end of a
+    /// non-repeating queue, where core's `next` is a silent no-op; the transport greys the
+    /// Next button out in that case rather than presenting a dead control. (Radio
+    /// continuation happens on a natural track-end, not via a manual Next press.)
+    pub(crate) fn has_next_track(&self) -> bool {
+        !self.up_next.is_empty()
+            || (self.repeat == RepeatMode::All && self.context_len > 0)
+            || self.context_pos + 1 < self.context_len
     }
 
     fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {

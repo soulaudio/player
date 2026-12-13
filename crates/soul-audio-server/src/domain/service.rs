@@ -38,6 +38,13 @@ impl<I: IndexPort, M: MediaStore, U: UserStore> Services<I, M, U> {
         Ok((reader, len))
     }
 
+    /// The parsed lyrics for track `id` as the serde wire DTO, or `None` when
+    /// the track has no lyrics or the id is unknown. Reads and parses a side
+    /// file off disk, so the HTTP adapter serves it as a one-shot JSON body.
+    pub fn lyrics_for(&self, id: u32) -> Option<soul_player_backend::lyrics_dto::LyricsDto> {
+        self.index.lyrics_for(id)
+    }
+
     /// The capabilities held by `user`, or an empty set if the user no longer
     /// exists. Used at token-mint time to stamp the access token's scope.
     pub fn caps_of(&self, user: UserId) -> Vec<Capability> {

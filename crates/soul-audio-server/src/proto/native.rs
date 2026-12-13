@@ -147,6 +147,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics_endpoint))
         .route("/v0/index", get(index))
         .route("/v0/track/:id", get(track))
+        .route("/v0/track/:id/lyrics", get(track_lyrics))
         .route("/v0/side/:source_uid/:album_uid/:n", get(side))
         .route("/v0/thumb/:source_uid/:album_uid/:slot", get(thumb))
         .route("/v0/art/:album_id", get(art))
@@ -569,6 +570,27 @@ async fn track(
         state.metrics.record_bytes(body_len);
     }
     resp
+}
+
+// ---------------------------------------------------------------------------
+// GET /v0/track/{id}/lyrics: auth required
+// ---------------------------------------------------------------------------
+
+/// The parsed lyrics for track `id` as JSON (a [`LyricsDto`]), or `404` when the
+/// track has no lyrics (no paired `.lrc`/`.txt` side file and no embedded tag)
+/// or the id is unknown. Lets a remote source show synced lyrics for a track it
+/// streams, the lyric analogue of what `/v0/side` does for scan images.
+///
+/// [`LyricsDto`]: soul_player_backend::lyrics_dto::LyricsDto
+async fn track_lyrics(
+    State(state): State<AppState>,
+    Path(id): Path<u32>,
+    _auth: StreamAuthed,
+) -> Response {
+    match state.lyrics_for(id) {
+        Some(dto) => Json(dto).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// The body length actually committed to `resp`'s `Content-Length` header (set

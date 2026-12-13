@@ -1111,7 +1111,9 @@ fn transport_row(s: &State, p: &Palette, shows_selection: bool) -> El {
             "next",
             t!("player.next").to_string(),
             &icons::SKIP_FORWARD,
-            enabled,
+            // Also greyed at the natural end of a non-repeating queue, where core's `next`
+            // is a no-op: a dead button that keeps the last track playing reads as broken.
+            enabled && s.has_next_track(),
             p,
             |st: &mut State| st.host.send(Command::Next),
         ))

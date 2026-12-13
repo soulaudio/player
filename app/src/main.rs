@@ -257,8 +257,8 @@ pub(crate) struct ScansViewer {
     /// Home/End are the way to jump to the first/last scan). Left reachable for a future toggle.
     pub wrap: bool,
     /// Zoom factor for the shown scan, `1.0` = fit-to-screen. Clamped to
-    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to `1.0` on every open and
-    /// every page change, so each scan view starts at 100%.
+    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to [`SCAN_ZOOM_DEFAULT`] on
+    /// every open and every page change, so each scan view starts a touch under the fit.
     pub zoom: f32,
     /// Pan offset (points) of the zoomed scan from centre; only meaningful while zoomed in. Reset
     /// to `[0, 0]` alongside `zoom`.
@@ -271,6 +271,9 @@ pub(crate) struct ScansViewer {
 pub(crate) const SCAN_ZOOM_MIN: f32 = 0.25;
 pub(crate) const SCAN_ZOOM_MAX: f32 = 5.0;
 pub(crate) const SCAN_ZOOM_STEP: f32 = 1.25;
+/// The zoom a scan OPENS and RESETS to: a touch under fit (`1.0`) so the whole scan has a small
+/// breathing margin from the window edges, rather than a 100% contain fit that butts against them.
+pub(crate) const SCAN_ZOOM_DEFAULT: f32 = 0.9;
 
 /// Coerce a scan zoom factor to the legal range: non-finite becomes `1.0` (fit), everything else
 /// clamps to `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]`. Pure, so the view, the keyboard and the tests agree.
@@ -282,13 +285,37 @@ pub(crate) fn clamp_scan_zoom(z: f32) -> f32 {
     }
 }
 
-/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at 100% zoom.
+/// The pan offset after a zoom that keeps the content under `anchor` fixed on screen, where
+/// `anchor` is a point relative to the viewport CENTRE (in layout points). The scan is centred and
+/// scaled about its middle, then shifted by `pan` in screen space, so a point sits at
+/// `centre + zoom * content + pan`; holding it fixed as the zoom goes `old -> new` (ratio `r`)
+/// gives `pan' = anchor * (1 - r) + r * pan`. A centre anchor (`[0, 0]`, the keyboard's) reduces to
+/// the plain `pan * r`; the wheel passes the cursor so the scan zooms about the pointer. Pure, so
+/// the view and the tests agree.
+pub(crate) fn scan_zoom_pan(
+    pan: [f32; 2],
+    old_zoom: f32,
+    new_zoom: f32,
+    anchor: [f32; 2],
+) -> [f32; 2] {
+    let r = if old_zoom.is_finite() && old_zoom != 0.0 {
+        new_zoom / old_zoom
+    } else {
+        1.0
+    };
+    [
+        anchor[0] * (1.0 - r) + r * pan[0],
+        anchor[1] * (1.0 - r) + r * pan[1],
+    ]
+}
+
+/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at the default zoom.
 pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
     s.scans_viewer = Some(ScansViewer {
         album,
         cur,
         wrap: false,
-        zoom: 1.0,
+        zoom: SCAN_ZOOM_DEFAULT,
         pan: [0.0, 0.0],
     });
 }
@@ -365,7 +392,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Left if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::prev_index(vv.cur, len, v.wrap);
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -374,7 +401,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Right if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::next_index(vv.cur, len, v.wrap);
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -383,7 +410,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Home => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = 0;
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -394,23 +421,29 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
                 && let Some(vv) = s.scans_viewer.as_mut()
             {
                 vv.cur = len - 1;
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
             true
         }
         // Zoom the shown scan with bare +/=/-/0 (the viewer is a modal, so no text field competes
-        // for them): `+`/`=` in, `-` out, `0` back to 100%. These change zoom only, not the page.
+        // for them): `+`/`=` in, `-` out, `0` back to the open zoom. These change zoom only, not the
+        // page. With no pointer involved they anchor at the viewport CENTRE (`[0, 0]`), so the scan
+        // grows/shrinks about its middle rather than drifting; the wheel anchors at the cursor.
         Key::Text(t) if matches!(t.as_str(), "+" | "=") => {
             if let Some(vv) = s.scans_viewer.as_mut() {
+                let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom * SCAN_ZOOM_STEP);
+                vv.pan = scan_zoom_pan(vv.pan, old, vv.zoom, [0.0, 0.0]);
             }
             true
         }
         Key::Text(t) if t == "-" => {
             if let Some(vv) = s.scans_viewer.as_mut() {
+                let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom / SCAN_ZOOM_STEP);
+                vv.pan = scan_zoom_pan(vv.pan, old, vv.zoom, [0.0, 0.0]);
                 if vv.zoom <= 1.0 {
                     vv.pan = [0.0, 0.0];
                 }
@@ -419,7 +452,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         }
         Key::Text(t) if t == "0" => {
             if let Some(vv) = s.scans_viewer.as_mut() {
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             true
@@ -5968,14 +6001,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Rune's default OS-accent ring.
     cx.focus_ring(2.0, 2.0, p.primary);
 
-    // The root's committed width this frame (= the window width). The first
-    // frame has no prior layout to read, so it falls back to a desktop width,
-    // a one-frame settle, invisible in the running app.
-    let window_w = cx
+    // The root's committed size this frame (= the window size). The first frame has no prior
+    // layout to read, so it falls back to a desktop size, a one-frame settle, invisible in the
+    // running app. The width drives the responsive viewport; the scans viewer also reads the
+    // height, to anchor its cursor-zoom at the pointer's offset from the window centre.
+    let window_wh = cx
         .layout_size("app-root")
-        .map(|size| size[0])
-        .filter(|w| *w > 0.0)
-        .unwrap_or(1100.0);
+        .filter(|size| size[0] > 0.0 && size[1] > 0.0)
+        .unwrap_or([1100.0, 720.0]);
+    let window_w = window_wh[0];
     // The app-wide responsive handle for this frame, derived once from the
     // committed root width. Consumers read `vp.is_mobile()` instead of comparing
     // against a breakpoint literal (enforced by the arch test). `mobile` stays a
@@ -6093,7 +6127,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
     overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
-    overlays.extend(views::scans::overlay(s, &p, scale));
+    overlays.extend(views::scans::overlay(s, &p, scale, window_wh));
     overlays.extend(views::cover_viewer::overlay(s, &p, cx));
     overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));

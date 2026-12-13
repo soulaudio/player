@@ -556,6 +556,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         show_artist: false,
         show_album: true,
         width: detail_row_width(cx, "artist-detail"),
+        album_hidden: None,
     };
     for (i, &id) in artist.ids.iter().take(shown).enumerate() {
         if let Some(t) = s.track(id) {
@@ -894,7 +895,9 @@ fn discography_body(
                     album: alb.album_ref,
                     cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
                     circular: false,
-                    play_ids: alb.ids.clone(),
+                    // Skip any tracks hidden from this album when it is played from
+                    // the discography grid, consistent with its own detail page.
+                    play_ids: s.album_play_ids(alb),
                     remote_source: alb.remote_source.clone(),
                 },
                 card_w,

@@ -260,6 +260,7 @@ pub(crate) fn scene_track_menu(s: &mut State) {
                 remote: t.remote_source.is_some(),
                 artist: t.artist.as_deref().map(str::to_string),
                 album,
+                album_hidden: None,
             },
         },
     );

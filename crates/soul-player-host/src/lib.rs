@@ -2975,6 +2975,27 @@ impl PlayerHandle {
     /// Reads a side file off disk, so the app fetches this off the UI thread (its
     /// single-slot lyrics cache, on a now-playing change), never inline in a view.
     pub fn lyrics_for(&self, id: u32) -> Option<lyrics::Lyrics> {
+        // A REMOTE track's lyrics live on its server, not on disk here: fetch and
+        // parse them over `/v0/track/{id}/lyrics` (this already runs off the UI
+        // thread, so the network round-trip is fine). Clone and drop the
+        // remote_library guard BEFORE any library lock, the same library-then-
+        // remote discipline the rest of the host keeps. A fetch error (offline,
+        // still-401 after refresh) yields `None`, drawn as "no lyrics", never a
+        // panic; the next now-playing change retries.
+        let remote_lib = self
+            .inner
+            .remote_library
+            .lock()
+            .expect("remote_library mutex")
+            .clone();
+        if let Some(remote_lib) = remote_lib {
+            if let Some((server, server_track_id)) = remote_lib.remote_target(id) {
+                return remote::fetch_lyrics(&server, server_track_id)
+                    .ok()
+                    .flatten()
+                    .map(soul_player_backend::lyrics_dto::LyricsDto::into_lyrics);
+            }
+        }
         let lib = self.inner.library.lock().expect("library mutex").clone()?;
         lib.lyrics_for(id)
     }

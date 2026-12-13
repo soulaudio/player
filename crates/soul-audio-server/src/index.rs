@@ -684,6 +684,13 @@ impl IndexPort for CoreIndex {
     fn locate(&self, track_id: u32) -> Option<PathBuf> {
         self.library.path_of(track_id)
     }
+
+    fn lyrics_for(&self, track_id: u32) -> Option<soul_player_backend::lyrics_dto::LyricsDto> {
+        self.library
+            .lyrics_for(track_id)
+            .as_ref()
+            .map(soul_player_backend::lyrics_dto::LyricsDto::from)
+    }
 }
 
 /// Frame baked `.soulidx` blobs into one bundle: `[u32 LE n][per blob: u32 LE

@@ -2096,7 +2096,11 @@ mod tests {
             .body(body)
             .send()
             .expect("login request");
-        assert!(resp.status().is_success(), "login failed: {}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "login failed: {}",
+            resp.status()
+        );
         let json: serde_json::Value =
             serde_json::from_slice(&resp.bytes().expect("login body")).expect("login json");
         let tokens = Tokens {
@@ -2126,7 +2130,10 @@ mod tests {
             remote.len(),
             remote.first().and_then(|v| v.remote_source.clone()),
         );
-        assert!(!local_tracks.is_empty(), "the local folder contributes tracks");
+        assert!(
+            !local_tracks.is_empty(),
+            "the local folder contributes tracks"
+        );
         assert!(
             remote.len() >= 20,
             "the remote server contributes its uploaded tracks, got {}",
@@ -2156,7 +2163,9 @@ mod tests {
             .iter()
             .find(|s| s.kind == crate::SideKind::Image)
             .expect("an image side on the remote album");
-        let scan = handle.side_bytes(album, img.index).expect("remote side bytes");
+        let scan = handle
+            .side_bytes(album, img.index)
+            .expect("remote side bytes");
         eprintln!("REMOTE SCAN: mime={} bytes={}", scan.mime, scan.bytes.len());
         assert!(
             scan.mime.starts_with("image/"),

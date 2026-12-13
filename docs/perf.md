@@ -183,12 +183,31 @@ dedicated is only ~14 MB here.
 
 ### Heap attribution (when a CPU-side regression needs localizing)
 
-`dhat-rs` is the one deep heap profiler that runs natively on Windows: add
-`dhat = "0.3"`, a `#[cfg(feature = "dhat-heap")] #[global_allocator] static A: dhat::Alloc =
-dhat::Alloc;` and `let _p = dhat::Profiler::new_heap();` at the top of `main`, then read the
-`dhat-heap.json` "At t-end" (retained) figures in the DHAT viewer. (jemalloc does not build on
-`x86_64-pc-windows-msvc`; mimalloc would but was rejected for this app.) Wire it on demand -
-it is intentionally not compiled into normal builds.
+`dhat-rs` is the one deep heap profiler that runs natively on Windows, and it is wired in
+behind the **`dhat-heap`** cargo feature (off by default, never in shipped builds). Build and
+run:
+
+```
+cargo build --release --features dhat-heap --bin soul-audio-player
+SOUL_PLAYER_FOLDER=E:/audio-library SOUL_DHAT_SECS=90 \
+  ./target/release/soul-audio-player     # loads the library, settles, flushes, exits
+```
+
+`SOUL_DHAT_SECS=<n>` auto-quits after `n` seconds (give the library time to load + settle),
+flushing from a timer thread so no interactive quit is needed. It writes, to the cwd:
+
+- `dhat-stats.txt` - the retained / peak / total-allocated figures (`dhat::HeapStats`), the
+  reliable channel since a GUI-subsystem binary's stderr is often not captured.
+- `dhat-heap.json` - the per-call-stack breakdown; load it in the DHAT viewer
+  (`https://nnethercote.github.io/dh_view/dh_view.html`) and read the "At t-end" (retained)
+  column. (Omit `SOUL_DHAT_SECS` and close the window by hand for an interactive capture.)
+
+Measured (release, E:/audio-library ~5700 tracks, idle): **retained heap ~32 MiB**, peak
+~61 MiB. That is the whole Rust heap - so of the ~97 MB Private Working Set, only ~a third is
+our allocations; the rest is non-heap (the ~60 MB binary's resident code pages, the GPU driver
++ D3D12/DXGI runtime, thread stacks) which no heap profiler can see. The heap is already lean;
+the footprint is dominated by the fixed GPU/runtime/code baseline. (jemalloc does not build on
+`x86_64-pc-windows-msvc`; mimalloc would but was rejected for this app.)
 
 ### What is already bounded
 

@@ -16683,6 +16683,12 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     });
     s.route = Route::Album;
     open_scans_viewer(&mut s, album, 0);
+    // This test pins the contain-fit GEOMETRY, which is defined at the reference fit (zoom 1.0).
+    // A scan OPENS a touch under fit (`SCAN_ZOOM_DEFAULT`) for a breathing margin, so force 1.0
+    // here to assert the fit math itself rather than the open-zoom margin.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+    }
 
     let env = Env {
         system_dark: true,
@@ -17125,19 +17131,19 @@ fn scan_viewer_hides_the_arrow_at_each_end() {
     );
 }
 
-/// Zoom + pan are per-viewing and restart at 100%: opening a scan is 1.0, and paging (arrows /
-/// Home / End) resets zoom to 1.0 and pan to the origin. The bare `0` key also resets, and `+`
-/// zooms in.
+/// Zoom + pan are per-viewing and restart at the open zoom: opening a scan is `SCAN_ZOOM_DEFAULT`
+/// (a touch under fit, so the whole scan has a breathing margin), and paging (arrows / Home / End)
+/// resets zoom to that and pan to the origin. The bare `0` key also resets, and `+` zooms in.
 #[test]
-fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
+fn scan_viewer_zoom_resets_to_default_on_navigate() {
     let (mut s, album) = scan_album_state("viewer_zoom_reset");
     let len = s.scan_model(&album).expect("image scans").items.len();
     assert!(len >= 3);
     open_scans_viewer(&mut s, album, 1);
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "opening a scan starts at 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "opening a scan starts at the default zoom"
     );
     assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0]);
 
@@ -17149,8 +17155,8 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "paging resets zoom to 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "paging resets zoom to the default"
     );
     assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0], "paging resets pan");
 
@@ -17160,7 +17166,7 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
         vv.pan = [5.0, 5.0];
     }
     assert!(viewer_key(&mut s, &Key::Home, false));
-    assert_eq!(s.scans_viewer.unwrap().zoom, 1.0);
+    assert_eq!(s.scans_viewer.unwrap().zoom, crate::SCAN_ZOOM_DEFAULT);
 
     // The bare `0` key resets; `+` zooms in (both consumed).
     if let Some(vv) = s.scans_viewer.as_mut() {
@@ -17169,11 +17175,50 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
     assert!(viewer_key(&mut s, &Key::Text("0".to_string()), false));
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "the 0 key resets zoom to 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "the 0 key resets zoom to the default"
     );
     assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
-    assert!(s.scans_viewer.unwrap().zoom > 1.0, "the + key zooms in");
+    assert!(
+        s.scans_viewer.unwrap().zoom > crate::SCAN_ZOOM_DEFAULT,
+        "the + key zooms in"
+    );
+}
+
+/// Keyboard zoom keeps the viewport CENTRE fixed: `+`/`-` scale the pan offset by the same zoom
+/// ratio they apply (mirroring the wheel), so a zoom after a pan grows/shrinks about the middle
+/// rather than drifting. Zooming to or below fit (`<= 1.0`) snaps pan back to the origin.
+#[test]
+fn scan_viewer_keyboard_zoom_scales_pan_about_the_centre() {
+    let (mut s, album) = scan_album_state("viewer_zoom_center");
+    open_scans_viewer(&mut s, album, 0);
+    // From a panned, zoomed-in state, `+` multiplies both zoom and pan by SCAN_ZOOM_STEP.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+        vv.pan = [8.0, -4.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
+    let v = s.scans_viewer.unwrap();
+    assert!(
+        (v.zoom - crate::SCAN_ZOOM_STEP).abs() < 1e-4,
+        "zoomed one step in"
+    );
+    assert!(
+        (v.pan[0] - 8.0 * crate::SCAN_ZOOM_STEP).abs() < 1e-3
+            && (v.pan[1] - (-4.0) * crate::SCAN_ZOOM_STEP).abs() < 1e-3,
+        "pan scaled by the same ratio, so the centre stays put"
+    );
+    // Zooming back out to/below fit clears the pan entirely (no panning an un-overflowing scan).
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+        vv.pan = [10.0, 10.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Text("-".to_string()), false));
+    assert_eq!(
+        s.scans_viewer.unwrap().pan,
+        [0.0, 0.0],
+        "zooming to/below fit resets pan"
+    );
 }
 
 /// `clamp_scan_zoom` coerces a zoom factor to the legal range, with non-finite falling back to

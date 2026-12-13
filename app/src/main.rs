@@ -211,8 +211,8 @@ pub(crate) struct ScansViewer {
     /// Home/End are the way to jump to the first/last scan). Left reachable for a future toggle.
     pub wrap: bool,
     /// Zoom factor for the shown scan, `1.0` = fit-to-screen. Clamped to
-    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to `1.0` on every open and
-    /// every page change, so each scan view starts at 100%.
+    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to [`SCAN_ZOOM_DEFAULT`] on
+    /// every open and every page change, so each scan view starts a touch under the fit.
     pub zoom: f32,
     /// Pan offset (points) of the zoomed scan from centre; only meaningful while zoomed in. Reset
     /// to `[0, 0]` alongside `zoom`.
@@ -225,6 +225,9 @@ pub(crate) struct ScansViewer {
 pub(crate) const SCAN_ZOOM_MIN: f32 = 0.25;
 pub(crate) const SCAN_ZOOM_MAX: f32 = 5.0;
 pub(crate) const SCAN_ZOOM_STEP: f32 = 1.25;
+/// The zoom a scan OPENS and RESETS to: a touch under fit (`1.0`) so the whole scan has a small
+/// breathing margin from the window edges, rather than a 100% contain fit that butts against them.
+pub(crate) const SCAN_ZOOM_DEFAULT: f32 = 0.9;
 
 /// Coerce a scan zoom factor to the legal range: non-finite becomes `1.0` (fit), everything else
 /// clamps to `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]`. Pure, so the view, the keyboard and the tests agree.
@@ -236,13 +239,13 @@ pub(crate) fn clamp_scan_zoom(z: f32) -> f32 {
     }
 }
 
-/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at 100% zoom.
+/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at the default zoom.
 pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
     s.scans_viewer = Some(ScansViewer {
         album,
         cur,
         wrap: false,
-        zoom: 1.0,
+        zoom: SCAN_ZOOM_DEFAULT,
         pan: [0.0, 0.0],
     });
 }
@@ -319,7 +322,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Left if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::prev_index(vv.cur, len, v.wrap);
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -328,7 +331,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Right if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::next_index(vv.cur, len, v.wrap);
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -337,7 +340,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Home => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = 0;
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -348,23 +351,31 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
                 && let Some(vv) = s.scans_viewer.as_mut()
             {
                 vv.cur = len - 1;
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
             true
         }
         // Zoom the shown scan with bare +/=/-/0 (the viewer is a modal, so no text field competes
-        // for them): `+`/`=` in, `-` out, `0` back to 100%. These change zoom only, not the page.
+        // for them): `+`/`=` in, `-` out, `0` back to the open zoom. These change zoom only, not the
+        // page, and keep the viewport centre fixed by scaling pan with the zoom ratio (as the wheel
+        // does) so the scan grows/shrinks about its middle rather than drifting.
         Key::Text(t) if matches!(t.as_str(), "+" | "=") => {
             if let Some(vv) = s.scans_viewer.as_mut() {
+                let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom * SCAN_ZOOM_STEP);
+                let applied = vv.zoom / old;
+                vv.pan = [vv.pan[0] * applied, vv.pan[1] * applied];
             }
             true
         }
         Key::Text(t) if t == "-" => {
             if let Some(vv) = s.scans_viewer.as_mut() {
+                let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom / SCAN_ZOOM_STEP);
+                let applied = vv.zoom / old;
+                vv.pan = [vv.pan[0] * applied, vv.pan[1] * applied];
                 if vv.zoom <= 1.0 {
                     vv.pan = [0.0, 0.0];
                 }
@@ -373,7 +384,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         }
         Key::Text(t) if t == "0" => {
             if let Some(vv) = s.scans_viewer.as_mut() {
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             true

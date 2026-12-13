@@ -390,21 +390,27 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let model = s.scan_model(&v.album)?;
     let len = model.items.len();
     let item = model.items.get(v.cur)?;
-    // Progressive blur-up. A SMALL floor tier stays UNDER the SHARP 2048 tier, which dissolves in
-    // over it, so the scan never blanks while the big tier decodes. The floor is requested with
-    // `scan_image` (a GET that bumps its LRU recency EVERY frame) rather than `image_pair`'s soft
-    // (a `peek`): the 2048 tier is ~32 MB, and when it decodes it evicted the peeked floor thumb
-    // from the LRU mid-load - the exact "low-res, then blank, then high-res" the viewer showed. A
-    // GET keeps the floor most-recently-used, so the big decode evicts older entries, not it. The
-    // small floor also warm-hits the grid thumbnail the user just clicked.
+    // Progressive blur-up, structured EXACTLY like the shared `image_el` so the low-to-high switch
+    // never blanks. The SHARP is the COLLAPSED `full` of the 2048 request (`resolved.or(lower_tier)`,
+    // not `image_pair`'s binary high-tier-only): it shows the best tier decoded so far - the small
+    // tier first, UPGRADING TO 2048 IN PLACE under its stable key. An in-place pixel swap means no
+    // remount and no enter-fade on the upgrade, so the sharpen is instant and continuous. The earlier
+    // `image_pair().0` was 2048-ONLY, so when the big tier landed it MOUNTED A FRESH element that
+    // faded in from opacity 0; on that same frame `MediaCache::land` drops every bucket of the
+    // request (it re-resolves on the next get), so the small floor could vanish for a frame and the
+    // fresh sharp faded in over the bare black backdrop - the "disappears when switching low to high"
+    // the viewer showed. The FLOOR (a small GET, requested BEFORE the sharp so the sharp's
+    // `lower_tier` peek finds the freshly re-uploaded small tile on a `land` frame) stays opaque
+    // UNDER the sharp as the belt-and-suspenders low-res stand-in for the first frames, and warm-hits
+    // the grid thumbnail the user just clicked.
     let floor = s
         .media
         .scan_image(item, v.album, DisplaySize { px: 256.0, scale })
         .full;
     let sharp = s
         .media
-        .scan_image_pair(item, v.album, DisplaySize { px: 2048.0, scale })
-        .0;
+        .scan_image(item, v.album, DisplaySize { px: 2048.0, scale })
+        .full;
 
     // "Front \u{00b7} 3000\u{00d7}3000 \u{00b7} 1 / 5" (role, dims, position). The dimensions
     // segment is dropped when the scan reports no size (avif/heic 0x0), rather than show a
@@ -453,8 +459,10 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                     .pixels_fit(soft.pixels(), SurfaceFit::Fit), // arch-allow: scans viewer (blur-up floor)
             );
         }
-        // SHARP: the high-res tier, with an ENTER-ONLY opacity transition so it dissolves in over
-        // the floor the frame it lands (and never fades OUT to the backdrop on a flicker).
+        // SHARP: the best tier decoded so far (the small tier first, upgrading to 2048 IN PLACE
+        // under this stable key). An ENTER-ONLY opacity transition dissolves it in over the floor
+        // the FIRST frame it appears; the later low-to-high upgrade is a keyed pixel swap, so it
+        // sharpens instantly with no re-mount, no re-fade, and no fade OUT to the backdrop.
         if let Some(sharp) = sharp_ok {
             stack = stack.child(
                 el().key("scan-sharp")
@@ -487,14 +495,14 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let (first, last) = (v.cur == 0, v.cur + 1 >= len);
     // No left arrow on the first scan, no right arrow on the last (hidden, not greyed). A fixed
     // 44pt spacer holds the slot so the layout does not jump as the page changes. Paging resets
-    // zoom + pan to 100%, like the keyboard (`viewer_key`).
+    // zoom + pan to the open zoom, like the keyboard (`viewer_key`).
     let prev = if first {
         el().key("scans-prev-spacer").size(44.0, 44.0)
     } else {
         nav_button("scans.prev", &icons::CHEVRON_LEFT, move |st: &mut State| {
             if let Some(vv) = st.scans_viewer.as_mut() {
                 vv.cur = crate::scans::prev_index(vv.cur, len, false);
-                vv.zoom = 1.0;
+                vv.zoom = crate::SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             crate::prefetch_viewer(st);
@@ -509,7 +517,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
             move |st: &mut State| {
                 if let Some(vv) = st.scans_viewer.as_mut() {
                     vv.cur = crate::scans::next_index(vv.cur, len, false);
-                    vv.zoom = 1.0;
+                    vv.zoom = crate::SCAN_ZOOM_DEFAULT;
                     vv.pan = [0.0, 0.0];
                 }
                 crate::prefetch_viewer(st);

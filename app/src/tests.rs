@@ -13203,8 +13203,9 @@ fn sourced_track(id: u32, remote: Option<&str>) -> soul_player_host::TrackView {
     }
 }
 
-/// On-demand radio: `start_radio_from` seeds a radio session from an explicit track set, clears
-/// the manual queue (a fresh context), plays the generated batch, and arms the swap guard.
+/// On-demand radio: `start_radio_from` seeds a radio session from an explicit track set, plays
+/// the generated batch via `PlayRadio` (which parks the current context in the backend), and
+/// arms the swap guard.
 #[test]
 fn start_radio_from_seeds_an_on_demand_radio_session() {
     let mut s = State::new(PlayerHandle::recording());
@@ -13226,13 +13227,8 @@ fn start_radio_from_seeds_an_on_demand_radio_session() {
     );
     let cmds = s.host.recorded_commands();
     assert!(
-        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
-        "the manual queue is cleared for the fresh radio context, got {cmds:?}"
-    );
-    assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
-        "the generated radio batch is played, got {cmds:?}"
+        cmds.iter().any(|c| matches!(c, Command::PlayRadio { .. })),
+        "the generated radio batch is played via PlayRadio, got {cmds:?}"
     );
 }
 
@@ -13331,7 +13327,7 @@ fn next_at_end_with_radio_on_starts_a_continuation() {
         s.host
             .recorded_commands()
             .iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
+            .any(|c| matches!(c, Command::PlayRadio { .. })),
         "a radio batch is played"
     );
 }
@@ -16749,6 +16745,12 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     });
     s.route = Route::Album;
     open_scans_viewer(&mut s, album, 0);
+    // This test pins the contain-fit GEOMETRY, which is defined at the reference fit (zoom 1.0).
+    // A scan OPENS a touch under fit (`SCAN_ZOOM_DEFAULT`) for a breathing margin, so force 1.0
+    // here to assert the fit math itself rather than the open-zoom margin.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+    }
 
     let env = Env {
         system_dark: true,
@@ -16788,24 +16790,30 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         "the caption is role, dimensions, then 'i / n'"
     );
 
-    // The fitted image stays inside the window and is not upscaled past its 120x40 native
-    // pixels (cap 60x20 points at scale 2).
+    // At rest (zoom 1) the WHOLE scan is shown (contain), scaled as large as fits with no
+    // overflow. The front scan is 120x40 (wide), so it fills the full window WIDTH and is
+    // letterboxed in height, undistorted and uncropped (never upscaled past the window, but no
+    // native-size cap either, so even this small scan grows to fill).
     let img = rt
         .elements()
         .iter()
         .find(|e| e.key.as_deref() == Some("scan-image"))
-        .expect("the fitted image renders")
+        .expect("the scan image renders")
         .rect;
     assert!(
         img[0] >= -1.0
             && img[1] >= -1.0
             && img[0] + img[2] <= win.0 + 1.0
             && img[1] + img[3] <= win.1 + 1.0,
-        "the fitted image does not overflow the window: {img:?}"
+        "the scan fits within the window, no overflow: {img:?}"
     );
     assert!(
-        img[2] <= 60.0 + 1.0 && img[3] <= 20.0 + 1.0,
-        "a small wide scan shows at native size, never upscaled: {img:?}"
+        (img[2] - win.0).abs() <= 1.0,
+        "the wide scan fills the full window width: {img:?}"
+    );
+    assert!(
+        img[3] < win.1 - 1.0 && (img[3] - img[2] / 3.0).abs() <= 2.0,
+        "and is letterboxed in height at its own 3:1 aspect (whole scan, undistorted): {img:?}"
     );
 
     // The stage fills the WHOLE window (so a zoom can reach every edge, no inset crop); the
@@ -17185,19 +17193,19 @@ fn scan_viewer_hides_the_arrow_at_each_end() {
     );
 }
 
-/// Zoom + pan are per-viewing and restart at 100%: opening a scan is 1.0, and paging (arrows /
-/// Home / End) resets zoom to 1.0 and pan to the origin. The bare `0` key also resets, and `+`
-/// zooms in.
+/// Zoom + pan are per-viewing and restart at the open zoom: opening a scan is `SCAN_ZOOM_DEFAULT`
+/// (a touch under fit, so the whole scan has a breathing margin), and paging (arrows / Home / End)
+/// resets zoom to that and pan to the origin. The bare `0` key also resets, and `+` zooms in.
 #[test]
-fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
+fn scan_viewer_zoom_resets_to_default_on_navigate() {
     let (mut s, album) = scan_album_state("viewer_zoom_reset");
     let len = s.scan_model(&album).expect("image scans").items.len();
     assert!(len >= 3);
     open_scans_viewer(&mut s, album, 1);
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "opening a scan starts at 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "opening a scan starts at the default zoom"
     );
     assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0]);
 
@@ -17209,8 +17217,8 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "paging resets zoom to 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "paging resets zoom to the default"
     );
     assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0], "paging resets pan");
 
@@ -17220,7 +17228,7 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
         vv.pan = [5.0, 5.0];
     }
     assert!(viewer_key(&mut s, &Key::Home, false));
-    assert_eq!(s.scans_viewer.unwrap().zoom, 1.0);
+    assert_eq!(s.scans_viewer.unwrap().zoom, crate::SCAN_ZOOM_DEFAULT);
 
     // The bare `0` key resets; `+` zooms in (both consumed).
     if let Some(vv) = s.scans_viewer.as_mut() {
@@ -17229,11 +17237,50 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
     assert!(viewer_key(&mut s, &Key::Text("0".to_string()), false));
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "the 0 key resets zoom to 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "the 0 key resets zoom to the default"
     );
     assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
-    assert!(s.scans_viewer.unwrap().zoom > 1.0, "the + key zooms in");
+    assert!(
+        s.scans_viewer.unwrap().zoom > crate::SCAN_ZOOM_DEFAULT,
+        "the + key zooms in"
+    );
+}
+
+/// Keyboard zoom keeps the viewport CENTRE fixed: `+`/`-` scale the pan offset by the same zoom
+/// ratio they apply (mirroring the wheel), so a zoom after a pan grows/shrinks about the middle
+/// rather than drifting. Zooming to or below fit (`<= 1.0`) snaps pan back to the origin.
+#[test]
+fn scan_viewer_keyboard_zoom_scales_pan_about_the_centre() {
+    let (mut s, album) = scan_album_state("viewer_zoom_center");
+    open_scans_viewer(&mut s, album, 0);
+    // From a panned, zoomed-in state, `+` multiplies both zoom and pan by SCAN_ZOOM_STEP.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+        vv.pan = [8.0, -4.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
+    let v = s.scans_viewer.unwrap();
+    assert!(
+        (v.zoom - crate::SCAN_ZOOM_STEP).abs() < 1e-4,
+        "zoomed one step in"
+    );
+    assert!(
+        (v.pan[0] - 8.0 * crate::SCAN_ZOOM_STEP).abs() < 1e-3
+            && (v.pan[1] - (-4.0) * crate::SCAN_ZOOM_STEP).abs() < 1e-3,
+        "pan scaled by the same ratio, so the centre stays put"
+    );
+    // Zooming back out to/below fit clears the pan entirely (no panning an un-overflowing scan).
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+        vv.pan = [10.0, 10.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Text("-".to_string()), false));
+    assert_eq!(
+        s.scans_viewer.unwrap().pan,
+        [0.0, 0.0],
+        "zooming to/below fit resets pan"
+    );
 }
 
 /// `clamp_scan_zoom` coerces a zoom factor to the legal range, with non-finite falling back to
@@ -17260,6 +17307,36 @@ fn clamp_scan_zoom_coerces_to_the_legal_range() {
         crate::clamp_scan_zoom(f32::INFINITY),
         1.0,
         "infinity falls back to fit"
+    );
+}
+
+/// `scan_zoom_pan` keeps the content under the anchor fixed as the zoom changes. A CENTRE anchor
+/// (the keyboard's) reduces to scaling the pan by the zoom ratio; an off-centre anchor (the
+/// wheel's cursor) adjusts the pan so the pointed-at point does not move; a degenerate old zoom is
+/// a no-op.
+#[test]
+fn scan_zoom_pan_holds_the_anchor_fixed() {
+    // Centre anchor: pan just scales by the ratio (2x here), so a centred zoom stays centred.
+    assert_eq!(
+        crate::scan_zoom_pan([10.0, 20.0], 1.0, 2.0, [0.0, 0.0]),
+        [20.0, 40.0],
+        "a centre anchor scales the pan by the zoom ratio"
+    );
+    // Cursor anchor: the content under the pointer must stay under it. Before the zoom the content
+    // under `anchor` is `(anchor - pan) / old`; after, it must satisfy `anchor == new * u + pan'`.
+    let (pan, old, new, anchor) = ([12.0, -8.0], 1.5, 3.0, [140.0, -60.0]);
+    let new_pan = crate::scan_zoom_pan(pan, old, new, anchor);
+    let u = [(anchor[0] - pan[0]) / old, (anchor[1] - pan[1]) / old];
+    assert!(
+        (new * u[0] + new_pan[0] - anchor[0]).abs() < 1e-3
+            && (new * u[1] + new_pan[1] - anchor[1]).abs() < 1e-3,
+        "the pointed-at content stays under the cursor: {new_pan:?}"
+    );
+    // A zero / non-finite old zoom can't form a ratio, so the pan is left untouched.
+    assert_eq!(
+        crate::scan_zoom_pan([5.0, 5.0], 0.0, 2.0, [3.0, 3.0]),
+        [5.0, 5.0],
+        "a degenerate old zoom leaves the pan unchanged"
     );
 }
 
@@ -22190,7 +22267,7 @@ fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
     // track (so it is `batch[1..]`, the realistic projection), may be reordered
     // under shuffle, and is capped at 64. Replay that realistic echo so the
     // `Event::Queue` arm recognises the live context as our radio by MEMBERSHIP.
-    if let Some(Command::PlayContext { ids: batch, .. }) =
+    if let Some(Command::PlayRadio { ids: batch }) =
         rt.state.host.recorded_commands().last().cloned()
     {
         let blen = batch.len() as u32;
@@ -22232,9 +22309,8 @@ fn a_context_ending_naturally_starts_a_radio_when_enabled() {
     drive_to_context_end(&mut rt, &ids);
     let cmds = rt.state.host.recorded_commands();
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
-        "a radio context is started after the queue ends"
+        cmds.iter().any(|c| matches!(c, Command::PlayRadio { .. })),
+        "a radio is started (PlayRadio, parking the finished album) after the queue ends"
     );
     assert!(
         rt.state.radio_session,
@@ -22272,7 +22348,7 @@ fn a_radio_starts_with_history_disabled_from_the_finished_context() {
         .iter()
         .rev()
         .find_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .expect("a radio context must start with history disabled");
@@ -22383,11 +22459,11 @@ fn starting_a_new_context_from_the_last_track_starts_no_radio() {
     let prev_now = rt.state.now_playing_id;
     rt.state.apply(&Event::Tick(stopped_tick()));
     rt.state.maybe_start_radio(prev_playing, prev_now);
-    // The only context started is the user's foreign one, no radio batch alongside.
+    // The only context started is the user's foreign one, no radio batch (PlayRadio) alongside.
     let started: Vec<Vec<u32>> = rt.state.host.recorded_commands()[before..]
         .iter()
         .filter_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayContext { ids, .. } | Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .collect();
@@ -22454,7 +22530,7 @@ fn contexts_started_since(rt: &Runtime<State>, from: usize) -> Vec<Vec<u32>> {
     rt.state.host.recorded_commands()[from..]
         .iter()
         .filter_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayContext { ids, .. } | Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .collect()
@@ -22583,20 +22659,19 @@ fn a_live_radio_session_never_starts_a_second_radio() {
     );
 }
 
-// --- Prev at the radio head: return to the context we continued from ------
+// --- Prev at the radio head: return to the parked context (backend park/restore) ---------
 
-/// `at_radio_head` is true ONLY at the first track of a live radio with a
-/// remembered origin and nothing played behind it; it gates Prev's exit-the-radio
-/// behaviour.
+/// `at_radio_head` is true ONLY at the first track of a live radio that PARKED a context, with
+/// nothing played behind it; it gates Prev's exit-the-radio behaviour.
 #[test]
 fn at_radio_head_only_at_the_first_radio_track() {
     let mut s = State::new(PlayerHandle::recording());
     s.radio_session = true;
-    s.radio_origin = vec![1, 2, 3];
+    s.radio_parked = true;
     s.previously_played = Vec::new();
     assert!(
         s.at_radio_head(),
-        "head: a live radio, a remembered origin, and an empty played band"
+        "head: a live radio, a parked context, and an empty played band"
     );
     s.previously_played = vec![(1, 0)];
     assert!(
@@ -22604,9 +22679,9 @@ fn at_radio_head_only_at_the_first_radio_track() {
         "a track played behind us means we walked INTO the radio, not its head"
     );
     s.previously_played = Vec::new();
-    s.radio_origin = Vec::new();
-    assert!(!s.at_radio_head(), "nothing to return to");
-    s.radio_origin = vec![1];
+    s.radio_parked = false;
+    assert!(!s.at_radio_head(), "nothing parked to return to");
+    s.radio_parked = true;
     s.radio_session = false;
     assert!(
         !s.at_radio_head(),
@@ -22614,66 +22689,51 @@ fn at_radio_head_only_at_the_first_radio_track() {
     );
 }
 
-/// `return_from_radio` replays the remembered origin at its LAST track and ends the radio
-/// (clears the queue), so Prev at the head lands where the user was. The toggle pair (the
-/// origin, and the batch we just left) is KEPT so Next can re-enter the same radio.
+/// `return_from_radio` asks the backend to restore the parked context (`ReturnFromRadio`, which
+/// brings back its position AND prev-history) and ends the radio session, KEEPING the remembered
+/// batch so Next can re-enter the SAME radio.
 #[test]
-fn return_from_radio_restores_the_context_at_its_last_track() {
+fn return_from_radio_restores_the_parked_context() {
     let mut s = State::new(PlayerHandle::recording());
     s.radio_session = true;
+    s.radio_parked = true;
     s.radio_context = Some([77u32, 88].into_iter().collect());
     s.radio_order = vec![77, 88];
-    s.radio_origin = vec![10, 11, 12];
     s.return_from_radio();
-    let cmds = s.host.recorded_commands();
     assert!(
-        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
-        "the radio's queue is cleared on the way out"
-    );
-    let played = cmds
-        .iter()
-        .rev()
-        .find_map(|c| match c {
-            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
-            _ => None,
-        })
-        .expect("the remembered origin is replayed");
-    assert_eq!(
-        played,
-        (vec![10, 11, 12], 2),
-        "the origin is restored at its last track"
+        matches!(
+            s.host.recorded_commands().last(),
+            Some(Command::ReturnFromRadio)
+        ),
+        "the backend is asked to restore the parked context"
     );
     assert!(!s.radio_session, "the radio session ended");
-    assert_eq!(
-        s.radio_origin,
-        vec![10, 11, 12],
-        "the origin is kept, so a later Prev can return again"
-    );
+    assert!(!s.radio_parked, "the parked context is consumed on return");
+    assert!(s.radio_context.is_none(), "radio membership is cleared");
     assert_eq!(
         s.radio_order,
         vec![77, 88],
-        "the left radio's batch is kept, so Next can re-enter the SAME radio"
+        "the batch is kept so Next can re-enter the SAME radio"
     );
 }
 
-/// A plain new-context start forgets the album<->radio toggle: once the user plays something
-/// else, there is no origin to return to and no radio to re-enter.
+/// A plain new-context start forgets the album<->radio toggle: no parked context to return to
+/// and no radio to re-enter.
 #[test]
 fn playing_a_plain_context_forgets_the_radio_toggle() {
     let mut s = State::new(PlayerHandle::recording());
-    s.radio_origin = vec![1, 2, 3];
+    s.radio_parked = true;
     s.radio_order = vec![4, 5, 6];
     s.play_context(vec![9, 8, 7], 0);
-    assert!(s.radio_origin.is_empty(), "a plain play forgets the origin");
+    assert!(!s.radio_parked, "a plain play forgets the parked context");
     assert!(
         s.radio_order.is_empty(),
         "a plain play forgets the remembered radio"
     );
 }
 
-/// End to end: a context ends, a radio auto-continues, and Prev at the radio's head returns
-/// to the finished album at its LAST track and ends the radio. The WHOLE album is remembered
-/// (not just its last track), and the toggle pair survives the return.
+/// End to end: a context ends, a radio auto-continues (PARKING the album in the backend), and
+/// Prev at the radio head asks to restore it. The remembered batch survives for a re-enter.
 #[test]
 fn prev_at_the_radio_head_returns_to_the_prior_context() {
     let _g = config::use_test_config_dir();
@@ -22684,36 +22744,25 @@ fn prev_at_the_radio_head_returns_to_the_prior_context() {
         rt.state.radio_session,
         "a radio is live after the context ends"
     );
-    assert_eq!(
-        rt.state.radio_origin, ids,
-        "the whole finished album is the remembered origin, in order"
+    assert!(
+        rt.state.radio_parked,
+        "the finished album is parked under the radio"
     );
     assert!(rt.state.at_radio_head(), "we sit on the first radio track");
 
     let before = rt.state.host.recorded_commands().len();
     rt.state.return_from_radio();
-
-    let played = rt
-        .state
-        .host
-        .recorded_commands()
-        .iter()
-        .skip(before)
-        .rev()
-        .find_map(|c| match c {
-            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
-            _ => None,
-        })
-        .expect("Prev at the head replays the prior context");
-    assert_eq!(
-        played,
-        (ids.clone(), ids.len() as u32 - 1),
-        "the album is restored at its last track"
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().get(before),
+            Some(Command::ReturnFromRadio)
+        ),
+        "Prev at the head restores the parked album"
     );
     assert!(!rt.state.radio_session, "the radio session ended");
-    assert_eq!(
-        rt.state.radio_origin, ids,
-        "the origin is kept so a later Prev can return again"
+    assert!(
+        !rt.state.radio_parked,
+        "the parked context is consumed on return"
     );
     assert!(
         !rt.state.radio_order.is_empty(),
@@ -22721,8 +22770,8 @@ fn prev_at_the_radio_head_returns_to_the_prior_context() {
     );
 }
 
-/// The album<->radio toggle's Next direction: after Prev returns to the album, Next at the
-/// album's end re-enters the SAME radio batch, not a freshly generated, different one.
+/// The album<->radio toggle's Next direction: after Prev returns to the album, Next re-enters
+/// the SAME radio batch via `PlayRadio`, not a freshly generated, different one.
 #[test]
 fn next_after_returning_re_enters_the_same_radio() {
     let _g = config::use_test_config_dir();
@@ -22745,38 +22794,37 @@ fn next_after_returning_re_enters_the_same_radio() {
         .iter()
         .rev()
         .find_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
-        .expect("a context is played");
+        .expect("a radio is played");
     assert_eq!(
         replayed, batch,
-        "the SAME radio batch is replayed, not a different one"
+        "the SAME radio batch is replayed via PlayRadio, not a different one"
     );
 }
 
-/// After returning from the radio to the album's last track, pressing Previous AGAIN is an
-/// ordinary previous-track that steps back into the played history: radio is cleared, so the
-/// Prev handler no longer exits a radio, it sends `Command::Prev`, and the backend (which
-/// restored the album at its last position) has every earlier track behind the cursor. This
-/// is the "I should be able to click Previous again and go into what was played" flow.
+/// After returning from the radio, pressing Previous AGAIN is an ordinary previous-track: the
+/// radio is cleared, so the handler sends `Command::Prev`, and the backend (which restored the
+/// album WITH its real prev-history) walks the tracks actually visited. The prev-history
+/// preservation itself is covered by the core/backend
+/// `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test.
 #[test]
-fn prev_after_returning_from_radio_steps_back_through_the_played_history() {
+fn prev_after_returning_from_radio_is_an_ordinary_previous() {
     let _g = config::use_test_config_dir();
     let (mut rt, ids) = runtime_playing_a_two_track_context();
     rt.state.radio_autoplay = true;
     drive_to_context_end(&mut rt, &ids);
     assert!(rt.state.at_radio_head());
-    // First Prev at the head: return to the album's last track.
-    rt.state.return_from_radio();
-    // The backend restores the album at its last position; the earlier tracks come back as
-    // the played-history band (the backend-level guarantee is covered by the
-    // `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test).
-    let last = ids.len() as u32 - 1;
+    // First Prev at the head: exit the radio (asks the backend to restore the album).
+    rt.state.prev_pressed();
+    // The backend restores the album at its last track and plays it.
+    rt.state
+        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
     rt.state.apply(&Event::Queue(soul_player_host::QueueState {
         up_next_ids: Vec::new(),
         context_ids: Vec::new(),
-        context_pos: last,
+        context_pos: ids.len() as u32 - 1,
         context_len: ids.len() as u32,
         history: ids[..ids.len() - 1]
             .iter()
@@ -22784,47 +22832,38 @@ fn prev_after_returning_from_radio_steps_back_through_the_played_history() {
             .map(|(i, id)| (*id, i as u32))
             .collect(),
     }));
-    rt.state
-        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
-    assert!(
-        !rt.state.previously_played.is_empty(),
-        "the earlier album tracks are back as reachable history"
-    );
     assert!(
         !rt.state.at_radio_head(),
         "radio is cleared, so Prev is no longer a radio exit"
     );
-
-    // The Prev button's handler path: with no radio, a second Prev is a plain previous-track.
+    // A second Prev is a plain previous-track; the backend walks the restored prev-history.
     let before = rt.state.host.recorded_commands().len();
-    if rt.state.at_radio_head() {
-        rt.state.return_from_radio();
-    } else {
-        rt.state.host.send(Command::Prev);
-    }
+    rt.state.prev_pressed();
     assert!(
         matches!(
             rt.state.host.recorded_commands().get(before),
             Some(Command::Prev)
         ),
-        "a second Prev steps back into the played history (an ordinary previous-track)"
+        "a second Prev is an ordinary previous-track"
     );
 }
 
-/// An on-demand "Start radio" remembers its seed as the origin, so Prev at the head returns
-/// to what the user started the radio from, and the batch is remembered for the toggle.
+/// An on-demand "Start radio" parks the current (playing) context so Prev at the head returns
+/// to it, and remembers the batch for the toggle.
 #[test]
 fn start_radio_remembers_the_seed_as_the_return_context() {
     let _g = config::use_test_config_dir();
     let (mut rt, ids) = runtime_playing_a_two_track_context();
-    rt.state.start_radio_from(ids.clone());
+    // Something must be playing for there to be a context to park.
+    rt.state.now_playing_id = Some(ids[0]);
+    rt.state.start_radio_from(ids);
     assert!(
         rt.state.radio_session,
         "a radio starts from a two-track seed in a four-track library"
     );
-    assert_eq!(
-        rt.state.radio_origin, ids,
-        "the seed album is the remembered origin"
+    assert!(
+        rt.state.radio_parked,
+        "the playing context is parked under the radio"
     );
     assert!(
         !rt.state.radio_order.is_empty(),

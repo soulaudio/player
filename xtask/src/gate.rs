@@ -272,9 +272,7 @@ fn deny_offline() -> Result<(), String> {
 }
 
 fn ref_exists(r: &str) -> bool {
-    git(&["rev-parse", "--verify", "--quiet", r])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
+    git(&["rev-parse", "--verify", "--quiet", r]).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// Base ref to diff against: `--base <ref>`, else `origin/main` (-ng branches

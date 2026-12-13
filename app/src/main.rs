@@ -29,6 +29,52 @@ i18n!("locales", fallback = "en");
 #[global_allocator]
 static PROFILE_PROBE: alloc_probe::Counting = alloc_probe::Counting;
 
+// Heap-profiler allocator, compiled in ONLY under `--features dhat-heap` (and never in a test
+// build, which uses the counting probe above). It writes `dhat-heap.json` on a clean quit via
+// `dhat_flush` in the `on_quit` hook; `SOUL_DHAT_SECS` auto-quits for a headless capture. Safe:
+// `dhat::Alloc` is a safe type and the profiler is created/dropped through safe calls, so the
+// crate stays unsafe-free. See docs/perf.md "Memory (RAM) profiling".
+#[cfg(all(not(test), feature = "dhat-heap"))]
+#[global_allocator]
+static DHAT_ALLOC: dhat::Alloc = dhat::Alloc;
+
+/// Holds the live heap [`dhat::Profiler`] (created at the top of `main`) so the `on_quit` hook
+/// can drop it, which is what writes `dhat-heap.json`. A `Mutex<Option<_>>` because rune
+/// fast-exits from inside the event loop (it never returns from `run()`), so the profiler can
+/// only be flushed from a hook, not by `main` returning.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+static DHAT_PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// Log the retained/peak heap and drop the profiler (writing `dhat-heap.json`). Idempotent: a
+/// second call after the profiler is taken just logs current stats. Called from `on_quit`.
+/// Write the retained/peak/total heap figures (`dhat::HeapStats`) to `dhat-stats.txt` in the
+/// cwd (and stderr). Does NOT drop the profiler, so it is safe to call at any time: this is the
+/// RELIABLE headless signal. A Windows GUI-subsystem binary's stderr is often not connected to
+/// a redirected pipe, so the file is the channel that actually survives.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+fn dhat_write_stats() {
+    let stats = dhat::HeapStats::get();
+    let line = format!(
+        "[dhat] retained(curr)={:.1} MiB  peak(max)={:.1} MiB  total={:.1} MiB  curr_blocks={}\n",
+        stats.curr_bytes as f64 / (1024.0 * 1024.0),
+        stats.max_bytes as f64 / (1024.0 * 1024.0),
+        stats.total_bytes as f64 / (1024.0 * 1024.0),
+        stats.curr_blocks,
+    );
+    eprint!("{line}");
+    let _ = std::fs::write("dhat-stats.txt", line.as_bytes());
+}
+
+/// Drop the profiler, which writes `dhat-heap.json` (the per-call-stack attribution). Call ONLY
+/// at a quiescent point (the `on_quit` hook, on the main thread as the app winds down): dropping
+/// it mid-run from a background thread while other threads still allocate through `dhat::Alloc`
+/// deadlocks on dhat's internal state. Headless captures therefore get the NUMBERS (via
+/// [`dhat_write_stats`]) but not the JSON; an interactive quit gets both.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+fn dhat_drop_profiler() {
+    let _ = DHAT_PROFILER.lock().map(|mut g| g.take());
+}
+
 use std::path::PathBuf;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, el, row};
@@ -50,6 +96,7 @@ mod app_location;
 mod arch_tests;
 mod config;
 mod covers;
+mod hidden;
 mod history;
 #[cfg(test)]
 mod i18n_tests;
@@ -210,8 +257,8 @@ pub(crate) struct ScansViewer {
     /// Home/End are the way to jump to the first/last scan). Left reachable for a future toggle.
     pub wrap: bool,
     /// Zoom factor for the shown scan, `1.0` = fit-to-screen. Clamped to
-    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to `1.0` on every open and
-    /// every page change, so each scan view starts at 100%.
+    /// `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]` via [`clamp_scan_zoom`]; reset to [`SCAN_ZOOM_DEFAULT`] on
+    /// every open and every page change, so each scan view starts a touch under the fit.
     pub zoom: f32,
     /// Pan offset (points) of the zoomed scan from centre; only meaningful while zoomed in. Reset
     /// to `[0, 0]` alongside `zoom`.
@@ -224,6 +271,9 @@ pub(crate) struct ScansViewer {
 pub(crate) const SCAN_ZOOM_MIN: f32 = 0.25;
 pub(crate) const SCAN_ZOOM_MAX: f32 = 5.0;
 pub(crate) const SCAN_ZOOM_STEP: f32 = 1.25;
+/// The zoom a scan OPENS and RESETS to: a touch under fit (`1.0`) so the whole scan has a small
+/// breathing margin from the window edges, rather than a 100% contain fit that butts against them.
+pub(crate) const SCAN_ZOOM_DEFAULT: f32 = 0.9;
 
 /// Coerce a scan zoom factor to the legal range: non-finite becomes `1.0` (fit), everything else
 /// clamps to `[SCAN_ZOOM_MIN, SCAN_ZOOM_MAX]`. Pure, so the view, the keyboard and the tests agree.
@@ -235,13 +285,37 @@ pub(crate) fn clamp_scan_zoom(z: f32) -> f32 {
     }
 }
 
-/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at 100% zoom.
+/// The pan offset after a zoom that keeps the content under `anchor` fixed on screen, where
+/// `anchor` is a point relative to the viewport CENTRE (in layout points). The scan is centred and
+/// scaled about its middle, then shifted by `pan` in screen space, so a point sits at
+/// `centre + zoom * content + pan`; holding it fixed as the zoom goes `old -> new` (ratio `r`)
+/// gives `pan' = anchor * (1 - r) + r * pan`. A centre anchor (`[0, 0]`, the keyboard's) reduces to
+/// the plain `pan * r`; the wheel passes the cursor so the scan zooms about the pointer. Pure, so
+/// the view and the tests agree.
+pub(crate) fn scan_zoom_pan(
+    pan: [f32; 2],
+    old_zoom: f32,
+    new_zoom: f32,
+    anchor: [f32; 2],
+) -> [f32; 2] {
+    let r = if old_zoom.is_finite() && old_zoom != 0.0 {
+        new_zoom / old_zoom
+    } else {
+        1.0
+    };
+    [
+        anchor[0] * (1.0 - r) + r * pan[0],
+        anchor[1] * (1.0 - r) + r * pan[1],
+    ]
+}
+
+/// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at the default zoom.
 pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
     s.scans_viewer = Some(ScansViewer {
         album,
         cur,
         wrap: false,
-        zoom: 1.0,
+        zoom: SCAN_ZOOM_DEFAULT,
         pan: [0.0, 0.0],
     });
 }
@@ -318,7 +392,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Left if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::prev_index(vv.cur, len, v.wrap);
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -327,7 +401,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Right if !ctrl => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = scans::next_index(vv.cur, len, v.wrap);
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -336,7 +410,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         Key::Home => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 vv.cur = 0;
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
@@ -347,23 +421,29 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
                 && let Some(vv) = s.scans_viewer.as_mut()
             {
                 vv.cur = len - 1;
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             prefetch_viewer(s);
             true
         }
         // Zoom the shown scan with bare +/=/-/0 (the viewer is a modal, so no text field competes
-        // for them): `+`/`=` in, `-` out, `0` back to 100%. These change zoom only, not the page.
+        // for them): `+`/`=` in, `-` out, `0` back to the open zoom. These change zoom only, not the
+        // page. With no pointer involved they anchor at the viewport CENTRE (`[0, 0]`), so the scan
+        // grows/shrinks about its middle rather than drifting; the wheel anchors at the cursor.
         Key::Text(t) if matches!(t.as_str(), "+" | "=") => {
             if let Some(vv) = s.scans_viewer.as_mut() {
+                let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom * SCAN_ZOOM_STEP);
+                vv.pan = scan_zoom_pan(vv.pan, old, vv.zoom, [0.0, 0.0]);
             }
             true
         }
         Key::Text(t) if t == "-" => {
             if let Some(vv) = s.scans_viewer.as_mut() {
+                let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom / SCAN_ZOOM_STEP);
+                vv.pan = scan_zoom_pan(vv.pan, old, vv.zoom, [0.0, 0.0]);
                 if vv.zoom <= 1.0 {
                     vv.pan = [0.0, 0.0];
                 }
@@ -372,7 +452,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         }
         Key::Text(t) if t == "0" => {
             if let Some(vv) = s.scans_viewer.as_mut() {
-                vv.zoom = 1.0;
+                vv.zoom = SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             true
@@ -457,6 +537,16 @@ pub(crate) fn navigate_to(
     s.open_artist = open_artist;
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
+    // Forward navigation lands at the TOP of the destination, so clear its saved scroll
+    // offset: a detail route (Genre/Album/Artist/Playlist) shares ONE viewport key across
+    // every entity, and the offset registry only updates when you actually scroll, so a
+    // page opened and then left WITHOUT scrolling would otherwise capture a stale offset
+    // from the previously-viewed entity of the same route (genre B inheriting genre A's
+    // depth). Back-navigation restores from the per-entry `NavEntry::scroll_y` snapshot,
+    // not this registry, so it is unaffected.
+    if let Some(key) = scroll::scroll_key_for(route) {
+        scroll::record(key, 0.0);
+    }
     // A fresh visit: the album-detail Scans gallery must re-validate its side set off the UI
     // thread (F-P1), so a side-file-only change since the last visit cannot serve stale.
     s.scan_revalidated.set(false);
@@ -474,6 +564,10 @@ pub(crate) fn navigate_to(
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
+    // The genre-detail track search is scoped to the open genre: clear it on any nav so
+    // the genres-list query never crosses into it, and one genre's track filter never
+    // carries to the next. The genres GRID search (`genre_search`) stays sticky.
+    s.genre_detail_search = rune::TextEdit::new("");
 }
 
 /// The detail back button: pop to the previous location, or, if the stack is
@@ -490,6 +584,8 @@ pub(crate) fn go_back(s: &mut State) {
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
+    // Same as `navigate_to`: the genre-detail track search never survives a navigation.
+    s.genre_detail_search = rune::TextEdit::new("");
     if let Some(prev) = s.nav_history.pop() {
         let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
@@ -507,6 +603,27 @@ pub(crate) fn go_back(s: &mut State) {
             _ => Route::Home,
         };
     }
+}
+
+/// A sidebar tab press: a FRESH top-level entry. Drops the browse back-stack and resets
+/// every grid's search + the Albums filter so the page opens clean, mirroring the old app's
+/// NavBar. Deliberately distinct from `go_back` (which restores a grid's sticky search):
+/// reaching a list by its sidebar tab is a fresh start, reaching it with Back resumes where
+/// you were. ALL FIVE grid searches (albums/artists/genres/tracks/playlists) are cleared
+/// together, so no grid is an exception, plus the genre-detail search for good measure.
+pub(crate) fn navigate_top_level(s: &mut State, route: Route) {
+    s.nav_history.clear();
+    s.genre_search = rune::TextEdit::new("");
+    s.genre_detail_search = rune::TextEdit::new("");
+    s.album_search = rune::TextEdit::new("");
+    s.artist_search = rune::TextEdit::new("");
+    s.library_search = rune::TextEdit::new("");
+    s.playlist_search = rune::TextEdit::new("");
+    s.albums_filters_open = false;
+    s.album_genre_filter.clear();
+    s.playlist_new_buf = rune::TextEdit::new("");
+    s.route = route;
+    s.mobile_show_content = true;
 }
 
 /// Which Settings category the content pane shows, a sub-navigation inside the
@@ -846,6 +963,12 @@ struct State {
     /// ([`playlists::PlaylistStore::load`]). Every mutation
     /// (create/rename/delete/reorder) persists through the store itself.
     playlists: playlists::PlaylistStore,
+    /// Tracks the user has hidden from a specific album's tracklist (Spotify's
+    /// "Hide this song"), loaded from the on-disk store at startup
+    /// ([`hidden::HiddenStore::load`]). A hidden track keeps its (greyed, inert)
+    /// album row but is dropped from the album's play context; it plays normally
+    /// everywhere else. Each hide/show persists through the store itself.
+    hidden: hidden::HiddenStore,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1050,10 +1173,16 @@ struct State {
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
-    /// The Genre-detail in-page search box (ephemeral): filters the open genre's
-    /// track list. Separate from the library search so the two never cross over;
-    /// reset whenever we navigate (see [`navigate_to`]/[`go_back`]).
+    /// The Genres GRID search box: filters the genre tiles by name. Persists across
+    /// navigation so returning to the list restores it (the sticky-search contract).
+    /// A SEPARATE field from [`State::genre_detail_search`] so the list's query never
+    /// crosses into a genre's track search; mirrors `album_search`/`artist_search`,
+    /// where each grid owns its own field.
     genre_search: rune::TextEdit,
+    /// The genre-DETAIL track search box (ephemeral): filters the OPEN genre's track
+    /// list. Reset on every [`navigate_to`]/[`go_back`] so it never carries over from
+    /// the genres list, nor from one genre's tracks to another's.
+    genre_detail_search: rune::TextEdit,
     /// The Albums grid's in-page search box (ephemeral): filters the grid by
     /// album name or artist. Same convention as `genre_search`, reset whenever
     /// we navigate (see [`navigate_to`]/[`go_back`]).
@@ -1072,6 +1201,9 @@ struct State {
     /// Whether the artist detail's "Top Songs" section is expanded past the first
     /// five (toggled by its Show more/less link). Reset when a new artist opens.
     artist_top_expanded: bool,
+    /// Whether the Settings → Updates release notes are expanded past the first few
+    /// lines (toggled by their Show more/less link). Reset when a new update check runs.
+    update_notes_expanded: bool,
     /// Which Settings category the content pane shows (ephemeral; defaults to
     /// `Appearance`). Switched by the settings page's own category rail.
     settings_tab: SettingsTab,
@@ -1106,10 +1238,6 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
-    /// Whether the EQ auto-applies negative headroom (= -(combined peak gain)) so a
-    /// boosted band never clips at output. Default on; persisted. See
-    /// `state_ops::chain_with_headroom`.
-    eq_auto_headroom: bool,
     /// Which artist credits the Artists list groups by (Roon-style Main / Performers /
     /// All-credits). Persisted (Settings -> Appearance); folded into
     /// [`State::artists_fingerprint`] so every artist memo (grid, discography, search)
@@ -1667,6 +1795,20 @@ struct State {
     /// ending and start a radio from the context the user just left. Cleared once
     /// `now_playing_id` reaches it (the swap completed).
     radio_suppress_start: Option<u32>,
+    /// The context a radio CONTINUED from, in natural play order, so Prev at the radio's
+    /// head can return to it: the album/playlist the queue was on when the radio took over
+    /// (auto-continue or Next-at-end), or the seed a "Start radio" acted on. Prev on the
+    /// Whether the backend has a context PARKED under this radio (the album/playlist the radio
+    /// continued from), i.e. `Command::PlayRadio` parked something that `Command::ReturnFromRadio`
+    /// can restore. Gates Prev-at-the-radio-head (see [`at_radio_head`](Self::at_radio_head));
+    /// the backend owns the parked snapshot (position + prev-history), so the app only tracks
+    /// that one IS parked. Cleared on return (consumed) or any plain new-context start.
+    radio_parked: bool,
+    /// The CURRENT (or just-left) radio's ordered batch, so the toggle can re-enter the SAME
+    /// radio: after Prev returns to the album, Next at its end replays THIS batch rather than
+    /// generating a different radio. Set whenever a radio starts; cleared by a plain new-context
+    /// start. Empty = none.
+    radio_order: Vec<u32>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1684,6 +1826,9 @@ impl State {
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
+        // Load the per-album "hidden from album" set from its own on-disk store
+        // (empty if nothing has been hidden yet).
+        let hidden = hidden::HiddenStore::load();
         // Load the persisted listening-history log (if any), pruning anything
         // older than the configured retention window. Disabled by default
         // (opt-in via Settings -> Music Data); a disabled store is inert.
@@ -1761,6 +1906,7 @@ impl State {
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
+            hidden,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -1814,12 +1960,14 @@ impl State {
             pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
+            genre_detail_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),
             albums_filters_open: false,
             tracks_sort_open: false,
             album_genre_filter: std::collections::BTreeSet::new(),
             artist_search: rune::TextEdit::new(""),
             artist_top_expanded: false,
+            update_notes_expanded: false,
             settings_tab: SettingsTab::Appearance,
             active_theme: config::load_active_theme(),
             custom_themes: config::load_custom_themes(),
@@ -1832,7 +1980,6 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
-            eq_auto_headroom: config::load_eq_auto_headroom(),
             artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
             radio_autoplay: config::load_radio_autoplay(),
@@ -1978,6 +2125,8 @@ impl State {
             radio_session: false,
             radio_reasons: std::collections::HashMap::new(),
             radio_suppress_start: None,
+            radio_parked: false,
+            radio_order: Vec::new(),
         }
     }
 
@@ -2472,19 +2621,109 @@ impl State {
         let album = views::albums::resolve_album(&albums, r)?.clone();
         let members: Vec<&TrackView> = album.ids.iter().filter_map(|id| self.track(*id)).collect();
         let discs = soul_player_host::album_tracklist(&members);
+        // The tracks the user has hidden from THIS album: kept in `discs` (still
+        // shown, greyed) but dropped from `play_ids`, so Play-All, a row click,
+        // and auto-advance all skip them while they still play elsewhere.
+        let hidden = self.album_hidden_ids(&album.identity, &album.ids);
         let play_ids: std::rc::Rc<[u32]> = discs
             .iter()
             .flat_map(|d| d.rows.iter().map(|row| row.0))
+            .filter(|id| !hidden.contains(id))
             .collect();
         let total_secs = members.iter().map(|t| t.duration_secs).sum();
         let page = std::rc::Rc::new(views::albums::AlbumPage {
             album,
             discs,
             play_ids,
+            hidden,
             total_secs,
         });
         *self.album_page_cache.borrow_mut() = Some((fp, r.clone(), page.clone()));
         Some(page)
+    }
+
+    /// A track's durable identity for the hidden-from-album store, captured off
+    /// the host exactly as [`views::add_to_playlist::add_track_to_playlist`] does:
+    /// the locator (always), the stable ref, the content audio key (the `0`
+    /// untagged sentinel dropped), and the MBID. `None` when the id resolves to no
+    /// locator (no library open, or it has since vanished).
+    fn capture_hidden(&self, id: u32) -> Option<hidden::TrackKey> {
+        let locator = self.host.locator_of(id)?;
+        Some(hidden::TrackKey {
+            locator,
+            track_ref: self.host.persistent_ref(id),
+            audio_key: self
+                .host
+                .audio_key(id)
+                .filter(|&k| k != 0)
+                .map(soul_player_host::HexU64),
+            mbid: self.host.mbid(id),
+        })
+    }
+
+    /// The set of `member_ids` the user has hidden from the album identified by
+    /// `identity`. Takes the store's O(1) early-out when nothing is hidden for the
+    /// album (the common case), so no track's identity is captured unless the
+    /// album actually has hidden tracks.
+    fn album_hidden_ids(
+        &self,
+        identity: &covers::AlbumIdentity,
+        member_ids: &[u32],
+    ) -> std::collections::HashSet<u32> {
+        let key = hidden::album_key(identity);
+        if self.hidden.is_empty_for(&key) {
+            return std::collections::HashSet::new();
+        }
+        member_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.capture_hidden(id)
+                    .is_some_and(|k| self.hidden.is_hidden(&key, &k))
+            })
+            .collect()
+    }
+
+    /// The play context for `album` as a unit (an album card's Play / Shuffle /
+    /// queue actions), with the tracks hidden from it removed, so playing the
+    /// album from anywhere skips them. Returns the full member list unchanged
+    /// (and allocates no set) when the album has nothing hidden.
+    pub(crate) fn album_play_ids(&self, album: &views::albums::Album) -> Vec<u32> {
+        let hidden = self.album_hidden_ids(&album.identity, &album.ids);
+        if hidden.is_empty() {
+            return album.ids.clone();
+        }
+        album
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !hidden.contains(id))
+            .collect()
+    }
+
+    /// Hide (`hide = true`) or show (`hide = false`) track `id` within the
+    /// currently open album, persisting through the store and dropping the
+    /// memoized album page so the next render recomputes its `play_ids`. A no-op
+    /// if no album is open or the track resolves to no durable identity. Hiding
+    /// does not move the library fingerprint, so the page cache MUST be cleared
+    /// here or the greyed row and the filtered play list would not appear.
+    pub(crate) fn toggle_album_hidden(&mut self, id: u32, hide: bool) {
+        let Some(r) = self.open_album.clone() else {
+            return;
+        };
+        let Some(page) = self.album_page(&r) else {
+            return;
+        };
+        let key = hidden::album_key(&page.album.identity);
+        let Some(track) = self.capture_hidden(id) else {
+            return;
+        };
+        if hide {
+            self.hidden.hide(&key, &track);
+        } else {
+            self.hidden.show(&key, &track);
+        }
+        *self.album_page_cache.borrow_mut() = None;
     }
 
     /// The open album's scan (side-image) model, or `None` when it has no image side
@@ -3240,6 +3479,10 @@ impl State {
                     self.radio_session = false;
                     self.radio_context = None;
                     self.radio_reasons.clear();
+                    // A foreign context displaced the radio: the album<->radio toggle is over,
+                    // so forget the parked return and the remembered batch.
+                    self.radio_parked = false;
+                    self.radio_order.clear();
                 }
                 // A live radio session also ends once none of the tracks it
                 // generated remain anywhere in the live queue: the user stopped the
@@ -3252,6 +3495,8 @@ impl State {
                     self.radio_session = false;
                     self.radio_context = None;
                     self.radio_reasons.clear();
+                    self.radio_parked = false;
+                    self.radio_order.clear();
                 }
                 // While the session is live, keep the upcoming buffer topped up so
                 // the radio never hits a wall (ADR 0001: append via Enqueue, which
@@ -3362,26 +3607,38 @@ impl State {
     /// Build a radio batch similar to what was just played: the track ids plus a
     /// per-id "why it was picked" reason map, or empty when there is no usable
     /// seed / library. Pure-ranked via `radio::rank_and_sample_with_reasons`.
+    /// A radio batch for the end-of-queue AUTO-continue: seed from the JUST-FINISHED context,
+    /// which is always available whether or not the opt-in listening history is enabled, its
+    /// played-tracks band (`previously_played`, oldest-first) plus the track that was playing
+    /// when it ended, newest-first. (History still shapes scoring via `History::stat` and the
+    /// recently-played exclusion, both simply neutral when history is off.) Delegates to
+    /// [`radio_batch_from_seed`](State::radio_batch_from_seed).
     pub(crate) fn radio_batch(
         &self,
         last_now_playing: Option<u32>,
     ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
-        // Seed from the JUST-FINISHED CONTEXT, which is always available whether
-        // or not the opt-in listening history is enabled: its played-tracks band
-        // (`previously_played`, oldest-first) plus the track that was playing when
-        // it ended. Newest-first, deduped, capped at the seed window. The history
-        // log is no longer the seed source (it was empty unless `history_enabled`,
-        // which left the feature inert for default users); it still shapes scoring
-        // via `History::stat` and the recently-played exclusion below, both simply
-        // neutral when history is off.
         let mut seed_ids_ordered: Vec<u32> = Vec::new();
         if let Some(id) = last_now_playing {
             seed_ids_ordered.push(id);
         }
         seed_ids_ordered.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        self.radio_batch_from_seed(&seed_ids_ordered)
+    }
+
+    /// A radio batch seeded from an EXPLICIT ordered set of track ids, the shared core of
+    /// both the auto-continue ([`radio_batch`](State::radio_batch)) and the on-demand "Start
+    /// radio" from a track/album/artist ([`start_radio_from`](State::start_radio_from)). Takes
+    /// the first [`RADIO_SEED_WINDOW`] distinct resolvable tracks, scores the library against
+    /// their artists/genres/decades, excludes the seed + recently-played, and (for a
+    /// single-source seed) stays on that source.
+    pub(crate) fn radio_batch_from_seed(
+        &self,
+        seed_ids: &[u32],
+    ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
         let mut seen = std::collections::HashSet::new();
-        let seed_tracks: Vec<&TrackView> = seed_ids_ordered
-            .into_iter()
+        let seed_tracks: Vec<&TrackView> = seed_ids
+            .iter()
+            .copied()
             .filter(|id| seen.insert(*id))
             .filter_map(|id| self.track(id))
             .take(RADIO_SEED_WINDOW)
@@ -3411,10 +3668,25 @@ impl State {
         }
         let recent_ids: std::collections::HashSet<u32> =
             self.recently_played(40).iter().map(|t| t.id).collect();
+        // Scope candidates to the seed's SOURCE: a radio seeded from local tracks stays
+        // local, one seeded from a single remote host stays on that host, so a local album
+        // never continues into remote tracks (or vice versa). Only a unanimous seed source
+        // imposes a scope; a mixed (local + remote) seed leaves the whole library in play.
+        // `seed_tracks` is non-empty here (checked above).
+        let seed_source = seed_tracks[0].remote_source.as_deref();
+        let scoped = seed_tracks
+            .iter()
+            .all(|t| t.remote_source.as_deref() == seed_source);
+        // `rank_and_sample_with_reasons` returns indices into `candidates`; after filtering,
+        // keep each candidate's ORIGINAL library index so picks resolve back to the right track.
+        let mut cand_lib_idx: Vec<usize> = Vec::new();
         let candidates: Vec<radio::RadioCandidate> = self
             .library
             .iter()
-            .map(|t| {
+            .enumerate()
+            .filter(|(_, t)| !scoped || t.remote_source.as_deref() == seed_source)
+            .map(|(i, t)| {
+                cand_lib_idx.push(i);
                 let stat = t.uid.as_ref().and_then(|r| self.history.history().stat(r));
                 radio::RadioCandidate {
                     artist_key: t
@@ -3441,8 +3713,8 @@ impl State {
         );
         let mut ids = Vec::with_capacity(picks.len());
         let mut reasons = std::collections::HashMap::new();
-        for (i, reason) in picks {
-            let track = &self.library[i];
+        for (ci, reason) in picks {
+            let track = &self.library[cand_lib_idx[ci]];
             ids.push(track.id);
             if let Some(text) = reason.and_then(|r| radio_reason_text(r, track)) {
                 reasons.insert(track.id, text);
@@ -3478,6 +3750,23 @@ impl State {
         self.host.send(Command::PlayContext { ids, start });
     }
 
+    /// Play a SPECIFIC track the user clicked within a list (the track row, or a track's
+    /// context-menu Play), starting the whole list as the context from that track. Core seats
+    /// `start` as a PLAY-ORDER position, so under shuffle a plain [`play_context`] would land on
+    /// the wrong track (play-order position `start` maps to some other natural index). Fix it
+    /// WITHOUT a core change: play the exact track in linear order, then re-enable shuffle, which
+    /// anchors to the now-current track, so the clicked track plays and the rest keeps shuffling
+    /// (the Spotify behavior). With shuffle off this is just [`play_context`].
+    pub(crate) fn play_track_in_context(&mut self, ids: Vec<u32>, start: u32) {
+        if self.shuffle {
+            self.host.send(Command::SetShuffle(false));
+            self.play_context(ids, start);
+            self.host.send(Command::SetShuffle(true));
+        } else {
+            self.play_context(ids, start);
+        }
+    }
+
     /// Like [`play_context`](State::play_context) but shuffled (the context-menu
     /// Shuffle). Shuffle picks its own first track, so there is no single id to
     /// suppress the radio against; the reset (end the radio + clear the queue) still
@@ -3508,7 +3797,90 @@ impl State {
         self.radio_session = false;
         self.radio_context = None;
         self.radio_reasons.clear();
+        // A plain new context forgets the album<->radio toggle: nothing to return to and no
+        // remembered radio to re-enter. (The backend drops its parked snapshot on the same
+        // new-context command.)
+        self.radio_parked = false;
+        self.radio_order.clear();
         self.host.send(Command::ClearQueue);
+    }
+
+    /// Start a radio ON DEMAND, seeded from `seed_ids` (a single track, or an album's/artist's
+    /// tracks). Ends any current context + radio and clears the manual queue (like a fresh
+    /// play), then plays a generated similar-tracks batch as a radio session. A no-op if the
+    /// seed yields no candidates (e.g. a one-track or single-source library with nothing
+    /// similar). Mirrors the end-of-queue auto-radio setup in [`maybe_start_radio`].
+    pub(crate) fn start_radio_from(&mut self, seed_ids: Vec<u32>) {
+        let (ids, reasons) = self.radio_batch_from_seed(&seed_ids);
+        if ids.is_empty() {
+            return;
+        }
+        self.install_radio(ids, reasons);
+    }
+
+    /// Install `batch` as a LIVE radio session via [`Command::PlayRadio`], which PARKS whatever
+    /// is playing (its position + prev-history) in the backend so Prev at the radio head can
+    /// restore it. Records the batch (ordered, so the toggle can re-enter the SAME radio), the
+    /// membership set + reasons, suppresses the end-of-queue heuristic until the first batch
+    /// track is live, and advances the seed. The one place a radio is put on the deck: the
+    /// on-demand start, the end-of-queue auto-continue, and the re-enter path all route here.
+    fn install_radio(&mut self, batch: Vec<u32>, reasons: std::collections::HashMap<u32, String>) {
+        // We can return to the current context iff something is actually playing; the backend
+        // parks it under the radio. (It parks nothing from an idle deck, so neither do we.)
+        self.radio_parked = self.now_playing_id.is_some() || self.context_len > 0;
+        self.radio_suppress_start = batch.first().copied();
+        self.radio_context = Some(batch.iter().copied().collect());
+        self.radio_reasons = reasons;
+        self.radio_order = batch.clone();
+        self.radio_session = true;
+        self.host.send(Command::PlayRadio { ids: batch });
+        self.radio_seed = self
+            .radio_seed
+            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
+
+    /// Start a radio continuation of the CURRENT context on demand: Next pressed at the end of
+    /// the queue when radio-autoplay is on (and no radio is remembered to re-enter). Seeds from
+    /// the current track + recently played (the same seed the end-of-queue auto-radio uses),
+    /// but triggered explicitly rather than waiting for the track to finish, so Next at the
+    /// last track flows straight into radio instead of doing nothing.
+    pub(crate) fn start_radio_continuation(&mut self) {
+        let mut seed: Vec<u32> = Vec::new();
+        if let Some(id) = self.now_playing_id {
+            seed.push(id);
+        }
+        seed.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        self.start_radio_from(seed);
+    }
+
+    /// Re-enter the SAME radio we returned from (the album<->radio toggle's Next direction):
+    /// Next at the end of a restored album replays the remembered batch rather than generating
+    /// a different radio. A no-op without a remembered batch (callers gate on
+    /// [`has_radio_to_resume`](Self::has_radio_to_resume)). Per-track reasons are not
+    /// regenerated (the badges simply return once the session tops up).
+    pub(crate) fn resume_radio(&mut self) {
+        if self.radio_order.is_empty() {
+            return;
+        }
+        let batch = self.radio_order.clone();
+        self.install_radio(batch, std::collections::HashMap::new());
+    }
+
+    /// Whether Next at the end should RE-ENTER a remembered radio instead of starting a fresh
+    /// one: true only after Prev returned from a radio (its batch is remembered) and nothing
+    /// else has been played since. Lets the Next control keep the album<->radio toggle.
+    pub(crate) fn has_radio_to_resume(&self) -> bool {
+        !self.radio_session && !self.radio_order.is_empty()
+    }
+
+    /// Whether the Next control has a REAL next track to advance to: a manually queued track, a
+    /// later track in the current context, or a repeat-all wrap. At the natural end of a
+    /// non-repeating queue this is false and core's `next` is a no-op, so the transport either
+    /// greys Next out, or (when radio-autoplay is on) turns Next into "start radio" instead.
+    pub(crate) fn has_next_track(&self) -> bool {
+        !self.up_next.is_empty()
+            || (self.repeat == RepeatMode::All && self.context_len > 0)
+            || self.context_pos + 1 < self.context_len
     }
 
     fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {
@@ -3519,32 +3891,90 @@ impl State {
         if self.radio_suppress_start.is_some() {
             return;
         }
+        // Never re-arm while a radio is already the thing playing: a live session
+        // continues by TOPPING UP (`maybe_top_up_radio`), never by starting a second
+        // radio on top of itself. Guards against a radio's own end-of-batch stop (if
+        // the top-up ever fell behind) spawning a nested session.
+        if self.radio_session {
+            return;
+        }
         // Must be a genuine Playing -> Stopped transition. `self.playing` is false
         // for both Paused and Stopped, so checking `!self.playing` would spuriously
-        // fire on a pause of the context's last track. This heuristic relies on the
-        // last Queue snapshot (context_len/context_pos/up_next) still being valid by
-        // the time the Stopped Tick lands; a backend `Ended` event would be the
-        // clean long-term fix.
+        // fire on a pause of the context's last track.
         let just_stopped = prev_playing && self.play_state == PlayState::Stopped;
+        // The deck must have actually EMPTIED, not advanced. At a natural queue-end the
+        // backend's Stopped tick clears now-playing to `None` (it collapses user-Stop and
+        // queue-end into the same headless tick); a parked-on-last-track backend would
+        // instead leave it unchanged. EITHER is an end. But if now-playing has moved to a
+        // DIFFERENT track, something started playing (a context swap, an auto-advance),
+        // which is NOT the queue ending, even if a stale end-of-context Queue snapshot is
+        // briefly still live. This makes the swap case robust on its own, not only via the
+        // `radio_suppress_start` guard above: the two together mean a user starting a new
+        // album on the last track can never trip the radio. (A backend `Ended` event would
+        // be the clean long-term fix; this reads the signals we have.)
+        let deck_emptied = self.now_playing_id.is_none() || self.now_playing_id == prev_now_playing;
+        // The last Queue snapshot must show the context genuinely exhausted: nothing
+        // manually queued, a real context, the current position at its last track, and
+        // not repeating (repeat-all never ends).
         let queue_ended = self.up_next.is_empty()
             && self.context_len > 0
             && self.context_pos + 1 >= self.context_len
             && self.repeat != RepeatMode::All;
-        if !(self.radio_autoplay && just_stopped && queue_ended) {
+        if !(self.radio_autoplay && just_stopped && deck_emptied && queue_ended) {
+            return;
+        }
+        // If we RETURNED from a radio and then let the album play out again, re-enter the
+        // SAME radio (the toggle), not a freshly generated, different one.
+        if self.has_radio_to_resume() {
+            self.resume_radio();
             return;
         }
         let (ids, reasons) = self.radio_batch(prev_now_playing);
         if ids.is_empty() {
             return;
         }
-        self.radio_context = Some(ids.iter().copied().collect());
-        self.radio_reasons = reasons;
-        self.radio_session = true;
-        self.host.send(Command::PlayContext { ids, start: 0 });
-        // Advance the seed so the next batch (reseed) differs.
-        self.radio_seed = self
-            .radio_seed
-            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+        // `install_radio` sends `PlayRadio`, which parks the album that just finished (its
+        // position + prev-history) in the backend, so Prev at the radio head restores it whole.
+        self.install_radio(ids, reasons);
+    }
+
+    /// At the FIRST track of a live radio that PARKED a context, with nothing played behind the
+    /// current track (the radio's head). Pressing Prev here EXITS the radio, restoring the parked
+    /// context, rather than dead-ending or restarting the head track. The empty played-band pins
+    /// "the head": one track into the radio it is non-empty and Prev walks back WITHIN the radio.
+    pub(crate) fn at_radio_head(&self) -> bool {
+        self.radio_session && self.radio_parked && self.previously_played.is_empty()
+    }
+
+    /// Exit a radio from its head: ask the backend to restore the context it parked under the
+    /// radio ([`Command::ReturnFromRadio`]), which brings back the position AND the prev-history,
+    /// so Prev afterwards walks the tracks actually visited before the radio. KEEPS the remembered
+    /// batch so Next at the restored album's end re-enters the SAME radio (the toggle). A no-op if
+    /// nothing is parked (callers gate on [`at_radio_head`](Self::at_radio_head)).
+    pub(crate) fn return_from_radio(&mut self) {
+        if !self.radio_parked {
+            return;
+        }
+        self.host.send(Command::ReturnFromRadio);
+        self.radio_session = false;
+        self.radio_parked = false;
+        self.radio_context = None;
+        self.radio_reasons.clear();
+        // The restored album plays its last track immediately, so clear the radio's swap guard;
+        // `radio_order` stays so Next can re-enter this radio.
+        self.radio_suppress_start = None;
+    }
+
+    /// Handle the Prev transport control: at a radio head, EXIT to the parked album
+    /// ([`return_from_radio`]); anywhere else the ordinary previous-track. No special walk-back
+    /// logic is needed because the backend restores the album's prev-history on return, so a
+    /// subsequent Prev steps through the tracks actually visited, natively.
+    pub(crate) fn prev_pressed(&mut self) {
+        if self.at_radio_head() {
+            self.return_from_radio();
+        } else {
+            self.host.send(Command::Prev);
+        }
     }
 
     /// Whether the generated radio set still overlaps the live queue (the
@@ -3637,6 +4067,10 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     // at the same song across the renumber (a ghost clears it, which at worst lets
     // the next Tick lift the guard early, harmless).
     s.radio_suppress_start = s.radio_suppress_start.and_then(&map);
+    // The remembered radio batch (re-entered on Next after a return) translates id-by-id,
+    // dropping any now-gone (a ghost can't be played anyway). The parked album the toggle
+    // returns to lives in the backend, which remaps its own queue on the same swap.
+    s.radio_order = s.radio_order.iter().filter_map(|id| map(*id)).collect();
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and
@@ -3734,6 +4168,20 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
         .collect();
     s.source_toast_dismissed
         .retain(|k| still_unavailable.contains(k));
+    // Warm-start cache: mirror this authoritative library's local index bytes to disk OFF the
+    // UI thread, so the NEXT launch can publish the library before its rescan runs (see the
+    // startup `warm_publish` path). Best-effort; the bytes already exist in the host's store
+    // (no recompute), this only writes them. This is the terminal update for EVERY path
+    // (startup, a Sources edit, and the live filesystem watcher), so a background change keeps
+    // the cache fresh too. Running app only (`app_handle` set); headless tests exercise persist
+    // / publish directly.
+    if s.app_handle.is_some() {
+        let host = s.host.clone();
+        std::thread::spawn(move || config::persist_library_index(&host.local_index_bytes()));
+    }
+    // Kick the off-thread album/artist grouping for the fresh library so the next visit to
+    // Albums/Artists is a warm cache hit, not a skeleton (see `prewarm_browse`).
+    prewarm_browse(s);
 }
 
 // ── Missing files review sub-view actions (Task 9) ───────────────────────────
@@ -4119,7 +4567,8 @@ pub(crate) fn apply_and_save(s: &mut State, up: WatchUpdate) {
     config::save_sources_enabled(&entries);
     // The rescan this mutation triggered already persisted each root's identity
     // durably (persist before publish) and scheduled its metadata flush through the
-    // host's `ScanStatePersister`, so there is nothing to save here any more.
+    // host's `ScanStatePersister`, so there is nothing to save here any more. (The
+    // warm-start index cache is written in `apply_watch`, the terminal update this calls.)
 }
 
 /// Whether to pre-warm the output device at startup (see [`apply_startup_scan`]). Pre-warm
@@ -4189,6 +4638,29 @@ pub(crate) fn scan_in_background(
     }
 }
 
+/// Warm-start preamble for the startup scan: publish the persisted library index (if any)
+/// for `roots` as the FIRST streaming partial, so the restored library is browsable
+/// immediately instead of waiting for the (warm) rescan that follows. Returns whether it
+/// published anything: `false` on a first-ever launch (no cache) or when the cache is an
+/// unreadable stale format, in which case the subsequent rescan fills the library as usual.
+/// See [`config::load_library_index`] / `PlayerHandle::publish_index_bytes`.
+pub(crate) fn warm_publish(
+    host: &PlayerHandle,
+    roots: &[PathBuf],
+    on_partial: &mut dyn FnMut(Vec<soul_player_host::TrackView>),
+) -> bool {
+    let cached = config::load_library_index(roots);
+    if cached.is_empty() {
+        return false;
+    }
+    let views = host.publish_index_bytes(cached);
+    if views.is_empty() {
+        return false;
+    }
+    on_partial(views);
+    true
+}
+
 /// Like [`scan_in_background`], but STREAMING: `op` is handed an `on_partial` callback
 /// it invokes with the growing library views as each source folder finishes baking, so
 /// the UI fills in folder-by-folder DURING the scan. Each partial is marshalled to the
@@ -4254,12 +4726,35 @@ pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackVie
     if views.len() < s.library.len() {
         return;
     }
+    let was_empty = s.library.is_empty();
     s.library = views;
     // A streaming partial: keep durable cover textures so on-screen covers don't flicker (#534).
     // NOT settled: more partials (and then the terminal `apply_watch`) are still
     // coming, so this must not re-roll the Home seed. Re-rolling here would
     // reshuffle Home's picks on every partial while the scan is still running.
     reapply_sort(s, true, false);
+    // The FIRST content to land (a warm-start publish, or a cold scan's first folder): kick
+    // the off-thread browse grouping now so the first visit to Albums/Artists is warm, not a
+    // skeleton. Only on the empty -> non-empty edge, so a streaming scan does not re-schedule
+    // it on every partial (the terminal `apply_watch` re-warms once the library is settled).
+    if was_empty {
+        prewarm_browse(s);
+    }
+}
+
+/// Kick the off-thread album + artist grouping builds for the CURRENT library, so the first
+/// visit to Albums/Artists is a warm cache hit (an instant grid) instead of a skeleton that
+/// fills in a frame or two later. The `*_ready` accessors schedule the build on the warm pool
+/// and return immediately; `pump_warm` lands it (usually before the user navigates). A no-op
+/// when the warmer is unwired (headless tests / command handlers build synchronously on
+/// demand, so there is nothing to pre-warm) or the library is empty. Cheap on an unchanged
+/// library: `grouped_*_ready` is then a cache hit, scheduling nothing.
+fn prewarm_browse(s: &State) {
+    if !s.warmer.is_wired() || s.library.is_empty() {
+        return;
+    }
+    let _ = s.grouped_albums_ready();
+    let _ = s.grouped_artists_ready();
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources
@@ -5538,14 +6033,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Rune's default OS-accent ring.
     cx.focus_ring(2.0, 2.0, p.primary);
 
-    // The root's committed width this frame (= the window width). The first
-    // frame has no prior layout to read, so it falls back to a desktop width,
-    // a one-frame settle, invisible in the running app.
-    let window_w = cx
+    // The root's committed size this frame (= the window size). The first frame has no prior
+    // layout to read, so it falls back to a desktop size, a one-frame settle, invisible in the
+    // running app. The width drives the responsive viewport; the scans viewer also reads the
+    // height, to anchor its cursor-zoom at the pointer's offset from the window centre.
+    let window_wh = cx
         .layout_size("app-root")
-        .map(|size| size[0])
-        .filter(|w| *w > 0.0)
-        .unwrap_or(1100.0);
+        .filter(|size| size[0] > 0.0 && size[1] > 0.0)
+        .unwrap_or([1100.0, 720.0]);
+    let window_w = window_wh[0];
     // The app-wide responsive handle for this frame, derived once from the
     // committed root width. Consumers read `vp.is_mobile()` instead of comparing
     // against a breakpoint literal (enforced by the arch test). `mobile` stays a
@@ -5663,7 +6159,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
     overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
-    overlays.extend(views::scans::overlay(s, &p, scale));
+    overlays.extend(views::scans::overlay(s, &p, scale, window_wh));
     overlays.extend(views::cover_viewer::overlay(s, &p, cx));
     overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));
@@ -6685,6 +7181,12 @@ mod scenes;
 pub(crate) use scenes::*;
 
 fn main() -> anyhow::Result<()> {
+    // Start heap profiling FIRST (before any app allocation) when built with `--features
+    // dhat-heap`, so `dhat::Alloc` captures everything. Flushed in the `on_quit` hook.
+    #[cfg(all(not(test), feature = "dhat-heap"))]
+    {
+        *DHAT_PROFILER.lock().expect("dhat profiler mutex") = Some(dhat::Profiler::new_heap());
+    }
     // Reattach to the launching terminal's console (Windows GUI subsystem has none of
     // its own), so `--version` / `--help` and any error printed below reach the
     // terminal the user ran us from. No-op off Windows and when launched from Explorer
@@ -7157,6 +7659,14 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .on_quit(|s: &mut State, _tx: &mut Tx| {
+            // Write the heap numbers + the JSON attribution before rune fast-exits (dhat-heap
+            // builds only). This runs on the main thread as the app winds down, the one
+            // quiescent point where dropping the profiler is safe.
+            #[cfg(all(not(test), feature = "dhat-heap"))]
+            {
+                dhat_write_stats();
+                dhat_drop_profiler();
+            }
             flush_on_exit(s);
             // A confirmed uninstall goes once nothing will write again.
             uninstall::finish();
@@ -7184,6 +7694,26 @@ fn main() -> anyhow::Result<()> {
         });
     let ah = app.handle();
     let _ = media_ah_cell.set(app.handle());
+    // Headless heap-profile capture (dhat-heap builds only): if `SOUL_DHAT_SECS` is set, quit
+    // cleanly after that many seconds so the library has loaded and settled to idle, triggering
+    // the `on_quit` flush that writes dhat-heap.json. A clean `tx.quit()` (not a kill) is required
+    // because the profile is only written from the quit hook.
+    #[cfg(all(not(test), feature = "dhat-heap"))]
+    if let Some(secs) = std::env::var("SOUL_DHAT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            // Write the heap NUMBERS (safe from any thread) and exit cleanly. We do NOT drop the
+            // profiler here (that would deadlock mid-run, see `dhat_drop_profiler`), so the
+            // headless capture yields dhat-stats.txt but not the JSON. `process::exit` rather
+            // than `tx.quit()`: a quit posted from a background thread is not reliably drained on
+            // the fast-exit app.
+            dhat_write_stats();
+            std::process::exit(0);
+        });
+    }
     // kill / Ctrl-C / a closed terminal quit like ⌘Q (quit hooks run, no crash report).
     // The signal thread was spawned early (before app construction); wire the app
     // quit action now that the handle exists.
@@ -7257,13 +7787,22 @@ fn main() -> anyhow::Result<()> {
                     .filter(|x| matches!(x.kind, soul_player_host::SourceKind::Local { .. }))
                     .map(|x| x.path.clone())
                     .collect();
+                let warm_roots = local_roots.clone();
                 mark_sources_scanning(s, local_roots);
-                // Streaming: the restored library fills in folder-by-folder as the scan
-                // runs (each folder's partial lands via `apply_partial`), instead of
-                // appearing all at once when the whole scan completes.
+                // Warm start + streaming. FIRST, publish the persisted library index as partial
+                // #0 so the restored library is browsable in ~tens of ms instead of staying an
+                // empty skeleton until the whole rescan finishes: a restored root is WARM (it has
+                // a persisted scan cache), and a warm root emits no streaming previews (its id
+                // reconciliation needs the whole file set), so without this the library only
+                // appears when the rescan completes. THEN the authoritative streaming rescan runs,
+                // reconciling any changes in place. A first-ever launch has no cache, so the warm
+                // publish is a no-op and the COLD scan streams folder-by-folder as before.
                 scan_in_background_streaming(
                     s,
-                    |host, on_partial| host.rescan_sources_streaming(on_partial),
+                    move |host, on_partial| {
+                        warm_publish(host, &warm_roots, on_partial);
+                        host.rescan_sources_streaming(on_partial)
+                    },
                     apply_partial,
                     apply_startup_scan,
                     startup_scan_failed,

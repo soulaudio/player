@@ -224,9 +224,10 @@ const GENRE_TILE_H: f32 = 64.0;
 const DETAIL_ROW_EST_H: f32 = 40.0;
 
 pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
-    // A per-page search box above the grid, matching the old app's Genres page
-    // (and the Albums/Artists grids). Reuses `genre_search` (which resets on
-    // nav, so it never leaks between this list and a genre's detail page).
+    // A per-page search box above the grid, matching the old app's Genres page (and the
+    // Albums/Artists grids). `genre_search` is the GRID's own field, SEPARATE from the
+    // genre-detail's `genre_detail_search`, so the list query never crosses into a genre's
+    // track search; it persists across navigation (restored on return to the list).
     let q = s.genre_search.text.to_lowercase();
     // Grouping is MEMOIZED (see `State::grouped_genres`); search narrows it to a
     // list of INDICES, never cloning the genre list per frame.
@@ -337,7 +338,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         detail_is_mobile(cx, "genre-detail"),
     );
 
-    let q = s.genre_search.text.to_lowercase();
+    let q = s.genre_detail_search.text.to_lowercase();
     // This genre's `(library indices, ids)`, filtered by `q` and ordered by the shared
     // Tracks sort, MEMOIZED by (library fingerprint, genre, query, loudness sort) so a
     // big genre ("Rock" can be most of the library) is not re-filtered and re-collected
@@ -353,13 +354,14 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         show_artist: true,
         show_album: true,
         width,
+        album_hidden: None,
     };
     let search = crate::views::library::search_box(
-        &s.genre_search,
+        &s.genre_detail_search,
         "genre-search",
         t!("genre.searchPlaceholder").to_string(),
         p,
-        |st: &mut State| &mut st.genre_search,
+        |st: &mut State| &mut st.genre_detail_search,
     );
     // The search sits in the shared top bar beside the Sort toggle, exactly as the Tracks
     // page does, reusing the same `loudness_sort` state + pills so sorting is one control.
@@ -728,6 +730,63 @@ mod tests {
         assert!(
             !labels.contains(&"Rock".to_string()) && !labels.contains(&"Electronic".to_string()),
             "non-matching genres are filtered out, got: {labels:?}"
+        );
+    }
+
+    /// REGRESSION: the Genres LIST search and the genre-DETAIL track search are SEPARATE
+    /// fields, so a query typed on the list ("indie") never crosses into a genre's track
+    /// search when you open it, and one genre's track filter never carries to the next.
+    /// The list (grid) search stays sticky across navigation (the "restore on return"
+    /// contract); only the per-genre detail search resets. Mirrors the user-reported bug:
+    /// search "indie" on Genres, open a genre, the track search still said "indie".
+    #[test]
+    fn the_list_search_never_crosses_into_a_genre_detail_search() {
+        let _locale = crate::config::use_test_locale("en");
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![tv(1, Some("Rock")), tv(2, Some("Jazz"))];
+        s.route = crate::Route::Genres;
+
+        // Type a query into the GENRES LIST (grid) search, then open a genre's detail the
+        // way clicking a tile does.
+        s.genre_search = rune::TextEdit::new("indie");
+        crate::navigate_to(
+            &mut s,
+            crate::Route::Genre,
+            None,
+            None,
+            Some("Rock".to_string()),
+            None,
+        );
+        assert_eq!(
+            s.genre_detail_search.text, "",
+            "the genre-detail track search must not inherit the genres-list query"
+        );
+        assert_eq!(
+            s.genre_search.text, "indie",
+            "the genres grid search persists (sticky) so returning to the list restores it"
+        );
+
+        // A track search WITHIN one genre must not carry to the next genre opened.
+        s.genre_detail_search = rune::TextEdit::new("foo");
+        crate::navigate_to(
+            &mut s,
+            crate::Route::Genre,
+            None,
+            None,
+            Some("Jazz".to_string()),
+            None,
+        );
+        assert_eq!(
+            s.genre_detail_search.text, "",
+            "opening a different genre resets the per-genre track search"
+        );
+
+        // Going back also clears the per-genre track search (never a stale filter).
+        s.genre_detail_search = rune::TextEdit::new("bar");
+        crate::go_back(&mut s);
+        assert_eq!(
+            s.genre_detail_search.text, "",
+            "go_back clears the per-genre track search too"
         );
     }
 

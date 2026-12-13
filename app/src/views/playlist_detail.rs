@@ -486,6 +486,7 @@ fn entry_row(
                     show_artist: true,
                     show_album: false,
                     width: RowWidth::Standard,
+                    album_hidden: None,
                 },
                 scale,
                 &format!("playlist-row-{i}"),

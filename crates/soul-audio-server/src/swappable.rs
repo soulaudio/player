@@ -161,6 +161,10 @@ impl IndexPort for SwappableIndex {
         self.current.load().locate(track_id)
     }
 
+    fn lyrics_for(&self, track_id: u32) -> Option<soul_player_backend::lyrics_dto::LyricsDto> {
+        self.current.load().lyrics_for(track_id)
+    }
+
     fn bytes_and_version(&self) -> anyhow::Result<(Vec<u8>, IndexVersion)> {
         // ONE load: the bytes and the version always come from the same
         // `Arc<CoreIndex>`, so they can never disagree even if a rescan

@@ -58,6 +58,11 @@ fn playback_group(shuffle: bool) -> Vec<Entry> {
         t!("library.addToQueue").to_string(),
         &icons::LIST_END,
     ));
+    group.push(item(
+        "start-radio",
+        t!("library.startRadio").to_string(),
+        &icons::RADIO,
+    ));
     group
 }
 
@@ -105,7 +110,12 @@ fn flatten(groups: Vec<Vec<Entry>>) -> Vec<Entry> {
 /// A track's menu: playback, Add to playlist, navigation (Go to artist / album, each only when
 /// the track carries that metadata), then the file group (Open containing folder), OMITTED for a
 /// remote track.
-fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entry> {
+fn track_menu_items(
+    remote: bool,
+    has_artist: bool,
+    has_album: bool,
+    album_hidden: Option<bool>,
+) -> Vec<Entry> {
     let mut nav = Vec::new();
     if has_artist {
         nav.push(go_to_artist_item());
@@ -117,6 +127,22 @@ fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entr
             &icons::DISC,
         ));
     }
+    // "Hide from album" / "Show in album", only on the album detail page (where
+    // `album_hidden` is `Some(..)`); its own group, between navigation and the
+    // file group, mirroring Spotify's placement.
+    let hide = match album_hidden {
+        Some(false) => vec![item(
+            "hide-from-album",
+            t!("track.hideFromAlbum").to_string(),
+            &icons::EYE_OFF,
+        )],
+        Some(true) => vec![item(
+            "show-in-album",
+            t!("track.showInAlbum").to_string(),
+            &icons::EYE,
+        )],
+        None => Vec::new(),
+    };
     let folder = if remote {
         Vec::new()
     } else {
@@ -126,6 +152,7 @@ fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entr
         playback_group(false),
         vec![add_to_playlist_item()],
         nav,
+        hide,
         folder,
     ])
 }
@@ -183,8 +210,9 @@ fn menu_items(target: &MenuTarget) -> Vec<Entry> {
             remote,
             artist,
             album,
+            album_hidden,
             ..
-        } => track_menu_items(*remote, artist.is_some(), album.is_some()),
+        } => track_menu_items(*remote, artist.is_some(), album.is_some(), *album_hidden),
         MenuTarget::Album {
             remote,
             artist,
@@ -246,6 +274,11 @@ pub(crate) enum MenuTarget {
         remote: bool,
         artist: Option<String>,
         album: Option<AlbumRef>,
+        /// The track's "hidden from album" state when this menu was opened from the
+        /// album detail page, else `None`: `None` shows no hide/show item (every
+        /// other surface), `Some(false)` shows "Hide from album", `Some(true)"`
+        /// shows "Show in album". See [`crate::views::track_row::TrackRow`].
+        album_hidden: Option<bool>,
     },
     Album {
         ids: Rc<[u32]>,
@@ -427,24 +460,48 @@ fn run_item(st: &mut State, id: &str) {
     };
     let ids = target.ids().clone();
     match id {
-        "play" => {
-            let start = match &target {
-                MenuTarget::Track { start, .. } => *start,
-                _ => 0,
-            };
-            st.play_context(ids.to_vec(), start);
-        }
+        "play" => match &target {
+            // A specific track: seat the exact track even under shuffle (see
+            // `play_track_in_context`). An entity (album/artist/playlist): play from the top.
+            MenuTarget::Track { start, .. } => st.play_track_in_context(ids.to_vec(), *start),
+            _ => st.play_context(ids.to_vec(), 0),
+        },
         "shuffle" => {
             st.play_shuffled(ids.to_vec());
         }
-        "play-next" => match &target {
-            MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
-            _ => play_next_all(st, &ids),
-        },
-        "enqueue" => match &target {
-            MenuTarget::Track { id, .. } => st.host.send(Command::Enqueue(*id)),
-            _ => enqueue_all(st, &ids),
-        },
+        "play-next" => {
+            // Core's `play_next` only buffers onto the manual band; from a full stop it would
+            // leave the song queued but silent. Start the first queued track if idle.
+            let was_idle = st.now_playing_id.is_none();
+            match &target {
+                MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
+                _ => play_next_all(st, &ids),
+            }
+            if was_idle {
+                st.host.send(Command::PlayUpcoming(1));
+            }
+        }
+        "enqueue" => {
+            // Same as "play-next": begin playback of the first queued track when idle, so
+            // "Add to queue" from a dead stop is not silently inert.
+            let was_idle = st.now_playing_id.is_none();
+            match &target {
+                MenuTarget::Track { id, .. } => st.host.send(Command::Enqueue(*id)),
+                _ => enqueue_all(st, &ids),
+            }
+            if was_idle {
+                st.host.send(Command::PlayUpcoming(1));
+            }
+        }
+        "start-radio" => {
+            // Seed an on-demand radio: from the clicked track itself, or from an
+            // album/artist/playlist's tracks. Ends any current context + radio.
+            let seed = match &target {
+                MenuTarget::Track { id, .. } => vec![*id],
+                _ => ids.to_vec(),
+            };
+            st.start_radio_from(seed);
+        }
         "add-to-playlist" => match &target {
             MenuTarget::Track { id, .. } => crate::open_add_to_playlist(st, *id),
             MenuTarget::Album { .. } | MenuTarget::Artist { .. } | MenuTarget::Playlist { .. } => {
@@ -466,6 +523,16 @@ fn run_item(st: &mut State, id: &str) {
             if let MenuTarget::Track { album: Some(a), .. } = &target {
                 let a = a.clone();
                 crate::navigate_to(st, crate::Route::Album, Some(a), None, None, None);
+            }
+        }
+        "hide-from-album" => {
+            if let MenuTarget::Track { id, .. } = &target {
+                st.toggle_album_hidden(*id, true);
+            }
+        }
+        "show-in-album" => {
+            if let MenuTarget::Track { id, .. } = &target {
+                st.toggle_album_hidden(*id, false);
             }
         }
         "open-folder" => {
@@ -513,15 +580,17 @@ mod tests {
             .collect()
     }
 
-    /// A local track with full metadata shows every item, in canonical order.
+    /// A local track with full metadata shows every item, in canonical order. Off the
+    /// album detail page (`album_hidden = None`) there is no hide/show item.
     #[test]
     fn local_track_shows_the_full_menu_in_order() {
         assert_eq!(
-            item_ids(&track_menu_items(false, true, true)),
+            item_ids(&track_menu_items(false, true, true, None)),
             vec![
                 "play",
                 "play-next",
                 "enqueue",
+                "start-radio",
                 "add-to-playlist",
                 "go-to-artist",
                 "go-to-album",
@@ -533,7 +602,7 @@ mod tests {
     /// A remote / streaming track hides the file-ops group (there is no local file).
     #[test]
     fn remote_track_hides_open_folder() {
-        let items = item_ids(&track_menu_items(true, true, true));
+        let items = item_ids(&track_menu_items(true, true, true, None));
         assert!(
             !items.contains(&"open-folder"),
             "no file ops on a remote track"
@@ -544,8 +613,30 @@ mod tests {
     /// Navigation items appear only when the track carries that metadata.
     #[test]
     fn navigation_items_follow_metadata() {
-        assert!(!item_ids(&track_menu_items(false, false, true)).contains(&"go-to-artist"));
-        assert!(!item_ids(&track_menu_items(false, true, false)).contains(&"go-to-album"));
+        assert!(!item_ids(&track_menu_items(false, false, true, None)).contains(&"go-to-artist"));
+        assert!(!item_ids(&track_menu_items(false, true, false, None)).contains(&"go-to-album"));
+    }
+
+    /// Only an album-detail track menu (`album_hidden = Some(..)`) carries the
+    /// hide/show item, and it is exactly one of the two: "Hide from album" for a
+    /// visible row, "Show in album" for a hidden one. Every other surface (`None`)
+    /// has neither.
+    #[test]
+    fn hide_show_item_only_on_album_detail_and_reflects_state() {
+        let off_album = item_ids(&track_menu_items(false, true, true, None));
+        assert!(!off_album.contains(&"hide-from-album") && !off_album.contains(&"show-in-album"));
+
+        let visible = item_ids(&track_menu_items(false, true, true, Some(false)));
+        assert!(
+            visible.contains(&"hide-from-album") && !visible.contains(&"show-in-album"),
+            "a visible album row offers Hide, not Show: {visible:?}"
+        );
+
+        let hidden = item_ids(&track_menu_items(false, true, true, Some(true)));
+        assert!(
+            hidden.contains(&"show-in-album") && !hidden.contains(&"hide-from-album"),
+            "a hidden album row offers Show, not Hide: {hidden:?}"
+        );
     }
 
     /// The album menu: playback, add-to-playlist, go-to-artist, open-folder, edit-artwork. No
@@ -560,6 +651,7 @@ mod tests {
                 "shuffle",
                 "play-next",
                 "enqueue",
+                "start-radio",
                 "add-to-playlist",
                 "go-to-artist",
                 "open-folder",
@@ -584,6 +676,7 @@ mod tests {
                 "shuffle",
                 "play-next",
                 "enqueue",
+                "start-radio",
                 "add-to-playlist",
                 "edit-artwork"
             ],
@@ -596,7 +689,14 @@ mod tests {
     fn playlist_menu_has_playback_and_add_to_playlist() {
         assert_eq!(
             item_ids(&playlist_menu_items()),
-            vec!["play", "shuffle", "play-next", "enqueue", "add-to-playlist"],
+            vec![
+                "play",
+                "shuffle",
+                "play-next",
+                "enqueue",
+                "start-radio",
+                "add-to-playlist"
+            ],
         );
     }
 
@@ -610,7 +710,7 @@ mod tests {
         );
         assert_eq!(&item_ids(&artist_menu_items())[..2], ["play", "shuffle"]);
         assert_eq!(&item_ids(&playlist_menu_items())[..2], ["play", "shuffle"]);
-        assert!(!item_ids(&track_menu_items(false, true, true)).contains(&"shuffle"));
+        assert!(!item_ids(&track_menu_items(false, true, true, None)).contains(&"shuffle"));
     }
 
     /// Picking Shuffle on an entity menu sends `PlayShuffled` with that entity's context ids (the
@@ -638,12 +738,59 @@ mod tests {
         );
     }
 
+    /// "Add to queue" / "Play next" from a dead stop (nothing playing) begins playback of the
+    /// first queued track instead of silently buffering it: core's enqueue only buffers, so the
+    /// UI follows it with a `PlayUpcoming` when idle. With playback active it just enqueues.
+    #[test]
+    fn queueing_from_idle_starts_playback() {
+        let track = || MenuTarget::Track {
+            id: 7,
+            ids: vec![7].into(),
+            start: 0,
+            remote: false,
+            artist: None,
+            album: None,
+            album_hidden: None,
+        };
+
+        let mut idle = State::new(soul_player_host::PlayerHandle::recording());
+        open_track_menu(
+            &mut idle,
+            TrackMenu {
+                anchor: MenuAnchor::At(0.0, 0.0),
+                target: track(),
+            },
+        );
+        run_item(&mut idle, "enqueue");
+        assert_eq!(
+            idle.host.recorded_commands(),
+            vec![Command::Enqueue(7), Command::PlayUpcoming(1)],
+            "from a dead stop, Add to queue enqueues then plays the first queued track"
+        );
+
+        let mut live = State::new(soul_player_host::PlayerHandle::recording());
+        live.now_playing_id = Some(42);
+        open_track_menu(
+            &mut live,
+            TrackMenu {
+                anchor: MenuAnchor::At(0.0, 0.0),
+                target: track(),
+            },
+        );
+        run_item(&mut live, "enqueue");
+        assert_eq!(
+            live.host.recorded_commands(),
+            vec![Command::Enqueue(7)],
+            "with playback active, Add to queue just enqueues (no auto-start)"
+        );
+    }
+
     /// Separators sit only BETWEEN non-empty groups: never leading, trailing, or doubled.
     /// A remote track with no artist/album is two groups (playback + add-to-playlist), so
     /// exactly one separator, interior.
     #[test]
     fn separators_are_only_between_groups() {
-        let entries = track_menu_items(true, false, false);
+        let entries = track_menu_items(true, false, false, None);
         let sep_positions: Vec<usize> = entries
             .iter()
             .enumerate()

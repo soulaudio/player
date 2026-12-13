@@ -154,9 +154,13 @@ pub fn slider(
                 .a11y_hidden(),
         )
         .child(
-            // Filled portion is `bg-primary`, as the old app's ProgressBar.
+            // Filled portion is `bg-primary`, the value fraction of the FULL track
+            // width (as the old app's ProgressBar): empty at 0, flush to the track's
+            // right edge at max. A knob-center-relative width (`k/2 + v*travel`) left
+            // a knob-radius muted gap on the right at the maximum, so the bar never
+            // visually maxed out (#701).
             el().key(format!("{key}-fill"))
-                .size(k / 2.0 + v * travel, bar)
+                .size(v * w, bar)
                 .absolute(0.0, (h - bar) / 2.0)
                 .radius(bar / 2.0)
                 .fill(p.primary)

@@ -525,7 +525,7 @@ fn more_from_artist(s: &State, p: &Palette, avail: Option<f32>, scale: f32) -> O
                 album: alb.album_ref,
                 cover_override: s.media.custom_path(&entity_of_album(&alb.identity)),
                 circular: false,
-                play_ids: alb.ids.clone(),
+                play_ids: s.album_play_ids(alb),
                 remote_source: alb.remote_source.clone(),
             },
             card_w,

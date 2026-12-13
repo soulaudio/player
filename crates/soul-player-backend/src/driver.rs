@@ -49,6 +49,11 @@ pub fn apply_command<K: Sink, D: SeekableDecoder>(
             player.set_source(SliceContext::new(ids), start as usize);
             Ok(())
         }
+        // Park/restore for the radio continuation are handled in the actor (they need its
+        // parked-Snapshot state, which this pure per-command function has no access to); by the
+        // time control reaches here the actor has already done the set_source / restore, so these
+        // are no-ops.
+        Command::PlayRadio { .. } | Command::ReturnFromRadio => Ok(()),
         Command::PlayShuffled { ids } => {
             // Turn shuffle ON first, THEN install the context at play-order position 0. `set_source`
             // treats `start` as a position in PLAY order, so under shuffle, position 0 is the first
@@ -1120,6 +1125,40 @@ mod tests {
         assert_eq!(project_queue(&p).up_next_ids, vec![1, 2]);
         apply_command(&mut p, Command::ClearQueue, 0).unwrap();
         assert!(project_queue(&p).up_next_ids.is_empty());
+    }
+
+    #[test]
+    fn reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history() {
+        // The app's "Prev at the radio head returns to the album's last track" does a
+        // PlayContext at the final index. The earlier tracks MUST come back as the
+        // Previously-played band (so the user can still reach them), not vanish.
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![10, 11, 12, 13],
+                start: 3,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 1);
+        let q = project_queue(&p);
+        assert_eq!(q.context_pos, 3, "we land on the last track");
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(13),
+            "the last track is the one playing"
+        );
+        assert_eq!(
+            q.history,
+            vec![(10, 0), (11, 1), (12, 2)],
+            "every earlier track is behind the cursor, reachable again"
+        );
+        assert!(
+            q.context_ids.is_empty(),
+            "nothing is upcoming past the last track"
+        );
     }
 
     #[test]

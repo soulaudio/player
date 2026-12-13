@@ -786,6 +786,72 @@ fn cover_request_routes_art_less_to_generated_and_ephemeral_to_track_cover() {
     );
 }
 
+/// A user-set custom album cover ("Edit Artwork") must win on EVERY track-id-driven surface (the
+/// queue, the track rows, the Now Playing bar + hero, the cover viewer), not only the album page:
+/// `cover_request` routes the track through its album's one `MediaRequest::Custom` key when a
+/// custom cover is present, so a cover decoded on one surface is a cache HIT on the next. This is
+/// issue #721 ("edited album cover doesnt show in queue"). The custom cover wins even when the
+/// album's tracks are themselves art-LESS (the reported case: "albums with no cover image"), so the
+/// custom check precedes the art-less -> `Generated` short-circuit.
+#[test]
+fn cover_request_routes_a_custom_album_cover_to_the_custom_key_on_every_surface() {
+    use crate::covers::AlbumIdentity;
+    use crate::media::MediaRequest;
+    use crate::media::store_wrapper::custom_stem;
+    use crate::views::detail_page::entity_of_album;
+    use crate::views::player::cover_request;
+
+    // Two tracks of ONE durable album: track 1 is art-LESS (the #721 case), track 2 is arted.
+    let track = |id: u32, has_art: bool| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("Hand-Drawn Covers")),
+        album_key: 9,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid: 9,
+        }),
+        has_art,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![track(1, false), track(2, true)];
+
+    let entity = entity_of_album(&AlbumIdentity::Uid {
+        source_uid: 7,
+        album_uid: 9,
+    });
+
+    // No custom cover yet: unchanged routing -- the art-less track falls to its seeded gradient,
+    // the arted one to the album's shared `AlbumCover` key.
+    assert!(
+        matches!(cover_request(&s, 1), MediaRequest::Generated(_)),
+        "art-less track with no custom cover -> seeded generated gradient"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 9,
+        },
+        "arted track with no custom cover -> the album's shared cover key"
+    );
+
+    // The user edits the album cover: now BOTH tracks route to the one `Custom` key -- the art-less
+    // one included, because the custom check runs BEFORE the art-less short-circuit.
+    s.media.note_present_for_test(custom_stem(&entity));
+    let want = MediaRequest::Custom(entity);
+    assert_eq!(
+        cover_request(&s, 1),
+        want,
+        "an art-less track of a custom-covered album shows the edited cover (#721)"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        want,
+        "every track of the album shares ONE Custom key across surfaces"
+    );
+}
+
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated
 /// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
 /// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.
@@ -2831,6 +2897,205 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     );
 }
 
+/// Build a recording-backed State over the scanned testdata library, so a test
+/// can both render the album detail page and assert the playback commands a row
+/// click issues. Mirrors `populated_state` (same `add_folder` + watch + pinned
+/// layout) but with a command-recording handle.
+fn recording_populated_state() -> State {
+    let mut s = State::new(PlayerHandle::recording());
+    pin_persisted_layout(&mut s);
+    if let Ok(up) = s.host.add_folder(&testdata_dir()) {
+        apply_watch(&mut s, up);
+    }
+    s
+}
+
+/// The first album in `s`'s grouping with at least `min` tracks (the testdata's
+/// multi-format "Open Goldberg Variations" album qualifies).
+fn multi_track_album(s: &State) -> crate::views::albums::Album {
+    s.grouped_albums()
+        .iter()
+        .find(|a| a.ids.len() >= 2)
+        .cloned()
+        .expect("the testdata library has an album with at least two tracks")
+}
+
+/// End-to-end for "Hide from album": picking the menu item on an album track
+/// greys it and drops it from the album's play context, while it stays on the
+/// page and the next track takes over the lead play index (no off-by-one). The
+/// hidden row is inert (a click issues no playback command), yet the menu flips
+/// to "Show in album" which restores it.
+#[test]
+fn hiding_an_album_track_greys_it_drops_it_from_play_and_is_reversible() {
+    let _g = config::use_test_config_dir();
+    let mut s = recording_populated_state();
+    let album = multi_track_album(&s);
+    let open = album.open_ref();
+    s.route = Route::Album;
+    s.open_album = Some(open.clone());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // The album's play order before anything is hidden.
+    let play: Vec<u32> = rt
+        .state
+        .album_page(&open)
+        .expect("album page resolves")
+        .play_ids
+        .to_vec();
+    assert!(
+        play.len() >= 2,
+        "need at least two tracks to test the shift"
+    );
+    let hide_id = play[0];
+
+    // Open the first track's context menu exactly as its album row builds it (an
+    // album-detail track, so `album_hidden = Some(false)`), then pick "Hide from
+    // album": the real `run_item` -> `toggle_album_hidden` wiring.
+    let open_for_menu = open.clone();
+    rt.update(move |st: &mut State, _tx: &mut Tx| {
+        views::track_menu::open_track_menu(
+            st,
+            views::track_menu::TrackMenu {
+                anchor: views::track_menu::MenuAnchor::At(300.0, 300.0),
+                target: views::track_menu::MenuTarget::Track {
+                    id: hide_id,
+                    ids: std::rc::Rc::from([hide_id]),
+                    start: 0,
+                    remote: false,
+                    artist: None,
+                    album: Some(open_for_menu),
+                    album_hidden: Some(false),
+                },
+            },
+        );
+    });
+    rt.frame(0.0);
+    click_key(&mut rt, "track-menu-hide-from-album");
+
+    // The track is now hidden from this album: still in `discs` (its row renders),
+    // gone from `play_ids`, and `play_ids` is exactly the disc-order survivors.
+    let page = rt.state.album_page(&open).expect("album page resolves");
+    assert!(
+        page.hidden.contains(&hide_id),
+        "the track is recorded hidden"
+    );
+    assert!(
+        !page.play_ids.contains(&hide_id),
+        "the hidden track is dropped from the album play context"
+    );
+    let expected: Vec<u32> = play
+        .iter()
+        .copied()
+        .filter(|id| !page.hidden.contains(id))
+        .collect();
+    assert_eq!(
+        page.play_ids.to_vec(),
+        expected,
+        "play_ids is the disc order with exactly the hidden tracks removed"
+    );
+    assert!(
+        rt.find(&format!("track-{hide_id}")).is_some(),
+        "the hidden track keeps its (greyed) row on the album page"
+    );
+
+    // The greyed row is inert: clicking its body issues no playback command.
+    let before = rt.state.host.recorded_commands().len();
+    click_key(&mut rt, &format!("track-{hide_id}"));
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "clicking a hidden row does not start playback"
+    );
+
+    // Off-by-one: the first SURVIVING row maps to start index 0 of the filtered
+    // play list (its `i` advanced past the hidden row above it), and clicking it
+    // plays exactly that filtered context from 0.
+    let survivor = page.play_ids[0];
+    let survivor_ids = page.play_ids.to_vec();
+    assert_ne!(survivor, hide_id);
+    click_key(&mut rt, &format!("track-{survivor}"));
+    match rt.state.host.recorded_commands().last().cloned() {
+        Some(Command::PlayContext { ids, start }) => {
+            assert_eq!(
+                ids, survivor_ids,
+                "the row plays the filtered album context"
+            );
+            assert_eq!(start, 0, "the first surviving row starts at index 0");
+        }
+        other => panic!("expected the surviving row to issue PlayContext, got {other:?}"),
+    }
+
+    // Un-hide it through the flipped menu item: it returns to the play context.
+    let open_for_show = open.clone();
+    rt.update(move |st: &mut State, _tx: &mut Tx| {
+        views::track_menu::open_track_menu(
+            st,
+            views::track_menu::TrackMenu {
+                anchor: views::track_menu::MenuAnchor::At(300.0, 300.0),
+                target: views::track_menu::MenuTarget::Track {
+                    id: hide_id,
+                    ids: std::rc::Rc::from([hide_id]),
+                    start: 0,
+                    remote: false,
+                    artist: None,
+                    album: Some(open_for_show),
+                    album_hidden: Some(true),
+                },
+            },
+        );
+    });
+    rt.frame(0.0);
+    click_key(&mut rt, "track-menu-show-in-album");
+    let page = rt.state.album_page(&open).expect("album page resolves");
+    assert!(
+        !page.hidden.contains(&hide_id) && page.play_ids.contains(&hide_id),
+        "showing the track again restores it to the play context"
+    );
+}
+
+/// Hiding persists to disk and survives a reload: after the in-memory store is
+/// dropped and re-read from `hidden.toml`, the same album still resolves that
+/// track as hidden. Reloading only the store (keeping the one library, hence the
+/// one stable source identity the durable keys are captured against) models a
+/// restart whose persisted sources carry the same uids, the way playlist entries
+/// resolve across a restart. The identity-match across a rescan's id renumbering
+/// is covered at the store level by `hidden::tests`.
+#[test]
+fn a_hidden_album_track_stays_hidden_across_a_store_reload() {
+    let _g = config::use_test_config_dir();
+    let mut s = recording_populated_state();
+    let album = multi_track_album(&s);
+    let open = album.open_ref();
+    s.open_album = Some(open.clone());
+    let hide_id = s.album_page(&open).expect("album page resolves").play_ids[0];
+    s.toggle_album_hidden(hide_id, true);
+    assert!(
+        !s.album_page(&open).unwrap().play_ids.contains(&hide_id),
+        "hidden before the reload"
+    );
+
+    // Drop the in-memory store and re-read it from disk (a restart), then force
+    // the album page to recompute against the reloaded store.
+    s.hidden = hidden::HiddenStore::load();
+    *s.album_page_cache.borrow_mut() = None;
+    let page = s.album_page(&open).expect("album page resolves");
+    assert!(
+        page.hidden.contains(&hide_id),
+        "the track is still hidden after reloading the store from disk"
+    );
+    assert!(
+        !page.play_ids.contains(&hide_id),
+        "and still dropped from the album play context after the reload"
+    );
+}
+
 /// A REAL, decodable PNG (a tiny landscape gradient) written to a fresh temp
 /// dir, unique per call. The crop pipeline actually decodes + crops this one
 /// (unlike an 8-byte signature stub), so the crop e2e exercises the whole path.
@@ -4176,6 +4441,175 @@ fn e2e_a_second_launch_reuses_uids_and_ghosts_nothing() {
     assert!(
         s2.missing_notice.is_none(),
         "no 'file missing' notice on a clean warm relaunch"
+    );
+}
+
+/// Warm start: a relaunch publishes the persisted library index as the FIRST streaming
+/// partial, so the restored library is browsable immediately, BEFORE the (warm) rescan
+/// runs. Without it the library stays empty until the whole rescan completes, since a warm
+/// root emits no streaming previews. Proven by DELETING the audio before the second launch:
+/// the warm publish reads nothing from disk, so the three tracks can only come from the
+/// persisted index.
+#[test]
+fn e2e_warm_start_publishes_the_library_before_the_rescan() {
+    let root = e2e_lib_dir("warm_start_publish");
+    for (f, n, t) in [
+        ("A/01.flac", "1", "One"),
+        ("A/02.flac", "2", "Two"),
+        ("A/03.flac", "3", "Three"),
+    ] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Warm",
+                "ARTIST=Start",
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE={t}"),
+            ]),
+        );
+    }
+
+    // SESSION 1: scan, then persist the baked index (what `apply_and_save` does in the app).
+    let mut s1 = State::new(e2e_host_with_persister());
+    let up = s1
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s1, up);
+    assert_eq!(s1.library.len(), 3, "all three tracks on the first scan");
+    config::persist_library_index(&s1.host.local_index_bytes());
+    drop(s1);
+
+    // Delete the audio: a genuine warm publish must read NOTHING from disk.
+    std::fs::remove_dir_all(root.join("A")).unwrap();
+
+    // SESSION 2: fresh host + State, root CONFIGURED but not scanned (the startup state).
+    let mut s2 = State::new(e2e_host_with_persister());
+    s2.host.configure_sources(&[(root.clone(), true)]);
+    assert!(
+        s2.library.is_empty(),
+        "the window opens with an empty library"
+    );
+
+    // The warm-start preamble publishes the restored library as the first partial, before
+    // any rescan runs, so Albums/Artists are populated immediately.
+    let host = s2.host.clone();
+    let mut partials: Vec<usize> = Vec::new();
+    let published = warm_publish(&host, std::slice::from_ref(&root), &mut |views| {
+        partials.push(views.len());
+        apply_partial(&mut s2, views);
+    });
+    assert!(published, "the persisted index was published");
+    assert_eq!(
+        partials,
+        vec![3],
+        "the full library is shown in one shot, before any rescan"
+    );
+    assert_eq!(
+        s2.library.len(),
+        3,
+        "State.library is populated before any scan ran (files are gone)"
+    );
+}
+
+/// Warm start + browse pre-warm, end to end through the REAL top-level `view`: a relaunch
+/// publishes the persisted index AND pre-warms the album grouping, so the first visit to
+/// Albums paints the real GRID on the first frame, not a skeleton. The contrast is
+/// `albums::tests::albums_shows_a_skeleton_until_the_off_thread_grouping_lands`, which never
+/// pre-warms and so paints a skeleton first.
+#[test]
+fn e2e_warm_start_prewarms_so_first_albums_nav_is_instant() {
+    use rune::{Env, Runtime, Tx};
+
+    // SESSION 1: scan a small multi-album library, persist its baked index (as the app does).
+    let root = e2e_lib_dir("prewarm");
+    for (f, alb, n) in [
+        ("Alpha/01.flac", "Alpha", "1"),
+        ("Alpha/02.flac", "Alpha", "2"),
+        ("Beta/01.flac", "Beta", "1"),
+        ("Beta/02.flac", "Beta", "2"),
+        ("Gamma/01.flac", "Gamma", "1"),
+    ] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                &format!("ALBUM={alb}"),
+                "ARTIST=Various",
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE=t{n}"),
+            ]),
+        );
+    }
+    let mut s1 = State::new(e2e_host_with_persister());
+    let up = s1
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s1, up);
+    assert_eq!(s1.library.len(), 5);
+    config::persist_library_index(&s1.host.local_index_bytes());
+    drop(s1);
+
+    // SESSION 2 (relaunch): fresh host, root configured but NOT scanned; warmer + media wired
+    // as the running app wires them. Mount on Settings (a safe, library-independent route) so
+    // the first frame paints before the warm publish fills the library.
+    let mut s2 = State::new(e2e_host_with_persister());
+    s2.host.configure_sources(&[(root.clone(), true)]);
+    s2.warmer.wire();
+    s2.media.wire(std::sync::Arc::new(|| {}));
+    s2.route = crate::Route::Settings;
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s2, crate::view, (1100.0, 900.0), env);
+    rt.frame(0.0);
+
+    // Startup warm publish (the real op's first step): publishes the library AND, via
+    // `apply_partial`'s empty -> non-empty edge, kicks `prewarm_browse` for the grouping.
+    let publish_roots = vec![root];
+    rt.update(move |s: &mut State, _tx: &mut Tx| {
+        let host = s.host.clone();
+        let _ = warm_publish(&host, &publish_roots, &mut |views| apply_partial(s, views));
+    });
+    assert_eq!(
+        rt.state.library.len(),
+        5,
+        "warm publish populated the library"
+    );
+
+    // Let the PRE-WARMED grouping land (it was scheduled at startup, not on the Albums nav).
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+
+    // Navigate to Albums and paint the FIRST frame: it must be the real grid, not a skeleton.
+    rt.update(|s: &mut State, _tx: &mut Tx| s.route = crate::Route::Albums);
+    rt.frame(1.0);
+
+    let real_cards = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("album-") && k != "album-detail")
+        })
+        .count();
+    let skeletons = rt
+        .elements()
+        .iter()
+        .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+        .count();
+    assert!(
+        real_cards > 0,
+        "the FIRST Albums frame shows the real grid because the grouping was pre-warmed at \
+         startup, got {real_cards} cards"
+    );
+    assert_eq!(
+        skeletons, 0,
+        "no skeleton tiles on the first Albums frame (grouping pre-warmed), got {skeletons}"
     );
 }
 
@@ -7390,6 +7824,44 @@ fn eq_auto_headroom_pulls_a_boost_under_full_scale() {
     assert_eq!(u.preamp_db, off.preamp_db, "a disabled unit is left alone");
 }
 
+/// Regression: boosting ALL bands needs more than the ±12 dB preamp clamp of headroom.
+/// The folded auto-headroom must survive the host's `sanitize_chain` (which used to clamp
+/// the preamp to -12 dB, re-introducing the clipping the headroom was meant to remove).
+#[test]
+fn eq_auto_headroom_covers_a_fully_boosted_chain_past_the_old_preamp_clamp() {
+    use crate::state_ops::{chain_with_headroom, eq_headroom_db};
+    use soul_player_host::{DspUnit, EqUnit, PlayerHandle, default_bands};
+    // Every default band boosted to the +12 dB max: the combined peak far exceeds 12 dB.
+    let mut bands = default_bands().to_vec();
+    for b in &mut bands {
+        b.kind = BandKind::Peaking;
+        b.gain_db = 12.0;
+        b.enabled = true;
+    }
+    let eq = EqUnit {
+        enabled: true,
+        preamp_db: 0.0,
+        bands,
+        ..EqUnit::default()
+    };
+    let need = eq_headroom_db(&eq.bands, eq.preamp_db);
+    assert!(
+        need < -12.0,
+        "a fully-boosted chain needs more than the old ±12 dB clamp (got {need})"
+    );
+
+    // Push the auto-headroom'd chain through the host, which sanitizes it, then read back.
+    let host = PlayerHandle::offline();
+    host.set_dsp_chain(chain_with_headroom(&[DspUnit::Eq(eq)]));
+    let live = host.dsp_chain();
+    let u = live.units[0].as_eq().expect("an EQ unit is live");
+    let residual = eq_headroom_db(&u.bands, u.preamp_db);
+    assert!(
+        residual >= -0.5,
+        "the sanitized live chain still clips by {residual} dB (the preamp clamp defeated the headroom)"
+    );
+}
+
 /// Right-clicking a band's type chip opens a shape dropdown; picking a shape sets the
 /// band to exactly that shape (unlike the left-click, which only cycles to the next).
 #[test]
@@ -8136,9 +8608,9 @@ fn profile_json_round_trips_and_import_appends_disambiguated() {
 fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
     let _g = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
-    // This test asserts the pushed chain equals the profile byte-for-byte; auto-headroom
-    // (default on) would attenuate an enabled boosting unit, so turn it off here.
-    s.eq_auto_headroom = false;
+    // This test asserts the pushed chain equals the profile byte-for-byte; per-card
+    // auto-headroom (default on) would attenuate an enabled boosting unit, so these cards
+    // opt out of it (the flag round-trips, so the stored chain matches the pushed one).
     s.profile_set = ProfileSet::new(
         vec![Profile::new(
             "Mastering",
@@ -8146,10 +8618,12 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
                 DspUnit::Eq(EqUnit {
                     preamp_db: -3.5,
                     name: Some("low".into()),
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
                 DspUnit::Eq(EqUnit {
                     preamp_db: 1.0,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
             ]),
@@ -8192,9 +8666,9 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
 fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
     let _g = config::use_test_config_dir();
     let mut s = populated_state();
-    // Asserts the engine holds the switched-to chain exactly; auto-headroom (default on)
-    // would attenuate an enabled boosting unit's preamp, so turn it off for this test.
-    s.eq_auto_headroom = false;
+    // Asserts the engine holds the switched-to chain exactly; per-card auto-headroom
+    // (default on) would attenuate an enabled boosting unit's preamp, so these cards opt
+    // out (the flag round-trips, so the stored and pushed chains match).
     s.profile_set = ProfileSet::new(
         vec![
             Profile::new(
@@ -8202,6 +8676,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 0.0,
                     enabled: false,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8210,6 +8685,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 9.0,
                     enabled: true,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8402,6 +8878,7 @@ fn the_band_table_collapses_within_a_card() {
         bands: soul_player_host::default_bands().to_vec(),
         preamp_db: 0.0,
         enabled: true,
+        auto_headroom: true,
         name: None,
     })];
     s.dsp_expanded = vec![true];
@@ -12648,6 +13125,43 @@ fn transport_is_disabled_with_no_current_track() {
     assert!(on > 0.9, "enabled transport is full opacity (opacity {on})");
 }
 
+/// `has_next_track` drives whether the Next control is live: it is true when a manual
+/// track is queued, when there is a later track in the context, or under repeat-all
+/// (which wraps), and false at the natural end of a non-repeating queue, where core's
+/// `next` is a no-op and the button should grey out rather than do nothing.
+#[test]
+fn has_next_track_reflects_queue_context_and_repeat() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(!s.has_next_track(), "an empty queue has no next track");
+
+    // Partway through a 3-track context: Next can advance.
+    s.context_len = 3;
+    s.context_pos = 0;
+    assert!(s.has_next_track(), "mid-context, Next advances");
+
+    // Last context track, repeat off, nothing queued: no next -> Next greys out.
+    s.context_pos = 2;
+    assert!(
+        !s.has_next_track(),
+        "at the last track with repeat off and an empty manual queue, Next is dead"
+    );
+
+    // A manually queued track revives Next.
+    s.up_next = vec![9];
+    assert!(
+        s.has_next_track(),
+        "a queued track gives Next somewhere to go"
+    );
+    s.up_next.clear();
+
+    // So does repeat-all (it wraps to the top).
+    s.repeat = RepeatMode::All;
+    assert!(
+        s.has_next_track(),
+        "repeat-all wraps, so Next is always live"
+    );
+}
+
 /// The play button of an album that is already playing toggles pause/resume
 /// (the old app's MediaCard), instead of restarting it from the top,
 /// end-to-end through the real button press, not just the decision fn.
@@ -12670,6 +13184,197 @@ fn the_play_button_of_the_active_album_toggles_instead_of_restarting() {
         rt.state.host.recorded_commands(),
         vec![Command::TogglePlay],
         "an already-playing album toggles rather than restarting"
+    );
+}
+
+/// A track built with an explicit source (`None` = local, `Some(host)` = a remote host) and a
+/// shared artist/genre so every track scores for radio: used to prove source scoping.
+fn sourced_track(id: u32, remote: Option<&str>) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some("A".into()),
+        album: Some("Alb".into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: remote.map(|h| h.to_string()),
+        album_key: crate::views::albums::test_album_key(Some("Alb")),
+        ..Default::default()
+    }
+}
+
+/// On-demand radio: `start_radio_from` seeds a radio session from an explicit track set, plays
+/// the generated batch via `PlayRadio` (which parks the current context in the backend), and
+/// arms the swap guard.
+#[test]
+fn start_radio_from_seeds_an_on_demand_radio_session() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.library = vec![
+        sourced_track(1, None),
+        sourced_track(2, None),
+        sourced_track(3, None),
+    ];
+    s.start_radio_from(vec![1]);
+
+    assert!(s.radio_session, "a radio session is live");
+    assert!(
+        s.radio_context.is_some(),
+        "the generated radio set is recorded"
+    );
+    assert!(
+        s.radio_suppress_start.is_some(),
+        "the end-of-queue heuristic is held off until the first radio track is live"
+    );
+    let cmds = s.host.recorded_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::PlayRadio { .. })),
+        "the generated radio batch is played via PlayRadio, got {cmds:?}"
+    );
+}
+
+/// Radio stays on the seed's SOURCE: a local-seeded radio never surfaces remote tracks, and a
+/// remote-seeded one stays on that host (addresses radio pulling from the whole library).
+#[test]
+fn radio_scopes_candidates_to_the_seed_source() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        sourced_track(1, None),
+        sourced_track(2, None),
+        sourced_track(3, Some("host")),
+        sourced_track(4, Some("host")),
+    ];
+
+    // Seeded from a LOCAL track -> only local candidates (id 1 is the seed, excluded).
+    let (ids, _) = s.radio_batch_from_seed(&[1]);
+    assert!(!ids.is_empty(), "a similar local track exists to pick");
+    assert!(
+        ids.iter()
+            .all(|id| s.track(*id).is_some_and(|t| t.remote_source.is_none())),
+        "a local-seeded radio stays local, got {ids:?}"
+    );
+
+    // Seeded from a REMOTE track -> only that host's candidates.
+    let (ids, _) = s.radio_batch_from_seed(&[3]);
+    assert!(!ids.is_empty(), "a similar remote track exists to pick");
+    assert!(
+        ids.iter().all(|id| s
+            .track(*id)
+            .is_some_and(|t| t.remote_source.as_deref() == Some("host"))),
+        "a remote-seeded radio stays on the same host, got {ids:?}"
+    );
+}
+
+/// Clicking a SPECIFIC track seats the exact track even under shuffle. Core treats `start` as a
+/// play-order position, so with shuffle on a plain context start would land on the wrong track;
+/// `play_track_in_context` plays it in order, then re-enables shuffle anchored to it. Shuffle off
+/// is a plain reset + play at the clicked index.
+#[test]
+fn play_track_in_context_seats_the_clicked_track_under_shuffle() {
+    let mut off = State::new(PlayerHandle::recording());
+    off.shuffle = false;
+    off.play_track_in_context(vec![1, 2, 3], 2);
+    assert_eq!(
+        off.host.recorded_commands(),
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2, 3],
+                start: 2,
+            },
+        ],
+        "shuffle off: just reset the queue and play at the clicked index"
+    );
+
+    let mut on = State::new(PlayerHandle::recording());
+    on.shuffle = true;
+    on.play_track_in_context(vec![1, 2, 3], 2);
+    assert_eq!(
+        on.host.recorded_commands(),
+        vec![
+            Command::SetShuffle(false),
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2, 3],
+                start: 2,
+            },
+            Command::SetShuffle(true),
+        ],
+        "shuffle on: play the exact clicked track, then re-enable shuffle anchored to it"
+    );
+}
+
+/// Next pressed at the end of the queue with radio-autoplay on starts a radio CONTINUATION
+/// (seeded from the current context) instead of doing nothing. `has_next_track` is false here, so
+/// the Next button routes to `start_radio_continuation`.
+#[test]
+fn next_at_end_with_radio_on_starts_a_continuation() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_autoplay = true;
+    s.library = vec![
+        sourced_track(1, None),
+        sourced_track(2, None),
+        sourced_track(3, None),
+    ];
+    // At the last track of a 1-track-remaining context: no real next.
+    s.now_playing_id = Some(1);
+    s.context_len = 1;
+    s.context_pos = 0;
+    assert!(!s.has_next_track(), "no real next at the end");
+
+    s.start_radio_continuation();
+    assert!(s.radio_session, "Next-at-end starts a radio session");
+    assert!(
+        s.host
+            .recorded_commands()
+            .iter()
+            .any(|c| matches!(c, Command::PlayRadio { .. })),
+        "a radio batch is played"
+    );
+}
+
+/// Playing an album while a radio session is active fully ENDS the radio and never re-adds it:
+/// the explicit play resets the session + clears the radio-filled manual band, and the top-up is
+/// guarded off once the session ends. Guards the "playing an album added radio instead of the
+/// album" report.
+#[test]
+fn playing_a_context_ends_an_active_radio_and_never_re_adds_it() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_autoplay = true;
+    // An active radio session: radio is the context, with a topped-up radio track queued.
+    s.radio_session = true;
+    s.radio_context = Some([101u32, 102, 103, 104].into_iter().collect());
+    s.now_playing_id = Some(101);
+    s.context_ids = vec![102, 103];
+    s.up_next = vec![104];
+    s.playing = true;
+
+    s.play_context(vec![1, 2, 3], 0);
+    assert!(
+        !s.radio_session,
+        "the radio session ends on an explicit play"
+    );
+    assert!(s.radio_context.is_none(), "the radio set is cleared");
+    let cmds = s.host.recorded_commands();
+    assert!(
+        cmds.contains(&Command::ClearQueue),
+        "the radio-filled manual band is cleared, got {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PlayContext { ids, start: 0 } if ids == &vec![1, 2, 3])),
+        "the album plays as the new context, got {cmds:?}"
+    );
+
+    // With the album now live, the top-up must NOT re-append radio tracks.
+    s.up_next = vec![];
+    s.context_ids = vec![2, 3];
+    s.now_playing_id = Some(1);
+    let before = s.host.recorded_commands().len();
+    s.maybe_top_up_radio();
+    assert_eq!(
+        s.host.recorded_commands().len(),
+        before,
+        "no radio is topped up onto the freshly-played album"
     );
 }
 
@@ -13124,6 +13829,78 @@ fn new_playlist_edit_fields_reset_but_the_search_persists() {
     assert_eq!(s.playlist_search.text, "focus");
 }
 
+/// A sidebar tab is a FRESH top-level entry: it clears ALL FIVE grid searches (and the
+/// Albums filter + the browse back-stack), so no grid keeps a stale query. Previously only
+/// albums/artists/genres were cleared, leaving Tracks and Playlists sticky even on a sidebar
+/// click. Back-navigation still restores a grid's search; that path is `navigate_to`/
+/// `go_back`, covered by `new_playlist_edit_fields_reset_but_the_search_persists`.
+#[test]
+fn a_sidebar_tab_clears_every_grid_search() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.album_search = rune::TextEdit::new("a");
+    s.artist_search = rune::TextEdit::new("b");
+    s.genre_search = rune::TextEdit::new("c");
+    s.genre_detail_search = rune::TextEdit::new("d");
+    s.library_search = rune::TextEdit::new("e");
+    s.playlist_search = rune::TextEdit::new("f");
+    s.album_genre_filter.insert("Rock".to_string());
+    // Something on the back-stack, so we can see it dropped.
+    navigate_to(&mut s, Route::Album, None, None, None, None);
+
+    navigate_top_level(&mut s, Route::Albums);
+
+    assert_eq!(s.album_search.text, "", "albums grid search cleared");
+    assert_eq!(s.artist_search.text, "", "artists grid search cleared");
+    assert_eq!(s.genre_search.text, "", "genres grid search cleared");
+    assert_eq!(
+        s.genre_detail_search.text, "",
+        "genre-detail search cleared"
+    );
+    assert_eq!(
+        s.library_search.text, "",
+        "Tracks search cleared (was sticky before)"
+    );
+    assert_eq!(
+        s.playlist_search.text, "",
+        "Playlists search cleared (was sticky before)"
+    );
+    assert!(
+        s.album_genre_filter.is_empty(),
+        "the Albums genre filter is cleared"
+    );
+    assert!(s.nav_history.is_empty(), "the browse back-stack is dropped");
+    assert!(matches!(s.route, Route::Albums));
+}
+
+/// Forward navigation clears the DESTINATION route's saved scroll offset, so a detail page
+/// opened fresh (and left again without scrolling) never inherits a previously-viewed
+/// entity's scroll depth: detail routes (Genre/Album/Artist/Playlist) share ONE viewport key
+/// in the offset registry. Back-navigation restores from the per-entry `NavEntry` snapshot,
+/// not this registry, so it stays correct.
+#[test]
+fn forward_navigation_clears_the_destination_scroll_offset() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    // Simulate having scrolled deep into one genre's track list.
+    crate::scroll::record("genre-tracks-scroll", 500.0);
+    assert_eq!(crate::scroll::offset("genre-tracks-scroll"), Some(500.0));
+    // Opening another genre is forward navigation to Route::Genre (same shared key).
+    navigate_to(
+        &mut s,
+        Route::Genre,
+        None,
+        None,
+        Some("Jazz".to_string()),
+        None,
+    );
+    assert_eq!(
+        crate::scroll::offset("genre-tracks-scroll"),
+        Some(0.0),
+        "the destination opens at the top, not the previously-viewed genre's depth"
+    );
+}
+
 /// The shared browse-page search is BOUNDED, not full-width: on a wide
 /// window the search box caps at `SEARCH_MAX_W` rather than stretching edge
 /// to edge (the user-reported "search shouldn't be full width"). Checked on
@@ -13461,7 +14238,7 @@ fn genre_in_page_search_filters_the_track_list() {
         "both tracks show"
     );
     // Type a query that matches only "Blue" (track 1).
-    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
+    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_detail_search = rune::TextEdit::new("blue"));
     rt.frame(0.0);
     assert!(rt.find("track-1").is_some(), "the match stays");
     assert!(
@@ -14228,6 +15005,37 @@ fn a_muted_volume_bar_reads_zero_while_an_unmuted_one_reads_the_level() {
     );
 }
 
+/// The volume fill is the value fraction of the FULL track: it reaches the track's
+/// right edge at maximum (no muted gap) and is empty at minimum. Guards #701, where a
+/// knob-center-relative fill stopped a knob-radius short of the edge at max.
+#[test]
+fn the_volume_fill_reaches_the_edge_at_max_and_is_empty_at_min() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let fill_and_track = |vol: f32| -> (f32, f32) {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.volume = vol;
+        s.muted = false;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        for _ in 0..3 {
+            rt.frame(0.0); // let the slider read back its own laid-out width
+        }
+        let ([_, _, fw, _], _) = rt.presented("volume-fill").expect("volume fill");
+        let ([_, _, tw, _], _) = rt.presented("volume-track").expect("volume track");
+        (fw, tw)
+    };
+    let (fw_max, tw) = fill_and_track(1.0);
+    assert!(
+        (fw_max - tw).abs() <= 2.0,
+        "at max the fill ({fw_max:.1}) fills the whole track ({tw:.1}), no right-side gap"
+    );
+    let (fw_min, _) = fill_and_track(0.0);
+    assert!(fw_min <= 2.0, "at min the fill ({fw_min:.1}) is empty");
+}
+
 /// Clicking the now-playing title/artist opens that track's album detail page
 /// (the old app's TrackInfo navigates to the album).
 #[test]
@@ -14594,6 +15402,85 @@ fn release_notes_render_as_headings_and_bullets() {
     assert_eq!(
         views::settings::release_note_lines("Soul Audio Player v0.4.1"),
         vec![(false, "Soul Audio Player v0.4.1".to_string())]
+    );
+}
+
+/// Long release notes collapse to the first few lines with a Show more toggle that expands
+/// the rest; short notes show in full with no toggle.
+#[test]
+fn release_notes_collapse_with_a_show_more_toggle() {
+    let _locale = config::use_test_locale("en");
+    // 8 note lines (a heading + seven bullets), past the 6-line cap, so the toggle appears.
+    let notes = "New\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven";
+    let mut rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some(notes))),
+        true,
+    );
+    let texts = |rt: &Runtime<State>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    };
+    assert!(rt.find("update-notes").is_some(), "the notes panel shows");
+    assert!(
+        rt.find("update-notes-toggle").is_some(),
+        "notes past the cap offer a Show more toggle"
+    );
+    assert!(
+        texts(&rt).iter().any(|t| t == "• Five"),
+        "the first cap lines show while collapsed"
+    );
+    assert!(
+        !texts(&rt).iter().any(|t| t == "• Six"),
+        "lines past the cap are hidden while collapsed"
+    );
+    click(&mut rt, "update-notes-toggle");
+    assert!(
+        rt.state.update_notes_expanded,
+        "the toggle expands the notes"
+    );
+    assert!(
+        texts(&rt).iter().any(|t| t == "• Six") && texts(&rt).iter().any(|t| t == "• Seven"),
+        "every note shows once expanded"
+    );
+}
+
+/// A short note (at or under the cap) shows in full with no toggle.
+#[test]
+fn short_release_notes_show_in_full_without_a_toggle() {
+    let _locale = config::use_test_locale("en");
+    let rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some("New\n- One\n- Two"))),
+        true,
+    );
+    assert!(rt.find("update-notes").is_some());
+    assert!(
+        rt.find("update-notes-toggle").is_none(),
+        "a short note needs no toggle"
+    );
+}
+
+/// Pressing Check Now re-collapses the notes, so a newly found version starts collapsed
+/// rather than inheriting the previous release's expanded state.
+#[test]
+fn checking_for_updates_recollapses_the_release_notes() {
+    let _locale = config::use_test_locale("en");
+    let notes = "New\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven";
+    let mut rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some(notes))),
+        true,
+    );
+    click(&mut rt, "update-notes-toggle");
+    assert!(
+        rt.state.update_notes_expanded,
+        "expanded after the first press"
+    );
+    click(&mut rt, "check-updates");
+    assert!(
+        !rt.state.update_notes_expanded,
+        "Check Now re-collapses the notes"
     );
 }
 
@@ -15858,6 +16745,12 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     });
     s.route = Route::Album;
     open_scans_viewer(&mut s, album, 0);
+    // This test pins the contain-fit GEOMETRY, which is defined at the reference fit (zoom 1.0).
+    // A scan OPENS a touch under fit (`SCAN_ZOOM_DEFAULT`) for a breathing margin, so force 1.0
+    // here to assert the fit math itself rather than the open-zoom margin.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+    }
 
     let env = Env {
         system_dark: true,
@@ -15897,25 +16790,58 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         "the caption is role, dimensions, then 'i / n'"
     );
 
-    // The fitted image stays inside the window and is not upscaled past its 120x40 native
-    // pixels (cap 60x20 points at scale 2).
+    // At rest (zoom 1) the WHOLE scan is shown (contain), scaled as large as fits with no
+    // overflow. The front scan is 120x40 (wide), so it fills the full window WIDTH and is
+    // letterboxed in height, undistorted and uncropped (never upscaled past the window, but no
+    // native-size cap either, so even this small scan grows to fill).
     let img = rt
         .elements()
         .iter()
         .find(|e| e.key.as_deref() == Some("scan-image"))
-        .expect("the fitted image renders")
+        .expect("the scan image renders")
         .rect;
     assert!(
         img[0] >= -1.0
             && img[1] >= -1.0
             && img[0] + img[2] <= win.0 + 1.0
             && img[1] + img[3] <= win.1 + 1.0,
-        "the fitted image does not overflow the window: {img:?}"
+        "the scan fits within the window, no overflow: {img:?}"
     );
     assert!(
-        img[2] <= 60.0 + 1.0 && img[3] <= 20.0 + 1.0,
-        "a small wide scan shows at native size, never upscaled: {img:?}"
+        (img[2] - win.0).abs() <= 1.0,
+        "the wide scan fills the full window width: {img:?}"
     );
+    assert!(
+        img[3] < win.1 - 1.0 && (img[3] - img[2] / 3.0).abs() <= 2.0,
+        "and is letterboxed in height at its own 3:1 aspect (whole scan, undistorted): {img:?}"
+    );
+
+    // The stage fills the WHOLE window (so a zoom can reach every edge, no inset crop); the
+    // controls float over it as pinned overlays rather than insetting the image.
+    let stage_rect = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scan-stage"))
+        .expect("the stage renders")
+        .rect;
+    assert!(
+        stage_rect[0] <= 0.5
+            && stage_rect[1] <= 0.5
+            && stage_rect[2] >= win.0 - 1.0
+            && stage_rect[3] >= win.1 - 1.0,
+        "the scan stage fills the whole window: {stage_rect:?}"
+    );
+    for key in [
+        "scan-top-scrim",
+        "scan-bottom-scrim",
+        "scan-left-slot",
+        "scan-right-slot",
+    ] {
+        assert!(
+            rt.find(key).is_some(),
+            "{key} floats over the full-window image"
+        );
+    }
 
     // On the first page the Previous arrow is HIDDEN entirely (not greyed), so there is no dead
     // control to press; Next is present (two scans).
@@ -15962,6 +16888,37 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     assert!(
         rt.state.scans_viewer.is_none(),
         "a backdrop press closes the viewer"
+    );
+
+    // REGRESSION: the Close button must sit BELOW the title-bar band, so the window's caption
+    // close button (drawn in that top band and taking the press first) no longer intercepts
+    // it. Re-open and check the button's top is at or below `titlebar::HEIGHT`.
+    rt.update(|s, _| open_scans_viewer(s, album, 0));
+    rt.frame(0.0);
+    let close_y = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scan-close"))
+        .expect("the close button renders")
+        .rect[1];
+    assert!(
+        close_y >= crate::views::titlebar::HEIGHT - 0.5,
+        "the Close button clears the {}pt title-bar band (y={close_y})",
+        crate::views::titlebar::HEIGHT
+    );
+
+    // REGRESSION: a press in the CENTER stage area (on / around the fitted image, not a
+    // control) closes the viewer too. The stage's drag gesture would otherwise swallow the
+    // backdrop press there, so the top-left press above (which bubbles to the root scrim)
+    // never exercised the stage. Un-zoomed (the default), so the tap dismisses.
+    let (cx, cy) = (win.0 / 2.0, win.1 / 2.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert!(
+        rt.state.scans_viewer.is_none(),
+        "a press on the center stage backdrop closes the viewer"
     );
 }
 
@@ -16236,19 +17193,19 @@ fn scan_viewer_hides_the_arrow_at_each_end() {
     );
 }
 
-/// Zoom + pan are per-viewing and restart at 100%: opening a scan is 1.0, and paging (arrows /
-/// Home / End) resets zoom to 1.0 and pan to the origin. The bare `0` key also resets, and `+`
-/// zooms in.
+/// Zoom + pan are per-viewing and restart at the open zoom: opening a scan is `SCAN_ZOOM_DEFAULT`
+/// (a touch under fit, so the whole scan has a breathing margin), and paging (arrows / Home / End)
+/// resets zoom to that and pan to the origin. The bare `0` key also resets, and `+` zooms in.
 #[test]
-fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
+fn scan_viewer_zoom_resets_to_default_on_navigate() {
     let (mut s, album) = scan_album_state("viewer_zoom_reset");
     let len = s.scan_model(&album).expect("image scans").items.len();
     assert!(len >= 3);
     open_scans_viewer(&mut s, album, 1);
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "opening a scan starts at 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "opening a scan starts at the default zoom"
     );
     assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0]);
 
@@ -16260,8 +17217,8 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
     assert!(viewer_key(&mut s, &Key::Right, false));
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "paging resets zoom to 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "paging resets zoom to the default"
     );
     assert_eq!(s.scans_viewer.unwrap().pan, [0.0, 0.0], "paging resets pan");
 
@@ -16271,7 +17228,7 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
         vv.pan = [5.0, 5.0];
     }
     assert!(viewer_key(&mut s, &Key::Home, false));
-    assert_eq!(s.scans_viewer.unwrap().zoom, 1.0);
+    assert_eq!(s.scans_viewer.unwrap().zoom, crate::SCAN_ZOOM_DEFAULT);
 
     // The bare `0` key resets; `+` zooms in (both consumed).
     if let Some(vv) = s.scans_viewer.as_mut() {
@@ -16280,11 +17237,50 @@ fn scan_viewer_zoom_resets_to_100_percent_on_navigate() {
     assert!(viewer_key(&mut s, &Key::Text("0".to_string()), false));
     assert_eq!(
         s.scans_viewer.unwrap().zoom,
-        1.0,
-        "the 0 key resets zoom to 100%"
+        crate::SCAN_ZOOM_DEFAULT,
+        "the 0 key resets zoom to the default"
     );
     assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
-    assert!(s.scans_viewer.unwrap().zoom > 1.0, "the + key zooms in");
+    assert!(
+        s.scans_viewer.unwrap().zoom > crate::SCAN_ZOOM_DEFAULT,
+        "the + key zooms in"
+    );
+}
+
+/// Keyboard zoom keeps the viewport CENTRE fixed: `+`/`-` scale the pan offset by the same zoom
+/// ratio they apply (mirroring the wheel), so a zoom after a pan grows/shrinks about the middle
+/// rather than drifting. Zooming to or below fit (`<= 1.0`) snaps pan back to the origin.
+#[test]
+fn scan_viewer_keyboard_zoom_scales_pan_about_the_centre() {
+    let (mut s, album) = scan_album_state("viewer_zoom_center");
+    open_scans_viewer(&mut s, album, 0);
+    // From a panned, zoomed-in state, `+` multiplies both zoom and pan by SCAN_ZOOM_STEP.
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+        vv.pan = [8.0, -4.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Text("+".to_string()), false));
+    let v = s.scans_viewer.unwrap();
+    assert!(
+        (v.zoom - crate::SCAN_ZOOM_STEP).abs() < 1e-4,
+        "zoomed one step in"
+    );
+    assert!(
+        (v.pan[0] - 8.0 * crate::SCAN_ZOOM_STEP).abs() < 1e-3
+            && (v.pan[1] - (-4.0) * crate::SCAN_ZOOM_STEP).abs() < 1e-3,
+        "pan scaled by the same ratio, so the centre stays put"
+    );
+    // Zooming back out to/below fit clears the pan entirely (no panning an un-overflowing scan).
+    if let Some(vv) = s.scans_viewer.as_mut() {
+        vv.zoom = 1.0;
+        vv.pan = [10.0, 10.0];
+    }
+    assert!(viewer_key(&mut s, &Key::Text("-".to_string()), false));
+    assert_eq!(
+        s.scans_viewer.unwrap().pan,
+        [0.0, 0.0],
+        "zooming to/below fit resets pan"
+    );
 }
 
 /// `clamp_scan_zoom` coerces a zoom factor to the legal range, with non-finite falling back to
@@ -16311,6 +17307,36 @@ fn clamp_scan_zoom_coerces_to_the_legal_range() {
         crate::clamp_scan_zoom(f32::INFINITY),
         1.0,
         "infinity falls back to fit"
+    );
+}
+
+/// `scan_zoom_pan` keeps the content under the anchor fixed as the zoom changes. A CENTRE anchor
+/// (the keyboard's) reduces to scaling the pan by the zoom ratio; an off-centre anchor (the
+/// wheel's cursor) adjusts the pan so the pointed-at point does not move; a degenerate old zoom is
+/// a no-op.
+#[test]
+fn scan_zoom_pan_holds_the_anchor_fixed() {
+    // Centre anchor: pan just scales by the ratio (2x here), so a centred zoom stays centred.
+    assert_eq!(
+        crate::scan_zoom_pan([10.0, 20.0], 1.0, 2.0, [0.0, 0.0]),
+        [20.0, 40.0],
+        "a centre anchor scales the pan by the zoom ratio"
+    );
+    // Cursor anchor: the content under the pointer must stay under it. Before the zoom the content
+    // under `anchor` is `(anchor - pan) / old`; after, it must satisfy `anchor == new * u + pan'`.
+    let (pan, old, new, anchor) = ([12.0, -8.0], 1.5, 3.0, [140.0, -60.0]);
+    let new_pan = crate::scan_zoom_pan(pan, old, new, anchor);
+    let u = [(anchor[0] - pan[0]) / old, (anchor[1] - pan[1]) / old];
+    assert!(
+        (new * u[0] + new_pan[0] - anchor[0]).abs() < 1e-3
+            && (new * u[1] + new_pan[1] - anchor[1]).abs() < 1e-3,
+        "the pointed-at content stays under the cursor: {new_pan:?}"
+    );
+    // A zero / non-finite old zoom can't form a ratio, so the pan is left untouched.
+    assert_eq!(
+        crate::scan_zoom_pan([5.0, 5.0], 0.0, 2.0, [3.0, 3.0]),
+        [5.0, 5.0],
+        "a degenerate old zoom leaves the pan unchanged"
     );
 }
 
@@ -17828,6 +18854,9 @@ fn track_menu_open(remote: bool) -> Runtime<State> {
         remote_source: remote.then(|| "listen.home.lan".to_string()),
         ..Default::default()
     }];
+    // Context menus are normally opened WHILE something is playing; mark non-idle so the queue
+    // ops don't trigger the from-idle auto-start (that path has its own test).
+    s.now_playing_id = Some(7);
     views::track_menu::open_track_menu(
         &mut s,
         views::track_menu::TrackMenu {
@@ -17839,6 +18868,7 @@ fn track_menu_open(remote: bool) -> Runtime<State> {
                 remote,
                 artist: Some("Composer".into()),
                 album: Some(AlbumRef::by_name("Amp")),
+                album_hidden: None,
             },
         },
     );
@@ -18021,6 +19051,7 @@ fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
                     remote: false,
                     artist: None,
                     album: None,
+                    album_hidden: None,
                 },
             },
         );
@@ -18113,6 +19144,8 @@ fn album_menu_playback_acts_on_every_album_track() {
     use crate::views::track_menu::{MenuAnchor, MenuTarget, TrackMenu, open_track_menu};
     let open = || {
         let mut s = State::new(PlayerHandle::recording());
+        // Non-idle so the queue ops don't trigger the from-idle auto-start (tested separately).
+        s.now_playing_id = Some(10);
         open_track_menu(
             &mut s,
             TrackMenu {
@@ -21123,7 +22156,7 @@ fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
     // track (so it is `batch[1..]`, the realistic projection), may be reordered
     // under shuffle, and is capped at 64. Replay that realistic echo so the
     // `Event::Queue` arm recognises the live context as our radio by MEMBERSHIP.
-    if let Some(Command::PlayContext { ids: batch, .. }) =
+    if let Some(Command::PlayRadio { ids: batch }) =
         rt.state.host.recorded_commands().last().cloned()
     {
         let blen = batch.len() as u32;
@@ -21165,9 +22198,8 @@ fn a_context_ending_naturally_starts_a_radio_when_enabled() {
     drive_to_context_end(&mut rt, &ids);
     let cmds = rt.state.host.recorded_commands();
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
-        "a radio context is started after the queue ends"
+        cmds.iter().any(|c| matches!(c, Command::PlayRadio { .. })),
+        "a radio is started (PlayRadio, parking the finished album) after the queue ends"
     );
     assert!(
         rt.state.radio_session,
@@ -21205,7 +22237,7 @@ fn a_radio_starts_with_history_disabled_from_the_finished_context() {
         .iter()
         .rev()
         .find_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .expect("a radio context must start with history disabled");
@@ -21316,11 +22348,11 @@ fn starting_a_new_context_from_the_last_track_starts_no_radio() {
     let prev_now = rt.state.now_playing_id;
     rt.state.apply(&Event::Tick(stopped_tick()));
     rt.state.maybe_start_radio(prev_playing, prev_now);
-    // The only context started is the user's foreign one, no radio batch alongside.
+    // The only context started is the user's foreign one, no radio batch (PlayRadio) alongside.
     let started: Vec<Vec<u32>> = rt.state.host.recorded_commands()[before..]
         .iter()
         .filter_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayContext { ids, .. } | Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .collect();
@@ -21332,6 +22364,399 @@ fn starting_a_new_context_from_the_last_track_starts_no_radio() {
     assert!(
         !rt.state.radio_session,
         "an explicit new context starts no radio session"
+    );
+}
+
+/// A headless `Tick` with a track PLAYING: the shape the backend sends once a
+/// freshly-started context's first track is live. Pairs with `stopped_tick`.
+fn playing_tick(id: u32) -> soul_player_host::Tick {
+    soul_player_host::Tick {
+        now_playing_id: Some(id),
+        position_secs: 0.0,
+        duration_secs: Some(180.0),
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }
+}
+
+/// Fold ONE backend event exactly as the live host-event closure does: capture the
+/// now-playing id + playing flag BEFORE `apply` overwrites them, apply, then run the
+/// queue-end radio trigger. Replaying a whole backend sequence through this exercises
+/// the real per-event decision path (not a single hand-placed trigger), so each of a
+/// context swap's transient ticks is judged in turn, the way production sees them.
+fn fold_event(rt: &mut Runtime<State>, ev: Event) {
+    let prev_now = rt.state.now_playing_id;
+    let prev_playing = rt.state.playing;
+    rt.state.apply(&ev);
+    rt.state.maybe_start_radio(prev_playing, prev_now);
+}
+
+/// The backend's full answer to a `play_context`: a transient headless stop while
+/// the deck swaps, the Queue echo installing the new context (its `context_ids` is
+/// the UPCOMING remainder, EXCLUDING the now-playing first track), then the first
+/// track going live. Folded event by event, as production does.
+fn replay_context_swap(rt: &mut Runtime<State>, ids: &[u32]) {
+    fold_event(rt, Event::Tick(stopped_tick()));
+    fold_event(
+        rt,
+        Event::Queue(soul_player_host::QueueState {
+            up_next_ids: Vec::new(),
+            context_ids: ids[1..].to_vec(),
+            context_pos: 0,
+            context_len: ids.len() as u32,
+            history: Vec::new(),
+        }),
+    );
+    fold_event(rt, Event::Tick(playing_tick(ids[0])));
+}
+
+/// Every `PlayContext` id-list started since `from` (the swap's own + any radio).
+fn contexts_started_since(rt: &Runtime<State>, from: usize) -> Vec<Vec<u32>> {
+    rt.state.host.recorded_commands()[from..]
+        .iter()
+        .filter_map(|c| match c {
+            Command::PlayContext { ids, .. } | Command::PlayRadio { ids } => Some(ids.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// THE reported bug, end to end: sitting on the LAST track of album X, the user
+/// clicks Play on a DIFFERENT album Y. The real path is `play_context`, and the
+/// backend answers with the full swap sequence (a transient headless stop, the
+/// Queue echo installing Y, then Y's first track going live). Replaying that whole
+/// sequence event by event, a radio must NEVER appear: Y is the only context ever
+/// started and no radio session is live at any point. Covers the window AFTER the
+/// suppression lifts, which the single-trigger swap test does not reach.
+#[test]
+fn playing_another_album_on_the_last_track_never_starts_a_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, x_ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Sit on X's last track with the queue exhausted (the end-of-context snapshot).
+    let last = *x_ids.last().unwrap();
+    rt.state.now_playing_id = Some(last);
+    rt.state.playing = true;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: x_ids.len() as u32 - 1,
+        context_len: x_ids.len() as u32,
+        history: x_ids[..x_ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+
+    // The user clicks Play on a foreign album Y, then the backend streams the swap.
+    let y = vec![9_001u32, 9_002, 9_003];
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.play_context(y.clone(), 0);
+    replay_context_swap(&mut rt, &y);
+
+    assert_eq!(
+        contexts_started_since(&rt, before),
+        vec![y],
+        "only the user's album plays; no radio context is ever started"
+    );
+    assert!(
+        !rt.state.radio_session,
+        "no radio session is live after playing another album"
+    );
+}
+
+/// The same bug with a radio ALREADY playing: X ended, a radio auto-started, and
+/// now the user plays a different album Y. Going through `play_context` (the real
+/// click path) must tear the radio down COMPLETELY (session off, generated set
+/// forgotten) and play only Y, even as the backend streams the swap events.
+#[test]
+fn playing_another_album_tears_down_a_live_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // X ends -> a radio auto-starts and is confirmed live.
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "a radio is live before the user acts"
+    );
+    // Model the radio actually playing one of its generated tracks.
+    let batch0 = rt
+        .state
+        .radio_context
+        .as_ref()
+        .and_then(|set| set.iter().copied().next())
+        .expect("the live radio has a generated set");
+    rt.state.now_playing_id = Some(batch0);
+    rt.state.playing = true;
+
+    // The user clicks Play on a foreign album Y, then the backend streams the swap.
+    let y = vec![9_001u32, 9_002, 9_003];
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.play_context(y.clone(), 0);
+    replay_context_swap(&mut rt, &y);
+
+    assert!(!rt.state.radio_session, "the radio session is fully ended");
+    assert!(
+        rt.state.radio_context.is_none(),
+        "the generated radio set is forgotten"
+    );
+    assert_eq!(
+        contexts_started_since(&rt, before),
+        vec![y],
+        "only the user's album is played, never a radio"
+    );
+}
+
+/// A live radio never starts a SECOND radio on top of itself. If the radio's own
+/// batch ran dry (the top-up fell behind) and the deck stopped at the last track,
+/// the session must top up, not spawn a nested radio. The `radio_session` guard in
+/// `maybe_start_radio` enforces this: the end-of-queue trigger would otherwise fire
+/// (it is a genuine Playing -> Stopped on an exhausted context).
+#[test]
+fn a_live_radio_session_never_starts_a_second_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, _ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    let radio_set = [501u32, 502, 503];
+    rt.state.radio_session = true;
+    rt.state.radio_context = Some(radio_set.iter().copied().collect());
+    // The radio is at the end of its current batch and about to stop.
+    rt.state.now_playing_id = Some(503);
+    rt.state.playing = true;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: 2,
+        context_len: 3,
+        history: vec![(501, 0), (502, 1)],
+    }));
+    let prev_playing = rt.state.playing;
+    let prev_now = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.maybe_start_radio(prev_playing, prev_now);
+    assert_eq!(
+        contexts_started_since(&rt, before),
+        Vec::<Vec<u32>>::new(),
+        "a live radio session never starts a second radio batch"
+    );
+}
+
+// --- Prev at the radio head: return to the parked context (backend park/restore) ---------
+
+/// `at_radio_head` is true ONLY at the first track of a live radio that PARKED a context, with
+/// nothing played behind it; it gates Prev's exit-the-radio behaviour.
+#[test]
+fn at_radio_head_only_at_the_first_radio_track() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_session = true;
+    s.radio_parked = true;
+    s.previously_played = Vec::new();
+    assert!(
+        s.at_radio_head(),
+        "head: a live radio, a parked context, and an empty played band"
+    );
+    s.previously_played = vec![(1, 0)];
+    assert!(
+        !s.at_radio_head(),
+        "a track played behind us means we walked INTO the radio, not its head"
+    );
+    s.previously_played = Vec::new();
+    s.radio_parked = false;
+    assert!(!s.at_radio_head(), "nothing parked to return to");
+    s.radio_parked = true;
+    s.radio_session = false;
+    assert!(
+        !s.at_radio_head(),
+        "not while a non-radio context is playing"
+    );
+}
+
+/// `return_from_radio` asks the backend to restore the parked context (`ReturnFromRadio`, which
+/// brings back its position AND prev-history) and ends the radio session, KEEPING the remembered
+/// batch so Next can re-enter the SAME radio.
+#[test]
+fn return_from_radio_restores_the_parked_context() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_session = true;
+    s.radio_parked = true;
+    s.radio_context = Some([77u32, 88].into_iter().collect());
+    s.radio_order = vec![77, 88];
+    s.return_from_radio();
+    assert!(
+        matches!(
+            s.host.recorded_commands().last(),
+            Some(Command::ReturnFromRadio)
+        ),
+        "the backend is asked to restore the parked context"
+    );
+    assert!(!s.radio_session, "the radio session ended");
+    assert!(!s.radio_parked, "the parked context is consumed on return");
+    assert!(s.radio_context.is_none(), "radio membership is cleared");
+    assert_eq!(
+        s.radio_order,
+        vec![77, 88],
+        "the batch is kept so Next can re-enter the SAME radio"
+    );
+}
+
+/// A plain new-context start forgets the album<->radio toggle: no parked context to return to
+/// and no radio to re-enter.
+#[test]
+fn playing_a_plain_context_forgets_the_radio_toggle() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_parked = true;
+    s.radio_order = vec![4, 5, 6];
+    s.play_context(vec![9, 8, 7], 0);
+    assert!(!s.radio_parked, "a plain play forgets the parked context");
+    assert!(
+        s.radio_order.is_empty(),
+        "a plain play forgets the remembered radio"
+    );
+}
+
+/// End to end: a context ends, a radio auto-continues (PARKING the album in the backend), and
+/// Prev at the radio head asks to restore it. The remembered batch survives for a re-enter.
+#[test]
+fn prev_at_the_radio_head_returns_to_the_prior_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "a radio is live after the context ends"
+    );
+    assert!(
+        rt.state.radio_parked,
+        "the finished album is parked under the radio"
+    );
+    assert!(rt.state.at_radio_head(), "we sit on the first radio track");
+
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.return_from_radio();
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().get(before),
+            Some(Command::ReturnFromRadio)
+        ),
+        "Prev at the head restores the parked album"
+    );
+    assert!(!rt.state.radio_session, "the radio session ended");
+    assert!(
+        !rt.state.radio_parked,
+        "the parked context is consumed on return"
+    );
+    assert!(
+        !rt.state.radio_order.is_empty(),
+        "the left radio's batch is kept so Next can re-enter it"
+    );
+}
+
+/// The album<->radio toggle's Next direction: after Prev returns to the album, Next re-enters
+/// the SAME radio batch via `PlayRadio`, not a freshly generated, different one.
+#[test]
+fn next_after_returning_re_enters_the_same_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    let batch = rt.state.radio_order.clone();
+    assert!(batch.len() >= 2, "a radio batch is live");
+    // Prev back to the album.
+    rt.state.return_from_radio();
+    assert!(
+        rt.state.has_radio_to_resume(),
+        "with a radio remembered, Next re-enters it"
+    );
+    let before = rt.state.host.recorded_commands().len();
+    // Next at the album's end re-enters the remembered radio.
+    rt.state.resume_radio();
+    assert!(rt.state.radio_session, "the radio is live again");
+    let replayed = rt.state.host.recorded_commands()[before..]
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayRadio { ids } => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("a radio is played");
+    assert_eq!(
+        replayed, batch,
+        "the SAME radio batch is replayed via PlayRadio, not a different one"
+    );
+}
+
+/// After returning from the radio, pressing Previous AGAIN is an ordinary previous-track: the
+/// radio is cleared, so the handler sends `Command::Prev`, and the backend (which restored the
+/// album WITH its real prev-history) walks the tracks actually visited. The prev-history
+/// preservation itself is covered by the core/backend
+/// `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test.
+#[test]
+fn prev_after_returning_from_radio_is_an_ordinary_previous() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(rt.state.at_radio_head());
+    // First Prev at the head: exit the radio (asks the backend to restore the album).
+    rt.state.prev_pressed();
+    // The backend restores the album at its last track and plays it.
+    rt.state
+        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: ids.len() as u32 - 1,
+        context_len: ids.len() as u32,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    assert!(
+        !rt.state.at_radio_head(),
+        "radio is cleared, so Prev is no longer a radio exit"
+    );
+    // A second Prev is a plain previous-track; the backend walks the restored prev-history.
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.prev_pressed();
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().get(before),
+            Some(Command::Prev)
+        ),
+        "a second Prev is an ordinary previous-track"
+    );
+}
+
+/// An on-demand "Start radio" parks the current (playing) context so Prev at the head returns
+/// to it, and remembers the batch for the toggle.
+#[test]
+fn start_radio_remembers_the_seed_as_the_return_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    // Something must be playing for there to be a context to park.
+    rt.state.now_playing_id = Some(ids[0]);
+    rt.state.start_radio_from(ids);
+    assert!(
+        rt.state.radio_session,
+        "a radio starts from a two-track seed in a four-track library"
+    );
+    assert!(
+        rt.state.radio_parked,
+        "the playing context is parked under the radio"
+    );
+    assert!(
+        !rt.state.radio_order.is_empty(),
+        "the generated batch is remembered for the album<->radio toggle"
     );
 }
 

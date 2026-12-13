@@ -73,6 +73,7 @@ pub(crate) fn scene_settings_audio_eq(s: &mut State) {
             bands,
             preamp_db: -2.0,
             enabled: true,
+            auto_headroom: true,
             name: None,
         }),
         // A named unit so `--snap` shows the "<name> (EQ)" rename in a header.
@@ -127,6 +128,7 @@ pub(crate) fn scene_settings_audio_eq_silent_high(s: &mut State) {
         bands,
         preamp_db: 0.0,
         enabled: true,
+        auto_headroom: true,
         name: None,
     })];
     s.dsp_expanded = vec![true];
@@ -260,6 +262,7 @@ pub(crate) fn scene_track_menu(s: &mut State) {
                 remote: t.remote_source.is_some(),
                 artist: t.artist.as_deref().map(str::to_string),
                 album,
+                album_hidden: None,
             },
         },
     );
@@ -726,7 +729,7 @@ pub(crate) fn scene_demo_artist_list(s: &mut State) {
 /// validate the filter narrowing the list while the header counts stay unfiltered.
 pub(crate) fn scene_demo_genre_search(s: &mut State) {
     scene_demo_genre(s);
-    s.genre_search = rune::TextEdit::new("lantern");
+    s.genre_detail_search = rune::TextEdit::new("lantern");
 }
 // Mobile (narrow-window, content-pane-showing) variants of the detail pages and
 // Settings, so `--snap --size 420x820` renders the responsive content pane rather

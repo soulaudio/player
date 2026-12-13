@@ -17,7 +17,7 @@ tracing = "0.1"
 soul-audio-core = { git = "https://github.com/soulaudio/core", branch = "main" }
 soul-audio-engine = { git = "https://github.com/soulaudio/core", branch = "main" }
 soul-audio-queue = { git = "https://github.com/soulaudio/core", branch = "main", features = ["alloc"] }
-soul-audio-control = { git = "https://github.com/soulaudio/core", branch = "main" }
+soul-audio-control = { git = "https://github.com/soulaudio/core", branch = "main", features = ["alloc"] }
 soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main" }
 soul-audio-tags = { git = "https://github.com/soulaudio/core", branch = "main", features = ["std"] }
 # Streaming ITU-R BS.1770 / EBU R128 integrated-loudness analyzer (ReplayGain 2.0

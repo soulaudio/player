@@ -3218,6 +3218,66 @@ fn e2e_edit_artwork_crop_then_set_album_cover() {
     assert!(stored.exists(), "the stored cover file exists on disk");
 }
 
+/// Regression for #720 ("the slider lets me go past the maximum"): in the content-sized Edit
+/// Artwork crop dialogue, dragging the zoom slider to (and past) its right end must leave the
+/// thumb and the filled bar WITHIN the visible track, not overshooting out toward the `+` cap.
+/// The crop panel shrink-wraps to the crop frame, so the slider's reported box is wider than the
+/// track it actually lays out in; the thumb/fill must follow the track, not that reported box.
+#[test]
+fn zoom_slider_thumb_stays_within_the_track_at_max() {
+    let _g = config::use_test_config_dir();
+    let album = first_album_name(&populated_state());
+    let mut rt = open_artwork_crop(&album);
+
+    // Drag the zoom slider far past its right edge, then release at max.
+    let sl = rt
+        .presented("artwork-crop-zoom")
+        .expect("zoom slider renders")
+        .0;
+    let (cx, cy) = (sl[0] + sl[2] * 0.5, sl[1] + sl[3] * 0.5);
+    let far_right = sl[0] + sl[2] + 400.0;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(far_right, cy);
+    rt.frame(0.0);
+    rt.pointer_up(far_right, cy);
+    rt.frame(0.0);
+
+    let track = rt
+        .presented("artwork-crop-zoom-track")
+        .expect("track renders")
+        .0;
+    let fill = rt
+        .presented("artwork-crop-zoom-fill")
+        .expect("fill renders")
+        .0;
+    let knob = rt
+        .presented("artwork-crop-zoom-knob")
+        .expect("knob renders")
+        .0;
+    let track_right = track[0] + track[2];
+
+    assert!(
+        knob[0] + knob[2] <= track_right + 0.5,
+        "at max zoom the thumb must stop at the track end, not past it: knob_right={} track_right={} (knob={knob:?} track={track:?}) (#720)",
+        knob[0] + knob[2],
+        track_right
+    );
+    assert!(
+        fill[0] + fill[2] <= track_right + 0.5,
+        "at max zoom the filled bar must not extend past the track: fill_right={} track_right={} (#720)",
+        fill[0] + fill[2],
+        track_right
+    );
+    // Still reaches the end (not under-shooting): the thumb's right edge sits at the track end.
+    assert!(
+        knob[0] + knob[2] >= track_right - 1.0,
+        "at max zoom the thumb should reach the track end: knob_right={} track_right={}",
+        knob[0] + knob[2],
+        track_right
+    );
+}
+
 /// Cancelling the crop dialogue closes it and sets NO cover.
 #[test]
 fn edit_artwork_crop_cancel_sets_no_cover() {

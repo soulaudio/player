@@ -1104,7 +1104,16 @@ fn transport_row(s: &State, p: &Palette, shows_selection: bool) -> El {
             &icons::SKIP_BACK,
             enabled,
             p,
-            |st: &mut State| st.host.send(Command::Prev),
+            |st: &mut State| {
+                // At the head of a radio, Prev EXITS back to the context the radio
+                // continued from (landing on its last track), rather than dead-ending.
+                // Anywhere else it is the normal previous-track.
+                if st.at_radio_head() {
+                    st.return_from_radio();
+                } else {
+                    st.host.send(Command::Prev);
+                }
+            },
         ))
         .child(play_pause_button(s, p))
         .child(transport_button(

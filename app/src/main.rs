@@ -1151,10 +1151,6 @@ struct State {
     /// Whether the library track list shows the per-track loudness columns (DR + LUFS)
     /// and their sort pills. User preference (Settings -> Appearance), persisted.
     show_loudness_columns: bool,
-    /// Whether the EQ auto-applies negative headroom (= -(combined peak gain)) so a
-    /// boosted band never clips at output. Default on; persisted. See
-    /// `state_ops::chain_with_headroom`.
-    eq_auto_headroom: bool,
     /// Which artist credits the Artists list groups by (Roon-style Main / Performers /
     /// All-credits). Persisted (Settings -> Appearance); folded into
     /// [`State::artists_fingerprint`] so every artist memo (grid, discography, search)
@@ -1712,6 +1708,14 @@ struct State {
     /// ending and start a radio from the context the user just left. Cleared once
     /// `now_playing_id` reaches it (the swap completed).
     radio_suppress_start: Option<u32>,
+    /// The context a radio CONTINUED from, in natural play order, so Prev at the
+    /// radio's head can return to it: the album/playlist the queue was on when the
+    /// radio took over (auto-continue or a Next-at-end continuation), or the seed a
+    /// "Start radio" acted on. Pressing Prev on the FIRST radio track restores this
+    /// context landing on its LAST track (where the user was), rather than
+    /// dead-ending at the radio's head. `Some` only while a radio owns the queue;
+    /// cleared by any plain new-context start ([`reset_queue_for_new_context`]).
+    radio_return: Option<Vec<u32>>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -1882,7 +1886,6 @@ impl State {
             theme_edit_hsv: None,
             album_year: config::load_album_year(),
             show_loudness_columns: config::load_show_loudness_columns(),
-            eq_auto_headroom: config::load_eq_auto_headroom(),
             artist_credit_view: config::load_artist_credit_view(),
             minimize_to_tray: config::load_minimize_to_tray(),
             radio_autoplay: config::load_radio_autoplay(),
@@ -2028,6 +2031,7 @@ impl State {
             radio_session: false,
             radio_reasons: std::collections::HashMap::new(),
             radio_suppress_start: None,
+            radio_return: None,
         }
     }
 
@@ -3669,6 +3673,9 @@ impl State {
         self.radio_session = false;
         self.radio_context = None;
         self.radio_reasons.clear();
+        // A plain new context has nowhere to "return to": only a radio continuation
+        // remembers an origin, and it sets this again right after this reset runs.
+        self.radio_return = None;
         self.host.send(Command::ClearQueue);
     }
 
@@ -3678,6 +3685,18 @@ impl State {
     /// seed yields no candidates (e.g. a one-track or single-source library with nothing
     /// similar). Mirrors the end-of-queue auto-radio setup in [`maybe_start_radio`].
     pub(crate) fn start_radio_from(&mut self, seed_ids: Vec<u32>) {
+        // A "Start radio" from a track/album returns (via Prev at the head) to that
+        // same seed context, landing on its last track.
+        let return_ctx = seed_ids.clone();
+        self.start_radio_seeded(seed_ids, return_ctx);
+    }
+
+    /// Shared on-demand radio start: generate a batch from `seed_ids`, reset the queue
+    /// (ending any prior radio), play the batch as a fresh radio session, and remember
+    /// `return_ctx` (in natural play order) as the context Prev at the radio's head
+    /// restores. A no-op if the seed yields no candidates. Mirrors the end-of-queue
+    /// auto-radio setup in [`maybe_start_radio`].
+    fn start_radio_seeded(&mut self, seed_ids: Vec<u32>, return_ctx: Vec<u32>) {
         let (ids, reasons) = self.radio_batch_from_seed(&seed_ids);
         if ids.is_empty() {
             return;
@@ -3690,6 +3709,8 @@ impl State {
         self.radio_context = Some(ids.iter().copied().collect());
         self.radio_reasons = reasons;
         self.radio_session = true;
+        // Remember where to return on Prev at the head (set AFTER the reset cleared it).
+        self.radio_return = (!return_ctx.is_empty()).then_some(return_ctx);
         self.host.send(Command::PlayContext { ids, start: 0 });
         // Advance the seed so a later reseed/top-up batch differs.
         self.radio_seed = self
@@ -3708,7 +3729,14 @@ impl State {
             seed.push(id);
         }
         seed.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
-        self.start_radio_from(seed);
+        // The context we are continuing FROM, in natural play order (oldest played
+        // first, then the current track last): Prev at the radio head restores this
+        // and lands on its last track, the one we were on when radio took over.
+        let mut return_ctx: Vec<u32> = self.previously_played.iter().map(|(id, _)| *id).collect();
+        if let Some(id) = self.now_playing_id {
+            return_ctx.push(id);
+        }
+        self.start_radio_seeded(seed, return_ctx);
     }
 
     /// Whether the Next control has a REAL next track to advance to: a manually queued track, a
@@ -3765,6 +3793,14 @@ impl State {
         if ids.is_empty() {
             return;
         }
+        // Remember the context that just finished, in natural play order (the played
+        // band oldest-first, then the final track), so Prev at the radio's head can
+        // return to it and land on its last track.
+        let mut return_ctx: Vec<u32> = self.previously_played.iter().map(|(id, _)| *id).collect();
+        if let Some(id) = prev_now_playing {
+            return_ctx.push(id);
+        }
+        self.radio_return = (!return_ctx.is_empty()).then_some(return_ctx);
         self.radio_context = Some(ids.iter().copied().collect());
         self.radio_reasons = reasons;
         self.radio_session = true;
@@ -3773,6 +3809,31 @@ impl State {
         self.radio_seed = self
             .radio_seed
             .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
+
+    /// At the FIRST track of a live radio with a remembered origin context and nothing
+    /// played behind the current track (the radio's head). Pressing Prev here EXITS the
+    /// radio back to where it continued from, rather than dead-ending or restarting the
+    /// head track. The empty played-band is what pins "the head": one track into the
+    /// radio it is non-empty and Prev walks back WITHIN the radio as usual.
+    pub(crate) fn at_radio_head(&self) -> bool {
+        self.radio_session && self.radio_return.is_some() && self.previously_played.is_empty()
+    }
+
+    /// Exit a radio from its head: restore the context it continued from (the album /
+    /// playlist the queue was on) and land on its LAST track, where the user was when
+    /// the radio took over. Routes through [`play_context`], so it ends the radio
+    /// session and clears the radio's queue in one step. A no-op without a remembered
+    /// origin (callers gate on [`at_radio_head`](Self::at_radio_head)).
+    pub(crate) fn return_from_radio(&mut self) {
+        let Some(ids) = self.radio_return.take() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let last = ids.len() as u32 - 1;
+        self.play_context(ids, last);
     }
 
     /// Whether the generated radio set still overlaps the live queue (the
@@ -3865,6 +3926,13 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     // at the same song across the renumber (a ghost clears it, which at worst lets
     // the next Tick lift the guard early, harmless).
     s.radio_suppress_start = s.radio_suppress_start.and_then(&map);
+    // The radio's return context is a list of track ids; translate each, dropping
+    // any now-gone (a ghost can't be played anyway). Returns still land on the last
+    // surviving track of the remembered context.
+    if let Some(ret) = s.radio_return.take() {
+        let remapped: Vec<u32> = ret.into_iter().filter_map(&map).collect();
+        s.radio_return = (!remapped.is_empty()).then_some(remapped);
+    }
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and

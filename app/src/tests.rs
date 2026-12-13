@@ -8542,9 +8542,9 @@ fn profile_json_round_trips_and_import_appends_disambiguated() {
 fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
     let _g = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
-    // This test asserts the pushed chain equals the profile byte-for-byte; auto-headroom
-    // (default on) would attenuate an enabled boosting unit, so turn it off here.
-    s.eq_auto_headroom = false;
+    // This test asserts the pushed chain equals the profile byte-for-byte; per-card
+    // auto-headroom (default on) would attenuate an enabled boosting unit, so these cards
+    // opt out of it (the flag round-trips, so the stored chain matches the pushed one).
     s.profile_set = ProfileSet::new(
         vec![Profile::new(
             "Mastering",
@@ -8552,10 +8552,12 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
                 DspUnit::Eq(EqUnit {
                     preamp_db: -3.5,
                     name: Some("low".into()),
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
                 DspUnit::Eq(EqUnit {
                     preamp_db: 1.0,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
             ]),
@@ -8598,9 +8600,9 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
 fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
     let _g = config::use_test_config_dir();
     let mut s = populated_state();
-    // Asserts the engine holds the switched-to chain exactly; auto-headroom (default on)
-    // would attenuate an enabled boosting unit's preamp, so turn it off for this test.
-    s.eq_auto_headroom = false;
+    // Asserts the engine holds the switched-to chain exactly; per-card auto-headroom
+    // (default on) would attenuate an enabled boosting unit's preamp, so these cards opt
+    // out (the flag round-trips, so the stored and pushed chains match).
     s.profile_set = ProfileSet::new(
         vec![
             Profile::new(
@@ -8608,6 +8610,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 0.0,
                     enabled: false,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8616,6 +8619,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 9.0,
                     enabled: true,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8808,6 +8812,7 @@ fn the_band_table_collapses_within_a_card() {
         bands: soul_player_host::default_bands().to_vec(),
         preamp_db: 0.0,
         enabled: true,
+        auto_headroom: true,
         name: None,
     })];
     s.dsp_expanded = vec![true];
@@ -22398,6 +22403,203 @@ fn a_live_radio_session_never_starts_a_second_radio() {
         contexts_started_since(&rt, before),
         Vec::<Vec<u32>>::new(),
         "a live radio session never starts a second radio batch"
+    );
+}
+
+// --- Prev at the radio head: return to the context we continued from ------
+
+/// `at_radio_head` is true ONLY at the first track of a live radio with a
+/// remembered origin and nothing played behind it; it gates Prev's exit-the-radio
+/// behaviour.
+#[test]
+fn at_radio_head_only_at_the_first_radio_track() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_session = true;
+    s.radio_return = Some(vec![1, 2, 3]);
+    s.previously_played = Vec::new();
+    assert!(
+        s.at_radio_head(),
+        "head: a live radio, a remembered origin, and an empty played band"
+    );
+    s.previously_played = vec![(1, 0)];
+    assert!(
+        !s.at_radio_head(),
+        "a track played behind us means we walked INTO the radio, not its head"
+    );
+    s.previously_played = Vec::new();
+    s.radio_return = None;
+    assert!(!s.at_radio_head(), "nothing to return to");
+    s.radio_return = Some(vec![1]);
+    s.radio_session = false;
+    assert!(
+        !s.at_radio_head(),
+        "not while a non-radio context is playing"
+    );
+}
+
+/// `return_from_radio` replays the remembered context at its LAST track and ends
+/// the radio (clears the queue), so Prev at the head lands where the user was when
+/// the radio took over.
+#[test]
+fn return_from_radio_restores_the_context_at_its_last_track() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_session = true;
+    s.radio_context = Some([77u32, 88].into_iter().collect());
+    s.radio_return = Some(vec![10, 11, 12]);
+    s.return_from_radio();
+    let cmds = s.host.recorded_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
+        "the radio's queue is cleared on the way out"
+    );
+    let played = cmds
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
+            _ => None,
+        })
+        .expect("the remembered context is replayed");
+    assert_eq!(
+        played,
+        (vec![10, 11, 12], 2),
+        "the context is restored at its last track"
+    );
+    assert!(!s.radio_session, "the radio session ended");
+    assert!(s.radio_return.is_none(), "the return context is consumed");
+}
+
+/// A plain new-context start forgets any radio return: once the user plays
+/// something else, Prev there is an ordinary previous-track, not a radio exit.
+#[test]
+fn playing_a_plain_context_forgets_the_radio_return() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_return = Some(vec![1, 2, 3]);
+    s.play_context(vec![9, 8, 7], 0);
+    assert!(
+        s.radio_return.is_none(),
+        "a plain play forgets the radio return"
+    );
+}
+
+/// End to end: a context ends, a radio auto-continues, and Prev at the radio's
+/// head returns to the finished album at its LAST track and ends the radio. The
+/// album the radio continued from is remembered in natural play order.
+#[test]
+fn prev_at_the_radio_head_returns_to_the_prior_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "a radio is live after the context ends"
+    );
+    assert_eq!(
+        rt.state.radio_return.as_deref(),
+        Some(ids.as_slice()),
+        "the finished album is remembered as the return context, in order"
+    );
+    assert!(rt.state.at_radio_head(), "we sit on the first radio track");
+
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.return_from_radio();
+
+    let played = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
+            _ => None,
+        })
+        .expect("Prev at the head replays the prior context");
+    assert_eq!(
+        played,
+        (ids.clone(), ids.len() as u32 - 1),
+        "the album is restored at its last track"
+    );
+    assert!(!rt.state.radio_session, "the radio session ended");
+    assert!(
+        rt.state.radio_return.is_none(),
+        "the return context is consumed"
+    );
+}
+
+/// After returning from the radio to the album's last track, pressing Previous AGAIN is an
+/// ordinary previous-track that steps back into the played history: radio is cleared, so the
+/// Prev handler no longer exits a radio, it sends `Command::Prev`, and the backend (which
+/// restored the album at its last position) has every earlier track behind the cursor. This
+/// is the "I should be able to click Previous again and go into what was played" flow.
+#[test]
+fn prev_after_returning_from_radio_steps_back_through_the_played_history() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(rt.state.at_radio_head());
+    // First Prev at the head: return to the album's last track.
+    rt.state.return_from_radio();
+    // The backend restores the album at its last position; the earlier tracks come back as
+    // the played-history band (the backend-level guarantee is covered by the
+    // `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test).
+    let last = ids.len() as u32 - 1;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: last,
+        context_len: ids.len() as u32,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    rt.state
+        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
+    assert!(
+        !rt.state.previously_played.is_empty(),
+        "the earlier album tracks are back as reachable history"
+    );
+    assert!(
+        !rt.state.at_radio_head(),
+        "radio is cleared, so Prev is no longer a radio exit"
+    );
+
+    // The Prev button's handler path: with no radio, a second Prev is a plain previous-track.
+    let before = rt.state.host.recorded_commands().len();
+    if rt.state.at_radio_head() {
+        rt.state.return_from_radio();
+    } else {
+        rt.state.host.send(Command::Prev);
+    }
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().get(before),
+            Some(Command::Prev)
+        ),
+        "a second Prev steps back into the played history (an ordinary previous-track)"
+    );
+}
+
+/// An on-demand "Start radio" remembers its seed as the return context, so Prev at
+/// the head returns to what the user started the radio from.
+#[test]
+fn start_radio_remembers_the_seed_as_the_return_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.start_radio_from(ids.clone());
+    assert!(
+        rt.state.radio_session,
+        "a radio starts from a two-track seed in a four-track library"
+    );
+    assert_eq!(
+        rt.state.radio_return.as_deref(),
+        Some(ids.as_slice()),
+        "the seed album is the return context"
     );
 }
 

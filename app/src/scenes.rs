@@ -73,6 +73,7 @@ pub(crate) fn scene_settings_audio_eq(s: &mut State) {
             bands,
             preamp_db: -2.0,
             enabled: true,
+            auto_headroom: true,
             name: None,
         }),
         // A named unit so `--snap` shows the "<name> (EQ)" rename in a header.
@@ -127,6 +128,7 @@ pub(crate) fn scene_settings_audio_eq_silent_high(s: &mut State) {
         bands,
         preamp_db: 0.0,
         enabled: true,
+        auto_headroom: true,
         name: None,
     })];
     s.dsp_expanded = vec![true];

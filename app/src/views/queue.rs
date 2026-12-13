@@ -130,9 +130,7 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
     let manual_len = s.up_next.len();
     let total = s.context_ids.len();
     let shown = total.min(CONTEXT_CAP);
-    let target = s.queue_drag.map(|(_, to)| to);
-    let from = s.queue_drag.map(|(f, _)| f);
-    let dragged = |i: usize| s.queue_drag.is_some_and(|(from, _)| from == i);
+    // Drag state (target / source / dragged) is resolved per-row inside `push_manual_rows`.
     let mut rows = Vec::new();
 
     if top_anchored {
@@ -155,77 +153,128 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
         if let Some(id) = s.now_playing_id {
             rows.push(Row::NowPlaying { id });
         }
-        if manual_len > 0 {
-            rows.push(Row::ManualHeader);
-            for (i, &id) in s.up_next.iter().enumerate() {
-                // Page is top-down (soonest at the top): the drop line sits ABOVE the target row
-                // when the row is rising (to < from) and BELOW it when sinking (to > from), so it
-                // reaches the very top and very bottom, not just the gaps between rows.
-                if target == Some(i) && from.is_some_and(|f| i < f) {
-                    rows.push(Row::DropLine);
-                }
-                rows.push(Row::Manual {
-                    i,
-                    id,
-                    k: (i + 1) as u32,
-                    dragged: dragged(i),
-                });
-                if target == Some(i) && from.is_some_and(|f| i > f) {
-                    rows.push(Row::DropLine);
-                }
+        if s.radio_session {
+            // A radio is ONE queue: its generated tracks sit in BOTH the manual band
+            // (topped-up) and the context band (batch remainder), so show them under a
+            // single "Radio" eyebrow instead of split headers. Play order top-down:
+            // the manual band plays first, then the context remainder.
+            if manual_len > 0 || total > 0 {
+                rows.push(Row::ContextHeader);
+                push_manual_rows(&mut rows, s, true);
+                push_context_rows(&mut rows, s, manual_len, shown, total, true);
             }
-        }
-        if total > 0 {
-            rows.push(Row::ContextHeader);
-            for (j, &id) in s.context_ids.iter().take(shown).enumerate() {
-                rows.push(Row::Context {
-                    id,
-                    k: (manual_len + j + 1) as u32,
-                });
+        } else {
+            if manual_len > 0 {
+                rows.push(Row::ManualHeader);
+                push_manual_rows(&mut rows, s, true);
             }
-            if total > CONTEXT_CAP {
-                rows.push(Row::More(total - CONTEXT_CAP));
+            if total > 0 {
+                rows.push(Row::ContextHeader);
+                push_context_rows(&mut rows, s, manual_len, shown, total, true);
             }
         }
     } else {
         // Sidebar rail: bottom-up, SOONEST at the bottom (hugging the now-playing
         // panel below). Context band over manual band, each furthest-future first.
-        if total > 0 {
-            rows.push(Row::ContextHeader);
-            if total > CONTEXT_CAP {
-                rows.push(Row::More(total - CONTEXT_CAP));
+        if s.radio_session {
+            // One "Radio" band: the context remainder (furthest, top) over the manual
+            // top-ups (soonest, bottom), under a single eyebrow, not two headers.
+            if manual_len > 0 || total > 0 {
+                rows.push(Row::ContextHeader);
+                push_context_rows(&mut rows, s, manual_len, shown, total, false);
+                push_manual_rows(&mut rows, s, false);
             }
-            // Furthest-future (top) down to soonest (bottom), mirroring the old `.take(CAP).rev()`.
-            for j in (0..shown).rev() {
-                rows.push(Row::Context {
-                    id: s.context_ids[j],
-                    k: (manual_len + j + 1) as u32,
-                });
+        } else {
+            if total > 0 {
+                rows.push(Row::ContextHeader);
+                push_context_rows(&mut rows, s, manual_len, shown, total, false);
             }
-        }
-        if manual_len > 0 {
-            rows.push(Row::ManualHeader);
-            for i in (0..manual_len).rev() {
-                // Sidebar is bottom-up (soonest at the bottom): the drop line sits ABOVE the
-                // target row when it is rising toward the top (to > from) and BELOW it when sinking
-                // toward the bottom (to < from), so it reaches the very top and very bottom.
-                if target == Some(i) && from.is_some_and(|f| i > f) {
-                    rows.push(Row::DropLine);
-                }
-                rows.push(Row::Manual {
-                    i,
-                    id: s.up_next[i],
-                    k: (i + 1) as u32,
-                    dragged: dragged(i),
-                });
-                if target == Some(i) && from.is_some_and(|f| i < f) {
-                    rows.push(Row::DropLine);
-                }
+            if manual_len > 0 {
+                rows.push(Row::ManualHeader);
+                push_manual_rows(&mut rows, s, false);
             }
         }
     }
 
     rows
+}
+
+/// Push the manual ("Next in queue") rows with their drag drop-line. `top_down` is the
+/// page layout (soonest at the top, index 0 first); `false` is the sidebar rail (bottom-up,
+/// soonest at the bottom, so the rows and the drop-line sides are reversed). Shared by the
+/// plain manual band and the unified radio band.
+fn push_manual_rows(rows: &mut Vec<Row>, s: &State, top_down: bool) {
+    let manual_len = s.up_next.len();
+    let target = s.queue_drag.map(|(_, to)| to);
+    let from = s.queue_drag.map(|(f, _)| f);
+    let dragged = |i: usize| s.queue_drag.is_some_and(|(f, _)| f == i);
+    let order: Vec<usize> = if top_down {
+        (0..manual_len).collect()
+    } else {
+        (0..manual_len).rev().collect()
+    };
+    for i in order {
+        // The drop line sits ABOVE the target when the dragged row is travelling toward
+        // the list's start and BELOW it when travelling toward the end, so it reaches the
+        // very top and bottom. "Start" flips between the layouts (top vs bottom).
+        let above = if top_down {
+            from.is_some_and(|f| i < f)
+        } else {
+            from.is_some_and(|f| i > f)
+        };
+        let below = if top_down {
+            from.is_some_and(|f| i > f)
+        } else {
+            from.is_some_and(|f| i < f)
+        };
+        if target == Some(i) && above {
+            rows.push(Row::DropLine);
+        }
+        rows.push(Row::Manual {
+            i,
+            id: s.up_next[i],
+            k: (i + 1) as u32,
+            dragged: dragged(i),
+        });
+        if target == Some(i) && below {
+            rows.push(Row::DropLine);
+        }
+    }
+}
+
+/// Push the context ("Next from…") rows. `top_down` is the page layout (soonest first,
+/// then the "+N more" summary); `false` is the sidebar (furthest-future first, with the
+/// "+N more" summary at the top). Shared by the plain context band and the unified radio
+/// band; `manual_len` offsets the row keys so manual and context keys never collide.
+fn push_context_rows(
+    rows: &mut Vec<Row>,
+    s: &State,
+    manual_len: usize,
+    shown: usize,
+    total: usize,
+    top_down: bool,
+) {
+    if top_down {
+        for (j, &id) in s.context_ids.iter().take(shown).enumerate() {
+            rows.push(Row::Context {
+                id,
+                k: (manual_len + j + 1) as u32,
+            });
+        }
+        if total > CONTEXT_CAP {
+            rows.push(Row::More(total - CONTEXT_CAP));
+        }
+    } else {
+        if total > CONTEXT_CAP {
+            rows.push(Row::More(total - CONTEXT_CAP));
+        }
+        for j in (0..shown).rev() {
+            rows.push(Row::Context {
+                id: s.context_ids[j],
+                k: (manual_len + j + 1) as u32,
+            });
+        }
+    }
 }
 
 /// The stable key for a model row, matching the `El`'s own key so finders/tests resolve a row by
@@ -425,6 +474,13 @@ fn row_text(s: &State, p: &Palette, id: u32) -> El {
 /// no label plumbed through the many `play_context` callers. Cheap: the context band is
 /// capped (`UPCOMING_CONTEXT_CAP`), and the header is not memoized.
 fn context_band_title(s: &State) -> String {
+    // A radio is presented as ONE queue under a single "Radio" eyebrow: its generated
+    // tracks live across both the manual band (topped-up) and the context band (the
+    // batch remainder), but the user should see one radio list, not "Next in queue"
+    // split from "Next from <seed artist>".
+    if s.radio_session {
+        return t!("queue.radio").to_string();
+    }
     let mut ids: Vec<u32> = Vec::new();
     if let Some(cur) = s.now_playing_id {
         ids.push(cur);
@@ -1299,6 +1355,40 @@ mod tests {
             .filter(|r| matches!(r, Row::Context { .. }))
             .count();
         assert_eq!(context_rows, CONTEXT_CAP);
+    }
+
+    /// A live radio collapses the two upcoming bands into ONE "Radio" list: no separate
+    /// "Next in queue" header. Its generated tracks live in both the manual band (topped
+    /// up) and the context band (batch remainder), but the user sees a single radio queue.
+    #[test]
+    fn a_live_radio_shows_one_unified_queue_band() {
+        let _locale = crate::config::use_test_locale("en");
+        let mut s = queue_state();
+        s.radio_session = true;
+        s.up_next = vec![101, 102]; // topped-up radio tracks (manual band)
+        s.context_ids = vec![201, 202]; // batch remainder (context band)
+
+        for keys in [model_keys(&s), page_model_keys(&s)] {
+            assert_eq!(
+                keys.iter().filter(|k| *k == "queue-next-from").count(),
+                1,
+                "exactly one radio header"
+            );
+            assert!(
+                !keys.iter().any(|k| k == "queue-next-in-queue"),
+                "no separate 'Next in queue' header during a radio"
+            );
+            let track_rows = keys
+                .iter()
+                .filter(|k| k.starts_with("queue-manual-") || k.starts_with("queue-context-"))
+                .count();
+            assert_eq!(
+                track_rows, 4,
+                "both the manual and context radio tracks show under the one header"
+            );
+        }
+        // The single eyebrow reads "Radio", not "Next in queue" / "Next from X".
+        assert_eq!(context_band_title(&s), "Radio");
     }
 
     /// The radio badge is PER TRACK across BOTH bands: a row is badged iff its id

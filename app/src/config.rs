@@ -2012,6 +2012,52 @@ struct PersistedMetadata {
     metadata: Metadata,
 }
 
+/// The directory the WARM-START library-index cache lives in, co-located with the
+/// scan-state sidecars the host's persister writes: `<config>/soul-audio-player/scan/`.
+fn warm_index_dir() -> Option<PathBuf> {
+    Some(soul_player_dir()?.join("scan"))
+}
+
+/// `<config>/soul-audio-player/scan/<root-key>.libindex`: one local root's baked
+/// `.soulidx` bytes, keyed by [`root_key`] like the identity/metadata sidecars.
+fn warm_index_path(root: &Path) -> Option<PathBuf> {
+    Some(warm_index_dir()?.join(format!("{}.libindex", root_key(root))))
+}
+
+/// Persist each local root's baked `.soulidx` index bytes as a WARM-START cache, so the
+/// next launch can publish the library before its authoritative rescan runs (see
+/// `soul_player_host::PlayerHandle::publish_index_bytes`). Best-effort: a failed write just
+/// means a cold-ish next launch. The bytes already exist in the host's store (no recompute),
+/// this only mirrors them to disk under our own config dir (never beside the music).
+pub fn persist_library_index(entries: &[(PathBuf, Vec<u8>)]) {
+    let Some(dir) = warm_index_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (root, bytes) in entries {
+        if let Some(path) = warm_index_path(root) {
+            let _ = atomic_write(&path, bytes);
+        }
+    }
+}
+
+/// Load the persisted warm-start index bytes for `roots` that have a cache, as `(root,
+/// bytes)` pairs ready for `publish_index_bytes`. A root with no cache (a first-ever launch,
+/// or one cleared by a `.soulidx` format bump) is simply absent from the result.
+#[must_use]
+pub fn load_library_index(roots: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let path = warm_index_path(root)?;
+            let bytes = std::fs::read(&path).ok()?;
+            Some((root.clone(), bytes))
+        })
+        .collect()
+}
+
 /// The app's filesystem-backed [`ScanStatePersister`]: writes each library root's
 /// durable [`Identity`] and disposable [`Metadata`] under `<config>/soul-audio-player/scan/`.
 /// Injected into the host so the host itself stays free of config-path knowledge.
@@ -3991,6 +4037,24 @@ mod tests {
         assert_eq!(load_indexing_mode(), "gentle");
         save_indexing_mode("max");
         assert_eq!(load_indexing_mode(), "max");
+    }
+
+    #[test]
+    fn warm_start_library_index_round_trips() {
+        let _g = use_test_config_dir();
+        let root = PathBuf::from("/music/lib");
+        let bytes = vec![9u8, 8, 7, 6, 5, 4, 3, 2, 1];
+        // Nothing cached before the first persist.
+        assert!(load_library_index(std::slice::from_ref(&root)).is_empty());
+        persist_library_index(&[(root.clone(), bytes.clone())]);
+        let loaded = load_library_index(std::slice::from_ref(&root));
+        assert_eq!(
+            loaded,
+            vec![(root, bytes)],
+            "a persisted root's baked index bytes round-trip"
+        );
+        // A root with no cache is simply absent, never an error.
+        assert!(load_library_index(&[PathBuf::from("/music/other")]).is_empty());
     }
 
     #[test]

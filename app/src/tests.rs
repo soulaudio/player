@@ -4378,6 +4378,75 @@ fn e2e_a_second_launch_reuses_uids_and_ghosts_nothing() {
     );
 }
 
+/// Warm start: a relaunch publishes the persisted library index as the FIRST streaming
+/// partial, so the restored library is browsable immediately, BEFORE the (warm) rescan
+/// runs. Without it the library stays empty until the whole rescan completes, since a warm
+/// root emits no streaming previews. Proven by DELETING the audio before the second launch:
+/// the warm publish reads nothing from disk, so the three tracks can only come from the
+/// persisted index.
+#[test]
+fn e2e_warm_start_publishes_the_library_before_the_rescan() {
+    let root = e2e_lib_dir("warm_start_publish");
+    for (f, n, t) in [
+        ("A/01.flac", "1", "One"),
+        ("A/02.flac", "2", "Two"),
+        ("A/03.flac", "3", "Three"),
+    ] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Warm",
+                "ARTIST=Start",
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE={t}"),
+            ]),
+        );
+    }
+
+    // SESSION 1: scan, then persist the baked index (what `apply_and_save` does in the app).
+    let mut s1 = State::new(e2e_host_with_persister());
+    let up = s1
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s1, up);
+    assert_eq!(s1.library.len(), 3, "all three tracks on the first scan");
+    config::persist_library_index(&s1.host.local_index_bytes());
+    drop(s1);
+
+    // Delete the audio: a genuine warm publish must read NOTHING from disk.
+    std::fs::remove_dir_all(root.join("A")).unwrap();
+
+    // SESSION 2: fresh host + State, root CONFIGURED but not scanned (the startup state).
+    let mut s2 = State::new(e2e_host_with_persister());
+    s2.host.configure_sources(&[(root.clone(), true)]);
+    assert!(
+        s2.library.is_empty(),
+        "the window opens with an empty library"
+    );
+
+    // The warm-start preamble publishes the restored library as the first partial, before
+    // any rescan runs, so Albums/Artists are populated immediately.
+    let host = s2.host.clone();
+    let mut partials: Vec<usize> = Vec::new();
+    let published = warm_publish(&host, std::slice::from_ref(&root), &mut |views| {
+        partials.push(views.len());
+        apply_partial(&mut s2, views);
+    });
+    assert!(published, "the persisted index was published");
+    assert_eq!(
+        partials,
+        vec![3],
+        "the full library is shown in one shot, before any rescan"
+    );
+    assert_eq!(
+        s2.library.len(),
+        3,
+        "State.library is populated before any scan ran (files are gone)"
+    );
+}
+
 /// On the first v9 launch a pre-v9 single-blob scan cache is backed up (never
 /// decoded) and a legacy path-keyed loudness entry is reconciled, all without
 /// losing a track.

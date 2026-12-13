@@ -2066,6 +2066,108 @@ mod tests {
         assert!(host.lyrics_for(track_id).is_none());
     }
 
+    /// LIVE mixed-library e2e against an EXTERNAL, already-running
+    /// `soul-audio-server` with real uploaded content. Gated by env so the normal
+    /// suite skips it; run it explicitly with:
+    ///   SOUL_E2E_SERVER=http://127.0.0.1:8899 \
+    ///   SOUL_E2E_LOCAL="E:\audio-library\Ichiko Aoba\0" \
+    ///   SOUL_E2E_USER=admin SOUL_E2E_PASS=... \
+    ///   cargo test --lib live_mixed_library_e2e -- --nocapture
+    ///
+    /// Proves the whole remote-source player path at once: a LOCAL folder and a
+    /// REMOTE server coexist in one aggregate library; remote tracks carry their
+    /// host; and remote lyrics (`/v0/track/{id}/lyrics`) and remote scans
+    /// (`/v0/side`) both fetch over the wire against real content.
+    #[test]
+    fn live_mixed_library_e2e_against_a_running_server() {
+        let Ok(server) = std::env::var("SOUL_E2E_SERVER") else {
+            eprintln!("skip live_mixed_library_e2e: SOUL_E2E_SERVER unset");
+            return;
+        };
+        let local = std::env::var("SOUL_E2E_LOCAL").expect("SOUL_E2E_LOCAL");
+        let user = std::env::var("SOUL_E2E_USER").unwrap_or_else(|_| "admin".to_string());
+        let pass = std::env::var("SOUL_E2E_PASS").expect("SOUL_E2E_PASS");
+
+        // Mint a token pair via the first-party admin login (same pair /token mints).
+        let body = format!("{{\"username\":\"{user}\",\"password\":\"{pass}\"}}");
+        let resp = http_client(HTTP_REQUEST_TIMEOUT)
+            .post(format!("{server}/admin/api/login"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .expect("login request");
+        assert!(resp.status().is_success(), "login failed: {}", resp.status());
+        let json: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().expect("login body")).expect("login json");
+        let tokens = Tokens {
+            access: json["access_token"]
+                .as_str()
+                .expect("access_token")
+                .to_string(),
+            refresh: json["refresh_token"].as_str().unwrap_or("").to_string(),
+        };
+
+        // A host with BOTH a local folder and the remote server.
+        let handle = crate::PlayerHandle::offline();
+        handle
+            .add_folder(std::path::Path::new(&local))
+            .expect("add local folder");
+        handle
+            .add_remote_source_with_tokens(&server, tokens)
+            .expect("add remote source");
+
+        // Views partition cleanly into local + remote.
+        let views = handle.views();
+        let remote: Vec<_> = views.iter().filter(|v| v.remote_source.is_some()).collect();
+        let local_tracks: Vec<_> = views.iter().filter(|v| v.remote_source.is_none()).collect();
+        eprintln!(
+            "MIXED LIBRARY: {} local tracks, {} remote tracks (host={:?})",
+            local_tracks.len(),
+            remote.len(),
+            remote.first().and_then(|v| v.remote_source.clone()),
+        );
+        assert!(!local_tracks.is_empty(), "the local folder contributes tracks");
+        assert!(
+            remote.len() >= 20,
+            "the remote server contributes its uploaded tracks, got {}",
+            remote.len()
+        );
+
+        // A remote track's sidecar lyrics fetch + parse over the wire.
+        let (ltrack, lyrics) = remote
+            .iter()
+            .find_map(|v| handle.lyrics_for(v.id).map(|l| (*v, l)))
+            .expect("a remote track with lyrics");
+        eprintln!(
+            "REMOTE LYRICS: '{}' kind={:?} lines={}",
+            ltrack.title.as_deref().unwrap_or("?"),
+            lyrics.kind,
+            lyrics.lines.len()
+        );
+        assert!(!lyrics.lines.is_empty(), "remote lyrics have lines");
+
+        // A remote album's image scan fetches over /v0/side.
+        let album = remote
+            .iter()
+            .find_map(|v| v.album_ref)
+            .expect("a remote album ref");
+        let sides = handle.album_side_views(album);
+        let img = sides
+            .iter()
+            .find(|s| s.kind == crate::SideKind::Image)
+            .expect("an image side on the remote album");
+        let scan = handle.side_bytes(album, img.index).expect("remote side bytes");
+        eprintln!("REMOTE SCAN: mime={} bytes={}", scan.mime, scan.bytes.len());
+        assert!(
+            scan.mime.starts_with("image/"),
+            "the scan is an image, got {}",
+            scan.mime
+        );
+
+        // Leave the remote set as we found it.
+        handle.remove_remote_source(&server);
+    }
+
     #[test]
     fn side_thumb_fetches_a_server_rendered_jpeg_for_a_remote_side() {
         let (_root, _server, host, album, index) = remote_album_host();

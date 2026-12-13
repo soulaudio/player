@@ -4932,6 +4932,20 @@ settings.releaseNotes:
   zh: '新功能'
   cs: 'Co je nového'
   ja: '新機能'
+settings.showMore:
+  en: 'Show more'
+  de: 'Mehr anzeigen'
+  es: 'Mostrar más'
+  zh: '显示更多'
+  cs: 'Zobrazit více'
+  ja: 'もっと見る'
+settings.showLess:
+  en: 'Show less'
+  de: 'Weniger anzeigen'
+  es: 'Mostrar menos'
+  zh: '收起'
+  cs: 'Zobrazit méně'
+  ja: '折りたたむ'
 settings.automaticUpdates:
   en: 'Automatic updates'
   de: 'Automatische Updates'

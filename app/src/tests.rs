@@ -13124,6 +13124,78 @@ fn new_playlist_edit_fields_reset_but_the_search_persists() {
     assert_eq!(s.playlist_search.text, "focus");
 }
 
+/// A sidebar tab is a FRESH top-level entry: it clears ALL FIVE grid searches (and the
+/// Albums filter + the browse back-stack), so no grid keeps a stale query. Previously only
+/// albums/artists/genres were cleared, leaving Tracks and Playlists sticky even on a sidebar
+/// click. Back-navigation still restores a grid's search; that path is `navigate_to`/
+/// `go_back`, covered by `new_playlist_edit_fields_reset_but_the_search_persists`.
+#[test]
+fn a_sidebar_tab_clears_every_grid_search() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.album_search = rune::TextEdit::new("a");
+    s.artist_search = rune::TextEdit::new("b");
+    s.genre_search = rune::TextEdit::new("c");
+    s.genre_detail_search = rune::TextEdit::new("d");
+    s.library_search = rune::TextEdit::new("e");
+    s.playlist_search = rune::TextEdit::new("f");
+    s.album_genre_filter.insert("Rock".to_string());
+    // Something on the back-stack, so we can see it dropped.
+    navigate_to(&mut s, Route::Album, None, None, None, None);
+
+    navigate_top_level(&mut s, Route::Albums);
+
+    assert_eq!(s.album_search.text, "", "albums grid search cleared");
+    assert_eq!(s.artist_search.text, "", "artists grid search cleared");
+    assert_eq!(s.genre_search.text, "", "genres grid search cleared");
+    assert_eq!(
+        s.genre_detail_search.text, "",
+        "genre-detail search cleared"
+    );
+    assert_eq!(
+        s.library_search.text, "",
+        "Tracks search cleared (was sticky before)"
+    );
+    assert_eq!(
+        s.playlist_search.text, "",
+        "Playlists search cleared (was sticky before)"
+    );
+    assert!(
+        s.album_genre_filter.is_empty(),
+        "the Albums genre filter is cleared"
+    );
+    assert!(s.nav_history.is_empty(), "the browse back-stack is dropped");
+    assert!(matches!(s.route, Route::Albums));
+}
+
+/// Forward navigation clears the DESTINATION route's saved scroll offset, so a detail page
+/// opened fresh (and left again without scrolling) never inherits a previously-viewed
+/// entity's scroll depth: detail routes (Genre/Album/Artist/Playlist) share ONE viewport key
+/// in the offset registry. Back-navigation restores from the per-entry `NavEntry` snapshot,
+/// not this registry, so it stays correct.
+#[test]
+fn forward_navigation_clears_the_destination_scroll_offset() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    // Simulate having scrolled deep into one genre's track list.
+    crate::scroll::record("genre-tracks-scroll", 500.0);
+    assert_eq!(crate::scroll::offset("genre-tracks-scroll"), Some(500.0));
+    // Opening another genre is forward navigation to Route::Genre (same shared key).
+    navigate_to(
+        &mut s,
+        Route::Genre,
+        None,
+        None,
+        Some("Jazz".to_string()),
+        None,
+    );
+    assert_eq!(
+        crate::scroll::offset("genre-tracks-scroll"),
+        Some(0.0),
+        "the destination opens at the top, not the previously-viewed genre's depth"
+    );
+}
+
 /// The shared browse-page search is BOUNDED, not full-width: on a wide
 /// window the search box caps at `SEARCH_MAX_W` rather than stretching edge
 /// to edge (the user-reported "search shouldn't be full width"). Checked on
@@ -13461,7 +13533,7 @@ fn genre_in_page_search_filters_the_track_list() {
         "both tracks show"
     );
     // Type a query that matches only "Blue" (track 1).
-    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
+    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_detail_search = rune::TextEdit::new("blue"));
     rt.frame(0.0);
     assert!(rt.find("track-1").is_some(), "the match stays");
     assert!(
@@ -14228,6 +14300,37 @@ fn a_muted_volume_bar_reads_zero_while_an_unmuted_one_reads_the_level() {
     );
 }
 
+/// The volume fill is the value fraction of the FULL track: it reaches the track's
+/// right edge at maximum (no muted gap) and is empty at minimum. Guards #701, where a
+/// knob-center-relative fill stopped a knob-radius short of the edge at max.
+#[test]
+fn the_volume_fill_reaches_the_edge_at_max_and_is_empty_at_min() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let fill_and_track = |vol: f32| -> (f32, f32) {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.volume = vol;
+        s.muted = false;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        for _ in 0..3 {
+            rt.frame(0.0); // let the slider read back its own laid-out width
+        }
+        let ([_, _, fw, _], _) = rt.presented("volume-fill").expect("volume fill");
+        let ([_, _, tw, _], _) = rt.presented("volume-track").expect("volume track");
+        (fw, tw)
+    };
+    let (fw_max, tw) = fill_and_track(1.0);
+    assert!(
+        (fw_max - tw).abs() <= 2.0,
+        "at max the fill ({fw_max:.1}) fills the whole track ({tw:.1}), no right-side gap"
+    );
+    let (fw_min, _) = fill_and_track(0.0);
+    assert!(fw_min <= 2.0, "at min the fill ({fw_min:.1}) is empty");
+}
+
 /// Clicking the now-playing title/artist opens that track's album detail page
 /// (the old app's TrackInfo navigates to the album).
 #[test]
@@ -14594,6 +14697,85 @@ fn release_notes_render_as_headings_and_bullets() {
     assert_eq!(
         views::settings::release_note_lines("Soul Audio Player v0.4.1"),
         vec![(false, "Soul Audio Player v0.4.1".to_string())]
+    );
+}
+
+/// Long release notes collapse to the first few lines with a Show more toggle that expands
+/// the rest; short notes show in full with no toggle.
+#[test]
+fn release_notes_collapse_with_a_show_more_toggle() {
+    let _locale = config::use_test_locale("en");
+    // 8 note lines (a heading + seven bullets), past the 6-line cap, so the toggle appears.
+    let notes = "New\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven";
+    let mut rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some(notes))),
+        true,
+    );
+    let texts = |rt: &Runtime<State>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    };
+    assert!(rt.find("update-notes").is_some(), "the notes panel shows");
+    assert!(
+        rt.find("update-notes-toggle").is_some(),
+        "notes past the cap offer a Show more toggle"
+    );
+    assert!(
+        texts(&rt).iter().any(|t| t == "• Five"),
+        "the first cap lines show while collapsed"
+    );
+    assert!(
+        !texts(&rt).iter().any(|t| t == "• Six"),
+        "lines past the cap are hidden while collapsed"
+    );
+    click(&mut rt, "update-notes-toggle");
+    assert!(
+        rt.state.update_notes_expanded,
+        "the toggle expands the notes"
+    );
+    assert!(
+        texts(&rt).iter().any(|t| t == "• Six") && texts(&rt).iter().any(|t| t == "• Seven"),
+        "every note shows once expanded"
+    );
+}
+
+/// A short note (at or under the cap) shows in full with no toggle.
+#[test]
+fn short_release_notes_show_in_full_without_a_toggle() {
+    let _locale = config::use_test_locale("en");
+    let rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some("New\n- One\n- Two"))),
+        true,
+    );
+    assert!(rt.find("update-notes").is_some());
+    assert!(
+        rt.find("update-notes-toggle").is_none(),
+        "a short note needs no toggle"
+    );
+}
+
+/// Pressing Check Now re-collapses the notes, so a newly found version starts collapsed
+/// rather than inheriting the previous release's expanded state.
+#[test]
+fn checking_for_updates_recollapses_the_release_notes() {
+    let _locale = config::use_test_locale("en");
+    let notes = "New\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven";
+    let mut rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some(notes))),
+        true,
+    );
+    click(&mut rt, "update-notes-toggle");
+    assert!(
+        rt.state.update_notes_expanded,
+        "expanded after the first press"
+    );
+    click(&mut rt, "check-updates");
+    assert!(
+        !rt.state.update_notes_expanded,
+        "Check Now re-collapses the notes"
     );
 }
 
@@ -15962,6 +16144,37 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
     assert!(
         rt.state.scans_viewer.is_none(),
         "a backdrop press closes the viewer"
+    );
+
+    // REGRESSION: the Close button must sit BELOW the title-bar band, so the window's caption
+    // close button (drawn in that top band and taking the press first) no longer intercepts
+    // it. Re-open and check the button's top is at or below `titlebar::HEIGHT`.
+    rt.update(|s, _| open_scans_viewer(s, album, 0));
+    rt.frame(0.0);
+    let close_y = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scan-close"))
+        .expect("the close button renders")
+        .rect[1];
+    assert!(
+        close_y >= crate::views::titlebar::HEIGHT - 0.5,
+        "the Close button clears the {}pt title-bar band (y={close_y})",
+        crate::views::titlebar::HEIGHT
+    );
+
+    // REGRESSION: a press in the CENTER stage area (on / around the fitted image, not a
+    // control) closes the viewer too. The stage's drag gesture would otherwise swallow the
+    // backdrop press there, so the top-left press above (which bubbles to the root scrim)
+    // never exercised the stage. Un-zoomed (the default), so the tap dismisses.
+    let (cx, cy) = (win.0 / 2.0, win.1 / 2.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert!(
+        rt.state.scans_viewer.is_none(),
+        "a press on the center stage backdrop closes the viewer"
     );
 }
 

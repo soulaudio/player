@@ -450,6 +450,16 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
         // Unscaled viewport: clips the zoomed image so it never paints over / steals presses from
         // the controls, and hosts the zoom (wheel) and pan (drag) gestures.
         .clip_soft(0.0)
+        // A tap on the stage (the dim area around the fitted image, or the image itself)
+        // dismisses the viewer, the same as a tap on the bar / caption backdrop. The stage's
+        // own `on_drag` would otherwise swallow presses here, so the backdrop click never
+        // reached the root scrim. A drag still pans (it is not a tap), and while zoomed IN a
+        // tap is part of inspecting, so only an un-zoomed tap closes.
+        .on_background_press(|st: &mut State| {
+            if st.scans_viewer.is_some_and(|v| v.zoom <= 1.0) {
+                crate::close_scans_viewer(st);
+            }
+        })
         .on_wheel(|st: &mut State, e: WheelEvent, _tx| {
             if let Some(vv) = st.scans_viewer.as_mut() {
                 // Wheel up (dy > 0, the app's scroll-up convention) zooms IN. A notched wheel
@@ -562,7 +572,13 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                     .key("scans-viewer-bar")
                     .w_full()
                     .px(space::SECTION)
-                    .py(space::MD)
+                    // Drop the Close button BELOW the title-bar band: the viewer covers the
+                    // whole window from y=0, but the window's caption buttons (Windows'
+                    // min/max/close on the right, macOS' traffic lights on the left) are drawn
+                    // in that top `titlebar::HEIGHT` band and take the press first, so a Close
+                    // flush in the top-right was unreachable under the OS close button.
+                    .pt(crate::views::titlebar::HEIGHT)
+                    .pb(space::MD)
                     .child(el().grow(1.0))
                     .child(close),
             )

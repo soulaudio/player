@@ -457,6 +457,16 @@ pub(crate) fn navigate_to(
     s.open_artist = open_artist;
     s.open_genre = open_genre;
     s.open_playlist = open_playlist;
+    // Forward navigation lands at the TOP of the destination, so clear its saved scroll
+    // offset: a detail route (Genre/Album/Artist/Playlist) shares ONE viewport key across
+    // every entity, and the offset registry only updates when you actually scroll, so a
+    // page opened and then left WITHOUT scrolling would otherwise capture a stale offset
+    // from the previously-viewed entity of the same route (genre B inheriting genre A's
+    // depth). Back-navigation restores from the per-entry `NavEntry::scroll_y` snapshot,
+    // not this registry, so it is unaffected.
+    if let Some(key) = scroll::scroll_key_for(route) {
+        scroll::record(key, 0.0);
+    }
     // A fresh visit: the album-detail Scans gallery must re-validate its side set off the UI
     // thread (F-P1), so a side-file-only change since the last visit cannot serve stale.
     s.scan_revalidated.set(false);
@@ -474,6 +484,10 @@ pub(crate) fn navigate_to(
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
+    // The genre-detail track search is scoped to the open genre: clear it on any nav so
+    // the genres-list query never crosses into it, and one genre's track filter never
+    // carries to the next. The genres GRID search (`genre_search`) stays sticky.
+    s.genre_detail_search = rune::TextEdit::new("");
 }
 
 /// The detail back button: pop to the previous location, or, if the stack is
@@ -490,6 +504,8 @@ pub(crate) fn go_back(s: &mut State) {
     s.playlist_rename_buf = rune::TextEdit::new("");
     s.playlist_desc_buf = rune::TextEdit::new("");
     s.playlist_delete_confirm = None;
+    // Same as `navigate_to`: the genre-detail track search never survives a navigation.
+    s.genre_detail_search = rune::TextEdit::new("");
     if let Some(prev) = s.nav_history.pop() {
         let restore = scroll::scroll_key_for(prev.route).map(|k| (k, prev.scroll_y, 6u8));
         s.route = prev.route;
@@ -507,6 +523,27 @@ pub(crate) fn go_back(s: &mut State) {
             _ => Route::Home,
         };
     }
+}
+
+/// A sidebar tab press: a FRESH top-level entry. Drops the browse back-stack and resets
+/// every grid's search + the Albums filter so the page opens clean, mirroring the old app's
+/// NavBar. Deliberately distinct from `go_back` (which restores a grid's sticky search):
+/// reaching a list by its sidebar tab is a fresh start, reaching it with Back resumes where
+/// you were. ALL FIVE grid searches (albums/artists/genres/tracks/playlists) are cleared
+/// together, so no grid is an exception, plus the genre-detail search for good measure.
+pub(crate) fn navigate_top_level(s: &mut State, route: Route) {
+    s.nav_history.clear();
+    s.genre_search = rune::TextEdit::new("");
+    s.genre_detail_search = rune::TextEdit::new("");
+    s.album_search = rune::TextEdit::new("");
+    s.artist_search = rune::TextEdit::new("");
+    s.library_search = rune::TextEdit::new("");
+    s.playlist_search = rune::TextEdit::new("");
+    s.albums_filters_open = false;
+    s.album_genre_filter.clear();
+    s.playlist_new_buf = rune::TextEdit::new("");
+    s.route = route;
+    s.mobile_show_content = true;
 }
 
 /// Which Settings category the content pane shows, a sub-navigation inside the
@@ -1042,10 +1079,16 @@ struct State {
     /// Artist-page Discography view mode (ephemeral): `false` = album-card grid
     /// (default), `true` = compact row list. Toggled by the grid/list buttons.
     discography_list: bool,
-    /// The Genre-detail in-page search box (ephemeral): filters the open genre's
-    /// track list. Separate from the library search so the two never cross over;
-    /// reset whenever we navigate (see [`navigate_to`]/[`go_back`]).
+    /// The Genres GRID search box: filters the genre tiles by name. Persists across
+    /// navigation so returning to the list restores it (the sticky-search contract).
+    /// A SEPARATE field from [`State::genre_detail_search`] so the list's query never
+    /// crosses into a genre's track search; mirrors `album_search`/`artist_search`,
+    /// where each grid owns its own field.
     genre_search: rune::TextEdit,
+    /// The genre-DETAIL track search box (ephemeral): filters the OPEN genre's track
+    /// list. Reset on every [`navigate_to`]/[`go_back`] so it never carries over from
+    /// the genres list, nor from one genre's tracks to another's.
+    genre_detail_search: rune::TextEdit,
     /// The Albums grid's in-page search box (ephemeral): filters the grid by
     /// album name or artist. Same convention as `genre_search`, reset whenever
     /// we navigate (see [`navigate_to`]/[`go_back`]).
@@ -1064,6 +1107,9 @@ struct State {
     /// Whether the artist detail's "Top Songs" section is expanded past the first
     /// five (toggled by its Show more/less link). Reset when a new artist opens.
     artist_top_expanded: bool,
+    /// Whether the Settings → Updates release notes are expanded past the first few
+    /// lines (toggled by their Show more/less link). Reset when a new update check runs.
+    update_notes_expanded: bool,
     /// Which Settings category the content pane shows (ephemeral; defaults to
     /// `Appearance`). Switched by the settings page's own category rail.
     settings_tab: SettingsTab,
@@ -1805,12 +1851,14 @@ impl State {
             pending_scroll_restore: None,
             discography_list: false,
             genre_search: rune::TextEdit::new(""),
+            genre_detail_search: rune::TextEdit::new(""),
             album_search: rune::TextEdit::new(""),
             albums_filters_open: false,
             tracks_sort_open: false,
             album_genre_filter: std::collections::BTreeSet::new(),
             artist_search: rune::TextEdit::new(""),
             artist_top_expanded: false,
+            update_notes_expanded: false,
             settings_tab: SettingsTab::Appearance,
             active_theme: config::load_active_theme(),
             custom_themes: config::load_custom_themes(),

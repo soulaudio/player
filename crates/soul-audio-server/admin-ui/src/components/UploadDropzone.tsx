@@ -259,7 +259,7 @@ function UploadRow({ item }: { item: UploadItem }) {
       {item.status === "done" && (
         <p className="text-sm text-online">
           {t("library.uploadedTo")}{" "}
-          <span className="font-mono">{item.path}</span>
+          <span className="font-mono">{item.path?.replace(/\\/g, "/")}</span>
         </p>
       )}
 

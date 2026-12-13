@@ -71,6 +71,25 @@ pub struct DspSink<K: Sink> {
     /// The limiter config last applied, so a chain edit only rebuilds the limiter when
     /// its config actually moved (not on every band tweak). `None` until the first sync.
     limiter_cfg: Option<LimiterConfig>,
+    /// xorshift32 state for the output dither (see the f32 -> i32 conversion). A fixed
+    /// non-zero seed: the dither only needs to be decorrelated noise, not unpredictable,
+    /// and a deterministic sequence keeps tests reproducible.
+    dither_state: u32,
+}
+
+/// One TPDF (triangular) dither sample in `(-1, 1)` LSB: the difference of two
+/// independent uniform `[0, 1)` draws from a cheap xorshift32. TPDF is the standard
+/// dither for transparent requantization, it fully decorrelates the quantization error
+/// (no signal-dependent distortion) for a flat, benign noise floor.
+#[inline]
+fn tpdf_dither(rng: &mut u32) -> f32 {
+    let mut draw = || -> f32 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 17;
+        *rng ^= *rng << 5;
+        (*rng >> 8) as f32 / (1u32 << 24) as f32
+    };
+    draw() - draw()
 }
 
 impl<K: Sink> DspSink<K> {
@@ -96,6 +115,7 @@ impl<K: Sink> DspSink<K> {
             channels,
             buf_f32: Vec::new(),
             buf_i32: Vec::new(),
+            dither_state: 0x9e37_79b9,
             analyzer: Analyzer::new(rate as f32, spectrum.clone()),
             spectrum,
             live_meter: LiveLoudnessMeter::new(rate, channels as u8),
@@ -278,12 +298,27 @@ impl<K: Sink> Sink for DspSink<K> {
             0.0
         };
         self.publish_live(gr_db);
+        // Requantize the processed f32 back to canonical 24-bit with TPDF dither (1 LSB):
+        // the EQ/limiter math leaves values off the 24-bit grid, and rounding that without
+        // dither correlates the quantization error with the signal (low-level distortion).
+        // A flat/bypassed chain never reaches here (it is a bit-exact passthrough above),
+        // so dither only touches the already-processed path, at a ~-138 dBFS noise floor.
+        let mut rng = self.dither_state;
         self.buf_i32.clear();
-        self.buf_i32.extend(
-            self.buf_f32
-                .iter()
-                .map(|&y| y.round().clamp(-CANONICAL_MAX - 1.0, CANONICAL_MAX) as i32),
-        );
+        self.buf_i32.reserve(self.buf_f32.len());
+        for &y in &self.buf_f32 {
+            // Exact digital black carries no quantization error to decorrelate, so leave
+            // it untouched: a silent passage (or a silent channel) stays truly silent
+            // instead of gaining a dither hiss, and no inter-channel bleed is introduced.
+            let out = if y == 0.0 {
+                0.0
+            } else {
+                y + tpdf_dither(&mut rng)
+            };
+            self.buf_i32
+                .push(out.round().clamp(-CANONICAL_MAX - 1.0, CANONICAL_MAX) as i32);
+        }
+        self.dither_state = rng;
         self.inner.write(&self.buf_i32)
     }
 
@@ -376,6 +411,39 @@ mod tests {
             q,
             enabled: true,
         }
+    }
+
+    /// The output dither is proper TPDF: bounded to ±1 LSB, zero-mean (so it adds no DC),
+    /// reaches both signs and near the full ±1 (triangular), the standard for transparent
+    /// requantization. A biased or clipped dither would colour the noise floor.
+    #[test]
+    fn output_dither_is_bounded_zero_mean_tpdf() {
+        let mut rng = 0x1234_5678u32;
+        let mut sum = 0.0f64;
+        let mut max_abs = 0.0f32;
+        let (mut pos, mut neg) = (0u32, 0u32);
+        const N: usize = 200_000;
+        for _ in 0..N {
+            let d = tpdf_dither(&mut rng);
+            assert!(d > -1.0 && d < 1.0, "dither left (-1, 1): {d}");
+            sum += f64::from(d);
+            max_abs = max_abs.max(d.abs());
+            if d > 0.0 {
+                pos += 1;
+            } else if d < 0.0 {
+                neg += 1;
+            }
+        }
+        let mean = sum / N as f64;
+        assert!(
+            mean.abs() < 0.01,
+            "dither must be ~zero-mean (no DC): {mean}"
+        );
+        assert!(max_abs > 0.9, "TPDF should reach near ±1 LSB: {max_abs}");
+        assert!(
+            pos > N as u32 / 3 && neg > N as u32 / 3,
+            "dither must take both signs ({pos} +, {neg} -)"
+        );
     }
 
     #[test]

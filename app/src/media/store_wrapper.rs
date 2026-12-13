@@ -844,6 +844,13 @@ impl MediaCache {
         if let Some(store) = self.store.as_ref() {
             store.forget(req);
         }
+        // Every custom-cover mutator (`set_custom`/`clear_custom`/`rekey_custom`/`copy_custom`)
+        // funnels its invalidation through here, so bumping the generation marks the cover changed:
+        // the memoized cover-painting views (the sidebar queue, the track rows, the grid cards) fold
+        // `art_generation` into their row version and rebuild, streaming the edited cover in at once
+        // instead of waiting for an unrelated commit (the queue half of issue #721). A library
+        // rebind bumps the generation on its own path and does not call `forget`, so no double count.
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     /// Bounded pump loop for the headless `--scene` / test drivers (no `AppHandle` to auto-pump).
@@ -1577,6 +1584,29 @@ mod custom_tests {
         assert!(!m.has_custom(&e));
         m.note_present_for_test(custom_stem(&e)); // seeds the in-memory set
         assert!(m.has_custom(&e));
+    }
+
+    #[test]
+    fn changing_a_custom_cover_bumps_art_generation_so_cover_memos_rebuild() {
+        // The memoized cover-painting views (the sidebar queue, the track rows, the grid cards)
+        // fold `art_generation` into their row version so a cover that changes AFTER a row was
+        // first built still streams in. A custom-cover edit/clear is exactly such a change: it
+        // must bump the generation, or those surfaces would keep showing the pre-edit art until an
+        // unrelated event forced a rebuild -- the queue half of issue #721. The bump lives in
+        // `forget`, the single point every custom-cover mutator funnels its invalidation through.
+        let mut m = MediaCache::new();
+        let e = MediaEntity::Album(AlbumKey::Uid {
+            source_uid: 7,
+            album_uid: 9,
+        });
+        let before = m.art_generation();
+        // Store-less, so `clear_custom` skips the core call but still records the invalidation via
+        // `forget` -- the behaviour the cover-painting memos depend on.
+        m.clear_custom(e);
+        assert!(
+            m.art_generation() > before,
+            "clearing a custom cover invalidates the cover-painting memos"
+        );
     }
 }
 

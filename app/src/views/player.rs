@@ -500,6 +500,24 @@ pub(crate) fn cover_request(s: &State, id: u32) -> MediaRequest {
     let Some(t) = s.track(id) else {
         return MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0));
     };
+    // A user-set custom album cover ("Edit Artwork") wins over the embedded/generated art on EVERY
+    // surface that resolves a cover by track id -- the queue, the track rows, the Now Playing bar +
+    // hero, and the full-screen viewer -- the same edited cover the album grid card and detail hero
+    // already show from `custom_path`. Routed through the album's ONE durable `Custom` key so every
+    // surface shares a single cache entry (like `AlbumCover`). Gated on `has_custom` first, since
+    // core returns `Failed` for a `Custom` request with nothing set. Checked BEFORE the art-less
+    // short-circuit below so an album whose tracks have NO embedded art but a user cover still shows
+    // it (issue #721: "edited album cover doesnt show in queue ... albums with no cover image").
+    if let Some(a) = t.album_ref {
+        let entity =
+            crate::views::detail_page::entity_of_album(&crate::covers::AlbumIdentity::Uid {
+                source_uid: a.source_uid,
+                album_uid: a.album_uid,
+            });
+        if s.media.has_custom(&entity) {
+            return MediaRequest::Custom(entity);
+        }
+    }
     // A genuinely art-less LOCAL track (decode-free flag), or any track a prior probe confirmed
     // art-less, goes STRAIGHT to the seeded generated gradient -- no probe decode, no flash.
     let known_art_less =
@@ -1104,30 +1122,25 @@ fn transport_row(s: &State, p: &Palette, shows_selection: bool) -> El {
             &icons::SKIP_BACK,
             enabled,
             p,
-            |st: &mut State| {
-                // At the head of a radio, Prev EXITS back to the context the radio
-                // continued from (landing on its last track), rather than dead-ending.
-                // Anywhere else it is the normal previous-track.
-                if st.at_radio_head() {
-                    st.return_from_radio();
-                } else {
-                    st.host.send(Command::Prev);
-                }
-            },
+            State::prev_pressed,
         ))
         .child(play_pause_button(s, p))
         .child(transport_button(
             "next",
             t!("player.next").to_string(),
             &icons::SKIP_FORWARD,
-            // Live when there is a real next track, OR when radio-autoplay is on (Next then starts
-            // a radio continuation). Only dead at the end of a non-repeating queue with radio off,
-            // where core's `next` is a no-op.
-            enabled && (s.has_next_track() || s.radio_autoplay),
+            // Live when there is a real next track, OR a radio to re-enter (we returned from
+            // one), OR radio-autoplay is on (Next then starts a continuation). Only dead at the
+            // end of a non-repeating queue with radio off and nothing to resume.
+            enabled && (s.has_next_track() || s.has_radio_to_resume() || s.radio_autoplay),
             p,
             |st: &mut State| {
                 if st.has_next_track() {
                     st.host.send(Command::Next);
+                } else if st.has_radio_to_resume() {
+                    // We returned from a radio to its album; Next re-enters the SAME radio
+                    // (the album<->radio toggle), not a freshly generated, different one.
+                    st.resume_radio();
                 } else if st.radio_autoplay {
                     // End of the queue with radio on: flow into a radio continuation rather than
                     // sit on a dead no-op that keeps the last track playing.

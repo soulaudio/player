@@ -786,6 +786,72 @@ fn cover_request_routes_art_less_to_generated_and_ephemeral_to_track_cover() {
     );
 }
 
+/// A user-set custom album cover ("Edit Artwork") must win on EVERY track-id-driven surface (the
+/// queue, the track rows, the Now Playing bar + hero, the cover viewer), not only the album page:
+/// `cover_request` routes the track through its album's one `MediaRequest::Custom` key when a
+/// custom cover is present, so a cover decoded on one surface is a cache HIT on the next. This is
+/// issue #721 ("edited album cover doesnt show in queue"). The custom cover wins even when the
+/// album's tracks are themselves art-LESS (the reported case: "albums with no cover image"), so the
+/// custom check precedes the art-less -> `Generated` short-circuit.
+#[test]
+fn cover_request_routes_a_custom_album_cover_to_the_custom_key_on_every_surface() {
+    use crate::covers::AlbumIdentity;
+    use crate::media::MediaRequest;
+    use crate::media::store_wrapper::custom_stem;
+    use crate::views::detail_page::entity_of_album;
+    use crate::views::player::cover_request;
+
+    // Two tracks of ONE durable album: track 1 is art-LESS (the #721 case), track 2 is arted.
+    let track = |id: u32, has_art: bool| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("Hand-Drawn Covers")),
+        album_key: 9,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid: 9,
+        }),
+        has_art,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![track(1, false), track(2, true)];
+
+    let entity = entity_of_album(&AlbumIdentity::Uid {
+        source_uid: 7,
+        album_uid: 9,
+    });
+
+    // No custom cover yet: unchanged routing -- the art-less track falls to its seeded gradient,
+    // the arted one to the album's shared `AlbumCover` key.
+    assert!(
+        matches!(cover_request(&s, 1), MediaRequest::Generated(_)),
+        "art-less track with no custom cover -> seeded generated gradient"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 9,
+        },
+        "arted track with no custom cover -> the album's shared cover key"
+    );
+
+    // The user edits the album cover: now BOTH tracks route to the one `Custom` key -- the art-less
+    // one included, because the custom check runs BEFORE the art-less short-circuit.
+    s.media.note_present_for_test(custom_stem(&entity));
+    let want = MediaRequest::Custom(entity);
+    assert_eq!(
+        cover_request(&s, 1),
+        want,
+        "an art-less track of a custom-covered album shows the edited cover (#721)"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        want,
+        "every track of the album shares ONE Custom key across surfaces"
+    );
+}
+
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated
 /// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
 /// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.
@@ -13137,8 +13203,9 @@ fn sourced_track(id: u32, remote: Option<&str>) -> soul_player_host::TrackView {
     }
 }
 
-/// On-demand radio: `start_radio_from` seeds a radio session from an explicit track set, clears
-/// the manual queue (a fresh context), plays the generated batch, and arms the swap guard.
+/// On-demand radio: `start_radio_from` seeds a radio session from an explicit track set, plays
+/// the generated batch via `PlayRadio` (which parks the current context in the backend), and
+/// arms the swap guard.
 #[test]
 fn start_radio_from_seeds_an_on_demand_radio_session() {
     let mut s = State::new(PlayerHandle::recording());
@@ -13160,13 +13227,8 @@ fn start_radio_from_seeds_an_on_demand_radio_session() {
     );
     let cmds = s.host.recorded_commands();
     assert!(
-        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
-        "the manual queue is cleared for the fresh radio context, got {cmds:?}"
-    );
-    assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
-        "the generated radio batch is played, got {cmds:?}"
+        cmds.iter().any(|c| matches!(c, Command::PlayRadio { .. })),
+        "the generated radio batch is played via PlayRadio, got {cmds:?}"
     );
 }
 
@@ -13265,7 +13327,7 @@ fn next_at_end_with_radio_on_starts_a_continuation() {
         s.host
             .recorded_commands()
             .iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
+            .any(|c| matches!(c, Command::PlayRadio { .. })),
         "a radio batch is played"
     );
 }
@@ -22094,7 +22156,7 @@ fn drive_to_context_end(rt: &mut Runtime<State>, ids: &[u32]) {
     // track (so it is `batch[1..]`, the realistic projection), may be reordered
     // under shuffle, and is capped at 64. Replay that realistic echo so the
     // `Event::Queue` arm recognises the live context as our radio by MEMBERSHIP.
-    if let Some(Command::PlayContext { ids: batch, .. }) =
+    if let Some(Command::PlayRadio { ids: batch }) =
         rt.state.host.recorded_commands().last().cloned()
     {
         let blen = batch.len() as u32;
@@ -22136,9 +22198,8 @@ fn a_context_ending_naturally_starts_a_radio_when_enabled() {
     drive_to_context_end(&mut rt, &ids);
     let cmds = rt.state.host.recorded_commands();
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::PlayContext { .. })),
-        "a radio context is started after the queue ends"
+        cmds.iter().any(|c| matches!(c, Command::PlayRadio { .. })),
+        "a radio is started (PlayRadio, parking the finished album) after the queue ends"
     );
     assert!(
         rt.state.radio_session,
@@ -22176,7 +22237,7 @@ fn a_radio_starts_with_history_disabled_from_the_finished_context() {
         .iter()
         .rev()
         .find_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .expect("a radio context must start with history disabled");
@@ -22287,11 +22348,11 @@ fn starting_a_new_context_from_the_last_track_starts_no_radio() {
     let prev_now = rt.state.now_playing_id;
     rt.state.apply(&Event::Tick(stopped_tick()));
     rt.state.maybe_start_radio(prev_playing, prev_now);
-    // The only context started is the user's foreign one, no radio batch alongside.
+    // The only context started is the user's foreign one, no radio batch (PlayRadio) alongside.
     let started: Vec<Vec<u32>> = rt.state.host.recorded_commands()[before..]
         .iter()
         .filter_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayContext { ids, .. } | Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .collect();
@@ -22358,7 +22419,7 @@ fn contexts_started_since(rt: &Runtime<State>, from: usize) -> Vec<Vec<u32>> {
     rt.state.host.recorded_commands()[from..]
         .iter()
         .filter_map(|c| match c {
-            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            Command::PlayContext { ids, .. } | Command::PlayRadio { ids } => Some(ids.clone()),
             _ => None,
         })
         .collect()
@@ -22487,20 +22548,19 @@ fn a_live_radio_session_never_starts_a_second_radio() {
     );
 }
 
-// --- Prev at the radio head: return to the context we continued from ------
+// --- Prev at the radio head: return to the parked context (backend park/restore) ---------
 
-/// `at_radio_head` is true ONLY at the first track of a live radio with a
-/// remembered origin and nothing played behind it; it gates Prev's exit-the-radio
-/// behaviour.
+/// `at_radio_head` is true ONLY at the first track of a live radio that PARKED a context, with
+/// nothing played behind it; it gates Prev's exit-the-radio behaviour.
 #[test]
 fn at_radio_head_only_at_the_first_radio_track() {
     let mut s = State::new(PlayerHandle::recording());
     s.radio_session = true;
-    s.radio_return = Some(vec![1, 2, 3]);
+    s.radio_parked = true;
     s.previously_played = Vec::new();
     assert!(
         s.at_radio_head(),
-        "head: a live radio, a remembered origin, and an empty played band"
+        "head: a live radio, a parked context, and an empty played band"
     );
     s.previously_played = vec![(1, 0)];
     assert!(
@@ -22508,9 +22568,9 @@ fn at_radio_head_only_at_the_first_radio_track() {
         "a track played behind us means we walked INTO the radio, not its head"
     );
     s.previously_played = Vec::new();
-    s.radio_return = None;
-    assert!(!s.at_radio_head(), "nothing to return to");
-    s.radio_return = Some(vec![1]);
+    s.radio_parked = false;
+    assert!(!s.at_radio_head(), "nothing parked to return to");
+    s.radio_parked = true;
     s.radio_session = false;
     assert!(
         !s.at_radio_head(),
@@ -22518,54 +22578,51 @@ fn at_radio_head_only_at_the_first_radio_track() {
     );
 }
 
-/// `return_from_radio` replays the remembered context at its LAST track and ends
-/// the radio (clears the queue), so Prev at the head lands where the user was when
-/// the radio took over.
+/// `return_from_radio` asks the backend to restore the parked context (`ReturnFromRadio`, which
+/// brings back its position AND prev-history) and ends the radio session, KEEPING the remembered
+/// batch so Next can re-enter the SAME radio.
 #[test]
-fn return_from_radio_restores_the_context_at_its_last_track() {
+fn return_from_radio_restores_the_parked_context() {
     let mut s = State::new(PlayerHandle::recording());
     s.radio_session = true;
+    s.radio_parked = true;
     s.radio_context = Some([77u32, 88].into_iter().collect());
-    s.radio_return = Some(vec![10, 11, 12]);
+    s.radio_order = vec![77, 88];
     s.return_from_radio();
-    let cmds = s.host.recorded_commands();
     assert!(
-        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
-        "the radio's queue is cleared on the way out"
-    );
-    let played = cmds
-        .iter()
-        .rev()
-        .find_map(|c| match c {
-            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
-            _ => None,
-        })
-        .expect("the remembered context is replayed");
-    assert_eq!(
-        played,
-        (vec![10, 11, 12], 2),
-        "the context is restored at its last track"
+        matches!(
+            s.host.recorded_commands().last(),
+            Some(Command::ReturnFromRadio)
+        ),
+        "the backend is asked to restore the parked context"
     );
     assert!(!s.radio_session, "the radio session ended");
-    assert!(s.radio_return.is_none(), "the return context is consumed");
-}
-
-/// A plain new-context start forgets any radio return: once the user plays
-/// something else, Prev there is an ordinary previous-track, not a radio exit.
-#[test]
-fn playing_a_plain_context_forgets_the_radio_return() {
-    let mut s = State::new(PlayerHandle::recording());
-    s.radio_return = Some(vec![1, 2, 3]);
-    s.play_context(vec![9, 8, 7], 0);
-    assert!(
-        s.radio_return.is_none(),
-        "a plain play forgets the radio return"
+    assert!(!s.radio_parked, "the parked context is consumed on return");
+    assert!(s.radio_context.is_none(), "radio membership is cleared");
+    assert_eq!(
+        s.radio_order,
+        vec![77, 88],
+        "the batch is kept so Next can re-enter the SAME radio"
     );
 }
 
-/// End to end: a context ends, a radio auto-continues, and Prev at the radio's
-/// head returns to the finished album at its LAST track and ends the radio. The
-/// album the radio continued from is remembered in natural play order.
+/// A plain new-context start forgets the album<->radio toggle: no parked context to return to
+/// and no radio to re-enter.
+#[test]
+fn playing_a_plain_context_forgets_the_radio_toggle() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_parked = true;
+    s.radio_order = vec![4, 5, 6];
+    s.play_context(vec![9, 8, 7], 0);
+    assert!(!s.radio_parked, "a plain play forgets the parked context");
+    assert!(
+        s.radio_order.is_empty(),
+        "a plain play forgets the remembered radio"
+    );
+}
+
+/// End to end: a context ends, a radio auto-continues (PARKING the album in the backend), and
+/// Prev at the radio head asks to restore it. The remembered batch survives for a re-enter.
 #[test]
 fn prev_at_the_radio_head_returns_to_the_prior_context() {
     let _g = config::use_test_config_dir();
@@ -22576,62 +22633,87 @@ fn prev_at_the_radio_head_returns_to_the_prior_context() {
         rt.state.radio_session,
         "a radio is live after the context ends"
     );
-    assert_eq!(
-        rt.state.radio_return.as_deref(),
-        Some(ids.as_slice()),
-        "the finished album is remembered as the return context, in order"
+    assert!(
+        rt.state.radio_parked,
+        "the finished album is parked under the radio"
     );
     assert!(rt.state.at_radio_head(), "we sit on the first radio track");
 
     let before = rt.state.host.recorded_commands().len();
     rt.state.return_from_radio();
-
-    let played = rt
-        .state
-        .host
-        .recorded_commands()
-        .iter()
-        .skip(before)
-        .rev()
-        .find_map(|c| match c {
-            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
-            _ => None,
-        })
-        .expect("Prev at the head replays the prior context");
-    assert_eq!(
-        played,
-        (ids.clone(), ids.len() as u32 - 1),
-        "the album is restored at its last track"
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().get(before),
+            Some(Command::ReturnFromRadio)
+        ),
+        "Prev at the head restores the parked album"
     );
     assert!(!rt.state.radio_session, "the radio session ended");
     assert!(
-        rt.state.radio_return.is_none(),
-        "the return context is consumed"
+        !rt.state.radio_parked,
+        "the parked context is consumed on return"
+    );
+    assert!(
+        !rt.state.radio_order.is_empty(),
+        "the left radio's batch is kept so Next can re-enter it"
     );
 }
 
-/// After returning from the radio to the album's last track, pressing Previous AGAIN is an
-/// ordinary previous-track that steps back into the played history: radio is cleared, so the
-/// Prev handler no longer exits a radio, it sends `Command::Prev`, and the backend (which
-/// restored the album at its last position) has every earlier track behind the cursor. This
-/// is the "I should be able to click Previous again and go into what was played" flow.
+/// The album<->radio toggle's Next direction: after Prev returns to the album, Next re-enters
+/// the SAME radio batch via `PlayRadio`, not a freshly generated, different one.
 #[test]
-fn prev_after_returning_from_radio_steps_back_through_the_played_history() {
+fn next_after_returning_re_enters_the_same_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    let batch = rt.state.radio_order.clone();
+    assert!(batch.len() >= 2, "a radio batch is live");
+    // Prev back to the album.
+    rt.state.return_from_radio();
+    assert!(
+        rt.state.has_radio_to_resume(),
+        "with a radio remembered, Next re-enters it"
+    );
+    let before = rt.state.host.recorded_commands().len();
+    // Next at the album's end re-enters the remembered radio.
+    rt.state.resume_radio();
+    assert!(rt.state.radio_session, "the radio is live again");
+    let replayed = rt.state.host.recorded_commands()[before..]
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayRadio { ids } => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("a radio is played");
+    assert_eq!(
+        replayed, batch,
+        "the SAME radio batch is replayed via PlayRadio, not a different one"
+    );
+}
+
+/// After returning from the radio, pressing Previous AGAIN is an ordinary previous-track: the
+/// radio is cleared, so the handler sends `Command::Prev`, and the backend (which restored the
+/// album WITH its real prev-history) walks the tracks actually visited. The prev-history
+/// preservation itself is covered by the core/backend
+/// `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test.
+#[test]
+fn prev_after_returning_from_radio_is_an_ordinary_previous() {
     let _g = config::use_test_config_dir();
     let (mut rt, ids) = runtime_playing_a_two_track_context();
     rt.state.radio_autoplay = true;
     drive_to_context_end(&mut rt, &ids);
     assert!(rt.state.at_radio_head());
-    // First Prev at the head: return to the album's last track.
-    rt.state.return_from_radio();
-    // The backend restores the album at its last position; the earlier tracks come back as
-    // the played-history band (the backend-level guarantee is covered by the
-    // `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test).
-    let last = ids.len() as u32 - 1;
+    // First Prev at the head: exit the radio (asks the backend to restore the album).
+    rt.state.prev_pressed();
+    // The backend restores the album at its last track and plays it.
+    rt.state
+        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
     rt.state.apply(&Event::Queue(soul_player_host::QueueState {
         up_next_ids: Vec::new(),
         context_ids: Vec::new(),
-        context_pos: last,
+        context_pos: ids.len() as u32 - 1,
         context_len: ids.len() as u32,
         history: ids[..ids.len() - 1]
             .iter()
@@ -22639,48 +22721,42 @@ fn prev_after_returning_from_radio_steps_back_through_the_played_history() {
             .map(|(i, id)| (*id, i as u32))
             .collect(),
     }));
-    rt.state
-        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
-    assert!(
-        !rt.state.previously_played.is_empty(),
-        "the earlier album tracks are back as reachable history"
-    );
     assert!(
         !rt.state.at_radio_head(),
         "radio is cleared, so Prev is no longer a radio exit"
     );
-
-    // The Prev button's handler path: with no radio, a second Prev is a plain previous-track.
+    // A second Prev is a plain previous-track; the backend walks the restored prev-history.
     let before = rt.state.host.recorded_commands().len();
-    if rt.state.at_radio_head() {
-        rt.state.return_from_radio();
-    } else {
-        rt.state.host.send(Command::Prev);
-    }
+    rt.state.prev_pressed();
     assert!(
         matches!(
             rt.state.host.recorded_commands().get(before),
             Some(Command::Prev)
         ),
-        "a second Prev steps back into the played history (an ordinary previous-track)"
+        "a second Prev is an ordinary previous-track"
     );
 }
 
-/// An on-demand "Start radio" remembers its seed as the return context, so Prev at
-/// the head returns to what the user started the radio from.
+/// An on-demand "Start radio" parks the current (playing) context so Prev at the head returns
+/// to it, and remembers the batch for the toggle.
 #[test]
 fn start_radio_remembers_the_seed_as_the_return_context() {
     let _g = config::use_test_config_dir();
     let (mut rt, ids) = runtime_playing_a_two_track_context();
-    rt.state.start_radio_from(ids.clone());
+    // Something must be playing for there to be a context to park.
+    rt.state.now_playing_id = Some(ids[0]);
+    rt.state.start_radio_from(ids);
     assert!(
         rt.state.radio_session,
         "a radio starts from a two-track seed in a four-track library"
     );
-    assert_eq!(
-        rt.state.radio_return.as_deref(),
-        Some(ids.as_slice()),
-        "the seed album is the return context"
+    assert!(
+        rt.state.radio_parked,
+        "the playing context is parked under the radio"
+    );
+    assert!(
+        !rt.state.radio_order.is_empty(),
+        "the generated batch is remembered for the album<->radio toggle"
     );
 }
 

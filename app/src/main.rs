@@ -29,6 +29,52 @@ i18n!("locales", fallback = "en");
 #[global_allocator]
 static PROFILE_PROBE: alloc_probe::Counting = alloc_probe::Counting;
 
+// Heap-profiler allocator, compiled in ONLY under `--features dhat-heap` (and never in a test
+// build, which uses the counting probe above). It writes `dhat-heap.json` on a clean quit via
+// `dhat_flush` in the `on_quit` hook; `SOUL_DHAT_SECS` auto-quits for a headless capture. Safe:
+// `dhat::Alloc` is a safe type and the profiler is created/dropped through safe calls, so the
+// crate stays unsafe-free. See docs/perf.md "Memory (RAM) profiling".
+#[cfg(all(not(test), feature = "dhat-heap"))]
+#[global_allocator]
+static DHAT_ALLOC: dhat::Alloc = dhat::Alloc;
+
+/// Holds the live heap [`dhat::Profiler`] (created at the top of `main`) so the `on_quit` hook
+/// can drop it, which is what writes `dhat-heap.json`. A `Mutex<Option<_>>` because rune
+/// fast-exits from inside the event loop (it never returns from `run()`), so the profiler can
+/// only be flushed from a hook, not by `main` returning.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+static DHAT_PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// Log the retained/peak heap and drop the profiler (writing `dhat-heap.json`). Idempotent: a
+/// second call after the profiler is taken just logs current stats. Called from `on_quit`.
+/// Write the retained/peak/total heap figures (`dhat::HeapStats`) to `dhat-stats.txt` in the
+/// cwd (and stderr). Does NOT drop the profiler, so it is safe to call at any time: this is the
+/// RELIABLE headless signal. A Windows GUI-subsystem binary's stderr is often not connected to
+/// a redirected pipe, so the file is the channel that actually survives.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+fn dhat_write_stats() {
+    let stats = dhat::HeapStats::get();
+    let line = format!(
+        "[dhat] retained(curr)={:.1} MiB  peak(max)={:.1} MiB  total={:.1} MiB  curr_blocks={}\n",
+        stats.curr_bytes as f64 / (1024.0 * 1024.0),
+        stats.max_bytes as f64 / (1024.0 * 1024.0),
+        stats.total_bytes as f64 / (1024.0 * 1024.0),
+        stats.curr_blocks,
+    );
+    eprint!("{line}");
+    let _ = std::fs::write("dhat-stats.txt", line.as_bytes());
+}
+
+/// Drop the profiler, which writes `dhat-heap.json` (the per-call-stack attribution). Call ONLY
+/// at a quiescent point (the `on_quit` hook, on the main thread as the app winds down): dropping
+/// it mid-run from a background thread while other threads still allocate through `dhat::Alloc`
+/// deadlocks on dhat's internal state. Headless captures therefore get the NUMBERS (via
+/// [`dhat_write_stats`]) but not the JSON; an interactive quit gets both.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+fn dhat_drop_profiler() {
+    let _ = DHAT_PROFILER.lock().map(|mut g| g.take());
+}
+
 use std::path::PathBuf;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, el, row};
@@ -1741,14 +1787,20 @@ struct State {
     /// ending and start a radio from the context the user just left. Cleared once
     /// `now_playing_id` reaches it (the swap completed).
     radio_suppress_start: Option<u32>,
-    /// The context a radio CONTINUED from, in natural play order, so Prev at the
-    /// radio's head can return to it: the album/playlist the queue was on when the
-    /// radio took over (auto-continue or a Next-at-end continuation), or the seed a
-    /// "Start radio" acted on. Pressing Prev on the FIRST radio track restores this
-    /// context landing on its LAST track (where the user was), rather than
-    /// dead-ending at the radio's head. `Some` only while a radio owns the queue;
-    /// cleared by any plain new-context start ([`reset_queue_for_new_context`]).
-    radio_return: Option<Vec<u32>>,
+    /// The context a radio CONTINUED from, in natural play order, so Prev at the radio's
+    /// head can return to it: the album/playlist the queue was on when the radio took over
+    /// (auto-continue or Next-at-end), or the seed a "Start radio" acted on. Prev on the
+    /// Whether the backend has a context PARKED under this radio (the album/playlist the radio
+    /// continued from), i.e. `Command::PlayRadio` parked something that `Command::ReturnFromRadio`
+    /// can restore. Gates Prev-at-the-radio-head (see [`at_radio_head`](Self::at_radio_head));
+    /// the backend owns the parked snapshot (position + prev-history), so the app only tracks
+    /// that one IS parked. Cleared on return (consumed) or any plain new-context start.
+    radio_parked: bool,
+    /// The CURRENT (or just-left) radio's ordered batch, so the toggle can re-enter the SAME
+    /// radio: after Prev returns to the album, Next at its end replays THIS batch rather than
+    /// generating a different radio. Set whenever a radio starts; cleared by a plain new-context
+    /// start. Empty = none.
+    radio_order: Vec<u32>,
 }
 
 /// The current Unix time in whole seconds, clamped to `0` if the system clock
@@ -2064,7 +2116,8 @@ impl State {
             radio_session: false,
             radio_reasons: std::collections::HashMap::new(),
             radio_suppress_start: None,
-            radio_return: None,
+            radio_parked: false,
+            radio_order: Vec::new(),
         }
     }
 
@@ -3394,6 +3447,10 @@ impl State {
                     self.radio_session = false;
                     self.radio_context = None;
                     self.radio_reasons.clear();
+                    // A foreign context displaced the radio: the album<->radio toggle is over,
+                    // so forget the parked return and the remembered batch.
+                    self.radio_parked = false;
+                    self.radio_order.clear();
                 }
                 // A live radio session also ends once none of the tracks it
                 // generated remain anywhere in the live queue: the user stopped the
@@ -3406,6 +3463,8 @@ impl State {
                     self.radio_session = false;
                     self.radio_context = None;
                     self.radio_reasons.clear();
+                    self.radio_parked = false;
+                    self.radio_order.clear();
                 }
                 // While the session is live, keep the upcoming buffer topped up so
                 // the radio never hits a wall (ADR 0001: append via Enqueue, which
@@ -3706,9 +3765,11 @@ impl State {
         self.radio_session = false;
         self.radio_context = None;
         self.radio_reasons.clear();
-        // A plain new context has nowhere to "return to": only a radio continuation
-        // remembers an origin, and it sets this again right after this reset runs.
-        self.radio_return = None;
+        // A plain new context forgets the album<->radio toggle: nothing to return to and no
+        // remembered radio to re-enter. (The backend drops its parked snapshot on the same
+        // new-context command.)
+        self.radio_parked = false;
+        self.radio_order.clear();
         self.host.send(Command::ClearQueue);
     }
 
@@ -3718,58 +3779,66 @@ impl State {
     /// seed yields no candidates (e.g. a one-track or single-source library with nothing
     /// similar). Mirrors the end-of-queue auto-radio setup in [`maybe_start_radio`].
     pub(crate) fn start_radio_from(&mut self, seed_ids: Vec<u32>) {
-        // A "Start radio" from a track/album returns (via Prev at the head) to that
-        // same seed context, landing on its last track.
-        let return_ctx = seed_ids.clone();
-        self.start_radio_seeded(seed_ids, return_ctx);
-    }
-
-    /// Shared on-demand radio start: generate a batch from `seed_ids`, reset the queue
-    /// (ending any prior radio), play the batch as a fresh radio session, and remember
-    /// `return_ctx` (in natural play order) as the context Prev at the radio's head
-    /// restores. A no-op if the seed yields no candidates. Mirrors the end-of-queue
-    /// auto-radio setup in [`maybe_start_radio`].
-    fn start_radio_seeded(&mut self, seed_ids: Vec<u32>, return_ctx: Vec<u32>) {
         let (ids, reasons) = self.radio_batch_from_seed(&seed_ids);
         if ids.is_empty() {
             return;
         }
-        // Treat it as a new context: end any prior radio and clear the manual Up-Next band.
-        self.reset_queue_for_new_context();
-        // Hold the end-of-queue heuristic off until the first radio track is live, so the
-        // swap's transient Playing -> Stopped is not misread as the queue ending.
-        self.radio_suppress_start = ids.first().copied();
-        self.radio_context = Some(ids.iter().copied().collect());
+        self.install_radio(ids, reasons);
+    }
+
+    /// Install `batch` as a LIVE radio session via [`Command::PlayRadio`], which PARKS whatever
+    /// is playing (its position + prev-history) in the backend so Prev at the radio head can
+    /// restore it. Records the batch (ordered, so the toggle can re-enter the SAME radio), the
+    /// membership set + reasons, suppresses the end-of-queue heuristic until the first batch
+    /// track is live, and advances the seed. The one place a radio is put on the deck: the
+    /// on-demand start, the end-of-queue auto-continue, and the re-enter path all route here.
+    fn install_radio(&mut self, batch: Vec<u32>, reasons: std::collections::HashMap<u32, String>) {
+        // We can return to the current context iff something is actually playing; the backend
+        // parks it under the radio. (It parks nothing from an idle deck, so neither do we.)
+        self.radio_parked = self.now_playing_id.is_some() || self.context_len > 0;
+        self.radio_suppress_start = batch.first().copied();
+        self.radio_context = Some(batch.iter().copied().collect());
         self.radio_reasons = reasons;
+        self.radio_order = batch.clone();
         self.radio_session = true;
-        // Remember where to return on Prev at the head (set AFTER the reset cleared it).
-        self.radio_return = (!return_ctx.is_empty()).then_some(return_ctx);
-        self.host.send(Command::PlayContext { ids, start: 0 });
-        // Advance the seed so a later reseed/top-up batch differs.
+        self.host.send(Command::PlayRadio { ids: batch });
         self.radio_seed = self
             .radio_seed
             .wrapping_add(crate::views::home::HOME_SEED_STEP);
     }
 
     /// Start a radio continuation of the CURRENT context on demand: Next pressed at the end of
-    /// the queue when radio-autoplay is on. Seeds from the current track + recently played (the
-    /// same seed the end-of-queue auto-radio uses), but triggered explicitly rather than waiting
-    /// for the track to finish, so Next at the last track flows straight into radio instead of
-    /// doing nothing.
+    /// the queue when radio-autoplay is on (and no radio is remembered to re-enter). Seeds from
+    /// the current track + recently played (the same seed the end-of-queue auto-radio uses),
+    /// but triggered explicitly rather than waiting for the track to finish, so Next at the
+    /// last track flows straight into radio instead of doing nothing.
     pub(crate) fn start_radio_continuation(&mut self) {
         let mut seed: Vec<u32> = Vec::new();
         if let Some(id) = self.now_playing_id {
             seed.push(id);
         }
         seed.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
-        // The context we are continuing FROM, in natural play order (oldest played
-        // first, then the current track last): Prev at the radio head restores this
-        // and lands on its last track, the one we were on when radio took over.
-        let mut return_ctx: Vec<u32> = self.previously_played.iter().map(|(id, _)| *id).collect();
-        if let Some(id) = self.now_playing_id {
-            return_ctx.push(id);
+        self.start_radio_from(seed);
+    }
+
+    /// Re-enter the SAME radio we returned from (the album<->radio toggle's Next direction):
+    /// Next at the end of a restored album replays the remembered batch rather than generating
+    /// a different radio. A no-op without a remembered batch (callers gate on
+    /// [`has_radio_to_resume`](Self::has_radio_to_resume)). Per-track reasons are not
+    /// regenerated (the badges simply return once the session tops up).
+    pub(crate) fn resume_radio(&mut self) {
+        if self.radio_order.is_empty() {
+            return;
         }
-        self.start_radio_seeded(seed, return_ctx);
+        let batch = self.radio_order.clone();
+        self.install_radio(batch, std::collections::HashMap::new());
+    }
+
+    /// Whether Next at the end should RE-ENTER a remembered radio instead of starting a fresh
+    /// one: true only after Prev returned from a radio (its batch is remembered) and nothing
+    /// else has been played since. Lets the Next control keep the album<->radio toggle.
+    pub(crate) fn has_radio_to_resume(&self) -> bool {
+        !self.radio_session && !self.radio_order.is_empty()
     }
 
     /// Whether the Next control has a REAL next track to advance to: a manually queued track, a
@@ -3822,51 +3891,58 @@ impl State {
         if !(self.radio_autoplay && just_stopped && deck_emptied && queue_ended) {
             return;
         }
+        // If we RETURNED from a radio and then let the album play out again, re-enter the
+        // SAME radio (the toggle), not a freshly generated, different one.
+        if self.has_radio_to_resume() {
+            self.resume_radio();
+            return;
+        }
         let (ids, reasons) = self.radio_batch(prev_now_playing);
         if ids.is_empty() {
             return;
         }
-        // Remember the context that just finished, in natural play order (the played
-        // band oldest-first, then the final track), so Prev at the radio's head can
-        // return to it and land on its last track.
-        let mut return_ctx: Vec<u32> = self.previously_played.iter().map(|(id, _)| *id).collect();
-        if let Some(id) = prev_now_playing {
-            return_ctx.push(id);
-        }
-        self.radio_return = (!return_ctx.is_empty()).then_some(return_ctx);
-        self.radio_context = Some(ids.iter().copied().collect());
-        self.radio_reasons = reasons;
-        self.radio_session = true;
-        self.host.send(Command::PlayContext { ids, start: 0 });
-        // Advance the seed so the next batch (reseed) differs.
-        self.radio_seed = self
-            .radio_seed
-            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+        // `install_radio` sends `PlayRadio`, which parks the album that just finished (its
+        // position + prev-history) in the backend, so Prev at the radio head restores it whole.
+        self.install_radio(ids, reasons);
     }
 
-    /// At the FIRST track of a live radio with a remembered origin context and nothing
-    /// played behind the current track (the radio's head). Pressing Prev here EXITS the
-    /// radio back to where it continued from, rather than dead-ending or restarting the
-    /// head track. The empty played-band is what pins "the head": one track into the
-    /// radio it is non-empty and Prev walks back WITHIN the radio as usual.
+    /// At the FIRST track of a live radio that PARKED a context, with nothing played behind the
+    /// current track (the radio's head). Pressing Prev here EXITS the radio, restoring the parked
+    /// context, rather than dead-ending or restarting the head track. The empty played-band pins
+    /// "the head": one track into the radio it is non-empty and Prev walks back WITHIN the radio.
     pub(crate) fn at_radio_head(&self) -> bool {
-        self.radio_session && self.radio_return.is_some() && self.previously_played.is_empty()
+        self.radio_session && self.radio_parked && self.previously_played.is_empty()
     }
 
-    /// Exit a radio from its head: restore the context it continued from (the album /
-    /// playlist the queue was on) and land on its LAST track, where the user was when
-    /// the radio took over. Routes through [`play_context`], so it ends the radio
-    /// session and clears the radio's queue in one step. A no-op without a remembered
-    /// origin (callers gate on [`at_radio_head`](Self::at_radio_head)).
+    /// Exit a radio from its head: ask the backend to restore the context it parked under the
+    /// radio ([`Command::ReturnFromRadio`]), which brings back the position AND the prev-history,
+    /// so Prev afterwards walks the tracks actually visited before the radio. KEEPS the remembered
+    /// batch so Next at the restored album's end re-enters the SAME radio (the toggle). A no-op if
+    /// nothing is parked (callers gate on [`at_radio_head`](Self::at_radio_head)).
     pub(crate) fn return_from_radio(&mut self) {
-        let Some(ids) = self.radio_return.take() else {
-            return;
-        };
-        if ids.is_empty() {
+        if !self.radio_parked {
             return;
         }
-        let last = ids.len() as u32 - 1;
-        self.play_context(ids, last);
+        self.host.send(Command::ReturnFromRadio);
+        self.radio_session = false;
+        self.radio_parked = false;
+        self.radio_context = None;
+        self.radio_reasons.clear();
+        // The restored album plays its last track immediately, so clear the radio's swap guard;
+        // `radio_order` stays so Next can re-enter this radio.
+        self.radio_suppress_start = None;
+    }
+
+    /// Handle the Prev transport control: at a radio head, EXIT to the parked album
+    /// ([`return_from_radio`]); anywhere else the ordinary previous-track. No special walk-back
+    /// logic is needed because the backend restores the album's prev-history on return, so a
+    /// subsequent Prev steps through the tracks actually visited, natively.
+    pub(crate) fn prev_pressed(&mut self) {
+        if self.at_radio_head() {
+            self.return_from_radio();
+        } else {
+            self.host.send(Command::Prev);
+        }
     }
 
     /// Whether the generated radio set still overlaps the live queue (the
@@ -3959,13 +4035,10 @@ pub(crate) fn remap_held_ids(s: &mut State, map: impl Fn(u32) -> Option<u32>) {
     // at the same song across the renumber (a ghost clears it, which at worst lets
     // the next Tick lift the guard early, harmless).
     s.radio_suppress_start = s.radio_suppress_start.and_then(&map);
-    // The radio's return context is a list of track ids; translate each, dropping
-    // any now-gone (a ghost can't be played anyway). Returns still land on the last
-    // surviving track of the remembered context.
-    if let Some(ret) = s.radio_return.take() {
-        let remapped: Vec<u32> = ret.into_iter().filter_map(&map).collect();
-        s.radio_return = (!remapped.is_empty()).then_some(remapped);
-    }
+    // The remembered radio batch (re-entered on Next after a return) translates id-by-id,
+    // dropping any now-gone (a ghost can't be played anyway). The parked album the toggle
+    // returns to lives in the backend, which remaps its own queue on the same swap.
+    s.radio_order = s.radio_order.iter().filter_map(|id| map(*id)).collect();
 }
 
 /// Advance ONLY the Home page's `home_seed`: re-rolls the album preview (and
@@ -7076,6 +7149,12 @@ mod scenes;
 pub(crate) use scenes::*;
 
 fn main() -> anyhow::Result<()> {
+    // Start heap profiling FIRST (before any app allocation) when built with `--features
+    // dhat-heap`, so `dhat::Alloc` captures everything. Flushed in the `on_quit` hook.
+    #[cfg(all(not(test), feature = "dhat-heap"))]
+    {
+        *DHAT_PROFILER.lock().expect("dhat profiler mutex") = Some(dhat::Profiler::new_heap());
+    }
     // Reattach to the launching terminal's console (Windows GUI subsystem has none of
     // its own), so `--version` / `--help` and any error printed below reach the
     // terminal the user ran us from. No-op off Windows and when launched from Explorer
@@ -7548,6 +7627,14 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .on_quit(|s: &mut State, _tx: &mut Tx| {
+            // Write the heap numbers + the JSON attribution before rune fast-exits (dhat-heap
+            // builds only). This runs on the main thread as the app winds down, the one
+            // quiescent point where dropping the profiler is safe.
+            #[cfg(all(not(test), feature = "dhat-heap"))]
+            {
+                dhat_write_stats();
+                dhat_drop_profiler();
+            }
             flush_on_exit(s);
             // A confirmed uninstall goes once nothing will write again.
             uninstall::finish();
@@ -7575,6 +7662,26 @@ fn main() -> anyhow::Result<()> {
         });
     let ah = app.handle();
     let _ = media_ah_cell.set(app.handle());
+    // Headless heap-profile capture (dhat-heap builds only): if `SOUL_DHAT_SECS` is set, quit
+    // cleanly after that many seconds so the library has loaded and settled to idle, triggering
+    // the `on_quit` flush that writes dhat-heap.json. A clean `tx.quit()` (not a kill) is required
+    // because the profile is only written from the quit hook.
+    #[cfg(all(not(test), feature = "dhat-heap"))]
+    if let Some(secs) = std::env::var("SOUL_DHAT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            // Write the heap NUMBERS (safe from any thread) and exit cleanly. We do NOT drop the
+            // profiler here (that would deadlock mid-run, see `dhat_drop_profiler`), so the
+            // headless capture yields dhat-stats.txt but not the JSON. `process::exit` rather
+            // than `tx.quit()`: a quit posted from a background thread is not reliably drained on
+            // the fast-exit app.
+            dhat_write_stats();
+            std::process::exit(0);
+        });
+    }
     // kill / Ctrl-C / a closed terminal quit like ⌘Q (quit hooks run, no crash report).
     // The signal thread was spawned early (before app construction); wire the app
     // quit action now that the handle exists.

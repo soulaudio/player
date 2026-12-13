@@ -19958,6 +19958,117 @@ fn queue_row_covers_left_align_with_the_now_playing_cover() {
     );
 }
 
+/// End-to-end regression for #721 ("edited album cover doesnt show in queue"): drive the REAL
+/// sidebar queue + now-playing bar through the app `view`, with a user-set custom cover on the
+/// now-playing album, and confirm every rendered row of that album resolves to the album's one
+/// `MediaRequest::Custom` key (the exact request each `qcover-*` / `np-cover` element issues, since
+/// a rendered element carries no readable texture identity). A second album with NO custom cover is
+/// the control: it must still resolve to its normal shared `AlbumCover`, proving the override is
+/// album-specific and did not regress ordinary resolution. The tracks are art-LESS, the reported
+/// case ("albums with no cover image"), so before the fix these rows showed the default graphic.
+#[test]
+fn queue_and_now_playing_render_the_custom_album_cover_e2e() {
+    use crate::covers::AlbumIdentity;
+    use crate::media::MediaRequest;
+    use crate::media::store_wrapper::custom_stem;
+    use crate::views::detail_page::entity_of_album;
+    use crate::views::player::cover_request;
+
+    // Two durable albums under one source. Album A (uid 9) is ART-LESS and gets a user "Edit
+    // Artwork" cover (the exact #721 case: without the override its rows show the default graphic).
+    // Album B (uid 10) is ARTED and has no custom cover: the control, which must keep resolving to
+    // its normal shared `AlbumCover` (an art-less no-custom track would instead resolve to the
+    // seeded `Generated` gradient, so the control is deliberately arted).
+    let track = |id: u32, album_uid: u32, has_art: bool| TrackView {
+        id,
+        title: Some(format!("Track {id}")),
+        album: Some(std::sync::Arc::from(if album_uid == 9 {
+            "Album A"
+        } else {
+            "Album B"
+        })),
+        album_key: album_uid,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid,
+        }),
+        has_art,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::recording());
+    s.sidebar_collapsed = false;
+    // Now playing A/1; manual up-next A/2; context A/3 (all art-less Album A) then arted B/4.
+    s.library = vec![
+        track(1, 9, false),
+        track(2, 9, false),
+        track(3, 9, false),
+        track(4, 10, true),
+    ];
+    s.now_playing_id = Some(1);
+    s.playing = true;
+    s.up_next = vec![2];
+    s.context_ids = vec![3, 4];
+    s.context_len = 4;
+
+    // The user edits Album A's cover (store-less presence: `has_custom` true, no disk I/O).
+    let entity_a = entity_of_album(&AlbumIdentity::Uid {
+        source_uid: 7,
+        album_uid: 9,
+    });
+    s.media.note_present_for_test(custom_stem(&entity_a));
+
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // The REAL views mounted the covers (not a unit-level call): the now-playing bar and the two
+    // queue bands. Context slot `k` = manual_len(1) + j + 1, so A/3 -> k=2, B/4 -> k=3.
+    assert!(
+        rt.presented("np-cover").is_some(),
+        "now-playing bar cover renders"
+    );
+    assert!(
+        rt.presented("qcover-m-0").is_some(),
+        "manual queue row (A/2) renders"
+    );
+    assert!(
+        rt.presented("qcover-c-2").is_some(),
+        "context queue row (A/3) renders"
+    );
+    assert!(
+        rt.presented("qcover-c-3").is_some(),
+        "context queue row (B/4, the control) renders"
+    );
+
+    // Every rendered row of custom-covered Album A resolves to the ONE `Custom` key: the
+    // now-playing bar (A/1), the manual up-next (A/2), and the context row (A/3).
+    let want_a = MediaRequest::Custom(entity_a);
+    for id in [1u32, 2, 3] {
+        assert_eq!(
+            cover_request(&rt.state, id),
+            want_a,
+            "A/{id} shows the edited cover on its rendered surface (#721)"
+        );
+    }
+    // Control: Album B (no custom cover) still resolves to its normal shared album key, so the
+    // override is album-specific and ordinary resolution is intact.
+    assert_eq!(
+        cover_request(&rt.state, 4),
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 10,
+        },
+        "an album without a custom cover is unchanged"
+    );
+}
+
 /// The hover highlight is an inset rounded "pill" on the row body, not an
 /// edge-to-edge bar, and the drag grip stays hidden until the row is hovered,
 /// so the resting queue reads as a clean, aligned list.

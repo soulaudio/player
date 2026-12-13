@@ -19,11 +19,12 @@ use soul_audio_core::{Biquad, Equalizer, Sink, SinkError, StreamInfo};
 // spectrum analyzer. Re-exported here so callers keep reaching them through the host.
 pub use soul_audio_dsp::{
     Band, BandKind, DspChain, DspKind, DspUnit, EqUnit, FREQ_MAX, FREQ_MIN, GAIN_LIMIT_DB,
-    MAX_BANDS, Profile, ProfileSet, Q_MAX, Q_MIN, band_magnitude_db, default_bands, design,
-    eq_magnitude_db, format_autoeq, parse_autoeq,
+    LimiterConfig, MAX_BANDS, Profile, ProfileSet, Q_MAX, Q_MIN, band_magnitude_db,
+    chain_with_headroom, default_bands, design, eq_magnitude_db, format_autoeq, headroom_db,
+    parse_autoeq,
 };
 
-use soul_audio_loudness::LiveLoudnessMeter;
+use soul_audio_loudness::{LiveLoudnessMeter, TruePeakLimiter};
 
 use crate::analyzer::{Analyzer, LiveLoudnessFrame, LiveLoudnessShared, SpectrumShared};
 
@@ -64,6 +65,12 @@ pub struct DspSink<K: Sink> {
     live_meter: LiveLoudnessMeter,
     live_shared: LiveLoudnessShared,
     live_seq: u64,
+    /// The chain's output-stage true-peak limiter (safety net), rebuilt when its config
+    /// or the device rate / channel count changes. `None` when the chain has no limiter.
+    limiter: Option<TruePeakLimiter>,
+    /// The limiter config last applied, so a chain edit only rebuilds the limiter when
+    /// its config actually moved (not on every band tweak). `None` until the first sync.
+    limiter_cfg: Option<LimiterConfig>,
 }
 
 impl<K: Sink> DspSink<K> {
@@ -94,6 +101,8 @@ impl<K: Sink> DspSink<K> {
             live_meter: LiveLoudnessMeter::new(rate, channels as u8),
             live_shared: live,
             live_seq: 0,
+            limiter: None,
+            limiter_cfg: None,
         }
     }
 
@@ -149,6 +158,14 @@ impl<K: Sink> DspSink<K> {
                 }
             }
         }
+        // Rebuild the output limiter only when its config moved (not on every band edit),
+        // so an EQ tweak doesn't clear the limiter's delay line mid-stream.
+        if self.limiter_cfg != Some(chain.limiter) {
+            self.limiter_cfg = Some(chain.limiter);
+            self.limiter = chain.limiter.enabled.then(|| {
+                TruePeakLimiter::new(self.rate, self.channels as u8, chain.limiter.ceiling_dbtp)
+            });
+        }
         active
     }
 }
@@ -192,6 +209,14 @@ impl<K: Sink> Sink for DspSink<K> {
             self.applied_gen = None;
             self.analyzer = Analyzer::new(self.rate as f32, self.spectrum.clone());
         }
+        // Rebuild the output limiter for the (possibly new) rate / channel count so its
+        // oversampler and look-ahead match the device. A `None` config means the chain
+        // hasn't synced yet, so `sync()` will build it on the next block.
+        if let Some(cfg) = self.limiter_cfg {
+            self.limiter = cfg
+                .enabled
+                .then(|| TruePeakLimiter::new(self.rate, self.channels as u8, cfg.ceiling_dbtp));
+        }
         Ok(())
     }
 
@@ -226,6 +251,20 @@ impl<K: Sink> Sink for DspSink<K> {
             }
             eq.process(&mut self.buf_f32, self.channels);
         }
+        // Output-stage true-peak safety net: hold the post-EQ true-peak under the ceiling
+        // so a boost (or an inter-sample peak the headroom estimate under-counted) can't
+        // clip. Normalize to [-1, 1] by 2^23 (a power of two, so the scale round-trip is
+        // bit-exact and an idle limiter stays transparent), limit, then scale back.
+        if let Some(lim) = &mut self.limiter {
+            const FULL: f32 = 8_388_608.0; // 2^23: canonical full scale
+            for x in &mut self.buf_f32 {
+                *x /= FULL;
+            }
+            lim.process(&mut self.buf_f32);
+            for x in &mut self.buf_f32 {
+                *x *= FULL;
+            }
+        }
         self.buf_i32.clear();
         self.buf_i32.extend(
             self.buf_f32
@@ -241,9 +280,13 @@ impl<K: Sink> Sink for DspSink<K> {
 
     fn discard(&mut self) -> Result<(), SinkError> {
         // A seek is a discontinuity, drop every unit's filter tail so it can't ring
-        // into the new position.
+        // into the new position, and clear the limiter's look-ahead so stale samples
+        // from before the seek don't leak across.
         for eq in &mut self.units {
             eq.reset();
+        }
+        if let Some(lim) = &mut self.limiter {
+            lim.reset();
         }
         self.inner.discard()
     }
@@ -302,6 +345,15 @@ mod tests {
     use std::f32::consts::PI;
 
     const FS: f32 = 48_000.0;
+
+    /// EQ-behavior tests isolate the EQ unit, so they build chains with the output
+    /// limiter OFF: its look-ahead latency and peak attenuation would otherwise skew the
+    /// level / alignment assertions. The limiter's own wiring is covered by
+    /// `the_output_limiter_keeps_a_boosted_chain_under_full_scale`.
+    const NO_LIMITER: LimiterConfig = LimiterConfig {
+        enabled: false,
+        ceiling_dbtp: -0.3,
+    };
 
     fn bell(freq: f32, gain_db: f32, q: f32) -> Band {
         Band {
@@ -451,7 +503,67 @@ mod tests {
         Arc::new(Mutex::new(DspChain {
             units: vec![DspUnit::Eq(unit)],
             generation: 1,
+            limiter: NO_LIMITER,
         }))
+    }
+
+    /// END-TO-END: the output limiter, wired into the real [`DspSink`], keeps a boosted
+    /// chain off the 24-bit clamp boundary. A -6 dBFS tone through a +12 dB bell lands at
+    /// ~+6 dBFS pre-limit and would hard-clip the conversion; with the default limiter on,
+    /// no output sample reaches full scale. The same chain with the limiter OFF clips,
+    /// proving it's the safety net (not the EQ) that holds the line.
+    #[test]
+    fn the_output_limiter_keeps_a_boosted_chain_under_full_scale() {
+        let boosted = |limiter: LimiterConfig| {
+            let mut unit = EqUnit::default();
+            unit.bands[3] = bell(1_000.0, 12.0, 1.0);
+            Arc::new(Mutex::new(DspChain {
+                units: vec![DspUnit::Eq(unit)],
+                generation: 1,
+                limiter,
+            }))
+        };
+        // A -6 dBFS 1 kHz tone, interleaved stereo; +12 dB at 1 kHz pushes it to ~+6 dBFS.
+        let mono = sine(1_000.0, FS, 8_192, 0.5 * CANONICAL_MAX);
+        let stereo: Vec<i32> = mono.iter().flat_map(|&x| [x, x]).collect();
+        let clamp_hits = |out: &[i32]| {
+            out.iter()
+                .filter(|&&x| x.unsigned_abs() >= CANONICAL_MAX as u32)
+                .count()
+        };
+
+        // Limiter ON (the default safety net): nothing reaches the clamp boundary.
+        let mut on = dsp_sink(
+            Capture {
+                info: info(48_000, 2),
+                out: Vec::new(),
+            },
+            boosted(LimiterConfig::default()),
+        );
+        on.write(&stereo).unwrap();
+        assert_eq!(
+            clamp_hits(&on.inner.out),
+            0,
+            "the limiter must keep a boosted chain off the full-scale clamp"
+        );
+        assert!(
+            tail_peak(&on.inner.out) > 0.2 * CANONICAL_MAX,
+            "the tone must still play (the limiter attenuates, it doesn't mute)"
+        );
+
+        // Limiter OFF: the same chain clips, so the limiter is what prevents it.
+        let mut off = dsp_sink(
+            Capture {
+                info: info(48_000, 2),
+                out: Vec::new(),
+            },
+            boosted(NO_LIMITER),
+        );
+        off.write(&stereo).unwrap();
+        assert!(
+            clamp_hits(&off.inner.out) > 0,
+            "without the limiter the boosted chain must clip (control case)"
+        );
     }
 
     /// A sink that discards everything (no capture buffer), so a benchmark of
@@ -701,6 +813,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(DspChain {
             units: vec![DspUnit::Eq(unit)],
             generation: 1,
+            limiter: NO_LIMITER,
         }));
         let mut sink = dsp_sink(
             Capture {
@@ -734,6 +847,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(DspChain {
             units: vec![DspUnit::Eq(unit)],
             generation: 1,
+            limiter: NO_LIMITER,
         }));
         let mut sink = dsp_sink(
             Capture {
@@ -971,6 +1085,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(DspChain {
             units: vec![DspUnit::Eq(a), DspUnit::Eq(b)],
             generation: 1,
+            limiter: NO_LIMITER,
         }));
         let mut sink = dsp_sink(
             Capture {
@@ -1010,6 +1125,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(DspChain {
             units: vec![DspUnit::Eq(on), DspUnit::Eq(off)],
             generation: 1,
+            limiter: NO_LIMITER,
         }));
         let mut sink = dsp_sink(
             Capture {

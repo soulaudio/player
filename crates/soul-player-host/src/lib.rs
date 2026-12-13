@@ -54,8 +54,8 @@ pub use analyzer::{
 };
 pub use eq::{
     Band, BandKind, DspChain, DspKind, DspShared, DspUnit, EqUnit, FREQ_MAX, FREQ_MIN,
-    GAIN_LIMIT_DB, MAX_BANDS, Profile, ProfileSet, Q_MAX, Q_MIN, band_magnitude_db, default_bands,
-    eq_magnitude_db, format_autoeq, parse_autoeq,
+    GAIN_LIMIT_DB, LimiterConfig, MAX_BANDS, Profile, ProfileSet, Q_MAX, Q_MIN, band_magnitude_db,
+    chain_with_headroom, default_bands, eq_magnitude_db, format_autoeq, headroom_db, parse_autoeq,
 };
 pub use sink::{EXCLUSIVE_SUPPORTED, ExclusiveStatus, SinkMode};
 /// The portable audio-profile exchange format (the `*Cfg` serde structs), re-exported

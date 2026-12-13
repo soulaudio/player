@@ -1111,11 +1111,20 @@ fn transport_row(s: &State, p: &Palette, shows_selection: bool) -> El {
             "next",
             t!("player.next").to_string(),
             &icons::SKIP_FORWARD,
-            // Also greyed at the natural end of a non-repeating queue, where core's `next`
-            // is a no-op: a dead button that keeps the last track playing reads as broken.
-            enabled && s.has_next_track(),
+            // Live when there is a real next track, OR when radio-autoplay is on (Next then starts
+            // a radio continuation). Only dead at the end of a non-repeating queue with radio off,
+            // where core's `next` is a no-op.
+            enabled && (s.has_next_track() || s.radio_autoplay),
             p,
-            |st: &mut State| st.host.send(Command::Next),
+            |st: &mut State| {
+                if st.has_next_track() {
+                    st.host.send(Command::Next);
+                } else if st.radio_autoplay {
+                    // End of the queue with radio on: flow into a radio continuation rather than
+                    // sit on a dead no-op that keeps the last track playing.
+                    st.start_radio_continuation();
+                }
+            },
         ))
         .child(repeat_button(s, p))
         .child(lyrics_button(s, p, shows_selection))

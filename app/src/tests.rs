@@ -13067,6 +13067,81 @@ fn play_track_in_context_seats_the_clicked_track_under_shuffle() {
     );
 }
 
+/// Next pressed at the end of the queue with radio-autoplay on starts a radio CONTINUATION
+/// (seeded from the current context) instead of doing nothing. `has_next_track` is false here, so
+/// the Next button routes to `start_radio_continuation`.
+#[test]
+fn next_at_end_with_radio_on_starts_a_continuation() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_autoplay = true;
+    s.library = vec![
+        sourced_track(1, None),
+        sourced_track(2, None),
+        sourced_track(3, None),
+    ];
+    // At the last track of a 1-track-remaining context: no real next.
+    s.now_playing_id = Some(1);
+    s.context_len = 1;
+    s.context_pos = 0;
+    assert!(!s.has_next_track(), "no real next at the end");
+
+    s.start_radio_continuation();
+    assert!(s.radio_session, "Next-at-end starts a radio session");
+    assert!(
+        s.host
+            .recorded_commands()
+            .iter()
+            .any(|c| matches!(c, Command::PlayContext { .. })),
+        "a radio batch is played"
+    );
+}
+
+/// Playing an album while a radio session is active fully ENDS the radio and never re-adds it:
+/// the explicit play resets the session + clears the radio-filled manual band, and the top-up is
+/// guarded off once the session ends. Guards the "playing an album added radio instead of the
+/// album" report.
+#[test]
+fn playing_a_context_ends_an_active_radio_and_never_re_adds_it() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_autoplay = true;
+    // An active radio session: radio is the context, with a topped-up radio track queued.
+    s.radio_session = true;
+    s.radio_context = Some([101u32, 102, 103, 104].into_iter().collect());
+    s.now_playing_id = Some(101);
+    s.context_ids = vec![102, 103];
+    s.up_next = vec![104];
+    s.playing = true;
+
+    s.play_context(vec![1, 2, 3], 0);
+    assert!(
+        !s.radio_session,
+        "the radio session ends on an explicit play"
+    );
+    assert!(s.radio_context.is_none(), "the radio set is cleared");
+    let cmds = s.host.recorded_commands();
+    assert!(
+        cmds.contains(&Command::ClearQueue),
+        "the radio-filled manual band is cleared, got {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PlayContext { ids, start: 0 } if ids == &vec![1, 2, 3])),
+        "the album plays as the new context, got {cmds:?}"
+    );
+
+    // With the album now live, the top-up must NOT re-append radio tracks.
+    s.up_next = vec![];
+    s.context_ids = vec![2, 3];
+    s.now_playing_id = Some(1);
+    let before = s.host.recorded_commands().len();
+    s.maybe_top_up_radio();
+    assert_eq!(
+        s.host.recorded_commands().len(),
+        before,
+        "no radio is topped up onto the freshly-played album"
+    );
+}
+
 fn album_track(id: u32, title: &str) -> soul_player_host::TrackView {
     soul_player_host::TrackView {
         id,
@@ -21973,6 +22048,187 @@ fn starting_a_new_context_from_the_last_track_starts_no_radio() {
     assert!(
         !rt.state.radio_session,
         "an explicit new context starts no radio session"
+    );
+}
+
+/// A headless `Tick` with a track PLAYING: the shape the backend sends once a
+/// freshly-started context's first track is live. Pairs with `stopped_tick`.
+fn playing_tick(id: u32) -> soul_player_host::Tick {
+    soul_player_host::Tick {
+        now_playing_id: Some(id),
+        position_secs: 0.0,
+        duration_secs: Some(180.0),
+        state: PlayState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume: 1.0,
+        muted: false,
+        analysis_pending: 0,
+    }
+}
+
+/// Fold ONE backend event exactly as the live host-event closure does: capture the
+/// now-playing id + playing flag BEFORE `apply` overwrites them, apply, then run the
+/// queue-end radio trigger. Replaying a whole backend sequence through this exercises
+/// the real per-event decision path (not a single hand-placed trigger), so each of a
+/// context swap's transient ticks is judged in turn, the way production sees them.
+fn fold_event(rt: &mut Runtime<State>, ev: Event) {
+    let prev_now = rt.state.now_playing_id;
+    let prev_playing = rt.state.playing;
+    rt.state.apply(&ev);
+    rt.state.maybe_start_radio(prev_playing, prev_now);
+}
+
+/// The backend's full answer to a `play_context`: a transient headless stop while
+/// the deck swaps, the Queue echo installing the new context (its `context_ids` is
+/// the UPCOMING remainder, EXCLUDING the now-playing first track), then the first
+/// track going live. Folded event by event, as production does.
+fn replay_context_swap(rt: &mut Runtime<State>, ids: &[u32]) {
+    fold_event(rt, Event::Tick(stopped_tick()));
+    fold_event(
+        rt,
+        Event::Queue(soul_player_host::QueueState {
+            up_next_ids: Vec::new(),
+            context_ids: ids[1..].to_vec(),
+            context_pos: 0,
+            context_len: ids.len() as u32,
+            history: Vec::new(),
+        }),
+    );
+    fold_event(rt, Event::Tick(playing_tick(ids[0])));
+}
+
+/// Every `PlayContext` id-list started since `from` (the swap's own + any radio).
+fn contexts_started_since(rt: &Runtime<State>, from: usize) -> Vec<Vec<u32>> {
+    rt.state.host.recorded_commands()[from..]
+        .iter()
+        .filter_map(|c| match c {
+            Command::PlayContext { ids, .. } => Some(ids.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// THE reported bug, end to end: sitting on the LAST track of album X, the user
+/// clicks Play on a DIFFERENT album Y. The real path is `play_context`, and the
+/// backend answers with the full swap sequence (a transient headless stop, the
+/// Queue echo installing Y, then Y's first track going live). Replaying that whole
+/// sequence event by event, a radio must NEVER appear: Y is the only context ever
+/// started and no radio session is live at any point. Covers the window AFTER the
+/// suppression lifts, which the single-trigger swap test does not reach.
+#[test]
+fn playing_another_album_on_the_last_track_never_starts_a_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, x_ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // Sit on X's last track with the queue exhausted (the end-of-context snapshot).
+    let last = *x_ids.last().unwrap();
+    rt.state.now_playing_id = Some(last);
+    rt.state.playing = true;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: x_ids.len() as u32 - 1,
+        context_len: x_ids.len() as u32,
+        history: x_ids[..x_ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+
+    // The user clicks Play on a foreign album Y, then the backend streams the swap.
+    let y = vec![9_001u32, 9_002, 9_003];
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.play_context(y.clone(), 0);
+    replay_context_swap(&mut rt, &y);
+
+    assert_eq!(
+        contexts_started_since(&rt, before),
+        vec![y],
+        "only the user's album plays; no radio context is ever started"
+    );
+    assert!(
+        !rt.state.radio_session,
+        "no radio session is live after playing another album"
+    );
+}
+
+/// The same bug with a radio ALREADY playing: X ended, a radio auto-started, and
+/// now the user plays a different album Y. Going through `play_context` (the real
+/// click path) must tear the radio down COMPLETELY (session off, generated set
+/// forgotten) and play only Y, even as the backend streams the swap events.
+#[test]
+fn playing_another_album_tears_down_a_live_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    // X ends -> a radio auto-starts and is confirmed live.
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "a radio is live before the user acts"
+    );
+    // Model the radio actually playing one of its generated tracks.
+    let batch0 = rt
+        .state
+        .radio_context
+        .as_ref()
+        .and_then(|set| set.iter().copied().next())
+        .expect("the live radio has a generated set");
+    rt.state.now_playing_id = Some(batch0);
+    rt.state.playing = true;
+
+    // The user clicks Play on a foreign album Y, then the backend streams the swap.
+    let y = vec![9_001u32, 9_002, 9_003];
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.play_context(y.clone(), 0);
+    replay_context_swap(&mut rt, &y);
+
+    assert!(!rt.state.radio_session, "the radio session is fully ended");
+    assert!(
+        rt.state.radio_context.is_none(),
+        "the generated radio set is forgotten"
+    );
+    assert_eq!(
+        contexts_started_since(&rt, before),
+        vec![y],
+        "only the user's album is played, never a radio"
+    );
+}
+
+/// A live radio never starts a SECOND radio on top of itself. If the radio's own
+/// batch ran dry (the top-up fell behind) and the deck stopped at the last track,
+/// the session must top up, not spawn a nested radio. The `radio_session` guard in
+/// `maybe_start_radio` enforces this: the end-of-queue trigger would otherwise fire
+/// (it is a genuine Playing -> Stopped on an exhausted context).
+#[test]
+fn a_live_radio_session_never_starts_a_second_radio() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, _ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    let radio_set = [501u32, 502, 503];
+    rt.state.radio_session = true;
+    rt.state.radio_context = Some(radio_set.iter().copied().collect());
+    // The radio is at the end of its current batch and about to stop.
+    rt.state.now_playing_id = Some(503);
+    rt.state.playing = true;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: 2,
+        context_len: 3,
+        history: vec![(501, 0), (502, 1)],
+    }));
+    let prev_playing = rt.state.playing;
+    let prev_now = rt.state.now_playing_id;
+    rt.state.apply(&Event::Tick(stopped_tick()));
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.maybe_start_radio(prev_playing, prev_now);
+    assert_eq!(
+        contexts_started_since(&rt, before),
+        Vec::<Vec<u32>>::new(),
+        "a live radio session never starts a second radio batch"
     );
 }
 

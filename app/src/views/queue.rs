@@ -296,9 +296,12 @@ fn build_row(
     memoize: bool,
 ) -> El {
     match row {
-        Row::ContextHeader => {
-            band_header("queue-next-from", t!("queue.upNext").to_string(), None, p)
-        }
+        Row::ContextHeader => band_header(
+            "queue-next-from",
+            context_band_title(s),
+            Some(radio_toggle(s, p)),
+            p,
+        ),
         Row::More(n) => more_row(*n, p),
         Row::Context { id, k } => {
             let (id, k) = (*id, *k);
@@ -412,6 +415,64 @@ fn row_text(s: &State, p: &Palette, id: u32) -> El {
             &artist,
             p,
         ))
+}
+
+/// The context band's eyebrow text. Names the source the upcoming queue came from, like
+/// Spotify's "Next from <playlist>": when the current + upcoming context tracks all share
+/// one album it reads "Next from <Album>", else if they all share one artist "Next from
+/// <Artist>", else the generic "Up next" (a mixed source, e.g. a playlist, a genre, or the
+/// Tracks list). Derived from the live context, so it works from every play entry point with
+/// no label plumbed through the many `play_context` callers. Cheap: the context band is
+/// capped (`UPCOMING_CONTEXT_CAP`), and the header is not memoized.
+fn context_band_title(s: &State) -> String {
+    let mut ids: Vec<u32> = Vec::new();
+    if let Some(cur) = s.now_playing_id {
+        ids.push(cur);
+    }
+    ids.extend(s.context_ids.iter().copied());
+    let tracks: Vec<_> = ids.iter().filter_map(|&id| s.track(id)).collect();
+    let Some(first) = tracks.first() else {
+        return t!("queue.upNext").to_string();
+    };
+    let named = |name: &str| t!("queue.nextFrom", name => name).to_string();
+    // All one album (by identity) with a real name.
+    let album_key = first.album_key;
+    if tracks.iter().all(|t| t.album_key == album_key)
+        && let Some(name) = first.album.as_deref().filter(|a| !a.is_empty())
+    {
+        return named(name);
+    }
+    // Else all one artist.
+    if let Some(artist) = first.artist.as_deref().filter(|a| !a.is_empty())
+        && tracks.iter().all(|t| t.artist.as_deref() == Some(artist))
+    {
+        return named(artist);
+    }
+    t!("queue.upNext").to_string()
+}
+
+/// The inline radio toggle trailing the context band's header: flips `radio_autoplay` (keep
+/// playing a similar-tracks radio once the queue ends) without a trip to Settings, right where
+/// its effect lands ("Next from X" / "Up next"). Lit while the setting is on or a radio session
+/// is actively playing. Addresses the "radio is Settings-only, no inline control" gap.
+fn radio_toggle(s: &State, p: &Palette) -> El {
+    let on = s.radio_autoplay || s.radio_session;
+    el().key("queue-radio-toggle")
+        .role("switch")
+        .label(t!("settings.radio.enable").to_string())
+        .checked(s.radio_autoplay)
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .child(icon(&icons::RADIO, 15.0).color(if on { p.accent } else { p.text_secondary }))
+        .on_press(|st: &mut State| {
+            let next = !st.radio_autoplay;
+            crate::set_radio_autoplay(st, next);
+        })
 }
 
 /// A band's eyebrow label, with an optional trailing control (the manual band
@@ -1059,6 +1120,44 @@ mod tests {
 
     fn queue_state() -> State {
         State::new(soul_player_host::PlayerHandle::offline())
+    }
+
+    /// The context band names its source: one album -> "Next from <Album>", one artist
+    /// across albums -> "Next from <Artist>", a genuinely mixed source -> generic "Up next".
+    /// Derived from the current + upcoming context tracks (ADR: no label plumbed through play).
+    #[test]
+    fn context_band_title_names_the_source() {
+        use crate::perf::generators::atv;
+        let _locale = crate::config::use_test_locale("en");
+        let mut s = queue_state();
+
+        // A single-album context: current (1) + upcoming (2,3) all on "My Album".
+        s.library = vec![
+            atv(1, "Artist", "My Album"),
+            atv(2, "Artist", "My Album"),
+            atv(3, "Artist", "My Album"),
+        ];
+        s.now_playing_id = Some(1);
+        s.context_ids = vec![2, 3];
+        assert_eq!(context_band_title(&s), "Next from My Album");
+
+        // Two albums, one artist -> falls back to the shared artist.
+        s.library = vec![atv(1, "Artist", "A"), atv(2, "Artist", "B")];
+        s.now_playing_id = Some(1);
+        s.context_ids = vec![2];
+        assert_eq!(context_band_title(&s), "Next from Artist");
+
+        // Mixed artists and albums (e.g. the Tracks list) -> generic.
+        s.library = vec![atv(1, "X", "A"), atv(2, "Y", "B")];
+        s.now_playing_id = Some(1);
+        s.context_ids = vec![2];
+        assert_eq!(context_band_title(&s), "Up next");
+
+        // No tracks resolvable -> generic, never a crash.
+        s.library = vec![];
+        s.now_playing_id = None;
+        s.context_ids = vec![];
+        assert_eq!(context_band_title(&s), "Up next");
     }
 
     #[test]

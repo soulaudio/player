@@ -1237,6 +1237,13 @@ library.addToQueue:
   zh: '添加到队列'
   cs: 'Přidat do fronty'
   ja: 'キューに追加'
+library.startRadio:
+  en: 'Start radio'
+  de: 'Radio starten'
+  es: 'Iniciar radio'
+  zh: '开始电台'
+  cs: 'Spustit rádio'
+  ja: 'ラジオを開始'
 track.moreOptions:
   en: 'More options'
   de: 'Weitere Optionen'
@@ -1342,6 +1349,13 @@ queue.upNext:
   zh: '即将播放'
   cs: 'Následuje'
   ja: '次に再生'
+queue.nextFrom:
+  en: 'Next from %{name}'
+  de: 'Als Nächstes aus %{name}'
+  es: 'A continuación de %{name}'
+  zh: '接下来自 %{name}'
+  cs: 'Dále z %{name}'
+  ja: '%{name} の続き'
 queue.recentlyPlayed:
   en: 'Previously played'
   de: 'Zuvor gespielt'

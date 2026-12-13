@@ -3378,26 +3378,38 @@ impl State {
     /// Build a radio batch similar to what was just played: the track ids plus a
     /// per-id "why it was picked" reason map, or empty when there is no usable
     /// seed / library. Pure-ranked via `radio::rank_and_sample_with_reasons`.
+    /// A radio batch for the end-of-queue AUTO-continue: seed from the JUST-FINISHED context,
+    /// which is always available whether or not the opt-in listening history is enabled, its
+    /// played-tracks band (`previously_played`, oldest-first) plus the track that was playing
+    /// when it ended, newest-first. (History still shapes scoring via `History::stat` and the
+    /// recently-played exclusion, both simply neutral when history is off.) Delegates to
+    /// [`radio_batch_from_seed`](State::radio_batch_from_seed).
     pub(crate) fn radio_batch(
         &self,
         last_now_playing: Option<u32>,
     ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
-        // Seed from the JUST-FINISHED CONTEXT, which is always available whether
-        // or not the opt-in listening history is enabled: its played-tracks band
-        // (`previously_played`, oldest-first) plus the track that was playing when
-        // it ended. Newest-first, deduped, capped at the seed window. The history
-        // log is no longer the seed source (it was empty unless `history_enabled`,
-        // which left the feature inert for default users); it still shapes scoring
-        // via `History::stat` and the recently-played exclusion below, both simply
-        // neutral when history is off.
         let mut seed_ids_ordered: Vec<u32> = Vec::new();
         if let Some(id) = last_now_playing {
             seed_ids_ordered.push(id);
         }
         seed_ids_ordered.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        self.radio_batch_from_seed(&seed_ids_ordered)
+    }
+
+    /// A radio batch seeded from an EXPLICIT ordered set of track ids, the shared core of
+    /// both the auto-continue ([`radio_batch`](State::radio_batch)) and the on-demand "Start
+    /// radio" from a track/album/artist ([`start_radio_from`](State::start_radio_from)). Takes
+    /// the first [`RADIO_SEED_WINDOW`] distinct resolvable tracks, scores the library against
+    /// their artists/genres/decades, excludes the seed + recently-played, and (for a
+    /// single-source seed) stays on that source.
+    pub(crate) fn radio_batch_from_seed(
+        &self,
+        seed_ids: &[u32],
+    ) -> (Vec<u32>, std::collections::HashMap<u32, String>) {
         let mut seen = std::collections::HashSet::new();
-        let seed_tracks: Vec<&TrackView> = seed_ids_ordered
-            .into_iter()
+        let seed_tracks: Vec<&TrackView> = seed_ids
+            .iter()
+            .copied()
             .filter(|id| seen.insert(*id))
             .filter_map(|id| self.track(id))
             .take(RADIO_SEED_WINDOW)
@@ -3427,10 +3439,25 @@ impl State {
         }
         let recent_ids: std::collections::HashSet<u32> =
             self.recently_played(40).iter().map(|t| t.id).collect();
+        // Scope candidates to the seed's SOURCE: a radio seeded from local tracks stays
+        // local, one seeded from a single remote host stays on that host, so a local album
+        // never continues into remote tracks (or vice versa). Only a unanimous seed source
+        // imposes a scope; a mixed (local + remote) seed leaves the whole library in play.
+        // `seed_tracks` is non-empty here (checked above).
+        let seed_source = seed_tracks[0].remote_source.as_deref();
+        let scoped = seed_tracks
+            .iter()
+            .all(|t| t.remote_source.as_deref() == seed_source);
+        // `rank_and_sample_with_reasons` returns indices into `candidates`; after filtering,
+        // keep each candidate's ORIGINAL library index so picks resolve back to the right track.
+        let mut cand_lib_idx: Vec<usize> = Vec::new();
         let candidates: Vec<radio::RadioCandidate> = self
             .library
             .iter()
-            .map(|t| {
+            .enumerate()
+            .filter(|(_, t)| !scoped || t.remote_source.as_deref() == seed_source)
+            .map(|(i, t)| {
+                cand_lib_idx.push(i);
                 let stat = t.uid.as_ref().and_then(|r| self.history.history().stat(r));
                 radio::RadioCandidate {
                     artist_key: t
@@ -3457,8 +3484,8 @@ impl State {
         );
         let mut ids = Vec::with_capacity(picks.len());
         let mut reasons = std::collections::HashMap::new();
-        for (i, reason) in picks {
-            let track = &self.library[i];
+        for (ci, reason) in picks {
+            let track = &self.library[cand_lib_idx[ci]];
             ids.push(track.id);
             if let Some(text) = reason.and_then(|r| radio_reason_text(r, track)) {
                 reasons.insert(track.id, text);
@@ -3494,6 +3521,23 @@ impl State {
         self.host.send(Command::PlayContext { ids, start });
     }
 
+    /// Play a SPECIFIC track the user clicked within a list (the track row, or a track's
+    /// context-menu Play), starting the whole list as the context from that track. Core seats
+    /// `start` as a PLAY-ORDER position, so under shuffle a plain [`play_context`] would land on
+    /// the wrong track (play-order position `start` maps to some other natural index). Fix it
+    /// WITHOUT a core change: play the exact track in linear order, then re-enable shuffle, which
+    /// anchors to the now-current track, so the clicked track plays and the rest keeps shuffling
+    /// (the Spotify behavior). With shuffle off this is just [`play_context`].
+    pub(crate) fn play_track_in_context(&mut self, ids: Vec<u32>, start: u32) {
+        if self.shuffle {
+            self.host.send(Command::SetShuffle(false));
+            self.play_context(ids, start);
+            self.host.send(Command::SetShuffle(true));
+        } else {
+            self.play_context(ids, start);
+        }
+    }
+
     /// Like [`play_context`](State::play_context) but shuffled (the context-menu
     /// Shuffle). Shuffle picks its own first track, so there is no single id to
     /// suppress the radio against; the reset (end the radio + clear the queue) still
@@ -3525,6 +3569,42 @@ impl State {
         self.radio_context = None;
         self.radio_reasons.clear();
         self.host.send(Command::ClearQueue);
+    }
+
+    /// Start a radio ON DEMAND, seeded from `seed_ids` (a single track, or an album's/artist's
+    /// tracks). Ends any current context + radio and clears the manual queue (like a fresh
+    /// play), then plays a generated similar-tracks batch as a radio session. A no-op if the
+    /// seed yields no candidates (e.g. a one-track or single-source library with nothing
+    /// similar). Mirrors the end-of-queue auto-radio setup in [`maybe_start_radio`].
+    pub(crate) fn start_radio_from(&mut self, seed_ids: Vec<u32>) {
+        let (ids, reasons) = self.radio_batch_from_seed(&seed_ids);
+        if ids.is_empty() {
+            return;
+        }
+        // Treat it as a new context: end any prior radio and clear the manual Up-Next band.
+        self.reset_queue_for_new_context();
+        // Hold the end-of-queue heuristic off until the first radio track is live, so the
+        // swap's transient Playing -> Stopped is not misread as the queue ending.
+        self.radio_suppress_start = ids.first().copied();
+        self.radio_context = Some(ids.iter().copied().collect());
+        self.radio_reasons = reasons;
+        self.radio_session = true;
+        self.host.send(Command::PlayContext { ids, start: 0 });
+        // Advance the seed so a later reseed/top-up batch differs.
+        self.radio_seed = self
+            .radio_seed
+            .wrapping_add(crate::views::home::HOME_SEED_STEP);
+    }
+
+    /// Whether the Next control has anywhere to go: a manually queued track, a later
+    /// track in the current context, or a repeat-all wrap. False at the natural end of a
+    /// non-repeating queue, where core's `next` is a silent no-op; the transport greys the
+    /// Next button out in that case rather than presenting a dead control. (Radio
+    /// continuation happens on a natural track-end, not via a manual Next press.)
+    pub(crate) fn has_next_track(&self) -> bool {
+        !self.up_next.is_empty()
+            || (self.repeat == RepeatMode::All && self.context_len > 0)
+            || self.context_pos + 1 < self.context_len
     }
 
     fn maybe_start_radio(&mut self, prev_playing: bool, prev_now_playing: Option<u32>) {

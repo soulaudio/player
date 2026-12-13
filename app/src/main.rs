@@ -533,6 +533,10 @@ pub(crate) fn navigate_to(
         }
     }
     s.route = route;
+    // A route change unmounts the hovered cover; clear the flag (and its animation) so it never
+    // auto-plays on arrival if the pointer last rested on the same cover.
+    s.hovered_cover = None;
+    s.media.clear_animated();
     s.open_album = open_album;
     s.open_artist = open_artist;
     s.open_genre = open_genre;
@@ -623,6 +627,10 @@ pub(crate) fn navigate_top_level(s: &mut State, route: Route) {
     s.album_genre_filter.clear();
     s.playlist_new_buf = rune::TextEdit::new("");
     s.route = route;
+    // A route change unmounts the hovered cover; clear the flag (and its animation) so it never
+    // auto-plays on arrival if the pointer last rested on the same cover.
+    s.hovered_cover = None;
+    s.media.clear_animated();
     s.mobile_show_content = true;
 }
 
@@ -1084,6 +1092,9 @@ struct State {
     /// `on_hover_change`), so the view can brighten it by opacity. `None` when not
     /// hovering any line.
     lyrics_hovered: Option<usize>,
+    /// The custom cover the pointer is currently over, so it (and only it) animates on hover.
+    /// Keyed by the cover's on-disk path, unique per cover across every surface.
+    hovered_cover: Option<std::path::PathBuf>,
     /// A user sync nudge (milliseconds) added to the playhead when picking the active
     /// lyric line, so a `.lrc` timed to a different master than this file can be pulled
     /// into alignment live (`+` leads / earlier, `-` lags / later, `0` resets, on the
@@ -1934,6 +1945,7 @@ impl State {
             lyrics_active: None,
             lyrics_autoscroll: true,
             lyrics_hovered: None,
+            hovered_cover: None,
             lyrics_nudge_ms: 0,
             lyrics_sync_editing: false,
             lyrics_sync_buf: rune::TextEdit::new(""),
@@ -7915,6 +7927,8 @@ fn main() -> anyhow::Result<()> {
                 s.lyrics_active = None;
                 s.lyrics_autoscroll = true;
                 s.lyrics_hovered = None;
+                s.hovered_cover = None;
+                s.media.clear_animated();
                 s.lyrics
                     .sync_now_playing(s.now_playing_id, &s.host, s.app_handle.as_ref());
             }

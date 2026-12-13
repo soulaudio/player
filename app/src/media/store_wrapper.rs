@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
-use rune::{AppHandle, Image, ImageCache, Waker};
+use rune::{AppHandle, Image, ImageCache, ImageLimits, Waker};
 use soul_player_host::media::{
     AlbumKey, DisplaySize, MediaConfig, MediaEntity, MediaFrame as CoreFrame, MediaRequest,
     MediaStore, Tier, decode_local_image,
@@ -36,6 +36,12 @@ pub(crate) const MEM_BUDGET: usize = 96 * 1024 * 1024;
 /// pure headroom; a single oversize entry (e.g. a large crop preview) still survives alone via the
 /// LRU's keep-at-least-one guard.
 pub(crate) const PATH_TEX_BUDGET: usize = 24 * 1024 * 1024;
+
+/// Animations whose decoded frames (mips included) exceed this are streamed (frame 0 + encoded
+/// bytes + at most two decoded frames) rather than fully decoded; smaller ones stay eager for
+/// smooth playback. Only the one hovered cover animates, so this bounds animation memory. It is a
+/// per-load streaming threshold, NOT a cache budget, so it is outside the cover-cache ceilings.
+const ANIM_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
 
 /// Memory budget (bytes) for the ThumbHash placeholder LRU (`placeholders`). These are tiny
 /// (~ThumbHash-sized) GPU textures, but the map was UNBOUNDED and only ever cleared by a library
@@ -397,6 +403,13 @@ pub(crate) struct MediaCache {
     /// stays visible (a steady hitch, or a freeze on a hung network path). Keyed by the path alone
     /// (a decode failure is size-independent); cleared by `forget_path` when the file is replaced.
     path_failed: RefCell<HashSet<PathBuf>>,
+    /// The one custom cover currently animating (the hovered one), keyed by (path, size bucket).
+    /// A single entry, not a budgeted LRU: only one cover hovers at a time, and dropping it frees
+    /// that animation's streamed frames. Not part of the cover-cache byte ceilings.
+    anim: RefCell<Option<((PathBuf, u32), Image)>>,
+    /// Per-path "is this an animated GIF?" cache, so the hover gate (render + poll) sniffs a cover
+    /// at most once instead of every frame. Cleared for a path by `forget_path` when it is replaced.
+    anim_known: RefCell<HashMap<PathBuf, bool>>,
     /// Test-only: the set of requests whose `full` decode has LANDED via `pump`/`settle` (see
     /// `land`). The faithful, non-scheduling warmth probe the old `MediaCache::cached` gave the
     /// prefetch test: recorded at the instant the pool completion lands, so it is immune to the
@@ -428,6 +441,8 @@ impl MediaCache {
             present_custom: RefCell::new(HashMap::new()),
             path_tex: RefCell::new(ByteLru::new(PATH_TEX_BUDGET)),
             path_failed: RefCell::new(HashSet::new()),
+            anim: RefCell::new(None),
+            anim_known: RefCell::new(HashMap::new()),
             #[cfg(test)]
             warmed: RefCell::new(HashSet::new()),
         }
@@ -1142,6 +1157,63 @@ impl MediaCache {
         }
     }
 
+    /// The hovered custom cover, loaded through Rune's animating path so an animated GIF plays.
+    /// Bytes go to `load_scaled_with_limits` with streaming enabled, so an animated source advances
+    /// its own frames (a non-animated file simply shows frame 0, the same still). The one handle is
+    /// memoized by (path, size bucket) so a 60 Hz redraw while hovering neither re-reads the file nor
+    /// re-hashes its bytes. Only one cover hovers at a time, so a single entry suffices; replacing or
+    /// clearing it drops the previous handle and frees that animation's streamed frames.
+    pub(crate) fn image_from_path_animated(&self, path: &Path, want: DisplaySize) -> MediaFrame {
+        let key = path_key(path, want);
+        if let Some((cached_key, img)) = self.anim.borrow().as_ref()
+            && *cached_key == key
+        {
+            return MediaFrame {
+                full: Some(img.clone()),
+                placeholder: None,
+            };
+        }
+        let Some(cache) = self.cache.as_ref() else {
+            return MediaFrame {
+                full: None,
+                placeholder: None,
+            };
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return MediaFrame {
+                full: None,
+                placeholder: None,
+            };
+        };
+        let limits = ImageLimits::new().with_stream_animations_over(ANIM_STREAM_THRESHOLD);
+        let img = cache.load_scaled_with_limits(bytes, want.px, want.scale, limits);
+        *self.anim.borrow_mut() = Some((key, img.clone()));
+        MediaFrame {
+            full: Some(img),
+            placeholder: None,
+        }
+    }
+
+    /// Drop the animating handle (called on hover-leave) so Rune frees its streamed frames.
+    pub(crate) fn clear_animated(&self) {
+        *self.anim.borrow_mut() = None;
+    }
+
+    /// Whether the custom cover at `path` is an animated GIF, cached per path. Static covers
+    /// (JPEG/PNG, or a single-frame GIF) return false so hovering one neither requests the
+    /// animating load nor keeps the frame loop awake. The first call sniffs (decodes <= 2 frames);
+    /// the rest hit the cache. `forget_path` clears a path's entry so a replaced cover re-sniffs.
+    pub(crate) fn path_is_animated(&self, path: &Path) -> bool {
+        if let Some(&known) = self.anim_known.borrow().get(path) {
+            return known;
+        }
+        let animated = super::gif_crop::is_animated_gif(path);
+        self.anim_known
+            .borrow_mut()
+            .insert(path.to_path_buf(), animated);
+        animated
+    }
+
     /// Invalidate a path-keyed texture (a custom cover file replaced in place at `path`), across
     /// every bucket it may have been rendered at. Also clears any remembered decode FAILURE, so a
     /// file that was missing/corrupt and has since been fixed is decoded afresh on the next render.
@@ -1150,6 +1222,7 @@ impl MediaCache {
             self.path_tex.borrow_mut().remove(&(path.to_path_buf(), b));
         }
         self.path_failed.borrow_mut().remove(path);
+        self.anim_known.borrow_mut().remove(path);
     }
 
     #[cfg(test)]
@@ -1259,6 +1332,18 @@ fn art_id_of(req: &MediaRequest) -> Option<u32> {
 mod class_tests {
     use super::*;
     use soul_player_host::media::{ArtSource, Image as CoreImage};
+
+    #[test]
+    fn animated_path_without_a_wired_cache_is_empty_and_clear_is_a_noop() {
+        let mc = MediaCache::new();
+        let want = DisplaySize {
+            px: 160.0,
+            scale: 2.0,
+        };
+        let frame = mc.image_from_path_animated(std::path::Path::new("nope.gif"), want);
+        assert!(frame.full.is_none() && frame.placeholder.is_none());
+        mc.clear_animated(); // must not panic when nothing is cached
+    }
 
     #[test]
     fn art_present_is_none_until_recorded_then_reflects_truth() {

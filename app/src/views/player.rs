@@ -602,6 +602,37 @@ fn cover_from_path_impl(
     image_el(frame, None, fade_in, size, corner, p, SurfaceFit::Fill)
 }
 
+/// Whether the custom cover at `cover` should animate: true only while the pointer rests on that
+/// exact cover (`hovered`). One predicate so the grid cards and the detail hero never drift.
+pub(crate) fn should_animate_cover(hovered: Option<&Path>, cover: &Path) -> bool {
+    hovered == Some(cover)
+}
+
+/// A custom-cover tile that plays its animation while `animate` is true. At rest (or for a
+/// non-animated file) it is identical to [`cover_from_path`]; while animating it draws Rune's
+/// animating image over the static first frame as a floor, so the still shows until the animation
+/// decodes and there is no flash.
+pub fn cover_from_path_animated(
+    s: &State,
+    path: &Path,
+    size: f32,
+    corner: f32,
+    p: &Palette,
+    scale: f32,
+    animate: bool,
+) -> El {
+    // Gate on the file actually being an animated GIF (cached sniff): a static custom cover
+    // (JPEG/PNG, or a single-frame GIF) renders the plain still and never requests the animating
+    // load, so hovering it costs nothing extra and the poll never keeps the renderer awake for it.
+    if !animate || !s.media.path_is_animated(path) {
+        return cover_from_path_impl(s, path, size, corner, p, scale, true);
+    }
+    let want = DisplaySize { px: size, scale };
+    let floor = s.media.image_from_path(path, want).full;
+    let frame = s.media.image_from_path_animated(path, want);
+    image_el(frame, floor, true, size, corner, p, SurfaceFit::Fill)
+}
+
 /// The full-screen cover viewer's image: a smooth low-to-high blur-up, like the Now Playing hero,
 /// NOT a plain `cover` (whose single sharp layer, over the dim modal backdrop, flickered in from
 /// dark and then popped to the forced high tier). The best SMALLER cached tier is an opaque FLOOR;
@@ -1297,6 +1328,16 @@ mod tests {
     use crate::State;
     use crate::config;
     use crate::media::{DisplaySize, MediaCache, MediaRequest};
+
+    #[test]
+    fn a_cover_animates_only_when_it_is_the_hovered_one() {
+        use std::path::Path;
+        let a = Path::new("/covers/a.gif");
+        let b = Path::new("/covers/b.gif");
+        assert!(super::should_animate_cover(Some(a), a));
+        assert!(!super::should_animate_cover(Some(b), a));
+        assert!(!super::should_animate_cover(None, a));
+    }
 
     /// A notched mouse wheel steps the researched 5% per notch, up on scroll-up
     /// (dy > 0) and down on scroll-down, regardless of the notch's magnitude.

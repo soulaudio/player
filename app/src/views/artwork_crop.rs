@@ -465,7 +465,25 @@ fn confirm(s: &mut State) {
     let source = crop.source.clone();
     let (src_w, src_h, scale, offset) = (crop.src_w, crop.src_h, crop.scale, crop.offset);
 
-    if let Some(tmp) = crop_to_temp_png(&source, src_w, src_h, scale, offset) {
+    // An animated GIF is re-encoded frame-by-frame through the same square crop
+    // (see `crate::media::crop_gif_to_temp`) so it keeps its animation; every
+    // other source flattens to a still PNG as before.
+    let is_gif = source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let tmp = if is_gif {
+        crop_rect(src_w, src_h, scale, offset)
+            .and_then(|(sx, sy, side)| {
+                crate::media::crop_gif_to_temp(&source, sx, sy, side, OUTPUT_PX)
+            })
+            // A file named `.gif` that is not GIF content fails the GIF pipeline; fall back to the
+            // still crop (content-sniffed by `image::open`) so a mislabelled image still sets a cover
+            // instead of the dialog closing having set nothing.
+            .or_else(|| crop_to_temp_png(&source, src_w, src_h, scale, offset))
+    } else {
+        crop_to_temp_png(&source, src_w, src_h, scale, offset)
+    };
+    if let Some(tmp) = tmp {
         // Invalidate both the old and new cover path in the art cache, so a
         // same-extension replace (overwritten in place) re-decodes instead of
         // serving the stale image (mirrors the old direct-set path).
@@ -478,7 +496,7 @@ fn confirm(s: &mut State) {
                 s.media.forget_path(&new);
             }
         }
-        // `set_cover` COPIES `tmp` into the store, so the crop's temp PNG is now dead; remove it so
+        // `set_cover` COPIES `tmp` into the store, so the crop's temp file is now dead; remove it so
         // a confirmed crop doesn't leave a file behind in the system temp dir on every edit.
         let _ = std::fs::remove_file(&tmp);
     }
@@ -497,6 +515,32 @@ fn temp_png_path() -> PathBuf {
     ))
 }
 
+/// The square source-pixel crop rectangle `(sx, sy, side)` the preview selects,
+/// clamped to stay inside the image. `None` when the rect collapses to nothing.
+/// The source-pixel rect is the inverse of the display mapping: the frame's
+/// top-left in VIEW points is `MARGIN`, so the source pixel under it is
+/// `(MARGIN - image_origin) / scale`, and the frame's `FRAME` points span
+/// `FRAME / scale` source pixels. The side is shrunk if rounding would push it
+/// past the image edge.
+fn crop_rect(src_w: u32, src_h: u32, scale: f32, offset: (f32, f32)) -> Option<(u32, u32, u32)> {
+    let disp_w = src_w as f32 * scale;
+    let disp_h = src_h as f32 * scale;
+    let img_left = HALF - disp_w / 2.0 + offset.0;
+    let img_top = HALF - disp_h / 2.0 + offset.1;
+
+    let sx = (((MARGIN - img_left) / scale).round().max(0.0)) as u32;
+    let sy = (((MARGIN - img_top) / scale).round().max(0.0)) as u32;
+    let mut side = (FRAME / scale).round() as u32;
+    // Shrink the side so the rect stays inside the image on both axes.
+    side = side
+        .min(src_w.saturating_sub(sx))
+        .min(src_h.saturating_sub(sy));
+    if side == 0 {
+        return None;
+    }
+    Some((sx, sy, side))
+}
+
 /// Crop `source` to the square the live pan/zoom frames, resize it to
 /// [`OUTPUT_PX`], and write it as a fresh temp PNG. Returns the temp path, or
 /// `None` on any decode / encode failure (the caller then just closes).
@@ -513,21 +557,7 @@ fn crop_to_temp_png(
     scale: f32,
     offset: (f32, f32),
 ) -> Option<PathBuf> {
-    let disp_w = src_w as f32 * scale;
-    let disp_h = src_h as f32 * scale;
-    let img_left = HALF - disp_w / 2.0 + offset.0;
-    let img_top = HALF - disp_h / 2.0 + offset.1;
-
-    let sx = (((MARGIN - img_left) / scale).round().max(0.0)) as u32;
-    let sy = (((MARGIN - img_top) / scale).round().max(0.0)) as u32;
-    let mut side = (FRAME / scale).round() as u32;
-    // Shrink the side so the rect stays inside the image on both axes.
-    side = side
-        .min(src_w.saturating_sub(sx))
-        .min(src_h.saturating_sub(sy));
-    if side == 0 {
-        return None;
-    }
+    let (sx, sy, side) = crop_rect(src_w, src_h, scale, offset)?;
 
     let img = image::open(source).ok()?; // arch-allow: crop export decode-to-re-encode, not a display decode
     let cropped = img.crop_imm(sx, sy, side, side);

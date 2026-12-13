@@ -14,7 +14,8 @@ use crate::ui::{radius, space, type_};
 use crate::views::grid;
 use crate::views::icons;
 use crate::views::player::{
-    artist_cover, cover, cover_from_path, remote_album_cover, remote_badge_for,
+    artist_cover, cover, cover_from_path_animated, remote_album_cover, remote_badge_for,
+    should_animate_cover,
 };
 
 /// The hover play-overlay button, the old app's `w-14 h-14 rounded-xl` (56 px).
@@ -132,10 +133,17 @@ pub(crate) fn media_card(
         .now_playing_id
         .is_some_and(|id| spec.play_ids.contains(&id))
         && s.playing;
+    // This card's custom cover animates only while it is the hovered one. Fold it into the memo
+    // version so the hovered card rebuilds (swapping the still for the animating image) and reverts
+    // on leave; the memo otherwise keys only on static spec fields and would hold the still tile.
+    let animate = spec
+        .cover_override
+        .as_deref()
+        .is_some_and(|pp| should_animate_cover(s.hovered_cover.as_deref(), pp));
     let version = (
         (spec.cover_id, spec.play_ids.len(), s.media.art_generation()),
         (theme_token(p), scale.to_bits(), card_w.to_bits()),
-        (show_pause, spec.circular),
+        (show_pause, spec.circular, animate),
         (
             spec.title.clone(),
             spec.label.clone(),
@@ -150,12 +158,13 @@ pub(crate) fn media_card(
     );
     let key = spec.key.clone();
     rune::memo(key, version, move || {
-        media_card_inner(s, p, spec, card_w, scale, show_pause, on_open)
+        media_card_inner(s, p, spec, card_w, scale, show_pause, animate, on_open)
     })
 }
 
 /// A card's real build (a `memo` MISS): see [`media_card`] for the memoization and the
 /// `spec.key` that keys the result.
+#[allow(clippy::too_many_arguments)]
 fn media_card_inner(
     s: &State,
     p: &Palette,
@@ -163,9 +172,12 @@ fn media_card_inner(
     card_w: f32,
     scale: f32,
     show_pause: bool,
+    animate: bool,
     on_open: impl Fn(&mut State) + 'static,
 ) -> El {
     note_card_build();
+    // Clone the custom-cover path (if any) so the card root can flip `hovered_cover` on hover.
+    let hover_path = spec.cover_override.clone();
     // Circular artwork is just a cover with a half-side corner radius.
     let corner = if spec.circular {
         card_w * 0.5
@@ -182,7 +194,7 @@ fn media_card_inner(
         // A user-uploaded cover is the real photo: show it crisp, clipped to the
         // card shape. No blur + no silhouette overlay (those dress up the seeded
         // avatar); once a real image is set the card reads as a plain photo.
-        cover_from_path(s, path, card_w, corner, p, scale)
+        cover_from_path_animated(s, path, card_w, corner, p, scale, animate)
     } else if spec.circular {
         // Artist avatar: real art, else the artist-seeded generated cover, drawn SOFT so the person
         // silhouette + scrim read on top of it (the look the original's artist cards got from a blur).
@@ -362,6 +374,17 @@ fn media_card_inner(
         .gap(space::SM)
         .cursor(Cursor::Pointer)
         .hover_group()
+        // Only a card with a custom cover tracks hover (to animate a GIF); others are a no-op.
+        .on_hover_change(move |st: &mut State, hov: bool, _tx: &mut rune::Tx| {
+            if let Some(path) = hover_path.as_deref() {
+                if hov {
+                    st.hovered_cover = Some(path.to_path_buf());
+                } else if st.hovered_cover.as_deref() == Some(path) {
+                    st.hovered_cover = None;
+                    st.media.clear_animated();
+                }
+            }
+        })
         .child(cover_area)
         .child(text_col)
         .on_press(on_open)

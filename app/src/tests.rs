@@ -12648,6 +12648,43 @@ fn transport_is_disabled_with_no_current_track() {
     assert!(on > 0.9, "enabled transport is full opacity (opacity {on})");
 }
 
+/// `has_next_track` drives whether the Next control is live: it is true when a manual
+/// track is queued, when there is a later track in the context, or under repeat-all
+/// (which wraps), and false at the natural end of a non-repeating queue, where core's
+/// `next` is a no-op and the button should grey out rather than do nothing.
+#[test]
+fn has_next_track_reflects_queue_context_and_repeat() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(!s.has_next_track(), "an empty queue has no next track");
+
+    // Partway through a 3-track context: Next can advance.
+    s.context_len = 3;
+    s.context_pos = 0;
+    assert!(s.has_next_track(), "mid-context, Next advances");
+
+    // Last context track, repeat off, nothing queued: no next -> Next greys out.
+    s.context_pos = 2;
+    assert!(
+        !s.has_next_track(),
+        "at the last track with repeat off and an empty manual queue, Next is dead"
+    );
+
+    // A manually queued track revives Next.
+    s.up_next = vec![9];
+    assert!(
+        s.has_next_track(),
+        "a queued track gives Next somewhere to go"
+    );
+    s.up_next.clear();
+
+    // So does repeat-all (it wraps to the top).
+    s.repeat = RepeatMode::All;
+    assert!(
+        s.has_next_track(),
+        "repeat-all wraps, so Next is always live"
+    );
+}
+
 /// The play button of an album that is already playing toggles pause/resume
 /// (the old app's MediaCard), instead of restarting it from the top,
 /// end-to-end through the real button press, not just the decision fn.
@@ -12670,6 +12707,126 @@ fn the_play_button_of_the_active_album_toggles_instead_of_restarting() {
         rt.state.host.recorded_commands(),
         vec![Command::TogglePlay],
         "an already-playing album toggles rather than restarting"
+    );
+}
+
+/// A track built with an explicit source (`None` = local, `Some(host)` = a remote host) and a
+/// shared artist/genre so every track scores for radio: used to prove source scoping.
+fn sourced_track(id: u32, remote: Option<&str>) -> soul_player_host::TrackView {
+    soul_player_host::TrackView {
+        id,
+        title: Some(format!("T{id}")),
+        artist: Some("A".into()),
+        album: Some("Alb".into()),
+        genre: Some("Rock".into()),
+        duration_secs: 1.0,
+        remote_source: remote.map(|h| h.to_string()),
+        album_key: crate::views::albums::test_album_key(Some("Alb")),
+        ..Default::default()
+    }
+}
+
+/// On-demand radio: `start_radio_from` seeds a radio session from an explicit track set, clears
+/// the manual queue (a fresh context), plays the generated batch, and arms the swap guard.
+#[test]
+fn start_radio_from_seeds_an_on_demand_radio_session() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.library = vec![
+        sourced_track(1, None),
+        sourced_track(2, None),
+        sourced_track(3, None),
+    ];
+    s.start_radio_from(vec![1]);
+
+    assert!(s.radio_session, "a radio session is live");
+    assert!(
+        s.radio_context.is_some(),
+        "the generated radio set is recorded"
+    );
+    assert!(
+        s.radio_suppress_start.is_some(),
+        "the end-of-queue heuristic is held off until the first radio track is live"
+    );
+    let cmds = s.host.recorded_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
+        "the manual queue is cleared for the fresh radio context, got {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PlayContext { .. })),
+        "the generated radio batch is played, got {cmds:?}"
+    );
+}
+
+/// Radio stays on the seed's SOURCE: a local-seeded radio never surfaces remote tracks, and a
+/// remote-seeded one stays on that host (addresses radio pulling from the whole library).
+#[test]
+fn radio_scopes_candidates_to_the_seed_source() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![
+        sourced_track(1, None),
+        sourced_track(2, None),
+        sourced_track(3, Some("host")),
+        sourced_track(4, Some("host")),
+    ];
+
+    // Seeded from a LOCAL track -> only local candidates (id 1 is the seed, excluded).
+    let (ids, _) = s.radio_batch_from_seed(&[1]);
+    assert!(!ids.is_empty(), "a similar local track exists to pick");
+    assert!(
+        ids.iter()
+            .all(|id| s.track(*id).is_some_and(|t| t.remote_source.is_none())),
+        "a local-seeded radio stays local, got {ids:?}"
+    );
+
+    // Seeded from a REMOTE track -> only that host's candidates.
+    let (ids, _) = s.radio_batch_from_seed(&[3]);
+    assert!(!ids.is_empty(), "a similar remote track exists to pick");
+    assert!(
+        ids.iter().all(|id| s
+            .track(*id)
+            .is_some_and(|t| t.remote_source.as_deref() == Some("host"))),
+        "a remote-seeded radio stays on the same host, got {ids:?}"
+    );
+}
+
+/// Clicking a SPECIFIC track seats the exact track even under shuffle. Core treats `start` as a
+/// play-order position, so with shuffle on a plain context start would land on the wrong track;
+/// `play_track_in_context` plays it in order, then re-enables shuffle anchored to it. Shuffle off
+/// is a plain reset + play at the clicked index.
+#[test]
+fn play_track_in_context_seats_the_clicked_track_under_shuffle() {
+    let mut off = State::new(PlayerHandle::recording());
+    off.shuffle = false;
+    off.play_track_in_context(vec![1, 2, 3], 2);
+    assert_eq!(
+        off.host.recorded_commands(),
+        vec![
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2, 3],
+                start: 2,
+            },
+        ],
+        "shuffle off: just reset the queue and play at the clicked index"
+    );
+
+    let mut on = State::new(PlayerHandle::recording());
+    on.shuffle = true;
+    on.play_track_in_context(vec![1, 2, 3], 2);
+    assert_eq!(
+        on.host.recorded_commands(),
+        vec![
+            Command::SetShuffle(false),
+            Command::ClearQueue,
+            Command::PlayContext {
+                ids: vec![1, 2, 3],
+                start: 2,
+            },
+            Command::SetShuffle(true),
+        ],
+        "shuffle on: play the exact clicked track, then re-enable shuffle anchored to it"
     );
 }
 
@@ -18041,6 +18198,9 @@ fn track_menu_open(remote: bool) -> Runtime<State> {
         remote_source: remote.then(|| "listen.home.lan".to_string()),
         ..Default::default()
     }];
+    // Context menus are normally opened WHILE something is playing; mark non-idle so the queue
+    // ops don't trigger the from-idle auto-start (that path has its own test).
+    s.now_playing_id = Some(7);
     views::track_menu::open_track_menu(
         &mut s,
         views::track_menu::TrackMenu {
@@ -18326,6 +18486,8 @@ fn album_menu_playback_acts_on_every_album_track() {
     use crate::views::track_menu::{MenuAnchor, MenuTarget, TrackMenu, open_track_menu};
     let open = || {
         let mut s = State::new(PlayerHandle::recording());
+        // Non-idle so the queue ops don't trigger the from-idle auto-start (tested separately).
+        s.now_playing_id = Some(10);
         open_track_menu(
             &mut s,
             TrackMenu {

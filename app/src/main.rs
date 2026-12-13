@@ -29,6 +29,52 @@ i18n!("locales", fallback = "en");
 #[global_allocator]
 static PROFILE_PROBE: alloc_probe::Counting = alloc_probe::Counting;
 
+// Heap-profiler allocator, compiled in ONLY under `--features dhat-heap` (and never in a test
+// build, which uses the counting probe above). It writes `dhat-heap.json` on a clean quit via
+// `dhat_flush` in the `on_quit` hook; `SOUL_DHAT_SECS` auto-quits for a headless capture. Safe:
+// `dhat::Alloc` is a safe type and the profiler is created/dropped through safe calls, so the
+// crate stays unsafe-free. See docs/perf.md "Memory (RAM) profiling".
+#[cfg(all(not(test), feature = "dhat-heap"))]
+#[global_allocator]
+static DHAT_ALLOC: dhat::Alloc = dhat::Alloc;
+
+/// Holds the live heap [`dhat::Profiler`] (created at the top of `main`) so the `on_quit` hook
+/// can drop it, which is what writes `dhat-heap.json`. A `Mutex<Option<_>>` because rune
+/// fast-exits from inside the event loop (it never returns from `run()`), so the profiler can
+/// only be flushed from a hook, not by `main` returning.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+static DHAT_PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// Log the retained/peak heap and drop the profiler (writing `dhat-heap.json`). Idempotent: a
+/// second call after the profiler is taken just logs current stats. Called from `on_quit`.
+/// Write the retained/peak/total heap figures (`dhat::HeapStats`) to `dhat-stats.txt` in the
+/// cwd (and stderr). Does NOT drop the profiler, so it is safe to call at any time: this is the
+/// RELIABLE headless signal. A Windows GUI-subsystem binary's stderr is often not connected to
+/// a redirected pipe, so the file is the channel that actually survives.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+fn dhat_write_stats() {
+    let stats = dhat::HeapStats::get();
+    let line = format!(
+        "[dhat] retained(curr)={:.1} MiB  peak(max)={:.1} MiB  total={:.1} MiB  curr_blocks={}\n",
+        stats.curr_bytes as f64 / (1024.0 * 1024.0),
+        stats.max_bytes as f64 / (1024.0 * 1024.0),
+        stats.total_bytes as f64 / (1024.0 * 1024.0),
+        stats.curr_blocks,
+    );
+    eprint!("{line}");
+    let _ = std::fs::write("dhat-stats.txt", line.as_bytes());
+}
+
+/// Drop the profiler, which writes `dhat-heap.json` (the per-call-stack attribution). Call ONLY
+/// at a quiescent point (the `on_quit` hook, on the main thread as the app winds down): dropping
+/// it mid-run from a background thread while other threads still allocate through `dhat::Alloc`
+/// deadlocks on dhat's internal state. Headless captures therefore get the NUMBERS (via
+/// [`dhat_write_stats`]) but not the JSON; an interactive quit gets both.
+#[cfg(all(not(test), feature = "dhat-heap"))]
+fn dhat_drop_profiler() {
+    let _ = DHAT_PROFILER.lock().map(|mut g| g.take());
+}
+
 use std::path::PathBuf;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, el, row};
@@ -7042,6 +7088,12 @@ mod scenes;
 pub(crate) use scenes::*;
 
 fn main() -> anyhow::Result<()> {
+    // Start heap profiling FIRST (before any app allocation) when built with `--features
+    // dhat-heap`, so `dhat::Alloc` captures everything. Flushed in the `on_quit` hook.
+    #[cfg(all(not(test), feature = "dhat-heap"))]
+    {
+        *DHAT_PROFILER.lock().expect("dhat profiler mutex") = Some(dhat::Profiler::new_heap());
+    }
     // Reattach to the launching terminal's console (Windows GUI subsystem has none of
     // its own), so `--version` / `--help` and any error printed below reach the
     // terminal the user ran us from. No-op off Windows and when launched from Explorer
@@ -7514,6 +7566,14 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .on_quit(|s: &mut State, _tx: &mut Tx| {
+            // Write the heap numbers + the JSON attribution before rune fast-exits (dhat-heap
+            // builds only). This runs on the main thread as the app winds down, the one
+            // quiescent point where dropping the profiler is safe.
+            #[cfg(all(not(test), feature = "dhat-heap"))]
+            {
+                dhat_write_stats();
+                dhat_drop_profiler();
+            }
             flush_on_exit(s);
             // A confirmed uninstall goes once nothing will write again.
             uninstall::finish();
@@ -7541,6 +7601,26 @@ fn main() -> anyhow::Result<()> {
         });
     let ah = app.handle();
     let _ = media_ah_cell.set(app.handle());
+    // Headless heap-profile capture (dhat-heap builds only): if `SOUL_DHAT_SECS` is set, quit
+    // cleanly after that many seconds so the library has loaded and settled to idle, triggering
+    // the `on_quit` flush that writes dhat-heap.json. A clean `tx.quit()` (not a kill) is required
+    // because the profile is only written from the quit hook.
+    #[cfg(all(not(test), feature = "dhat-heap"))]
+    if let Some(secs) = std::env::var("SOUL_DHAT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            // Write the heap NUMBERS (safe from any thread) and exit cleanly. We do NOT drop the
+            // profiler here (that would deadlock mid-run, see `dhat_drop_profiler`), so the
+            // headless capture yields dhat-stats.txt but not the JSON. `process::exit` rather
+            // than `tx.quit()`: a quit posted from a background thread is not reliably drained on
+            // the fast-exit app.
+            dhat_write_stats();
+            std::process::exit(0);
+        });
+    }
     // kill / Ctrl-C / a closed terminal quit like ⌘Q (quit hooks run, no crash report).
     // The signal thread was spawned early (before app construction); wire the app
     // quit action now that the handle exists.

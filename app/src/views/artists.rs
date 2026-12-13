@@ -220,6 +220,59 @@ pub(crate) fn group_artists(library: &[TrackView], view: ArtistCreditView) -> Ve
     artists
 }
 
+/// Build an [`Artist`] for `name` straight from the library, matching the name EXACTLY
+/// against every attribution field a navigable artist link can render from: the single
+/// `artist` / `album_artist` strings and each `artists` / `album_artists` credit name.
+///
+/// This is the artist-detail page's FALLBACK resolver. Navigation carries a display NAME
+/// (`State::open_artist`), but the grid groups by ENTITY KEY under the active credit view and
+/// names each group by its FIRST-seen spelling, so a clicked name can match no group: a
+/// cross-spelling variant that entity-folded to a different first-seen name, or an
+/// album-artist collective (e.g. a soundtrack label whose tracks are credited to individual
+/// composers) that forms no card at all under the Performers view. Both previously landed on
+/// an empty artist page. Matching the exact clicked string against the raw fields it was
+/// rendered from always finds that artist's own tracks.
+///
+/// Member ids are collected in library (first-seen) order, one per track even when the name
+/// matches several of its fields, mirroring [`group_artists`]; `cover_id` / `remote_source` /
+/// `album_count` are resolved the same way the grouping resolves them. Returns `None` only
+/// when no track credits `name` (an empty or stale target), so the caller keeps the empty
+/// state rather than inventing a page.
+pub(crate) fn synthesize_artist(library: &[TrackView], name: &str) -> Option<Artist> {
+    if name.is_empty() {
+        return None;
+    }
+    let credits =
+        |cs: &[soul_player_host::ArtistCredit]| cs.iter().any(|c| c.name.as_ref() == name);
+    let credited = |t: &TrackView| {
+        t.artist.as_deref() == Some(name)
+            || t.album_artist.as_deref() == Some(name)
+            || credits(&t.artists)
+            || credits(&t.album_artists)
+    };
+    let mut ids: Vec<u32> = Vec::new();
+    let mut cover_id: Option<u32> = None;
+    let mut sources: Vec<&Option<String>> = Vec::new();
+    let mut albums: Vec<u32> = Vec::new();
+    for t in library.iter().filter(|t| credited(t)) {
+        cover_id.get_or_insert(t.id);
+        ids.push(t.id);
+        sources.push(&t.remote_source);
+        albums.push(t.album_key);
+    }
+    // No crediting track: there is nothing to show, so the caller keeps its empty state.
+    let cover_id = cover_id?;
+    albums.sort_unstable();
+    albums.dedup();
+    Some(Artist {
+        name: name.to_string(),
+        cover_id,
+        remote_source: group_remote_source(sources),
+        album_count: albums.len(),
+        ids,
+    })
+}
+
 /// Narrow `artists` to those whose name contains `query`, a case-insensitive
 /// substring match; `query` must already be lowercased (the caller lowercases
 /// the search box's text once rather than per-artist). An empty query keeps
@@ -469,11 +522,21 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     let Some(artists) = s.grouped_artists_ready() else {
         return artist_detail_skeleton(p);
     };
-    let Some(artist) = s
-        .open_artist
-        .as_deref()
-        .and_then(|name| artists.iter().find(|a| a.name == name))
-    else {
+    let name = s.open_artist.as_deref().unwrap_or_default();
+    // Resolve the clicked artist. The fast path is the grid group whose first-seen display
+    // name equals `name` (every card, and most links). When a link carries a name that is
+    // NOT a group here - a cross-spelling variant that entity-folded to a different
+    // first-seen name, or an album-artist collective that forms no card under the active
+    // credit view (e.g. a soundtrack label browsed while grouping by Performers) - fall back
+    // to an artist SYNTHESIZED from the library for that exact name, so the click never lands
+    // on an empty page (see `synthesize_artist`). `fallback` is bound here so its `Rc`
+    // outlives the borrow the match hands back.
+    let group = artists.iter().find(|a| a.name == name);
+    let fallback = match group {
+        Some(_) => None,
+        None => s.resolved_artist_fallback(name),
+    };
+    let Some(artist) = group.or(fallback.as_deref()) else {
         return col()
             .key("artist-detail")
             .grow(1.0)
@@ -1751,6 +1814,124 @@ mod tests {
         assert!(
             !has(&rt, "artist-skeleton-hero"),
             "the skeleton hero is gone once the real page paints"
+        );
+    }
+
+    /// REGRESSION (empty artist page): an album-artist collective whose tracks are credited
+    /// to an individual performer forms NO card under the default Performers grouping, so a
+    /// click on its album-artist link (albums grid / album header) sets `open_artist` to a
+    /// name that matches no grid group, and `artist_detail` rendered the empty page. The
+    /// name resolves straight from the library via the fallback instead.
+    #[test]
+    fn synthesize_resolves_an_album_artist_with_no_performer_card() {
+        let mut t = tv_credits(1, "Composer One", &[("Composer One", 1)]);
+        t.album_artist = Some("Collective".into());
+        let lib = vec![t];
+        // The grid grouping (what `artist_detail` matches names against) carries the
+        // performer, never the collective: exactly the miss that produced the empty page.
+        assert!(
+            group_artists(&lib, ArtistCreditView::Performers)
+                .iter()
+                .all(|a| a.name != "Collective"),
+            "the album-artist collective forms no Performers-view card"
+        );
+        let a = synthesize_artist(&lib, "Collective").expect("the collective resolves");
+        assert_eq!(a.name, "Collective");
+        assert_eq!(a.ids, vec![1], "it carries the album's track");
+    }
+
+    /// REGRESSION (empty artist page): two spellings that share one ENTITY KEY fold into a
+    /// single card named after the FIRST-seen spelling, so a link carrying the OTHER spelling
+    /// matched no group name and showed an empty page. The clicked spelling resolves to its
+    /// own track from the library.
+    #[test]
+    fn synthesize_resolves_a_spelling_that_is_not_the_groups_first_seen_name() {
+        let credit = |name: &str| ArtistCredit {
+            name: name.into(),
+            join_phrase: "".into(),
+            role: 1,
+            entity_key: "name:shared".into(),
+        };
+        let mut first = tv(1, "Alpha");
+        first.artists = vec![credit("Alpha")];
+        let mut second = tv(2, "Beta");
+        second.artists = vec![credit("Beta")];
+        let lib = vec![first, second];
+        let groups = group_artists(&lib, ArtistCreditView::Performers);
+        assert_eq!(
+            groups.len(),
+            1,
+            "the shared entity key folds both spellings into one card"
+        );
+        assert_eq!(groups[0].name, "Alpha", "named by the first-seen spelling");
+        assert!(
+            groups.iter().all(|a| a.name != "Beta"),
+            "the other spelling is not a group name, so a name match misses it"
+        );
+        assert_eq!(
+            synthesize_artist(&lib, "Beta")
+                .expect("the clicked spelling resolves")
+                .ids,
+            vec![2],
+        );
+    }
+
+    /// The fallback resolver matches by EXACT name (the same string the link rendered), one
+    /// id per crediting track in library order, and yields `None` for an empty or unknown
+    /// name so the caller keeps the empty state rather than inventing a page.
+    #[test]
+    fn synthesize_matches_exactly_and_is_none_for_an_unknown_name() {
+        let lib = vec![tv(1, "Alpha"), tv(2, "Beta"), tv(3, "Alpha")];
+        let a = synthesize_artist(&lib, "Alpha").expect("Alpha resolves");
+        assert_eq!(a.ids, vec![1, 3], "both Alpha tracks, in library order");
+        assert_eq!(a.cover_id, 1, "the cover is the first crediting track");
+        assert!(
+            synthesize_artist(&lib, "Gamma").is_none(),
+            "an unknown name resolves to nothing"
+        );
+        assert!(
+            synthesize_artist(&lib, "").is_none(),
+            "an empty name resolves to nothing"
+        );
+    }
+
+    /// REGRESSION, end to end through the real `artist_detail`: navigating to an album-artist
+    /// collective that forms no card under the default Performers grouping must render the
+    /// artist's page (hero + Top Songs + Discography), not the empty fallback. Before the
+    /// library-synthesis fallback, `open_artist = "Collective"` matched no grid group and the
+    /// page returned the bare empty column (no `artist-top-songs`). Mirrors
+    /// `artist_detail_shows_a_page_skeleton_until_the_off_thread_grouping_lands`, but with the
+    /// warmer UNWIRED so the grouping resolves synchronously on the first frame.
+    #[test]
+    fn artist_detail_resolves_an_album_artist_with_no_performer_card() {
+        use rune::{Env, Runtime};
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            artist_detail(s, &p, cx, cx.env().scale)
+        }
+        let _locale = crate::config::use_test_locale("en");
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        let mut t = tv_credits(1, "Composer One", &[("Composer One", 1)]);
+        t.album_artist = Some("Collective".into());
+        s.library = vec![t];
+        // Precondition: the collective is not a Performers-view card, so the name match misses.
+        assert!(
+            s.grouped_artists().iter().all(|a| a.name != "Collective"),
+            "the album-artist collective forms no Performers-view card"
+        );
+        s.open_artist = Some("Collective".into());
+        s.route = crate::Route::Artist;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("artist-top-songs")),
+            "the artist page resolves from the library and renders content, not the empty page"
         );
     }
 }

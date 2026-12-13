@@ -538,22 +538,42 @@ pub(crate) fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>, mobile:
         let apply_preamp = move |st: &mut State, v: f32| set_eq_preamp(st, i, slider_to_db(v));
         let slider_key = format!("eq-preamp-{i}");
         let dragging = s.dragging_slider.as_deref() == Some(slider_key.as_str());
+        // Per-card auto-headroom ("prevent clipping"): fold a transparent pull-down into
+        // THIS card's preamp so its own boosts can't clip. Per card (not the whole chain),
+        // and independent of the always-on output limiter that guards the final signal.
+        let auto_headroom = s
+            .dsp_units
+            .get(i)
+            .and_then(|u| u.as_eq())
+            .is_none_or(|e| e.auto_headroom);
+        // How much that auto-headroom is actually pulling this card down right now (<= 0),
+        // surfaced next to the preamp so the transparent level cost is visible, not hidden.
+        let applied_headroom = if auto_headroom {
+            soul_player_host::headroom_db(unit_bands(s, i), preamp)
+        } else {
+            0.0
+        };
+        let mut preamp_head = row().w_full().center_y().gap(space::XS).child(
+            text(t!("settings.preamp").to_string())
+                .color(p.text_secondary)
+                .grow(1.0)
+                .shrink(),
+        );
+        if applied_headroom < -0.05 {
+            preamp_head = preamp_head.child(
+                text(
+                    t!("settings.eqHeadroomApplied", db => format!("{applied_headroom:.1}"))
+                        .to_string(),
+                )
+                .font(type_::CAPTION)
+                .color(p.accent.alpha(0.9)),
+            );
+        }
         let preamp_row = col()
             .key(format!("eq-preamp-row-{i}"))
             .w_full()
             .gap(space::XS)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(
-                        text(t!("settings.preamp").to_string())
-                            .color(p.text_secondary)
-                            .grow(1.0)
-                            .shrink(),
-                    )
-                    .child(text(format!("{preamp:+.1} dB")).color(p.text_secondary)),
-            )
+            .child(preamp_head.child(text(format!("{preamp:+.1} dB")).color(p.text_secondary)))
             .child(row().w_full().child(slider(
                 &slider_key,
                 db_to_slider(preamp),
@@ -563,14 +583,6 @@ pub(crate) fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>, mobile:
                 apply_preamp,
                 apply_preamp,
             )));
-        // Per-card auto-headroom ("prevent clipping"): fold a transparent pull-down into
-        // THIS card's preamp so its own boosts can't clip. Per card (not the whole chain),
-        // and independent of the always-on output limiter that guards the final signal.
-        let auto_headroom = s
-            .dsp_units
-            .get(i)
-            .and_then(|u| u.as_eq())
-            .is_none_or(|e| e.auto_headroom);
         // Body: preamp + prevent-clipping + parametric response-curve graph + band table.
         // Dimmed when this unit is disabled.
         let body = col()

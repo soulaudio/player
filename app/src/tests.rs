@@ -15947,6 +15947,12 @@ fn spruce_builtin_is_selectable() {
 /// (built-ins cannot be changed in place), which then saves as a custom.
 #[test]
 fn editing_a_builtin_forks_it_to_a_new_custom() {
+    // The fork's name is localized (`open_theme_editor_fork` -> `settings.themeCopyName`),
+    // so pin the locale: without the lock a concurrent locale-sweep test flips the global
+    // locale mid-test, shifting the generated name so `save_theme_editor` rejects it as a
+    // collision and the fork is never saved (the parallel-only flake). Locale lock first,
+    // then the config dir, matching the lock order used elsewhere.
+    let _locale = config::use_test_locale("en");
     let _guard = config::use_test_config_dir();
     let mut s = settings_state(&[], &[]);
     open_theme_editor_fork(&mut s, "spruce", false);

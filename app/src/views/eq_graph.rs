@@ -17,9 +17,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use rune::{
-    Color, Cursor, Cx, Drag, El, LineCap, Phase, Shape, WheelEvent, canvas, col, el, row, text,
-};
+use rune::{Cursor, Cx, Drag, El, LineCap, Phase, Shape, WheelEvent, canvas, col, el, row, text};
 use soul_player_host::{
     Band, BandKind, FREQ_MAX, FREQ_MIN, GAIN_LIMIT_DB, Q_MAX, Q_MIN, band_magnitude_db,
     eq_magnitude_db,
@@ -186,16 +184,78 @@ fn fmt_hz(f: f32) -> String {
     }
 }
 
-/// Fill the band between one contiguous curve `run` (all on a single side of the
-/// baseline) and the `base` line, as a simple non-self-intersecting polygon.
-fn fill_run_to_base(sh: Shape, run: &[[f32; 2]], base: f32, color: Color) -> Shape {
-    if run.len() < 2 {
-        return sh;
+/// Split `curve` into the fill polygons between it and the `base` line: one polygon per
+/// contiguous stretch where the curve stays **strictly** on one side of the baseline,
+/// each closed down to the baseline. Stretches where the curve lies *on* the baseline
+/// (a shelf's flat 0 dB side, a bypassed band) contribute nothing and are dropped.
+///
+/// Every returned polygon is a **simple** (non-self-intersecting) polygon, which is
+/// load-bearing: `rune`'s fill ear-clips a simple polygon but falls back to a *fan over
+/// the first vertex* when the polygon isn't simple, which paints spurious triangles
+/// reaching back to the left edge. The old "run to base" fill included the on-baseline
+/// stretches, so a shelf/edge band (curve flat at 0 dB over part of the range, non-zero
+/// at an end) produced a run whose flat portion coincided with its own base-closing
+/// edge, a degenerate (non-simple) polygon, and the fan fallback drew the glitch where
+/// the non-zero end "connected to the points on the left". Bounding runs by the
+/// baseline (crossings *and* on-baseline touches) keeps each polygon strictly off the
+/// base line, so it is always simple.
+fn fill_polys(curve: &[[f32; 2]], base: f32) -> Vec<Vec<[f32; 2]>> {
+    /// Half-width of the "on the baseline" dead-band, in fractional y.
+    const EPS: f32 = 1e-4;
+    let side = |y: f32| -> i8 {
+        if y < base - EPS {
+            -1
+        } else if y > base + EPS {
+            1
+        } else {
+            0
+        }
+    };
+    let mut polys: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut run: Vec<[f32; 2]> = Vec::new();
+    let mut flush = |run: &mut Vec<[f32; 2]>| {
+        // A run needs two genuine (off-baseline) points to enclose any area; the base
+        // endpoints are added here, so require at least one real point plus a span.
+        if run.len() >= 2 {
+            let mut poly = run.clone();
+            poly.push([run[run.len() - 1][0], base]);
+            poly.push([run[0][0], base]);
+            polys.push(poly);
+        }
+        run.clear();
+    };
+    for w in curve.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (sa, sb) = (side(a[1]), side(b[1]));
+        // Open a run when `a` is the first off-baseline point.
+        if run.is_empty() && sa != 0 {
+            run.push(a);
+        }
+        if sb == 0 {
+            // `b` rests on the baseline: close the run at `b`'s foot.
+            if !run.is_empty() {
+                run.push([b[0], base]);
+                flush(&mut run);
+            }
+        } else if sa != 0 && sa != sb {
+            // Baseline crossing between `a` and `b`: split exactly on it.
+            let (da, db) = ((a[1] - base).abs(), (b[1] - base).abs());
+            let xc = a[0] + (b[0] - a[0]) * (da / (da + db).max(f32::MIN_POSITIVE));
+            run.push([xc, base]);
+            flush(&mut run);
+            run.push([xc, base]);
+            run.push(b);
+        } else if sa == 0 && sb != 0 {
+            // Departing the baseline: start the run at `a`'s foot so the opening edge
+            // lies on the base line, not across it.
+            run.push([a[0], base]);
+            run.push(b);
+        } else {
+            run.push(b);
+        }
     }
-    let mut poly = run.to_vec();
-    poly.push([run[run.len() - 1][0], base]);
-    poly.push([run[0][0], base]);
-    sh.fill(poly, color)
+    flush(&mut run);
+    polys
 }
 
 /// Fractional y (top-down) of a spectrum dBFS level, mapped onto the plot's own
@@ -442,24 +502,9 @@ fn graph_shape(
     // is showing, so the curve reads as a clean line over the mountains.
     if spectrum.len() < 2 {
         let fill = p.primary.alpha(0.14);
-        let mut run: Vec<[f32; 2]> = Vec::new();
-        for w in curve.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if run.is_empty() {
-                run.push(a);
-            }
-            let (sa, sb) = (a[1] - base, b[1] - base);
-            if (sa < 0.0 && sb > 0.0) || (sa > 0.0 && sb < 0.0) {
-                let t = sa.abs() / (sa.abs() + sb.abs());
-                let xc = a[0] + (b[0] - a[0]) * t;
-                run.push([xc, base]);
-                sh = fill_run_to_base(sh, &run, base, fill);
-                run = vec![[xc, base], b];
-            } else {
-                run.push(b);
-            }
+        for poly in fill_polys(&curve, base) {
+            sh = sh.fill(poly, fill);
         }
-        sh = fill_run_to_base(sh, &run, base, fill);
     }
     // 0 dB baseline, brightest.
     sh = sh.line([0.0, base], [1.0, base], 1.0, LineCap::Butt, p.border);
@@ -698,6 +743,16 @@ mod tests {
     use super::*;
     use soul_player_host::default_bands;
 
+    fn band_of(kind: BandKind, freq: f32, gain_db: f32, q: f32) -> Band {
+        Band {
+            kind,
+            freq,
+            gain_db,
+            q,
+            enabled: true,
+        }
+    }
+
     #[test]
     fn smoothing_keeps_the_curve_inside_the_plot_box() {
         // A sharp knee: mid-level content, then a hard drop to the bottom (y = 1). This
@@ -722,6 +777,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Proper (strict) crossing of segments p1p2 and p3p4: shared endpoints and merely
+    /// touching/collinear do not count, only a genuine interior crossing.
+    fn segments_cross(p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], p4: [f32; 2]) -> bool {
+        let o = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let (d1, d2) = (o(p3, p4, p1), o(p3, p4, p2));
+        let (d3, d4) = (o(p1, p2, p3), o(p1, p2, p4));
+        d1 * d2 < 0.0 && d3 * d4 < 0.0
+    }
+
+    /// Whether a closed polygon is simple (no two non-adjacent edges cross). A non-simple
+    /// polygon is what makes rune's fill fan from the first vertex and paint the glitch.
+    fn is_simple_polygon(poly: &[[f32; 2]]) -> bool {
+        let n = poly.len();
+        if n < 4 {
+            return true;
+        }
+        for i in 0..n {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            for j in (i + 1)..n {
+                // Skip edges that share a vertex with edge i (adjacent, incl. wraparound).
+                if j == i || (j + 1) % n == i || (i + 1) % n == j {
+                    continue;
+                }
+                let (c, d) = (poly[j], poly[(j + 1) % n]);
+                if segments_cross(a, b, c, d) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// THE graph-glitch regression: a curve whose LAST points are not 0 dB (a shelf /
+    /// edge band) used to produce a fill polygon whose flat-on-baseline stretch coincided
+    /// with its own base-closing edge, a non-simple polygon that rune fanned from the
+    /// first vertex into spurious triangles reaching the left edge. Every fill polygon
+    /// must be simple, with no degenerate on-baseline edge. Exercised on realistic EQ
+    /// shapes (the actual `eq_magnitude_db` curves a user dials in), not synthetic points.
+    #[test]
+    fn fill_polys_are_simple_for_nonzero_endpoint_curves() {
+        let base = y_frac(0.0);
+        // Essentially ON the baseline: tighter than `fill_polys`'s own off-baseline
+        // dead-band, so this only flags the degenerate exact-base points the OLD fill
+        // left in (a shelf's flat 0 dB stretch), never a legitimate just-off-base sample.
+        let on_base = |p: &[f32; 2]| (p[1] - base).abs() < 5e-5;
+        let cases: &[(&str, Vec<Band>)] = &[
+            (
+                "+12 dB high shelf (curve non-zero at the right edge)",
+                vec![band_of(BandKind::HighShelf, 8_000.0, 12.0, 0.7)],
+            ),
+            (
+                "-10 dB high shelf (non-zero, below base, at the right edge)",
+                vec![band_of(BandKind::HighShelf, 10_000.0, -10.0, 0.7)],
+            ),
+            (
+                "+9 dB low shelf (non-zero at the LEFT edge)",
+                vec![band_of(BandKind::LowShelf, 60.0, 9.0, 0.7)],
+            ),
+            (
+                "edge bell boosted (peak near the right edge)",
+                vec![band_of(BandKind::Peaking, 16_000.0, 12.0, 1.0)],
+            ),
+            (
+                "shelf + bell mix",
+                vec![
+                    band_of(BandKind::HighShelf, 6_000.0, 8.0, 0.7),
+                    band_of(BandKind::Peaking, 300.0, -6.0, 1.5),
+                ],
+            ),
+        ];
+        for (label, bands) in cases {
+            let curve = smooth(
+                &curve_points(|f| eq_magnitude_db(bands, 0.0, f, VIZ_FS)),
+                CURVE_SUB,
+            );
+            let polys = fill_polys(&curve, base);
+            assert!(
+                !polys.is_empty(),
+                "{label}: a shaped curve must shade some area"
+            );
+            for poly in &polys {
+                assert!(
+                    is_simple_polygon(poly),
+                    "{label}: fill polygon is NOT simple ({} pts) -> rune fans it into the glitch",
+                    poly.len()
+                );
+                // No two consecutive curve-portion points both on the baseline (the exact
+                // degenerate stretch the old fill left in). The last two points are the
+                // intentional base-closing feet, so exclude them.
+                let curve_portion = &poly[..poly.len().saturating_sub(2)];
+                for w in curve_portion.windows(2) {
+                    assert!(
+                        !(on_base(&w[0]) && on_base(&w[1])),
+                        "{label}: a flat-on-baseline edge survived in the fill polygon"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A mid-band bell (curve returns to 0 dB at both ends, the case that always worked)
+    /// still fills simply, so the fix didn't regress the common shape.
+    #[test]
+    fn fill_polys_stay_simple_for_a_centred_bell() {
+        let base = y_frac(0.0);
+        let bands = vec![band_of(BandKind::Peaking, 1_000.0, 10.0, 1.0)];
+        let curve = smooth(
+            &curve_points(|f| eq_magnitude_db(&bands, 0.0, f, VIZ_FS)),
+            CURVE_SUB,
+        );
+        let polys = fill_polys(&curve, base);
+        assert_eq!(polys.len(), 1, "a single centred boost is one shaded lobe");
+        assert!(is_simple_polygon(&polys[0]));
     }
 
     #[test]

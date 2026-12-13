@@ -168,6 +168,20 @@ impl<K: Sink> DspSink<K> {
         }
         active
     }
+
+    /// Publish the live-loudness frame (meter readings + the limiter's per-block gain
+    /// reduction) to the shared handle the UI polls. Poison-tolerant like the read path.
+    fn publish_live(&mut self, limiter_gr_db: f32) {
+        if let Ok(mut f) = self.live_shared.lock() {
+            *f = LiveLoudnessFrame {
+                momentary_lufs: self.live_meter.momentary_lufs(),
+                short_term_lufs: self.live_meter.short_term_lufs(),
+                peak_dbfs: self.live_meter.peak_dbfs(),
+                limiter_gr_db,
+                seq: self.live_seq,
+            };
+        }
+    }
 }
 
 impl<K: Sink> Sink for DspSink<K> {
@@ -228,16 +242,10 @@ impl<K: Sink> Sink for DspSink<K> {
         // peak readings to the shared frame each block for the UI's real-time meter.
         self.live_meter.feed(frames);
         self.live_seq += 1;
-        if let Ok(mut f) = self.live_shared.lock() {
-            *f = LiveLoudnessFrame {
-                momentary_lufs: self.live_meter.momentary_lufs(),
-                short_term_lufs: self.live_meter.short_term_lufs(),
-                peak_dbfs: self.live_meter.peak_dbfs(),
-                seq: self.live_seq,
-            };
-        }
         if !self.sync() {
-            // Empty/flat/off → bit-exact passthrough (no i32↔f32 round-trip).
+            // Empty/flat/off → bit-exact passthrough (no i32↔f32 round-trip). The limiter
+            // isn't in the path, so its gain reduction is reported as 0.
+            self.publish_live(0.0);
             return self.inner.write(frames);
         }
         self.buf_f32.clear();
@@ -254,8 +262,9 @@ impl<K: Sink> Sink for DspSink<K> {
         // Output-stage true-peak safety net: hold the post-EQ true-peak under the ceiling
         // so a boost (or an inter-sample peak the headroom estimate under-counted) can't
         // clip. Normalize to [-1, 1] by 2^23 (a power of two, so the scale round-trip is
-        // bit-exact and an idle limiter stays transparent), limit, then scale back.
-        if let Some(lim) = &mut self.limiter {
+        // bit-exact and an idle limiter stays transparent), limit, then scale back. Its
+        // per-block gain reduction is published so the UI can show the net engaging.
+        let gr_db = if let Some(lim) = &mut self.limiter {
             const FULL: f32 = 8_388_608.0; // 2^23: canonical full scale
             for x in &mut self.buf_f32 {
                 *x /= FULL;
@@ -264,7 +273,11 @@ impl<K: Sink> Sink for DspSink<K> {
             for x in &mut self.buf_f32 {
                 *x *= FULL;
             }
-        }
+            lim.take_gain_reduction_db()
+        } else {
+            0.0
+        };
+        self.publish_live(gr_db);
         self.buf_i32.clear();
         self.buf_i32.extend(
             self.buf_f32
@@ -798,6 +811,51 @@ mod tests {
             (f.peak_dbfs - (-6.02)).abs() < 1.0,
             "a half-scale tone peaks near -6 dBFS, got {}",
             f.peak_dbfs
+        );
+        assert_eq!(
+            f.limiter_gr_db, 0.0,
+            "a passthrough chain reports no limiter gain reduction"
+        );
+    }
+
+    /// The DspSink publishes the limiter's per-block gain reduction, so the UI's
+    /// clip/overload indicator shows the safety net engaging. A boosted chain on a hot
+    /// tone reports a negative reduction (vs the zero a passthrough reports above).
+    #[test]
+    fn dsp_sink_publishes_limiter_gain_reduction() {
+        let live = Arc::new(Mutex::new(LiveLoudnessFrame::default()));
+        let mut unit = EqUnit::default();
+        unit.bands[3] = bell(1_000.0, 12.0, 1.0);
+        let shared = Arc::new(Mutex::new(DspChain {
+            units: vec![DspUnit::Eq(unit)],
+            generation: 1,
+            limiter: LimiterConfig::default(), // enabled, -0.3 dBTP
+        }));
+        let mut sink = DspSink::new(
+            Capture {
+                info: info(48_000, 2),
+                out: Vec::new(),
+            },
+            shared,
+            Arc::new(Mutex::new(SpectrumFrame::default())),
+            live.clone(),
+        );
+        // A -3 dBFS 1 kHz stereo tone through a +12 dB bell at 1 kHz drives it well over
+        // the ceiling, so the limiter must pull it down.
+        let dph = 2.0 * PI * 1_000.0 / 48_000.0;
+        let n = 48_000;
+        let mut buf = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s = (0.7 * 8_388_607.0 * (i as f32 * dph).sin()) as i32;
+            buf.push(s);
+            buf.push(s);
+        }
+        sink.write(&buf).unwrap();
+        let f = *live.lock().unwrap();
+        assert!(
+            f.limiter_gr_db < -0.5,
+            "the engaged limiter publishes its gain reduction, got {}",
+            f.limiter_gr_db
         );
     }
 

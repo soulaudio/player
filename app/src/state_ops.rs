@@ -744,6 +744,12 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Auto-scroll the lyrics to keep the active line centred while a lyrics surface is open.
     let lyrics_scrolling = lyrics_scroll_poll(s, tx, frame_dt);
     let scroll_restoring = scroll_restore_poll(s, tx);
+    // A hovered custom cover animates: keep ~60 Hz frames flowing while one is hovered so its GIF
+    // plays smoothly (Rune advances the frames; this just keeps the on-demand renderer awake).
+    let cover_hover_animating = s.hovered_cover.is_some();
+    if cover_hover_animating {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
     spectrum_poll_inner(s, now, tx)
         || scanning
         || nav_animating
@@ -751,6 +757,7 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || np_animating
         || lyrics_scrolling
         || scroll_restoring
+        || cover_hover_animating
 }
 
 /// Re-apply a back-nav's saved scroll offset once the target list has remounted. The

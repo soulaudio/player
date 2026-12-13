@@ -17,7 +17,7 @@ use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::dialog;
 use crate::views::grid;
-use crate::views::player::{cover, cover_from_path};
+use crate::views::player::{cover, cover_from_path_animated, should_animate_cover};
 
 /// Choose a playlist summary's cover: a user-set custom cover image always
 /// wins (`summary.custom_cover`); absent that, resolve the summary's cover
@@ -86,6 +86,7 @@ pub(crate) fn playlist_cover_by_id(
 /// of their own, the caller clips the whole square to a rounded card shape, so
 /// `key_prefix` must be unique per card (the playlist id) so two cards' tiles
 /// never collide.
+#[allow(clippy::too_many_arguments)]
 fn playlist_cover_el(
     s: &State,
     which: PlaylistCover,
@@ -94,14 +95,17 @@ fn playlist_cover_el(
     p: &Palette,
     key_prefix: &str,
     seed: u64,
+    animate: bool,
 ) -> El {
     match which {
         // No custom cover and no track art: a generated gradient seeded by the playlist name
         // (the art-less album / artist fallback, now shared by playlists) instead of a blank tile.
         PlaylistCover::Placeholder => crate::views::player::generated(s, seed, size, 0.0, p, scale)
             .key(format!("{key_prefix}-placeholder")),
-        PlaylistCover::Custom(path) => cover_from_path(s, Path::new(&path), size, 0.0, p, scale)
-            .key(format!("{key_prefix}-custom")),
+        PlaylistCover::Custom(path) => {
+            cover_from_path_animated(s, Path::new(&path), size, 0.0, p, scale, animate)
+                .key(format!("{key_prefix}-custom"))
+        }
         PlaylistCover::Single(id) => {
             cover(s, Some(id), size, 0.0, p, scale).key(format!("{key_prefix}-single"))
         }
@@ -144,6 +148,10 @@ fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32,
     // custom-cover path, the mosaic's size, the cover generation (a tile landing), the theme,
     // and the responsive dimensions. `cover.len()` stands in for the mosaic (a reorder of the
     // first few cover tracks without a count change is a negligible, nav-refreshed staleness).
+    let animate = summary
+        .custom_cover
+        .as_deref()
+        .is_some_and(|pp| should_animate_cover(s.hovered_cover.as_deref(), pp));
     let version = (
         summary.id,
         summary.count,
@@ -154,11 +162,12 @@ fn playlist_card(s: &State, p: &Palette, summary: &PlaylistSummary, card_w: f32,
         theme_token(p),
         card_w.to_bits(),
         scale.to_bits(),
+        animate,
     );
     rune::memo(
         format!("playlist-card-{}", summary.id),
         version,
-        move || playlist_card_inner(s, p, summary, card_w, scale),
+        move || playlist_card_inner(s, p, summary, card_w, scale, animate),
     )
 }
 
@@ -170,8 +179,11 @@ fn playlist_card_inner(
     summary: &PlaylistSummary,
     card_w: f32,
     scale: f32,
+    animate: bool,
 ) -> El {
     let id = summary.id;
+    // The custom-cover path (if any), so the card root can flip `hovered_cover` on hover.
+    let hover_path = summary.custom_cover.clone();
     let which = playlist_cover(s, summary, card_w, scale);
     let seed = soul_player_host::generated_cover::playlist_seed(&summary.name).unwrap_or(0);
     let key_prefix = format!("playlist-cover-{id}");
@@ -191,6 +203,7 @@ fn playlist_card_inner(
             p,
             &key_prefix,
             seed,
+            animate,
         ));
     col()
         // No `.key(...)`: the `playlist_card` wrapper's `memo` applies `playlist-card-{id}`.
@@ -204,6 +217,17 @@ fn playlist_card_inner(
         .grow(1.0)
         .gap(space::SM)
         .cursor(Cursor::Pointer)
+        // Only a playlist with a custom cover tracks hover (to animate a GIF); else a no-op.
+        .on_hover_change(move |st: &mut State, hov: bool, _tx: &mut Tx| {
+            if let Some(path) = hover_path.as_deref() {
+                if hov {
+                    st.hovered_cover = Some(path.to_path_buf());
+                } else if st.hovered_cover.as_deref() == Some(path) {
+                    st.hovered_cover = None;
+                    st.media.clear_animated();
+                }
+            }
+        })
         .child(cover_area)
         .child(
             col()

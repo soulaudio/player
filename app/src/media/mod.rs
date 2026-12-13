@@ -5,12 +5,14 @@
 //! one remaining consumer is `crate::warm`'s off-thread browse-model builder.
 #![forbid(unsafe_code)]
 
+mod gif_crop;
 pub(crate) mod legacy_migrate;
 pub(crate) mod pool;
 pub(crate) mod store_wrapper;
 
 // Still under the V2-suffixed aliases during the migration; a later step renames the `media`
 // State field to `media` and drops the suffixes.
+pub(crate) use gif_crop::crop_gif_to_temp;
 pub(crate) use soul_player_host::media::DisplaySize;
 pub(crate) use soul_player_host::media::{MediaEntity, MediaRequest};
 pub(crate) use store_wrapper::MediaCache;

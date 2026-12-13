@@ -16,7 +16,9 @@ use crate::media::MediaEntity;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
-use crate::views::player::{cover, cover_from_path, remote_badge_for};
+use crate::views::player::{
+    cover, cover_from_path_animated, remote_badge_for, should_animate_cover,
+};
 
 /// Large cover on a detail hero (the old app's `w-44`).
 pub(crate) const DETAIL_COVER: f32 = 176.0;
@@ -120,6 +122,8 @@ fn hero_artwork(
                 radius::MD
             };
             let viewer_path = path.clone();
+            let hover_path = path.clone();
+            let animate = should_animate_cover(s.hovered_cover.as_deref(), path.as_path());
             with_artwork_overlay(
                 el().key(format!("{prefix}-hero-image"))
                     .role("button")
@@ -130,6 +134,14 @@ fn hero_artwork(
                     .clip_rounded(corner)
                     .shadow(4.0, 16.0, Color::BLACK.alpha(0.22))
                     .cursor(Cursor::Pointer)
+                    .on_hover_change(move |st: &mut State, hov: bool, _tx: &mut rune::Tx| {
+                        if hov {
+                            st.hovered_cover = Some(hover_path.clone());
+                        } else if st.hovered_cover.as_deref() == Some(hover_path.as_path()) {
+                            st.hovered_cover = None;
+                            st.media.clear_animated();
+                        }
+                    })
                     .on_press(move |s: &mut State| {
                         crate::open_cover_viewer(
                             s,
@@ -139,7 +151,15 @@ fn hero_artwork(
                             },
                         );
                     })
-                    .child(cover_from_path(s, &path, DETAIL_COVER, corner, p, scale)),
+                    .child(cover_from_path_animated(
+                        s,
+                        &path,
+                        DETAIL_COVER,
+                        corner,
+                        p,
+                        scale,
+                        animate,
+                    )),
                 p,
                 corner,
                 artwork,

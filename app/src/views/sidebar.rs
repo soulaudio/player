@@ -215,17 +215,7 @@ fn nav_item(
             .press(p.fg.alpha(fx::PRESS))
             // Switch pages and, on mobile, flip to the content pane (the old app's
             // NavBar: `navigate(path); if (isMobile) setMobileShowContent(true)`).
-            .on_press(move |s: &mut State| {
-                s.nav_history.clear();
-                s.genre_search = rune::TextEdit::new("");
-                s.album_search = rune::TextEdit::new("");
-                s.artist_search = rune::TextEdit::new("");
-                s.albums_filters_open = false;
-                s.album_genre_filter.clear();
-                s.playlist_new_buf = rune::TextEdit::new("");
-                s.route = route;
-                s.mobile_show_content = true;
-            });
+            .on_press(move |s: &mut State| crate::navigate_top_level(s, route));
     }
 
     el().key(format!("{key}-reveal"))

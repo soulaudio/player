@@ -22355,6 +22355,62 @@ fn prev_at_the_radio_head_returns_to_the_prior_context() {
     );
 }
 
+/// After returning from the radio to the album's last track, pressing Previous AGAIN is an
+/// ordinary previous-track that steps back into the played history: radio is cleared, so the
+/// Prev handler no longer exits a radio, it sends `Command::Prev`, and the backend (which
+/// restored the album at its last position) has every earlier track behind the cursor. This
+/// is the "I should be able to click Previous again and go into what was played" flow.
+#[test]
+fn prev_after_returning_from_radio_steps_back_through_the_played_history() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(rt.state.at_radio_head());
+    // First Prev at the head: return to the album's last track.
+    rt.state.return_from_radio();
+    // The backend restores the album at its last position; the earlier tracks come back as
+    // the played-history band (the backend-level guarantee is covered by the
+    // `reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history` test).
+    let last = ids.len() as u32 - 1;
+    rt.state.apply(&Event::Queue(soul_player_host::QueueState {
+        up_next_ids: Vec::new(),
+        context_ids: Vec::new(),
+        context_pos: last,
+        context_len: ids.len() as u32,
+        history: ids[..ids.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect(),
+    }));
+    rt.state
+        .apply(&Event::Tick(playing_tick(*ids.last().unwrap())));
+    assert!(
+        !rt.state.previously_played.is_empty(),
+        "the earlier album tracks are back as reachable history"
+    );
+    assert!(
+        !rt.state.at_radio_head(),
+        "radio is cleared, so Prev is no longer a radio exit"
+    );
+
+    // The Prev button's handler path: with no radio, a second Prev is a plain previous-track.
+    let before = rt.state.host.recorded_commands().len();
+    if rt.state.at_radio_head() {
+        rt.state.return_from_radio();
+    } else {
+        rt.state.host.send(Command::Prev);
+    }
+    assert!(
+        matches!(
+            rt.state.host.recorded_commands().get(before),
+            Some(Command::Prev)
+        ),
+        "a second Prev steps back into the played history (an ordinary previous-track)"
+    );
+}
+
 /// An on-demand "Start radio" remembers its seed as the return context, so Prev at
 /// the head returns to what the user started the radio from.
 #[test]

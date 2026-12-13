@@ -1370,6 +1370,13 @@ queue.nextFrom:
   zh: '接下来自 %{name}'
   cs: 'Dále z %{name}'
   ja: '%{name} の続き'
+queue.radio:
+  en: 'Radio'
+  de: 'Radio'
+  es: 'Radio'
+  zh: '电台'
+  cs: 'Rádio'
+  ja: 'ラジオ'
 queue.recentlyPlayed:
   en: 'Previously played'
   de: 'Zuvor gespielt'

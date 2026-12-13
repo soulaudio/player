@@ -239,6 +239,30 @@ pub(crate) fn clamp_scan_zoom(z: f32) -> f32 {
     }
 }
 
+/// The pan offset after a zoom that keeps the content under `anchor` fixed on screen, where
+/// `anchor` is a point relative to the viewport CENTRE (in layout points). The scan is centred and
+/// scaled about its middle, then shifted by `pan` in screen space, so a point sits at
+/// `centre + zoom * content + pan`; holding it fixed as the zoom goes `old -> new` (ratio `r`)
+/// gives `pan' = anchor * (1 - r) + r * pan`. A centre anchor (`[0, 0]`, the keyboard's) reduces to
+/// the plain `pan * r`; the wheel passes the cursor so the scan zooms about the pointer. Pure, so
+/// the view and the tests agree.
+pub(crate) fn scan_zoom_pan(
+    pan: [f32; 2],
+    old_zoom: f32,
+    new_zoom: f32,
+    anchor: [f32; 2],
+) -> [f32; 2] {
+    let r = if old_zoom.is_finite() && old_zoom != 0.0 {
+        new_zoom / old_zoom
+    } else {
+        1.0
+    };
+    [
+        anchor[0] * (1.0 - r) + r * pan[0],
+        anchor[1] * (1.0 - r) + r * pan[1],
+    ]
+}
+
 /// Open the fullscreen scans viewer at page `cur` of `album`'s gallery, at the default zoom.
 pub(crate) fn open_scans_viewer(s: &mut State, album: AlbumUidRef, cur: usize) {
     s.scans_viewer = Some(ScansViewer {
@@ -359,14 +383,13 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
         }
         // Zoom the shown scan with bare +/=/-/0 (the viewer is a modal, so no text field competes
         // for them): `+`/`=` in, `-` out, `0` back to the open zoom. These change zoom only, not the
-        // page, and keep the viewport centre fixed by scaling pan with the zoom ratio (as the wheel
-        // does) so the scan grows/shrinks about its middle rather than drifting.
+        // page. With no pointer involved they anchor at the viewport CENTRE (`[0, 0]`), so the scan
+        // grows/shrinks about its middle rather than drifting; the wheel anchors at the cursor.
         Key::Text(t) if matches!(t.as_str(), "+" | "=") => {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom * SCAN_ZOOM_STEP);
-                let applied = vv.zoom / old;
-                vv.pan = [vv.pan[0] * applied, vv.pan[1] * applied];
+                vv.pan = scan_zoom_pan(vv.pan, old, vv.zoom, [0.0, 0.0]);
             }
             true
         }
@@ -374,8 +397,7 @@ pub(crate) fn viewer_key(s: &mut State, key: &Key, ctrl: bool) -> bool {
             if let Some(vv) = s.scans_viewer.as_mut() {
                 let old = vv.zoom;
                 vv.zoom = clamp_scan_zoom(vv.zoom / SCAN_ZOOM_STEP);
-                let applied = vv.zoom / old;
-                vv.pan = [vv.pan[0] * applied, vv.pan[1] * applied];
+                vv.pan = scan_zoom_pan(vv.pan, old, vv.zoom, [0.0, 0.0]);
                 if vv.zoom <= 1.0 {
                     vv.pan = [0.0, 0.0];
                 }
@@ -5906,14 +5928,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Rune's default OS-accent ring.
     cx.focus_ring(2.0, 2.0, p.primary);
 
-    // The root's committed width this frame (= the window width). The first
-    // frame has no prior layout to read, so it falls back to a desktop width,
-    // a one-frame settle, invisible in the running app.
-    let window_w = cx
+    // The root's committed size this frame (= the window size). The first frame has no prior
+    // layout to read, so it falls back to a desktop size, a one-frame settle, invisible in the
+    // running app. The width drives the responsive viewport; the scans viewer also reads the
+    // height, to anchor its cursor-zoom at the pointer's offset from the window centre.
+    let window_wh = cx
         .layout_size("app-root")
-        .map(|size| size[0])
-        .filter(|w| *w > 0.0)
-        .unwrap_or(1100.0);
+        .filter(|size| size[0] > 0.0 && size[1] > 0.0)
+        .unwrap_or([1100.0, 720.0]);
+    let window_w = window_wh[0];
     // The app-wide responsive handle for this frame, derived once from the
     // committed root width. Consumers read `vp.is_mobile()` instead of comparing
     // against a breakpoint literal (enforced by the arch test). `mobile` stays a
@@ -6031,7 +6054,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
     overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
-    overlays.extend(views::scans::overlay(s, &p, scale));
+    overlays.extend(views::scans::overlay(s, &p, scale, window_wh));
     overlays.extend(views::cover_viewer::overlay(s, &p, cx));
     overlays.extend(views::track_menu::overlay(s, &p));
     overlays.extend(views::artwork_crop::overlay(s, &p, cx));

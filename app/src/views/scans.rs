@@ -385,10 +385,14 @@ fn nav_button(
 /// model, or the index is out of range. Visualization only: the index math lives in
 /// `app/src/scans.rs`, the open/close + prefetch in `app/src/main.rs`, decode in the
 /// `app/src/media` module. Composited over the shell by `crate::view`.
-pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
+pub(crate) fn overlay(s: &State, p: &Palette, scale: f32, window: [f32; 2]) -> Option<El> {
     let v = s.scans_viewer?;
     let model = s.scan_model(&v.album)?;
     let len = model.items.len();
+    // The stage fills the whole window, so its centre (where the centred scan sits) is the window
+    // centre. The wheel anchors its zoom at the cursor's offset from this, captured into the
+    // handler below; the keyboard anchors at the centre itself.
+    let center = [window[0] * 0.5, window[1] * 0.5];
     let item = model.items.get(v.cur)?;
     // Progressive blur-up, structured EXACTLY like the shared `image_el` so the low-to-high switch
     // never blanks. The SHARP is the COLLAPSED `full` of the 2048 request (`resolved.or(lower_tier)`,
@@ -604,7 +608,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 crate::close_scans_viewer(st);
             }
         })
-        .on_wheel(|st: &mut State, e: WheelEvent, _tx| {
+        .on_wheel(move |st: &mut State, e: WheelEvent, _tx| {
             if let Some(vv) = st.scans_viewer.as_mut() {
                 // Wheel up (dy > 0, the app's scroll-up convention) zooms IN. A notched wheel
                 // steps a fixed factor; a trackpad's precise deltas zoom proportionally.
@@ -619,12 +623,12 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 };
                 let old = vv.zoom;
                 vv.zoom = crate::clamp_scan_zoom(vv.zoom * factor);
-                // Zoom ABOUT THE VIEWPORT CENTRE: the pan is a screen-space offset applied after
-                // the scale, so to keep the point at the centre of the window fixed as the zoom
-                // changes, the pan must scale by the SAME (clamped) ratio. Without this, zooming
-                // after a pan drifts the view off-centre.
-                let applied = vv.zoom / old;
-                vv.pan = [vv.pan[0] * applied, vv.pan[1] * applied];
+                // Zoom ABOUT THE CURSOR: `e.x`/`e.y` are the pointer in the stage's own layout
+                // points (the stage fills the window), so its offset from the window centre is the
+                // anchor to hold fixed as the zoom changes. `scan_zoom_pan` adjusts the pan so the
+                // content under the pointer stays put; without it, zooming drifts the view.
+                let anchor = [e.x - center[0], e.y - center[1]];
+                vv.pan = crate::scan_zoom_pan(vv.pan, old, vv.zoom, anchor);
                 if vv.zoom <= 1.0 {
                     vv.pan = [0.0, 0.0];
                 }

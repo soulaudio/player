@@ -17248,6 +17248,36 @@ fn clamp_scan_zoom_coerces_to_the_legal_range() {
     );
 }
 
+/// `scan_zoom_pan` keeps the content under the anchor fixed as the zoom changes. A CENTRE anchor
+/// (the keyboard's) reduces to scaling the pan by the zoom ratio; an off-centre anchor (the
+/// wheel's cursor) adjusts the pan so the pointed-at point does not move; a degenerate old zoom is
+/// a no-op.
+#[test]
+fn scan_zoom_pan_holds_the_anchor_fixed() {
+    // Centre anchor: pan just scales by the ratio (2x here), so a centred zoom stays centred.
+    assert_eq!(
+        crate::scan_zoom_pan([10.0, 20.0], 1.0, 2.0, [0.0, 0.0]),
+        [20.0, 40.0],
+        "a centre anchor scales the pan by the zoom ratio"
+    );
+    // Cursor anchor: the content under the pointer must stay under it. Before the zoom the content
+    // under `anchor` is `(anchor - pan) / old`; after, it must satisfy `anchor == new * u + pan'`.
+    let (pan, old, new, anchor) = ([12.0, -8.0], 1.5, 3.0, [140.0, -60.0]);
+    let new_pan = crate::scan_zoom_pan(pan, old, new, anchor);
+    let u = [(anchor[0] - pan[0]) / old, (anchor[1] - pan[1]) / old];
+    assert!(
+        (new * u[0] + new_pan[0] - anchor[0]).abs() < 1e-3
+            && (new * u[1] + new_pan[1] - anchor[1]).abs() < 1e-3,
+        "the pointed-at content stays under the cursor: {new_pan:?}"
+    );
+    // A zero / non-finite old zoom can't form a ratio, so the pan is left untouched.
+    assert_eq!(
+        crate::scan_zoom_pan([5.0, 5.0], 0.0, 2.0, [3.0, 3.0]),
+        [5.0, 5.0],
+        "a degenerate old zoom leaves the pan unchanged"
+    );
+}
+
 /// `viewer_key` is inert when the viewer is CLOSED, so Left/Right/Esc are not stolen and reach
 /// the transport/other handlers; and a Ctrl-chorded arrow stays the transport's even with the
 /// viewer open (prev/next track, not a page move).

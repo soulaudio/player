@@ -19,16 +19,23 @@ use soul_player_host::{AlbumUidRef, PlayerHandle};
 use crate::State;
 use crate::scans::ScanItem;
 
-/// Decoded-texture memory budget (bytes) for the main catalog-cover LRU (`tex`). 160 MB, matching
-/// the old `MediaCache::MEM_BUDGET`.
-pub(crate) const MEM_BUDGET: usize = 160 * 1024 * 1024;
+/// Decoded-texture memory budget CEILING (bytes) for the main catalog-cover LRU (`tex`); the
+/// runtime value is [`adaptive_tex_budget`], scaled down by library size and available RAM. 96 MB
+/// (was 160): a cover grid only ever shows a viewport window of tiles (~30 at a typical pane width,
+/// ~8 MB at Thumb tier), so even this cap holds hundreds of covers warm for smooth scroll-back
+/// (~375 Thumb tiles), far more than the window + a few pages need. The old 160 MB cap pinned a
+/// whole big library's covers in RAM for no scroll-back benefit; an evicted tile re-decodes off the
+/// media pool in milliseconds on scroll-back, and the cache is cleared entirely on rest
+/// (minimise / hidden). Lowered to keep peak browse RAM closer to a native player's footprint.
+pub(crate) const MEM_BUDGET: usize = 96 * 1024 * 1024;
 
 /// Memory budget (bytes) for the arbitrary-file texture LRU (`path_tex`): playlist custom covers,
 /// file-path detail heroes, the crop preview. Far smaller than `tex`'s budget because only a handful
-/// of these are ever live at once; the old code reused the full 160 MB `tex` budget here, letting
-/// `path_tex` balloon to a second 160 MB. A single oversize entry (e.g. a large crop preview) still
-/// survives alone via the LRU's keep-at-least-one guard.
-pub(crate) const PATH_TEX_BUDGET: usize = 64 * 1024 * 1024;
+/// of these are ever live at once (one detail hero, one crop preview, a few visible custom covers).
+/// 24 MB (was 64): a handful of ~2-4 MB decoded images never approaches this, so the old 64 MB was
+/// pure headroom; a single oversize entry (e.g. a large crop preview) still survives alone via the
+/// LRU's keep-at-least-one guard.
+pub(crate) const PATH_TEX_BUDGET: usize = 24 * 1024 * 1024;
 
 /// Memory budget (bytes) for the ThumbHash placeholder LRU (`placeholders`). These are tiny
 /// (~ThumbHash-sized) GPU textures, but the map was UNBOUNDED and only ever cleared by a library
@@ -1371,12 +1378,31 @@ mod class_tests {
         assert_eq!(adaptive_tex_budget(Some(gib(32)), 100_000), MEM_BUDGET);
         // A tiny library floors at 48 MiB even on a huge-RAM box.
         assert_eq!(adaptive_tex_budget(Some(gib(32)), 10), mib(48));
-        // A mid library is bounded by track count (1000 * 128 KiB = 125 MiB).
-        assert_eq!(adaptive_tex_budget(Some(gib(32)), 1000), mib(125));
+        // A mid library is bounded by track count (512 * 128 KiB = 64 MiB), between floor and ceiling.
+        assert_eq!(adaptive_tex_budget(Some(gib(32)), 512), mib(64));
+        // A larger library's track-count bound now clamps to the (lowered) ceiling.
+        assert_eq!(adaptive_tex_budget(Some(gib(32)), 1000), MEM_BUDGET);
         // A low-RAM machine is bounded by RAM (1 GiB -> ~41 MiB -> floored to 48).
         assert_eq!(adaptive_tex_budget(Some(gib(1)), 100_000), mib(48));
         // Unknown RAM falls back to the track-count bound (here the ceiling).
         assert_eq!(adaptive_tex_budget(None, 100_000), MEM_BUDGET);
+    }
+
+    /// Guard: the sum of the texture/placeholder/floor cache CEILINGS stays within a
+    /// foobar-conscious bound, so a future bump to any one budget can't silently restore the
+    /// old multi-hundred-MB peak browse footprint. `tex` is the adaptive ceiling; `path_tex`,
+    /// placeholders and gen_floor are fixed. Evict-on-rest additionally clears all of these to
+    /// ~0 when the window is hidden, so this bounds only the ACTIVE-browse peak.
+    #[test]
+    fn cover_cache_budget_ceilings_stay_bounded() {
+        let total = MEM_BUDGET + PATH_TEX_BUDGET + PLACEHOLDER_BUDGET + GEN_FLOOR_BUDGET;
+        assert!(
+            total <= 160 * 1024 * 1024,
+            "the summed cover-cache budget ceilings ({} MiB) must stay <= 160 MiB so active-browse \
+             peak RAM stays near a native player's footprint; a bump to any one budget that pushes \
+             the total past this is a deliberate decision that must move this guard too",
+            total / (1024 * 1024)
+        );
     }
 
     /// `land` (the shared `pump`/`settle` bookkeeping) is pure enough to drive with a synthetic

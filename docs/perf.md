@@ -144,3 +144,57 @@ defects:
    through the `store_wrapper::MediaCache`) can be re-added here later.
 2. Nightly library nav (`bench_nightly_nav_browse_1m`) is benched at 1M tracks, which
    subsumes a 500k run.
+
+## Memory (RAM) profiling
+
+RAM has two axes a heap profiler cannot combine, so measure both:
+
+- **CPU heap / resident** - the process's own allocations (library, caches, runtime).
+- **GPU memory** - textures/buffers owned by the kernel video-memory manager. This is
+  **invisible to every heap profiler** (dhat, heaptrack, valgrind) and to the process
+  working set; it only shows up in the OS's GPU performance counters.
+
+### The metrics to trust (Windows)
+
+Track these, not Task Manager's default "Memory" column (that is *active private working
+set* and hides both untouched commit and GPU memory):
+
+- `\Process(..)\Working Set - Private` - resident RAM exclusive to the process (the
+  "footprint" number; noisy because the OS trims working sets to the standby list).
+- `\Process(..)\Private Bytes` - private commit; trim-immune, so this is the authoritative
+  **"did we leak"** signal.
+- `\GPU Process Memory(pid_*)\Dedicated Usage` + `Shared Usage` - GPU memory, its own axis.
+
+`scripts/measure-ram.ps1 -Name soul-audio-player` prints all of these for a running build.
+Launch the app against a real library first: `SOUL_PLAYER_FOLDER=E:/audio-library` autoloads
+it before the window opens.
+
+### Measured baseline (release, E:/audio-library ~5700 tracks, idle)
+
+CPU Private WS ~97 MB, Commit ~122 MB, GPU Dedicated ~14 MB -> ~111 MB footprint. For
+reference a native Win32 player (foobar2000) is ~35-50 MB for a comparable library. **Parity
+is not reachable for a GPU-composited app**: opening a wgpu surface loads the GPU driver +
+D3D12/DXGI runtime + swapchain into the process (a measured ~50-140 MB fixed tax before the
+app draws anything), which a GDI app never pays. The realistic target is **within ~2-4x of a
+native player**, which this already meets; it stays an order of magnitude below Electron
+players (250 MB-1 GB). The biggest wgpu lever - `MemoryHints::MemoryUsage` vs `Performance`
+(~180 MB on D3D12) - is already the default in the `rune` device setup, which is why GPU
+dedicated is only ~14 MB here.
+
+### Heap attribution (when a CPU-side regression needs localizing)
+
+`dhat-rs` is the one deep heap profiler that runs natively on Windows: add
+`dhat = "0.3"`, a `#[cfg(feature = "dhat-heap")] #[global_allocator] static A: dhat::Alloc =
+dhat::Alloc;` and `let _p = dhat::Profiler::new_heap();` at the top of `main`, then read the
+`dhat-heap.json` "At t-end" (retained) figures in the DHAT viewer. (jemalloc does not build on
+`x86_64-pc-windows-msvc`; mimalloc would but was rejected for this app.) Wire it on demand -
+it is intentionally not compiled into normal builds.
+
+### What is already bounded
+
+The library view model interns artist/album/genre/format as `Arc<str>` (one allocation per
+distinct value), so `TrackView` is ~200 B + unique title. The cover/texture caches are
+byte-budgeted LRUs that are **cleared entirely on rest** (window hidden/minimised) and whose
+main `tex` budget is **adaptive** to library size and available RAM
+(`store_wrapper::adaptive_tex_budget`, ceiling `MEM_BUDGET`). Their summed active-browse
+ceiling is guarded by `cover_cache_budget_ceilings_stay_bounded`.

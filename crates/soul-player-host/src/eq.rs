@@ -253,6 +253,16 @@ impl<K: Sink> Sink for DspSink<K> {
     }
 }
 
+/// Lowest legal preamp. A *positive* preamp is the blast hazard this guard exists for, so
+/// the ceiling stays at [`GAIN_LIMIT_DB`]; the floor only has to stay above negative
+/// infinity. Auto-headroom folds a transparent attenuation into the preamp (a fully boosted
+/// cascade can need tens of dB of pull-down), so the floor must clear the worst case: every
+/// band is itself clamped to ±[`GAIN_LIMIT_DB`] and a unit holds at most [`MAX_BANDS`], so
+/// their magnitudes sum to at most `GAIN_LIMIT_DB * MAX_BANDS` dB. A preamp that deep just
+/// makes the unit silent, which is harmless, so this bound never clips a legitimate headroom
+/// pull-down while a NaN/inf still falls back to 0.
+const PREAMP_FLOOR_DB: f32 = -GAIN_LIMIT_DB * MAX_BANDS as f32;
+
 /// Clamp every EQ unit's bands and preamp into the legal gain/freq/Q envelope, strip any
 /// non-finite value, and truncate bands to [`MAX_BANDS`]. Live edits and AutoEQ import
 /// already clamp, but a chain loaded from a hand-edited or corrupt config reaches the
@@ -260,7 +270,8 @@ impl<K: Sink> Sink for DspSink<K> {
 /// on the next block, and a NaN/inf poisons the filter delay lines until the next seek.
 /// `f32::clamp` passes NaN straight through, so the finite check is load-bearing here, not
 /// redundant. The per-unit preamp is the sharpest edge: it bypasses the core's own band
-/// realizability guard entirely, so this is its only backstop.
+/// realizability guard entirely, so this is its only backstop. The preamp floor is relaxed
+/// below `-GAIN_LIMIT_DB` (see [`PREAMP_FLOOR_DB`]) so auto-headroom's pull-down survives.
 pub(crate) fn sanitize_chain(units: &mut [DspUnit]) {
     let clamp_finite = |v: f32, lo: f32, hi: f32, fallback: f32| {
         if v.is_finite() {
@@ -279,7 +290,7 @@ pub(crate) fn sanitize_chain(units: &mut [DspUnit]) {
             b.gain_db = clamp_finite(b.gain_db, -GAIN_LIMIT_DB, GAIN_LIMIT_DB, 0.0);
             b.q = clamp_finite(b.q, Q_MIN, Q_MAX, Q_MIN);
         }
-        eq.preamp_db = clamp_finite(eq.preamp_db, -GAIN_LIMIT_DB, GAIN_LIMIT_DB, 0.0);
+        eq.preamp_db = clamp_finite(eq.preamp_db, PREAMP_FLOOR_DB, GAIN_LIMIT_DB, 0.0);
     }
 }
 

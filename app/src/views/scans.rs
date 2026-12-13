@@ -385,6 +385,8 @@ fn nav_button(
         .label(t!(key).to_string())
         .focusable(true)
         .cursor(Cursor::Pointer)
+        // A subtle dark backing so the white glyph stays legible floating over a bright scan.
+        .fill(Color::BLACK.alpha(0.35))
         .hover(Color::WHITE.alpha(fx::HOVER))
         .press(Color::WHITE.alpha(fx::PRESS))
         .on_press(on)
@@ -441,20 +443,123 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
         CellKind::Broken => icon(&icons::IMAGE_OFF, 64.0).color(p.text_secondary),
         CellKind::Decoding => el().key("scan-decoding"),
     };
-    let stage = col()
+    // The fitted image, centred and FULL-BLEED: `pin` fills the whole stage (window) and
+    // `center` centres the scan in it, so at fit the image uses the entire window (letterboxed,
+    // never cropped) and a zoom scales it past the edges, clipped only by the window. No press
+    // handler here, so a tap falls through to the stage's own gestures below.
+    let stage_image = el()
+        .key("scan-image-wrap")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(stage_inner);
+
+    let (first, last) = (v.cur == 0, v.cur + 1 >= len);
+    // No left arrow on the first scan, no right arrow on the last (hidden, not greyed). A fixed
+    // 44pt spacer holds the slot so the layout does not jump as the page changes. Paging resets
+    // zoom + pan to 100%, like the keyboard (`viewer_key`).
+    let prev = if first {
+        el().key("scans-prev-spacer").size(44.0, 44.0)
+    } else {
+        nav_button("scans.prev", &icons::CHEVRON_LEFT, move |st: &mut State| {
+            if let Some(vv) = st.scans_viewer.as_mut() {
+                vv.cur = crate::scans::prev_index(vv.cur, len, false);
+                vv.zoom = 1.0;
+                vv.pan = [0.0, 0.0];
+            }
+            crate::prefetch_viewer(st);
+        })
+    };
+    let next = if last {
+        el().key("scans-next-spacer").size(44.0, 44.0)
+    } else {
+        nav_button(
+            "scans.next",
+            &icons::CHEVRON_RIGHT,
+            move |st: &mut State| {
+                if let Some(vv) = st.scans_viewer.as_mut() {
+                    vv.cur = crate::scans::next_index(vv.cur, len, false);
+                    vv.zoom = 1.0;
+                    vv.pan = [0.0, 0.0];
+                }
+                crate::prefetch_viewer(st);
+            },
+        )
+    };
+    let close = el()
+        .key("scan-close")
+        .size(36.0, 36.0)
+        .center()
+        .radius(radius::MD)
+        .role("button")
+        .label(t!("common.close").to_string())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        // A dark backing so the X stays legible over a bright scan (matches the nav arrows).
+        .fill(Color::BLACK.alpha(0.35))
+        .hover(Color::WHITE.alpha(fx::HOVER))
+        .press(Color::WHITE.alpha(fx::PRESS))
+        .child(icon(&icons::X, 20.0).color(Color::WHITE))
+        .on_press(|st: &mut State| crate::close_scans_viewer(st));
+
+    // Top scrim + Close, pinned to the top edge over the full width. The Close sits BELOW the
+    // title-bar band (`titlebar::HEIGHT`): the viewer covers the window from y=0, but the
+    // window's caption buttons are drawn in that band on top and take the press first, so a
+    // Close flush in the corner is unreachable under the OS close button. The gradient keeps the
+    // glyph legible over a bright scan; the band carries no press handler, so a tap on it still
+    // falls through to the stage (close).
+    let top_bar = el()
+        .key("scan-top-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .gradient(Color::BLACK.alpha(0.5), Color::TRANSPARENT)
+        .px(space::SECTION)
+        .pt(crate::views::titlebar::HEIGHT)
+        .pb(space::LG)
+        .child(row().w_full().child(el().grow(1.0)).child(close));
+
+    // Prev / Next, pinned to the left / right edge and vertically centred, floating over the
+    // image. On the first / last scan the slot holds the invisible spacer, so that edge is bare
+    // image (and still closes on a tap).
+    let left_slot = el()
+        .key("scan-left-slot")
+        .pin(Some(space::MD), Some(0.0), None, Some(0.0))
+        .center_y()
+        .child(prev);
+    let right_slot = el()
+        .key("scan-right-slot")
+        .pin(None, Some(0.0), Some(space::MD), Some(0.0))
+        .center_y()
+        .child(next);
+
+    // Bottom scrim + caption, pinned to the bottom edge over the full width. Same legibility
+    // gradient as the top; no press handler, so a tap falls through to the stage.
+    let bottom_bar = el()
+        .key("scan-bottom-scrim")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .gradient(Color::TRANSPARENT, Color::BLACK.alpha(0.5))
+        .pt(space::LG)
+        .pb(space::MD)
+        .child(
+            row()
+                .w_full()
+                .center()
+                .child(text(caption).font(type_::CAPTION).color(Color::WHITE)),
+        );
+
+    // The STAGE fills the whole window: the centred full-bleed image, pan/zoom, and a
+    // tap-to-close backdrop, with the controls floating ON TOP (pinned children, painted after
+    // the image). Because only the buttons carry a press handler, a tap anywhere else (image,
+    // dim letterbox margins, scrims) reaches the stage.
+    let stage = el()
         .key("scan-stage")
         .grow(1.0)
-        .h_full()
+        .w_full()
         .min_h(0.0)
-        .center()
-        // Unscaled viewport: clips the zoomed image so it never paints over / steals presses from
-        // the controls, and hosts the zoom (wheel) and pan (drag) gestures.
+        // Clip the zoomed image to the window (scaling does not clip to the parent on its own)
+        // and host the zoom (wheel) + pan (drag) gestures.
         .clip_soft(0.0)
-        // A tap on the stage (the dim area around the fitted image, or the image itself)
-        // dismisses the viewer, the same as a tap on the bar / caption backdrop. The stage's
-        // own `on_drag` would otherwise swallow presses here, so the backdrop click never
-        // reached the root scrim. A drag still pans (it is not a tap), and while zoomed IN a
-        // tap is part of inspecting, so only an un-zoomed tap closes.
+        // A tap that is not on a control dismisses the viewer (the image, the dim letterbox
+        // margins, the scrims). A drag still pans (it is not a tap); while zoomed IN a tap is
+        // part of inspecting, so only an un-zoomed tap closes.
         .on_background_press(|st: &mut State| {
             if st.scans_viewer.is_some_and(|v| v.zoom <= 1.0) {
                 crate::close_scans_viewer(st);
@@ -499,53 +604,11 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 Phase::Up => {}
             }
         })
-        .child(stage_inner);
-
-    let (first, last) = (v.cur == 0, v.cur + 1 >= len);
-    // No left arrow on the first scan, no right arrow on the last (hidden, not greyed). A fixed
-    // 44pt spacer holds the slot so the stage stays centred and the Close button does not jump as
-    // the page changes. Paging resets zoom + pan to 100%, like the keyboard (`viewer_key`).
-    let prev = if first {
-        el().key("scans-prev-spacer").size(44.0, 44.0)
-    } else {
-        nav_button("scans.prev", &icons::CHEVRON_LEFT, move |st: &mut State| {
-            if let Some(vv) = st.scans_viewer.as_mut() {
-                vv.cur = crate::scans::prev_index(vv.cur, len, false);
-                vv.zoom = 1.0;
-                vv.pan = [0.0, 0.0];
-            }
-            crate::prefetch_viewer(st);
-        })
-    };
-    let next = if last {
-        el().key("scans-next-spacer").size(44.0, 44.0)
-    } else {
-        nav_button(
-            "scans.next",
-            &icons::CHEVRON_RIGHT,
-            move |st: &mut State| {
-                if let Some(vv) = st.scans_viewer.as_mut() {
-                    vv.cur = crate::scans::next_index(vv.cur, len, false);
-                    vv.zoom = 1.0;
-                    vv.pan = [0.0, 0.0];
-                }
-                crate::prefetch_viewer(st);
-            },
-        )
-    };
-    let close = el()
-        .key("scan-close")
-        .size(36.0, 36.0)
-        .center()
-        .radius(radius::MD)
-        .role("button")
-        .label(t!("common.close").to_string())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .hover(Color::WHITE.alpha(fx::HOVER))
-        .press(Color::WHITE.alpha(fx::PRESS))
-        .child(icon(&icons::X, 20.0).color(Color::WHITE))
-        .on_press(|st: &mut State| crate::close_scans_viewer(st));
+        .child(stage_image)
+        .child(top_bar)
+        .child(left_slot)
+        .child(right_slot)
+        .child(bottom_bar);
 
     Some(
         col()
@@ -553,6 +616,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            // The dim backdrop, shown only in the letterbox margins the image does not cover.
             .fill(Color::BLACK.alpha(0.85))
             .modal(true, crate::close_scans_viewer)
             .focus_group()
@@ -562,47 +626,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
             // shared `viewer_key` is the same logic `handle_key` runs when nothing here is
             // focused. Space/Enter (button activation) and every other key fall through.
             .on_key(|st: &mut State, ev, _tx| crate::viewer_key(st, &ev.key, ev.mods.ctrl))
-            // A press on the dimmed backdrop (anything but a control) closes the viewer; the
-            // controls are allowed modal members, so their own `on_press` fires instead. The
-            // fullscreen backdrop has nothing truly "outside" it, so `.modal`'s click-outside
-            // never fires here; this handler is what dismisses it.
-            .on_press(|st: &mut State| crate::close_scans_viewer(st))
-            .child(
-                row()
-                    .key("scans-viewer-bar")
-                    .w_full()
-                    .px(space::SECTION)
-                    // Drop the Close button BELOW the title-bar band: the viewer covers the
-                    // whole window from y=0, but the window's caption buttons (Windows'
-                    // min/max/close on the right, macOS' traffic lights on the left) are drawn
-                    // in that top `titlebar::HEIGHT` band and take the press first, so a Close
-                    // flush in the top-right was unreachable under the OS close button.
-                    .pt(crate::views::titlebar::HEIGHT)
-                    .pb(space::MD)
-                    .child(el().grow(1.0))
-                    .child(close),
-            )
-            .child(
-                row()
-                    .key("scans-viewer-stage-row")
-                    .grow(1.0)
-                    .w_full()
-                    .min_h(0.0)
-                    .center_y()
-                    .gap(space::MD)
-                    .px(space::MD)
-                    .child(prev)
-                    .child(stage)
-                    .child(next),
-            )
-            .child(
-                row()
-                    .key("scans-viewer-caption")
-                    .w_full()
-                    .center()
-                    .py(space::MD)
-                    .child(text(caption).font(type_::CAPTION).color(Color::WHITE)),
-            ),
+            // The full-window stage fills the viewer and carries the backdrop tap-to-close and
+            // the pan/zoom gestures; the controls float over it as its pinned children.
+            .child(stage),
     )
 }
 

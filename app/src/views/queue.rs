@@ -296,12 +296,12 @@ fn build_row(
     memoize: bool,
 ) -> El {
     match row {
-        Row::ContextHeader => band_header(
-            "queue-next-from",
-            context_band_title(s),
-            Some(radio_toggle(s, p)),
-            p,
-        ),
+        // The context band is a plain eyebrow ("Next from X" / "Up next"): no
+        // trailing control. The radio-autoplay switch lived here but read as an
+        // unexplained mystery button next to the label, so it was removed; the
+        // setting lives in Settings -> Radio, and radio also starts from the
+        // track menu's "Start radio" and the transport Next at a queue's end.
+        Row::ContextHeader => band_header("queue-next-from", context_band_title(s), None, p),
         Row::More(n) => more_row(*n, p),
         Row::Context { id, k } => {
             let (id, k) = (*id, *k);
@@ -449,30 +449,6 @@ fn context_band_title(s: &State) -> String {
         return named(artist);
     }
     t!("queue.upNext").to_string()
-}
-
-/// The inline radio toggle trailing the context band's header: flips `radio_autoplay` (keep
-/// playing a similar-tracks radio once the queue ends) without a trip to Settings, right where
-/// its effect lands ("Next from X" / "Up next"). Lit while the setting is on or a radio session
-/// is actively playing. Addresses the "radio is Settings-only, no inline control" gap.
-fn radio_toggle(s: &State, p: &Palette) -> El {
-    let on = s.radio_autoplay || s.radio_session;
-    el().key("queue-radio-toggle")
-        .role("switch")
-        .label(t!("settings.radio.enable").to_string())
-        .checked(s.radio_autoplay)
-        .focusable(true)
-        .size(28.0, 28.0)
-        .center()
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS))
-        .child(icon(&icons::RADIO, 15.0).color(if on { p.accent } else { p.text_secondary }))
-        .on_press(|st: &mut State| {
-            let next = !st.radio_autoplay;
-            crate::set_radio_autoplay(st, next);
-        })
 }
 
 /// A band's eyebrow label, with an optional trailing control (the manual band

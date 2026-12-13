@@ -3697,11 +3697,24 @@ impl State {
             .wrapping_add(crate::views::home::HOME_SEED_STEP);
     }
 
-    /// Whether the Next control has anywhere to go: a manually queued track, a later
-    /// track in the current context, or a repeat-all wrap. False at the natural end of a
-    /// non-repeating queue, where core's `next` is a silent no-op; the transport greys the
-    /// Next button out in that case rather than presenting a dead control. (Radio
-    /// continuation happens on a natural track-end, not via a manual Next press.)
+    /// Start a radio continuation of the CURRENT context on demand: Next pressed at the end of
+    /// the queue when radio-autoplay is on. Seeds from the current track + recently played (the
+    /// same seed the end-of-queue auto-radio uses), but triggered explicitly rather than waiting
+    /// for the track to finish, so Next at the last track flows straight into radio instead of
+    /// doing nothing.
+    pub(crate) fn start_radio_continuation(&mut self) {
+        let mut seed: Vec<u32> = Vec::new();
+        if let Some(id) = self.now_playing_id {
+            seed.push(id);
+        }
+        seed.extend(self.previously_played.iter().rev().map(|(id, _)| *id));
+        self.start_radio_from(seed);
+    }
+
+    /// Whether the Next control has a REAL next track to advance to: a manually queued track, a
+    /// later track in the current context, or a repeat-all wrap. At the natural end of a
+    /// non-repeating queue this is false and core's `next` is a no-op, so the transport either
+    /// greys Next out, or (when radio-autoplay is on) turns Next into "start radio" instead.
     pub(crate) fn has_next_track(&self) -> bool {
         !self.up_next.is_empty()
             || (self.repeat == RepeatMode::All && self.context_len > 0)
@@ -3716,18 +3729,36 @@ impl State {
         if self.radio_suppress_start.is_some() {
             return;
         }
+        // Never re-arm while a radio is already the thing playing: a live session
+        // continues by TOPPING UP (`maybe_top_up_radio`), never by starting a second
+        // radio on top of itself. Guards against a radio's own end-of-batch stop (if
+        // the top-up ever fell behind) spawning a nested session.
+        if self.radio_session {
+            return;
+        }
         // Must be a genuine Playing -> Stopped transition. `self.playing` is false
         // for both Paused and Stopped, so checking `!self.playing` would spuriously
-        // fire on a pause of the context's last track. This heuristic relies on the
-        // last Queue snapshot (context_len/context_pos/up_next) still being valid by
-        // the time the Stopped Tick lands; a backend `Ended` event would be the
-        // clean long-term fix.
+        // fire on a pause of the context's last track.
         let just_stopped = prev_playing && self.play_state == PlayState::Stopped;
+        // The deck must have actually EMPTIED, not advanced. At a natural queue-end the
+        // backend's Stopped tick clears now-playing to `None` (it collapses user-Stop and
+        // queue-end into the same headless tick); a parked-on-last-track backend would
+        // instead leave it unchanged. EITHER is an end. But if now-playing has moved to a
+        // DIFFERENT track, something started playing (a context swap, an auto-advance),
+        // which is NOT the queue ending, even if a stale end-of-context Queue snapshot is
+        // briefly still live. This makes the swap case robust on its own, not only via the
+        // `radio_suppress_start` guard above: the two together mean a user starting a new
+        // album on the last track can never trip the radio. (A backend `Ended` event would
+        // be the clean long-term fix; this reads the signals we have.)
+        let deck_emptied = self.now_playing_id.is_none() || self.now_playing_id == prev_now_playing;
+        // The last Queue snapshot must show the context genuinely exhausted: nothing
+        // manually queued, a real context, the current position at its last track, and
+        // not repeating (repeat-all never ends).
         let queue_ended = self.up_next.is_empty()
             && self.context_len > 0
             && self.context_pos + 1 >= self.context_len
             && self.repeat != RepeatMode::All;
-        if !(self.radio_autoplay && just_stopped && queue_ended) {
+        if !(self.radio_autoplay && just_stopped && deck_emptied && queue_ended) {
             return;
         }
         let (ids, reasons) = self.radio_batch(prev_now_playing);

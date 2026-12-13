@@ -1123,6 +1123,40 @@ mod tests {
     }
 
     #[test]
+    fn reinstalling_a_context_at_its_last_track_exposes_the_earlier_tracks_as_history() {
+        // The app's "Prev at the radio head returns to the album's last track" does a
+        // PlayContext at the final index. The earlier tracks MUST come back as the
+        // Previously-played band (so the user can still reach them), not vanish.
+        let mut p = player();
+        apply_command(
+            &mut p,
+            Command::PlayContext {
+                ids: vec![10, 11, 12, 13],
+                start: 3,
+            },
+            0,
+        )
+        .unwrap();
+        drive(&mut p, 1);
+        let q = project_queue(&p);
+        assert_eq!(q.context_pos, 3, "we land on the last track");
+        assert_eq!(
+            project_tick(&p, 1.0, false).now_playing_id,
+            Some(13),
+            "the last track is the one playing"
+        );
+        assert_eq!(
+            q.history,
+            vec![(10, 0), (11, 1), (12, 2)],
+            "every earlier track is behind the cursor, reachable again"
+        );
+        assert!(
+            q.context_ids.is_empty(),
+            "nothing is upcoming past the last track"
+        );
+    }
+
+    #[test]
     fn previously_played_is_the_context_behind_the_cursor_and_ungreys_on_rewind() {
         let mut p = player();
         apply_command(

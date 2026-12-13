@@ -16722,24 +16722,30 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         "the caption is role, dimensions, then 'i / n'"
     );
 
-    // The fitted image stays inside the window and is not upscaled past its 120x40 native
-    // pixels (cap 60x20 points at scale 2).
+    // At rest (zoom 1) the WHOLE scan is shown (contain), scaled as large as fits with no
+    // overflow. The front scan is 120x40 (wide), so it fills the full window WIDTH and is
+    // letterboxed in height, undistorted and uncropped (never upscaled past the window, but no
+    // native-size cap either, so even this small scan grows to fill).
     let img = rt
         .elements()
         .iter()
         .find(|e| e.key.as_deref() == Some("scan-image"))
-        .expect("the fitted image renders")
+        .expect("the scan image renders")
         .rect;
     assert!(
         img[0] >= -1.0
             && img[1] >= -1.0
             && img[0] + img[2] <= win.0 + 1.0
             && img[1] + img[3] <= win.1 + 1.0,
-        "the fitted image does not overflow the window: {img:?}"
+        "the scan fits within the window, no overflow: {img:?}"
     );
     assert!(
-        img[2] <= 60.0 + 1.0 && img[3] <= 20.0 + 1.0,
-        "a small wide scan shows at native size, never upscaled: {img:?}"
+        (img[2] - win.0).abs() <= 1.0,
+        "the wide scan fills the full window width: {img:?}"
+    );
+    assert!(
+        img[3] < win.1 - 1.0 && (img[3] - img[2] / 3.0).abs() <= 2.0,
+        "and is letterboxed in height at its own 3:1 aspect (whole scan, undistorted): {img:?}"
     );
 
     // The stage fills the WHOLE window (so a zoom can reach every edge, no inset crop); the

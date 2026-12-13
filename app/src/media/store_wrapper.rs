@@ -1073,6 +1073,23 @@ impl MediaCache {
         self.image(req, want)
     }
 
+    /// The `(sharp, soft)` progressive pair for a scan (see [`image_pair`](Self::image_pair)): the
+    /// fullscreen viewer fades the sharp high-res tier in over the soft stand-in (a smaller cached
+    /// tier, else the ThumbHash) so the scan never blanks out between tiers.
+    pub(crate) fn scan_image_pair(
+        &self,
+        item: &ScanItem,
+        album: AlbumUidRef,
+        want: DisplaySize,
+    ) -> (Option<Image>, Option<Image>) {
+        let req = MediaRequest::Scan {
+            source_uid: album.source_uid,
+            album_uid: album.album_uid,
+            index: item.index,
+        };
+        self.image_pair(req, want)
+    }
+
     /// Decode an arbitrary local image file (a playlist custom cover, a file-path detail hero,
     /// the crop preview). NOT routed through `MediaStore` (core keys custom art by entity, and
     /// these are raw paths with no entity); memory-cached by `path_key` so a steady re-render or

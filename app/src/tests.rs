@@ -786,6 +786,72 @@ fn cover_request_routes_art_less_to_generated_and_ephemeral_to_track_cover() {
     );
 }
 
+/// A user-set custom album cover ("Edit Artwork") must win on EVERY track-id-driven surface (the
+/// queue, the track rows, the Now Playing bar + hero, the cover viewer), not only the album page:
+/// `cover_request` routes the track through its album's one `MediaRequest::Custom` key when a
+/// custom cover is present, so a cover decoded on one surface is a cache HIT on the next. This is
+/// issue #721 ("edited album cover doesnt show in queue"). The custom cover wins even when the
+/// album's tracks are themselves art-LESS (the reported case: "albums with no cover image"), so the
+/// custom check precedes the art-less -> `Generated` short-circuit.
+#[test]
+fn cover_request_routes_a_custom_album_cover_to_the_custom_key_on_every_surface() {
+    use crate::covers::AlbumIdentity;
+    use crate::media::MediaRequest;
+    use crate::media::store_wrapper::custom_stem;
+    use crate::views::detail_page::entity_of_album;
+    use crate::views::player::cover_request;
+
+    // Two tracks of ONE durable album: track 1 is art-LESS (the #721 case), track 2 is arted.
+    let track = |id: u32, has_art: bool| TrackView {
+        id,
+        album: Some(std::sync::Arc::from("Hand-Drawn Covers")),
+        album_key: 9,
+        album_ref: Some(soul_player_host::AlbumUidRef {
+            source_uid: 7,
+            album_uid: 9,
+        }),
+        has_art,
+        ..Default::default()
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![track(1, false), track(2, true)];
+
+    let entity = entity_of_album(&AlbumIdentity::Uid {
+        source_uid: 7,
+        album_uid: 9,
+    });
+
+    // No custom cover yet: unchanged routing -- the art-less track falls to its seeded gradient,
+    // the arted one to the album's shared `AlbumCover` key.
+    assert!(
+        matches!(cover_request(&s, 1), MediaRequest::Generated(_)),
+        "art-less track with no custom cover -> seeded generated gradient"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        MediaRequest::AlbumCover {
+            source_uid: 7,
+            album_uid: 9,
+        },
+        "arted track with no custom cover -> the album's shared cover key"
+    );
+
+    // The user edits the album cover: now BOTH tracks route to the one `Custom` key -- the art-less
+    // one included, because the custom check runs BEFORE the art-less short-circuit.
+    s.media.note_present_for_test(custom_stem(&entity));
+    let want = MediaRequest::Custom(entity);
+    assert_eq!(
+        cover_request(&s, 1),
+        want,
+        "an art-less track of a custom-covered album shows the edited cover (#721)"
+    );
+    assert_eq!(
+        cover_request(&s, 2),
+        want,
+        "every track of the album shares ONE Custom key across surfaces"
+    );
+}
+
 /// Every existing track gets a generated-cover seed, so an art-less track shows our generated
 /// gradient rather than the bare music-note placeholder: an album/artist seeds it (shared across
 /// the album), and a track with NO album/artist/title at all still gets a stable id-derived seed.

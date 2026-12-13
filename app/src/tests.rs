@@ -22232,6 +22232,147 @@ fn a_live_radio_session_never_starts_a_second_radio() {
     );
 }
 
+// --- Prev at the radio head: return to the context we continued from ------
+
+/// `at_radio_head` is true ONLY at the first track of a live radio with a
+/// remembered origin and nothing played behind it; it gates Prev's exit-the-radio
+/// behaviour.
+#[test]
+fn at_radio_head_only_at_the_first_radio_track() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_session = true;
+    s.radio_return = Some(vec![1, 2, 3]);
+    s.previously_played = Vec::new();
+    assert!(
+        s.at_radio_head(),
+        "head: a live radio, a remembered origin, and an empty played band"
+    );
+    s.previously_played = vec![(1, 0)];
+    assert!(
+        !s.at_radio_head(),
+        "a track played behind us means we walked INTO the radio, not its head"
+    );
+    s.previously_played = Vec::new();
+    s.radio_return = None;
+    assert!(!s.at_radio_head(), "nothing to return to");
+    s.radio_return = Some(vec![1]);
+    s.radio_session = false;
+    assert!(
+        !s.at_radio_head(),
+        "not while a non-radio context is playing"
+    );
+}
+
+/// `return_from_radio` replays the remembered context at its LAST track and ends
+/// the radio (clears the queue), so Prev at the head lands where the user was when
+/// the radio took over.
+#[test]
+fn return_from_radio_restores_the_context_at_its_last_track() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_session = true;
+    s.radio_context = Some([77u32, 88].into_iter().collect());
+    s.radio_return = Some(vec![10, 11, 12]);
+    s.return_from_radio();
+    let cmds = s.host.recorded_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::ClearQueue)),
+        "the radio's queue is cleared on the way out"
+    );
+    let played = cmds
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
+            _ => None,
+        })
+        .expect("the remembered context is replayed");
+    assert_eq!(
+        played,
+        (vec![10, 11, 12], 2),
+        "the context is restored at its last track"
+    );
+    assert!(!s.radio_session, "the radio session ended");
+    assert!(s.radio_return.is_none(), "the return context is consumed");
+}
+
+/// A plain new-context start forgets any radio return: once the user plays
+/// something else, Prev there is an ordinary previous-track, not a radio exit.
+#[test]
+fn playing_a_plain_context_forgets_the_radio_return() {
+    let mut s = State::new(PlayerHandle::recording());
+    s.radio_return = Some(vec![1, 2, 3]);
+    s.play_context(vec![9, 8, 7], 0);
+    assert!(
+        s.radio_return.is_none(),
+        "a plain play forgets the radio return"
+    );
+}
+
+/// End to end: a context ends, a radio auto-continues, and Prev at the radio's
+/// head returns to the finished album at its LAST track and ends the radio. The
+/// album the radio continued from is remembered in natural play order.
+#[test]
+fn prev_at_the_radio_head_returns_to_the_prior_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.radio_autoplay = true;
+    drive_to_context_end(&mut rt, &ids);
+    assert!(
+        rt.state.radio_session,
+        "a radio is live after the context ends"
+    );
+    assert_eq!(
+        rt.state.radio_return.as_deref(),
+        Some(ids.as_slice()),
+        "the finished album is remembered as the return context, in order"
+    );
+    assert!(rt.state.at_radio_head(), "we sit on the first radio track");
+
+    let before = rt.state.host.recorded_commands().len();
+    rt.state.return_from_radio();
+
+    let played = rt
+        .state
+        .host
+        .recorded_commands()
+        .iter()
+        .skip(before)
+        .rev()
+        .find_map(|c| match c {
+            Command::PlayContext { ids, start } => Some((ids.clone(), *start)),
+            _ => None,
+        })
+        .expect("Prev at the head replays the prior context");
+    assert_eq!(
+        played,
+        (ids.clone(), ids.len() as u32 - 1),
+        "the album is restored at its last track"
+    );
+    assert!(!rt.state.radio_session, "the radio session ended");
+    assert!(
+        rt.state.radio_return.is_none(),
+        "the return context is consumed"
+    );
+}
+
+/// An on-demand "Start radio" remembers its seed as the return context, so Prev at
+/// the head returns to what the user started the radio from.
+#[test]
+fn start_radio_remembers_the_seed_as_the_return_context() {
+    let _g = config::use_test_config_dir();
+    let (mut rt, ids) = runtime_playing_a_two_track_context();
+    rt.state.start_radio_from(ids.clone());
+    assert!(
+        rt.state.radio_session,
+        "a radio starts from a two-track seed in a four-track library"
+    );
+    assert_eq!(
+        rt.state.radio_return.as_deref(),
+        Some(ids.as_slice()),
+        "the seed album is the return context"
+    );
+}
+
 /// A new context fully resets the queue: starting one clears the manual Up-Next
 /// band (so the fresh context does not inherit leftover / radio tracks), and the
 /// clear is issued before the context so it starts from an empty queue.

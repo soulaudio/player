@@ -1263,6 +1263,28 @@ pub(crate) fn release_note_lines(notes: &str) -> Vec<(bool, String)> {
         .collect()
 }
 
+/// How many release-note lines show before the "Show more" toggle collapses the rest.
+const RELEASE_NOTES_CAP: usize = 6;
+
+/// The release-note lines to SHOW, and whether a Show more / Show less toggle is needed,
+/// given the full `lines`, whether the section is `expanded`, and the collapsed `cap`.
+/// Collapsed shows the first `cap` lines; a toggle is offered only when there are more than
+/// `cap`. Expanded shows them all. Pure, so the cap / toggle rule is unit-tested without a
+/// `Runtime` (the view just renders what this returns).
+fn release_notes_view(
+    lines: &[(bool, String)],
+    expanded: bool,
+    cap: usize,
+) -> (&[(bool, String)], bool) {
+    let show_toggle = lines.len() > cap;
+    let shown = if expanded || !show_toggle {
+        lines
+    } else {
+        &lines[..cap]
+    };
+    (shown, show_toggle)
+}
+
 /// "Last checked …", coarse and relative (no clock/timezone dependency).
 pub(crate) fn last_checked_text(since: std::time::Duration) -> String {
     let mins = since.as_secs() / 60;
@@ -1311,30 +1333,57 @@ fn updates_card(s: &State, p: &Palette) -> El {
         c = c.child(download_progress(pr, p));
     }
     if let Some(notes) = s.update.status.found().and_then(|f| f.notes.clone()) {
-        c = c.child(
-            col()
-                .key("update-notes")
-                .gap(space::XS)
-                .padding(space::MD)
-                .radius(radius::MD)
-                .fill(p.muted)
-                .child(
-                    text(t!("settings.releaseNotes").to_string())
-                        .font(type_::SECTION)
-                        .color(p.text_secondary),
-                )
-                .children(
-                    release_note_lines(&notes)
-                        .into_iter()
-                        .map(|(heading, line)| {
-                            if heading {
-                                text(line).font(type_::LABEL).color(p.text_secondary).wrap()
-                            } else {
-                                text(line).font(type_::BODY).color(p.fg).wrap()
-                            }
+        // Collapsed to the first `RELEASE_NOTES_CAP` lines, with a Show more / Show less
+        // toggle (keyed `update-notes-toggle`) when there are more; a short note shows in
+        // full with no toggle. Mirrors the artist Top-Songs expander.
+        let lines = release_note_lines(&notes);
+        let (shown, show_toggle) =
+            release_notes_view(&lines, s.update_notes_expanded, RELEASE_NOTES_CAP);
+        let mut notes_col = col()
+            .key("update-notes")
+            .gap(space::XS)
+            .padding(space::MD)
+            .radius(radius::MD)
+            .fill(p.muted)
+            .child(
+                text(t!("settings.releaseNotes").to_string())
+                    .font(type_::SECTION)
+                    .color(p.text_secondary),
+            )
+            .children(shown.iter().map(|(heading, line)| {
+                if *heading {
+                    text(line.clone())
+                        .font(type_::LABEL)
+                        .color(p.text_secondary)
+                        .wrap()
+                } else {
+                    text(line.clone()).font(type_::BODY).color(p.fg).wrap()
+                }
+            }));
+        if show_toggle {
+            let label = if s.update_notes_expanded {
+                t!("settings.showLess")
+            } else {
+                t!("settings.showMore")
+            };
+            notes_col = notes_col.child(
+                // A plain accent text link (no fill), hugging its text, same affordance as
+                // the artist Top-Songs toggle.
+                row().child(
+                    el().key("update-notes-toggle")
+                        .role("button")
+                        .label(label.to_string())
+                        .focusable(true)
+                        .py(space::XS)
+                        .cursor(Cursor::Pointer)
+                        .child(text(label.to_string()).font(type_::ITEM).color(p.accent))
+                        .on_press(|st: &mut State| {
+                            st.update_notes_expanded = !st.update_notes_expanded;
                         }),
                 ),
-        );
+            );
+        }
+        c = c.child(notes_col);
     }
     if !s.update.supported {
         return c;
@@ -1372,7 +1421,12 @@ fn updates_card(s: &State, p: &Palette) -> El {
                 &icons::REFRESH,
                 p,
             )
-            .on_press(crate::updater::check_now),
+            // Re-collapse the notes so a newly found version starts collapsed, not inheriting
+            // the prior release's expanded state.
+            .on_press(|st: &mut State| {
+                st.update_notes_expanded = false;
+                crate::updater::check_now(st);
+            }),
         );
     }
     c.child(actions)
@@ -2711,6 +2765,26 @@ mod tests {
             exclusive,
             loudness: None,
         }
+    }
+
+    /// Release notes collapse past the cap with a Show more/less toggle, and show in full
+    /// (no toggle) when they fit. Pure, so the cap/toggle rule is tested without a Runtime.
+    #[test]
+    fn release_notes_view_collapses_past_the_cap_and_expands() {
+        use super::release_notes_view;
+        let long: Vec<(bool, String)> = (0..9).map(|i| (false, format!("line {i}"))).collect();
+        // Collapsed: the first `cap` lines, and a toggle is offered.
+        let (shown, toggle) = release_notes_view(&long, false, 6);
+        assert_eq!(shown.len(), 6, "collapsed shows the first cap lines");
+        assert!(toggle, "more than the cap offers a toggle");
+        // Expanded: every line, the toggle stays (now it reads Show less).
+        let (shown, toggle) = release_notes_view(&long, true, 6);
+        assert_eq!(shown.len(), 9, "expanded shows them all");
+        assert!(toggle);
+        // At or below the cap: everything shows, no toggle, in either state.
+        let short: Vec<(bool, String)> = (0..6).map(|i| (false, format!("line {i}"))).collect();
+        assert_eq!(release_notes_view(&short, false, 6), (&short[..], false));
+        assert_eq!(release_notes_view(&short, true, 6), (&short[..], false));
     }
 
     /// The ReplayGain-preamp slider's position<->dB map must be a true inverse pair

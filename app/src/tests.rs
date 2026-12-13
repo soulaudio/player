@@ -14597,6 +14597,85 @@ fn release_notes_render_as_headings_and_bullets() {
     );
 }
 
+/// Long release notes collapse to the first few lines with a Show more toggle that expands
+/// the rest; short notes show in full with no toggle.
+#[test]
+fn release_notes_collapse_with_a_show_more_toggle() {
+    let _locale = config::use_test_locale("en");
+    // 8 note lines (a heading + seven bullets), past the 6-line cap, so the toggle appears.
+    let notes = "New\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven";
+    let mut rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some(notes))),
+        true,
+    );
+    let texts = |rt: &Runtime<State>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    };
+    assert!(rt.find("update-notes").is_some(), "the notes panel shows");
+    assert!(
+        rt.find("update-notes-toggle").is_some(),
+        "notes past the cap offer a Show more toggle"
+    );
+    assert!(
+        texts(&rt).iter().any(|t| t == "• Five"),
+        "the first cap lines show while collapsed"
+    );
+    assert!(
+        !texts(&rt).iter().any(|t| t == "• Six"),
+        "lines past the cap are hidden while collapsed"
+    );
+    click(&mut rt, "update-notes-toggle");
+    assert!(
+        rt.state.update_notes_expanded,
+        "the toggle expands the notes"
+    );
+    assert!(
+        texts(&rt).iter().any(|t| t == "• Six") && texts(&rt).iter().any(|t| t == "• Seven"),
+        "every note shows once expanded"
+    );
+}
+
+/// A short note (at or under the cap) shows in full with no toggle.
+#[test]
+fn short_release_notes_show_in_full_without_a_toggle() {
+    let _locale = config::use_test_locale("en");
+    let rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some("New\n- One\n- Two"))),
+        true,
+    );
+    assert!(rt.find("update-notes").is_some());
+    assert!(
+        rt.find("update-notes-toggle").is_none(),
+        "a short note needs no toggle"
+    );
+}
+
+/// Pressing Check Now re-collapses the notes, so a newly found version starts collapsed
+/// rather than inheriting the previous release's expanded state.
+#[test]
+fn checking_for_updates_recollapses_the_release_notes() {
+    let _locale = config::use_test_locale("en");
+    let notes = "New\n- One\n- Two\n- Three\n- Four\n- Five\n- Six\n- Seven";
+    let mut rt = updates_rt(
+        updater::UpdateStatus::Available(found("9.9.9", Some(notes))),
+        true,
+    );
+    click(&mut rt, "update-notes-toggle");
+    assert!(
+        rt.state.update_notes_expanded,
+        "expanded after the first press"
+    );
+    click(&mut rt, "check-updates");
+    assert!(
+        !rt.state.update_notes_expanded,
+        "Check Now re-collapses the notes"
+    );
+}
+
 #[test]
 fn update_status_and_last_checked_read_naturally() {
     let _locale = config::use_test_locale("en");

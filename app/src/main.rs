@@ -1064,6 +1064,9 @@ struct State {
     /// Whether the artist detail's "Top Songs" section is expanded past the first
     /// five (toggled by its Show more/less link). Reset when a new artist opens.
     artist_top_expanded: bool,
+    /// Whether the Settings → Updates release notes are expanded past the first few
+    /// lines (toggled by their Show more/less link). Reset when a new update check runs.
+    update_notes_expanded: bool,
     /// Which Settings category the content pane shows (ephemeral; defaults to
     /// `Appearance`). Switched by the settings page's own category rail.
     settings_tab: SettingsTab,
@@ -1811,6 +1814,7 @@ impl State {
             album_genre_filter: std::collections::BTreeSet::new(),
             artist_search: rune::TextEdit::new(""),
             artist_top_expanded: false,
+            update_notes_expanded: false,
             settings_tab: SettingsTab::Appearance,
             active_theme: config::load_active_theme(),
             custom_themes: config::load_custom_themes(),

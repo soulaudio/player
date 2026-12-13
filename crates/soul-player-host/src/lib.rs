@@ -54,8 +54,8 @@ pub use analyzer::{
 };
 pub use eq::{
     Band, BandKind, DspChain, DspKind, DspShared, DspUnit, EqUnit, FREQ_MAX, FREQ_MIN,
-    GAIN_LIMIT_DB, MAX_BANDS, Profile, ProfileSet, Q_MAX, Q_MIN, band_magnitude_db, default_bands,
-    eq_magnitude_db, format_autoeq, parse_autoeq,
+    GAIN_LIMIT_DB, LimiterConfig, MAX_BANDS, Profile, ProfileSet, Q_MAX, Q_MIN, band_magnitude_db,
+    chain_with_headroom, default_bands, eq_magnitude_db, format_autoeq, headroom_db, parse_autoeq,
 };
 pub use sink::{EXCLUSIVE_SUPPORTED, ExclusiveStatus, SinkMode};
 /// The portable audio-profile exchange format (the `*Cfg` serde structs), re-exported
@@ -2044,6 +2044,48 @@ impl PlayerHandle {
             .lock()
             .expect("store mutex")
             .caches_snapshot()
+    }
+
+    /// The enabled local roots' baked `.soulidx` index bytes, keyed by root path, for the
+    /// app to persist as a WARM-START cache so the next launch can show the library before
+    /// its authoritative rescan runs (see [`publish_index_bytes`](Self::publish_index_bytes)).
+    /// Empty before the first scan. `IndexBlob` is an `Arc<[u8]>`, so this copies the bytes
+    /// out once for the caller to write to disk.
+    #[must_use]
+    pub fn local_index_bytes(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        self.local_source_blobs()
+            .into_iter()
+            .map(|(root, blob)| (root, blob.to_vec()))
+            .collect()
+    }
+
+    /// Publish a library built from PERSISTED index bytes WITHOUT scanning, for an instant
+    /// warm startup: the restored library is on screen before the (slower) authoritative
+    /// rescan runs. Each entry is a `(root, baked .soulidx bytes)` pair from a previous
+    /// session's [`local_index_bytes`](Self::local_index_bytes). A blob whose `.soulidx`
+    /// format this build can't read (a stale cache from before an app update) is SKIPPED (it
+    /// would read as an empty catalog); the rescan rebuilds it to the current format. Returns
+    /// the published [`TrackView`]s (empty if nothing usable was supplied, so the caller can
+    /// fall back to a plain scan). The caller folds these in like a streaming partial; the
+    /// subsequent rescan's `set_library` remaps ids the same way it does for any swap.
+    pub fn publish_index_bytes(&self, entries: Vec<(PathBuf, Vec<u8>)>) -> Vec<TrackView> {
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(entries.len());
+        let mut blobs: Vec<IndexBlob> = Vec::with_capacity(entries.len());
+        for (root, bytes) in entries {
+            let blob: IndexBlob = Arc::from(bytes);
+            // Only publish a blob this build can actually read; a wrong-version one reads as
+            // an empty catalog, so skipping it avoids blanking a source on screen until the
+            // rescan rebuilds it.
+            if soul_player_backend::library::index_is_current(&blob) {
+                roots.push(root);
+                blobs.push(blob);
+            }
+        }
+        if blobs.is_empty() {
+            return Vec::new();
+        }
+        self.set_library(Arc::new(Library::from_source_bytes(&roots, blobs)));
+        self.views()
     }
 
     /// Set the library-scan [`IndexingMode`] (the "indexing speed" the user picks in
@@ -5480,6 +5522,55 @@ mod tests {
             Some(2),
             "seeded cache survives the rescan and stays warm"
         );
+    }
+
+    /// Warm-start: `publish_index_bytes` makes the restored library browsable from the
+    /// persisted `.soulidx` bytes WITHOUT reading any audio files, so the next launch can
+    /// show it before the rescan runs. Proven by DELETING the files first: a genuine read
+    /// would now find nothing, so the three tracks can only come from the persisted bytes.
+    #[test]
+    fn publish_index_bytes_shows_the_library_without_scanning() {
+        let a = folder_with("warm_publish", &["a1.wav", "a2.wav", "a3.wav"]);
+        let aroot = a.path().to_path_buf();
+
+        let h = PlayerHandle::offline();
+        let up = h.set_sources(&[(aroot.clone(), true)]).unwrap();
+        assert_eq!(up.views.len(), 3);
+        let bytes = h.local_index_bytes();
+        assert_eq!(bytes.len(), 1, "one local root's baked index");
+
+        // Delete the audio: a warm publish reads NOTHING from disk.
+        for f in &["a1.wav", "a2.wav", "a3.wav"] {
+            std::fs::remove_file(aroot.join(f)).unwrap();
+        }
+
+        let h2 = PlayerHandle::offline();
+        h2.configure_sources(&[(aroot, true)]);
+        let views = h2.publish_index_bytes(bytes);
+        assert_eq!(
+            views.iter().map(|v| v.id).collect::<Vec<_>>(),
+            up.views.iter().map(|v| v.id).collect::<Vec<_>>(),
+            "warm publish lists the same tracks a scan did, reading no audio files"
+        );
+        assert_eq!(
+            h2.views().len(),
+            3,
+            "the published library is live for browsing"
+        );
+    }
+
+    /// An unreadable / wrong-version blob (e.g. a cache from before an app format bump) is
+    /// skipped, never published as an empty catalog that would blank the source on screen.
+    #[test]
+    fn publish_index_bytes_skips_an_unreadable_stale_blob() {
+        let h = PlayerHandle::offline();
+        let views =
+            h.publish_index_bytes(vec![(PathBuf::from("/does/not/matter"), vec![1, 2, 3, 4])]);
+        assert!(
+            views.is_empty(),
+            "an unreadable blob yields no published library"
+        );
+        assert!(h.views().is_empty(), "nothing was published");
     }
 
     #[test]

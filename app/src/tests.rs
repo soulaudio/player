@@ -4378,6 +4378,75 @@ fn e2e_a_second_launch_reuses_uids_and_ghosts_nothing() {
     );
 }
 
+/// Warm start: a relaunch publishes the persisted library index as the FIRST streaming
+/// partial, so the restored library is browsable immediately, BEFORE the (warm) rescan
+/// runs. Without it the library stays empty until the whole rescan completes, since a warm
+/// root emits no streaming previews. Proven by DELETING the audio before the second launch:
+/// the warm publish reads nothing from disk, so the three tracks can only come from the
+/// persisted index.
+#[test]
+fn e2e_warm_start_publishes_the_library_before_the_rescan() {
+    let root = e2e_lib_dir("warm_start_publish");
+    for (f, n, t) in [
+        ("A/01.flac", "1", "One"),
+        ("A/02.flac", "2", "Two"),
+        ("A/03.flac", "3", "Three"),
+    ] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Warm",
+                "ARTIST=Start",
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE={t}"),
+            ]),
+        );
+    }
+
+    // SESSION 1: scan, then persist the baked index (what `apply_and_save` does in the app).
+    let mut s1 = State::new(e2e_host_with_persister());
+    let up = s1
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s1, up);
+    assert_eq!(s1.library.len(), 3, "all three tracks on the first scan");
+    config::persist_library_index(&s1.host.local_index_bytes());
+    drop(s1);
+
+    // Delete the audio: a genuine warm publish must read NOTHING from disk.
+    std::fs::remove_dir_all(root.join("A")).unwrap();
+
+    // SESSION 2: fresh host + State, root CONFIGURED but not scanned (the startup state).
+    let mut s2 = State::new(e2e_host_with_persister());
+    s2.host.configure_sources(&[(root.clone(), true)]);
+    assert!(
+        s2.library.is_empty(),
+        "the window opens with an empty library"
+    );
+
+    // The warm-start preamble publishes the restored library as the first partial, before
+    // any rescan runs, so Albums/Artists are populated immediately.
+    let host = s2.host.clone();
+    let mut partials: Vec<usize> = Vec::new();
+    let published = warm_publish(&host, std::slice::from_ref(&root), &mut |views| {
+        partials.push(views.len());
+        apply_partial(&mut s2, views);
+    });
+    assert!(published, "the persisted index was published");
+    assert_eq!(
+        partials,
+        vec![3],
+        "the full library is shown in one shot, before any rescan"
+    );
+    assert_eq!(
+        s2.library.len(),
+        3,
+        "State.library is populated before any scan ran (files are gone)"
+    );
+}
+
 /// On the first v9 launch a pre-v9 single-blob scan cache is backed up (never
 /// decoded) and a legacy path-keyed loudness entry is reconciled, all without
 /// losing a track.
@@ -8373,9 +8442,9 @@ fn profile_json_round_trips_and_import_appends_disambiguated() {
 fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
     let _g = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
-    // This test asserts the pushed chain equals the profile byte-for-byte; auto-headroom
-    // (default on) would attenuate an enabled boosting unit, so turn it off here.
-    s.eq_auto_headroom = false;
+    // This test asserts the pushed chain equals the profile byte-for-byte; per-card
+    // auto-headroom (default on) would attenuate an enabled boosting unit, so these cards
+    // opt out of it (the flag round-trips, so the stored chain matches the pushed one).
     s.profile_set = ProfileSet::new(
         vec![Profile::new(
             "Mastering",
@@ -8383,10 +8452,12 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
                 DspUnit::Eq(EqUnit {
                     preamp_db: -3.5,
                     name: Some("low".into()),
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
                 DspUnit::Eq(EqUnit {
                     preamp_db: 1.0,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
             ]),
@@ -8429,9 +8500,9 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
 fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
     let _g = config::use_test_config_dir();
     let mut s = populated_state();
-    // Asserts the engine holds the switched-to chain exactly; auto-headroom (default on)
-    // would attenuate an enabled boosting unit's preamp, so turn it off for this test.
-    s.eq_auto_headroom = false;
+    // Asserts the engine holds the switched-to chain exactly; per-card auto-headroom
+    // (default on) would attenuate an enabled boosting unit's preamp, so these cards opt
+    // out (the flag round-trips, so the stored and pushed chains match).
     s.profile_set = ProfileSet::new(
         vec![
             Profile::new(
@@ -8439,6 +8510,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 0.0,
                     enabled: false,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8447,6 +8519,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 9.0,
                     enabled: true,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8639,6 +8712,7 @@ fn the_band_table_collapses_within_a_card() {
         bands: soul_player_host::default_bands().to_vec(),
         preamp_db: 0.0,
         enabled: true,
+        auto_headroom: true,
         name: None,
     })];
     s.dsp_expanded = vec![true];

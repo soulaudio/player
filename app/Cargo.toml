@@ -196,6 +196,17 @@ display-info = "0.5"
 # persists to history.bin. Recording is opt-in (Config::history_enabled); see
 # app/src/history/mod.rs for the store that wraps it.
 soul-audio-history = { git = "https://github.com/soulaudio/core", branch = "main", features = ["serde"] }
+# Heap profiler, compiled in ONLY behind the `dhat-heap` feature (see [features]). Off by
+# default, so normal/release builds never link it. Its `dhat::Alloc` global allocator captures
+# a backtrace per allocation; used to attribute the CPU heap at idle (see docs/perf.md).
+dhat = { version = "0.3", optional = true }
+
+[features]
+# Build with `--features dhat-heap` to turn the binary into a heap profiler: it installs
+# `dhat::Alloc` as the global allocator and writes `dhat-heap.json` (loadable in the DHAT
+# viewer) on a clean quit. Drive it headlessly with `SOUL_DHAT_SECS=<n>` to auto-quit after
+# the library loads and settles. Never enabled in shipped builds.
+dhat-heap = ["dep:dhat"]
 
 [dev-dependencies]
 # The counting pass-through allocator, for the `#[ignore]`d 1M-track profiling run

@@ -512,10 +512,12 @@ fn bench_real_warm_start() {
     }
     let host = PlayerHandle::offline();
     let t = Instant::now();
-    let views = match host.open_folder(&root) {
-        Ok(v) if !v.is_empty() => v,
+    // `set_sources` (not `open_folder`): it CONFIGURES the root, so `local_index_bytes`
+    // (which reads the configured local roots' baked bytes) returns it, exactly the app's path.
+    let views = match host.set_sources(&[(root.clone(), true)]) {
+        Ok(up) if !up.views.is_empty() => up.views,
         _ => {
-            eprintln!("[warm-start real] SKIP: could not open {}", root.display());
+            eprintln!("[warm-start real] SKIP: could not scan {}", root.display());
             return;
         }
     };

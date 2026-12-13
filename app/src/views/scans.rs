@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{
-    Anim, Color, Cursor, Drag, El, GrowthSpec, Phase, SurfaceFit, WheelEvent, col, el, icon, row,
-    text,
+    Anim, Color, Cursor, Drag, El, GrowthSpec, Phase, SurfaceFit, Transition, WheelEvent, col, el,
+    icon, row, text,
 };
 use soul_player_host::{ImageFormat, SideRole};
 
@@ -355,20 +355,6 @@ pub(crate) fn preview_strip(
     strip
 }
 
-/// The viewer stage's image aspect ratio (width / height) and its native-size caps in
-/// logical points. Prefers the scan's recorded pixel dimensions; falls back to the decoded
-/// texture's size. The caps are the native size in points (pixels / scale), so the stage's
-/// `aspect_fit` box downscales a large scan to fit the viewport but never upscales a small
-/// one past its own pixels. Pure, so the fit math is unit-tested without Rune image handles.
-fn stage_caps(dims: Option<(u16, u16)>, tex_w: u32, tex_h: u32, scale: f32) -> (f32, f32, f32) {
-    let (w, h) = match dims {
-        Some((w, h)) if w > 0 && h > 0 => (f32::from(w), f32::from(h)),
-        _ => (tex_w.max(1) as f32, tex_h.max(1) as f32),
-    };
-    let scale = scale.max(1.0);
-    (w / h, w / scale, h / scale)
-}
-
 /// One round viewer control (previous / next): a 44pt white hit target drawing `glyph`. Rendered
 /// only when the move is possible; at the first / last scan the arrow is omitted entirely (a
 /// spacer holds its place) rather than shown greyed, so there is no disabled state here.
@@ -399,12 +385,33 @@ fn nav_button(
 /// model, or the index is out of range. Visualization only: the index math lives in
 /// `app/src/scans.rs`, the open/close + prefetch in `app/src/main.rs`, decode in the
 /// `app/src/media` module. Composited over the shell by `crate::view`.
-pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
+pub(crate) fn overlay(s: &State, p: &Palette, scale: f32, window: [f32; 2]) -> Option<El> {
     let v = s.scans_viewer?;
     let model = s.scan_model(&v.album)?;
     let len = model.items.len();
+    // The stage fills the whole window, so its centre (where the centred scan sits) is the window
+    // centre. The wheel anchors its zoom at the cursor's offset from this, captured into the
+    // handler below; the keyboard anchors at the centre itself.
+    let center = [window[0] * 0.5, window[1] * 0.5];
     let item = model.items.get(v.cur)?;
-    let image = s
+    // Progressive blur-up, structured EXACTLY like the shared `image_el` so the low-to-high switch
+    // never blanks. The SHARP is the COLLAPSED `full` of the 2048 request (`resolved.or(lower_tier)`,
+    // not `image_pair`'s binary high-tier-only): it shows the best tier decoded so far - the small
+    // tier first, UPGRADING TO 2048 IN PLACE under its stable key. An in-place pixel swap means no
+    // remount and no enter-fade on the upgrade, so the sharpen is instant and continuous. The earlier
+    // `image_pair().0` was 2048-ONLY, so when the big tier landed it MOUNTED A FRESH element that
+    // faded in from opacity 0; on that same frame `MediaCache::land` drops every bucket of the
+    // request (it re-resolves on the next get), so the small floor could vanish for a frame and the
+    // fresh sharp faded in over the bare black backdrop - the "disappears when switching low to high"
+    // the viewer showed. The FLOOR (a small GET, requested BEFORE the sharp so the sharp's
+    // `lower_tier` peek finds the freshly re-uploaded small tile on a `land` frame) stays opaque
+    // UNDER the sharp as the belt-and-suspenders low-res stand-in for the first frames, and warm-hits
+    // the grid thumbnail the user just clicked.
+    let floor = s
+        .media
+        .scan_image(item, v.album, DisplaySize { px: 256.0, scale })
+        .full;
+    let sharp = s
         .media
         .scan_image(item, v.album, DisplaySize { px: 2048.0, scale })
         .full;
@@ -419,29 +426,65 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
         None => format!("{role} \u{00b7} {counter}"),
     };
 
-    // The stage: the fitted texture, a broken-image icon (undecodable or a decode failure), or
-    // the bare backdrop while a decodable scan is still being produced.
-    let errored = image.as_ref().is_some_and(|img| img.error().is_some());
-    let stage_inner = match cell_kind(image.is_some(), errored, item.format) {
-        CellKind::Thumb => {
-            let img = image.expect("a Thumb stage has a texture");
-            let (tw, th) = img.pixels().size();
-            let (ratio, cap_w, cap_h) = stage_caps(item.dims, tw, th, scale);
-            // Zoom (scale about the centre) + pan (offset), landing instantly (`Anim::INSTANT`)
-            // so the image tracks the wheel and the drag with no spring lag. `1.0` = fit; the
-            // unscaled `scan-stage` below clips it, since scaling does not clip to the parent.
-            el().key("scan-image")
-                .aspect_fit(ratio)
-                .max_w(cap_w)
-                .max_h(cap_h)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit) // arch-allow: scans viewer (aspect-fit stage)
-                .scale(crate::clamp_scan_zoom(v.zoom))
-                .scale_motion(Anim::INSTANT)
-                .offset(v.pan[0], v.pan[1])
-                .offset_motion(Anim::INSTANT)
+    // The stage: the whole scan (its two tiers blurring up), a broken-image icon (undecodable or a
+    // decode failure), or the bare backdrop while a decodable scan is still being produced.
+    let sharp_ok = sharp.as_ref().filter(|i| i.error().is_none());
+    let soft_ok = floor.as_ref().filter(|i| i.error().is_none());
+    // The scan's aspect ratio: its recorded dimensions, else whichever tier has decoded.
+    let ratio = item
+        .dims
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| f32::from(w) / f32::from(h))
+        .or_else(|| {
+            sharp_ok.or(soft_ok).map(|i| {
+                let (tw, th) = i.pixels().size();
+                tw.max(1) as f32 / th.max(1) as f32
+            })
+        });
+    let stage_inner = if let Some(ratio) = ratio {
+        // CONTAIN that FILLS: the stage box is the WHOLE scan (`aspect_fit`), scaled as large as
+        // fits with no native-size cap (even a small scan grows to fill), undistorted and never
+        // cropped; its tier layers fill it. Zoom (scale about the centre) magnifies and pan
+        // (offset) roams, both instant so the image tracks the wheel / drag with no spring lag.
+        // Scaling does not clip to the parent, so the unscaled `scan-stage` trims the overflow.
+        let mut stack = el()
+            .key("scan-image")
+            .aspect_fit(ratio)
+            .scale(crate::clamp_scan_zoom(v.zoom))
+            .scale_motion(Anim::INSTANT)
+            .offset(v.pan[0], v.pan[1])
+            .offset_motion(Anim::INSTANT);
+        // FLOOR: the soft stand-in, opaque, NO transition, persisting unbroken UNDER the sharp
+        // tier so no frame is ever blank between tiers.
+        if let Some(soft) = soft_ok {
+            stack = stack.child(
+                el().key("scan-soft")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pixels_fit(soft.pixels(), SurfaceFit::Fit), // arch-allow: scans viewer (blur-up floor)
+            );
         }
-        CellKind::Broken => icon(&icons::IMAGE_OFF, 64.0).color(p.text_secondary),
-        CellKind::Decoding => el().key("scan-decoding"),
+        // SHARP: the best tier decoded so far (the small tier first, upgrading to 2048 IN PLACE
+        // under this stable key). An ENTER-ONLY opacity transition dissolves it in over the floor
+        // the FIRST frame it appears; the later low-to-high upgrade is a keyed pixel swap, so it
+        // sharpens instantly with no re-mount, no re-fade, and no fade OUT to the backdrop.
+        if let Some(sharp) = sharp_ok {
+            stack = stack.child(
+                el().key("scan-sharp")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pixels_fit(sharp.pixels(), SurfaceFit::Fit) // arch-allow: scans viewer (blur-up sharp)
+                    .transition(Transition::asymmetric(
+                        Transition::opacity(),
+                        Transition::none(),
+                    )),
+            );
+        }
+        stack
+    } else if sharp.as_ref().is_some_and(|i| i.error().is_some())
+        || format_is_undecodable(item.format)
+    {
+        icon(&icons::IMAGE_OFF, 64.0).color(p.text_secondary)
+    } else {
+        el().key("scan-decoding")
     };
     // The fitted image, centred and FULL-BLEED: `pin` fills the whole stage (window) and
     // `center` centres the scan in it, so at fit the image uses the entire window (letterboxed,
@@ -456,14 +499,14 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
     let (first, last) = (v.cur == 0, v.cur + 1 >= len);
     // No left arrow on the first scan, no right arrow on the last (hidden, not greyed). A fixed
     // 44pt spacer holds the slot so the layout does not jump as the page changes. Paging resets
-    // zoom + pan to 100%, like the keyboard (`viewer_key`).
+    // zoom + pan to the open zoom, like the keyboard (`viewer_key`).
     let prev = if first {
         el().key("scans-prev-spacer").size(44.0, 44.0)
     } else {
         nav_button("scans.prev", &icons::CHEVRON_LEFT, move |st: &mut State| {
             if let Some(vv) = st.scans_viewer.as_mut() {
                 vv.cur = crate::scans::prev_index(vv.cur, len, false);
-                vv.zoom = 1.0;
+                vv.zoom = crate::SCAN_ZOOM_DEFAULT;
                 vv.pan = [0.0, 0.0];
             }
             crate::prefetch_viewer(st);
@@ -478,7 +521,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
             move |st: &mut State| {
                 if let Some(vv) = st.scans_viewer.as_mut() {
                     vv.cur = crate::scans::next_index(vv.cur, len, false);
-                    vv.zoom = 1.0;
+                    vv.zoom = crate::SCAN_ZOOM_DEFAULT;
                     vv.pan = [0.0, 0.0];
                 }
                 crate::prefetch_viewer(st);
@@ -565,7 +608,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 crate::close_scans_viewer(st);
             }
         })
-        .on_wheel(|st: &mut State, e: WheelEvent, _tx| {
+        .on_wheel(move |st: &mut State, e: WheelEvent, _tx| {
             if let Some(vv) = st.scans_viewer.as_mut() {
                 // Wheel up (dy > 0, the app's scroll-up convention) zooms IN. A notched wheel
                 // steps a fixed factor; a trackpad's precise deltas zoom proportionally.
@@ -578,7 +621,14 @@ pub(crate) fn overlay(s: &State, p: &Palette, scale: f32) -> Option<El> {
                 } else {
                     1.0
                 };
+                let old = vv.zoom;
                 vv.zoom = crate::clamp_scan_zoom(vv.zoom * factor);
+                // Zoom ABOUT THE CURSOR: `e.x`/`e.y` are the pointer in the stage's own layout
+                // points (the stage fills the window), so its offset from the window centre is the
+                // anchor to hold fixed as the zoom changes. `scan_zoom_pan` adjusts the pan so the
+                // content under the pointer stays put; without it, zooming drifts the view.
+                let anchor = [e.x - center[0], e.y - center[1]];
+                vv.pan = crate::scan_zoom_pan(vv.pan, old, vv.zoom, anchor);
                 if vv.zoom <= 1.0 {
                     vv.pan = [0.0, 0.0];
                 }
@@ -793,40 +843,6 @@ mod tests {
         assert_eq!(
             cell_kind(false, false, Some(ImageFormat::Jxl)),
             CellKind::Decoding
-        );
-    }
-
-    #[test]
-    fn stage_caps_shape_a_wide_and_a_tall_scan_to_their_native_size() {
-        // A very wide scan keeps a > 1 ratio; a very tall one a < 1 ratio. The caps are the
-        // native pixels in points (pixels / scale), the ceiling that stops an upscale.
-        let (ratio_w, cw, ch) = stage_caps(Some((3000, 1000)), 0, 0, 2.0);
-        assert!((ratio_w - 3.0).abs() < 1e-3, "wide scan ratio is w/h");
-        assert_eq!((cw, ch), (1500.0, 500.0), "caps are native pixels / scale");
-        let (ratio_h, cw, ch) = stage_caps(Some((1000, 3000)), 0, 0, 2.0);
-        assert!((ratio_h - 1.0 / 3.0).abs() < 1e-3, "tall scan ratio is w/h");
-        assert_eq!((cw, ch), (500.0, 1500.0));
-    }
-
-    #[test]
-    fn stage_caps_fall_back_to_the_texture_size_when_dimensions_are_unknown() {
-        // avif/heic report 0x0 (dims None): shape and cap by the decoded texture instead.
-        let (ratio, cw, ch) = stage_caps(None, 800, 400, 1.0);
-        assert!((ratio - 2.0).abs() < 1e-3);
-        assert_eq!((cw, ch), (800.0, 400.0));
-        // A zero-sized recorded dim is also treated as unknown and uses the texture.
-        let (_, cw, _) = stage_caps(Some((0, 0)), 640, 480, 1.0);
-        assert_eq!(cw, 640.0);
-    }
-
-    #[test]
-    fn stage_caps_guard_a_sub_unit_scale_against_a_divide_up() {
-        // A degenerate scale never enlarges the cap past native (scale clamps to >= 1).
-        let (_, cw, ch) = stage_caps(Some((200, 100)), 0, 0, 0.0);
-        assert_eq!(
-            (cw, ch),
-            (200.0, 100.0),
-            "cap is never bigger than native pixels"
         );
     }
 }

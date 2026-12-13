@@ -13124,6 +13124,78 @@ fn new_playlist_edit_fields_reset_but_the_search_persists() {
     assert_eq!(s.playlist_search.text, "focus");
 }
 
+/// A sidebar tab is a FRESH top-level entry: it clears ALL FIVE grid searches (and the
+/// Albums filter + the browse back-stack), so no grid keeps a stale query. Previously only
+/// albums/artists/genres were cleared, leaving Tracks and Playlists sticky even on a sidebar
+/// click. Back-navigation still restores a grid's search; that path is `navigate_to`/
+/// `go_back`, covered by `new_playlist_edit_fields_reset_but_the_search_persists`.
+#[test]
+fn a_sidebar_tab_clears_every_grid_search() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    s.album_search = rune::TextEdit::new("a");
+    s.artist_search = rune::TextEdit::new("b");
+    s.genre_search = rune::TextEdit::new("c");
+    s.genre_detail_search = rune::TextEdit::new("d");
+    s.library_search = rune::TextEdit::new("e");
+    s.playlist_search = rune::TextEdit::new("f");
+    s.album_genre_filter.insert("Rock".to_string());
+    // Something on the back-stack, so we can see it dropped.
+    navigate_to(&mut s, Route::Album, None, None, None, None);
+
+    navigate_top_level(&mut s, Route::Albums);
+
+    assert_eq!(s.album_search.text, "", "albums grid search cleared");
+    assert_eq!(s.artist_search.text, "", "artists grid search cleared");
+    assert_eq!(s.genre_search.text, "", "genres grid search cleared");
+    assert_eq!(
+        s.genre_detail_search.text, "",
+        "genre-detail search cleared"
+    );
+    assert_eq!(
+        s.library_search.text, "",
+        "Tracks search cleared (was sticky before)"
+    );
+    assert_eq!(
+        s.playlist_search.text, "",
+        "Playlists search cleared (was sticky before)"
+    );
+    assert!(
+        s.album_genre_filter.is_empty(),
+        "the Albums genre filter is cleared"
+    );
+    assert!(s.nav_history.is_empty(), "the browse back-stack is dropped");
+    assert!(matches!(s.route, Route::Albums));
+}
+
+/// Forward navigation clears the DESTINATION route's saved scroll offset, so a detail page
+/// opened fresh (and left again without scrolling) never inherits a previously-viewed
+/// entity's scroll depth: detail routes (Genre/Album/Artist/Playlist) share ONE viewport key
+/// in the offset registry. Back-navigation restores from the per-entry `NavEntry` snapshot,
+/// not this registry, so it stays correct.
+#[test]
+fn forward_navigation_clears_the_destination_scroll_offset() {
+    let _guard = config::use_test_config_dir();
+    let mut s = State::new(PlayerHandle::offline());
+    // Simulate having scrolled deep into one genre's track list.
+    crate::scroll::record("genre-tracks-scroll", 500.0);
+    assert_eq!(crate::scroll::offset("genre-tracks-scroll"), Some(500.0));
+    // Opening another genre is forward navigation to Route::Genre (same shared key).
+    navigate_to(
+        &mut s,
+        Route::Genre,
+        None,
+        None,
+        Some("Jazz".to_string()),
+        None,
+    );
+    assert_eq!(
+        crate::scroll::offset("genre-tracks-scroll"),
+        Some(0.0),
+        "the destination opens at the top, not the previously-viewed genre's depth"
+    );
+}
+
 /// The shared browse-page search is BOUNDED, not full-width: on a wide
 /// window the search box caps at `SEARCH_MAX_W` rather than stretching edge
 /// to edge (the user-reported "search shouldn't be full width"). Checked on
@@ -13461,7 +13533,7 @@ fn genre_in_page_search_filters_the_track_list() {
         "both tracks show"
     );
     // Type a query that matches only "Blue" (track 1).
-    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_search = rune::TextEdit::new("blue"));
+    rt.update(|st: &mut State, _tx: &mut Tx| st.genre_detail_search = rune::TextEdit::new("blue"));
     rt.frame(0.0);
     assert!(rt.find("track-1").is_some(), "the match stays");
     assert!(

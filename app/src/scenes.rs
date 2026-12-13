@@ -726,7 +726,7 @@ pub(crate) fn scene_demo_artist_list(s: &mut State) {
 /// validate the filter narrowing the list while the header counts stay unfiltered.
 pub(crate) fn scene_demo_genre_search(s: &mut State) {
     scene_demo_genre(s);
-    s.genre_search = rune::TextEdit::new("lantern");
+    s.genre_detail_search = rune::TextEdit::new("lantern");
 }
 // Mobile (narrow-window, content-pane-showing) variants of the detail pages and
 // Settings, so `--snap --size 420x820` renders the responsive content pane rather

@@ -1120,14 +1120,18 @@ fn transport_row(s: &State, p: &Palette, shows_selection: bool) -> El {
             "next",
             t!("player.next").to_string(),
             &icons::SKIP_FORWARD,
-            // Live when there is a real next track, OR when radio-autoplay is on (Next then starts
-            // a radio continuation). Only dead at the end of a non-repeating queue with radio off,
-            // where core's `next` is a no-op.
-            enabled && (s.has_next_track() || s.radio_autoplay),
+            // Live when there is a real next track, OR a radio to re-enter (we returned from
+            // one), OR radio-autoplay is on (Next then starts a continuation). Only dead at the
+            // end of a non-repeating queue with radio off and nothing to resume.
+            enabled && (s.has_next_track() || s.has_radio_to_resume() || s.radio_autoplay),
             p,
             |st: &mut State| {
                 if st.has_next_track() {
                     st.host.send(Command::Next);
+                } else if st.has_radio_to_resume() {
+                    // We returned from a radio to its album; Next re-enters the SAME radio
+                    // (the album<->radio toggle), not a freshly generated, different one.
+                    st.resume_radio();
                 } else if st.radio_autoplay {
                     // End of the queue with radio on: flow into a radio continuation rather than
                     // sit on a dead no-op that keeps the last track playing.

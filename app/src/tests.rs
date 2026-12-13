@@ -16455,6 +16455,33 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         "a small wide scan shows at native size, never upscaled: {img:?}"
     );
 
+    // The stage fills the WHOLE window (so a zoom can reach every edge, no inset crop); the
+    // controls float over it as pinned overlays rather than insetting the image.
+    let stage_rect = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scan-stage"))
+        .expect("the stage renders")
+        .rect;
+    assert!(
+        stage_rect[0] <= 0.5
+            && stage_rect[1] <= 0.5
+            && stage_rect[2] >= win.0 - 1.0
+            && stage_rect[3] >= win.1 - 1.0,
+        "the scan stage fills the whole window: {stage_rect:?}"
+    );
+    for key in [
+        "scan-top-scrim",
+        "scan-bottom-scrim",
+        "scan-left-slot",
+        "scan-right-slot",
+    ] {
+        assert!(
+            rt.find(key).is_some(),
+            "{key} floats over the full-window image"
+        );
+    }
+
     // On the first page the Previous arrow is HIDDEN entirely (not greyed), so there is no dead
     // control to press; Next is present (two scans).
     assert!(

@@ -3973,6 +3973,9 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
         let host = s.host.clone();
         std::thread::spawn(move || config::persist_library_index(&host.local_index_bytes()));
     }
+    // Kick the off-thread album/artist grouping for the fresh library so the next visit to
+    // Albums/Artists is a warm cache hit, not a skeleton (see `prewarm_browse`).
+    prewarm_browse(s);
 }
 
 // ── Missing files review sub-view actions (Task 9) ───────────────────────────
@@ -4517,12 +4520,35 @@ pub(crate) fn apply_partial(s: &mut State, views: Vec<soul_player_host::TrackVie
     if views.len() < s.library.len() {
         return;
     }
+    let was_empty = s.library.is_empty();
     s.library = views;
     // A streaming partial: keep durable cover textures so on-screen covers don't flicker (#534).
     // NOT settled: more partials (and then the terminal `apply_watch`) are still
     // coming, so this must not re-roll the Home seed. Re-rolling here would
     // reshuffle Home's picks on every partial while the scan is still running.
     reapply_sort(s, true, false);
+    // The FIRST content to land (a warm-start publish, or a cold scan's first folder): kick
+    // the off-thread browse grouping now so the first visit to Albums/Artists is warm, not a
+    // skeleton. Only on the empty -> non-empty edge, so a streaming scan does not re-schedule
+    // it on every partial (the terminal `apply_watch` re-warms once the library is settled).
+    if was_empty {
+        prewarm_browse(s);
+    }
+}
+
+/// Kick the off-thread album + artist grouping builds for the CURRENT library, so the first
+/// visit to Albums/Artists is a warm cache hit (an instant grid) instead of a skeleton that
+/// fills in a frame or two later. The `*_ready` accessors schedule the build on the warm pool
+/// and return immediately; `pump_warm` lands it (usually before the user navigates). A no-op
+/// when the warmer is unwired (headless tests / command handlers build synchronously on
+/// demand, so there is nothing to pre-warm) or the library is empty. Cheap on an unchanged
+/// library: `grouped_*_ready` is then a cache hit, scheduling nothing.
+fn prewarm_browse(s: &State) {
+    if !s.warmer.is_wired() || s.library.is_empty() {
+        return;
+    }
+    let _ = s.grouped_albums_ready();
+    let _ = s.grouped_artists_ready();
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources

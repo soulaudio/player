@@ -4447,6 +4447,106 @@ fn e2e_warm_start_publishes_the_library_before_the_rescan() {
     );
 }
 
+/// Warm start + browse pre-warm, end to end through the REAL top-level `view`: a relaunch
+/// publishes the persisted index AND pre-warms the album grouping, so the first visit to
+/// Albums paints the real GRID on the first frame, not a skeleton. The contrast is
+/// `albums::tests::albums_shows_a_skeleton_until_the_off_thread_grouping_lands`, which never
+/// pre-warms and so paints a skeleton first.
+#[test]
+fn e2e_warm_start_prewarms_so_first_albums_nav_is_instant() {
+    use rune::{Env, Runtime, Tx};
+
+    // SESSION 1: scan a small multi-album library, persist its baked index (as the app does).
+    let root = e2e_lib_dir("prewarm");
+    for (f, alb, n) in [
+        ("Alpha/01.flac", "Alpha", "1"),
+        ("Alpha/02.flac", "Alpha", "2"),
+        ("Beta/01.flac", "Beta", "1"),
+        ("Beta/02.flac", "Beta", "2"),
+        ("Gamma/01.flac", "Gamma", "1"),
+    ] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                &format!("ALBUM={alb}"),
+                "ARTIST=Various",
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE=t{n}"),
+            ]),
+        );
+    }
+    let mut s1 = State::new(e2e_host_with_persister());
+    let up = s1
+        .host
+        .set_sources(&[(root.clone(), true)])
+        .expect("first scan");
+    apply_watch(&mut s1, up);
+    assert_eq!(s1.library.len(), 5);
+    config::persist_library_index(&s1.host.local_index_bytes());
+    drop(s1);
+
+    // SESSION 2 (relaunch): fresh host, root configured but NOT scanned; warmer + media wired
+    // as the running app wires them. Mount on Settings (a safe, library-independent route) so
+    // the first frame paints before the warm publish fills the library.
+    let mut s2 = State::new(e2e_host_with_persister());
+    s2.host.configure_sources(&[(root.clone(), true)]);
+    s2.warmer.wire();
+    s2.media.wire(std::sync::Arc::new(|| {}));
+    s2.route = crate::Route::Settings;
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s2, crate::view, (1100.0, 900.0), env);
+    rt.frame(0.0);
+
+    // Startup warm publish (the real op's first step): publishes the library AND, via
+    // `apply_partial`'s empty -> non-empty edge, kicks `prewarm_browse` for the grouping.
+    let publish_roots = vec![root];
+    rt.update(move |s: &mut State, _tx: &mut Tx| {
+        let host = s.host.clone();
+        let _ = warm_publish(&host, &publish_roots, &mut |views| apply_partial(s, views));
+    });
+    assert_eq!(
+        rt.state.library.len(),
+        5,
+        "warm publish populated the library"
+    );
+
+    // Let the PRE-WARMED grouping land (it was scheduled at startup, not on the Albums nav).
+    rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+
+    // Navigate to Albums and paint the FIRST frame: it must be the real grid, not a skeleton.
+    rt.update(|s: &mut State, _tx: &mut Tx| s.route = crate::Route::Albums);
+    rt.frame(1.0);
+
+    let real_cards = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("album-") && k != "album-detail")
+        })
+        .count();
+    let skeletons = rt
+        .elements()
+        .iter()
+        .filter(|e| e.key.as_deref() == Some("skeleton-card"))
+        .count();
+    assert!(
+        real_cards > 0,
+        "the FIRST Albums frame shows the real grid because the grouping was pre-warmed at \
+         startup, got {real_cards} cards"
+    );
+    assert_eq!(
+        skeletons, 0,
+        "no skeleton tiles on the first Albums frame (grouping pre-warmed), got {skeletons}"
+    );
+}
+
 /// On the first v9 launch a pre-v9 single-blob scan cache is backed up (never
 /// decoded) and a legacy path-keyed loudness entry is reconciled, all without
 /// losing a track.

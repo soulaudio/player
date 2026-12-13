@@ -706,18 +706,15 @@ fn track_row_inner(
         // one playing, so re-clicking the current row pauses rather than restarting it. An
         // open context menu dismisses itself via its `on_any_press` and does NOT consume this
         // press, so the same click both closes the menu and plays the row.
-        let cmd = if st.now_playing_id == Some(tid) {
-            Command::TogglePlay
+        if st.now_playing_id == Some(tid) {
+            st.host.send(Command::TogglePlay);
         } else {
-            Command::PlayContext {
-                ids: ids.to_vec(),
-                start,
-            }
-        };
-        // Route through `dispatch_play`: starting this list as a new context
-        // resets the queue and suppresses the end-of-queue radio; a toggle on the
-        // current track is sent as-is.
-        st.dispatch_play(cmd);
+            // Start this list as a new context from the clicked track. `play_track_in_context`
+            // resets the queue, suppresses the end-of-queue radio, and (crucially) seats the
+            // EXACT clicked track even when shuffle is on, where core would otherwise treat the
+            // row index as a play-order position and start the wrong track.
+            st.play_track_in_context(ids.to_vec(), start);
+        }
     })
 }
 

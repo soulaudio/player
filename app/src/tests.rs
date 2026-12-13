@@ -14228,6 +14228,37 @@ fn a_muted_volume_bar_reads_zero_while_an_unmuted_one_reads_the_level() {
     );
 }
 
+/// The volume fill is the value fraction of the FULL track: it reaches the track's
+/// right edge at maximum (no muted gap) and is empty at minimum. Guards #701, where a
+/// knob-center-relative fill stopped a knob-radius short of the edge at max.
+#[test]
+fn the_volume_fill_reaches_the_edge_at_max_and_is_empty_at_min() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let fill_and_track = |vol: f32| -> (f32, f32) {
+        let mut s = State::new(PlayerHandle::recording());
+        s.sidebar_collapsed = false;
+        s.volume = vol;
+        s.muted = false;
+        let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+        for _ in 0..3 {
+            rt.frame(0.0); // let the slider read back its own laid-out width
+        }
+        let ([_, _, fw, _], _) = rt.presented("volume-fill").expect("volume fill");
+        let ([_, _, tw, _], _) = rt.presented("volume-track").expect("volume track");
+        (fw, tw)
+    };
+    let (fw_max, tw) = fill_and_track(1.0);
+    assert!(
+        (fw_max - tw).abs() <= 2.0,
+        "at max the fill ({fw_max:.1}) fills the whole track ({tw:.1}), no right-side gap"
+    );
+    let (fw_min, _) = fill_and_track(0.0);
+    assert!(fw_min <= 2.0, "at min the fill ({fw_min:.1}) is empty");
+}
+
 /// Clicking the now-playing title/artist opens that track's album detail page
 /// (the old app's TrackInfo navigates to the album).
 #[test]

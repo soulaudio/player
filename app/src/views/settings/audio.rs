@@ -286,36 +286,6 @@ pub(crate) fn eq_card(s: &State, p: &Palette, cx: &Cx<State>, mobile: bool) -> E
             )
             .child(profile_bar(s, p)),
     );
-    // Prevent-clipping (auto headroom): when on, the chain pushed to the sink is
-    // attenuated by each EQ unit's combined peak gain so a boost never clips at output
-    // (the transparent foobar2000 / AutoEQ / Roon default). Off trades that safety for
-    // maximum level (useful with external amp headroom).
-    card = card.child(
-        row()
-            .key("eq-headroom-row")
-            .w_full()
-            .center_y()
-            .gap(space::SM)
-            .flex_wrap()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(space::XXS)
-                    .child(
-                        text(t!("settings.eqPreventClipping").to_string())
-                            .font(type_::ITEM)
-                            .color(p.fg),
-                    )
-                    .child(
-                        text(t!("settings.eqPreventClippingDesc").to_string())
-                            .font(type_::CAPTION)
-                            .color(p.text_secondary)
-                            .wrap(),
-                    ),
-            )
-            .child(eq_headroom_toggle(s.eq_auto_headroom, p)),
-    );
     // One expandable unit card per position, in processing order; a drop line marks
     // the GAP the dragged card will land in. Moving a card DOWN (to > from) it lands
     // *after* `to`, so the line sits before `to + 1` (or at the very end); moving it
@@ -593,13 +563,22 @@ pub(crate) fn dsp_card(i: usize, s: &State, p: &Palette, cx: &Cx<State>, mobile:
                 apply_preamp,
                 apply_preamp,
             )));
-        // Body: preamp + parametric response-curve graph + band table. Dimmed when
-        // this unit is disabled.
+        // Per-card auto-headroom ("prevent clipping"): fold a transparent pull-down into
+        // THIS card's preamp so its own boosts can't clip. Per card (not the whole chain),
+        // and independent of the always-on output limiter that guards the final signal.
+        let auto_headroom = s
+            .dsp_units
+            .get(i)
+            .and_then(|u| u.as_eq())
+            .is_none_or(|e| e.auto_headroom);
+        // Body: preamp + prevent-clipping + parametric response-curve graph + band table.
+        // Dimmed when this unit is disabled.
         let body = col()
             .key(format!("eq-body-{i}"))
             .w_full()
             .gap(space::MD)
             .child(preamp_row)
+            .child(eq_card_headroom_row(i, auto_headroom, p))
             .child(crate::views::eq_graph::eq_graph(i, s, p, cx))
             .child(eq_band_editor(i, s, p, mobile));
         let body = if enabled {
@@ -643,9 +622,38 @@ pub(crate) fn dsp_type_options() -> Vec<(String, String)> {
 /// ([`add_dsp_menu`], mounted at the window root). (The dropdown is now light-dismiss,
 /// an outside press / scroll / Escape closes it, so it behaves even anchored deep
 /// in the settings scroll.)
-/// The "prevent clipping (auto headroom)" On/Off toggle shown in the DSP card.
-pub(crate) fn eq_headroom_toggle(on: bool, p: &Palette) -> El {
-    el().key("eq-headroom-toggle")
+/// One EQ card's "prevent clipping (auto headroom)" row: a label + caption + On/Off
+/// toggle, folding a transparent pull-down into THIS card's preamp when on.
+pub(crate) fn eq_card_headroom_row(i: usize, on: bool, p: &Palette) -> El {
+    row()
+        .key(format!("eq-headroom-row-{i}"))
+        .w_full()
+        .center_y()
+        .gap(space::SM)
+        .flex_wrap()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(space::XXS)
+                .child(
+                    text(t!("settings.eqPreventClipping").to_string())
+                        .font(type_::ITEM)
+                        .color(p.fg),
+                )
+                .child(
+                    text(t!("settings.eqPreventClippingDesc").to_string())
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(eq_headroom_toggle(i, on, p))
+}
+
+/// The per-card "prevent clipping (auto headroom)" On/Off toggle for EQ card `i`.
+pub(crate) fn eq_headroom_toggle(i: usize, on: bool, p: &Palette) -> El {
+    el().key(format!("eq-headroom-toggle-{i}"))
         .role("button")
         .label(t!("settings.eqPreventClipping").to_string())
         .focusable(true)
@@ -661,7 +669,7 @@ pub(crate) fn eq_headroom_toggle(on: bool, p: &Palette) -> El {
             })
             .color(if on { p.bg } else { p.fg }),
         )
-        .on_press(move |s: &mut State| set_eq_auto_headroom(s, !s.eq_auto_headroom))
+        .on_press(move |s: &mut State| set_eq_card_auto_headroom(s, i, !on))
 }
 
 pub(crate) fn add_dsp_control(p: &Palette) -> El {

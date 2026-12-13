@@ -8442,9 +8442,9 @@ fn profile_json_round_trips_and_import_appends_disambiguated() {
 fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
     let _g = config::use_test_config_dir();
     let mut s = State::new(PlayerHandle::offline());
-    // This test asserts the pushed chain equals the profile byte-for-byte; auto-headroom
-    // (default on) would attenuate an enabled boosting unit, so turn it off here.
-    s.eq_auto_headroom = false;
+    // This test asserts the pushed chain equals the profile byte-for-byte; per-card
+    // auto-headroom (default on) would attenuate an enabled boosting unit, so these cards
+    // opt out of it (the flag round-trips, so the stored chain matches the pushed one).
     s.profile_set = ProfileSet::new(
         vec![Profile::new(
             "Mastering",
@@ -8452,10 +8452,12 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
                 DspUnit::Eq(EqUnit {
                     preamp_db: -3.5,
                     name: Some("low".into()),
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
                 DspUnit::Eq(EqUnit {
                     preamp_db: 1.0,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 }),
             ]),
@@ -8498,9 +8500,9 @@ fn profile_export_then_import_round_trips_through_a_file_and_goes_live() {
 fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
     let _g = config::use_test_config_dir();
     let mut s = populated_state();
-    // Asserts the engine holds the switched-to chain exactly; auto-headroom (default on)
-    // would attenuate an enabled boosting unit's preamp, so turn it off for this test.
-    s.eq_auto_headroom = false;
+    // Asserts the engine holds the switched-to chain exactly; per-card auto-headroom
+    // (default on) would attenuate an enabled boosting unit's preamp, so these cards opt
+    // out (the flag round-trips, so the stored and pushed chains match).
     s.profile_set = ProfileSet::new(
         vec![
             Profile::new(
@@ -8508,6 +8510,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 0.0,
                     enabled: false,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8516,6 +8519,7 @@ fn switching_profiles_while_playing_pushes_the_new_chain_to_the_engine() {
                 DspChain::new(vec![DspUnit::Eq(EqUnit {
                     preamp_db: 9.0,
                     enabled: true,
+                    auto_headroom: false,
                     ..EqUnit::default()
                 })]),
             ),
@@ -8708,6 +8712,7 @@ fn the_band_table_collapses_within_a_card() {
         bands: soul_player_host::default_bands().to_vec(),
         preamp_db: 0.0,
         enabled: true,
+        auto_headroom: true,
         name: None,
     })];
     s.dsp_expanded = vec![true];

@@ -487,6 +487,79 @@ fn bench_real_nav_first_paint() {
     }
 }
 
+/// WARM-START real-library validation (nav-latency B3): proves the instant relaunch publish
+/// against the real library at `SOUL_MEDIA_BENCH_LIB` (default `E:/audio-library`, READ-ONLY).
+/// Opens it cold once (the first-ever scan), captures its baked index bytes
+/// (`local_index_bytes`, what the app persists), then on a FRESH handle times
+/// `publish_index_bytes` - the warm-start path a relaunch takes - and asserts it reconstructs
+/// the WHOLE library (same track count) reading NO audio files. The win it gates: a relaunch
+/// shows the full library in a few ms instead of waiting out the multi-second rescan.
+/// `bench_real_*` tier: SELF-SKIPS (prints SKIP) when the library is absent, non-gated.
+///   `cargo test -p soul-player-rune --release --bin soul-audio-player bench_real_warm_start -- --ignored --nocapture`.
+#[test]
+#[ignore = "real-library benchmark; run with --release -- --ignored --nocapture"]
+fn bench_real_warm_start() {
+    let root = std::env::var_os("SOUL_MEDIA_BENCH_LIB").map_or_else(
+        || std::path::PathBuf::from("E:/audio-library"),
+        std::path::PathBuf::from,
+    );
+    if !root.is_dir() {
+        eprintln!(
+            "[warm-start real] SKIP: {} absent (set SOUL_MEDIA_BENCH_LIB)",
+            root.display()
+        );
+        return;
+    }
+    let host = PlayerHandle::offline();
+    let t = Instant::now();
+    // `set_sources` (not `open_folder`): it CONFIGURES the root, so `local_index_bytes`
+    // (which reads the configured local roots' baked bytes) returns it, exactly the app's path.
+    let views = match host.set_sources(&[(root.clone(), true)]) {
+        Ok(up) if !up.views.is_empty() => up.views,
+        _ => {
+            eprintln!("[warm-start real] SKIP: could not scan {}", root.display());
+            return;
+        }
+    };
+    let cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let n = views.len();
+    let bytes = host.local_index_bytes();
+    assert!(
+        !bytes.is_empty(),
+        "the scanned library has baked index bytes to persist"
+    );
+
+    // A fresh handle that only KNOWS the persisted bytes (no scan): the relaunch path.
+    let host2 = PlayerHandle::offline();
+    host2.configure_sources(&[(root, true)]);
+    let t = Instant::now();
+    let warm = host2.publish_index_bytes(bytes);
+    let warm_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    crate::perf!(
+        "nav",
+        "warm_start_real",
+        cold_scan_ms = cold_ms,
+        n = n as u64
+    );
+    crate::perf!(
+        "nav",
+        "warm_start_real",
+        warm_publish_ms = warm_ms,
+        n = warm.len() as u64
+    );
+    assert_eq!(
+        warm.len(),
+        n,
+        "warm start publishes the whole library ({n} tracks) from the persisted index alone"
+    );
+    eprintln!(
+        "[warm-start real] {n} tracks: cold scan {cold_ms:.0} ms -> warm publish {warm_ms:.1} ms \
+         ({:.0}x faster to first browse)",
+        cold_ms / warm_ms.max(0.001)
+    );
+}
+
 /// End-to-end 1M-track profiling run. `#[ignore]` (slow: it builds a million
 /// synthetic tracks); run with:
 ///   `cargo test -p soul-player-rune bench_nightly_nav_browse_1m -- --ignored --nocapture`

@@ -3957,6 +3957,17 @@ pub(crate) fn apply_watch(s: &mut State, up: WatchUpdate) {
         .collect();
     s.source_toast_dismissed
         .retain(|k| still_unavailable.contains(k));
+    // Warm-start cache: mirror this authoritative library's local index bytes to disk OFF the
+    // UI thread, so the NEXT launch can publish the library before its rescan runs (see the
+    // startup `warm_publish` path). Best-effort; the bytes already exist in the host's store
+    // (no recompute), this only writes them. This is the terminal update for EVERY path
+    // (startup, a Sources edit, and the live filesystem watcher), so a background change keeps
+    // the cache fresh too. Running app only (`app_handle` set); headless tests exercise persist
+    // / publish directly.
+    if s.app_handle.is_some() {
+        let host = s.host.clone();
+        std::thread::spawn(move || config::persist_library_index(&host.local_index_bytes()));
+    }
 }
 
 // ── Missing files review sub-view actions (Task 9) ───────────────────────────
@@ -4342,7 +4353,8 @@ pub(crate) fn apply_and_save(s: &mut State, up: WatchUpdate) {
     config::save_sources_enabled(&entries);
     // The rescan this mutation triggered already persisted each root's identity
     // durably (persist before publish) and scheduled its metadata flush through the
-    // host's `ScanStatePersister`, so there is nothing to save here any more.
+    // host's `ScanStatePersister`, so there is nothing to save here any more. (The
+    // warm-start index cache is written in `apply_watch`, the terminal update this calls.)
 }
 
 /// Whether to pre-warm the output device at startup (see [`apply_startup_scan`]). Pre-warm
@@ -4410,6 +4422,29 @@ pub(crate) fn scan_in_background(
             Err(e) => on_err(s, e),
         },
     }
+}
+
+/// Warm-start preamble for the startup scan: publish the persisted library index (if any)
+/// for `roots` as the FIRST streaming partial, so the restored library is browsable
+/// immediately instead of waiting for the (warm) rescan that follows. Returns whether it
+/// published anything: `false` on a first-ever launch (no cache) or when the cache is an
+/// unreadable stale format, in which case the subsequent rescan fills the library as usual.
+/// See [`config::load_library_index`] / `PlayerHandle::publish_index_bytes`.
+pub(crate) fn warm_publish(
+    host: &PlayerHandle,
+    roots: &[PathBuf],
+    on_partial: &mut dyn FnMut(Vec<soul_player_host::TrackView>),
+) -> bool {
+    let cached = config::load_library_index(roots);
+    if cached.is_empty() {
+        return false;
+    }
+    let views = host.publish_index_bytes(cached);
+    if views.is_empty() {
+        return false;
+    }
+    on_partial(views);
+    true
 }
 
 /// Like [`scan_in_background`], but STREAMING: `op` is handed an `on_partial` callback
@@ -7480,13 +7515,22 @@ fn main() -> anyhow::Result<()> {
                     .filter(|x| matches!(x.kind, soul_player_host::SourceKind::Local { .. }))
                     .map(|x| x.path.clone())
                     .collect();
+                let warm_roots = local_roots.clone();
                 mark_sources_scanning(s, local_roots);
-                // Streaming: the restored library fills in folder-by-folder as the scan
-                // runs (each folder's partial lands via `apply_partial`), instead of
-                // appearing all at once when the whole scan completes.
+                // Warm start + streaming. FIRST, publish the persisted library index as partial
+                // #0 so the restored library is browsable in ~tens of ms instead of staying an
+                // empty skeleton until the whole rescan finishes: a restored root is WARM (it has
+                // a persisted scan cache), and a warm root emits no streaming previews (its id
+                // reconciliation needs the whole file set), so without this the library only
+                // appears when the rescan completes. THEN the authoritative streaming rescan runs,
+                // reconciling any changes in place. A first-ever launch has no cache, so the warm
+                // publish is a no-op and the COLD scan streams folder-by-folder as before.
                 scan_in_background_streaming(
                     s,
-                    |host, on_partial| host.rescan_sources_streaming(on_partial),
+                    move |host, on_partial| {
+                        warm_publish(host, &warm_roots, on_partial);
+                        host.rescan_sources_streaming(on_partial)
+                    },
                     apply_partial,
                     apply_startup_scan,
                     startup_scan_failed,

@@ -38,6 +38,7 @@ pub mod fingerprint;
 pub mod identify;
 pub mod library;
 pub mod loudness;
+pub mod lyrics_dto;
 pub mod types;
 
 #[cfg(test)]

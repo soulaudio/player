@@ -476,6 +476,27 @@ impl RemoteLibrary {
             SourceResolve::Remote { server, .. } => Some(Arc::clone(server)),
         }
     }
+
+    /// The remote server and the server-local track id to address compound
+    /// aggregate `id` by, or `None` when `id` is a LOCAL track (or unknown, or
+    /// no remotes are configured). Mirrors the id mapping
+    /// [`open_decoder`](Self::open_decoder) uses to stream a remote track: it
+    /// splits the aggregate source off the compound id and re-packs the track's
+    /// server-local id (`pack(j, local)`). Lets the host route a lyrics fetch for
+    /// a remote track straight to its owning server, the per-track analogue of
+    /// what [`server_for_source`](Self::server_for_source) does for an album.
+    #[must_use]
+    pub fn remote_target(&self, id: u32) -> Option<(Arc<RemoteServer>, u32)> {
+        let located = self.lib.locate(id)?;
+        match self.resolve.get(located.source)? {
+            SourceResolve::Local => None,
+            SourceResolve::Remote { server, base } => {
+                let (_, local) = unpack(id);
+                let j = u32::try_from(located.source.checked_sub(*base)?).ok()?;
+                Some((Arc::clone(server), pack(j, local)))
+            }
+        }
+    }
 }
 
 impl TrackSource for RemoteLibrary {
@@ -1078,6 +1099,50 @@ pub fn fetch_thumb(
         server,
         &format!("/v0/thumb/{source_uid:016x}/{album_uid}/{slot}?size={size}"),
     )
+}
+
+/// Fetch the parsed lyrics for remote track `track_id` from `server`
+/// (`GET /v0/track/{track_id}/lyrics`). `Ok(None)` when the track has no lyrics
+/// (the server answers `404`); `Ok(Some(..))` with the parsed set otherwise.
+/// Same bearer-auth + refresh-on-`401`-retry contract as [`fetch_authed_bytes`];
+/// any other non-success status is an `Err`. `track_id` is the id the server's
+/// OWN catalog knows the track by (what [`RemoteLibrary::remote_target`]
+/// re-packs from a compound aggregate id), the same id `/v0/track/{id}` streams.
+pub fn fetch_lyrics(
+    server: &RemoteServer,
+    track_id: u32,
+) -> anyhow::Result<Option<soul_player_backend::lyrics_dto::LyricsDto>> {
+    let once = || -> anyhow::Result<Option<soul_player_backend::lyrics_dto::LyricsDto>> {
+        let endpoint = format!("{}/v0/track/{track_id}/lyrics", server.url);
+        let response = http_client(HTTP_REQUEST_TIMEOUT)
+            .get(&endpoint)
+            .bearer_auth(server.access_token())
+            .send()
+            .with_context(|| format!("GET {endpoint}"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Unauthorized.into());
+        }
+        // A track with no lyrics is a clean "none", not an error.
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            bail!("GET {endpoint} failed: {}", response.status());
+        }
+        let bytes = response
+            .bytes()
+            .with_context(|| format!("reading lyrics body from {endpoint}"))?;
+        let dto = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decoding lyrics JSON from {endpoint}"))?;
+        Ok(Some(dto))
+    };
+    match once() {
+        Err(e) if e.chain().any(|c| c.is::<Unauthorized>()) => {
+            server.refresh_access()?;
+            once()
+        }
+        other => other,
+    }
 }
 
 /// `GET {server.url}{path}` with the bearer token, returning the body bytes.
@@ -1944,6 +2009,61 @@ mod tests {
             got.bytes, PNG_1X1,
             "the exact remote side-file bytes round-trip through /v0/side"
         );
+    }
+
+    /// A remote track with a paired `.lrc` surfaces its parsed, line-synced
+    /// lyrics through `PlayerHandle::lyrics_for`, end to end: the host resolves
+    /// the compound id to the owning server, fetches `/v0/track/{id}/lyrics`, and
+    /// parses the JSON back into the same `Lyrics` a local track would yield.
+    #[test]
+    fn lyrics_for_fetches_remote_sidecar_lyrics_through_v0_track_lyrics() {
+        let root = tempfile::tempdir().expect("album library root");
+        let album = root.path().join("The Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::copy(testdata_dir().join("tone.flac"), album.join("01.flac")).unwrap();
+        fs::write(
+            album.join("01.lrc"),
+            "[ti:Remote Title]\n[00:01.00]First line\n[00:05.50]Second line\n",
+        )
+        .unwrap();
+
+        let server = start_server_over(vec![root.path().to_path_buf()]);
+        let handle = crate::PlayerHandle::offline();
+        handle
+            .add_remote_source_with_tokens(&server.url, login_as_test_user(&server))
+            .expect("connect the host to the remote server");
+
+        let track_id = handle
+            .views()
+            .into_iter()
+            .find(|v| v.remote_source.is_some())
+            .expect("the synced remote track")
+            .id;
+
+        let lyrics = handle.lyrics_for(track_id).expect("remote lyrics");
+        assert!(lyrics.is_synced(), "the .lrc is line-synced");
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].time_ms, Some(1000));
+        assert_eq!(lyrics.lines[0].text, "First line");
+        assert_eq!(lyrics.lines[1].time_ms, Some(5500));
+        assert_eq!(lyrics.meta.title.as_deref(), Some("Remote Title"));
+    }
+
+    /// A remote track with no lyrics (no paired side file, no embedded tag)
+    /// yields `None`: the server's `404` becomes a clean "no lyrics", not an
+    /// error or a panic.
+    #[test]
+    fn lyrics_for_of_a_remote_track_without_lyrics_is_none() {
+        // `remote_album_host`'s track has a cover but no `.lrc` and no embedded
+        // lyric tag, so its lyrics are absent.
+        let (_root, _server, host, _album, _index) = remote_album_host();
+        let track_id = host
+            .views()
+            .into_iter()
+            .find(|v| v.remote_source.is_some())
+            .expect("the synced remote track")
+            .id;
+        assert!(host.lyrics_for(track_id).is_none());
     }
 
     #[test]

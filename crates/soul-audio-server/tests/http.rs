@@ -964,6 +964,125 @@ async fn track_streams_a_multi_chunk_range_byte_identical() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// GET /v0/track/{id}/lyrics (synced lyrics for a remote source)
+// ---------------------------------------------------------------------------
+
+/// A line-synced `.lrc` with title/artist tags, paired to a track by basename.
+/// The server parses it through the same lyrics path a local player uses, so
+/// the wire JSON carries the parsed lines and meta.
+const SYNCED_LRC: &str =
+    "[ti:Test Title]\n[ar:Test Artist]\n[00:01.00]First line\n[00:05.50]Second line\n";
+
+/// A one-track library root whose single `01.flac` optionally has a paired
+/// `01.lrc`. Returns a router over it and the catalog id of the track; the temp
+/// dirs are kept alive by the returned guard.
+struct LyricsFixture {
+    router: Router,
+    track_id: u32,
+    _root: tempfile::TempDir,
+    _aux: tempfile::TempDir,
+}
+
+fn lyrics_fixture(with_lrc: bool) -> LyricsFixture {
+    let root = tempfile::tempdir().unwrap();
+    let aux = tempfile::tempdir().unwrap();
+    let album_dir = root.path().join("The Album");
+    std::fs::create_dir_all(&album_dir).unwrap();
+    std::fs::copy(testdata_dir().join("tone.flac"), album_dir.join("01.flac")).unwrap();
+    if with_lrc {
+        std::fs::write(album_dir.join("01.lrc"), SYNCED_LRC).unwrap();
+    }
+
+    let roots = vec![root.path().to_path_buf()];
+    let index = SwappableIndex::scan(roots.clone()).expect("scan");
+    let track_id = (0..64u32)
+        .find(|&id| index.locate(id).is_some())
+        .expect("one track in the fixture");
+
+    let users = FileUsers::open(&aux.path().join("users.json")).expect("open user store");
+    users.add_user("u", "p", &[]).expect("seed test user");
+    let services = Arc::new(Services {
+        index,
+        media: FsMedia,
+        users,
+    });
+    let signer = Arc::new(
+        Signer::load_or_create(
+            &aux.path().join("signer"),
+            "http://test.invalid".to_string(),
+        )
+        .expect("signer"),
+    );
+    let roots_store = test_roots_store(aux.path(), roots);
+    let state = AppState::new(
+        services,
+        signer,
+        "http://test.invalid".to_string(),
+        3600,
+        roots_store,
+    );
+    LyricsFixture {
+        router: native::router(state),
+        track_id,
+        _root: root,
+        _aux: aux,
+    }
+}
+
+impl LyricsFixture {
+    async fn get_lyrics(&self, auth: Option<&str>) -> axum::response::Response {
+        let mut builder = Request::builder().uri(format!("/v0/track/{}/lyrics", self.track_id));
+        if let Some(token) = auth {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        self.router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+/// A track with a paired `.lrc` serves its parsed, line-synced lyrics as JSON:
+/// each line carries its millisecond timestamp and the LRC tags surface as meta.
+#[tokio::test]
+async fn track_lyrics_serves_parsed_synced_lyrics() {
+    let fixture = lyrics_fixture(true);
+    let token = login(&fixture.router).await;
+
+    let response = fixture.get_lyrics(Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(body["kind"], "line_synced");
+    let lines = body["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(body["lines"][0]["time_ms"], 1000);
+    assert_eq!(body["lines"][0]["text"], "First line");
+    assert_eq!(body["lines"][1]["time_ms"], 5500);
+    assert_eq!(body["meta"]["title"], "Test Title");
+    assert_eq!(body["meta"]["artist"], "Test Artist");
+}
+
+/// A track with no paired side file and no embedded lyric tag answers 404, so a
+/// remote client cleanly shows "no lyrics" rather than reading an empty body.
+#[tokio::test]
+async fn track_lyrics_404_when_the_track_has_none() {
+    let fixture = lyrics_fixture(false);
+    let token = login(&fixture.router).await;
+
+    let response = fixture.get_lyrics(Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// Lyrics require auth, like every other `/v0` media route: no bearer token -> 401.
+#[tokio::test]
+async fn track_lyrics_requires_auth() {
+    let fixture = lyrics_fixture(true);
+    let response = fixture.get_lyrics(None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// A POST /authorize carrying a peer address, as the real server supplies via
 /// `into_make_service_with_connect_info`. Tests insert it manually since
 /// `oneshot` has no connection behind it.

@@ -8,6 +8,16 @@ pub trait IndexPort: Send + Sync {
     /// Resolve a track id to the local file path to stream, or `None` if unknown.
     fn locate(&self, track_id: u32) -> Option<std::path::PathBuf>;
 
+    /// The parsed lyrics for track `track_id` (a paired `.lrc`/`.txt` side file,
+    /// else the embedded lyric tag), as the serde wire DTO a remote client
+    /// deserializes, or `None` when the track has none or the id is unknown.
+    /// Reads and parses a side file off disk. The default is `None`, for a port
+    /// with no catalog behind it; the catalog-backed implementation overrides it.
+    fn lyrics_for(&self, track_id: u32) -> Option<soul_player_backend::lyrics_dto::LyricsDto> {
+        let _ = track_id;
+        None
+    }
+
     /// The baked catalog bytes and the version they belong to, read together.
     /// The default reads the two separately; a swappable implementation MUST
     /// override this to load a single snapshot so bytes and version agree.

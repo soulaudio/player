@@ -500,6 +500,24 @@ pub(crate) fn cover_request(s: &State, id: u32) -> MediaRequest {
     let Some(t) = s.track(id) else {
         return MediaRequest::Generated(generated_seed_for_track(s, id).unwrap_or(0));
     };
+    // A user-set custom album cover ("Edit Artwork") wins over the embedded/generated art on EVERY
+    // surface that resolves a cover by track id -- the queue, the track rows, the Now Playing bar +
+    // hero, and the full-screen viewer -- the same edited cover the album grid card and detail hero
+    // already show from `custom_path`. Routed through the album's ONE durable `Custom` key so every
+    // surface shares a single cache entry (like `AlbumCover`). Gated on `has_custom` first, since
+    // core returns `Failed` for a `Custom` request with nothing set. Checked BEFORE the art-less
+    // short-circuit below so an album whose tracks have NO embedded art but a user cover still shows
+    // it (issue #721: "edited album cover doesnt show in queue ... albums with no cover image").
+    if let Some(a) = t.album_ref {
+        let entity =
+            crate::views::detail_page::entity_of_album(&crate::covers::AlbumIdentity::Uid {
+                source_uid: a.source_uid,
+                album_uid: a.album_uid,
+            });
+        if s.media.has_custom(&entity) {
+            return MediaRequest::Custom(entity);
+        }
+    }
     // A genuinely art-less LOCAL track (decode-free flag), or any track a prior probe confirmed
     // art-less, goes STRAIGHT to the seeded generated gradient -- no probe decode, no flash.
     let known_art_less =

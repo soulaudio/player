@@ -89,6 +89,11 @@ pub(crate) struct AlbumPage {
     pub(crate) album: Album,
     pub(crate) discs: Vec<soul_player_host::DiscSection>,
     pub(crate) play_ids: std::rc::Rc<[u32]>,
+    /// The ids in `discs` the user has hidden from this album (Spotify's "Hide
+    /// this song"): still rendered (greyed, inert), but absent from `play_ids`,
+    /// so the album's Play-All / row click / auto-advance skip them. Empty for
+    /// an album with nothing hidden (the common case).
+    pub(crate) hidden: std::collections::HashSet<u32>,
     pub(crate) total_secs: f64,
 }
 
@@ -351,7 +356,10 @@ pub(crate) fn album_card(
 ) -> El {
     // The right-click menu's play context + artwork target (cloned so the outer
     // handler stays `Fn`, like the track row's menu above).
-    let menu_ids = a.ids.clone();
+    // The album's play context with any tracks hidden from it removed, so playing
+    // the album from its card (Play / Shuffle / queue) skips them just as the
+    // detail page's Play-All does.
+    let menu_ids = s.album_play_ids(a);
     // The album's identity (for Edit artwork; a title-only / unlocated album is shared by
     // every same-title album, so the menu hides the item), artist (for Go to artist), and
     // whether it is remote (hides Open folder).
@@ -376,7 +384,7 @@ pub(crate) fn album_card(
             album: a.album_ref,
             cover_override: s.media.custom_path(&entity_of_album(&a.identity)),
             circular: false,
-            play_ids: a.ids.clone(),
+            play_ids: menu_ids.clone(),
             remote_source: a.remote_source.clone(),
         },
         card_w,
@@ -878,7 +886,11 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // the hero) nor artist / album columns (both are constant across the album). The
     // `number` is set per row below; the width-gated columns follow the detail pane.
     let width = detail_row_width(cx, "album-detail");
-    let row_spec = |number: u16| TrackRow {
+    // `album_hidden` drives the row's "Hide / Show in album" menu item and its
+    // greyed, inert styling: `Some(false)` is a normal (hideable) album row,
+    // `Some(true)` a hidden one. Always `Some(..)` here (every row belongs to the
+    // open album); only non-album surfaces pass `None` (no such item).
+    let row_spec = |number: u16, album_hidden: Option<bool>| TrackRow {
         show_cover: false,
         number: TrackNumber::Explicit(number as u32),
         // Show the per-track artist column: surfaces featured guests and per-track
@@ -887,10 +899,13 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         show_artist: true,
         show_album: false,
         width,
+        album_hidden,
     };
     let show_disc_headers = album.disc_count > 1 && page.discs.len() > 1;
     let mut list = col().key("album-tracks").role("list").gap(space::XXS);
-    // `i` indexes `play_ids`: it advances only for rows actually added.
+    // `i` indexes `play_ids`: it advances only for the rows actually in it, i.e.
+    // the non-hidden rows (hidden rows are rendered but excluded from `play_ids`),
+    // so a non-hidden row's start index can never drift from what it shows.
     let mut i = 0usize;
     for d in &page.discs {
         if show_disc_headers {
@@ -898,17 +913,34 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         }
         for &(id, number) in &d.rows {
             if let Some(t) = s.track(id) {
-                list = list.child(track_row(
-                    s,
-                    p,
-                    t,
-                    &page.play_ids,
-                    i,
-                    &row_spec(number),
-                    scale,
-                    &format!("track-{}", t.id),
-                ));
-                i += 1;
+                let key = format!("track-{}", t.id);
+                if page.hidden.contains(&id) {
+                    // A hidden row: greyed and non-playing, with its own single-track
+                    // context so its menu's Play acts on just itself, not `play_ids`.
+                    let own: std::rc::Rc<[u32]> = std::rc::Rc::from([id]);
+                    list = list.child(track_row(
+                        s,
+                        p,
+                        t,
+                        &own,
+                        0,
+                        &row_spec(number, Some(true)),
+                        scale,
+                        &key,
+                    ));
+                } else {
+                    list = list.child(track_row(
+                        s,
+                        p,
+                        t,
+                        &page.play_ids,
+                        i,
+                        &row_spec(number, Some(false)),
+                        scale,
+                        &key,
+                    ));
+                    i += 1;
+                }
             }
         }
     }
@@ -919,7 +951,11 @@ pub fn album_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .padding(space::PANE)
             .on_scroll_offset(|at| crate::scroll::record("album-detail-content", at.offset[1]))
             .child(hero)
-            .child(track_header_row(p, &row_spec(0), s.show_loudness_columns))
+            .child(track_header_row(
+                p,
+                &row_spec(0, None),
+                s.show_loudness_columns,
+            ))
             .child(list)
             // The album's side-image "Scans" gallery below the tracklist. Its model
             // (`host.album_side_views` + build) is resolved OFF the UI thread (F-P1), so

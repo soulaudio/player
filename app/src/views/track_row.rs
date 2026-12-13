@@ -56,6 +56,11 @@ pub(crate) struct TrackRow {
     pub(crate) show_album: bool,
     /// Column-gating tier from the pane width.
     pub(crate) width: RowWidth,
+    /// The row's "hidden from album" state, set only by the album detail page:
+    /// `None` on every other surface (no such menu item, never dimmed),
+    /// `Some(false)` a normal album row (offers "Hide from album"), `Some(true)` a
+    /// hidden one (greyed and non-playing, offers "Show in album").
+    pub(crate) album_hidden: Option<bool>,
 }
 
 /// The column-gating tier for a DETAIL page's track table (Genre / Album / Artist), from
@@ -231,6 +236,9 @@ pub(crate) fn track_row(
                 TrackNumber::RowIndex => (0u8, 0u32),
                 TrackNumber::Explicit(n) => (1u8, n),
             },
+            // Rebuild when a row is hidden / shown so it greys (or un-greys) and its
+            // menu item flips, even though the library and playback are unchanged.
+            spec.album_hidden,
         ),
     );
     rune::memo(row_key.to_string(), version, move || {
@@ -381,6 +389,14 @@ fn track_row_inner(
     note_track_row_build();
     let compact = spec.width == RowWidth::Compact;
     let playing = s.now_playing_id == Some(t.id);
+    // A row hidden from its album: greyed (`fx::DISABLED` opacity) and inert (no
+    // row-click play, no hover play glyph, no pointer affordance), the way Spotify
+    // greys a hidden track. Its ⋯ / right-click menu still works (to offer "Show
+    // in album"). Only the album detail page ever sets this (`Some(true)`).
+    let dimmed = spec.album_hidden == Some(true);
+    // Copied out of the borrow so the `move` menu closures can own it; carried into
+    // the menu target so the menu offers the "Hide / Show in album" item.
+    let album_hidden = spec.album_hidden;
     // Share the ONE play-context list by `Rc`, never a per-row `Vec` copy: a Tracks /
     // genre page's context can be the whole (up to million-entry) visible set, and every
     // built row would otherwise clone it (here and once per menu trigger). Each closure
@@ -474,10 +490,15 @@ fn track_row_inner(
         .center_y()
         .px(space::MD)
         .py(space::SM)
-        .radius(radius::SM)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS));
+        .radius(radius::SM);
+    // A hidden row does not play, so it drops the pointer cursor and hover/press
+    // washes (its ⋯ button keeps its own) and reads as inert; a normal row keeps them.
+    if !dimmed {
+        r = r
+            .cursor(Cursor::Pointer)
+            .hover(p.fg.alpha(fx::HOVER))
+            .press(p.fg.alpha(fx::PRESS));
+    }
     if playing {
         // The now-playing row keeps a persistent accent wash, as the old app's
         // TrackList `isCurrentTrack ? bg-accent/20`.
@@ -506,35 +527,41 @@ fn track_row_inner(
         };
         // Visible at rest, fades out on hover; hidden outright while this row plays (the
         // glyph takes over). Kept in flow (opacity, not removal) so the cell never resizes.
+        // Visible at rest, fades out on hover; hidden outright while this row plays
+        // (the glyph takes over). A hidden/inert row has no play glyph, so its number
+        // stays fully visible and never fades.
         let number = text(format!("{n}"))
             .key(format!("track-num-{}", t.id))
             .font(type_::ITEM)
             .color(p.text_secondary)
             .align(Align::Center)
-            .group_opacity(if playing { 0.0 } else { 1.0 }, 0.0);
-        // PAUSE/PLAY in accent while this row plays (shown at rest and on hover); else a
-        // PLAY button that only reveals on hover. Pinned over the cell so it shares the
-        // number's box with no layout shift.
-        let glyph = if playing && s.playing {
-            &icons::PAUSE
-        } else {
-            &icons::PLAY
-        };
-        let mut glyph_overlay = el()
-            .key(format!("track-play-{}", t.id))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .group_opacity(if playing && !dimmed { 0.0 } else { 1.0 }, 0.0);
+        let mut lead = el()
+            .key(format!("track-lead-{}", t.id))
+            .w(28.0)
             .center()
-            .child(icon(glyph, 16.0).color(if playing { p.accent } else { p.fg }));
-        if !playing {
-            glyph_overlay = glyph_overlay.group_opacity(0.0, 1.0);
-        }
-        r = r.child(
-            el().key(format!("track-lead-{}", t.id))
-                .w(28.0)
+            .child(number);
+        // The PLAY/PAUSE glyph overlay, omitted for an inert (hidden) row, which does
+        // not play on click. PAUSE in accent while this row plays (shown at rest and
+        // on hover); else a PLAY button that only reveals on hover. Pinned over the
+        // cell so it shares the number's box with no layout shift.
+        if !dimmed {
+            let glyph = if playing && s.playing {
+                &icons::PAUSE
+            } else {
+                &icons::PLAY
+            };
+            let mut glyph_overlay = el()
+                .key(format!("track-play-{}", t.id))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
-                .child(number)
-                .child(glyph_overlay),
-        );
+                .child(icon(glyph, 16.0).color(if playing { p.accent } else { p.fg }));
+            if !playing {
+                glyph_overlay = glyph_overlay.group_opacity(0.0, 1.0);
+            }
+            lead = lead.child(glyph_overlay);
+        }
+        r = r.child(lead);
     }
     r = r.child(title_col);
     // A subtle cloud badge for a track streaming from a remote source;
@@ -608,7 +635,7 @@ fn track_row_inner(
             r = r.child(lufs_cell(t, p));
         }
     }
-    r
+    let r = r
         // The Spotify-style "more" (⋯) button: the single affordance replacing the
         // old inline `+`. It is transparent at rest (`group_opacity`) and fades in
         // while the row is hovered or keyboard-focused (the row is a
@@ -643,6 +670,7 @@ fn track_row_inner(
                                 remote: more_remote,
                                 artist: more_artist.clone(),
                                 album: more_album.clone(),
+                                album_hidden,
                             },
                         },
                     );
@@ -662,28 +690,35 @@ fn track_row_inner(
                         remote: rc_remote,
                         artist: artist_nav.clone(),
                         album: album_nav.clone(),
+                        album_hidden,
                     },
                 },
             );
-        })
-        .on_press(move |st: &mut State| {
-            // Clicking the row plays that track, or toggles pause/resume when it is already the
-            // one playing, so re-clicking the current row pauses rather than restarting it. An
-            // open context menu dismisses itself via its `on_any_press` and does NOT consume this
-            // press, so the same click both closes the menu and plays the row.
-            let cmd = if st.now_playing_id == Some(tid) {
-                Command::TogglePlay
-            } else {
-                Command::PlayContext {
-                    ids: ids.to_vec(),
-                    start,
-                }
-            };
-            // Route through `dispatch_play`: starting this list as a new context
-            // resets the queue and suppresses the end-of-queue radio; a toggle on the
-            // current track is sent as-is.
-            st.dispatch_play(cmd);
-        })
+        });
+    // A hidden row is inert: clicking it does nothing (it is excluded from the album's
+    // play context, so there is no row to start), only its menu can act on it. Every
+    // other row plays on click. The whole hidden row is greyed with `fx::DISABLED`.
+    if dimmed {
+        return r.opacity(fx::DISABLED);
+    }
+    r.on_press(move |st: &mut State| {
+        // Clicking the row plays that track, or toggles pause/resume when it is already the
+        // one playing, so re-clicking the current row pauses rather than restarting it. An
+        // open context menu dismisses itself via its `on_any_press` and does NOT consume this
+        // press, so the same click both closes the menu and plays the row.
+        let cmd = if st.now_playing_id == Some(tid) {
+            Command::TogglePlay
+        } else {
+            Command::PlayContext {
+                ids: ids.to_vec(),
+                start,
+            }
+        };
+        // Route through `dispatch_play`: starting this list as a new context
+        // resets the queue and suppresses the end-of-queue radio; a toggle on the
+        // current track is sent as-is.
+        st.dispatch_play(cmd);
+    })
 }
 
 /// Uppercase column-header labels over the Tracks table (the old app's
@@ -809,6 +844,7 @@ mod tests {
         show_artist: true,
         show_album: true,
         width: RowWidth::Wide,
+        album_hidden: None,
     };
 
     /// The Album-detail spec: no cover (the album's own art is the hero), an explicit
@@ -819,6 +855,7 @@ mod tests {
         show_artist: false,
         show_album: false,
         width: RowWidth::Wide,
+        album_hidden: Some(false),
     };
 
     fn probe_track() -> TrackView {

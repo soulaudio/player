@@ -105,7 +105,12 @@ fn flatten(groups: Vec<Vec<Entry>>) -> Vec<Entry> {
 /// A track's menu: playback, Add to playlist, navigation (Go to artist / album, each only when
 /// the track carries that metadata), then the file group (Open containing folder), OMITTED for a
 /// remote track.
-fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entry> {
+fn track_menu_items(
+    remote: bool,
+    has_artist: bool,
+    has_album: bool,
+    album_hidden: Option<bool>,
+) -> Vec<Entry> {
     let mut nav = Vec::new();
     if has_artist {
         nav.push(go_to_artist_item());
@@ -117,6 +122,22 @@ fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entr
             &icons::DISC,
         ));
     }
+    // "Hide from album" / "Show in album", only on the album detail page (where
+    // `album_hidden` is `Some(..)`); its own group, between navigation and the
+    // file group, mirroring Spotify's placement.
+    let hide = match album_hidden {
+        Some(false) => vec![item(
+            "hide-from-album",
+            t!("track.hideFromAlbum").to_string(),
+            &icons::EYE_OFF,
+        )],
+        Some(true) => vec![item(
+            "show-in-album",
+            t!("track.showInAlbum").to_string(),
+            &icons::EYE,
+        )],
+        None => Vec::new(),
+    };
     let folder = if remote {
         Vec::new()
     } else {
@@ -126,6 +147,7 @@ fn track_menu_items(remote: bool, has_artist: bool, has_album: bool) -> Vec<Entr
         playback_group(false),
         vec![add_to_playlist_item()],
         nav,
+        hide,
         folder,
     ])
 }
@@ -183,8 +205,9 @@ fn menu_items(target: &MenuTarget) -> Vec<Entry> {
             remote,
             artist,
             album,
+            album_hidden,
             ..
-        } => track_menu_items(*remote, artist.is_some(), album.is_some()),
+        } => track_menu_items(*remote, artist.is_some(), album.is_some(), *album_hidden),
         MenuTarget::Album {
             remote,
             artist,
@@ -246,6 +269,11 @@ pub(crate) enum MenuTarget {
         remote: bool,
         artist: Option<String>,
         album: Option<AlbumRef>,
+        /// The track's "hidden from album" state when this menu was opened from the
+        /// album detail page, else `None`: `None` shows no hide/show item (every
+        /// other surface), `Some(false)` shows "Hide from album", `Some(true)"`
+        /// shows "Show in album". See [`crate::views::track_row::TrackRow`].
+        album_hidden: Option<bool>,
     },
     Album {
         ids: Rc<[u32]>,
@@ -468,6 +496,16 @@ fn run_item(st: &mut State, id: &str) {
                 crate::navigate_to(st, crate::Route::Album, Some(a), None, None, None);
             }
         }
+        "hide-from-album" => {
+            if let MenuTarget::Track { id, .. } = &target {
+                st.toggle_album_hidden(*id, true);
+            }
+        }
+        "show-in-album" => {
+            if let MenuTarget::Track { id, .. } = &target {
+                st.toggle_album_hidden(*id, false);
+            }
+        }
         "open-folder" => {
             // The track (or the album's first track) whose PARENT folder to reveal.
             let tid = match &target {
@@ -513,11 +551,12 @@ mod tests {
             .collect()
     }
 
-    /// A local track with full metadata shows every item, in canonical order.
+    /// A local track with full metadata shows every item, in canonical order. Off the
+    /// album detail page (`album_hidden = None`) there is no hide/show item.
     #[test]
     fn local_track_shows_the_full_menu_in_order() {
         assert_eq!(
-            item_ids(&track_menu_items(false, true, true)),
+            item_ids(&track_menu_items(false, true, true, None)),
             vec![
                 "play",
                 "play-next",
@@ -533,7 +572,7 @@ mod tests {
     /// A remote / streaming track hides the file-ops group (there is no local file).
     #[test]
     fn remote_track_hides_open_folder() {
-        let items = item_ids(&track_menu_items(true, true, true));
+        let items = item_ids(&track_menu_items(true, true, true, None));
         assert!(
             !items.contains(&"open-folder"),
             "no file ops on a remote track"
@@ -544,8 +583,30 @@ mod tests {
     /// Navigation items appear only when the track carries that metadata.
     #[test]
     fn navigation_items_follow_metadata() {
-        assert!(!item_ids(&track_menu_items(false, false, true)).contains(&"go-to-artist"));
-        assert!(!item_ids(&track_menu_items(false, true, false)).contains(&"go-to-album"));
+        assert!(!item_ids(&track_menu_items(false, false, true, None)).contains(&"go-to-artist"));
+        assert!(!item_ids(&track_menu_items(false, true, false, None)).contains(&"go-to-album"));
+    }
+
+    /// Only an album-detail track menu (`album_hidden = Some(..)`) carries the
+    /// hide/show item, and it is exactly one of the two: "Hide from album" for a
+    /// visible row, "Show in album" for a hidden one. Every other surface (`None`)
+    /// has neither.
+    #[test]
+    fn hide_show_item_only_on_album_detail_and_reflects_state() {
+        let off_album = item_ids(&track_menu_items(false, true, true, None));
+        assert!(!off_album.contains(&"hide-from-album") && !off_album.contains(&"show-in-album"));
+
+        let visible = item_ids(&track_menu_items(false, true, true, Some(false)));
+        assert!(
+            visible.contains(&"hide-from-album") && !visible.contains(&"show-in-album"),
+            "a visible album row offers Hide, not Show: {visible:?}"
+        );
+
+        let hidden = item_ids(&track_menu_items(false, true, true, Some(true)));
+        assert!(
+            hidden.contains(&"show-in-album") && !hidden.contains(&"hide-from-album"),
+            "a hidden album row offers Show, not Hide: {hidden:?}"
+        );
     }
 
     /// The album menu: playback, add-to-playlist, go-to-artist, open-folder, edit-artwork. No
@@ -610,7 +671,7 @@ mod tests {
         );
         assert_eq!(&item_ids(&artist_menu_items())[..2], ["play", "shuffle"]);
         assert_eq!(&item_ids(&playlist_menu_items())[..2], ["play", "shuffle"]);
-        assert!(!item_ids(&track_menu_items(false, true, true)).contains(&"shuffle"));
+        assert!(!item_ids(&track_menu_items(false, true, true, None)).contains(&"shuffle"));
     }
 
     /// Picking Shuffle on an entity menu sends `PlayShuffled` with that entity's context ids (the
@@ -643,7 +704,7 @@ mod tests {
     /// exactly one separator, interior.
     #[test]
     fn separators_are_only_between_groups() {
-        let entries = track_menu_items(true, false, false);
+        let entries = track_menu_items(true, false, false, None);
         let sep_positions: Vec<usize> = entries
             .iter()
             .enumerate()

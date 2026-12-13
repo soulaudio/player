@@ -50,6 +50,7 @@ mod app_location;
 mod arch_tests;
 mod config;
 mod covers;
+mod hidden;
 mod history;
 #[cfg(test)]
 mod i18n_tests;
@@ -875,6 +876,12 @@ struct State {
     /// ([`playlists::PlaylistStore::load`]). Every mutation
     /// (create/rename/delete/reorder) persists through the store itself.
     playlists: playlists::PlaylistStore,
+    /// Tracks the user has hidden from a specific album's tracklist (Spotify's
+    /// "Hide this song"), loaded from the on-disk store at startup
+    /// ([`hidden::HiddenStore::load`]). A hidden track keeps its (greyed, inert)
+    /// album row but is dropped from the album's play context; it plays normally
+    /// everywhere else. Each hide/show persists through the store itself.
+    hidden: hidden::HiddenStore,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1722,6 +1729,9 @@ impl State {
         // Load user-created playlists from the on-disk store (empty store if none
         // exist yet, or the folder hasn't been created).
         let playlists = playlists::PlaylistStore::load();
+        // Load the per-album "hidden from album" set from its own on-disk store
+        // (empty if nothing has been hidden yet).
+        let hidden = hidden::HiddenStore::load();
         // Load the persisted listening-history log (if any), pruning anything
         // older than the configured retention window. Disabled by default
         // (opt-in via Settings -> Music Data); a disabled store is inert.
@@ -1798,6 +1808,7 @@ impl State {
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
+            hidden,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -2511,19 +2522,109 @@ impl State {
         let album = views::albums::resolve_album(&albums, r)?.clone();
         let members: Vec<&TrackView> = album.ids.iter().filter_map(|id| self.track(*id)).collect();
         let discs = soul_player_host::album_tracklist(&members);
+        // The tracks the user has hidden from THIS album: kept in `discs` (still
+        // shown, greyed) but dropped from `play_ids`, so Play-All, a row click,
+        // and auto-advance all skip them while they still play elsewhere.
+        let hidden = self.album_hidden_ids(&album.identity, &album.ids);
         let play_ids: std::rc::Rc<[u32]> = discs
             .iter()
             .flat_map(|d| d.rows.iter().map(|row| row.0))
+            .filter(|id| !hidden.contains(id))
             .collect();
         let total_secs = members.iter().map(|t| t.duration_secs).sum();
         let page = std::rc::Rc::new(views::albums::AlbumPage {
             album,
             discs,
             play_ids,
+            hidden,
             total_secs,
         });
         *self.album_page_cache.borrow_mut() = Some((fp, r.clone(), page.clone()));
         Some(page)
+    }
+
+    /// A track's durable identity for the hidden-from-album store, captured off
+    /// the host exactly as [`views::add_to_playlist::add_track_to_playlist`] does:
+    /// the locator (always), the stable ref, the content audio key (the `0`
+    /// untagged sentinel dropped), and the MBID. `None` when the id resolves to no
+    /// locator (no library open, or it has since vanished).
+    fn capture_hidden(&self, id: u32) -> Option<hidden::TrackKey> {
+        let locator = self.host.locator_of(id)?;
+        Some(hidden::TrackKey {
+            locator,
+            track_ref: self.host.persistent_ref(id),
+            audio_key: self
+                .host
+                .audio_key(id)
+                .filter(|&k| k != 0)
+                .map(soul_player_host::HexU64),
+            mbid: self.host.mbid(id),
+        })
+    }
+
+    /// The set of `member_ids` the user has hidden from the album identified by
+    /// `identity`. Takes the store's O(1) early-out when nothing is hidden for the
+    /// album (the common case), so no track's identity is captured unless the
+    /// album actually has hidden tracks.
+    fn album_hidden_ids(
+        &self,
+        identity: &covers::AlbumIdentity,
+        member_ids: &[u32],
+    ) -> std::collections::HashSet<u32> {
+        let key = hidden::album_key(identity);
+        if self.hidden.is_empty_for(&key) {
+            return std::collections::HashSet::new();
+        }
+        member_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.capture_hidden(id)
+                    .is_some_and(|k| self.hidden.is_hidden(&key, &k))
+            })
+            .collect()
+    }
+
+    /// The play context for `album` as a unit (an album card's Play / Shuffle /
+    /// queue actions), with the tracks hidden from it removed, so playing the
+    /// album from anywhere skips them. Returns the full member list unchanged
+    /// (and allocates no set) when the album has nothing hidden.
+    pub(crate) fn album_play_ids(&self, album: &views::albums::Album) -> Vec<u32> {
+        let hidden = self.album_hidden_ids(&album.identity, &album.ids);
+        if hidden.is_empty() {
+            return album.ids.clone();
+        }
+        album
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !hidden.contains(id))
+            .collect()
+    }
+
+    /// Hide (`hide = true`) or show (`hide = false`) track `id` within the
+    /// currently open album, persisting through the store and dropping the
+    /// memoized album page so the next render recomputes its `play_ids`. A no-op
+    /// if no album is open or the track resolves to no durable identity. Hiding
+    /// does not move the library fingerprint, so the page cache MUST be cleared
+    /// here or the greyed row and the filtered play list would not appear.
+    pub(crate) fn toggle_album_hidden(&mut self, id: u32, hide: bool) {
+        let Some(r) = self.open_album.clone() else {
+            return;
+        };
+        let Some(page) = self.album_page(&r) else {
+            return;
+        };
+        let key = hidden::album_key(&page.album.identity);
+        let Some(track) = self.capture_hidden(id) else {
+            return;
+        };
+        if hide {
+            self.hidden.hide(&key, &track);
+        } else {
+            self.hidden.show(&key, &track);
+        }
+        *self.album_page_cache.borrow_mut() = None;
     }
 
     /// The open album's scan (side-image) model, or `None` when it has no image side

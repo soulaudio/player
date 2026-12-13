@@ -2831,6 +2831,205 @@ fn edit_artwork_pick_opens_the_crop_dialogue() {
     );
 }
 
+/// Build a recording-backed State over the scanned testdata library, so a test
+/// can both render the album detail page and assert the playback commands a row
+/// click issues. Mirrors `populated_state` (same `add_folder` + watch + pinned
+/// layout) but with a command-recording handle.
+fn recording_populated_state() -> State {
+    let mut s = State::new(PlayerHandle::recording());
+    pin_persisted_layout(&mut s);
+    if let Ok(up) = s.host.add_folder(&testdata_dir()) {
+        apply_watch(&mut s, up);
+    }
+    s
+}
+
+/// The first album in `s`'s grouping with at least `min` tracks (the testdata's
+/// multi-format "Open Goldberg Variations" album qualifies).
+fn multi_track_album(s: &State) -> crate::views::albums::Album {
+    s.grouped_albums()
+        .iter()
+        .find(|a| a.ids.len() >= 2)
+        .cloned()
+        .expect("the testdata library has an album with at least two tracks")
+}
+
+/// End-to-end for "Hide from album": picking the menu item on an album track
+/// greys it and drops it from the album's play context, while it stays on the
+/// page and the next track takes over the lead play index (no off-by-one). The
+/// hidden row is inert (a click issues no playback command), yet the menu flips
+/// to "Show in album" which restores it.
+#[test]
+fn hiding_an_album_track_greys_it_drops_it_from_play_and_is_reversible() {
+    let _g = config::use_test_config_dir();
+    let mut s = recording_populated_state();
+    let album = multi_track_album(&s);
+    let open = album.open_ref();
+    s.route = Route::Album;
+    s.open_album = Some(open.clone());
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // The album's play order before anything is hidden.
+    let play: Vec<u32> = rt
+        .state
+        .album_page(&open)
+        .expect("album page resolves")
+        .play_ids
+        .to_vec();
+    assert!(
+        play.len() >= 2,
+        "need at least two tracks to test the shift"
+    );
+    let hide_id = play[0];
+
+    // Open the first track's context menu exactly as its album row builds it (an
+    // album-detail track, so `album_hidden = Some(false)`), then pick "Hide from
+    // album": the real `run_item` -> `toggle_album_hidden` wiring.
+    let open_for_menu = open.clone();
+    rt.update(move |st: &mut State, _tx: &mut Tx| {
+        views::track_menu::open_track_menu(
+            st,
+            views::track_menu::TrackMenu {
+                anchor: views::track_menu::MenuAnchor::At(300.0, 300.0),
+                target: views::track_menu::MenuTarget::Track {
+                    id: hide_id,
+                    ids: std::rc::Rc::from([hide_id]),
+                    start: 0,
+                    remote: false,
+                    artist: None,
+                    album: Some(open_for_menu),
+                    album_hidden: Some(false),
+                },
+            },
+        );
+    });
+    rt.frame(0.0);
+    click_key(&mut rt, "track-menu-hide-from-album");
+
+    // The track is now hidden from this album: still in `discs` (its row renders),
+    // gone from `play_ids`, and `play_ids` is exactly the disc-order survivors.
+    let page = rt.state.album_page(&open).expect("album page resolves");
+    assert!(
+        page.hidden.contains(&hide_id),
+        "the track is recorded hidden"
+    );
+    assert!(
+        !page.play_ids.contains(&hide_id),
+        "the hidden track is dropped from the album play context"
+    );
+    let expected: Vec<u32> = play
+        .iter()
+        .copied()
+        .filter(|id| !page.hidden.contains(id))
+        .collect();
+    assert_eq!(
+        page.play_ids.to_vec(),
+        expected,
+        "play_ids is the disc order with exactly the hidden tracks removed"
+    );
+    assert!(
+        rt.find(&format!("track-{hide_id}")).is_some(),
+        "the hidden track keeps its (greyed) row on the album page"
+    );
+
+    // The greyed row is inert: clicking its body issues no playback command.
+    let before = rt.state.host.recorded_commands().len();
+    click_key(&mut rt, &format!("track-{hide_id}"));
+    assert_eq!(
+        rt.state.host.recorded_commands().len(),
+        before,
+        "clicking a hidden row does not start playback"
+    );
+
+    // Off-by-one: the first SURVIVING row maps to start index 0 of the filtered
+    // play list (its `i` advanced past the hidden row above it), and clicking it
+    // plays exactly that filtered context from 0.
+    let survivor = page.play_ids[0];
+    let survivor_ids = page.play_ids.to_vec();
+    assert_ne!(survivor, hide_id);
+    click_key(&mut rt, &format!("track-{survivor}"));
+    match rt.state.host.recorded_commands().last().cloned() {
+        Some(Command::PlayContext { ids, start }) => {
+            assert_eq!(
+                ids, survivor_ids,
+                "the row plays the filtered album context"
+            );
+            assert_eq!(start, 0, "the first surviving row starts at index 0");
+        }
+        other => panic!("expected the surviving row to issue PlayContext, got {other:?}"),
+    }
+
+    // Un-hide it through the flipped menu item: it returns to the play context.
+    let open_for_show = open.clone();
+    rt.update(move |st: &mut State, _tx: &mut Tx| {
+        views::track_menu::open_track_menu(
+            st,
+            views::track_menu::TrackMenu {
+                anchor: views::track_menu::MenuAnchor::At(300.0, 300.0),
+                target: views::track_menu::MenuTarget::Track {
+                    id: hide_id,
+                    ids: std::rc::Rc::from([hide_id]),
+                    start: 0,
+                    remote: false,
+                    artist: None,
+                    album: Some(open_for_show),
+                    album_hidden: Some(true),
+                },
+            },
+        );
+    });
+    rt.frame(0.0);
+    click_key(&mut rt, "track-menu-show-in-album");
+    let page = rt.state.album_page(&open).expect("album page resolves");
+    assert!(
+        !page.hidden.contains(&hide_id) && page.play_ids.contains(&hide_id),
+        "showing the track again restores it to the play context"
+    );
+}
+
+/// Hiding persists to disk and survives a reload: after the in-memory store is
+/// dropped and re-read from `hidden.toml`, the same album still resolves that
+/// track as hidden. Reloading only the store (keeping the one library, hence the
+/// one stable source identity the durable keys are captured against) models a
+/// restart whose persisted sources carry the same uids, the way playlist entries
+/// resolve across a restart. The identity-match across a rescan's id renumbering
+/// is covered at the store level by `hidden::tests`.
+#[test]
+fn a_hidden_album_track_stays_hidden_across_a_store_reload() {
+    let _g = config::use_test_config_dir();
+    let mut s = recording_populated_state();
+    let album = multi_track_album(&s);
+    let open = album.open_ref();
+    s.open_album = Some(open.clone());
+    let hide_id = s.album_page(&open).expect("album page resolves").play_ids[0];
+    s.toggle_album_hidden(hide_id, true);
+    assert!(
+        !s.album_page(&open).unwrap().play_ids.contains(&hide_id),
+        "hidden before the reload"
+    );
+
+    // Drop the in-memory store and re-read it from disk (a restart), then force
+    // the album page to recompute against the reloaded store.
+    s.hidden = hidden::HiddenStore::load();
+    *s.album_page_cache.borrow_mut() = None;
+    let page = s.album_page(&open).expect("album page resolves");
+    assert!(
+        page.hidden.contains(&hide_id),
+        "the track is still hidden after reloading the store from disk"
+    );
+    assert!(
+        !page.play_ids.contains(&hide_id),
+        "and still dropped from the album play context after the reload"
+    );
+}
+
 /// A REAL, decodable PNG (a tiny landscape gradient) written to a fresh temp
 /// dir, unique per call. The crop pipeline actually decodes + crops this one
 /// (unlike an 8-byte signature stub), so the crop e2e exercises the whole path.
@@ -18052,6 +18251,7 @@ fn track_menu_open(remote: bool) -> Runtime<State> {
                 remote,
                 artist: Some("Composer".into()),
                 album: Some(AlbumRef::by_name("Amp")),
+                album_hidden: None,
             },
         },
     );
@@ -18234,6 +18434,7 @@ fn tracks_with_menu_on_first_row() -> (Runtime<State>, u32, u32) {
                     remote: false,
                     artist: None,
                     album: None,
+                    album_hidden: None,
                 },
             },
         );

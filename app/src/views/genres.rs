@@ -354,6 +354,7 @@ pub fn genre_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         show_artist: true,
         show_album: true,
         width,
+        album_hidden: None,
     };
     let search = crate::views::library::search_box(
         &s.genre_detail_search,

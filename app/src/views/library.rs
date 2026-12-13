@@ -261,6 +261,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         show_artist: true,
         show_album: true,
         width,
+        album_hidden: None,
     };
     if s.library.is_empty() {
         // Cold launch with no SOUL_PLAYER_FOLDER: a usable entry point rather

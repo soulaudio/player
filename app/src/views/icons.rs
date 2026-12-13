@@ -357,3 +357,15 @@ pub static IMAGE_OFF: Icon = stroke_icon!(
     "image-off",
     r#"<path d="M10.41 10.41a2 2 0 1 1-2.83-2.83 M13.5 13.5 6 21 M3.59 3.59A2 2 0 0 0 3 5v14a2 2 0 0 0 2 2h14a2 2 0 0 0 1.4-.59 M21 15V5a2 2 0 0 0-2-2H9 M2 2 l20 20"/>"#
 );
+
+/// Lucide "eye": the "Show in album" item (un-hide a hidden track).
+pub static EYE: Icon = stroke_icon!(
+    "eye",
+    r#"<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>"#
+);
+
+/// Lucide "eye-off": the "Hide from album" item (disable a track within its album).
+pub static EYE_OFF: Icon = stroke_icon!(
+    "eye-off",
+    r#"<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49 M14.084 14.158a3 3 0 0 1-4.242-4.242 M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143 M2 2l20 20"/>"#
+);

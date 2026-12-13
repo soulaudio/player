@@ -16145,6 +16145,37 @@ fn scans_viewer_opens_fits_captions_navigates_and_closes() {
         rt.state.scans_viewer.is_none(),
         "a backdrop press closes the viewer"
     );
+
+    // REGRESSION: the Close button must sit BELOW the title-bar band, so the window's caption
+    // close button (drawn in that top band and taking the press first) no longer intercepts
+    // it. Re-open and check the button's top is at or below `titlebar::HEIGHT`.
+    rt.update(|s, _| open_scans_viewer(s, album, 0));
+    rt.frame(0.0);
+    let close_y = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("scan-close"))
+        .expect("the close button renders")
+        .rect[1];
+    assert!(
+        close_y >= crate::views::titlebar::HEIGHT - 0.5,
+        "the Close button clears the {}pt title-bar band (y={close_y})",
+        crate::views::titlebar::HEIGHT
+    );
+
+    // REGRESSION: a press in the CENTER stage area (on / around the fitted image, not a
+    // control) closes the viewer too. The stage's drag gesture would otherwise swallow the
+    // backdrop press there, so the top-left press above (which bubbles to the root scrim)
+    // never exercised the stage. Un-zoomed (the default), so the tap dismisses.
+    let (cx, cy) = (win.0 / 2.0, win.1 / 2.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert!(
+        rt.state.scans_viewer.is_none(),
+        "a press on the center stage backdrop closes the viewer"
+    );
 }
 
 /// With NO embedded cover art, the album header shows an external cover FILE (`front.jpg`),

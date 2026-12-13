@@ -2078,6 +2078,13 @@ settings.eqPreventClipping:
   zh: '防止削波'
   cs: 'Zabránit ořezu'
   ja: 'クリッピングを防ぐ'
+settings.eqHeadroomApplied:
+  en: 'auto %{db} dB'
+  de: 'auto %{db} dB'
+  es: 'auto %{db} dB'
+  zh: '自动 %{db} dB'
+  cs: 'auto %{db} dB'
+  ja: '自動 %{db} dB'
 settings.eqPreventClippingDesc:
   en: 'Automatically lowers the level by the EQ peak boost so it never clips. Turn off for maximum volume if your amp has headroom.'
   de: 'Senkt den Pegel automatisch um die maximale EQ-Anhebung, damit es nie übersteuert. Für maximale Lautstärke ausschalten, wenn der Verstärker Reserve hat.'

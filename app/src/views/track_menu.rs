@@ -58,6 +58,11 @@ fn playback_group(shuffle: bool) -> Vec<Entry> {
         t!("library.addToQueue").to_string(),
         &icons::LIST_END,
     ));
+    group.push(item(
+        "start-radio",
+        t!("library.startRadio").to_string(),
+        &icons::RADIO,
+    ));
     group
 }
 
@@ -427,24 +432,48 @@ fn run_item(st: &mut State, id: &str) {
     };
     let ids = target.ids().clone();
     match id {
-        "play" => {
-            let start = match &target {
-                MenuTarget::Track { start, .. } => *start,
-                _ => 0,
-            };
-            st.play_context(ids.to_vec(), start);
-        }
+        "play" => match &target {
+            // A specific track: seat the exact track even under shuffle (see
+            // `play_track_in_context`). An entity (album/artist/playlist): play from the top.
+            MenuTarget::Track { start, .. } => st.play_track_in_context(ids.to_vec(), *start),
+            _ => st.play_context(ids.to_vec(), 0),
+        },
         "shuffle" => {
             st.play_shuffled(ids.to_vec());
         }
-        "play-next" => match &target {
-            MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
-            _ => play_next_all(st, &ids),
-        },
-        "enqueue" => match &target {
-            MenuTarget::Track { id, .. } => st.host.send(Command::Enqueue(*id)),
-            _ => enqueue_all(st, &ids),
-        },
+        "play-next" => {
+            // Core's `play_next` only buffers onto the manual band; from a full stop it would
+            // leave the song queued but silent. Start the first queued track if idle.
+            let was_idle = st.now_playing_id.is_none();
+            match &target {
+                MenuTarget::Track { id, .. } => st.host.send(Command::PlayNext(*id)),
+                _ => play_next_all(st, &ids),
+            }
+            if was_idle {
+                st.host.send(Command::PlayUpcoming(1));
+            }
+        }
+        "enqueue" => {
+            // Same as "play-next": begin playback of the first queued track when idle, so
+            // "Add to queue" from a dead stop is not silently inert.
+            let was_idle = st.now_playing_id.is_none();
+            match &target {
+                MenuTarget::Track { id, .. } => st.host.send(Command::Enqueue(*id)),
+                _ => enqueue_all(st, &ids),
+            }
+            if was_idle {
+                st.host.send(Command::PlayUpcoming(1));
+            }
+        }
+        "start-radio" => {
+            // Seed an on-demand radio: from the clicked track itself, or from an
+            // album/artist/playlist's tracks. Ends any current context + radio.
+            let seed = match &target {
+                MenuTarget::Track { id, .. } => vec![*id],
+                _ => ids.to_vec(),
+            };
+            st.start_radio_from(seed);
+        }
         "add-to-playlist" => match &target {
             MenuTarget::Track { id, .. } => crate::open_add_to_playlist(st, *id),
             MenuTarget::Album { .. } | MenuTarget::Artist { .. } | MenuTarget::Playlist { .. } => {
@@ -522,6 +551,7 @@ mod tests {
                 "play",
                 "play-next",
                 "enqueue",
+                "start-radio",
                 "add-to-playlist",
                 "go-to-artist",
                 "go-to-album",
@@ -560,6 +590,7 @@ mod tests {
                 "shuffle",
                 "play-next",
                 "enqueue",
+                "start-radio",
                 "add-to-playlist",
                 "go-to-artist",
                 "open-folder",
@@ -584,6 +615,7 @@ mod tests {
                 "shuffle",
                 "play-next",
                 "enqueue",
+                "start-radio",
                 "add-to-playlist",
                 "edit-artwork"
             ],
@@ -596,7 +628,14 @@ mod tests {
     fn playlist_menu_has_playback_and_add_to_playlist() {
         assert_eq!(
             item_ids(&playlist_menu_items()),
-            vec!["play", "shuffle", "play-next", "enqueue", "add-to-playlist"],
+            vec![
+                "play",
+                "shuffle",
+                "play-next",
+                "enqueue",
+                "start-radio",
+                "add-to-playlist"
+            ],
         );
     }
 
@@ -635,6 +674,52 @@ mod tests {
                 Command::ClearQueue,
                 Command::PlayShuffled { ids: vec![5, 9, 7] }
             ],
+        );
+    }
+
+    /// "Add to queue" / "Play next" from a dead stop (nothing playing) begins playback of the
+    /// first queued track instead of silently buffering it: core's enqueue only buffers, so the
+    /// UI follows it with a `PlayUpcoming` when idle. With playback active it just enqueues.
+    #[test]
+    fn queueing_from_idle_starts_playback() {
+        let track = || MenuTarget::Track {
+            id: 7,
+            ids: vec![7].into(),
+            start: 0,
+            remote: false,
+            artist: None,
+            album: None,
+        };
+
+        let mut idle = State::new(soul_player_host::PlayerHandle::recording());
+        open_track_menu(
+            &mut idle,
+            TrackMenu {
+                anchor: MenuAnchor::At(0.0, 0.0),
+                target: track(),
+            },
+        );
+        run_item(&mut idle, "enqueue");
+        assert_eq!(
+            idle.host.recorded_commands(),
+            vec![Command::Enqueue(7), Command::PlayUpcoming(1)],
+            "from a dead stop, Add to queue enqueues then plays the first queued track"
+        );
+
+        let mut live = State::new(soul_player_host::PlayerHandle::recording());
+        live.now_playing_id = Some(42);
+        open_track_menu(
+            &mut live,
+            TrackMenu {
+                anchor: MenuAnchor::At(0.0, 0.0),
+                target: track(),
+            },
+        );
+        run_item(&mut live, "enqueue");
+        assert_eq!(
+            live.host.recorded_commands(),
+            vec![Command::Enqueue(7)],
+            "with playback active, Add to queue just enqueues (no auto-start)"
         );
     }
 

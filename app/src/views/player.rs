@@ -621,7 +621,10 @@ pub fn cover_from_path_animated(
     scale: f32,
     animate: bool,
 ) -> El {
-    if !animate {
+    // Gate on the file actually being an animated GIF (cached sniff): a static custom cover
+    // (JPEG/PNG, or a single-frame GIF) renders the plain still and never requests the animating
+    // load, so hovering it costs nothing extra and the poll never keeps the renderer awake for it.
+    if !animate || !s.media.path_is_animated(path) {
         return cover_from_path_impl(s, path, size, corner, p, scale, true);
     }
     let want = DisplaySize { px: size, scale };

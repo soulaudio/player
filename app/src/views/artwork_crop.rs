@@ -472,9 +472,14 @@ fn confirm(s: &mut State) {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     let tmp = if is_gif {
-        crop_rect(src_w, src_h, scale, offset).and_then(|(sx, sy, side)| {
-            crate::media::crop_gif_to_temp(&source, sx, sy, side, OUTPUT_PX)
-        })
+        crop_rect(src_w, src_h, scale, offset)
+            .and_then(|(sx, sy, side)| {
+                crate::media::crop_gif_to_temp(&source, sx, sy, side, OUTPUT_PX)
+            })
+            // A file named `.gif` that is not GIF content fails the GIF pipeline; fall back to the
+            // still crop (content-sniffed by `image::open`) so a mislabelled image still sets a cover
+            // instead of the dialog closing having set nothing.
+            .or_else(|| crop_to_temp_png(&source, src_w, src_h, scale, offset))
     } else {
         crop_to_temp_png(&source, src_w, src_h, scale, offset)
     };

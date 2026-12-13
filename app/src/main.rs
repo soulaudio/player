@@ -7928,6 +7928,7 @@ fn main() -> anyhow::Result<()> {
                 s.lyrics_autoscroll = true;
                 s.lyrics_hovered = None;
                 s.hovered_cover = None;
+                s.media.clear_animated();
                 s.lyrics
                     .sync_now_playing(s.now_playing_id, &s.host, s.app_handle.as_ref());
             }

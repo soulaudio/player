@@ -746,7 +746,10 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let scroll_restoring = scroll_restore_poll(s, tx);
     // A hovered custom cover animates: keep ~60 Hz frames flowing while one is hovered so its GIF
     // plays smoothly (Rune advances the frames; this just keeps the on-demand renderer awake).
-    let cover_hover_animating = s.hovered_cover.is_some();
+    let cover_hover_animating = s
+        .hovered_cover
+        .as_deref()
+        .is_some_and(|p| s.media.path_is_animated(p));
     if cover_hover_animating {
         tx.wake_after(std::time::Duration::from_millis(16));
     }

@@ -43,9 +43,28 @@ pub(crate) fn crop_gif_to_temp(
     let tmp = temp_gif_path();
     let file = File::create(&tmp).ok()?;
     let mut encoder = GifEncoder::new(file);
+    // Always loop: the cover plays only while hovered, so a play-once source that froze mid-hover
+    // would read as broken. Looping-while-hovered is the hover-to-play contract, so we ignore the
+    // source's loop count by design.
     encoder.set_repeat(Repeat::Infinite).ok()?;
     encoder.encode_frames(out_frames).ok()?;
     Some(tmp)
+}
+
+/// Whether `path` is an animated GIF (more than one frame). Used to gate hover playback so a
+/// static cover (a JPEG/PNG, or a single-frame GIF) never requests the animating load nor keeps
+/// the frame loop awake. Decodes at most two frames; `false` for a non-GIF or any read/decode
+/// error. Callers cache the result per path (see `MediaCache::path_is_animated`).
+pub(crate) fn is_animated_gif(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(decoder) = GifDecoder::new(BufReader::new(file)) else {
+        return false;
+    };
+    let mut frames = decoder.into_frames();
+    // A first frame alone is a still; a second frame means it animates.
+    frames.next().is_some() && frames.next().is_some()
 }
 
 /// A process-unique temp `.gif` path (pid + monotonic counter), mirroring the

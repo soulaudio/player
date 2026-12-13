@@ -407,6 +407,9 @@ pub(crate) struct MediaCache {
     /// A single entry, not a budgeted LRU: only one cover hovers at a time, and dropping it frees
     /// that animation's streamed frames. Not part of the cover-cache byte ceilings.
     anim: RefCell<Option<((PathBuf, u32), Image)>>,
+    /// Per-path "is this an animated GIF?" cache, so the hover gate (render + poll) sniffs a cover
+    /// at most once instead of every frame. Cleared for a path by `forget_path` when it is replaced.
+    anim_known: RefCell<HashMap<PathBuf, bool>>,
     /// Test-only: the set of requests whose `full` decode has LANDED via `pump`/`settle` (see
     /// `land`). The faithful, non-scheduling warmth probe the old `MediaCache::cached` gave the
     /// prefetch test: recorded at the instant the pool completion lands, so it is immune to the
@@ -439,6 +442,7 @@ impl MediaCache {
             path_tex: RefCell::new(ByteLru::new(PATH_TEX_BUDGET)),
             path_failed: RefCell::new(HashSet::new()),
             anim: RefCell::new(None),
+            anim_known: RefCell::new(HashMap::new()),
             #[cfg(test)]
             warmed: RefCell::new(HashSet::new()),
         }
@@ -1195,6 +1199,21 @@ impl MediaCache {
         *self.anim.borrow_mut() = None;
     }
 
+    /// Whether the custom cover at `path` is an animated GIF, cached per path. Static covers
+    /// (JPEG/PNG, or a single-frame GIF) return false so hovering one neither requests the
+    /// animating load nor keeps the frame loop awake. The first call sniffs (decodes <= 2 frames);
+    /// the rest hit the cache. `forget_path` clears a path's entry so a replaced cover re-sniffs.
+    pub(crate) fn path_is_animated(&self, path: &Path) -> bool {
+        if let Some(&known) = self.anim_known.borrow().get(path) {
+            return known;
+        }
+        let animated = super::gif_crop::is_animated_gif(path);
+        self.anim_known
+            .borrow_mut()
+            .insert(path.to_path_buf(), animated);
+        animated
+    }
+
     /// Invalidate a path-keyed texture (a custom cover file replaced in place at `path`), across
     /// every bucket it may have been rendered at. Also clears any remembered decode FAILURE, so a
     /// file that was missing/corrupt and has since been fixed is decoded afresh on the next render.
@@ -1203,6 +1222,7 @@ impl MediaCache {
             self.path_tex.borrow_mut().remove(&(path.to_path_buf(), b));
         }
         self.path_failed.borrow_mut().remove(path);
+        self.anim_known.borrow_mut().remove(path);
     }
 
     #[cfg(test)]

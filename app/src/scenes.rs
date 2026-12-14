@@ -999,6 +999,14 @@ pub(crate) fn scene_no_match(s: &mut State) {
 pub(crate) fn scene_collapsed(s: &mut State) {
     s.sidebar_collapsed = true;
 }
+/// A drill-in route (Settings, which shows the title-bar back arrow) with the
+/// sidebar collapsed: the band then reaches the window's leading edge, where
+/// macOS draws its traffic lights. Pair with `--chrome` to check the arrow clears
+/// them (see `views::titlebar::traffic_light_clearance`).
+pub(crate) fn scene_collapsed_detail(s: &mut State) {
+    s.sidebar_collapsed = true;
+    s.route = Route::Settings;
+}
 /// The mobile content view (narrow window + a nav tap taken): the track list
 /// full-width under the back bar. Pair with `--size 460x720` to see it; the
 /// bare narrow window (no scene) shows the mobile menu.

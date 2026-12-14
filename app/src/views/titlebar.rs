@@ -139,6 +139,42 @@ fn back_cell(key: &'static str, width: f32, p: &Palette) -> El {
         .child(text("←").font(type_::NAV).color(p.fg))
 }
 
+/// How far a leading-edge control must move right to clear the macOS traffic
+/// lights. `lights` is Rune's `ChromeInsets::leading`: the window-x where the
+/// lights end, already 0 wherever none are drawn over the content (full screen,
+/// Windows, Linux), and Rune re-runs the view whenever it changes. `start_x` is
+/// the window-x the control would otherwise start at. Zero when it already sits
+/// past them (an open sidebar runs under the lights, so the band starts right of
+/// them), so the shift only ever applies when the band reaches the window's
+/// leading edge: a collapsed sidebar, or the mobile single-pane layout.
+///
+/// A cleared control keeps [`TRAFFIC_LIGHT_GAP`] off the zoom button, so its hover
+/// wash never touches it (and Rune's `--chrome` overlap check, which flags anything
+/// within 4 pt of a light, stays clean).
+pub(crate) fn traffic_light_clearance(lights: f32, start_x: f32) -> f32 {
+    if lights <= 0.0 {
+        return 0.0;
+    }
+    (lights + TRAFFIC_LIGHT_GAP - start_x).max(0.0)
+}
+
+/// Breathing room between the macOS zoom button and a control cleared past it.
+const TRAFFIC_LIGHT_GAP: f32 = space::XS;
+
+/// The window-x where the band's leading edge sits, from `State` alone (exact on
+/// the first frame, no layout read-back): flush at the window's edge on mobile,
+/// else right of the sidebar (absent when collapsed) and its resize handle (the
+/// thin rail when collapsed).
+fn band_left(s: &State, mobile: bool) -> f32 {
+    if mobile {
+        0.0
+    } else if s.sidebar_collapsed {
+        sidebar::STRIP_WIDTH
+    } else {
+        s.sidebar_width + sidebar::HANDLE_WIDTH
+    }
+}
+
 /// Whether the leading back arrow shows for `route` on desktop. The drill-in
 /// routes, the browse detail pages (Album/Artist/Genre/Playlist), the full-page
 /// Lyrics (opened by the transport mic), Now Playing (opened by tapping the
@@ -219,8 +255,14 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
     } else {
         HEIGHT + space::MD
     };
+    // macOS keeps its traffic lights over the band's leading edge, where the back
+    // cell also lives: wherever the band reaches the window's edge, shift the cell
+    // right so it starts past them (it would otherwise draw, and lose its clicks,
+    // under the lights). See [`traffic_light_clearance`].
+    let band_x = band_left(s, mobile);
     if mobile_content {
-        content = content.child(mobile_back_button(cap_cell, p));
+        let clear = traffic_light_clearance(chrome.leading, band_x);
+        content = content.child(mobile_back_button(cap_cell, p).ml(clear));
     } else if !mobile && show_back {
         // Pull the back button left over the resize handle so its cell sits FLUSH
         // against the open sidebar, instead of a small gap away: the band lives in
@@ -232,7 +274,8 @@ pub(crate) fn bar(s: &State, p: &Palette, cx: &mut Cx<State>, mobile: bool) -> E
         } else {
             sidebar::HANDLE_WIDTH
         };
-        content = content.child(detail_back_button(cap_cell, p).ml(-hug));
+        let clear = traffic_light_clearance(chrome.leading, band_x - hug);
+        content = content.child(detail_back_button(cap_cell, p).ml(clear - hug));
     }
     if s.scan_progress.is_some() || remote_summary.is_some() {
         // A leading grow-spacer pushes the widgets to the trailing edge, just left
@@ -708,6 +751,18 @@ fn group_thousands(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn traffic_light_clearance_only_shifts_what_the_lights_cover() {
+        // Lights end 79pt in: a control at the window edge moves past them,
+        // one starting partway in moves just the rest of the way.
+        // (plus the 4pt gap off the zoom button).
+        assert_eq!(super::traffic_light_clearance(79.0, 0.0), 83.0);
+        assert_eq!(super::traffic_light_clearance(79.0, 12.0), 71.0);
+        // Already clear (open sidebar), or no lights (full screen, Windows, Linux).
+        assert_eq!(super::traffic_light_clearance(79.0, 288.0), 0.0);
+        assert_eq!(super::traffic_light_clearance(0.0, 0.0), 0.0);
+    }
+
     use std::path::PathBuf;
 
     use soul_player_host::RemoteHealth;

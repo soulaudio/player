@@ -23999,3 +23999,213 @@ fn back_out_of_a_genre_destination_restores_the_tracks_offset() {
     assert!(rt.state.route == Route::Genre);
     assert_eq!(rt.state.open_genre.as_deref(), Some("Rock"));
 }
+
+// ---- macOS traffic lights vs the title-bar back arrow -------------------------
+//
+// On macOS Rune keeps the native traffic lights over the app's titlebar band at
+// its leading edge and reports how far they reach as `ChromeInsets::leading`
+// (0 in full screen, where they hide, and on every other platform). The back
+// arrow lives at the band's leading edge too, so whenever the band itself starts
+// near the window's left edge (sidebar collapsed, or the mobile single-pane
+// layout) the arrow must start past the lights or it is drawn, and clicked,
+// underneath them.
+
+/// The leading inset a real macOS window reports for our titlebar: derived from
+/// Rune's own traffic-light metrics at `TRAFFIC_LIGHTS`, so it tracks Rune rather
+/// than a magic number.
+fn mac_traffic_light_insets() -> rune::ChromeInsets {
+    let chrome = rune::Chrome {
+        full_size_content: true,
+        traffic_lights: Some(views::titlebar::TRAFFIC_LIGHTS),
+        drag_regions: true,
+    };
+    let mut insets = rune::ChromeInsets::default();
+    insets.leading = chrome.titlebar_inset();
+    insets.height = views::titlebar::HEIGHT;
+    insets
+}
+
+/// Boot at `w` wide with the macOS traffic lights reported (or, with
+/// `full_screen`, the zero inset macOS reports once they hide).
+fn booted_mac(w: f32, full_screen: bool, mutate: impl FnOnce(&mut State)) -> Runtime<State> {
+    let mut rt = booted(w, 720.0, mutate);
+    let insets = if full_screen {
+        let mut i = rune::ChromeInsets::default();
+        i.height = views::titlebar::HEIGHT;
+        i
+    } else {
+        mac_traffic_light_insets()
+    };
+    rt.set_chrome_insets(insets);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt
+}
+
+fn left_of(rt: &Runtime<State>, key: &str) -> f32 {
+    rt.presented(key)
+        .unwrap_or_else(|| panic!("{key} renders"))
+        .0[0]
+}
+
+#[test]
+fn collapsed_sidebar_back_arrow_clears_the_macos_traffic_lights() {
+    let lights = mac_traffic_light_insets().leading;
+    assert!(lights > 60.0, "sanity: the lights reach {lights}pt in");
+    let rt = booted_mac(1100.0, false, |s| {
+        s.sidebar_collapsed = true;
+        s.route = Route::Settings;
+    });
+    let x = left_of(&rt, "detail-back");
+    assert!(
+        x >= lights,
+        "back arrow starts at x={x}, under the traffic lights (they end at {lights})"
+    );
+}
+
+#[test]
+fn mobile_back_arrow_clears_the_macos_traffic_lights() {
+    let lights = mac_traffic_light_insets().leading;
+    let rt = booted_mac(500.0, false, |s| {
+        s.route = Route::Albums;
+        s.mobile_show_content = true;
+    });
+    let x = left_of(&rt, "mobile-back");
+    assert!(
+        x >= lights,
+        "mobile back starts at x={x}, under the traffic lights (they end at {lights})"
+    );
+}
+
+/// In full screen macOS hides the lights and reports a zero inset: the arrow
+/// reclaims the corner instead of leaving a dead gap.
+#[test]
+fn full_screen_back_arrow_returns_flush_to_the_leading_edge() {
+    let rt = booted_mac(1100.0, true, |s| {
+        s.sidebar_collapsed = true;
+        s.route = Route::Settings;
+    });
+    let x = left_of(&rt, "detail-back");
+    assert!(
+        x <= STRIP_WIDTH + 0.5,
+        "full screen: back sits flush right of the collapsed rail, got x={x}"
+    );
+    let rt = booted_mac(500.0, true, |s| {
+        s.route = Route::Albums;
+        s.mobile_show_content = true;
+    });
+    let x = left_of(&rt, "mobile-back");
+    assert!(
+        x.abs() < 0.5,
+        "full screen: mobile back is flush at x=0, got {x}"
+    );
+}
+
+/// An open sidebar already sits under the lights, so the arrow keeps hugging it,
+/// exactly where it is with no lights at all.
+#[test]
+fn open_sidebar_back_arrow_is_unmoved_by_the_traffic_lights() {
+    let setup = |s: &mut State| {
+        s.sidebar_collapsed = false;
+        s.route = Route::Settings;
+    };
+    let rt = booted_mac(1100.0, false, setup);
+    let sidebar_w = rt.state.sidebar_width;
+    let with_lights = left_of(&rt, "detail-back");
+    let without = left_of(&booted_mac(1100.0, true, setup), "detail-back");
+    assert!(
+        (with_lights - without).abs() < 0.5,
+        "open sidebar: back moved from {without} to {with_lights}"
+    );
+    assert!(
+        (with_lights - sidebar_w).abs() < 1.0,
+        "and hugs the sidebar's edge, got x={with_lights}"
+    );
+}
+
+/// Switching INTO full screen (or out) moves the arrow on the very next frame:
+/// Rune re-runs the view when the insets change, and nothing caches the offset.
+#[test]
+fn back_arrow_tracks_traffic_light_changes_live() {
+    let lights = mac_traffic_light_insets().leading;
+    let mut rt = booted_mac(1100.0, false, |s| {
+        s.sidebar_collapsed = true;
+        s.route = Route::Settings;
+    });
+    assert!(left_of(&rt, "detail-back") >= lights);
+    let mut fs = rune::ChromeInsets::default();
+    fs.height = views::titlebar::HEIGHT;
+    rt.set_chrome_insets(fs);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        left_of(&rt, "detail-back") < lights,
+        "entering full screen reclaims the corner"
+    );
+    rt.set_chrome_insets(mac_traffic_light_insets());
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        left_of(&rt, "detail-back") >= lights,
+        "leaving full screen clears the lights again"
+    );
+}
+
+/// Rune's own `--chrome` rule, applied to every OS in CI: with the macOS traffic
+/// lights reported, no visible text, icon or control may come within 4 pt of a
+/// light, on any route, in either layout where the band reaches the window's
+/// leading edge (collapsed sidebar, mobile content screen). Rune's `--chrome`
+/// snapshot check only sees real macOS insets on a Mac host, so this keeps the
+/// guarantee for every future leading control, not just the back arrow.
+#[test]
+fn nothing_drawn_under_the_macos_traffic_lights() {
+    let lights = rune::Chrome {
+        full_size_content: true,
+        traffic_lights: Some(views::titlebar::TRAFFIC_LIGHTS),
+        drag_regions: true,
+    }
+    .traffic_light_rects()
+    .expect("a full-size-content titlebar has traffic lights");
+    // Rune's zone: the three lights' bounds, grown by 4 pt.
+    let zone = [
+        lights[0][0] - 4.0,
+        lights[0][1] - 4.0,
+        lights[2][0] + lights[2][2] + 4.0,
+        lights[0][1] + lights[0][3] + 4.0,
+    ];
+    let routes = [
+        ("Home", Route::Home),
+        ("Library", Route::Library),
+        ("Albums", Route::Albums),
+        ("Settings", Route::Settings),
+        ("NowPlaying", Route::NowPlaying),
+        ("Lyrics", Route::Lyrics),
+    ];
+    for (w, collapsed, mobile_content) in [(1100.0, true, false), (500.0, false, true)] {
+        for (name, route) in routes {
+            let rt = booted_mac(w, false, |s| {
+                s.sidebar_collapsed = collapsed;
+                s.mobile_show_content = mobile_content;
+                s.route = route;
+            });
+            for e in rt.elements() {
+                let drawn = e.text.is_some() || matches!(e.role, "icon" | "button" | "textbox");
+                let r = e.rect;
+                let hits = drawn
+                    && e.opacity > 0.01
+                    && r[2] > 0.0
+                    && r[3] > 0.0
+                    && r[0] < zone[2]
+                    && r[0] + r[2] > zone[0]
+                    && r[1] < zone[3]
+                    && r[1] + r[3] > zone[1];
+                assert!(
+                    !hits,
+                    "{name} at {w}pt wide: {} {:?} sits under the traffic lights",
+                    e.path, r
+                );
+            }
+        }
+    }
+}

@@ -29,6 +29,7 @@ use crate::media::pool::{PoolHandle, Priority};
 use crate::scans::ScanModel;
 use crate::views::albums::Album;
 use crate::views::artists::Artist;
+use crate::views::genres::Genre;
 
 /// Workers for the warm pool. Builds are infrequent (once per library / playlist /
 /// album change) and heavy, so a small pool suffices and leaves the larger media
@@ -41,6 +42,7 @@ const WARM_WORKERS: usize = 2;
 enum WarmKey {
     Albums(u64),
     Artists(u64),
+    Genres(u64),
     Playlist(u64, PlaylistId, u64),
     // (album source_uid, album_uid): `AlbumUidRef` is not `Hash`, so its fields ride the key
     // directly. Deduped per album (NOT per side-set digest), so repeated visits that
@@ -59,6 +61,10 @@ pub(crate) enum WarmResult {
     Artists {
         fp: u64,
         artists: Vec<Artist>,
+    },
+    Genres {
+        fp: u64,
+        genres: Vec<Genre>,
     },
     Playlist {
         lib_fp: u64,
@@ -89,6 +95,7 @@ impl WarmResult {
         match self {
             WarmResult::Albums { fp, .. } => WarmKey::Albums(*fp),
             WarmResult::Artists { fp, .. } => WarmKey::Artists(*fp),
+            WarmResult::Genres { fp, .. } => WarmKey::Genres(*fp),
             WarmResult::Playlist {
                 lib_fp, id, ent_fp, ..
             } => WarmKey::Playlist(*lib_fp, *id, *ent_fp),
@@ -222,6 +229,21 @@ impl Warmer {
         self.spawn(WarmKey::Artists(fp), ah, move || {
             let artists = crate::build_grouped_artists(&lib, view);
             lock(&done).push_back(WarmResult::Artists { fp, artists });
+        });
+    }
+
+    pub(crate) fn ensure_genres(
+        &self,
+        fp: u64,
+        lib: Arc<[TrackView]>,
+        ah: Option<AppHandle<State>>,
+    ) {
+        let done = self.done.clone();
+        // Genres group purely from the track views (no host, no identity stamping), so the
+        // worker just needs the library snapshot.
+        self.spawn(WarmKey::Genres(fp), ah, move || {
+            let genres = crate::views::genres::group_genres(&lib);
+            lock(&done).push_back(WarmResult::Genres { fp, genres });
         });
     }
 

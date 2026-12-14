@@ -2576,6 +2576,18 @@ impl State {
                         *self.artists_cache.borrow_mut() = Some((fp, rc));
                     }
                 }
+                warm::WarmResult::Genres { fp, genres } => {
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .genres_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
+                        let rc: std::rc::Rc<[views::genres::Genre]> = genres.into();
+                        *self.genres_cache.borrow_mut() = Some((fp, rc));
+                    }
+                }
                 warm::WarmResult::Playlist {
                     lib_fp,
                     id,
@@ -2906,6 +2918,30 @@ impl State {
             views::genres::group_genres(&self.library).into();
         *self.genres_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
+    }
+
+    /// The genre grouping if READY, else `None` after scheduling the off-thread build, exactly
+    /// mirroring [`grouped_albums_ready`](Self::grouped_albums_ready). The Home/Genres/Genre
+    /// render paths otherwise ran the synchronous O(library) [`grouped_genres`](Self::grouped_genres)
+    /// on the UI thread (a cold-nav freeze, and a re-freeze after every loudness-sweep tick, which
+    /// moves the fingerprint). Wired -> schedule the build off-thread + stale-while-revalidate;
+    /// unwired (headless tests / command handlers) -> build synchronously.
+    pub(crate) fn grouped_genres_ready(&self) -> Option<std::rc::Rc<[views::genres::Genre]>> {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, rc)) = self.genres_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return Some(rc.clone());
+        }
+        if !self.warmer.is_wired() {
+            return Some(self.grouped_genres());
+        }
+        self.warmer
+            .ensure_genres(fp, self.library_arc(), self.app_handle.clone());
+        self.genres_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// A memoized `track id -> library index` map, rebuilt only when the library
@@ -4843,6 +4879,7 @@ fn prewarm_browse(s: &State) {
     }
     let _ = s.grouped_albums_ready();
     let _ = s.grouped_artists_ready();
+    let _ = s.grouped_genres_ready();
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources

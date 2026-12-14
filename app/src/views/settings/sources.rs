@@ -103,9 +103,17 @@ pub(crate) fn add_source_menu(s: &State, p: &Palette) -> El {
                         // Show the new source in the card RIGHT AWAY (a count-0 row with a
                         // "Scanning…" line), not only once its scan returns the WatchUpdate.
                         crate::add_local_source_optimistic(s, &path);
-                        scan_in_background(
+                        // STREAMING: a freshly-added root is cold, so the scan publishes the
+                        // library folder-by-folder (and within a large folder) via `apply_partial`,
+                        // filling Albums / Artists / Tracks AS it indexes instead of leaving them
+                        // empty until the scan finishes - matching the Rescan and startup paths.
+                        // The terminal `apply_and_save` lands the authoritative library AND persists
+                        // the new source set (an add changes the set; a Rescan, which doesn't, ends
+                        // on `apply_watch`).
+                        crate::scan_in_background_streaming(
                             s,
-                            move |h| h.add_folder(&path),
+                            move |h, on_partial| h.add_folder_streaming(&path, on_partial),
+                            crate::apply_partial,
                             apply_and_save,
                             log_scan_error,
                         );

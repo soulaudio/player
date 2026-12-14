@@ -2151,13 +2151,11 @@ impl PlayerHandle {
     }
 
     /// Reconcile the configured-source set to exactly `roots` (deduped, preserving
-    /// order), then [`rescan`](Self::rescan). The **enabled flag** of any path
-    /// already configured is **preserved**; a newly-introduced path defaults to
-    /// enabled. Paths absent from `roots` are dropped.
-    ///
-    /// Does **not** change playback, see [`set_sources`](Self::set_sources) for
-    /// the re-bake caveat.
-    pub fn set_folders(&self, roots: &[PathBuf]) -> anyhow::Result<WatchUpdate> {
+    /// order), **without scanning**. The **enabled flag** of any path already
+    /// configured is **preserved**; a newly-introduced path defaults to enabled.
+    /// Paths absent from `roots` are dropped. Split out from [`set_folders`] so the
+    /// streaming add path can update the set and then run a STREAMING rescan.
+    fn reconcile_folder_set(&self, roots: &[PathBuf]) {
         let prev = self.inner.folders.lock().expect("folders mutex").clone();
         let mut set: Vec<FolderConfig> = Vec::with_capacity(roots.len());
         for r in roots {
@@ -2173,6 +2171,17 @@ impl PlayerHandle {
             }
         }
         *self.inner.folders.lock().expect("folders mutex") = set;
+    }
+
+    /// Reconcile the configured-source set to exactly `roots` (deduped, preserving
+    /// order), then [`rescan`](Self::rescan). The **enabled flag** of any path
+    /// already configured is **preserved**; a newly-introduced path defaults to
+    /// enabled. Paths absent from `roots` are dropped.
+    ///
+    /// Does **not** change playback, see [`set_sources`](Self::set_sources) for
+    /// the re-bake caveat.
+    pub fn set_folders(&self, roots: &[PathBuf]) -> anyhow::Result<WatchUpdate> {
+        self.reconcile_folder_set(roots);
         self.rescan()
     }
 
@@ -2191,6 +2200,32 @@ impl PlayerHandle {
             set.push(dir);
         }
         self.set_folders(&set)
+    }
+
+    /// Like [`add_folder`](Self::add_folder), but STREAMING: as the newly-added
+    /// (cold) root is indexed, `on_partial` is called with the growing
+    /// [`TrackView`] list folder-by-folder (and within a large folder), so a UI
+    /// fills Albums / Artists / Tracks in DURING the first scan of the source
+    /// instead of waiting for it to finish. The returned [`WatchUpdate`] is the
+    /// final, authoritative result (identical to [`add_folder`]); the partials are
+    /// a view-only preview. Mirrors [`rescan_sources_streaming`] for the add case,
+    /// including the `MAX_SOURCES` guard before a genuinely new source is pushed.
+    pub fn add_folder_streaming(
+        &self,
+        dir: &Path,
+        on_partial: &mut dyn FnMut(Vec<TrackView>),
+    ) -> anyhow::Result<WatchUpdate> {
+        let mut set = self.watched_folders();
+        let dir = dir.to_path_buf();
+        if !set.iter().any(|p| same_root(p, &dir)) {
+            anyhow::ensure!(
+                self.source_count() < MAX_SOURCES,
+                "cannot add another source: the maximum of {MAX_SOURCES} sources is already configured"
+            );
+            set.push(dir);
+        }
+        self.reconcile_folder_set(&set);
+        self.rescan_sources_streaming(on_partial)
     }
 
     /// Remove `dir` from the configured set (no-op if not configured) and

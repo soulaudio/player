@@ -74,6 +74,12 @@ variable "nfs_export" {
   type        = string
 }
 
+variable "music_read_only" {
+  description = "Mount the music library read-only (serve-only). Set false to let admins upload music through the web UI; the NFS music/ dir must then be writable by the container's service user (uid 10001). See docs/SERVER.md \"Uploads\"."
+  type        = bool
+  default     = true
+}
+
 variable "admin_user" {
   description = "Bootstrap admin username (seeded only while the user store is empty)."
   type        = string

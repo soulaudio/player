@@ -7,14 +7,19 @@ locals {
   tls_enabled    = var.tls_domain != ""
   public_url_eff = local.tls_enabled ? "https://${var.tls_domain}" : var.public_url
 
+  # Read-only music is serve-only; drop the ":ro" suffix to let the admin UI upload
+  # into the library (see docs/SERVER.md "Uploads").
+  music_ro_suffix = var.music_read_only ? ":ro" : ""
+
   docker_compose = templatefile("${path.module}/templates/docker-compose.yml.tpl", {
-    image_tag      = var.image_tag
-    admin_user     = var.admin_user
-    admin_password = var.admin_password
-    public_url     = local.public_url_eff
-    metrics_token  = var.metrics_token
-    tls_domain     = var.tls_domain
-    bunny_api_key  = var.bunny_api_key
+    image_tag       = var.image_tag
+    admin_user      = var.admin_user
+    admin_password  = var.admin_password
+    public_url      = local.public_url_eff
+    metrics_token   = var.metrics_token
+    tls_domain      = var.tls_domain
+    bunny_api_key   = var.bunny_api_key
+    music_ro_suffix = local.music_ro_suffix
   })
 }
 

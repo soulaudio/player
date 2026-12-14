@@ -16,7 +16,7 @@ services:
       RUST_LOG: "info"
     volumes:
       - /mnt/storage/data:/data
-      - /mnt/storage/music:/music:ro
+      - /mnt/storage/music:/music${music_ro_suffix}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
       interval: 30s

@@ -8,9 +8,13 @@
 # Listen on all interfaces inside the container; publish the port with `-p`.
 bind = "0.0.0.0:8080"
 
-# Your music lives here. Mount a library read-only at /music, or mount several
-# directories and add them from the admin UI (the managed-roots list is then
-# persisted under /data and takes over from this seed on later starts).
+# Your music lives here. Mount a library at /music, or mount several directories
+# and add them from the admin UI (the managed-roots list is then persisted under
+# /data and takes over from this seed on later starts).
+#
+# To use the admin UI's Upload feature, at least one root must be WRITABLE by the
+# service user (uid 10001): mount /music read-write (no ":ro"). A read-only mount
+# is serve-only and rejects uploads with a 500. See docs/SERVER.md "Uploads".
 roots = ["/music"]
 
 # The user database. Its parent directory (/data) also holds the signing key,

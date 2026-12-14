@@ -9,7 +9,10 @@
 # in front terminates TLS. 0.0.0.0 accepts connections from the network.
 bind = "127.0.0.1:8080"
 
-# Library roots to index and serve. Read-only: the server never writes here.
+# Library roots to index and serve. Read-only by default: the server only reads
+# here. The admin UI's Upload feature is the exception, it writes new files into a
+# root, so to accept uploads a root must be writable by the server's user. See
+# docs/SERVER.md "Uploads".
 roots = ["/srv/music"]
 
 # User credentials, refresh tokens, and (alongside it) the JWT signing key.

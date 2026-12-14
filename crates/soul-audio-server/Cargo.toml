@@ -30,7 +30,7 @@ jsonwebtoken = "9"
 postcard = { version = "1", features = ["use-std"] }
 # Not used in code directly (machete flags it), but required: it enables the
 # `rand_core` OsRng feature that `argon2::password_hash::rand_core::OsRng` needs.
-rand = "0.8"
+rand = "0.10"
 ring = "0.17"
 rpassword = "7"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }

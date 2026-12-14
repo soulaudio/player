@@ -19,7 +19,9 @@ use crate::views::albums::Album;
 use crate::views::detail_page::entity_of_album;
 use crate::views::grid;
 use crate::views::media_card::{CardSpec, media_card};
-use crate::views::player::{cover_hero_progressive, cover_no_fade, cover_request};
+use crate::views::player::{
+    cover_from_path_animated, cover_hero_progressive, cover_no_fade, cover_request,
+};
 use crate::views::track_row::detail_is_mobile;
 
 /// The hero cover scales with the content pane so it stays big without filling
@@ -411,6 +413,18 @@ fn hero_decode_scale(s: &State, id: Option<u32>, side: f32, scale: f32) -> f32 {
     (target / side).max(0.1)
 }
 
+/// The current hero track's custom cover, but ONLY when it is an animated GIF, so the NP hero can
+/// play it. A still custom cover returns `None`, keeping the normal id-based progressive path.
+pub(crate) fn hero_animated_cover(s: &State, id: Option<u32>) -> Option<std::path::PathBuf> {
+    let album = s.track(id?)?.album_ref?;
+    let entity = entity_of_album(&crate::covers::AlbumIdentity::Uid {
+        source_uid: album.source_uid,
+        album_uid: album.album_uid,
+    });
+    let path = s.media.custom_path(&entity)?;
+    s.media.path_is_animated(&path).then_some(path)
+}
+
 /// The hero cover, cross-dissolving on a TRACK change: the new cover is drawn at full opacity
 /// UNDERNEATH and the old one fades out ON TOP, so the new is revealed with no dip through the
 /// background. Each cover is the shared [`cover`] component (universal progressive load: ThumbHash
@@ -424,13 +438,19 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     // Report whether the INCOMING cover has something to show, so `tick_np_crossfade` holds the old
     // one on top until it does (never fading out into a not-yet-ready new cover). A generated cover
     // is ready instantly (its synchronous floor); an arted one waits for a decoded tier.
-    s.np_cover_ready.set(match s.np_cover_shown {
-        Some(id) => {
-            let req = cover_request(s, id);
-            matches!(req, MediaRequest::Generated(_)) || s.media.has_any_tier(&req)
-        }
-        None => true,
-    });
+    // A current animated-GIF custom cover is rendered via its path (so it plays); it is ready
+    // immediately (its still floor shows at once), so the crossfade never waits on a core tier.
+    let cur_anim = hero_animated_cover(s, s.np_cover_shown);
+    s.np_cover_ready.set(
+        cur_anim.is_some()
+            || match s.np_cover_shown {
+                Some(id) => {
+                    let req = cover_request(s, id);
+                    matches!(req, MediaRequest::Generated(_)) || s.media.has_any_tier(&req)
+                }
+                None => true,
+            },
+    );
     let mut r#box = el().key("np-cover-box").size(side, side);
     // New cover underneath, full while an old cover fades over it; otherwise fade it in. Each is the
     // shared hero cover with its OWN rune fade disabled: the only motion is this poll-driven
@@ -442,7 +462,11 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
     } else {
         e
     };
-    r#box = r#box.child(
+    // An animated GIF cover plays as the live hero (always animate: the NP hero is the focus);
+    // otherwise the normal id-based progressive cover (ThumbHash blur-up to the decoded tier).
+    let cur = if let Some(path) = cur_anim.as_ref() {
+        cover_from_path_animated(s, path, side, radius::XL, p, scale, true)
+    } else {
         cover_hero_progressive(
             s,
             s.np_cover_shown,
@@ -452,9 +476,11 @@ fn cover_crossfade(s: &State, side: f32, p: &Palette, scale: f32) -> El {
             hero_decode_scale(s, s.np_cover_shown, side, scale),
             ease(s.np_sharp),
         )
-        .key("np-cover-cur")
-        .absolute(0.0, 0.0)
-        .opacity(cur_opacity),
+    };
+    r#box = r#box.child(
+        cur.key("np-cover-cur")
+            .absolute(0.0, 0.0)
+            .opacity(cur_opacity),
     );
     // The outgoing cover (a track change) fades out on top to reveal the new one.
     if fading && s.np_cover_prev.is_some() {

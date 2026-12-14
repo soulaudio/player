@@ -95,6 +95,53 @@
   </screenshots>
 
   <releases>
+    <release version="0.1.2" date="2026-12-14">
+      <description>
+        <p>New</p>
+        <ul>
+          <li>Play animated GIF covers in the full-screen viewer and the Now Playing hero</li>
+          <li>Play animated GIF covers on hover</li>
+          <li>Graph fill fix + per-card headroom readout + output dither + flaky-test fix</li>
+          <li>Full-window viewer with blur-up, ~90% open, and cursor zoom</li>
+          <li>Show the limiter's gain reduction (clip/overload indicator)</li>
+          <li>Prev returns to the prior context, and a unified radio queue</li>
+          <li>Per-card auto-headroom + always-on true-peak limiter safety net</li>
+          <li>Warm start, show the restored library instantly on launch</li>
+          <li>Show the scan full-window with floating controls</li>
+          <li>Hide tracks from an album's tracklist</li>
+          <li>Queue and radio UX fixes from the behavior audit</li>
+          <li>Collapse release notes with a Show more/less toggle</li>
+          <li>Serve track lyrics over /v0 so remote sources show synced lyrics</li>
+          <li>Accept jxl/tiff/pdf scans on upload (v0.1.3)</li>
+          <li>Use the hardened shared album-gain for untagged albums</li>
+          <li>Auto-headroom to prevent EQ clipping (foobar/Roon-style transparent default)</li>
+          <li>Root redirect + OAuth sign-in/callback polish (v0.1.2)</li>
+          <li>Single on/off toggle, auto album/track, transparent normalization</li>
+          <li>Whole-app zoom (Ctrl +/-), scaling the sidebar and going below 100%</li>
+          <li>Right-click an EQ band's shape chip to pick any shape from a dropdown</li>
+          <li>Library delete, folder uploads + companion files, change-password input fix</li>
+          <li>Preserve list scroll on Back, plus Ctrl+Home/End and sticky search/filter</li>
+          <li>Make artist and album names navigable links, enforced by an arch test (ADR 0019)</li>
+          <li>Zoom/pan the fullscreen viewer, hide the end arrows</li>
+          <li>Reveal a play button in the leading cell on hover</li>
+          <li>Logarithmic volume taper via shared core volume_gain</li>
+          <li>Open the bug-report form with diagnostics prefilled</li>
+          <li>Sidebar, Now Playing, and keyboard QoL adjustments</li>
+          <li>Optional public TLS via a Caddy + Bunny DNS-01 sidecar (tls_domain)</li>
+          <li>Self-hosting guide, container e2e, and reusable Proxmox Terraform module</li>
+          <li>Toast when a source can't be loaded or its scan isn't saved</li>
+          <li>Admin Library browser (F1b+): search, covers, linkable detail pages, folder tree, drag-drop</li>
+          <li>Audio device-change recovery (app side)</li>
+          <li>Bind immediately and scan the library in the background</li>
+          <li>Health, readiness, Prometheus metrics, access logs and graceful shutdown</li>
+          <li>Shuffle an album / artist / playlist from its menu</li>
+          <li>Containerize soul-server with a GHCR and binaries release pipeline</li>
+          <li>Opt-in autoplay radio when the queue ends</li>
+          <li>Playlist card menu + queue reorder polish</li>
+          <li>Admin library browser endpoints + upload-into-subfolder (F1a)</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-11">
       <description>
         <p>Windows polish and instant browsing on large libraries.</p>

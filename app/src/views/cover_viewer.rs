@@ -11,7 +11,7 @@ use crate::State;
 use crate::theme::Palette;
 use crate::ui::{radius, space};
 use crate::views::detail_page::HeroArt;
-use crate::views::player::{cover_from_path_no_fade, cover_viewer_image};
+use crate::views::player::{cover_from_path_animated, cover_from_path_no_fade, cover_viewer_image};
 
 /// The largest the blown-up cover is drawn, in points; capped below by the window so the
 /// cover always fits with a margin. A smaller source only decodes up to this.
@@ -39,8 +39,15 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
     let decode_scale = (DECODE_PX / size).max(scale);
     let img = match art {
         HeroArt::Cover { id, .. } => cover_viewer_image(s, *id, size, radius::LG, p, decode_scale),
+        // An animated GIF cover plays while the viewer is open (opening a cover full-screen is
+        // intent to view it). A still cover keeps the no-fade path, so the modal still appears as
+        // one unit rather than fading the cover in over the dim backdrop.
         HeroArt::Image { path, .. } => {
-            cover_from_path_no_fade(s, path, size, radius::LG, p, decode_scale)
+            if s.media.path_is_animated(path) {
+                cover_from_path_animated(s, path, size, radius::LG, p, decode_scale, true)
+            } else {
+                cover_from_path_no_fade(s, path, size, radius::LG, p, decode_scale)
+            }
         }
         // `open_cover_viewer` never stores these (an avatar / gradient / icon has nothing to show
         // full-screen), but keep the match total.

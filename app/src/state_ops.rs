@@ -751,7 +751,16 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         .hovered_cover
         .as_deref()
         .is_some_and(|p| s.media.path_is_animated(p));
-    if cover_hover_animating {
+    // The full-screen cover viewer and the Now Playing hero play an animated custom-GIF cover
+    // continuously (no hover), so keep frames flowing while either is showing one.
+    let viewer_cover_playing = matches!(
+        s.cover_viewer.as_ref(),
+        Some(crate::views::detail_page::HeroArt::Image { path, .. })
+            if s.media.path_is_animated(path)
+    );
+    let np_cover_playing = s.route == crate::Route::NowPlaying
+        && views::now_playing::hero_animated_cover(s, s.now_playing_id).is_some();
+    if cover_hover_animating || viewer_cover_playing || np_cover_playing {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
     spectrum_poll_inner(s, now, tx)
@@ -762,6 +771,8 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || lyrics_scrolling
         || scroll_restoring
         || cover_hover_animating
+        || viewer_cover_playing
+        || np_cover_playing
 }
 
 /// Re-apply a back-nav's saved scroll offset once the target list has remounted. The

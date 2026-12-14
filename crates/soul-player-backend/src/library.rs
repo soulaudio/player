@@ -522,7 +522,7 @@ pub fn index_is_current(blob: &IndexBlob) -> bool {
 /// reader), so production code cannot name that crate. Kept in sync by the
 /// `index_format_version_constant_matches_core` test below, which does have
 /// the dev-dependency and fails if a core format bump forgets to update this.
-pub const INDEX_FORMAT_VERSION: u16 = 9;
+pub const INDEX_FORMAT_VERSION: u16 = 10;
 
 /// The `format_version` in `blob`'s `.soulidx` header (another version reads as
 /// an empty catalog), `None` when it has no readable header at all.
@@ -1236,6 +1236,7 @@ impl Library {
                     album_artists: meta.album_artists.clone(),
                     genres: track_genres,
                     compilation: meta.compilation,
+                    inferred: t.provenance,
                 });
             }
             out
@@ -2035,13 +2036,20 @@ mod tests {
         std::fs::write(root.join("notes.txt"), b"not audio").unwrap();
 
         let lib = Library::scan(&root).unwrap();
-        // Sorted walk: a.wav, b.wav, sub/c.wav, .txt skipped.
+        // The walk finds exactly the 3 audio files, skipping notes.txt.
         assert_eq!(lib.len(), 3);
         let v = lib.views();
+        // ArtistAlbumTrack order: all three are untagged, but `sub/c.wav`'s
+        // parent folder is now a path-inferred ALBUM ("sub", a real string,
+        // not the "Unknown Album" sentinel), which sorts before the
+        // root-level files (no parent folder to infer an album from); a.wav
+        // and b.wav then tie-break by their (inferred-from-stem) title.
         assert_eq!(v[0].id, 0);
-        assert!(lib.path_of(0).unwrap().ends_with("a.wav"));
+        assert!(lib.path_of(0).unwrap().ends_with("c.wav"));
+        assert_eq!(v[1].id, 1);
+        assert!(lib.path_of(1).unwrap().ends_with("a.wav"));
         assert_eq!(v[2].id, 2);
-        assert!(lib.path_of(2).unwrap().ends_with("c.wav"));
+        assert!(lib.path_of(2).unwrap().ends_with("b.wav"));
         assert_eq!(lib.path_of(9), None);
     }
 
@@ -2714,6 +2722,99 @@ mod tests {
         // contiguous: Ambient, then both Rock tracks, then Unknown Genre.
         let genres: Vec<&str> = v.iter().map(|t| t.genre.as_deref().unwrap()).collect();
         assert_eq!(genres, vec!["Ambient", "Rock", "Rock", "Unknown Genre"]);
+    }
+
+    /// `views_by` surfaces `TrackRec::provenance` as `TrackView::inferred`, and
+    /// an inferred artist/album is a REAL string (the importer's best path
+    /// guess), not the "Unknown ..." sentinel, so `real_name` must not suppress
+    /// it. No ARTIST/ALBUM tag at all: the lone parent folder "Discovery" (no
+    /// grandparent artist folder, so no ALBUM_ARTIST is inferred) becomes the
+    /// inferred album, and the "Artist - Title" file stem splits out the
+    /// inferred artist. A real TITLE tag suppresses the TITLE provenance bit,
+    /// so the only bits left are ARTIST and ALBUM.
+    #[test]
+    fn views_by_sets_inferred_bitmask_for_path_inferred_artist_and_album() {
+        let root = tmpdir("inferred_artist_album");
+        std::fs::create_dir_all(root.join("Discovery")).unwrap();
+        std::fs::write(
+            root.join("Discovery/Daft Punk - Harder Better.flac"),
+            flac_with_comments(&["TITLE=Harder Better"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        // `soul_audio_catalog::TrackRec::provenance` bit layout.
+        const ARTIST: u16 = 1 << 1;
+        const ALBUM: u16 = 1 << 2;
+        assert_eq!(
+            v.inferred,
+            ARTIST | ALBUM,
+            "only ARTIST and ALBUM were inferred from the path"
+        );
+        assert_eq!(
+            v.artist.as_deref(),
+            Some("Daft Punk"),
+            "the inferred artist is a real string, not suppressed by real_name"
+        );
+        assert_eq!(
+            v.album.as_deref(),
+            Some("Discovery"),
+            "the inferred album is a real string, not suppressed by real_name"
+        );
+    }
+
+    /// A fully tagged track takes every Tier-1 field from its tags, so no
+    /// field is inferred from the path: `TrackView::inferred` is `0`.
+    #[test]
+    fn views_by_fully_tagged_track_has_zero_inferred_bitmask() {
+        let root = tmpdir("inferred_zero_tagged");
+        std::fs::write(
+            root.join("a.flac"),
+            flac_with_comments(&["TITLE=Song", "ARTIST=Band", "ALBUM=Record"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        assert_eq!(v.inferred, 0, "every field came from a tag");
+        assert_eq!(v.artist.as_deref(), Some("Band"));
+        assert_eq!(v.album.as_deref(), Some("Record"));
+    }
+
+    /// A track with no tags AND no path signal to infer from (no parent
+    /// folders, a bare file-name stem) keeps the importer's "Unknown Artist"
+    /// sentinel: `real_name` still suppresses it to `None`, and NOTHING was
+    /// inferred, so `TrackView::inferred` is `0` (distinct from the previous
+    /// test's "path gave a real inferred value" case).
+    #[test]
+    fn views_by_untagged_track_with_no_path_signal_suppresses_artist_with_zero_inferred() {
+        let root = tmpdir("inferred_zero_untagged");
+        std::fs::write(
+            root.join("notags.flac"),
+            flac_with_comments(&["TITLE=NoTags"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        assert_eq!(
+            v.inferred, 0,
+            "no field was inferred: there is no path signal to infer from"
+        );
+        assert_eq!(
+            v.artist, None,
+            "the importer's Unknown Artist sentinel is still suppressed to None"
+        );
     }
 
     /// `format_label` maps a resolved file name's extension to the uppercase

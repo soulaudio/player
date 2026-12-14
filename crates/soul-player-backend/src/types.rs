@@ -659,6 +659,17 @@ pub struct TrackView {
     /// (the compilation flag, or album-artist "Various Artists").
     #[serde(default)]
     pub compilation: bool,
+    /// Per-track inference provenance: a bitmask of which Tier-1 fields were
+    /// filled from the file's path rather than read from a tag (mirrors
+    /// `soul_audio_catalog::TrackRec::provenance`): `TITLE = 1 << 0`,
+    /// `ARTIST = 1 << 1`, `ALBUM = 1 << 2`, `ALBUM_ARTIST = 1 << 3`,
+    /// `YEAR = 1 << 4`, `TRACK = 1 << 5`, `DISC = 1 << 6`. `0` means every
+    /// field came from a tag. An inferred artist/album is a real string (the
+    /// importer's best guess, e.g. a folder name), not the `"Unknown …"`
+    /// sentinel, so `Library::views_by`'s sentinel-to-`None` mapping does not
+    /// suppress it; the UI can use this bitmask to badge a field as inferred.
+    #[serde(default)]
+    pub inferred: u16,
 }
 
 /// The sample range a cue-sheet virtual track plays within its shared image file.

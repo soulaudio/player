@@ -1436,7 +1436,7 @@ fn render_login_form(valid: &ValidAuthorize, error: Option<&str>) -> Response {
 body {{ font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--fg); }}
 .card {{ width:min(380px,92vw); padding:28px 30px 26px; border-radius:16px; background:var(--card); border:1px solid var(--border); box-shadow:0 10px 34px rgba(0,0,0,.14); }}
 .brand {{ display:flex; align-items:center; gap:10px; margin:0 0 4px; }}
-.brand svg {{ color:var(--accent); flex:0 0 auto; }}
+.brand .logo {{ width:24px; height:24px; flex:0 0 auto; background:var(--accent); -webkit-mask:url(/admin/soul-logo.svg) center/contain no-repeat; mask:url(/admin/soul-logo.svg) center/contain no-repeat; }}
 .brand .name {{ font-weight:700; font-size:.98rem; line-height:1.1; }}
 .brand .tag {{ font-size:.66rem; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); }}
 hr {{ border:0; border-top:1px solid var(--border); margin:16px 0 4px; }}
@@ -1453,7 +1453,7 @@ button:hover {{ filter:brightness(1.05); }}
 <body>
 <form class="card" method="post" action="/authorize">
 <div class="brand">
-<svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><rect x="2" y="9" width="3" height="11" rx="1.5" fill="currentColor"/><rect x="7" y="5" width="3" height="15" rx="1.5" fill="currentColor"/><rect x="12" y="2" width="3" height="18" rx="1.5" fill="currentColor"/><rect x="17" y="11" width="3" height="9" rx="1.5" fill="currentColor"/></svg>
+<span class="logo" role="img" aria-label="Soul Audio"></span>
 <div><div class="name">Soul Audio Server</div></div>
 </div>
 <hr>

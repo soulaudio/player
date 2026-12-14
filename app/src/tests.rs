@@ -5637,6 +5637,26 @@ fn cold_add_streams_real_audio_library_e2e() {
     );
 }
 
+/// The genre grouping is async off the render path like albums/artists: a cold first read with
+/// the warmer wired schedules an off-thread build and returns `None` (skeleton), NOT a
+/// synchronous O(library) regroup on the UI thread (which froze the Home/Genres/Genre pages, and
+/// re-froze after every loudness-sweep tick). `settle_warm` lands the build.
+#[test]
+fn grouped_genres_is_async_off_the_render_path_when_wired() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    s.warmer.wire();
+    assert!(
+        s.grouped_genres_ready().is_none(),
+        "a cold first read is async (skeleton), never a synchronous genre regroup on the UI thread",
+    );
+    s.settle_warm();
+    assert!(
+        s.grouped_genres_ready().is_some(),
+        "the off-thread genre grouping lands via the warmer",
+    );
+}
+
 /// e2e (the real wired-warmer scenario): navigation stays async (skeleton-first) EVEN while
 /// a scan is live, so a first browse during a big library's scan never stalls on the UI
 /// thread building the O(library) grouping (the nav-freeze fix). A cold first browse paints

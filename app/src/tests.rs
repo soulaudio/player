@@ -23781,6 +23781,24 @@ fn home_picks_are_disjoint_and_cached() {
     assert_eq!(home_pick_builds(), 2);
 }
 
+/// `State::recently_played_albums` (the Home "Recently played" shelf) builds its O(albums)
+/// album->index by-key map only on a `(library_fingerprint, history length, limit)` change;
+/// a repeat read over an unchanged library/history must be a cache hit. Previously it rebuilt
+/// the full map every frame Home was visible (the default landing route).
+#[test]
+fn recently_played_albums_memoizes_its_by_key_map() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = crate::perf::generators::synth_library(2_000);
+    let before = recently_played_build_count();
+    let _ = s.recently_played_albums(12);
+    let _ = s.recently_played_albums(12); // same library + history -> cache hit, no rebuild
+    assert_eq!(
+        recently_played_build_count() - before,
+        1,
+        "the O(albums) by-key map is built once per (library, history) change, not every call",
+    );
+}
+
 // --- Home: genre-discovery pick (Task 2) --------------------------------
 
 /// `State::home_genre_pick` recomputes only on a `(library_fingerprint,

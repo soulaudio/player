@@ -852,6 +852,30 @@ fn note_home_genre_build() {
     HOME_GENRE_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::recently_played_albums`] rebuilds (cache MISSes), so a test can
+    /// assert the Home "Recently played" shelf's O(albums) by-key map is memoized by
+    /// `(library_fingerprint, history length, limit)` rather than rebuilt every frame. Mirrors
+    /// [`HOME_PICK_BUILDS`].
+    static RECENTLY_PLAYED_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::recently_played_albums`] rebuilds since process start. Test-only probe
+/// for the "memoized, not rebuilt every frame" assertion.
+#[cfg(test)]
+pub(crate) fn recently_played_build_count() -> u32 {
+    RECENTLY_PLAYED_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Bump the recently-played-albums rebuild probe from inside [`State::recently_played_albums`]'s
+/// cache-miss arm.
+#[inline]
+fn note_recently_played_build() {
+    #[cfg(test)]
+    RECENTLY_PLAYED_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -931,6 +955,12 @@ struct State {
     /// built a million-element index Vec per frame even with no query. Recomputed
     /// only when the library or the query changes.
     visible_tracks_cache: std::cell::RefCell<Option<(u64, String, VisibleTracks)>>,
+    /// The Home "Recently played" shelf's albums, memoized by `(library_fingerprint, history
+    /// length, limit)`. The shelf otherwise rebuilt an O(albums) album->index by-key map EVERY
+    /// frame Home was visible (the default landing route). Recomputed only when the library,
+    /// the play history, or the requested count changes. See [`State::recently_played_albums`].
+    recently_played_cache:
+        std::cell::RefCell<Option<(u64, usize, usize, std::rc::Rc<[views::albums::Album]>)>>,
     /// The open Genre detail page's filtered track list `(library indices, ids)`,
     /// memoized by (library fingerprint, genre name, lowercased query). The genre
     /// detail otherwise re-filtered and re-collected the genre's whole id list EVERY
@@ -1914,6 +1944,7 @@ impl State {
             warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
             visible_tracks_cache: std::cell::RefCell::new(None),
+            recently_played_cache: std::cell::RefCell::new(None),
             visible_genre_tracks_cache: std::cell::RefCell::new(None),
             visible_albums_cache: std::cell::RefCell::new(None),
             album_genre_set_cache: std::cell::RefCell::new(None),
@@ -3317,6 +3348,19 @@ impl State {
         let Some(albums) = self.grouped_albums_ready() else {
             return Vec::new();
         };
+        // Memoize by (library, play history, requested count): the O(albums) by-key map + the
+        // newest-slice scan below otherwise ran every frame on the Home shelf. The history
+        // LENGTH is a cheap change signal (a new play appends an event).
+        let fp = self.library_fingerprint();
+        let hist_len = self.history.history().events().len();
+        if let Some((cfp, chl, cl, rc)) = self.recently_played_cache.borrow().as_ref()
+            && *cfp == fp
+            && *chl == hist_len
+            && *cl == limit
+        {
+            return rc.to_vec();
+        }
+        note_recently_played_build();
         let by_key: std::collections::HashMap<u32, usize> =
             albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
         let mut seen = std::collections::HashSet::new();
@@ -3341,7 +3385,9 @@ impl State {
                 out.push(albums[idx].clone());
             }
         }
-        out
+        let rc: std::rc::Rc<[views::albums::Album]> = out.into();
+        *self.recently_played_cache.borrow_mut() = Some((fp, hist_len, limit, rc.clone()));
+        rc.to_vec()
     }
 
     /// Tracks ranked by lifetime play count, resolved to current library

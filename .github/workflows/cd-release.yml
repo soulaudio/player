@@ -235,6 +235,7 @@ jobs:
           key: ${{ matrix.target_key }}
 
       - name: Install cargo-packager
+        timeout-minutes: 15
         # PINNED, deliberately. `--locked` only respects cargo-packager's own
         # lockfile; it does NOT fix the version, so without `--version` every
         # release silently installs whatever is newest. This tool decides the
@@ -283,6 +284,7 @@ jobs:
       # leg builds for x86_64-apple-darwin; every other leg builds its native host
       # target (no --target), so the binary lands in target/release as before.
       - name: Build the release binary
+        timeout-minutes: 40
         working-directory: app
         run: cargo build --release --locked ${{ matrix.target_triple && format('--target {0}', matrix.target_triple) || '' }}
 
@@ -318,6 +320,7 @@ jobs:
           ls -l "$cache/AppRun-$arch"
 
       - name: Package + updater-sign
+        timeout-minutes: 15
         working-directory: app
         run: cargo packager --release -f ${{ matrix.format }} ${{ matrix.target_triple && format('--target {0}', matrix.target_triple) || '' }}
 
@@ -383,6 +386,7 @@ jobs:
       # the app disables self-update there and defers to apt/dnf (see
       # `update::manager_owned`).
       - name: Package .deb + .rpm (Linux)
+        timeout-minutes: 15
         if: runner.os == 'Linux'
         run: |
           # Pinned for the same reason as cargo-packager above: it owns the
@@ -415,6 +419,7 @@ jobs:
       # The .deb goes in natively (the runner is Ubuntu); the .rpm goes into a
       # Fedora container, which inherits the host architecture.
       - name: Install-check the .deb and .rpm (Linux)
+        timeout-minutes: 20
         if: runner.os == 'Linux'
         # For `gh release download` in the upgrade group below.
         env:
@@ -907,6 +912,7 @@ jobs:
           key: macos-universal
 
       - name: Install cargo-packager
+        timeout-minutes: 15
         # PINNED, deliberately. `--locked` only respects cargo-packager's own
         # lockfile; it does NOT fix the version, so without `--version` every
         # release silently installs whatever is newest. This tool decides the
@@ -1063,6 +1069,7 @@ jobs:
       # The auto-update leg re-hosts this build's own signed updater artifact (from its
       # sidecar) and lets the installed app update itself through the real OS mechanism.
       - name: Install → run → auto-update → uninstall; upgrade → rollback
+        timeout-minutes: 20
         run: |
           installer=$(ls dist/${{ matrix.installer }})
           args=(.github/scripts/release-e2e.py --installer "$installer" --version "$VERSION"

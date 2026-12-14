@@ -523,7 +523,7 @@ pub fn index_is_current(blob: &IndexBlob) -> bool {
 /// reader), so production code cannot name that crate. Kept in sync by the
 /// `index_format_version_constant_matches_core` test below, which does have
 /// the dev-dependency and fails if a core format bump forgets to update this.
-pub const INDEX_FORMAT_VERSION: u16 = 10;
+pub const INDEX_FORMAT_VERSION: u16 = 11;
 
 /// The `format_version` in `blob`'s `.soulidx` header (another version reads as
 /// an empty catalog), `None` when it has no readable header at all.
@@ -1278,6 +1278,7 @@ impl Library {
                     genres: track_genres,
                     compilation: meta.compilation,
                     inferred: t.provenance,
+                    confidence: t.confidence,
                 };
                 // Layer any accepted user edits over the scanned values, keyed by
                 // the track's STABLE content key. The `!= 0` guard keeps an overlay
@@ -2817,6 +2818,42 @@ mod tests {
             v.album.as_deref(),
             Some("Discovery"),
             "the inferred album is a real string, not suppressed by real_name"
+        );
+    }
+
+    /// `views_by` surfaces `TrackRec::confidence` as `TrackView::confidence`,
+    /// packed 2 bits per field at the same field-bit positions as `inferred`.
+    /// Same fixture as the inferred-bitmask test above: the per-file-stem
+    /// ARTIST split has nothing to corroborate it, so it lands at High
+    /// confidence; the lone album folder has no artist folder beneath it and
+    /// no year to anchor it, so ALBUM lands at Low confidence.
+    #[test]
+    fn views_by_sets_confidence_bits_for_path_inferred_artist_and_album() {
+        let root = tmpdir("confidence_artist_album");
+        std::fs::create_dir_all(root.join("Discovery")).unwrap();
+        std::fs::write(
+            root.join("Discovery/Daft Punk - Harder Better.flac"),
+            flac_with_comments(&["TITLE=Harder Better"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        // `soul_audio_catalog::TrackRec::confidence` bit layout: 2 bits per
+        // field, shifted by the field's `inferred`/`provenance` bit position
+        // (ARTIST = 1 << 1 -> shift 2, ALBUM = 1 << 2 -> shift 4).
+        const ARTIST_SHIFT: u16 = 2;
+        const ALBUM_SHIFT: u16 = 4;
+        const HIGH: u16 = 3;
+        const LOW: u16 = 1;
+        assert_eq!(
+            v.confidence,
+            (HIGH << ARTIST_SHIFT) | (LOW << ALBUM_SHIFT),
+            "ARTIST is High confidence (split from the file stem), \
+             ALBUM is Low confidence (no artist folder or year to anchor it)"
         );
     }
 

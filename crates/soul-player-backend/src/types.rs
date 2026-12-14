@@ -670,6 +670,17 @@ pub struct TrackView {
     /// suppress it; the UI can use this bitmask to badge a field as inferred.
     #[serde(default)]
     pub inferred: u16,
+    /// How confident each inferred field is, packed 2 bits per field
+    /// (None=0, Low=1, Med=2, High=3), keyed by the same field bits as
+    /// [`inferred`](Self::inferred) (mirrors
+    /// `soul_audio_catalog::TrackRec::confidence`): `TITLE = 1 << 0`,
+    /// `ARTIST = 1 << 1`, `ALBUM = 1 << 2`, `ALBUM_ARTIST = 1 << 3`,
+    /// `YEAR = 1 << 4`, `TRACK = 1 << 5`, `DISC = 1 << 6`. A field's
+    /// confidence is meaningful only where its `inferred` bit is set. `0`
+    /// when the source stores no confidence (an untagged library, or an
+    /// index baked before the optional `TRACK_CONFIDENCE` section existed).
+    #[serde(default)]
+    pub confidence: u16,
 }
 
 /// The sample range a cue-sheet virtual track plays within its shared image file.

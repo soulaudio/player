@@ -2929,6 +2929,46 @@ impl State {
         vt
     }
 
+    /// Fold a landed background loudness/DR sweep into the library (throttled to ~2.5 Hz),
+    /// re-applying any active loudness sort, then EAGERLY re-warm the fingerprint-keyed
+    /// caches the browse pages read synchronously.
+    ///
+    /// A full-library sweep sets `loudness_dirty` every tick, and each refresh re-fetches
+    /// the library (an O(library) `views_by` Vec whose fingerprint moves because the sampled
+    /// tracks now carry DR), which invalidates every fingerprint-keyed cache. Previously
+    /// nothing re-warmed them, so the FIRST Albums/Artists/Tracks nav after each sweep tick
+    /// paid the O(library) rebuild (`library_arc`, the no-search `visible_tracks` index)
+    /// synchronously on the UI thread, which is the "usually instant but sometimes lags while
+    /// analysis runs" navigation stutter. Doing the re-warm HERE moves those rebuilds OFF the
+    /// nav path: the next nav is a cache hit. The album/artist regroup stays async via
+    /// [`prewarm_browse`] + the warmer's stale-while-revalidate, so the grid paints instantly
+    /// and the DR badges fill in when the off-thread build lands (nothing blocks the nav).
+    ///
+    /// The `library_arc`/`visible_tracks` calls are cheap no-ops when the fingerprint did not
+    /// actually move (loudness landed on a track outside the ~16-sample set).
+    pub(crate) fn refresh_loudness_if_dirty(&mut self) {
+        if !self.loudness_dirty
+            || !self
+                .loudness_last_refresh
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        self.library = self.host.views_by(self.sort_axis);
+        // Re-apply an active loudness sort so freshly-analyzed tracks slot into their place
+        // (and drop out of the un-analyzed tail) as values land.
+        if let Some(key) = self.loudness_sort {
+            sort_by_loudness(&mut self.library, key);
+        }
+        self.loudness_dirty = false;
+        self.loudness_last_refresh = Some(std::time::Instant::now());
+        // Pre-warm the caches a nav reads synchronously (off the nav path), and schedule the
+        // off-thread browse regroup so the DR badges fill in without blocking the grid.
+        let _ = self.library_arc();
+        let _ = self.visible_tracks("");
+        prewarm_browse(self);
+    }
+
     /// The open Genre detail page's track list as aligned `(library indices, ids)`,
     /// filtered by the lowercased query `q` and memoized by (library fingerprint,
     /// genre name, query). Mirrors [`visible_tracks`](Self::visible_tracks) for the
@@ -3417,26 +3457,10 @@ impl State {
                 macos_menu::sync(self);
                 // Background loudness sweep progress, for the Settings "Analyzing N" line.
                 self.analysis_pending = t.analysis_pending;
-                // Fresh loudness analysis arrived since the last tick: re-fetch the library so the
-                // loudness/DR column fills in. A full-library sweep sets `loudness_dirty` EVERY
-                // tick, and the re-fetch is O(library) (a `views_by` Vec + the fingerprint moves, so
-                // every grouping/snapshot cache rebuilds), so throttle it to ~2.5 Hz rather than
-                // running it 8x/sec for the whole sweep. The dirty flag stays set until the throttle
-                // window opens, so no analyzed result is dropped, only coalesced.
-                if self.loudness_dirty
-                    && self
-                        .loudness_last_refresh
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
-                {
-                    self.library = self.host.views_by(self.sort_axis);
-                    // Re-apply an active loudness sort so freshly-analyzed tracks slot into
-                    // their place (and drop out of the un-analyzed tail) as values land.
-                    if let Some(key) = self.loudness_sort {
-                        sort_by_loudness(&mut self.library, key);
-                    }
-                    self.loudness_dirty = false;
-                    self.loudness_last_refresh = Some(std::time::Instant::now());
-                }
+                // Fold any freshly-analyzed loudness into the library (throttled), and pre-warm the
+                // fingerprint-keyed caches so a nav during the sweep stays a warm cache hit rather
+                // than paying an O(library) rebuild on the UI thread. See `refresh_loudness_if_dirty`.
+                self.refresh_loudness_if_dirty();
                 // The genre-discovery section's own ~3-minute auto-rotate (Task 2),
                 // independent of the manual refresh control's `home_seed`: the first
                 // tick only stamps the clock (nothing to compare against yet); every

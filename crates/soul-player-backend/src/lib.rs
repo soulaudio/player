@@ -39,6 +39,7 @@ pub mod identify;
 pub mod library;
 pub mod loudness;
 pub mod lyrics_dto;
+pub mod metadata;
 pub mod types;
 
 #[cfg(test)]
@@ -60,6 +61,7 @@ pub use library::{
     AlbumEntry, IdRemap, IncrementalBuild, IndexBlob, Library, NoopPersister, RootScan,
     ScanStatePersister, SideFileLocation, SideImage, SideLookup, SideView, empty_index_blob,
 };
+pub use metadata::{MetaField, MetadataWrite, OverlayStore, TrackEdit, WriteReport};
 pub use soul_audio_catalog::{BrowseAxis, GhostReason, ImageFormat, SideKind, SideRole, TrackRef};
 /// The importer's reusable scan cache + its version tag, surfaced so the host can
 /// persist it (warm startup) through the one backend contract. `Identity` /

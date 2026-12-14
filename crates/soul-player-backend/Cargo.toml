@@ -45,6 +45,10 @@ soul-audio-playlist = { git = "https://github.com/soulaudio/core", branch = "mai
 # sources"); the DAP is the N=1 case and never links this.
 soul-audio-multicatalog = { git = "https://github.com/soulaudio/core", branch = "main" }
 anyhow = "1"
+# The durable metadata-overlay sidecar (`.soul/metadata/overrides.toml`) is a small
+# TOML file, written atomically (temp + rename), mirroring the app's playlist /
+# hidden-from-album stores. Pinned `1` like `soul-audio-server`.
+toml = "1"
 # "rc" lets the derive serialize the `Arc<str>` interned fields on TrackView
 # (artist/album/genre/format). Note: deserialization does NOT re-share Arcs
 # (each occurrence allocates), fine here, since interning is an in-process

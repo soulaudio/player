@@ -26,6 +26,7 @@ use soul_audio_import::{ScanCache, ScanProgress, SkippedGroup};
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
 
+use crate::metadata::{self, OverlayStore};
 use crate::types::{
     AlbumUidRef, ArtistCredit, TrackLocator, TrackLoudness, TrackSegment, TrackView,
 };
@@ -544,6 +545,12 @@ pub struct Library {
     /// Held behind an `Arc` so wrapping a `LibraryStore` snapshot (and the swap
     /// into the playback actor) is a pointer move, not a rebuild.
     inner: Arc<soul_audio_library::Library>,
+    /// The durable, reversible metadata overlay (accepted user edits layered over
+    /// the scanned values), loaded once here from the first root's
+    /// `.soul/metadata/` and merged per-track in [`views_by`](Self::views_by). A
+    /// rescan mints a fresh `Library` that reloads it from the same path, so edits
+    /// survive the id renumbering (they key on the stable `audio_key`, not the id).
+    overlay: metadata::OverlayStore,
 }
 
 impl Library {
@@ -552,7 +559,19 @@ impl Library {
     /// the backend only ever wraps the snapshots the store produces.
     #[must_use]
     pub fn from_core(inner: Arc<soul_audio_library::Library>) -> Library {
-        Library { inner }
+        let overlay = Self::load_overlay(&inner);
+        Library { inner, overlay }
+    }
+
+    /// Load this library's metadata overlay from its FIRST root's `.soul/metadata/`
+    /// (an empty, dirless overlay for a rootless library). A tiny sidecar read done
+    /// once at construction so the per-track merge in [`views_by`](Self::views_by)
+    /// stays a pure in-memory lookup.
+    fn load_overlay(inner: &soul_audio_library::Library) -> OverlayStore {
+        match inner.roots().first() {
+            Some(root) => OverlayStore::load(&root.join(".soul").join("metadata")),
+            None => OverlayStore::default(),
+        }
     }
 
     /// The inner sanctioned `soul_audio_library::Library`, cloned (`Arc`). The media
@@ -566,9 +585,9 @@ impl Library {
     /// Scan + bake a single watched folder, read back through the shared index,
     /// the `N = 1` case of [`scan_many`](Library::scan_many).
     pub fn scan(root: &Path) -> anyhow::Result<Library> {
-        Ok(Library {
-            inner: Arc::new(soul_audio_library::Library::scan(root)?),
-        })
+        let inner = Arc::new(soul_audio_library::Library::scan(root)?);
+        let overlay = Self::load_overlay(&inner);
+        Ok(Library { inner, overlay })
     }
 
     /// Scan + bake each watched folder (folder-isolation, tag reading, every
@@ -578,9 +597,9 @@ impl Library {
     /// symlink cycles terminate, only an unreadable root errors) is the
     /// importer's. Errors if any root fails to scan.
     pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
-        Ok(Library {
-            inner: Arc::new(soul_audio_library::Library::scan_many(roots)?),
-        })
+        let inner = Arc::new(soul_audio_library::Library::scan_many(roots)?);
+        let overlay = Self::load_overlay(&inner);
+        Ok(Library { inner, overlay })
     }
 
     /// Scan + bake each watched folder **incrementally**: unchanged files are
@@ -624,10 +643,10 @@ impl Library {
             progress,
             &loud,
         )?;
+        let inner = Arc::new(b.library);
+        let overlay = Self::load_overlay(&inner);
         Ok(IncrementalBuild {
-            library: Library {
-                inner: Arc::new(b.library),
-            },
+            library: Library { inner, overlay },
             caches: b.caches,
             removed: b.removed,
             skipped: b.skipped,
@@ -644,9 +663,25 @@ impl Library {
     /// changed and reuse the rest. `roots.len()` must equal `bytes.len()`.
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
-        Library {
-            inner: Arc::new(soul_audio_library::Library::from_source_bytes(roots, bytes)),
-        }
+        let inner = Arc::new(soul_audio_library::Library::from_source_bytes(roots, bytes));
+        let overlay = Self::load_overlay(&inner);
+        Library { inner, overlay }
+    }
+
+    /// The durable metadata overlay (accepted user edits layered over the scanned
+    /// values), merged per-track in [`views_by`](Self::views_by).
+    #[must_use]
+    pub fn metadata_overlay(&self) -> &OverlayStore {
+        &self.overlay
+    }
+
+    /// The metadata overlay for writing (apply/clear edits via
+    /// [`MetadataWrite`](crate::metadata::MetadataWrite)). An `apply` mutates the
+    /// in-memory map AND persists the sidecar, so the next [`views_by`](Self::views_by)
+    /// reflects the edit and a rescan reloads it.
+    #[must_use]
+    pub fn metadata_overlay_mut(&mut self) -> &mut OverlayStore {
+        &mut self.overlay
     }
 
     /// Number of tracks across all sources.
@@ -1098,6 +1133,12 @@ impl Library {
     #[must_use]
     pub fn views_by(&self, axis: BrowseAxis) -> Vec<TrackView> {
         use std::collections::HashMap;
+        // The durable metadata overlay (loaded at construction): a pure in-memory
+        // lookup, so the per-track merge below adds NO file I/O to the view hot
+        // path. `overlay_active` early-outs the whole merge (and its per-track key
+        // lookup) for the common case of a library with nothing overridden.
+        let overlay = &self.overlay;
+        let overlay_active = !overlay.is_empty();
         self.inner.read(|repo| {
             let cat = repo.catalog();
             let n = cat.order_len(axis);
@@ -1203,7 +1244,7 @@ impl Library {
                 let track_artists =
                     credit_list(cat, cat.track_artist_count(id), |i| cat.track_artist(id, i));
                 let track_genres = genre_list(cat, id);
-                out.push(TrackView {
+                let mut view = TrackView {
                     id,
                     title: resolve(cat, t.title),
                     artist,
@@ -1237,7 +1278,19 @@ impl Library {
                     genres: track_genres,
                     compilation: meta.compilation,
                     inferred: t.provenance,
-                });
+                };
+                // Layer any accepted user edits over the scanned values, keyed by
+                // the track's STABLE content key. The `!= 0` guard keeps an overlay
+                // entry on the untagged-sentinel key (`0`) from bleeding across every
+                // keyless track; a real track carries a distinct non-zero key.
+                if overlay_active
+                    && let Some(key) = cat.audio_key(id).map(|k| k.0)
+                    && key != 0
+                    && let Some(overrides) = overlay.get(key)
+                {
+                    metadata::apply_overrides(&mut view, overrides);
+                }
+                out.push(view);
             }
             out
         })
@@ -2814,6 +2867,172 @@ mod tests {
         assert_eq!(
             v.artist, None,
             "the importer's Unknown Artist sentinel is still suppressed to None"
+        );
+    }
+
+    /// An artist override applied through the metadata overlay WINS over the
+    /// scanned artist in `views_by`, and the view groups by the new name (its
+    /// stale scanned entity key is cleared). Uses a WAV (real PCM) so the track
+    /// carries a non-zero stable `audio_key` to key the override on.
+    #[test]
+    fn views_by_applies_an_artist_override_over_the_scanned_value() {
+        use crate::metadata::{MetaField, MetadataWrite, TrackEdit};
+        let root = tmpdir("overlay_artist");
+        std::fs::create_dir_all(root.join("Scanned Artist/Scanned Album")).unwrap();
+        std::fs::write(
+            root.join("Scanned Artist/Scanned Album/t.wav"),
+            wav(48_000, 48_000),
+        )
+        .unwrap();
+
+        let mut lib = Library::scan(&root).unwrap();
+        let before = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        let id = before[0].id;
+        let scanned_artist = before[0].artist.clone();
+        let key = lib.audio_key(id).expect("a WAV track has a content key");
+        assert_ne!(key, 0, "a real PCM track carries a non-zero audio key");
+
+        let report = lib
+            .metadata_overlay_mut()
+            .apply(&[TrackEdit {
+                audio_key: key,
+                fields: vec![(MetaField::Artist, Some("Overridden Artist".to_owned()))],
+            }])
+            .expect("apply persists");
+        assert_eq!(report.applied, 1);
+
+        let after = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(
+            after[0].artist.as_deref(),
+            Some("Overridden Artist"),
+            "the overlay override wins over the scanned artist"
+        );
+        assert_ne!(
+            scanned_artist.as_deref(),
+            after[0].artist.as_deref(),
+            "the displayed artist changed from the scanned value"
+        );
+        assert_eq!(
+            after[0].artist_entity_key, None,
+            "an overridden artist groups by name, not a stale scanned entity key"
+        );
+    }
+
+    /// Clearing a field's override with a `None` value reverts `views_by` to the
+    /// scanned value for that field.
+    #[test]
+    fn views_by_override_none_reverts_to_the_scanned_value() {
+        use crate::metadata::{MetaField, MetadataWrite, TrackEdit};
+        let root = tmpdir("overlay_revert");
+        std::fs::write(root.join("t.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut lib = Library::scan(&root).unwrap();
+        let id = lib.views_by(BrowseAxis::ArtistAlbumTrack)[0].id;
+        let key = lib.audio_key(id).expect("content key");
+        let scanned_title = lib.views_by(BrowseAxis::ArtistAlbumTrack)[0].title.clone();
+
+        lib.metadata_overlay_mut()
+            .apply(&[TrackEdit {
+                audio_key: key,
+                fields: vec![(MetaField::Title, Some("A New Title".to_owned()))],
+            }])
+            .unwrap();
+        assert_eq!(
+            lib.views_by(BrowseAxis::ArtistAlbumTrack)[0]
+                .title
+                .as_deref(),
+            Some("A New Title"),
+        );
+
+        // A `None` value clears the override: the field reverts to the scanned one.
+        lib.metadata_overlay_mut()
+            .apply(&[TrackEdit {
+                audio_key: key,
+                fields: vec![(MetaField::Title, None)],
+            }])
+            .unwrap();
+        assert_eq!(
+            lib.views_by(BrowseAxis::ArtistAlbumTrack)[0].title,
+            scanned_title,
+            "clearing the override reverts to the scanned title"
+        );
+    }
+
+    /// An override keyed by one track's `audio_key` changes only THAT track; a
+    /// second track (a different audio key) is untouched (stable-key correctness).
+    #[test]
+    fn views_by_override_is_scoped_to_its_audio_key() {
+        use crate::metadata::{MetaField, MetadataWrite, TrackEdit};
+        let root = tmpdir("overlay_scoped");
+        // Distinct lengths → distinct content → distinct audio keys.
+        std::fs::write(root.join("one.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("two.wav"), wav(48_000, 24_000)).unwrap();
+
+        let mut lib = Library::scan(&root).unwrap();
+        let one = id_ending_with(&lib, "one.wav");
+        let two = id_ending_with(&lib, "two.wav");
+        let one_key = lib.audio_key(one).expect("key one");
+        let two_key = lib.audio_key(two).expect("key two");
+        assert_ne!(one_key, two_key, "the two tracks have distinct audio keys");
+        let two_artist_before = lib
+            .views_by(BrowseAxis::ArtistAlbumTrack)
+            .into_iter()
+            .find(|v| v.id == two)
+            .unwrap()
+            .artist;
+
+        lib.metadata_overlay_mut()
+            .apply(&[TrackEdit {
+                audio_key: one_key,
+                fields: vec![(MetaField::Artist, Some("Only One".to_owned()))],
+            }])
+            .unwrap();
+
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        let v_one = views.iter().find(|v| v.id == one).unwrap();
+        let v_two = views.iter().find(|v| v.id == two).unwrap();
+        assert_eq!(
+            v_one.artist.as_deref(),
+            Some("Only One"),
+            "the keyed track changed"
+        );
+        assert_eq!(
+            v_two.artist, two_artist_before,
+            "the other track, a different audio key, is untouched"
+        );
+    }
+
+    /// An overridden artist on an UNTAGGED, no-path-signal track becomes a real
+    /// `Some(..)` in the view: the overlay value is set directly, never routed
+    /// through the `Unknown Artist` -> `None` suppression `real_name` applies.
+    #[test]
+    fn views_by_overridden_artist_is_not_suppressed_by_real_name() {
+        use crate::metadata::{MetaField, MetadataWrite, TrackEdit};
+        let root = tmpdir("overlay_not_suppressed");
+        std::fs::write(root.join("notags.wav"), wav(48_000, 48_000)).unwrap();
+
+        let mut lib = Library::scan(&root).unwrap();
+        let id = lib.views_by(BrowseAxis::ArtistAlbumTrack)[0].id;
+        let key = lib.audio_key(id).expect("content key");
+        assert_eq!(
+            lib.views_by(BrowseAxis::ArtistAlbumTrack)[0].artist,
+            None,
+            "the untagged track's scanned artist is suppressed to None"
+        );
+
+        lib.metadata_overlay_mut()
+            .apply(&[TrackEdit {
+                audio_key: key,
+                fields: vec![(MetaField::Artist, Some("Carries Through".to_owned()))],
+            }])
+            .unwrap();
+
+        assert_eq!(
+            lib.views_by(BrowseAxis::ArtistAlbumTrack)[0]
+                .artist
+                .as_deref(),
+            Some("Carries Through"),
+            "the override is a real string, not suppressed back to None",
         );
     }
 

@@ -5778,6 +5778,7 @@ dependencies = [
  "soul-audio-playlist",
  "soul-audio-queue",
  "soul-audio-tags",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
 ]
 

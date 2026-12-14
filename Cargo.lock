@@ -2034,6 +2034,7 @@ dependencies = [
  "soul-audio-playlist",
  "soul-audio-queue",
  "soul-audio-tags",
+ "toml",
  "tracing",
 ]
 

@@ -2896,6 +2896,7 @@ mod tests {
             .metadata_overlay_mut()
             .apply(&[TrackEdit {
                 audio_key: key,
+                path: PathBuf::new(),
                 fields: vec![(MetaField::Artist, Some("Overridden Artist".to_owned()))],
             }])
             .expect("apply persists");
@@ -2934,6 +2935,7 @@ mod tests {
         lib.metadata_overlay_mut()
             .apply(&[TrackEdit {
                 audio_key: key,
+                path: PathBuf::new(),
                 fields: vec![(MetaField::Title, Some("A New Title".to_owned()))],
             }])
             .unwrap();
@@ -2948,6 +2950,7 @@ mod tests {
         lib.metadata_overlay_mut()
             .apply(&[TrackEdit {
                 audio_key: key,
+                path: PathBuf::new(),
                 fields: vec![(MetaField::Title, None)],
             }])
             .unwrap();
@@ -2984,6 +2987,7 @@ mod tests {
         lib.metadata_overlay_mut()
             .apply(&[TrackEdit {
                 audio_key: one_key,
+                path: PathBuf::new(),
                 fields: vec![(MetaField::Artist, Some("Only One".to_owned()))],
             }])
             .unwrap();
@@ -3023,6 +3027,7 @@ mod tests {
         lib.metadata_overlay_mut()
             .apply(&[TrackEdit {
                 audio_key: key,
+                path: PathBuf::new(),
                 fields: vec![(MetaField::Artist, Some("Carries Through".to_owned()))],
             }])
             .unwrap();

@@ -24,7 +24,7 @@ use rune::{
 use crate::State;
 use crate::media::DisplaySize;
 use crate::theme::Palette;
-use crate::ui::{fx, radius, space};
+use crate::ui::{fx, radius, space, type_};
 use crate::views::detail_page::{ArtworkCrop, ArtworkTarget};
 use crate::views::dialog;
 use crate::views::icons;
@@ -50,6 +50,12 @@ const MAX_ZOOM: f32 = 6.0;
 /// which draws up to ~1600 device px; 512 was crisp for the 176 pt hero and the
 /// grid cards but visibly soft once a cover could be opened full-screen.
 const OUTPUT_PX: u32 = 1024;
+/// Animated (GIF) covers re-encode at this much smaller square than [`OUTPUT_PX`]. A cover never
+/// renders larger than the ~176 pt detail hero, and re-encoding an animated GIF at 1024^2 x N
+/// frames (per-frame palette quantization, synchronous on this thread) pinned the UI for minutes;
+/// 512 px is sharp on the hero at 2x and keeps the re-encode brief. `crate::media::crop_gif_to_temp`
+/// shrinks it further when the frame count is high.
+const ANIM_OUTPUT_PX: u32 = 512;
 /// The current-artwork preview side in the manage ('select') dialogue, in points.
 const MANAGE_PREVIEW: f32 = 140.0;
 
@@ -414,7 +420,9 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
             "artwork-crop-cancel",
             t!("common.cancel").to_string(),
             false,
-            true,
+            // Also disabled mid-re-encode: the worker will apply + close when it lands, so a cancel
+            // in that brief window can't dismiss the dialog out from under an in-flight cover.
+            !s.artwork_crop_busy,
             p,
             crop_cancel,
         ),
@@ -422,7 +430,8 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
             "artwork-crop-confirm",
             t!("artwork.setCover").to_string(),
             true,
-            true,
+            // Disabled while a re-encode is in flight, so a second press can't spawn a second one.
+            !s.artwork_crop_busy,
             p,
             confirm,
         ),
@@ -432,7 +441,7 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
     // the shared dialog tokens rather than the max-width `dialog::card`. Left-aligned
     // like every other dialog (no `.center()`): the crop frame sets the width, so the
     // shared `heading` + the footer sit flush to the padding edges, not centred.
-    let panel = col()
+    let mut panel = col()
         .key("artwork-crop-dialog")
         .focus_group()
         .fill(p.card)
@@ -446,9 +455,31 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
             p,
         ))
         .child(crop_view(s, crop, p))
-        .child(zoom_row)
-        .child(footer);
+        .child(zoom_row);
+    // While an animated GIF re-encodes on the worker thread, show a pulsing "processing" line (the
+    // poll keeps `scan_anim` ticking via the `artwork_crop_busy` gate in `spectrum_poll`).
+    if s.artwork_crop_busy {
+        panel = panel.child(processing_line(s.scan_anim, p));
+    }
+    let panel = panel.child(footer);
     dialog::scrim("artwork-crop", panel, crop_cancel)
+}
+
+/// The "re-encoding the animated cover" indicator: a breathing-opacity activity icon (the app's
+/// shared busy idiom, phase riding `scan_anim`) plus a short label. Shown in the crop dialog while
+/// the off-thread GIF re-encode runs.
+fn processing_line(anim: f32, p: &Palette) -> El {
+    let op = 0.5 + 0.5 * (0.5 + 0.5 * (anim * 4.2).sin());
+    row()
+        .key("artwork-crop-processing")
+        .gap(space::XS)
+        .center_y()
+        .child(icon(&icons::ACTIVITY, 14.0).color(p.primary.alpha(op)))
+        .child(
+            text(t!("artwork.processing").to_string())
+                .font(type_::LABEL)
+                .color(p.text_secondary),
+        )
 }
 
 /// Confirm handler: crop the source to a square per the live pan/zoom, store it
@@ -456,8 +487,10 @@ fn crop_dialogue(s: &State, crop: &ArtworkCrop, p: &Palette, cx: &Cx<State>) -> 
 /// for the old + new cover path, and close. A crop that fails (unreadable /
 /// undecodable source) just closes with no change.
 fn confirm(s: &mut State) {
-    // Read the small fields out of `artwork_crop` first so its shared borrow
-    // ends before the `&mut covers` / `&mut art` borrows below.
+    // Ignore a second press while a re-encode is already running.
+    if s.artwork_crop_busy {
+        return;
+    }
     let Some(crop) = s.artwork_crop.as_ref() else {
         return;
     };
@@ -465,28 +498,56 @@ fn confirm(s: &mut State) {
     let source = crop.source.clone();
     let (src_w, src_h, scale, offset) = (crop.src_w, crop.src_h, crop.scale, crop.offset);
 
-    // An animated GIF is re-encoded frame-by-frame through the same square crop
-    // (see `crate::media::crop_gif_to_temp`) so it keeps its animation; every
-    // other source flattens to a still PNG as before.
-    let is_gif = source
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    let tmp = if is_gif {
-        crop_rect(src_w, src_h, scale, offset)
-            .and_then(|(sx, sy, side)| {
-                crate::media::crop_gif_to_temp(&source, sx, sy, side, OUTPUT_PX)
-            })
-            // A file named `.gif` that is not GIF content fails the GIF pipeline; fall back to the
-            // still crop (content-sniffed by `image::open`) so a mislabelled image still sets a cover
-            // instead of the dialog closing having set nothing.
-            .or_else(|| crop_to_temp_png(&source, src_w, src_h, scale, offset))
-    } else {
-        crop_to_temp_png(&source, src_w, src_h, scale, offset)
+    // The heavy work: decode + crop + resize + (for a GIF) re-encode every frame. An animated GIF
+    // re-encode is seconds of CPU (per-frame palette quantization), so it must NOT run on the UI
+    // thread - doing so froze the app (the #720 follow-up hang). This closure owns everything it
+    // needs and is `Send`, so it runs on a worker; `AppHandle::update` marshals the result back.
+    // An animated GIF keeps its frames via `crop_gif_to_temp`; every other source flattens to PNG.
+    let make_tmp = move || -> Option<PathBuf> {
+        let is_gif = source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        if is_gif {
+            crop_rect(src_w, src_h, scale, offset)
+                .and_then(|(sx, sy, side)| {
+                    crate::media::crop_gif_to_temp(&source, sx, sy, side, ANIM_OUTPUT_PX)
+                })
+                // A file named `.gif` that is not GIF content fails the GIF pipeline; fall back to
+                // the still crop (content-sniffed by `image::open`) so a mislabelled image still
+                // sets a cover instead of silently setting nothing.
+                .or_else(|| crop_to_temp_png(&source, src_w, src_h, scale, offset))
+        } else {
+            crop_to_temp_png(&source, src_w, src_h, scale, offset)
+        }
     };
+
+    match s.app_handle.clone() {
+        Some(handle) => {
+            s.artwork_crop_busy = true;
+            std::thread::spawn(move || {
+                let tmp = make_tmp();
+                handle.update(move |s: &mut State, _tx: &mut Tx| {
+                    apply_cropped_cover(s, &target, tmp);
+                });
+            });
+        }
+        // Headless tests have no app handle: run inline, exactly as before.
+        None => {
+            let tmp = make_tmp();
+            apply_cropped_cover(s, &target, tmp);
+        }
+    }
+}
+
+/// Land a finished crop on the UI thread (inline in tests, or marshalled back from the worker via
+/// `AppHandle::update`): set `target`'s cover to the re-encoded temp file, invalidate the old and
+/// new cached path, delete the temp, clear the busy flag, and close the crop dialog. A failed crop
+/// (`None`) just clears the flag and closes with no change.
+fn apply_cropped_cover(s: &mut State, target: &ArtworkTarget, tmp: Option<PathBuf>) {
+    s.artwork_crop_busy = false;
     if let Some(tmp) = tmp {
-        // Invalidate both the old and new cover path in the art cache, so a
-        // same-extension replace (overwritten in place) re-decodes instead of
-        // serving the stale image (mirrors the old direct-set path).
+        // Invalidate both the old and new cover path in the art cache, so a same-extension replace
+        // (overwritten in place) re-decodes instead of serving the stale image.
         let old = target.cover_path(s);
         if target.set_cover(s, &tmp) {
             if let Some(old) = old {
@@ -496,8 +557,7 @@ fn confirm(s: &mut State) {
                 s.media.forget_path(&new);
             }
         }
-        // `set_cover` COPIES `tmp` into the store, so the crop's temp file is now dead; remove it so
-        // a confirmed crop doesn't leave a file behind in the system temp dir on every edit.
+        // `set_cover` COPIES `tmp` into the store, so the crop's temp file is now dead; remove it.
         let _ = std::fs::remove_file(&tmp);
     }
     crate::close_artwork_crop(s);

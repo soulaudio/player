@@ -939,6 +939,13 @@ artwork.setCover:
   zh: '设为封面'
   cs: 'Nastavit jako obálku'
   ja: 'カバーに設定'
+artwork.processing:
+  en: 'Processing…'
+  de: 'Wird verarbeitet…'
+  es: 'Procesando…'
+  zh: '处理中…'
+  cs: 'Zpracovává se…'
+  ja: '処理中…'
 artwork.zoomIn:
   en: 'Zoom in'
   de: 'Vergrößern'

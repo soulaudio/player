@@ -1297,6 +1297,11 @@ struct State {
     /// from opening Settings → Music Data) is in flight on a background thread.
     /// Guards against two overlapping probes, see [`refresh_remote_health`].
     remote_health_refreshing: bool,
+    /// Whether an animated-GIF cover is being re-encoded on a background worker (kicked off by the
+    /// crop dialog's "Set cover"). While true the dialog shows a processing spinner and disables its
+    /// buttons; cleared when the worker lands (or fails to land) the cover. See
+    /// [`views::artwork_crop::confirm`].
+    artwork_crop_busy: bool,
     /// Whether the title-bar remote-health popover is open, toggled by
     /// pressing the title-bar indicator (`views::titlebar::remote_health_indicator`),
     /// closed by an outside press/Escape (`El::modal`) or the popover's own
@@ -2005,6 +2010,7 @@ impl State {
             analysis_pending: 0,
             sources,
             remote_health_refreshing: false,
+            artwork_crop_busy: false,
             remote_health_open: false,
             missing: missing::MissingFilesModel::default(),
             settings_missing_open: false,

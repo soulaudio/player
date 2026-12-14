@@ -700,6 +700,7 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // modulo to stay finite and f32-precise over a long scan.
     let scanning = s.scan_progress.is_some()
         || !s.scanning_sources.is_empty()
+        || s.artwork_crop_busy
         || views::settings::any_remote_row_is_loading(s);
     if scanning {
         s.scan_anim = (now as f32) % 1000.0;

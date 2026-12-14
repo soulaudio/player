@@ -101,6 +101,17 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.png]
 opt-level = 3
+# GIF ENCODE (animated custom covers) delegates the same way the decoders do: `image`'s GifEncoder
+# quantizes a palette via `color_quant` (NeuQuant), LZW-compresses via `weezl`, and frames the GIF
+# via `gif`. Unoptimized these are pathological: re-encoding a 13-frame cover GIF took ~17s (the
+# crop dialog's "set cover" froze the UI). Opt them so a cover re-encode is sub-second in dev, like
+# release (which is unaffected, already fully optimized).
+[profile.dev.package.color_quant]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
 # The generated-cover render is per-pixel `libm` transcendentals (expf/powf/sinf/cosf): the
 # synchronous 32px floor (soul-player-host) runs ON the UI thread, and the off-thread full render
 # (soul-audio-media, opt-3 above) still calls into `libm`. Neither host nor libm was in this
@@ -178,6 +189,12 @@ raw-window-handle = "0.6"
 # `tiff`/`bmp` are explicit so the media module (`media/decode.rs`) decodes those
 # side-image formats through this crate rather than relying on transitive features.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff", "bmp"] }
+# Low-level GIF encoder (the crate `image` delegates to), used directly by `media/gif_crop.rs` to
+# RE-ENCODE an animated custom cover: `image`'s `GifEncoder` quantizes + LZW-compresses frames
+# sequentially, but `gif::Frame::{from_rgba_speed, make_lzw_pre_encoded}` let us do both per-frame
+# in parallel (off the UI thread) and `Encoder::write_frame` them in order. `color_quant` (the
+# NeuQuant palette) is a default feature. MIT/Apache-2.0, same version `image` already resolves.
+gif = "0.14"
 # JPEG XL decode for album scan side images, pure-Rust (no C/FFI, keeps the head
 # `#![forbid(unsafe_code)]`-friendly). The official JPEG XL project's decoder
 # (`jxl`, repo libjxl/jxl-rs, the one Chrome/Firefox ship), BSD-3-Clause and

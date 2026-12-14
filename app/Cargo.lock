@@ -5825,6 +5825,7 @@ dependencies = [
  "dhat",
  "dirs 6.0.0",
  "display-info",
+ "gif",
  "image",
  "jxl",
  "open",

@@ -1,7 +1,7 @@
 ---
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import release from '../data/release.json';
 import { apple, github, linux, windows } from '../icons';
 
@@ -33,7 +33,12 @@ const appimage = find('linux-appimage-x86_64');
 // purge clears the edge but never their cache. The content hash changes the URL
 // whenever the image does (including a docs-only reshoot), which is the one
 // thing the browser always honours.
-const shotPath = fileURLToPath(new URL('../../public/screenshot.png', import.meta.url));
+// Resolve from the build's working directory (website/), not import.meta.url:
+// Astro 7 renders pages from a bundled chunk under dist/.prerender, so an
+// import.meta.url-relative path points inside dist/ at build time and the read
+// fails. `astro build` always runs with website/ as the cwd (npm script dir,
+// and cd-site.yml's working-directory), where copy-assets.mjs stages the shot.
+const shotPath = join(process.cwd(), 'public', 'screenshot.png');
 const shotHash = createHash('sha256').update(readFileSync(shotPath)).digest('hex').slice(0, 8);
 
 // One entry per platform the switcher offers: the file its Download button

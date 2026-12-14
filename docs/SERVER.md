@@ -5,7 +5,9 @@ folders, hands the client the same `.soulidx` the desktop app builds locally, an
 **the original file bytes**: no transcoding, no re-encoding, so a remote track is as
 bit-perfect as a local one. The client decodes it with exactly the same pipeline.
 
-It is a single binary plus one TOML file. It never writes to your music folders.
+It is a single binary plus one TOML file. It only reads your library to index and
+serve it; the sole exception is the admin UI's **Upload** feature, which adds new
+files to a writable root you opt into (see [Uploads](#uploads)).
 
 ## Run with Docker
 
@@ -16,7 +18,7 @@ environment, so one command gives you a working server:
 docker run -d --name soul-audio-server \
   -p 8080:8080 \
   -v soul-data:/data \
-  -v /path/to/your/music:/music \
+  -v /path/to/your/music:/music:ro \
   -e SOUL_ADMIN_USER=admin \
   -e SOUL_ADMIN_PASSWORD='change-me-now' \
   ghcr.io/soulaudio/soul-audio-server:latest
@@ -25,11 +27,6 @@ docker run -d --name soul-audio-server \
 Open `http://localhost:8080/admin`, sign in, and change that password. A ready-to-edit
 `docker-compose.yml` lives in `crates/soul-audio-server/`. Images are published for
 `linux/amd64` and `linux/arm64`, tagged `:latest` and `:X.Y.Z`.
-
-`/music` is mounted read-write so the admin UI can upload into and manage the
-library (upload/delete then rescan). Append `:ro` (`-v /path/to/your/music:/music:ro`)
-only if you manage the files yourself and want a serve-only library; the admin UI's
-upload and delete actions then fail with a read-only-filesystem error.
 
 | Env var | Effect |
 |---|---|
@@ -41,7 +38,9 @@ The container reads `/etc/soul-audio-server/config.toml` (bind `0.0.0.0:8080`, r
 db `/data/users.json`). Mount a volume at `/data` to persist users, the signing key, the
 managed-roots list, scan state and the thumbnail cache; mount your library at `/music`.
 Override any field by mounting your own file over that config path. The container runs as
-a non-root user (uid 10001), so a bind-mounted `/data` must be writable by it.
+a non-root user (uid 10001), so a bind-mounted `/data` must be writable by it. Mounting
+`/music` read-only (`:ro`) keeps it serve-only; to let the admin UI upload music into it,
+mount it read-write and make it writable by uid 10001 (see [Uploads](#uploads)).
 
 ## Build
 
@@ -70,10 +69,37 @@ db = "/var/lib/soul-audio-server/users.json"
 | Key | Meaning |
 |---|---|
 | `bind` | Address to listen on. `127.0.0.1` is local-only, which is what you want when a reverse proxy sits in front. `0.0.0.0` accepts connections from the network. |
-| `roots` | Library directories to index and serve. Mount them read-write to upload/manage via the admin UI, or read-only to serve an externally-managed library. |
+| `roots` | Library directories to index and serve. Read-only by default; a root must be on a writable mount (owned by the service user) to accept admin-UI **Uploads**. |
 | `db` | Users, hashed credentials, and refresh tokens (a JSON file written atomically). The JWT signing key, `jwt_key.der`, is created next to it. |
 | `public_url` | The base URL clients reach the server on, when that differs from `bind`. See [Behind a reverse proxy](#behind-a-reverse-proxy). |
 | `state_dir` | Where the server keeps durable scan state (library identity + metadata) and the thumbnail cache. Defaults to `<db parent>/state`. Persisting the identity here keeps each library's `source_uid` stable across restarts, so clients' remote references stay valid. |
+
+## Uploads
+
+The admin UI can add music to the server: **Library → Upload** takes dropped files
+or a whole folder, stores them under a managed root (preserving the folder layout),
+and rescans so they appear in the library. This is the **only** operation that writes
+into a library root, so it needs a root the service user (uid `10001` in the container)
+can write to.
+
+By default `/music` is mounted read-only (`:ro`), which makes the server serve-only:
+existing files play, but every upload fails with `500 {"error": "server error"}` (the
+write is rejected; the underlying `Read-only file system` error is in the server log,
+`docker logs`). The client deliberately sees only the generic message. To enable
+uploads, give the server a writable root one of two ways:
+
+- **Write into your library.** Mount your music read-write, i.e. drop the `:ro`
+  (`-v /path/to/your/music:/music`), and make that directory writable by uid `10001`.
+  The hardened compose (`read_only: true`) still allows this: only the container's own
+  root filesystem is read-only, not the `/data` volume or your `/music` bind mount.
+- **Keep an existing collection untouched.** Leave `/music:ro` and mount a second,
+  writable directory as another root, then add it from **Library → Roots**. Uploads
+  land there (chosen per upload in the UI) and your original collection is never
+  written to.
+
+With the Proxmox module, set `music_read_only = false` (see its README). Uploaded files
+are indexed by the single rescan the UI issues once a batch finishes, then served like
+any other track.
 
 ## Add a user
 
@@ -190,7 +216,7 @@ The server drains in-flight requests on `SIGTERM` (how `docker stop`, systemd an
 
 ## Backups
 
-Back up the `db` directory (`/data` in the container). It holds the user database, the EdDSA signing key (`jwt_key.der`), the managed-roots list and the durable scan identity. Losing the signing key invalidates every issued token (all clients must log in again); losing the database loses accounts. Your music folders are never written to, so they are not part of the server's state.
+Back up the `db` directory (`/data` in the container). It holds the user database, the EdDSA signing key (`jwt_key.der`), the managed-roots list and the durable scan identity. Losing the signing key invalidates every issued token (all clients must log in again); losing the database loses accounts. The server only reads your music folders (admin [Uploads](#uploads) are the one exception), so aside from files you upload they are not part of the server's state; cover uploaded music with your normal file backups.
 
 ## Putting it on the network
 
@@ -247,9 +273,9 @@ and what the Terraform module below automates) or an LXC container.
 ### VM with Docker Compose (recommended)
 
 Create an Ubuntu 24.04 VM, install Docker, then drop in the compose file from
-"Run with Docker" above. Mount your music read-write (so the admin UI can upload
-into it) and keep `/data` on a persistent volume. This is the exact shape the
-Terraform module provisions.
+"Run with Docker" above. Mount your music (read-only by default; drop `:ro` to
+allow admin-UI [Uploads](#uploads)) and keep `/data` on a persistent volume. This
+is the exact shape the Terraform module provisions.
 
 ### LXC container
 
@@ -261,12 +287,11 @@ A lightweight alternative. Two ways to run inside the LXC:
 - **Native binary + systemd**: install the `soul-audio-server` binary and use the
   systemd unit from "As a systemd service" above, no Docker.
 
-Mount your library into the container read-write, so the admin UI can upload
-into it (append `,ro=1` for a serve-only library):
+Mount your library read-only into the container:
 
 ```sh
 # On the Proxmox host, for container <id>:
-pct set <id> -mp0 /pool/music,mp=/music
+pct set <id> -mp0 /pool/music,mp=/music,ro=1
 ```
 
 In an **unprivileged** LXC the service user (uid `10001`) is remapped to host uid
@@ -299,6 +324,10 @@ To serve HTTPS under your own domain, add `tls_domain` (plus `bunny_api_key`):
 the module runs a Caddy + Bunny DNS-01 sidecar that gets a real Let's Encrypt
 certificate (no inbound port) and advertises `public_url` as `https://<domain>`.
 See the module README for details.
+
+To let admins add music through the web UI, set `music_read_only = false`; the
+NFS `music/` dir is then mounted read-write and must be writable by the container's
+service user (uid 10001). It defaults to `true` (serve-only). See [Uploads](#uploads).
 
 ## Connect from the player
 

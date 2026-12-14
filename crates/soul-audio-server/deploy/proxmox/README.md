@@ -4,8 +4,8 @@ Provisions a Proxmox VM (via the `bpg/proxmox` provider) that runs
 `ghcr.io/soulaudio/soul-audio-server` with Docker Compose and cloud-init. Data
 and music live on an NFS export mounted at `/mnt/storage`: the `data/` subdir
 persists `/data` (user db, signing key, scan state, thumbnail cache) and the
-`music/` subdir is mounted read-write at `/music`, so the admin UI can upload
-into and manage the library it serves.
+`music/` subdir is served at `/music` (read-only by default; set
+`music_read_only = false` to allow admin-UI uploads, see [Uploads](#uploads)).
 
 The container runs with `restart: always`, a `/healthz` healthcheck, and an
 `autoheal` sidecar; a systemd unit waits for the NFS mount before starting
@@ -44,6 +44,7 @@ The provider block (endpoint, API token) lives in the consuming root, not here.
 | `gateway` | yes | | Default gateway. |
 | `ssh_public_key` | yes | | Key for the VM admin user. |
 | `nfs_export` | yes | | NFS export mounted at `/mnt/storage`. |
+| `music_read_only` | no | `true` | Mount music read-only (serve-only). Set `false` to allow admin-UI uploads (the NFS `music/` dir must then be writable by uid 10001). |
 | `admin_password` | yes | | Bootstrap admin password (sensitive). |
 | `admin_user` | no | `admin` | Bootstrap admin username. |
 | `bridge` | no | `vmbr0` | Network bridge. |
@@ -82,6 +83,17 @@ re-issuance. Point a DNS A record for `tls_domain` at the VM's IP.
 
 For a different DNS provider or an existing reverse proxy, leave `tls_domain`
 empty and front the plain `:8080` yourself (set `public_url`).
+
+## Uploads
+
+By default `music/` is mounted read-only, so the server is serve-only and the admin
+UI's **Library → Upload** fails with a `500` (the write is rejected). Set
+`music_read_only = false` to mount it read-write; the server (uid 10001 in the
+container) can then store uploaded files under `/music`. The NFS export's `music/`
+dir must be writable by that uid, so set the export's ownership/permissions (or its
+`anonuid`/`all_squash` mapping) accordingly. See `docs/SERVER.md` "Uploads" for the
+alternative of keeping an existing collection read-only and adding a separate
+writable root.
 
 ## Validate a deploy
 

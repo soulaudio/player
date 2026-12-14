@@ -16,11 +16,7 @@ services:
       RUST_LOG: "info"
     volumes:
       - /mnt/storage/data:/data
-      # Mounted read-WRITE: the admin UI's `library:upload` (and `library:remove`)
-      # place and delete files under this root, then rescan. A `:ro` mount makes
-      # every upload fail with a read-only-filesystem error (HTTP 500), so the
-      # library the server serves is also the library it manages.
-      - /mnt/storage/music:/music
+      - /mnt/storage/music:/music${music_ro_suffix}
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
       interval: 30s

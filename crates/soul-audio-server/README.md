@@ -12,7 +12,7 @@ Container (the image seeds its first admin from the environment, so this is all 
 
 ```sh
 docker run -d --name soul-audio-server -p 8080:8080 \
-  -v soul-data:/data -v /path/to/your/music:/music \
+  -v soul-data:/data -v /path/to/your/music:/music:ro \
   -e SOUL_ADMIN_USER=admin -e SOUL_ADMIN_PASSWORD='change-me-now' \
   ghcr.io/soulaudio/soul-audio-server:latest
 ```

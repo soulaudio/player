@@ -5373,6 +5373,270 @@ fn a_cold_single_folder_scan_streams_within_the_folder_e2e() {
     );
 }
 
+/// CROSS-REPO e2e: ADDING a brand-new source streams it folder-by-folder (and within a large
+/// folder), the add-source counterpart of `rescan_sources_streaming_fills_folder_by_folder_e2e`.
+/// `add_folder_streaming` publishes the growing library DURING the first (cold) scan of the new
+/// root, with intermediate counts below the full total, monotonically; the final `WatchUpdate`
+/// carries the whole library and the source is left configured (exactly like the non-streaming
+/// `add_folder`). This is the path the add-source menu now uses so a fresh add of a big library
+/// fills the grid as it indexes instead of staying empty until the scan finishes.
+#[test]
+fn add_folder_streaming_fills_a_new_cold_source_folder_by_folder_e2e() {
+    let root = e2e_lib_dir("add_stream_cold");
+    // 16 tracks in one album: a COLD scan of the never-before-seen root streams within-folder
+    // previews (the proven cadence of `a_cold_single_folder_scan_streams_within_the_folder_e2e`).
+    for n in 0..16 {
+        test_fixtures::put(
+            &root,
+            &format!("Al/{n:02}.flac"),
+            &test_fixtures::flac_with_comments(&[
+                "ALBUM=Al",
+                "ARTIST=Ar",
+                &format!("TRACKNUMBER={}", n + 1),
+                &format!("TITLE=T{n}"),
+            ]),
+        );
+    }
+    let host = PlayerHandle::offline();
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .add_folder_streaming(&root, &mut |views| partial_counts.push(views.len()))
+        .expect("streaming add of a new source");
+
+    assert_eq!(
+        final_up.views.len(),
+        16,
+        "all 16 tracks in the final library"
+    );
+    assert_eq!(
+        host.views().len(),
+        16,
+        "the new source is added and fully scanned"
+    );
+    assert_eq!(
+        host.sources()
+            .iter()
+            .filter(|x| matches!(x.kind, SourceKind::Local { .. }))
+            .count(),
+        1,
+        "the streamed-add leaves the new source configured, like a non-streaming add"
+    );
+    assert!(
+        partial_counts.iter().any(|&n| n > 0 && n < 16),
+        "the add fills progressively (intermediate counts below 16): {partial_counts:?}"
+    );
+    assert!(
+        partial_counts.windows(2).all(|w| w[0] <= w[1]),
+        "streaming partials grow monotonically: {partial_counts:?}"
+    );
+}
+
+/// e2e (THE user scenario): a fresh player with no source adds one, and the Albums / Artists /
+/// Tracks surfaces fill in PROGRESSIVELY as the scan indexes, rather than staying empty until it
+/// finishes. Replays the growing streaming partials (what `add_folder_streaming` emits
+/// folder-by-folder) through the real top-level `view` via `apply_partial` - the exact function
+/// the streaming add applies each partial with - asserting the grid/rows GROW across frames from
+/// empty to the full library, WHILE a scan is in flight (`scan_progress` set). The warmer is
+/// left unwired, so the grouping builds synchronously and each frame paints the real grid.
+#[test]
+fn cold_add_fills_albums_artists_tracks_progressively_e2e() {
+    use rune::Tx;
+
+    // Cumulative partials, each adding a new album (and its artist): the shape a cold scan of a
+    // multi-album source streams. `apply_partial` is monotonic by length, so each is kept.
+    let p1 = vec![
+        artist_album_track(0, "Ann", "Alpha"),
+        artist_album_track(1, "Ann", "Alpha"),
+    ];
+    let mut p2 = p1.clone();
+    p2.extend([
+        artist_album_track(2, "Bea", "Beta"),
+        artist_album_track(3, "Bea", "Beta"),
+    ]);
+    let mut p3 = p2.clone();
+    p3.extend([
+        artist_album_track(4, "Cat", "Gamma"),
+        artist_album_track(5, "Cat", "Gamma"),
+    ]);
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.media.wire(std::sync::Arc::new(|| {})); // covers resolve; warmer stays UNWIRED => sync grouping
+    s.route = Route::Albums;
+    // A scan is running while the partials arrive (the add set it): the grid still fills.
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 6,
+    });
+    let mut rt = Runtime::new(
+        s,
+        view,
+        (1100.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+
+    // Count grid CARDS / list ROWS by their numeric-suffixed keys (`album-3`, `artist-2`,
+    // `track-5`), so inner element keys (`album-detail`, `track-cover-5`, `track-title`, the
+    // `*-skeleton-*` placeholders) never inflate the count.
+    fn numeric_keyed(rt: &Runtime<State>, prefix: &str) -> usize {
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.strip_prefix(prefix)
+                        .is_some_and(|rest| rest.parse::<u32>().is_ok())
+                })
+            })
+            .count()
+    }
+
+    rt.frame(0.0);
+    assert_eq!(
+        numeric_keyed(&rt, "album-"),
+        0,
+        "a fresh player with no source shows no album cards"
+    );
+
+    // Each partial lands and the Albums grid grows in the SAME frame (synchronous grouping).
+    let mut album_counts = Vec::new();
+    for p in [&p1, &p2, &p3] {
+        let p = p.clone();
+        rt.update(move |s: &mut State, _tx: &mut Tx| apply_partial(s, p));
+        rt.frame(1.0);
+        album_counts.push(numeric_keyed(&rt, "album-"));
+    }
+    assert_eq!(
+        album_counts,
+        vec![1, 2, 3],
+        "the Albums grid fills folder-by-folder as partials arrive: {album_counts:?}"
+    );
+
+    // Artists fills too (one artist per album), end state after all partials.
+    rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Artists);
+    rt.frame(1.0);
+    assert_eq!(
+        numeric_keyed(&rt, "artist-"),
+        3,
+        "the Artists grid shows all three artists once the partials landed"
+    );
+
+    // Tracks (the Library route is the songs list) fills; small enough that the virtualized
+    // list renders every row.
+    rt.update(|s: &mut State, _tx: &mut Tx| s.route = Route::Library);
+    rt.frame(1.0);
+    assert_eq!(
+        numeric_keyed(&rt, "track-"),
+        6,
+        "all six track rows render once the library is full"
+    );
+    assert_eq!(rt.state.library.len(), 6, "the full library landed");
+}
+
+/// e2e through the EXACT call chain the add-source menu uses: `scan_in_background_streaming`
+/// (synchronous in tests) driving `add_folder_streaming`, applying each partial via
+/// `apply_partial` and finishing through `apply_and_save` (which persists the new source set).
+/// Proves the whole app -> host -> core add path lands the full library, registers the source,
+/// and persists it (`apply_and_save`, not `apply_watch`, because an ADD changes the set).
+#[test]
+fn cold_add_source_through_the_app_primitive_lands_full_e2e() {
+    let root = e2e_lib_dir("app_add_stream");
+    for (f, alb, art, n) in [
+        ("Alpha/01.flac", "Alpha", "Ann", 1),
+        ("Alpha/02.flac", "Alpha", "Ann", 2),
+        ("Beta/01.flac", "Beta", "Bea", 1),
+    ] {
+        test_fixtures::put(
+            &root,
+            f,
+            &test_fixtures::flac_with_comments(&[
+                &format!("ALBUM={alb}"),
+                &format!("ARTIST={art}"),
+                &format!("TRACKNUMBER={n}"),
+                &format!("TITLE=t{n}"),
+            ]),
+        );
+    }
+    let mut s = State::new(e2e_host_with_persister());
+    assert!(s.library.is_empty(), "a fresh player has no library");
+
+    let path = root.clone();
+    crate::scan_in_background_streaming(
+        &mut s,
+        move |h, on_partial| h.add_folder_streaming(&path, on_partial),
+        crate::apply_partial,
+        apply_and_save,
+        crate::log_scan_error,
+    );
+
+    assert_eq!(
+        s.library.len(),
+        3,
+        "the streaming add lands the full library through the app -> host -> core chain"
+    );
+    assert_eq!(
+        s.sources
+            .iter()
+            .filter(|x| matches!(x.kind, SourceKind::Local { .. }))
+            .count(),
+        1,
+        "the new source is registered in the Sources list"
+    );
+    assert!(
+        config::load_sources_with_enabled()
+            .iter()
+            .any(|(p, en)| *en && p == &root),
+        "apply_and_save persisted the new source set (reloads on the same test-thread config dir)"
+    );
+}
+
+/// Validation against the REAL library (opt-in): a cold add of E:/audio-library (or
+/// `$SOUL_MEDIA_BENCH_LIB`) streams MANY growing partials, so a big first scan fills the grid as
+/// it indexes. `#[ignore]` (needs the real library + is slow); run with `--ignored --exact`.
+/// Standing policy: validate indexing/scan changes against the real library.
+#[test]
+#[ignore = "needs the real audio library on disk; slow"]
+fn cold_add_streams_real_audio_library_e2e() {
+    let root = std::env::var("SOUL_MEDIA_BENCH_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("E:/audio-library"));
+    if !root.is_dir() {
+        eprintln!("skipping cold_add_streams_real_audio_library_e2e: {root:?} is not a directory");
+        return;
+    }
+    let host = PlayerHandle::offline();
+    let mut partial_counts: Vec<usize> = Vec::new();
+    let final_up = host
+        .add_folder_streaming(&root, &mut |views| partial_counts.push(views.len()))
+        .expect("streaming add of the real library");
+
+    assert!(
+        final_up.views.len() > 100,
+        "the real library has many tracks, got {}",
+        final_up.views.len()
+    );
+    assert!(
+        partial_counts.len() >= 3,
+        "a big cold add streams many partials, got {}",
+        partial_counts.len()
+    );
+    assert!(
+        partial_counts.windows(2).all(|w| w[0] <= w[1]),
+        "partials grow monotonically"
+    );
+    assert!(
+        partial_counts.iter().any(|&n| n < final_up.views.len()),
+        "the library fills progressively (intermediate counts below the full total)"
+    );
+    eprintln!(
+        "real cold add: {} partials, final {} tracks",
+        partial_counts.len(),
+        final_up.views.len()
+    );
+}
+
 /// e2e (the real wired-warmer scenario): navigation stays async (skeleton-first) EVEN while
 /// a scan is live, so a first browse during a big library's scan never stalls on the UI
 /// thread building the O(library) grouping (the nav-freeze fix). A cold first browse paints

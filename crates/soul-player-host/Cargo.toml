@@ -83,7 +83,10 @@ realfft = "3"
 notify-debouncer-full = "0.4"
 # Read current CPU load so the "Automatic" indexing mode can scale scan
 # parallelism to how busy the machine is. Minimal features (system/CPU only).
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+# Capped at 0.38 deliberately: sysinfo 0.39+ raises its MSRV to rustc 1.95,
+# above this workspace's pinned 1.93.1 toolchain. Bump past 0.38 only together
+# with the toolchain pin.
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 # Blocking HTTP client for the remote-source client: auth, index fetch, and
 # track download all happen synchronously on the loader's thread.
 reqwest = { version = "0.12", features = ["blocking", "json"] }
@@ -119,7 +122,7 @@ keyring = { version = "3", features = [
 # machinery (and the transitive `rsa` crate, RUSTSEC-2023-0071, that pulls
 # in), just the PKCE verifier/challenge hash and four plain HTTP calls.
 sha2 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 # CSPRNG for the PKCE code verifier and the `/authorize` CSRF `state`.
 getrandom = "0.2"
 # Opens the system browser on the native-app login redirect (RFC 8252).

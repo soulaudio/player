@@ -223,11 +223,16 @@ pub(super) fn upload(
     // exists. `resolve_subdir` rejects any path that is not a plain relative
     // descent (no `..`, no absolute/prefix), so the destination can never
     // escape the managed root.
+    // The root's own path, for a clear error if it turns out not to be
+    // writable (captured before `target` is moved into `dest_dir`).
+    let root_display = target.display().to_string();
     let dest_dir = match subpath {
         None => target,
         Some(sub) => resolve_subdir(&target, sub)?,
     };
-    std::fs::create_dir_all(&dest_dir).map_err(|e| CommandError::Other(e.into()))?;
+    std::fs::create_dir_all(&dest_dir).map_err(|e| {
+        not_writable_error(&root_display, &e).unwrap_or_else(|| CommandError::Other(e.into()))
+    })?;
 
     let dest = dest_dir.join(&name);
     // A fast, clear Conflict for the common case; `place_file`'s
@@ -241,13 +246,15 @@ pub(super) fn upload(
 
     // Move the file in (atomically-exclusive create + copy), fsync it.
     if let Err(err) = place_file(source, &dest) {
-        if err
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
-        {
-            return Err(CommandError::Conflict(format!(
-                "a file named {name} already exists in the root"
-            )));
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(CommandError::Conflict(format!(
+                    "a file named {name} already exists in the root"
+                )));
+            }
+            if let Some(not_writable) = not_writable_error(&root_display, io_err) {
+                return Err(not_writable);
+            }
         }
         return Err(CommandError::Other(err));
     }
@@ -266,6 +273,26 @@ pub(super) fn upload(
     Ok(CommandOutput::Uploaded {
         path: dest,
         index_version,
+    })
+}
+
+/// Map a filesystem write failure under a managed root to a clear, actionable
+/// `BadRequest` when the root is simply not writable (a read-only mount or
+/// restricted ownership), rather than letting it fall through to an opaque
+/// `Other` -> `500 {"error":"server error"}`. In the normal admin-managed
+/// deployment every root is writable; a read-only root is a deliberate
+/// serve-only setup, in which case uploads genuinely cannot land and the user
+/// needs to be told why (not handed a generic server error on every file).
+fn not_writable_error(root_display: &str, e: &std::io::Error) -> Option<CommandError> {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+    )
+    .then(|| {
+        CommandError::BadRequest(format!(
+            "the library root {root_display} is not writable (read-only mount or \
+             restricted permissions); mount it read-write to upload into it"
+        ))
     })
 }
 
@@ -857,6 +884,36 @@ mod tests {
             }
             other => panic!("expected Uploaded, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_read_only_root_maps_to_a_clear_bad_request_not_a_server_error() {
+        // A read-only mount or a root owned by another user surfaces as EROFS /
+        // EACCES from the filesystem; those must become an actionable
+        // BadRequest (400) that names the root, NOT an opaque Other (500
+        // "server error"), which is what every upload returned when the deploy
+        // mounted /music read-only.
+        let root = "/music";
+        for kind in [
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let err = std::io::Error::from(kind);
+            match not_writable_error(root, &err) {
+                Some(CommandError::BadRequest(m)) => {
+                    assert!(m.contains(root), "message names the root: {m}");
+                    assert!(m.contains("not writable"), "message is actionable: {m}");
+                    assert!(m.contains("read-write"), "message says how to fix it: {m}");
+                }
+                other => panic!("expected a BadRequest for {kind:?}, got {other:?}"),
+            }
+        }
+        // An unrelated IO error is left alone (falls through to Other/500).
+        let unrelated = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(
+            not_writable_error(root, &unrelated).is_none(),
+            "only not-writable kinds should be remapped"
+        );
     }
 
     #[test]

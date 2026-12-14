@@ -16,7 +16,7 @@ environment, so one command gives you a working server:
 docker run -d --name soul-audio-server \
   -p 8080:8080 \
   -v soul-data:/data \
-  -v /path/to/your/music:/music:ro \
+  -v /path/to/your/music:/music \
   -e SOUL_ADMIN_USER=admin \
   -e SOUL_ADMIN_PASSWORD='change-me-now' \
   ghcr.io/soulaudio/soul-audio-server:latest
@@ -25,6 +25,11 @@ docker run -d --name soul-audio-server \
 Open `http://localhost:8080/admin`, sign in, and change that password. A ready-to-edit
 `docker-compose.yml` lives in `crates/soul-audio-server/`. Images are published for
 `linux/amd64` and `linux/arm64`, tagged `:latest` and `:X.Y.Z`.
+
+`/music` is mounted read-write so the admin UI can upload into and manage the
+library (upload/delete then rescan). Append `:ro` (`-v /path/to/your/music:/music:ro`)
+only if you manage the files yourself and want a serve-only library; the admin UI's
+upload and delete actions then fail with a read-only-filesystem error.
 
 | Env var | Effect |
 |---|---|
@@ -65,7 +70,7 @@ db = "/var/lib/soul-audio-server/users.json"
 | Key | Meaning |
 |---|---|
 | `bind` | Address to listen on. `127.0.0.1` is local-only, which is what you want when a reverse proxy sits in front. `0.0.0.0` accepts connections from the network. |
-| `roots` | Library directories to index and serve. Read-only. |
+| `roots` | Library directories to index and serve. Mount them read-write to upload/manage via the admin UI, or read-only to serve an externally-managed library. |
 | `db` | Users, hashed credentials, and refresh tokens (a JSON file written atomically). The JWT signing key, `jwt_key.der`, is created next to it. |
 | `public_url` | The base URL clients reach the server on, when that differs from `bind`. See [Behind a reverse proxy](#behind-a-reverse-proxy). |
 | `state_dir` | Where the server keeps durable scan state (library identity + metadata) and the thumbnail cache. Defaults to `<db parent>/state`. Persisting the identity here keeps each library's `source_uid` stable across restarts, so clients' remote references stay valid. |
@@ -242,8 +247,9 @@ and what the Terraform module below automates) or an LXC container.
 ### VM with Docker Compose (recommended)
 
 Create an Ubuntu 24.04 VM, install Docker, then drop in the compose file from
-"Run with Docker" above. Mount your music read-only and keep `/data` on a
-persistent volume. This is the exact shape the Terraform module provisions.
+"Run with Docker" above. Mount your music read-write (so the admin UI can upload
+into it) and keep `/data` on a persistent volume. This is the exact shape the
+Terraform module provisions.
 
 ### LXC container
 
@@ -255,11 +261,12 @@ A lightweight alternative. Two ways to run inside the LXC:
 - **Native binary + systemd**: install the `soul-audio-server` binary and use the
   systemd unit from "As a systemd service" above, no Docker.
 
-Mount your library read-only into the container:
+Mount your library into the container read-write, so the admin UI can upload
+into it (append `,ro=1` for a serve-only library):
 
 ```sh
 # On the Proxmox host, for container <id>:
-pct set <id> -mp0 /pool/music,mp=/music,ro=1
+pct set <id> -mp0 /pool/music,mp=/music
 ```
 
 In an **unprivileged** LXC the service user (uid `10001`) is remapped to host uid

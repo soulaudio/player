@@ -17,7 +17,9 @@ services:
       - "8080:8080"
     volumes:
       - soul-data:/data
-      - /path/to/your/music:/music:ro
+      # Read-write so the admin UI can upload into and manage the library.
+      # Append `:ro` for a serve-only library (in-app uploads/deletes then fail).
+      - /path/to/your/music:/music
     environment:
       SOUL_ADMIN_USER: admin
       SOUL_ADMIN_PASSWORD: change-me-now

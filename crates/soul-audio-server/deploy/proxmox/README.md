@@ -4,7 +4,8 @@ Provisions a Proxmox VM (via the `bpg/proxmox` provider) that runs
 `ghcr.io/soulaudio/soul-audio-server` with Docker Compose and cloud-init. Data
 and music live on an NFS export mounted at `/mnt/storage`: the `data/` subdir
 persists `/data` (user db, signing key, scan state, thumbnail cache) and the
-`music/` subdir is served read-only at `/music`.
+`music/` subdir is mounted read-write at `/music`, so the admin UI can upload
+into and manage the library it serves.
 
 The container runs with `restart: always`, a `/healthz` healthcheck, and an
 `autoheal` sidecar; a systemd unit waits for the NFS mount before starting

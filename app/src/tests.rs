@@ -1870,6 +1870,46 @@ fn apply_watch_folds_sources_into_state() {
     assert!(!s.library.is_empty(), "testdata scanned into the library");
 }
 
+/// A background loudness-sweep refresh pre-warms the fingerprint-keyed caches a nav reads
+/// synchronously (`library_arc`, the no-search `visible_tracks` index), so navigating to
+/// Albums / Artists / Tracks WHILE analysis runs is a cache hit rather than an O(library)
+/// rebuild on the UI thread. Without the pre-warm, the first nav after each ~2.5 Hz sweep
+/// tick paid that rebuild, which is the "usually instant but sometimes lags during analysis"
+/// navigation stutter.
+#[test]
+fn a_loudness_refresh_prewarms_the_nav_caches() {
+    let mut s = State::new(PlayerHandle::offline());
+    let up = s.host.add_folder(&testdata_dir()).expect("add_folder");
+    apply_watch(&mut s, up);
+    assert!(!s.library.is_empty(), "testdata scanned into the library");
+
+    // Start from cold fingerprint-keyed caches: a sweep tick's re-fetch moves the fingerprint
+    // and invalidates them in production, which is the state a nav would otherwise rebuild.
+    *s.library_arc_cache.borrow_mut() = None;
+    *s.visible_tracks_cache.borrow_mut() = None;
+
+    // A freshly-analyzed loudness value just landed and the throttle window is open.
+    s.loudness_dirty = true;
+    s.loudness_last_refresh = None;
+    s.refresh_loudness_if_dirty();
+
+    let fp = s.library_fingerprint();
+    assert_eq!(
+        s.library_arc_cache.borrow().as_ref().map(|(f, _)| *f),
+        Some(fp),
+        "the loudness refresh pre-warms library_arc, so a nav is a hit not an O(library) rebuild",
+    );
+    assert_eq!(
+        s.visible_tracks_cache.borrow().as_ref().map(|(f, _, _)| *f),
+        Some(fp),
+        "and pre-warms the no-search Tracks index",
+    );
+    assert!(
+        !s.loudness_dirty,
+        "the dirty flag is cleared once the sweep tick is folded"
+    );
+}
+
 /// #102: a restored library paints before it is scanned. `configure_sources`
 /// seeds the Sources list (count 0) with no scan, so the first frame has
 /// something to render and an empty library; the deferred off-thread scan then

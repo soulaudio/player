@@ -3278,6 +3278,55 @@ fn zoom_slider_thumb_stays_within_the_track_at_max() {
     );
 }
 
+/// Companion to #720 at the opposite end: dragging the zoom slider past its LEFT edge must leave
+/// the thumb within the track (thumb at the track start, never overshooting out toward the `-`
+/// cap). The track-width fix is symmetric, so the min end is safe the same way the max end is;
+/// this guards it so a future regression that only broke one end still fails.
+#[test]
+fn zoom_slider_thumb_stays_within_the_track_at_min() {
+    let _g = config::use_test_config_dir();
+    let album = first_album_name(&populated_state());
+    let mut rt = open_artwork_crop(&album);
+
+    // Drag the zoom slider far past its left edge, then release at min.
+    let sl = rt
+        .presented("artwork-crop-zoom")
+        .expect("zoom slider renders")
+        .0;
+    let (cx, cy) = (sl[0] + sl[2] * 0.5, sl[1] + sl[3] * 0.5);
+    let far_left = sl[0] - 400.0;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(far_left, cy);
+    rt.frame(0.0);
+    rt.pointer_up(far_left, cy);
+    rt.frame(0.0);
+
+    let track = rt
+        .presented("artwork-crop-zoom-track")
+        .expect("track renders")
+        .0;
+    let knob = rt
+        .presented("artwork-crop-zoom-knob")
+        .expect("knob renders")
+        .0;
+    let track_left = track[0];
+
+    assert!(
+        knob[0] >= track_left - 0.5,
+        "at min zoom the thumb must not overshoot left of the track start: knob_left={} track_left={} (knob={knob:?} track={track:?}) (#720)",
+        knob[0],
+        track_left
+    );
+    // Reaches the start (not stuck mid-track): the thumb's left edge sits at the track start.
+    assert!(
+        knob[0] <= track_left + 1.0,
+        "at min zoom the thumb should reach the track start: knob_left={} track_left={}",
+        knob[0],
+        track_left
+    );
+}
+
 /// Cancelling the crop dialogue closes it and sets NO cover.
 #[test]
 fn edit_artwork_crop_cancel_sets_no_cover() {

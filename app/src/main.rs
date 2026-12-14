@@ -7490,6 +7490,7 @@ fn main() -> anyhow::Result<()> {
             ("search", scene_search),
             ("no-match", scene_no_match),
             ("collapsed", scene_collapsed),
+            ("collapsed-detail", scene_collapsed_detail),
             ("mobile-content", scene_mobile_content),
             ("m-genre", scene_m_genre),
             ("m-artist", scene_m_artist),

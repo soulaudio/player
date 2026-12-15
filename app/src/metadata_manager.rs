@@ -185,6 +185,18 @@ pub(crate) struct Candidate {
     pub(crate) fields: Vec<FieldGuess>,
 }
 
+/// A one-shot outcome of the last Apply, raised as a toast and cleared when the
+/// toast is dismissed (or when the next Apply starts). Distinct from
+/// [`last_report`](MetadataManager::last_report), which persists to drive the
+/// in-view result panel: this is the transient "an apply just finished" signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApplyNotice {
+    /// The batch ran: `applied` edits written, `failed` of them could not be.
+    Applied { applied: usize, failed: usize },
+    /// The batch failed outright (no report), carrying the error text.
+    Failed(String),
+}
+
 /// The Metadata Manager's review session. Default-constructed (no
 /// candidates) by [`State::new`](crate::State::new); rebuilt lazily when the
 /// Manager's view opens (a later task), not necessarily at startup.
@@ -197,14 +209,27 @@ pub(crate) struct MetadataManager {
     pub(crate) pattern: String,
     /// Where an applied batch would land; the reversible overlay by default.
     pub(crate) dest: MetaDest,
-    /// The outcome of the last batch actually applied through the host (a
-    /// later task sets this; `rebuild`/the toggles never touch it).
+    /// The outcome of the last batch actually applied through the host; set by
+    /// the Apply flow's `finish_apply`, drives the in-view result panel.
     pub(crate) last_report: Option<WriteReport>,
     /// Whether any toggle has moved a guess's `accepted` state away from what
     /// the last `rebuild` set it to (set by `toggle_field`/`accept_all`/
     /// `accept_none`; cleared only by a fresh `rebuild`). Lets a later view
     /// warn before discarding unsaved review decisions.
     pub(crate) dirty: bool,
+    /// True while an Apply batch is in flight (a worker thread is writing, or
+    /// the inline headless write is running). The view disables the Apply
+    /// button and shows progress, and the flow refuses to start a second batch,
+    /// so a double-press cannot fire twice.
+    pub(crate) applying: bool,
+    /// True while the "write to your files" confirm is open: Apply with an
+    /// `Embed`/`Both` destination parks here (those destinations write the
+    /// user's audio files) until the user confirms. `Overlay` is reversible and
+    /// skips it.
+    pub(crate) confirm_embed: bool,
+    /// The transient outcome of the last Apply, surfaced as a toast (see
+    /// [`ApplyNotice`]); `None` once dismissed or before the first Apply.
+    pub(crate) apply_notice: Option<ApplyNotice>,
 }
 
 impl Default for MetadataManager {
@@ -215,6 +240,9 @@ impl Default for MetadataManager {
             dest: MetaDest::Overlay,
             last_report: None,
             dirty: false,
+            applying: false,
+            confirm_embed: false,
+            apply_notice: None,
         }
     }
 }
@@ -334,6 +362,16 @@ impl MetadataManager {
             }
         }
         self.dirty = true;
+    }
+
+    /// Whether any guess on any candidate is accepted, i.e. whether
+    /// [`pending_edits`](Self::pending_edits) would yield a non-empty batch. A
+    /// cheap predicate the view calls every frame to enable/disable Apply,
+    /// without allocating (and cloning) the whole edit batch each time.
+    pub(crate) fn has_pending_edits(&self) -> bool {
+        self.candidates
+            .iter()
+            .any(|c| c.fields.iter().any(|f| f.accepted))
     }
 
     /// Collect the accepted guesses into a batch of host [`TrackEdit`]s, one

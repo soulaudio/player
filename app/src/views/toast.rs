@@ -10,6 +10,7 @@ use rune::{Cursor, El, col, el, icon, row, text};
 
 use soul_player_host::SourceKind;
 
+use crate::metadata_manager::ApplyNotice;
 use crate::theme::Palette;
 use crate::ui::{Viewport, fx, radius, space, type_};
 use crate::updater::UpdateStatus;
@@ -32,6 +33,9 @@ pub(crate) enum ToastId {
     /// The last track-start failed (unreadable/corrupt file, or a format this build
     /// can't decode); raised from [`crate::State::playback_notice`].
     PlaybackFailed,
+    /// The Metadata Manager's last Apply finished (fields written, or a hard
+    /// error); raised from `State::metadata_mgr.apply_notice`.
+    MetadataApplied,
 }
 
 impl ToastId {
@@ -42,6 +46,7 @@ impl ToastId {
             ToastId::SourceUnavailable(k) => format!("toast-source-unavailable-{k}"),
             ToastId::SourceSaveFailed(k) => format!("toast-source-save-failed-{k}"),
             ToastId::PlaybackFailed => "toast-playback".to_string(),
+            ToastId::MetadataApplied => "toast-metadata-applied".to_string(),
         }
     }
     fn dismiss_key(&self) -> String {
@@ -51,6 +56,7 @@ impl ToastId {
             ToastId::SourceUnavailable(k) => format!("toast-source-unavailable-dismiss-{k}"),
             ToastId::SourceSaveFailed(k) => format!("toast-source-save-failed-dismiss-{k}"),
             ToastId::PlaybackFailed => "toast-playback-dismiss".to_string(),
+            ToastId::MetadataApplied => "toast-metadata-applied-dismiss".to_string(),
         }
     }
 }
@@ -178,6 +184,33 @@ fn active_toasts(s: &State) -> Vec<Toast> {
         });
     }
 
+    // The Metadata Manager's last Apply: a success count (with any per-file failures
+    // appended) or a hard error. One card, cleared when dismissed (or when the next
+    // Apply starts). The in-view result panel keeps the detail; this is the glanceable
+    // confirmation that the write happened.
+    if let Some(notice) = &s.metadata_mgr.apply_notice {
+        let (ic, title, body): (&'static rune::Icon, String, Option<String>) = match notice {
+            ApplyNotice::Applied { applied, failed } => (
+                &icons::CHECK,
+                t!("metadata.toast.appliedTitle", count => *applied).to_string(),
+                (*failed > 0)
+                    .then(|| t!("metadata.toast.failedBody", count => *failed).to_string()),
+            ),
+            ApplyNotice::Failed(err) => (
+                &icons::INFO,
+                t!("metadata.toast.errorTitle").to_string(),
+                Some(err.clone()),
+            ),
+        };
+        out.push(Toast {
+            id: ToastId::MetadataApplied,
+            icon: ic,
+            title,
+            body,
+            actions: Vec::new(),
+        });
+    }
+
     // A local root whose newest scan could not be saved to disk: it kept its last saved
     // library, but the user should know the latest changes are not durable yet.
     if let Some(root) = &s.save_failed_notice {
@@ -229,6 +262,8 @@ pub(crate) fn dismiss(s: &mut State, id: ToastId) {
         // Clear the notice so the failed-playback toast does not return until the next
         // failed track-start (a successful play also clears it, in the Tick handler).
         ToastId::PlaybackFailed => s.playback_notice = None,
+        // Clear the one-shot apply outcome (the in-view result panel keeps the detail).
+        ToastId::MetadataApplied => s.metadata_mgr.apply_notice = None,
     }
 }
 

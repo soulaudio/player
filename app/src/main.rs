@@ -83,10 +83,10 @@ use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, el, ro
 use parley_engine as _;
 use soul_player_host::{
     AlbumUidRef, Band, BandKind, BrowseAxis, Command, DspUnit, EqUnit, Event, FREQ_MAX, FREQ_MIN,
-    GAIN_LIMIT_DB, IndexingMode, LoudnessAnalysisMode, MAX_BANDS, PlayState, PlayerHandle, Q_MAX,
-    Q_MIN, RepeatMode, ReplayGainMode, SPECTRUM_COLS, ScanProgress, SignalPath, SkippedGroup,
-    SourceCodec, SourceFormat, SourceKind, SourceStatus, TrackLoudness, TrackView, WatchUpdate,
-    default_bands,
+    GAIN_LIMIT_DB, IndexingMode, LoudnessAnalysisMode, MAX_BANDS, MetaDest, PlayState,
+    PlayerHandle, Q_MAX, Q_MIN, RepeatMode, ReplayGainMode, SPECTRUM_COLS, ScanProgress,
+    SignalPath, SkippedGroup, SourceCodec, SourceFormat, SourceKind, SourceStatus, TrackLoudness,
+    TrackView, WatchUpdate, WriteReport, default_bands,
     organize::{self, Strategy},
     remote::{KeyringStore, TokenStore},
 };
@@ -5639,6 +5639,91 @@ pub(crate) fn close_dropdown(s: &mut State) {
     s.open_dropdown = None;
 }
 
+// ---- Metadata Manager apply flow (Fix Tags -> choose destination -> Apply) ----
+
+/// The Apply button's handler: start writing the accepted guesses, or open the
+/// "write to your files" confirm first for a destructive destination.
+///
+/// A no-op when there is nothing accepted (the button is disabled then too) or
+/// an apply is already in flight (so a double-press can't start a second batch).
+/// `Embed`/`Both` write the user's audio files, so they park on the confirm
+/// ([`confirm_metadata_apply`] runs the actual write); `Overlay` is the
+/// reversible host overlay, so it applies straight away.
+pub(crate) fn request_metadata_apply(s: &mut State) {
+    if s.metadata_mgr.applying || !s.metadata_mgr.has_pending_edits() {
+        return;
+    }
+    if matches!(s.metadata_mgr.dest, MetaDest::Embed | MetaDest::Both) {
+        s.metadata_mgr.confirm_embed = true;
+        return;
+    }
+    spawn_metadata_apply(s);
+}
+
+/// Confirm the "write to your files" dialog: close it and run the write for the
+/// (destructive) destination the user picked.
+pub(crate) fn confirm_metadata_apply(s: &mut State) {
+    s.metadata_mgr.confirm_embed = false;
+    spawn_metadata_apply(s);
+}
+
+/// Dismiss the "write to your files" confirm without writing anything.
+pub(crate) fn cancel_metadata_apply(s: &mut State) {
+    s.metadata_mgr.confirm_embed = false;
+}
+
+/// Write the accepted guesses off the UI thread, folding the result back via
+/// [`finish_apply`]. `apply_metadata_edits` may touch the filesystem (the
+/// `Embed` path copies + atomically renames each file, then rescans), so it is
+/// never run inline on the UI thread in the running app. Mirrors
+/// `connect_remote_source`'s shape: spawn with a cloned host + `AppHandle`, or
+/// fall back to an inline call when there is no `app_handle` (headless tests).
+fn spawn_metadata_apply(s: &mut State) {
+    let edits = s.metadata_mgr.pending_edits();
+    if edits.is_empty() {
+        return;
+    }
+    let dest = s.metadata_mgr.dest;
+    s.metadata_mgr.applying = true;
+    // Clear any stale toast from a previous apply so only this run's result shows.
+    s.metadata_mgr.apply_notice = None;
+    match s.app_handle.clone() {
+        Some(handle) => {
+            let host = s.host.clone();
+            std::thread::spawn(move || {
+                let result = host.apply_metadata_edits(&edits, dest);
+                handle.update(move |s: &mut State, _tx: &mut Tx| {
+                    finish_apply(s, result);
+                });
+            });
+        }
+        None => {
+            let result = s.host.apply_metadata_edits(&edits, dest);
+            finish_apply(s, result);
+        }
+    }
+}
+
+/// Fold a finished Apply back onto the UI thread (see [`spawn_metadata_apply`]).
+/// Records the report for the in-view result panel, raises a summary toast, then
+/// re-reads the library and rebuilds the review session so the applied edits drop
+/// out of it (an overlay edit shows up on the very next `views_by`; an embed
+/// rescan has already refreshed the projection host-side). On a hard failure
+/// there is no report, so the panel clears and only the error toast remains.
+pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) {
+    s.metadata_mgr.applying = false;
+    s.metadata_mgr.apply_notice = Some(match &result {
+        Ok(report) => metadata_manager::ApplyNotice::Applied {
+            applied: report.applied,
+            failed: report.failed.len(),
+        },
+        Err(err) => metadata_manager::ApplyNotice::Failed(err.to_string()),
+    });
+    s.metadata_mgr.last_report = result.ok();
+    s.library = s.host.views_by(s.sort_axis);
+    s.metadata_mgr.rebuild(&s.library);
+}
+
 // ---- Remote source connect form (Settings → Add Source → Remote server) ----
 
 /// Open the Remote server connect form: close the add-source menu first (so
@@ -6200,6 +6285,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
+    // The Metadata Manager's "write to your files" confirm (Embed/Both destinations).
+    overlays.extend(views::metadata::confirm_overlay(s, &p));
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
     overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));

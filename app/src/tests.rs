@@ -21266,6 +21266,96 @@ fn all_actionable_controls_are_labelled() {
     );
 }
 
+/// `finish_apply` with a successful report records it for the in-view result
+/// panel, clears the in-flight flag, and raises the "applied" toast notice; a
+/// hard error clears the report and leaves a failure notice.
+#[test]
+fn finish_apply_records_the_report_and_clears_the_busy_flag() {
+    use crate::metadata_manager::ApplyNotice;
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.metadata_mgr.applying = true; // a batch was "in flight"
+    let report = WriteReport {
+        applied: 2,
+        failed: vec![(7, "locked".to_string())],
+    };
+    finish_apply(&mut s, Ok(report));
+    assert!(!s.metadata_mgr.applying, "the busy flag is cleared");
+    let stored = s
+        .metadata_mgr
+        .last_report
+        .as_ref()
+        .expect("the report is stored for the result panel");
+    assert_eq!(stored.applied, 2);
+    assert_eq!(stored.failed.len(), 1);
+    assert_eq!(
+        s.metadata_mgr.apply_notice,
+        Some(ApplyNotice::Applied {
+            applied: 2,
+            failed: 1
+        }),
+    );
+
+    // A hard error clears the report and leaves a failure notice.
+    s.metadata_mgr.applying = true;
+    finish_apply(&mut s, Err(std::io::Error::other("disk full")));
+    assert!(!s.metadata_mgr.applying);
+    assert!(
+        s.metadata_mgr.last_report.is_none(),
+        "an error leaves no report"
+    );
+    assert!(matches!(
+        s.metadata_mgr.apply_notice,
+        Some(ApplyNotice::Failed(_))
+    ));
+}
+
+/// Applying with a destructive destination (Embed) opens the "write to your
+/// files" confirm instead of writing; the reversible Overlay applies with none.
+#[test]
+fn embed_destination_requires_a_confirm_before_writing() {
+    let track = || TrackView {
+        audio_key: 1,
+        title: Some("Guess".into()),
+        artist: Some(std::sync::Arc::from("An Artist")),
+        album: Some(std::sync::Arc::from("An Album")),
+        inferred: soul_player_host::field_bits::TITLE,
+        confidence: 0,
+        ..Default::default()
+    };
+
+    // Embed: Apply opens the confirm and writes nothing yet.
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![track()];
+    s.metadata_mgr.rebuild(&s.library);
+    s.metadata_mgr.accept_all();
+    s.metadata_mgr.dest = MetaDest::Embed;
+    request_metadata_apply(&mut s);
+    assert!(
+        s.metadata_mgr.confirm_embed,
+        "Embed opens the confirm first"
+    );
+    assert!(!s.metadata_mgr.applying, "nothing is in flight yet");
+    assert!(
+        s.metadata_mgr.last_report.is_none(),
+        "nothing is written before confirming"
+    );
+
+    // Cancelling closes it without writing.
+    cancel_metadata_apply(&mut s);
+    assert!(!s.metadata_mgr.confirm_embed);
+    assert!(s.metadata_mgr.last_report.is_none());
+
+    // Overlay is reversible, so Apply runs without ever opening the confirm.
+    let mut s2 = State::new(PlayerHandle::offline());
+    s2.library = vec![track()];
+    s2.metadata_mgr.rebuild(&s2.library);
+    s2.metadata_mgr.accept_all();
+    s2.metadata_mgr.dest = MetaDest::Overlay;
+    request_metadata_apply(&mut s2);
+    assert!(!s2.metadata_mgr.confirm_embed, "Overlay needs no confirm");
+}
+
 #[test]
 fn the_new_a11y_scenes_render_their_surface() {
     // Appearance tab shows its category rail.

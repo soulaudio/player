@@ -763,6 +763,14 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if cover_hover_animating || viewer_cover_playing || np_cover_playing {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
+    // Cold-Tracks skeleton: while the landing page's rich rows have not painted for the current
+    // library (a fresh launch or a post-rescan structural change), keep a frame flowing so the
+    // instant skeleton flips to the real rows next frame. A no-op once warm, during a scan, or off
+    // the Tracks route, so it never ticks the CPU idly.
+    let tracks_settling = s.route == Route::Library && s.settle_tracks_skeleton();
+    if tracks_settling {
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
     spectrum_poll_inner(s, now, tx)
         || scanning
         || nav_animating
@@ -773,6 +781,7 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || cover_hover_animating
         || viewer_cover_playing
         || np_cover_playing
+        || tracks_settling
 }
 
 /// Re-apply a back-nav's saved scroll offset once the target list has remounted. The

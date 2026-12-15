@@ -21175,6 +21175,7 @@ const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("artists", scene_artists),
     ("artist-detail", scene_artist_detail),
     ("genres", scene_genres),
+    ("metadata", scene_metadata),
     ("queue", scene_queue),
     ("collapsed", scene_collapsed),
     ("mobile-content", scene_mobile_content),

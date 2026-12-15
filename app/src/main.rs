@@ -217,6 +217,11 @@ pub(crate) enum Route {
     /// The full-page synced-lyrics view (Spotify-style), reached by the sidebar
     /// microphone. Shows the now-playing track's lyrics; `State::lyrics` holds them.
     Lyrics,
+    /// The Metadata Manager's full-window review view ("Fix Tags"), reached by its
+    /// sidebar nav entry. Shows the library's path-inferred/unresolved tracks as
+    /// review candidates; `State::metadata_mgr` holds the session. Navigating in
+    /// rebuilds the candidates from the live library.
+    Metadata,
     Settings,
 }
 
@@ -573,6 +578,12 @@ pub(crate) fn navigate_to(
     // the genres-list query never crosses into it, and one genre's track filter never
     // carries to the next. The genres GRID search (`genre_search`) stays sticky.
     s.genre_detail_search = rune::TextEdit::new("");
+    // Entering the Metadata Manager rebuilds its review candidates from the live
+    // library, so a session always reflects the current metadata gaps (a rescan or
+    // a previously applied batch since the last visit).
+    if route == Route::Metadata {
+        s.metadata_mgr.rebuild(&s.library);
+    }
 }
 
 /// The detail back button: pop to the previous location, or, if the stack is
@@ -633,6 +644,11 @@ pub(crate) fn navigate_top_level(s: &mut State, route: Route) {
     s.hovered_cover = None;
     s.media.clear_animated();
     s.mobile_show_content = true;
+    // A top-level jump into the Metadata Manager rebuilds its review candidates
+    // from the live library (same as `navigate_to`), so the session is fresh.
+    if route == Route::Metadata {
+        s.metadata_mgr.rebuild(&s.library);
+    }
 }
 
 /// Which Settings category the content pane shows, a sub-navigation inside the
@@ -982,11 +998,10 @@ struct State {
     /// the library's path-inferred/unresolved tracks, their guesses' accepted
     /// state, the write destination), see [`metadata_manager::MetadataManager`].
     /// NOT durable (unlike `hidden`/`playlists` above): the durable truth is
-    /// the host-owned metadata overlay. Default-constructed here; rebuilt
-    /// lazily when the Manager's view opens (a later task), not at startup.
-    #[allow(dead_code)]
-    // no view/route reads it yet; the Manager view lands in a following task
-    metadata_mgr: metadata_manager::MetadataManager,
+    /// the host-owned metadata overlay. Default-constructed here; rebuilt on
+    /// navigation into the Manager's review view (`views::metadata::page`), via
+    /// the `Route::Metadata` hook in `navigate_to`/`navigate_top_level`.
+    pub(crate) metadata_mgr: metadata_manager::MetadataManager,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -6265,6 +6280,7 @@ fn content_pane(
         Route::Playlist => views::playlist_detail::page(s, p, scale, vp).grow(1.0),
         Route::NowPlaying => views::now_playing::page(s, p, cx, scale).grow(1.0),
         Route::Lyrics => views::lyrics::page(s, p, cx).grow(1.0),
+        Route::Metadata => views::metadata::page(s, p, cx, scale).grow(1.0),
         Route::Settings => views::settings::settings_page(s, p, cx, vp).grow(1.0),
     };
     // The whole app is zoomed through Rune's native `cx.zoom` (driven in `view`), so the page
@@ -7485,6 +7501,7 @@ fn main() -> anyhow::Result<()> {
             ("artists", scene_artists),
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
+            ("metadata", scene_metadata),
             ("grid", scene_grid),
             ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),

@@ -17,6 +17,7 @@ pub mod icons;
 pub mod library;
 pub mod lyrics;
 pub mod media_card;
+pub mod metadata;
 pub mod now_playing;
 pub mod player;
 pub mod playlist_detail;

@@ -26,7 +26,9 @@ pub(crate) fn scroll_key_for(route: Route) -> Option<&'static str> {
         Route::Artist => "artist-detail-content",
         Route::Lyrics => "lyrics-page-scroll",
         Route::NowPlaying => "np-content",
-        Route::Home | Route::Settings => return None,
+        // Metadata review keeps no cross-navigation scroll memory (like Home /
+        // Settings): a fresh review session always opens at the top.
+        Route::Home | Route::Settings | Route::Metadata => return None,
     })
 }
 

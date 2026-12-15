@@ -491,6 +491,37 @@ pub(crate) fn scene_artists(s: &mut State) {
 pub(crate) fn scene_genres(s: &mut State) {
     s.route = Route::Genres;
 }
+/// The Metadata Manager review page ("Fix Tags") over a small library with a
+/// couple of path-inferred fields, so `--snap` and the a11y sweep cover its
+/// candidate cards, per-field accept checkboxes, and the folder/album group
+/// header. Seeds the library directly and rebuilds the session (the scene
+/// bypasses `navigate_to`'s rebuild hook).
+pub(crate) fn scene_metadata(s: &mut State) {
+    let shift_title = 2 * soul_player_host::field_bits::TITLE.trailing_zeros();
+    let shift_artist = 2 * soul_player_host::field_bits::ARTIST.trailing_zeros();
+    s.library = vec![
+        soul_player_host::TrackView {
+            audio_key: 101,
+            title: Some("Inferred Title".into()),
+            artist: Some(std::sync::Arc::from("An Artist")),
+            album: Some(std::sync::Arc::from("A Folder Album")),
+            inferred: soul_player_host::field_bits::TITLE,
+            confidence: 3 << shift_title,
+            ..Default::default()
+        },
+        soul_player_host::TrackView {
+            audio_key: 102,
+            title: Some("Another Guess".into()),
+            artist: Some(std::sync::Arc::from("An Artist")),
+            album: Some(std::sync::Arc::from("A Folder Album")),
+            inferred: soul_player_host::field_bits::TITLE | soul_player_host::field_bits::ARTIST,
+            confidence: (1 << shift_title) | (2 << shift_artist),
+            ..Default::default()
+        },
+    ];
+    s.metadata_mgr.rebuild(&s.library);
+    s.route = Route::Metadata;
+}
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

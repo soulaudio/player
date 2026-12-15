@@ -319,6 +319,23 @@ impl MetadataManager {
         self.dirty = true;
     }
 
+    /// Set every guess's acceptance to `accepted` across only the candidates at
+    /// `cand_indices` (a review group, e.g. one folder/album's candidates). The
+    /// view groups candidates for display and passes the indices of one group's
+    /// candidates, so its "accept all / none" acts on that group alone rather than
+    /// the whole session. Out-of-range indices are skipped (defensive; a view only
+    /// ever passes indices it just iterated).
+    pub(crate) fn set_group_accepted(&mut self, cand_indices: &[usize], accepted: bool) {
+        for &ci in cand_indices {
+            if let Some(cand) = self.candidates.get_mut(ci) {
+                for guess in &mut cand.fields {
+                    guess.accepted = accepted;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Collect the accepted guesses into a batch of host [`TrackEdit`]s, one
     /// per candidate with at least one accepted field (a candidate with none
     /// accepted contributes nothing, so an all-rejected review yields an empty
@@ -525,6 +542,56 @@ mod tests {
                 .iter()
                 .all(|c| c.fields.iter().all(|f| !f.accepted))
         );
+    }
+
+    /// `set_group_accepted` flips acceptance only for the candidates whose indices
+    /// it is given, leaving the rest of the session untouched, and marks it dirty.
+    #[test]
+    fn set_group_accepted_scopes_to_the_given_candidates() {
+        let a = TrackView {
+            audio_key: 1,
+            title: Some("A".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::TITLE,
+            confidence: 0,
+            ..Default::default()
+        };
+        let b = TrackView {
+            audio_key: 2,
+            title: Some("B".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::ARTIST,
+            confidence: 0,
+            ..Default::default()
+        };
+        let c = TrackView {
+            audio_key: 3,
+            title: Some("C".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::ALBUM,
+            confidence: 0,
+            ..Default::default()
+        };
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&[a, b, c]);
+
+        // Accept only the group {0, 2}; candidate 1 must stay rejected.
+        mgr.set_group_accepted(&[0, 2], true);
+        assert!(mgr.candidates[0].fields.iter().all(|f| f.accepted));
+        assert!(mgr.candidates[2].fields.iter().all(|f| f.accepted));
+        assert!(
+            mgr.candidates[1].fields.iter().all(|f| !f.accepted),
+            "a candidate outside the group is untouched"
+        );
+        assert!(mgr.dirty);
+
+        // Clearing the same group rejects only those; an out-of-range index is a no-op.
+        mgr.set_group_accepted(&[0, 2, 99], false);
+        assert!(mgr.candidates[0].fields.iter().all(|f| !f.accepted));
+        assert!(mgr.candidates[2].fields.iter().all(|f| !f.accepted));
     }
 
     /// `pending_edits` returns one `TrackEdit` per candidate with at least one

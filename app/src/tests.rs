@@ -5600,8 +5600,7 @@ fn cold_add_source_through_the_app_primitive_lands_full_e2e() {
 #[ignore = "needs the real audio library on disk; slow"]
 fn cold_add_streams_real_audio_library_e2e() {
     let root = std::env::var("SOUL_MEDIA_BENCH_LIB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("E:/audio-library"));
+        .map_or_else(|_| PathBuf::from("E:/audio-library"), PathBuf::from);
     if !root.is_dir() {
         eprintln!("skipping cold_add_streams_real_audio_library_e2e: {root:?} is not a directory");
         return;

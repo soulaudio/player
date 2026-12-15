@@ -876,6 +876,30 @@ fn note_recently_played_build() {
     RECENTLY_PLAYED_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::artist_discography_classified`] rebuilds (cache MISSes), so a test
+    /// can assert the artist-detail own/appears partition + release-type bucket split is memoized
+    /// by `(artists_fingerprint, artist, album-year source)` rather than re-run every frame.
+    /// Mirrors [`RECENTLY_PLAYED_BUILDS`].
+    static ARTIST_DISCO_CLASSIFIED_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::artist_discography_classified`] rebuilds since process start. Test-only
+/// probe for the "classified once, not re-partitioned every frame" assertion.
+#[cfg(test)]
+pub(crate) fn artist_discography_classified_build_count() -> u32 {
+    ARTIST_DISCO_CLASSIFIED_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Bump the artist-discography classification rebuild probe from inside
+/// [`State::artist_discography_classified`]'s cache-miss arm.
+#[inline]
+fn note_artist_disco_classified_build() {
+    #[cfg(test)]
+    ARTIST_DISCO_CLASSIFIED_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -912,6 +936,23 @@ struct State {
             String,
             crate::config::AlbumYearSource,
             std::rc::Rc<[views::albums::Album]>,
+        )>,
+    >,
+    /// The open Artist detail page's discography CLASSIFICATION, memoized by the same
+    /// `(artists_fingerprint, artist name, album-year source)` key as [`artist_discography_cache`].
+    /// The page otherwise re-ran, EVERY frame, the own/appears partition (each
+    /// [`views::artists::is_album_artist_of`] allocating a `Vec<String>` of attribution names) and
+    /// the release-type bucket split ([`views::artists::album_bucket`]) over the whole discography;
+    /// a prolific artist / "Various Artists" (hundreds of albums) churned those allocations on
+    /// every repaint. Cached as INDICES into the shared discography `Rc`, so the page reads a cheap
+    /// `Rc` clone and resolves the slices with pointer pushes.
+    #[allow(clippy::type_complexity)]
+    artist_discography_classified_cache: std::cell::RefCell<
+        Option<(
+            u64,
+            String,
+            crate::config::AlbumYearSource,
+            std::rc::Rc<views::artists::ClassifiedDiscography>,
         )>,
     >,
     /// The open album page's content (members, disc sections, play list),
@@ -959,6 +1000,7 @@ struct State {
     /// length, limit)`. The shelf otherwise rebuilt an O(albums) album->index by-key map EVERY
     /// frame Home was visible (the default landing route). Recomputed only when the library,
     /// the play history, or the requested count changes. See [`State::recently_played_albums`].
+    #[allow(clippy::type_complexity)]
     recently_played_cache:
         std::cell::RefCell<Option<(u64, usize, usize, std::rc::Rc<[views::albums::Album]>)>>,
     /// The open Genre detail page's filtered track list `(library indices, ids)`,
@@ -1936,6 +1978,7 @@ impl State {
             artist_fallback_cache: std::cell::RefCell::new(None),
             genres_cache: std::cell::RefCell::new(None),
             artist_discography_cache: std::cell::RefCell::new(None),
+            artist_discography_classified_cache: std::cell::RefCell::new(None),
             album_page_cache: std::cell::RefCell::new(None),
             scan_model_cache: std::cell::RefCell::new(None),
             scan_model_async_cache: std::cell::RefCell::new(None),
@@ -2867,6 +2910,61 @@ impl State {
         *self.artist_discography_cache.borrow_mut() =
             Some((fp, artist.to_string(), src, disc.clone()));
         disc
+    }
+
+    /// The open Artist detail page's discography CLASSIFICATION: the own/appears partition and
+    /// the own-bucket (Albums / Singles&EPs / Compilations) split, as INDICES into the shared
+    /// discography `Rc`, memoized by `(artists_fingerprint, artist, album-year source)`. The page
+    /// otherwise re-ran the whole O(discography) partition ([`views::artists::is_album_artist_of`],
+    /// each allocating a name `Vec`) and bucket split ([`views::artists::album_bucket`]) EVERY
+    /// frame; this recomputes only when the library, the open artist, or the year source changes,
+    /// and the page reads a cheap `Rc` clone.
+    pub(crate) fn artist_discography_classified(
+        &self,
+        artist: &str,
+        ids: &[u32],
+        src: crate::config::AlbumYearSource,
+    ) -> std::rc::Rc<views::artists::ClassifiedDiscography> {
+        let fp = self.artists_fingerprint();
+        if let Some((cfp, ca, cs, c)) = self.artist_discography_classified_cache.borrow().as_ref()
+            && *cfp == fp
+            && ca == artist
+            && *cs == src
+        {
+            return c.clone();
+        }
+        note_artist_disco_classified_build();
+        // The discography itself is memoized (this is a cache hit after the detail page's own
+        // `artist_discography` call this frame); the classification holds that same `Rc`.
+        let disc = self.artist_discography(artist, ids, src);
+        let mut own = Vec::new();
+        let mut appears = Vec::new();
+        for (i, alb) in disc.iter().enumerate() {
+            if views::artists::is_album_artist_of(self, alb, artist) {
+                own.push(i);
+            } else {
+                appears.push(i);
+            }
+        }
+        let (mut own_albums, mut own_singles, mut own_comps) = (Vec::new(), Vec::new(), Vec::new());
+        for &i in &own {
+            match views::artists::album_bucket(self, &disc[i]) {
+                views::artists::DiscBucket::Albums => own_albums.push(i),
+                views::artists::DiscBucket::SinglesEps => own_singles.push(i),
+                views::artists::DiscBucket::Compilations => own_comps.push(i),
+            }
+        }
+        let classified = std::rc::Rc::new(views::artists::ClassifiedDiscography {
+            disc,
+            own,
+            appears,
+            own_albums,
+            own_singles,
+            own_comps,
+        });
+        *self.artist_discography_classified_cache.borrow_mut() =
+            Some((fp, artist.to_string(), src, classified.clone()));
+        classified
     }
 
     /// The library grouped into artists, memoized like [`grouped_albums`].

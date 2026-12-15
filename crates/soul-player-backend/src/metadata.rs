@@ -8,9 +8,11 @@
 //! audio bytes (exactly the identity the loudness cache and the playlist /
 //! hidden-from-album stores key on). Edits persist to one small sidecar,
 //! `<library .soul>/metadata/overrides.toml`, written atomically (temp file +
-//! rename) like those stores, and loaded ONCE at `Library` construction so the
-//! read-side merge in `Library::views_by` is a pure in-memory `HashMap` lookup
-//! with no file I/O on the view hot path.
+//! rename) like those stores, and loaded ONCE by the host when a library is
+//! published, so the read-side merge at the host projection
+//! (`PlayerHandle::views_by`) is a pure in-memory `HashMap` lookup with no file
+//! I/O on the view hot path. The store is HOST-owned (not inside the swappable
+//! `Library`) so it stays reachable for writes during playback.
 //!
 //! This module holds BOTH backends behind the [`MetadataWrite`] seam: the
 //! reversible [`OverlayStore`] above, and the destructive [`EmbedWriter`] below
@@ -135,8 +137,9 @@ pub trait MetadataWrite {
 
 /// The durable, reversible metadata overlay: `audio_key -> (field -> value)`, held
 /// in memory and persisted to [`OVERRIDES_FILE`] under a library's `.soul/metadata/`.
-/// Loaded once at `Library` construction; the merge in `Library::views_by` only
-/// ever reads it (via [`get`](Self::get)).
+/// HOST-owned: loaded by the host when a library is published; the read-side merge
+/// at the host projection (`PlayerHandle::views_by`) only ever reads it (via
+/// [`get`](Self::get)).
 #[derive(Debug, Default)]
 pub struct OverlayStore {
     /// Where the sidecar lives (`<library .soul>/metadata/`). EMPTY for a dirless
@@ -182,8 +185,8 @@ impl OverlayStore {
         Self { dir, map }
     }
 
-    /// Whether the overlay has no overrides at all: the O(1) early-out
-    /// `Library::views_by` takes so a library with nothing overridden never pays a
+    /// Whether the overlay has no overrides at all: the O(1) early-out the host
+    /// projection takes so a library with nothing overridden never pays a
     /// per-track key lookup.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -191,7 +194,7 @@ impl OverlayStore {
     }
 
     /// The field overrides for `audio_key`, or `None` when the track has none. The
-    /// in-memory lookup `Library::views_by` merges from (no file I/O).
+    /// in-memory lookup the host projection merges from (no file I/O).
     #[must_use]
     pub fn get(&self, audio_key: u64) -> Option<&HashMap<MetaField, String>> {
         self.map.get(&audio_key)
@@ -291,7 +294,7 @@ fn index_overrides(file: OverridesFile) -> HashMap<u64, HashMap<MetaField, Strin
 /// absent from the overlay is left as scanned. An overridden artist/album is set as
 /// a REAL string (never routed through the `Unknown ...` -> `None` suppression), and
 /// its entity key is cleared so the view groups by the new name, not a stale key.
-pub(crate) fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, String>) {
+pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, String>) {
     for (field, value) in overrides {
         match field {
             MetaField::Title => view.title = Some(value.clone()),

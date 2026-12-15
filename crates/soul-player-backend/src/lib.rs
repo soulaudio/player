@@ -61,7 +61,9 @@ pub use library::{
     AlbumEntry, IdRemap, IncrementalBuild, IndexBlob, Library, NoopPersister, RootScan,
     ScanStatePersister, SideFileLocation, SideImage, SideLookup, SideView, empty_index_blob,
 };
-pub use metadata::{EmbedWriter, MetaField, MetadataWrite, OverlayStore, TrackEdit, WriteReport};
+pub use metadata::{
+    EmbedWriter, MetaField, MetadataWrite, OverlayStore, TrackEdit, WriteReport, apply_overrides,
+};
 pub use soul_audio_catalog::{BrowseAxis, GhostReason, ImageFormat, SideKind, SideRole, TrackRef};
 /// The importer's reusable scan cache + its version tag, surfaced so the host can
 /// persist it (warm startup) through the one backend contract. `Identity` /
@@ -80,5 +82,5 @@ pub use soul_audio_loudness::LoudnessMetrics;
 pub use types::{
     AlbumUidRef, ArtistCredit, Command, Event, LoudnessAnalysisMode, PlayState, QueueState,
     RepeatMode, ReplayGainMode, SignalPath, SourceCodec, SourceFormat, Tick, TrackLoudness,
-    TrackSegment, TrackView,
+    TrackSegment, TrackView, field_bits,
 };

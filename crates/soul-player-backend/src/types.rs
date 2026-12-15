@@ -532,6 +532,30 @@ pub struct ArtistCredit {
     pub entity_key: Arc<str>,
 }
 
+/// The field-bit positions shared by [`TrackView::inferred`] (a bit SET means the
+/// field was inferred from the path, not a tag) and [`TrackView::confidence`]
+/// (whose 2-bit-per-field slot for a field sits at `2 * field.trailing_zeros()`).
+/// Mirrors `soul_audio_catalog::TrackRec::provenance`'s layout, and the write seam
+/// keys its [`MetaField`](crate::metadata::MetaField)s on the same order. Defined
+/// ONCE here so the backend projection, the host overlay merge, and the app badge
+/// all read a single source of truth rather than re-declaring the magic bits.
+pub mod field_bits {
+    /// The track TITLE field bit.
+    pub const TITLE: u16 = 1 << 0;
+    /// The track ARTIST field bit.
+    pub const ARTIST: u16 = 1 << 1;
+    /// The ALBUM field bit.
+    pub const ALBUM: u16 = 1 << 2;
+    /// The ALBUM ARTIST field bit.
+    pub const ALBUM_ARTIST: u16 = 1 << 3;
+    /// The YEAR field bit.
+    pub const YEAR: u16 = 1 << 4;
+    /// The TRACK-number field bit.
+    pub const TRACK: u16 = 1 << 5;
+    /// The DISC-number field bit.
+    pub const DISC: u16 = 1 << 6;
+}
+
 /// A library track as sent to the UI (no path, no cover bytes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
@@ -681,6 +705,14 @@ pub struct TrackView {
     /// index baked before the optional `TRACK_CONFIDENCE` section existed).
     #[serde(default)]
     pub confidence: u16,
+    /// The track's STABLE content key (`Catalog::audio_key`), surviving a rescan
+    /// that renumbers [`id`](Self::id) and a move / metadata-only retag that keeps
+    /// the audio bytes. `0` when the track has no content key (an ephemeral source,
+    /// or a format whose bytes can't be keyed). Filled by `Library::views_by`. The
+    /// UI keys a metadata [`TrackEdit`](crate::metadata::TrackEdit) on it, and the
+    /// host's overlay merge (`PlayerHandle::views_by`) joins overrides by it.
+    #[serde(default)]
+    pub audio_key: u64,
 }
 
 /// The sample range a cue-sheet virtual track plays within its shared image file.

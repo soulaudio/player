@@ -900,6 +900,29 @@ fn note_artist_disco_classified_build() {
     ARTIST_DISCO_CLASSIFIED_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::artist_index_by_name`] MAP rebuilds (cache MISSes), so a test can
+    /// assert the artist-name index is built once per `artists_fingerprint` rather than rebuilt per
+    /// lookup (the Now Playing "More from artist" strip otherwise re-scanned every artist every
+    /// animated frame). Mirrors [`RECENTLY_PLAYED_BUILDS`].
+    static ARTIST_NAME_INDEX_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::artist_index_by_name`] map rebuilds since process start. Test-only probe.
+#[cfg(test)]
+pub(crate) fn artist_name_index_build_count() -> u32 {
+    ARTIST_NAME_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Bump the artist-name-index rebuild probe from inside [`State::artist_index_by_name`]'s
+/// cache-miss arm.
+#[inline]
+fn note_artist_name_index_build() {
+    #[cfg(test)]
+    ARTIST_NAME_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -914,6 +937,14 @@ struct State {
     /// frame after a change.
     albums_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::albums::Album]>)>>,
     artists_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::artists::Artist]>)>>,
+    /// Artist name -> index into [`grouped_artists`](State::grouped_artists), memoized by
+    /// `artists_fingerprint` so an exact-name lookup is O(1) instead of an O(artists) linear scan.
+    /// The Now Playing "More from artist" strip resolved its artist with `.iter().find(name)` EVERY
+    /// frame, and that page re-renders ~60 Hz while playing (poll-driven crossfade + playhead), so
+    /// the scan ran per animated frame over every artist. Built once per library/credit-view change.
+    #[allow(clippy::type_complexity)]
+    artist_name_index_cache:
+        std::cell::RefCell<Option<(u64, std::rc::Rc<std::collections::HashMap<String, usize>>)>>,
     /// The artist-detail page's FALLBACK resolution (see [`State::resolved_artist_fallback`]):
     /// an artist SYNTHESIZED from the library for an `open_artist` name that matches no grid
     /// group, memoized by `(artists_fingerprint, name)` so the O(library) scan runs once per
@@ -1987,6 +2018,7 @@ impl State {
             library,
             albums_cache: std::cell::RefCell::new(None),
             artists_cache: std::cell::RefCell::new(None),
+            artist_name_index_cache: std::cell::RefCell::new(None),
             artist_fallback_cache: std::cell::RefCell::new(None),
             genres_cache: std::cell::RefCell::new(None),
             artist_discography_cache: std::cell::RefCell::new(None),
@@ -3078,6 +3110,31 @@ impl State {
             views::artists::group_artists(&self.library, self.artist_credit_view).into();
         *self.artists_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
+    }
+
+    /// The index into [`grouped_artists`](Self::grouped_artists) of the artist whose display name
+    /// is exactly `name`, or `None`. Backed by an artist-name index memoized by
+    /// `artists_fingerprint` (see `artist_name_index_cache`), so a repeated exact-name lookup is
+    /// O(1) rather than an O(artists) `.iter().find()` scan. Used by the Now Playing "More from
+    /// artist" strip, which resolves its artist every (poll-driven, ~60 Hz) frame.
+    pub(crate) fn artist_index_by_name(&self, name: &str) -> Option<usize> {
+        let fp = self.artists_fingerprint();
+        if let Some((cfp, map)) = self.artist_name_index_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return map.get(name).copied();
+        }
+        note_artist_name_index_build();
+        let artists = self.grouped_artists();
+        let map: std::collections::HashMap<String, usize> = artists
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.name.clone(), i))
+            .collect();
+        let rc = std::rc::Rc::new(map);
+        let idx = rc.get(name).copied();
+        *self.artist_name_index_cache.borrow_mut() = Some((fp, rc));
+        idx
     }
 
     /// The artist-detail page's fallback resolver: an [`Artist`](views::artists::Artist)

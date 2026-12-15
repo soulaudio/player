@@ -1785,6 +1785,43 @@ mod tests {
         );
     }
 
+    /// The artist-name index is built ONCE per `artists_fingerprint`, so resolving an artist by
+    /// exact name is an O(1) map lookup rather than the O(artists) `.iter().find()` the Now Playing
+    /// "More from artist" strip otherwise ran every (animated) frame. Guards the memoized lookup +
+    /// its correctness (right index, `None` for an unknown name, rebuild on a library change).
+    #[test]
+    fn artist_index_by_name_is_memoized() {
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![
+            tv_album(1, "Bach", "Cello Suites"),
+            tv_album(2, "Satie", "Gymnopedies"),
+        ];
+        let before = crate::artist_name_index_build_count();
+        let artists = s.grouped_artists();
+        let bach = s.artist_index_by_name("Bach").expect("Bach is indexed");
+        assert_eq!(artists[bach].name, "Bach", "resolves to the right artist");
+        // Repeat + a different name: all cache hits, so the map builds ONCE per fingerprint.
+        let _ = s.artist_index_by_name("Satie");
+        let _ = s.artist_index_by_name("Bach");
+        assert!(
+            s.artist_index_by_name("Nobody").is_none(),
+            "an unknown name resolves to None"
+        );
+        assert_eq!(
+            crate::artist_name_index_build_count() - before,
+            1,
+            "the name index builds once per fingerprint, not once per lookup (per frame)"
+        );
+        // A library change moves the fingerprint and rebuilds the index.
+        s.library.push(tv_album(3, "Ravel", "Bolero"));
+        let _ = s.artist_index_by_name("Ravel");
+        assert_eq!(
+            crate::artist_name_index_build_count() - before,
+            2,
+            "a library change rebuilds the index exactly once more"
+        );
+    }
+
     /// Skeleton-first with the OFF-THREAD builder wired (F-P1): the cold first frame paints
     /// placeholder tiles and NO real artist cards (the O(library) grouping has not landed);
     /// once the warmer settles, the real cards appear with the real artist count. The Artists

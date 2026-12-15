@@ -514,8 +514,11 @@ fn more_from_artist(s: &State, p: &Palette, avail: Option<f32>, scale: f32) -> O
         .or(track.artist.as_deref())?
         .to_string();
     let cur_key = track.album_key;
+    // O(1) name lookup (memoized index) instead of an O(artists) `.iter().find()` every frame:
+    // this page re-renders ~60 Hz while playing (poll-driven crossfade + playhead), so the scan
+    // ran per animated frame over every artist. See `State::artist_index_by_name`.
     let artists = s.grouped_artists();
-    let artist = artists.iter().find(|a| a.name == artist_name)?;
+    let artist = s.artist_index_by_name(&artist_name).map(|i| &artists[i])?;
     let discography = s.artist_discography(&artist.name, artist.ids(), s.album_year);
     // Cap the strip at `MORE_MAX`: a prolific artist can have dozens of albums, and the
     // bounded, scrollable context column shows a generous slice without rendering (and

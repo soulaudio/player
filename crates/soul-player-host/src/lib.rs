@@ -5173,14 +5173,21 @@ mod tests {
     }
 
     /// Same-title albums in two folders get two identities; CD1/CD2 of one album
-    /// get one; an unresolvable id falls back to the title-only identity. (The
-    /// fixtures are untagged, so every track's album title is the empty one.)
+    /// get one; an unresolvable id falls back to the title-only identity.
+    ///
+    /// Path inference now fills a missing album title from the folder name (fill-
+    /// missing-only: a real tag would win), so these untagged fixtures no longer
+    /// carry the empty album title the original test pinned. To keep testing the
+    /// SAME-title case, the two editions are the same album folder name
+    /// (`Greatest Hits`) under two different parents: the folder path, not the
+    /// (now equal) inferred title, is what keeps their identities apart. The
+    /// `Box` disc folders still infer one album (`Box`) and fold to one identity.
     #[test]
     fn album_identities_tell_same_title_editions_apart_and_join_disc_folders() {
         let dir = tempfile::tempdir().expect("tempdir");
         for rel in [
-            "Hits A/01.wav",
-            "Hits B/01.wav",
+            "Edition One/Greatest Hits/01.wav",
+            "Edition Two/Greatest Hits/01.wav",
             "Box/CD1/01.wav",
             "Box/CD2/01.wav",
         ] {
@@ -5199,10 +5206,20 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("no track at {suffix}"))
         };
-        let (a, b) = (id_of("Hits A/01.wav"), id_of("Hits B/01.wav"));
+        // Both editions infer the SAME album title (`Greatest Hits`, from the
+        // shared album-folder name); `Box/CD1` and `Box/CD2` both infer `Box`.
+        let (a, b) = (
+            id_of("Edition One/Greatest Hits/01.wav"),
+            id_of("Edition Two/Greatest Hits/01.wav"),
+        );
         let (c1, c2) = (id_of("Box/CD1/01.wav"), id_of("Box/CD2/01.wav"));
-        let keys = h.album_identities(&[(a, ""), (b, ""), (c1, ""), (c2, "")]);
-        assert_ne!(keys[0], keys[1], "two editions, two identities");
+        let keys = h.album_identities(&[
+            (a, "Greatest Hits"),
+            (b, "Greatest Hits"),
+            (c1, "Box"),
+            (c2, "Box"),
+        ]);
+        assert_ne!(keys[0], keys[1], "two same-title editions, two identities");
         assert_eq!(keys[2], keys[3], "CD1 and CD2 are one album");
         assert!(keys.iter().all(|k| !is_unlocated_album_identity_key(k)));
         assert_eq!(

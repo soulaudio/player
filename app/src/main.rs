@@ -996,6 +996,18 @@ struct State {
     /// built a million-element index Vec per frame even with no query. Recomputed
     /// only when the library or the query changes.
     visible_tracks_cache: std::cell::RefCell<Option<(u64, String, VisibleTracks)>>,
+    /// Cold-first-paint skeleton gate for the Tracks landing page (the default route). The page
+    /// builds ~20 rich rows synchronously on first paint; on a cold launch or after a rescan that
+    /// is a visible stall before any row appears. `tracks_warm_fp` holds the STRUCTURAL
+    /// fingerprint ([`State::structural_fingerprint`], ids/album-keys/len, NOT loudness) the real
+    /// rows have painted for; while it does not match, the page paints a cheap row skeleton and
+    /// fills in a frame later. Keyed on the STRUCTURAL fingerprint so the ~2.5 Hz loudness/DR sweep
+    /// (which only lands `loudness.dr`) never re-triggers the skeleton while the page is open, and
+    /// suppressed entirely during a scan so streaming partials are never hidden.
+    /// `tracks_skeleton_shown_for` records the fingerprint the skeleton last painted for, so
+    /// [`State::settle_tracks_skeleton`] flips to real only once the skeleton has actually shown.
+    tracks_warm_fp: std::cell::Cell<Option<u64>>,
+    tracks_skeleton_shown_for: std::cell::Cell<Option<u64>>,
     /// The Home "Recently played" shelf's albums, memoized by `(library_fingerprint, history
     /// length, limit)`. The shelf otherwise rebuilt an O(albums) album->index by-key map EVERY
     /// frame Home was visible (the default landing route). Recomputed only when the library,
@@ -1987,6 +1999,8 @@ impl State {
             warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
             visible_tracks_cache: std::cell::RefCell::new(None),
+            tracks_warm_fp: std::cell::Cell::new(None),
+            tracks_skeleton_shown_for: std::cell::Cell::new(None),
             recently_played_cache: std::cell::RefCell::new(None),
             visible_genre_tracks_cache: std::cell::RefCell::new(None),
             visible_albums_cache: std::cell::RefCell::new(None),
@@ -2282,6 +2296,91 @@ impl State {
                 .hash(&mut h);
         }
         h.finish()
+    }
+
+    /// Like [`library_fingerprint`](Self::library_fingerprint) but WITHOUT the loudness term: a
+    /// fingerprint of the library's STRUCTURE (length + sampled id + album key) that is stable
+    /// across a background loudness/DR sweep, which only lands `loudness.dr` values. Gates the
+    /// cold-Tracks skeleton so the sweep (which moves the full fingerprint ~2.5 Hz) never
+    /// re-triggers the skeleton while the page is open; only a genuine library change (launch,
+    /// rescan, add/remove source) moves it.
+    pub(crate) fn structural_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let lib = &self.library;
+        lib.len().hash(&mut h);
+        let n = lib.len();
+        if n > 0 {
+            let step = (n / 16).max(1);
+            let mut i = 0;
+            while i < n {
+                lib[i].id.hash(&mut h);
+                lib[i].album_key.hash(&mut h);
+                i += step;
+            }
+            lib[n - 1].id.hash(&mut h);
+            lib[n - 1].album_key.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Whether a scan (a fresh source add, a rescan, a streaming fill) is in flight. While one is,
+    /// the Tracks page shows its real (progressively-growing) rows rather than a cold skeleton, so
+    /// the streaming partials stay visible instead of being hidden behind placeholder tiles.
+    fn tracks_scan_in_flight(&self) -> bool {
+        self.scan_progress.is_some() || !self.scanning_sources.is_empty()
+    }
+
+    /// Whether the Tracks landing page should paint its real rows (`true`) or a cheap cold-load
+    /// skeleton (`false`). Real when the library is empty (the page shows its own empty state),
+    /// while a scan streams partials, or once the real rows have painted for the current
+    /// [`structural_fingerprint`](Self::structural_fingerprint). On a cold result it records that
+    /// the skeleton is being shown (via interior mutability through `&self`, like the memo caches)
+    /// so [`settle_tracks_skeleton`](Self::settle_tracks_skeleton) can later flip it to real.
+    pub(crate) fn tracks_body_ready(&self) -> bool {
+        // Unwired warmer = headless test / command handler: build the real rows synchronously, as
+        // the browse-grid skeletons do when the warmer is not wired, so only the running app (and
+        // the benches) take the cold skeleton path. Empty library shows its own empty state; a scan
+        // keeps the streaming partials visible. A client-side loudness sort re-orders the library
+        // every sweep tick (so the structural fingerprint, sampled by position, moves ~2.5 Hz) -
+        // suppress the skeleton then so it never flashes; it is a non-default session toggle, off
+        // on launch where the cold skeleton matters.
+        if !self.warmer.is_wired()
+            || self.library.is_empty()
+            || self.tracks_scan_in_flight()
+            || self.loudness_sort.is_some()
+        {
+            return true;
+        }
+        let fp = self.structural_fingerprint();
+        if self.tracks_warm_fp.get() == Some(fp) {
+            return true;
+        }
+        self.tracks_skeleton_shown_for.set(Some(fp));
+        false
+    }
+
+    /// Advance the cold-Tracks skeleton toward the real rows, called each frame from the poll
+    /// while on the Tracks route. Returns whether the page still needs another frame (so the poll
+    /// schedules a repaint): `true` while a skeleton is pending or has just flipped to real,
+    /// `false` once the real rows are warm. Flips to real only AFTER the skeleton has painted for
+    /// the current structural fingerprint, so the instant skeleton is never skipped.
+    pub(crate) fn settle_tracks_skeleton(&self) -> bool {
+        if !self.warmer.is_wired()
+            || self.library.is_empty()
+            || self.tracks_scan_in_flight()
+            || self.loudness_sort.is_some()
+        {
+            return false;
+        }
+        let fp = self.structural_fingerprint();
+        if self.tracks_warm_fp.get() == Some(fp) {
+            return false;
+        }
+        if self.tracks_skeleton_shown_for.get() == Some(fp) {
+            self.tracks_warm_fp.set(Some(fp));
+        }
+        true
     }
 
     /// The fingerprint that keys every ARTIST memo (grid grouping, discography,

@@ -223,21 +223,96 @@ const GENRE_TILE_H: f32 = 64.0;
 /// list's `virtual_rows` windows by until rows are measured.
 const DETAIL_ROW_EST_H: f32 = 40.0;
 
+/// A neutral SKELETON for the Genres grid, shown while the off-thread genre grouping is still
+/// building (F-P1) so the cold first visit appears instantly instead of stalling on the
+/// O(library) grouping, exactly as the Albums/Artists grids do. Cover-LESS placeholder tiles
+/// mirroring [`genre_tile`]'s shape (a flat card with a title bar + a count bar) on the same
+/// responsive grid + virtualization + row stride, so the swap to the real tiles does not jump.
+/// The Albums/Artists `grid::skeleton_grid` is cover-ful, so the genre grid builds its own.
+fn genres_skeleton(s: &State, p: &Palette, pane: f32) -> El {
+    let search = crate::views::library::search_box(
+        &s.genre_search,
+        "genres-search",
+        t!("genres.searchPlaceholder", count => 0).to_string(),
+        p,
+        |st: &mut State| &mut st.genre_search,
+    );
+    let search_bar = crate::views::library::page_search_bar("genres", search, None);
+    // Enough tiles to over-fill a tall viewport; `virtual_grid` builds only the on-screen window.
+    let (cols, _) = grid::responsive_grid(pane, grid::MIN_CARD, space::GUTTER);
+    let count = cols.max(1) * 8;
+    let (fill, card) = (p.muted, p.card);
+    let grid = grid::virtual_grid(
+        "genres-grid",
+        pane,
+        count,
+        0.0, // cover-less, like the real genre grid
+        GENRE_TILE_H,
+        Rc::new(move |_s: &State, _pos: usize, card_w: f32| {
+            col()
+                .key("genre-skeleton-tile")
+                .w(card_w)
+                .fill(card)
+                .radius(radius::MD)
+                .padding(space::MD)
+                .gap(space::XXS)
+                .child(
+                    el().key("genre-skeleton-title")
+                        .h(12.0)
+                        .w(card_w * 0.6)
+                        .radius(radius::SM)
+                        .fill(fill),
+                )
+                .child(
+                    el().key("genre-skeleton-count")
+                        .h(10.0)
+                        .w(card_w * 0.3)
+                        .radius(radius::SM)
+                        .fill(fill),
+                )
+        }),
+    );
+    col()
+        .key("genres")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(search_bar)
+        .child(crate::views::scrollbar::attach_managed(
+            col()
+                .key("genres-scroll")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(24.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .child(grid),
+            "genres-scroll",
+            "genres-scrollbar",
+            p,
+        ))
+}
+
 pub fn genres_page(s: &State, p: &Palette, cx: &Cx<State>) -> El {
     // A per-page search box above the grid, matching the old app's Genres page (and the
     // Albums/Artists grids). `genre_search` is the GRID's own field, SEPARATE from the
     // genre-detail's `genre_detail_search`, so the list query never crosses into a genre's
     // track search; it persists across navigation (restored on return to the list).
     let q = s.genre_search.text.to_lowercase();
-    // Grouping is MEMOIZED (see `State::grouped_genres`); search narrows it to a
-    // list of INDICES, never cloning the genre list per frame.
-    let grouped = s.grouped_genres();
-    // Memoized on the State (see `State::visible_genres`): the search filter runs
-    // only when the library or the query changes, not every frame.
-    let visible: Rc<[usize]> = s.visible_genres(&q);
     // Read this page's own pane width (first frame has no prior layout → a
     // sensible desktop fallback), same rule the Albums/Artists grids use.
     let pane = cx.layout_size("genres").map_or(820.0, |[w, _]| w);
+    // Grouping is MEMOIZED and, on a cold first visit, built OFF the UI thread (O(library), like
+    // the album/artist groupings); until it lands, paint a skeleton grid so the page appears
+    // instantly and fills in a frame or two later (the last browse grid to adopt skeleton-first).
+    let Some(grouped) = s.grouped_genres_ready() else {
+        return genres_skeleton(s, p, pane);
+    };
+    // Memoized on the State (see `State::visible_genres`): the search filter runs
+    // only when the library or the query changes, not every frame.
+    let visible: Rc<[usize]> = s.visible_genres(&q);
 
     let search = crate::views::library::search_box(
         &s.genre_search,
@@ -669,6 +744,69 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "1 track"),
             "Jazz's track count renders too (singular), got: {texts:?}"
+        );
+    }
+
+    /// Skeleton-first for the Genres grid (F-P1), the last browse grid to adopt it: with the
+    /// off-thread grouping WIRED, the cold first frame paints placeholder tiles and NO real genre
+    /// tiles (the O(library) grouping has not landed); once the warmer settles, the real tiles
+    /// appear. Mirrors `albums_shows_a_skeleton_until_the_off_thread_grouping_lands`.
+    #[test]
+    fn genres_shows_a_skeleton_until_the_off_thread_grouping_lands() {
+        use rune::{Env, Runtime, Tx};
+
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            genres_page(s, &p, cx)
+        }
+
+        let _locale = crate::config::use_test_locale("en");
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![tv(1, Some("Rock")), tv(2, Some("Jazz"))];
+        s.route = crate::Route::Genres;
+        s.warmer.wire(); // the grouping now builds off the UI thread -> skeleton first
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        let skeletons = |rt: &Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("genre-skeleton-tile"))
+                .count()
+        };
+        let real = |rt: &Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("genre-tile-"))
+                })
+                .count()
+        };
+        assert!(
+            skeletons(&rt) > 0,
+            "the cold first frame paints skeleton tiles"
+        );
+        assert_eq!(
+            real(&rt),
+            0,
+            "no real genre tiles appear before the grouping lands"
+        );
+        // Settle the warmer (the grouping lands + is pumped) + one frame.
+        rt.update(|s: &mut State, _tx: &mut Tx| s.settle_warm());
+        rt.frame(1.0);
+        assert!(
+            real(&rt) > 0,
+            "the real genre tiles appear after the grouping lands"
+        );
+        assert_eq!(
+            skeletons(&rt),
+            0,
+            "the skeleton tiles are gone once the real grid paints"
         );
     }
 

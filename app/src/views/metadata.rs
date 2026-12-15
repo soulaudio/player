@@ -275,10 +275,10 @@ fn dest_control(p: &Palette, dest: MetaDest) -> El {
     row()
         .key("metadata-dest")
         .center_y()
-        .gap(2.0)
+        .gap(space::XXS)
         .fill(p.muted)
         .radius(radius::SM)
-        .padding(2.0)
+        .padding(space::XXS)
         .child(dest_option(
             "metadata-dest-overlay",
             t!("metadata.dest.overlay").to_string(),
@@ -513,7 +513,7 @@ fn field_row(p: &Palette, audio_key: u64, ci: usize, fi: usize, g: &FieldGuess) 
     let chip = el()
         .key(format!("meta-conf-{audio_key}-{fi}"))
         .px(space::XS)
-        .py(2.0)
+        .py(space::XXS)
         .radius(radius::XS)
         .fill(chip_fill)
         .child(text(chip_label).font(type_::CAPTION).color(chip_fg));
